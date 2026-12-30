@@ -389,6 +389,8 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
         : sumBigints(channels.flatMap((row) => [row.inputTokens, row.outputTokens]))
       const windowSpent = sumBigints(history.map((day) => day.spentUsdc))
       const windowTokens = sumBigints(history.map((day) => day.tokens))
+      /** On a contract only its seller names, which holds nothing of the wallet's deposits. */
+      const isSellerOnly = (channelId: string): boolean => onChainStatus.get(channelId)?.contract === null
       // The chain is the authority on liveness: locally-"active" rows whose
       // on-chain record says settled/timed-out are history, not active, and a
       // row the buyer retired is active while the chain holds it open. Among
@@ -437,6 +439,8 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
             lockedBaseUnits: locked.get(row.channelId)?.recoverable.toString() ?? null,
             onChainReserveBaseUnits: locked.get(row.channelId)?.reserve.toString() ?? null,
             onChainStatus: onChainStatus.get(row.channelId)?.status ?? null,
+            // False: only the seller's own contract holds it, so it is no part of the wallet's deposits. Null: not checked.
+            inDeposits: onChainStatus.has(row.channelId) ? !isSellerOnly(row.channelId) : null,
           })),
           unreservedChannels: unreservedCount,
           uncheckedChannels: uncheckedCount,
@@ -479,8 +483,8 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
       }
       console.log('')
 
-      const totalLocked = sumBigints([...locked.values()].map((entry) => entry.reserve))
-      console.log(chalk.bold('Active channels') + chalk.dim(locked.size > 0 ? `   ${formatUsd(totalLocked)} locked` : ''))
+      const inDeposits = [...locked].filter(([channelId]) => !isSellerOnly(channelId)).map(([, entry]) => entry.reserve)
+      console.log(chalk.bold('Active channels') + chalk.dim(inDeposits.length > 0 ? `   ${formatUsd(sumBigints(inDeposits))} locked` : ''))
       if (unreservedCount > 0) {
         console.log(chalk.dim(`  (${unreservedCount} locally-tracked channel${unreservedCount === 1 ? '' : 's'} with no on-chain record hidden — nothing is locked for them)`))
       }
@@ -496,6 +500,8 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
           let lockedAmount: string
           if (!entry) {
             lockedAmount = chalk.dim('locked amount unavailable')
+          } else if (isSellerOnly(row.channelId)) {
+            lockedAmount = `${formatUsd(entry.reserve)} ${chalk.dim('on the seller\'s own contract, not in your deposits')}`
           } else if (entry.recoverable === entry.reserve) {
             lockedAmount = `${formatUsd(entry.reserve)} locked`
           } else {
@@ -505,7 +511,7 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
           // An on-chain close cannot return the reserve from a contract only the seller names, and the seller is not asked to close a session the buyer retired.
           const chain = onChainStatus.get(row.channelId)
           let next = ''
-          if (chain?.contract === null) next = '  (only `close` closes this one)'
+          if (isSellerOnly(row.channelId)) next = '  (only `close` closes this one)'
           else if (chain && chain.closeRequestedAt > 0) {
             const wait = secondsUntilChannelWithdrawReady(BigInt(chain.closeRequestedAt), Math.floor(Date.now() / 1000))
             next = `  (close requested, \`withdraw\` it ${wait === 0 ? 'now' : `in ${formatWait(wait)}`})`
@@ -517,7 +523,7 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
         }
         console.log('')
         console.log(chalk.dim('  Close a channel with `antseed buyer channels close <channelId>` — asks the seller to settle and release the remainder instantly.'))
-        if (activeRows.some((row) => onChainStatus.get(row.channelId)?.contract !== null)) {
+        if (activeRows.some((row) => !isSellerOnly(row.channelId))) {
           console.log(chalk.dim('  If the seller is unreachable, `antseed buyer channels request-close <channelId>` starts an on-chain close; after the'))
           console.log(chalk.dim('  15-minute grace period, `antseed buyer channels withdraw <channelId>` reclaims the remaining locked funds.'))
         }

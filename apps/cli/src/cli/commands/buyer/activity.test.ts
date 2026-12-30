@@ -143,7 +143,7 @@ test('buyer activity leaves out a retired channel on a seller\'s own contract, w
     [id(1)]: { status: 1, elsewhere: true },
     [id(2)]: { status: 1, elsewhere: true },
   })
-  assert.match(output, /Active channels +\$1\.00 locked/)
+  assert.match(output, /Active channels\n/)
   assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(1)])
   assert.match(output, /\(only `close` closes this one\)/)
   assert.doesNotMatch(output, /request-close/)
@@ -167,4 +167,14 @@ test('buyer activity keeps a working seller\'s answer when a retired seller\'s o
   const output = await activity(context, [{ ...row(1, 'active'), seller: FACADE }, { ...row(2, 'ghost'), seller: BROKEN_FACADE }], { [id(1)]: { status: 2, elsewhere: true } })
   assert.match(output, /No active channels/)
   assert.doesNotMatch(output, /could not be checked/)
+})
+
+test('buyer activity does not count what only a seller\'s own contract holds as locked', async (context) => {
+  const rows = [row(1, 'active'), { ...row(2, 'active', '1000000'), seller: FACADE }]
+  const chain: Record<string, OnChain> = { [id(1)]: { status: 1, deposit: 500_000n }, [id(2)]: { status: 1, elsewhere: true } }
+  const output = await activity(context, rows, chain)
+  assert.match(output, /Active channels +\$0\.50 locked\n/)
+  assert.match(output, /active +\$1\.00 on the seller's own contract, not in your deposits\n.*\(only `close` closes this one\)/)
+  const report = JSON.parse(await activity(context, rows, chain, ['--json'])) as { channels: Array<Record<string, unknown>> }
+  assert.deepEqual(report.channels.map((channel) => [channel['channelId'], channel['onChainReserveBaseUnits'], channel['inDeposits']]), [[id(1), '500000', true], [id(2), '1000000', false]])
 })
