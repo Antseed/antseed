@@ -591,20 +591,6 @@ describe('token limits from the upstream model listing', () => {
     ]) expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ chat: limits, configured });
   });
 
-  it('fills no limit for a Messages service when a rewrite takes its /v1/complete path elsewhere', async () => {
-    mockFetch(() => json(limitsListing));
-    for (const from of ['/v1/complete', '/V1/Complete']) {
-      const provider = await startedProvider({
-        ...generic,
-        ANTSEED_ALLOWED_SERVICES: 'messages',
-        ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"messages":"groq-style"}',
-        ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"messages":["anthropic-messages"]}',
-        OPENAI_PATH_REWRITE_JSON: JSON.stringify({ [from]: '/v3/complete' }),
-      });
-      expect(provider.serviceCapabilities?.messages, from).toBeUndefined();
-    }
-  });
-
   it('keeps levels and limits when a rewrite only strips a query', async () => {
     mockFetch(() => json(limitsListing));
     const provider = await startedProvider({
@@ -807,7 +793,7 @@ describe('quantization from the upstream model listing', () => {
     // Another query may pick another deployment.
     expect(await quantization({ '/v1/messages?beta=true': '/v1/messages?variant=alternate' })).toEqual(['fp8', undefined, 'bf16']);
     // A rewrite that stays on its path, or one of a path no service offers, changes nothing.
-    expect(await quantization({ '/v1/chat/completions': '/v1/chat/completions', '/v1/messages?beta=true': '/v1/messages', '/v1/embeddings': '/b/embeddings' }))
+    expect(await quantization({ '/v1/chat/completions': '/v1/chat/completions', '/v1/messages?beta=true': '/v1/messages', '/v1/embeddings': '/b/embeddings', '/v1/complete': '/b/complete' }))
       .toEqual(['fp8', 'fp8', 'bf16']);
     expect(await quantization({ '/v1/messages?beta=true': '/v1/messages?beta=true' })).toEqual(['fp8', 'fp8', 'bf16']);
   });
