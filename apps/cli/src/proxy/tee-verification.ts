@@ -29,8 +29,8 @@ function settledEntry(entry: Entry | undefined): Entry | undefined {
 
 export interface TeeSnapshotOptions {
   /**
-   * Return evidence only for this peer, including its bounded `sellerConfig` and raw `attestation` when verified. Only a
-   * local audit reads one seller, so the read also makes the buyer hold that seller's raw rounds (`AUDITED_FOR_MS`).
+   * Return evidence only for this peer, including its bounded `sellerConfig` and raw `attestation` when verified. The
+   * read also makes the buyer hold that seller's raw rounds for a while (`READ_FOR_MS`).
    */
   peerId?: string
   /** With `peerId`: the held round with this nonce, whatever the seller's latest verdict is, or none. */
@@ -50,7 +50,7 @@ function roundKey(peerId: string, nonce: string): string {
 }
 
 /** How long after a read of one seller its new raw rounds are still held; no other seller's ever are. */
-const AUDITED_FOR_MS = 30 * 60_000
+const READ_FOR_MS = 30 * 60_000
 /** Raw rounds held at once, each up to 2 MB. */
 const MAX_HELD_ROUNDS = 32
 
@@ -65,9 +65,9 @@ export class TeeVerification {
   private activeChecks = 0
   private checksStarted = 0
   private readonly records = new Map<string, SellerRecord>()
-  /** Sellers a local audit reads, by normalized peer id: when it last did. */
-  private readonly auditedAt = new Map<string, number>()
-  /** The audited sellers' rounds as they were judged, by seller and nonce (`roundKey`), oldest first. A later check does not touch them. */
+  /** Sellers a local caller reads one by one, by normalized peer id: when it last did. */
+  private readonly readAt = new Map<string, number>()
+  /** Those sellers' rounds as they were judged, by seller and nonce (`roundKey`), oldest first. A later check does not touch them. */
   private readonly rounds = new Map<string, TeeEvidence>()
 
   constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
@@ -82,9 +82,9 @@ export class TeeVerification {
       { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true, force })
   }
 
-  /** A local audit uses this seller: its new raw rounds are held for a while (`AUDITED_FOR_MS`). */
-  noteAudit(peerId: string): void {
-    this.auditedAt.set(normalizePeerId(peerId), this.now())
+  /** A local caller reads this seller's attestation: its new raw rounds are held for a while (`READ_FOR_MS`). */
+  noteRead(peerId: string): void {
+    this.readAt.set(normalizePeerId(peerId), this.now())
   }
 
   /** The held round of the seller with this nonce. */
@@ -92,13 +92,13 @@ export class TeeVerification {
     return this.rounds.get(roundKey(peerId, nonce))
   }
 
-  /** Holds an audited seller's round, and gives the outcome without its raw evidence for the verdict cache. */
+  /** Holds the round of a seller that is read, and gives the outcome without its raw evidence for the verdict cache. */
   private takeRound(peer: Peer, fingerprint: string, checkedAt: number, judged: Omit<VerifyOutcome, 'ok'>): Omit<VerifyOutcome, 'ok'> {
     this.dropRounds()
     if (!judged.attestation) return judged
     const { evidence, ...attestation } = judged.attestation
     const outcome = { ...judged, attestation }
-    if (evidence && this.auditedAt.has(normalizePeerId(peer.peerId))) {
+    if (evidence && this.readAt.has(normalizePeerId(peer.peerId))) {
       this.rounds.set(roundKey(peer.peerId, attestation.nonce), {
         ...this.evidenceOf(peer, fingerprint, { outcome, checkedAt, seq: 0 }),
         ...(outcome.sellerConfig ? { sellerConfig: outcome.sellerConfig } : {}),
@@ -123,10 +123,10 @@ export class TeeVerification {
     }
   }
 
-  /** Lets go of the rounds of sellers that no audit has read for a while. */
+  /** Lets go of the rounds of sellers that nobody has read for a while. */
   private dropRounds(): void {
-    for (const [peerId, at] of this.auditedAt) if (at + AUDITED_FOR_MS <= this.now()) this.auditedAt.delete(peerId)
-    for (const [key, { peerId }] of this.rounds) if (!this.auditedAt.has(normalizePeerId(peerId))) this.rounds.delete(key)
+    for (const [peerId, at] of this.readAt) if (at + READ_FOR_MS <= this.now()) this.readAt.delete(peerId)
+    for (const [key, { peerId }] of this.rounds) if (!this.readAt.has(normalizePeerId(peerId))) this.rounds.delete(key)
   }
 
   private cacheExpiry(entry: Entry, maxAgeMs: number): number {
@@ -198,9 +198,9 @@ export class TeeVerification {
       })
     // A display check does not reuse a pass while the seller has no verdict to show: it is there to bring one.
     const nothingShown = requireSellerNode && !rejection && !this.records.get(peer.peerId)?.verdict
-    // Nor one from before an audit read the seller: its raw round was not held.
+    // Nor one from before the seller was read: its raw round was not held.
     const nonce = entry?.outcome?.attestation?.nonce
-    const roundMissing = requireSellerNode && nonce !== undefined && this.auditedAt.has(normalizePeerId(peer.peerId)) && !this.round(peer.peerId, nonce)
+    const roundMissing = requireSellerNode && nonce !== undefined && this.readAt.has(normalizePeerId(peer.peerId)) && !this.round(peer.peerId, nonce)
     const reusable = (!overtaken || rejection?.rechecked === true) && !nothingShown && !roundMissing
     if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
@@ -307,7 +307,7 @@ export class TeeVerification {
     const evidence: TeeEvidence[] = []
     this.observePeers(peers)
     const filterPeerId = options?.peerId ? normalizePeerId(options.peerId) : undefined
-    if (filterPeerId !== undefined && peers.some((peer) => normalizePeerId(peer.peerId) === filterPeerId)) this.noteAudit(filterPeerId)
+    if (filterPeerId !== undefined && peers.some((peer) => normalizePeerId(peer.peerId) === filterPeerId)) this.noteRead(filterPeerId)
     this.dropRounds()
     if (options?.attestation !== undefined) {
       const round = filterPeerId === undefined ? undefined : this.round(filterPeerId, options.attestation)
@@ -364,7 +364,7 @@ export class TeeVerification {
     this.closed = true
     this.queries.clear()
     this.records.clear()
-    this.auditedAt.clear()
+    this.readAt.clear()
     this.rounds.clear()
   }
 }

@@ -14,12 +14,11 @@ export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
  * the nonce of the attestation round that covers the connection. A seller's own header of this name is dropped.
  */
 export const ANTSEED_TEE_ATTESTATION_HEADER = 'x-antseed-tee-attestation';
-/**
- * Request header of a local audit, with a pinned seller and `x-antseed-require-tee`: what the seller must be attested
- * to serve, and the most it may charge, as JSON. The buyer proxy sends the request only on a connection whose attestation proves it, and never
- * passes the header on.
- */
-export const ANTSEED_TEE_REFERENCE_HEADER = 'x-antseed-tee-reference';
+/** Set with `x-antseed-tee-attestation`: the API protocol the seller was asked in, which may differ from the caller's. */
+export const ANTSEED_SERVICE_PROTOCOL_HEADER = 'x-antseed-service-protocol';
+/** Request headers: the most a seller may charge for this request, in USD per million tokens. They only narrow the buyer's own limits. */
+export const ANTSEED_MAX_INPUT_PRICE_HEADER = 'x-antseed-max-input-usd-per-million';
+export const ANTSEED_MAX_OUTPUT_PRICE_HEADER = 'x-antseed-max-output-usd-per-million';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
 export const VIDEO_DOWNLOAD_STREAM_VERSION = 'video-stream-v1';
 /** Default maximum size (bytes) for a streamed native-video download (512 MiB). */

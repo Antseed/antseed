@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, ANTSEED_TEE_REFERENCE_HEADER } from '@antseed/node'
+import { ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER } from '@antseed/node'
 import { responseBodyInputUsage } from '@antseed/node/payments'
 import {
   KBF_DEFAULT_SELF_TEST_RUNS,
@@ -1031,6 +1031,7 @@ async function teeSellerOf({ search, peerId }: NonNullable<ReturnType<typeof tee
 function afterSellerFailure(attested: NonNullable<ReturnType<typeof teeRouteOf>>, seller: TeeReferenceRoute, error: unknown): unknown {
   if (attested.peerId || !isSellerFailure(error)) return error
   dropTeeSeller(attested.search, seller)
+  if (error instanceof UnprovenAnswerError) return new UnprovenAnswerError(error.message, true, true)
   // This seller's refusal is final only for it.
   return error instanceof TeeReferenceError || (error instanceof ReferenceEndpointError && !isRetryableReferenceError(error))
     ? new TeeReferenceError(error.message, true)
@@ -1143,7 +1144,7 @@ export async function askReferenceInputTokens(input: {
     } catch (error) {
       // An answer without text still counted its input.
       if (error instanceof EmptyReferenceResponseError && error.exchange) return read(error.exchange)
-      if (error instanceof UnprovenAnswerError) paid()
+      if (error instanceof UnprovenAnswerError && !error.retryable) paid()
       return { inputTokens: null, cachedInput: false, provider: null, failure: asError(error).message.slice(0, 300) }
     }
   }
@@ -1317,7 +1318,7 @@ export async function askReferenceReplies(input: {
       // On the plain route (FLIPS) an answer without usage is still an answer: its bytes are read, never its billing.
       // The cap and echo checks need the count, so for them it is a failed request, asked again.
       if (input.plainRoute && error instanceof ReferenceUsageMissingError) return read(error.exchange)
-      if (error instanceof UnprovenAnswerError) paid()
+      if (error instanceof UnprovenAnswerError && !error.retryable) paid()
       const asked = encoder.encode(JSON.stringify(applyReferenceRouteToBody(route, body)))
       return {
         rateLimited: error instanceof ReferenceEndpointError && error.status === 429,
@@ -2880,9 +2881,9 @@ async function postChatCompletion(
           ...(peerId ? { 'x-antseed-pin-peer': peerId } : {}),
           ...(tee ? {
             [ANTSEED_REQUIRE_TEE_HEADER]: '1',
-            [ANTSEED_TEE_REFERENCE_HEADER]: JSON.stringify({
-              upstreamModel: tee.upstreamModel, upstream: tee.upstream, maxPrice: attested!.search.maxPrice,
-            } satisfies TeeReferenceRequirement),
+            // It can raise its price after it was chosen.
+            [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(attested!.search.maxPrice.inputUsdPerMillion),
+            [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(attested!.search.maxPrice.outputUsdPerMillion),
           } : {}),
         },
         body: requestBody,
@@ -2904,11 +2905,11 @@ async function postChatCompletion(
       if (controller.signal.aborted) throw new ReferenceTimeoutError(timeoutMs)
       throw error
     }
-    // Also when the proxy refused to send the question on this round: the reason and the evidence are the round's.
     const nonce = response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)
+    const cover = { nonce, protocol: response.headers.get(ANTSEED_SERVICE_PROTOCOL_HEADER) }
     const attestation = !tee ? undefined
-      : response.ok ? await assertPaidAnswer(tee, nonce, fetchFn, limit)
-      : nonce ? await inTime(assertAttestedAnswer(tee, nonce, fetchFn, limit)) : undefined
+      : response.ok ? await assertPaidAnswer(tee, cover, fetchFn, limit)
+      : nonce ? await inTime(assertAttestedAnswer(tee, cover, fetchFn, limit)) : undefined
     if (!response.ok) {
       const head = responseBody.slice(0, 200)
       const detail = !head.includes('"model_not_found"') && responseBody.includes('"model_not_found"') ? `${head} … "model_not_found"` : head
@@ -3532,7 +3533,7 @@ function nonNegativeInteger(value: unknown): number | null {
 function isSellerFailure(error: unknown): boolean {
   if (error instanceof ReferenceEndpointError) return !error.buyerFault && (error.status !== 400 || error.detail.includes('model_not_found'))
   return !(error instanceof EmptyReferenceResponseError || error instanceof ReferenceUsageMissingError
-    || error instanceof UnprovenAnswerError || error instanceof ReferenceRequestBudgetError)
+    || (error instanceof UnprovenAnswerError && !error.refused) || error instanceof ReferenceRequestBudgetError)
 }
 
 function isRetryableReferenceError(error: unknown): boolean {

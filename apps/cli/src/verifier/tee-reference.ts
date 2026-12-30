@@ -19,8 +19,9 @@ import { sleep, untilAborted } from './utils.js'
 
 /**
  * A model audit's reference on an attested TEE seller: its measured config proves which upstream answers and as
- * which model. The buyer proxy sends a question only on a connection whose attestation round passes
- * `judgeTeeReference`, and the audit judges the round of each answer again by the same rule.
+ * which model. The audit judges the seller's attestation round before it asks
+ * (`attestReference`), and the round that covers each answer again by the same rule (`judgeTeeReference`). The buyer proxy
+ * decides nothing: it asks only over an attested connection, and names its round and the protocol the seller was asked in.
  */
 
 /**
@@ -62,6 +63,8 @@ const PREFLIGHT_TIMEOUT_MS = 90_000
 const FAILED_LAST_MS = 30 * 60_000
 const EVIDENCE_TRIES = 4
 const EVIDENCE_RETRY_MS = 250
+/** How long questions rest on one check. Each check also makes the buyer proxy hold the seller's new rounds for longer than this. */
+const READY_FOR_MS = 60_000
 /** The buyer starts at most one check a second. */
 const CHECK_INTERVAL_MS = 1_100
 /** The most the saved rounds may take on disk; the oldest go first. */
@@ -75,17 +78,15 @@ export interface AttestedUpstream {
   model: string
 }
 
-/** What the seller must be attested to serve; also the value of `ANTSEED_TEE_REFERENCE_HEADER`. */
+/** What the seller must be attested to serve. */
 export interface TeeReferenceRequirement {
   /** The model the attested config must serve the service as. */
   upstreamModel: string
   /** The one upstream that may answer: the one a question bank was enrolled on. Any trusted one without it. */
   upstream?: AttestedUpstream
-  /** The most the seller may charge when the question is sent: it can raise its price after it was chosen. */
-  maxPrice?: VerifierModelPricingConfig
 }
 
-export interface TeeReferenceRoute extends Omit<TeeReferenceRequirement, 'maxPrice'> {
+export interface TeeReferenceRoute extends TeeReferenceRequirement {
   /** The buyer proxy's API, `http://127.0.0.1:<port>/v1`. */
   baseUrl: string
   peerId: string
@@ -100,18 +101,24 @@ export interface TeeReferenceSearch extends Omit<TeeReferenceRoute, 'peerId'> {
   maxPrice: VerifierModelPricingConfig
 }
 
-/** The seller cannot be this reference, or, when `retryable`, its attestation could not be read this time. */
+/**
+ * The seller cannot be this reference, or, when `retryable`, its attestation could not be read this time. `refused` when
+ * the round of an answer was read and disqualifies the seller.
+ */
 export class TeeReferenceError extends Error {
-  constructor(message: string, readonly retryable = false) {
+  constructor(message: string, readonly retryable = false, readonly refused = false) {
     super(message)
     this.name = 'TeeReferenceError'
   }
 }
 
-/** An answer came, and was paid, but its attestation is not proven: it does not count, and asking again would pay twice. */
+/**
+ * An answer came, and was paid, but its attestation is not proven: it does not count, and asking again would pay twice.
+ * `retryable` once a seller that was `refused` has been dropped: the question may go to another one.
+ */
 export class UnprovenAnswerError extends TeeReferenceError {
-  constructor(message: string) {
-    super(`an answer was received but its attestation is not proven: ${message}`)
+  constructor(message: string, refused = false, retryable = false) {
+    super(message, retryable, refused)
     this.name = 'UnprovenAnswerError'
   }
 }
@@ -119,23 +126,6 @@ export class UnprovenAnswerError extends TeeReferenceError {
 export function isAttestedUpstream(value: unknown): value is AttestedUpstream {
   const { protocol, endpoint, model } = (value ?? {}) as Partial<Record<string, unknown>>
   return typeof protocol === 'string' && typeof endpoint === 'string' && typeof model === 'string'
-}
-
-function isPrice(value: unknown): value is VerifierModelPricingConfig {
-  const { inputUsdPerMillion, outputUsdPerMillion } = (value ?? {}) as Partial<Record<string, unknown>>
-  return [inputUsdPerMillion, outputUsdPerMillion].every((price) => typeof price === 'number' && Number.isFinite(price) && price >= 0)
-}
-
-/** The requirement a request names in `ANTSEED_TEE_REFERENCE_HEADER`; null when it is malformed. */
-export function parseTeeReferenceRequirement(header: string): TeeReferenceRequirement | null {
-  try {
-    const { upstreamModel, upstream, maxPrice } = JSON.parse(header) as Partial<Record<string, unknown>>
-    if (typeof upstreamModel !== 'string' || !upstreamModel || (upstream !== undefined && !isAttestedUpstream(upstream))) return null
-    if (maxPrice !== undefined && !isPrice(maxPrice)) return null
-    return { upstreamModel, ...(upstream ? { upstream } : {}), ...(maxPrice ? { maxPrice } : {}) }
-  } catch {
-    return null
-  }
 }
 
 /**
@@ -252,27 +242,33 @@ function bodyInjectProblem({ bodyInject, bodyInjectOmitted }: AttestedSellerConf
 }
 
 interface Gate {
-  /** Nonces of the rounds that passed `judgeTeeReference`. */
-  accepted: Set<string>
+  /** The rounds that passed `judgeTeeReference`, by nonce, with the protocol each is attested for. */
+  accepted: Map<string, string>
+  /** Rounds, by nonce, on which the seller was asked in a protocol it is not attested for, and why that is refused. */
+  misasked: Map<string, string>
   /** The check before the first request, shared by its callers; cleared when a round is refused, so nothing more is asked on an old pass. */
   ready: Promise<unknown> | null
+  /** When `ready` was started (`performance.now()`). */
+  readyAt: number
 }
 const gates = new Map<string, Gate>()
 
 function gateOf(route: TeeReferenceRoute): Gate {
   const key = JSON.stringify([route.baseUrl, route.peerId, route.service, route.upstreamModel, route.upstream ?? null, route.dataDir])
-  const gate = gates.get(key) ?? { accepted: new Set(), ready: null }
+  const gate = gates.get(key) ?? { accepted: new Map(), misasked: new Map(), ready: null, readyAt: 0 }
   gates.set(key, gate)
   return gate
 }
 
 /**
  * Resolves once the seller's attestation qualifies it as this reference: no question is asked before that. Callers
- * share one check: `signal` ends only this caller's wait, and the check goes on for the others.
+ * share one check for `READY_FOR_MS`: a seller that moves meanwhile is found by the round of its next answer, which does
+ * not count. `signal` ends only this caller's wait, and the check goes on for the others.
  */
 export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof fetch, signal?: AbortSignal): Promise<void> {
   const gate = gateOf(route)
-  if (!gate.ready) {
+  if (!gate.ready || performance.now() - gate.readyAt >= READY_FOR_MS) {
+    gate.readyAt = performance.now()
     const ready = currentAttestedUpstream(route, fetchFn)
     gate.ready = ready
     ready.catch(() => { if (gate.ready === ready) gate.ready = null })
@@ -295,23 +291,30 @@ export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn:
   return accept(route, gateOf(route), evidence)
 }
 
+/** What the buyer proxy says of an answer: the attestation round of its connection, and the protocol the seller was asked in. */
+export interface AnswerCover { nonce: string | null; protocol: string | null }
+
 /**
- * Judges the round the buyer proxy names for a connection, and keeps it: each new round may bring another config. The
- * proxy also names the round it refused to send a question on, so this gives the reason and keeps that evidence.
+ * Judges the round the buyer proxy names for the connection of an answer, and keeps it: each new round may bring another
+ * config. `protocol` is the one the proxy says it asked the seller in: another API could reach another upstream.
  */
-export async function assertAttestedAnswer(route: TeeReferenceRoute, nonce: string | null, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
+export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, protocol }: AnswerCover, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
   const gate = gateOf(route)
   if (!isAttestationNonce(nonce)) {
     throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: the buyer proxy did not name the attestation of its answer; update the buyer and its TEE verifier`)
   }
   // A round whose file was pruned meanwhile is read and kept again: each answer's evidence is there when it is recorded.
-  if (gate.accepted.has(nonce) && await stat(teeAttestationPath(route.dataDir, nonce)).catch(() => null)) return nonce
+  if (gate.accepted.get(nonce) === protocol && await stat(teeAttestationPath(route.dataDir, nonce)).catch(() => null)) return nonce
   const evidence = await readEvidence(route, fetchFn, signal, nonce)
   if (evidence?.attestation?.nonce !== nonce) {
     gate.ready = null
     throw new TeeReferenceError('the attestation of a reference answer is no longer held by the buyer proxy', true)
   }
-  await accept(route, gate, evidence)
+  const attested = await accept(route, gate, evidence)
+  if (attested.protocol !== protocol) {
+    gate.misasked.set(nonce, `it is attested for ${attested.protocol}, but was asked in ${protocol ?? 'an unknown protocol'}`)
+    refuse(route, gate, gate.misasked.get(nonce)!)
+  }
   return nonce
 }
 
@@ -319,13 +322,14 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, nonce: stri
  * `assertAttestedAnswer` for an answer that was received, and so paid. Only the local look-up of its round is tried
  * again, never the question.
  */
-export async function assertPaidAnswer(route: TeeReferenceRoute, nonce: string | null, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
+export async function assertPaidAnswer(route: TeeReferenceRoute, cover: AnswerCover, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return await assertAttestedAnswer(route, nonce, fetchFn, signal)
+      return await assertAttestedAnswer(route, cover, fetchFn, signal)
     } catch (error) {
       if (!(error instanceof TeeReferenceError && error.retryable) || attempt === EVIDENCE_TRIES || signal?.aborted) {
-        throw new UnprovenAnswerError(error instanceof Error ? error.message : String(error))
+        throw new UnprovenAnswerError(`an answer was received but its attestation is not proven: ${error instanceof Error ? error.message : String(error)}`,
+          error instanceof TeeReferenceError && error.refused)
       }
       await untilAborted(sleep(EVIDENCE_RETRY_MS * attempt), signal, 'the look-up was cancelled').catch(() => undefined)
     }
@@ -351,12 +355,17 @@ async function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidenc
     await pruneAttestations(dirname(path))
   }
   const judged = judgeTeeReference(evidence, round, route)
-  if (typeof judged === 'string' || !round) {
-    gate.ready = null
-    throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: ${String(judged)}`, evidence?.unavailable === true || evidence?.checking === true)
+  const misasked = round && gate.misasked.get(round.nonce)
+  if (typeof judged === 'string' || !round || misasked) {
+    return refuse(route, gate, misasked ?? String(judged), evidence?.unavailable === true || evidence?.checking === true)
   }
-  gate.accepted.add(round.nonce)
+  gate.accepted.set(round.nonce, judged.protocol)
   return judged
+}
+
+function refuse(route: TeeReferenceRoute, gate: Gate, reason: string, retryable = false): never {
+  gate.ready = null
+  throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: ${reason}`, retryable, !retryable)
 }
 
 /**

@@ -464,7 +464,7 @@ test('a per-seller read tells a pass only for the buyer\'s own live connection',
     ...pass, channelBinding: digit.repeat(64), attestation: { nonce: digit.repeat(64), channelBinding: digit.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] },
   });
   const read = (live: string | null) => service.snapshot([peer], { peerId: peer.peerId, connectionOf: () => live }).evidence[0]!;
-  service.noteAudit(peer.peerId);
+  service.noteRead(peer.peerId);
   await service.verifyForDisplay(peer, passOn('1'));
   assert.equal(read('1'.repeat(64)).attestation?.nonce, '1'.repeat(64));
   // Another identity attests the seller later, on a connection of its own.

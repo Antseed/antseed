@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, ANTSEED_TEE_REFERENCE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_MAX_INPUT_PRICE_HEADER, ANTSEED_MAX_OUTPUT_PRICE_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -541,67 +541,45 @@ test('only a direct TEE-only answer of a pinned seller names its attestation, an
   assert.equal(await named({ ...withPolicy({ requireTee: true }), ...pin }), null, 'a gateway client is not told')
 })
 
-test('an audit\'s reference question is sent only on a connection whose own attestation qualifies the seller', async (t) => {
+test('a direct TEE-only answer names the protocol the seller was asked in and the round of its own connection', async (t) => {
   const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
   const h = await startHarness(t, [tee], { verifier: { require: false } })
-  let upstream = 'https://api.openai.com'
-  let protocol = 'openai-chat-completions'
-  const endpoint = () => `${upstream}/v1/chat/completions`
   let runs = 0
+  let attestedOn: string | null = null
   ;(h.proxy as any)._runVerifier = async () => ({
     ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier', channelBinding: h.binding.current,
-    claims: ['seller-node-tee-genuine', 'seller-bound'].map((claim) => ({ claim: `antseed-verifier:${claim}`, ok: true })),
-    sellerConfig: { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: { main: { plugin: 'openai', baseUrl: upstream, endpoint: { protocol, url: endpoint() }, services: { 'gpt-5': {} } } } } }) },
-    attestation: { nonce: String(++runs).repeat(64), channelBinding: h.binding.current, evidence: { 'seller-node-tee-genuine': 'YQ==' }, localOverrides: [] },
+    attestation: { nonce: String(++runs).repeat(64), channelBinding: attestedOn ?? h.binding.current, evidence: {}, localOverrides: [] },
   })
-  const direct = { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId }
-  const reference = (upstream?: { protocol: string; endpoint: string; model: string }) => ({ [ANTSEED_TEE_REFERENCE_HEADER]: JSON.stringify({ upstreamModel: 'openai/gpt-5', upstream }) })
-  const asked = async (headers: Record<string, string>) => {
-    const response = await chat(h, headers)
-    const { error } = await response.json() as { error?: { code: string; message: string } }
-    return { status: response.status, code: error?.code, message: error?.message ?? '', nonce: response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER), sent: h.dispatched.length }
+  const asked = async () => {
+    const response = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId, [ANTSEED_SERVICE_PROTOCOL_HEADER]: 'made-up' })
+    return [response.status, response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER), response.headers.get(ANTSEED_SERVICE_PROTOCOL_HEADER)]
   }
-
-  assert.equal((await asked(direct)).status, 200)
-  // That pass is from before the audit, so its raw round was not held: the seller is attested again.
-  const first = await asked({ ...direct, ...reference() })
-  assert.deepEqual([first.status, first.nonce, first.sent, runs], [200, '2'.repeat(64), 2, 2])
-  assert.equal(h.dispatched[1]?.channelBinding, h.binding.current)
-  assert.equal(h.dispatched[1]?.headers[ANTSEED_TEE_REFERENCE_HEADER], undefined, 'the seller is not told')
-  assert.equal((await asked({ ...direct, ...reference({ protocol, endpoint: endpoint(), model: 'gpt-5' }) })).sent, 3)
-
-  const otherBank = await asked({ ...direct, ...reference({ protocol, endpoint: 'https://api.openai.com/beta/chat/completions', model: 'gpt-5' }) })
-  assert.deepEqual([otherBank.status, otherBank.code, otherBank.nonce, otherBank.sent], [403, 'tee_reference_refused', '2'.repeat(64), 3])
-  assert.match(otherBank.message, /it needs a new bank/)
-
-  h.binding.current = 'e'.repeat(64)
-  protocol = 'anthropic-messages'
-  const otherApi = await asked({ ...direct, ...reference() })
-  assert.deepEqual([otherApi.status, otherApi.code, otherApi.sent], [403, 'tee_reference_refused', 3])
-  assert.match(otherApi.message, /attested for anthropic-messages, but would be asked in openai-chat-completions/)
-  protocol = 'openai-chat-completions'
-
+  assert.deepEqual(await asked(), [200, '1'.repeat(64), 'openai-chat-completions'])
   h.binding.current = 'd'.repeat(64)
-  upstream = 'https://upstream.example'
-  const moved = await asked({ ...direct, ...reference() })
-  assert.deepEqual([moved.status, moved.code, moved.nonce, moved.sent], [403, 'tee_reference_refused', '4'.repeat(64), 3], 'refused on the new connection\'s round, which is named')
-  assert.match(moved.message, /https:\/\/upstream\.example, which is not a trusted reference upstream/)
+  assert.deepEqual(await asked(), [200, '2'.repeat(64), 'openai-chat-completions'])
+  h.binding.current = 'e'.repeat(64)
+  attestedOn = 'f'.repeat(64)
+  assert.deepEqual(await asked(), [200, null, null], 'a round of another connection is not named')
+})
 
-  for (const headers of [
-    { ...direct, [ANTSEED_TEE_REFERENCE_HEADER]: 'openai/gpt-5' },
-    { ...direct, [ANTSEED_TEE_REFERENCE_HEADER]: '{"upstreamModel":"openai/gpt-5","upstream":{"endpoint":7}}' },
-    { [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...reference() },
-    { 'x-antseed-pin-peer': tee.peerId, ...reference() },
-    { ...withPolicy({ requireTee: true }), 'x-antseed-pin-peer': tee.peerId, ...reference() },
-  ] as Array<Record<string, string>>) {
-    const refused = await asked(headers)
-    assert.deepEqual([refused.status, refused.code, refused.sent], [400, 'invalid_tee_reference', 3], JSON.stringify(headers))
+test('a request\'s own maximum price only narrows, is not passed on, and must be a price', async (t) => {
+  const h = await startHarness(t, [cheap])
+  const pin = { 'x-antseed-pin-peer': cheap.peerId }
+  const { inputUsdPerMillion, outputUsdPerMillion } = cheap.providerPricing!['openai']!.defaults
+  const limits = (input: number | string, output: number | string) => ({ [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(input), [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(output) })
+  for (const headers of [pin, {}]) {
+    const sent = h.dispatched.length
+    assert.equal((await chat(h, { ...headers, ...limits(inputUsdPerMillion, outputUsdPerMillion) })).status, 200)
+    assert.equal(Object.keys(h.dispatched.at(-1)!.headers).some((name) => name.startsWith('x-antseed-max-')), false)
+    assert.notEqual((await chat(h, { ...headers, ...limits(inputUsdPerMillion, outputUsdPerMillion / 2) })).status, 200)
+    assert.notEqual((await chat(h, { ...headers, [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(inputUsdPerMillion / 2) })).status, 200)
+    assert.notEqual((await chat(h, { ...withPolicy({ maxInputUsdPerMillion: inputUsdPerMillion / 2 }), ...headers, ...limits(1000, 1000) })).status, 200, 'it does not widen the key\'s limit')
+    assert.equal(h.dispatched.length, sent + 1)
   }
-  // The seller's path rewrite looks up the whole path, so another one could reach another endpoint.
-  for (const path of ['/v1/chat/completions?a=b', '/v1/responses']) {
-    const refused = await fetch(`${h.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...direct, ...reference() }, body: '{"model":"gpt-5","messages":[]}' })
-    assert.deepEqual([refused.status, h.dispatched.length], [400, 3], path)
-    assert.match(await refused.text(), /invalid_tee_reference/)
+  for (const bad of ['', '-1', 'free', 'Infinity']) {
+    const refused = await chat(h, { ...pin, ...limits(bad, 5) })
+    assert.equal(refused.status, 400, bad)
+    assert.match(await refused.text(), /invalid_max_price/)
   }
 })
 
