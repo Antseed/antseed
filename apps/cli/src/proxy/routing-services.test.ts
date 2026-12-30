@@ -93,6 +93,27 @@ test('discovery rejects multiple routing services on a seller before fetching mo
   assert.deepEqual(await buildRoutingServices([sameProvider, otherProvider], noModels, node), []);
 });
 
+test('one seller with odd names or fields does not hide the routers of others', async () => {
+  const odd = (services: unknown, serviceApiProtocols: object): PeerInfo => {
+    const other = peer();
+    other.peerId = 'b'.repeat(40) as PeerInfo['peerId'];
+    Object.assign(other.metadata!.providers[0]!, { services, serviceApiProtocols });
+    return other;
+  };
+  const peers = [
+    odd(['chat', 'constructor', '__proto__', 'toString'], { chat: ['openai-chat-completions'] }),
+    odd('routing', { routing: ['irp-suggest'] }),
+    odd([], { routing: ['irp-suggest'] }),
+    odd(['routing'], { routing: 'irp-suggest' }),
+    peer(),
+  ];
+  assert.deepEqual((await buildRoutingServices(peers, client, node)).map((service) => service.peerId), [peer().peerId]);
+  // A second one in another spelling counts too.
+  const second = peer();
+  second.metadata!.providers.push({ ...structuredClone(second.metadata!.providers[0]!), provider: 'other', services: ['x'], serviceApiProtocols: { x: [' IRP-SUGGEST ' as never] } });
+  assert.deepEqual(await buildRoutingServices([second], client, node), []);
+});
+
 test('discovery uses free IRP models requests and rejects malformed model responses', async () => {
   let invalid = false;
   const routingClient = new ModelRoutingClient();

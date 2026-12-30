@@ -31,10 +31,10 @@ describe('completed-request seller payments', () => {
   const body = { request: { messages: [{ role: 'user', content: 'Help with code' }] }, routing: { cost_quality_tradeoff: 5, candidates: [candidate] } };
   const routingHeaders = {};
   const result = { id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: [{ candidate_id: candidate.id }] };
-  function setup(overrides: Record<string, unknown> = {}, routing = true) {
+  function setup(overrides: Record<string, unknown> = {}, routing = true, protocol = 'irp-suggest') {
     let spend = 0n;
     const provider = makeProvider(10, 10, { name: 'alpha', services: ['alpha-route', 'image'] });
-    provider.serviceApiProtocols = routing ? { 'alpha-route': ['irp-suggest'] } : {};
+    provider.serviceApiProtocols = routing ? { 'alpha-route': [protocol as 'irp-suggest'] } : {};
     provider.serviceUnitBillingModels = { 'alpha-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] } } };
     provider.pricing = { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 }, services: { 'alpha-route': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } };
     provider.handleRequest = vi.fn(async request => ({ requestId: request.requestId, statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify(result)) }));
@@ -100,10 +100,41 @@ describe('completed-request seller payments', () => {
     expect(harness.spm.recordSpend).not.toHaveBeenCalled();
     expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
   });
+  it('refuses routing requests, unpaid, once the service or its price is no longer the one it started with', async () => {
+    const at = (priceUsd: number) => ({ 'irp-suggest': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd }] } });
+    const changes: Array<(provider: Provider) => void> = [
+      (provider) => { provider.serviceUnitBillingModels!['alpha-route'] = at(0.02); },
+      (provider) => { provider.pricing.services!['alpha-route'] = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }; },
+      (provider) => {
+        provider.services.splice(0, 1, 'replacement ');
+        provider.serviceApiProtocols!['replacement '] = ['irp-suggest'];
+        provider.serviceUnitBillingModels!['replacement '] = at(0.02);
+      },
+    ];
+    for (const change of changes) {
+      const harness = setup();
+      const headers = { 'content-type': 'application/json', 'x-antseed-provider': 'alpha' };
+      expect((await harness.send('before', { headers })).statusCode).toBe(200);
+      change(harness.provider);
+      expect((await harness.send('after', { headers })).statusCode).toBe(400);
+      expect((await harness.send('models', { method: 'GET', path: '/v1/routing/models', body: new Uint8Array() })).statusCode).toBe(404);
+      expect(vi.mocked(harness.spm.recordSpend).mock.calls.map(([, amount]) => amount)).toEqual([1000n]);
+      expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
+    }
+  });
+  it('serves a routing service in any spelling of its protocol, as it is listed', async () => {
+    const harness = setup({}, true, ' IRP-SUGGEST ');
+    expect((await harness.send('rank')).statusCode).toBe(200);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, undefined);
+  });
   it('allows at most one routing service per seller', () => {
     const routing = (name: string, service: string) => Object.assign(makeProvider(0, 0, { name, services: [service] }), { serviceApiProtocols: { [service]: ['irp-suggest'] } }) as Provider;
     expect(() => assertSingleRoutingService([routing('alpha', 'route')])).not.toThrow();
     expect(() => assertSingleRoutingService([routing('alpha', 'route'), routing('beta', 'other')])).toThrow('at most one irp-suggest routing service');
+    // Counted as buyers count it: in any spelling, and a service that is only described.
+    const spelled = Object.assign(routing('beta', 'other'), { serviceApiProtocols: { other: [' IRP-SUGGEST '] } }) as unknown as Provider;
+    const described = Object.assign(routing('beta', 'other'), { services: [] }) as Provider;
+    for (const second of [spelled, described]) expect(() => assertSingleRoutingService([routing('alpha', 'route'), second])).toThrow('at most one irp-suggest routing service');
   });
   it('does not rate limit routing model-list requests; the router limits its own list', async () => {
     const harness = setup();

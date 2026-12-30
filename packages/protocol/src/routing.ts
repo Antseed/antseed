@@ -6,7 +6,8 @@
  * its wire binding to `ROUTING_WIRES`, and a buyer client adapter in `@antseed/router-core`.
  */
 import { IRP_SUGGEST_WIRE } from './irp.js';
-import { isRoutingProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from './service-api.js';
+import { isRoutableName, isRoutableProviderName } from './peer-metadata.js';
+import { isRoutingProtocol, ROUTING_PROTOCOLS, serviceApiProtocolsOf, type RoutingProtocol } from './service-api.js';
 
 export { ROUTING_PROTOCOLS, isRoutingProtocol, type RoutingProtocol };
 
@@ -60,7 +61,43 @@ export function routingRequestOf(method: string, path: string): { protocol: Rout
 
 /** The routing protocol a service advertises, or null when it is not a routing service. */
 export function routingProtocolOf(protocols: readonly string[] | undefined): RoutingProtocol | null {
-  return protocols?.find(isRoutingProtocol) ?? null;
+  return serviceApiProtocolsOf({ protocols }, 'protocols')?.find(isRoutingProtocol) ?? null;
+}
+
+/** A routing service in a seller's listing. */
+export interface RoutingOffer<T> {
+  provider: T;
+  serviceId: string;
+  protocol: RoutingProtocol;
+  /** Whether a request can be sent for it: its provider lists it, its names are read in one way, and no other service could be meant. */
+  addressable: boolean;
+}
+
+/**
+ * Every routing service in a seller's listing, for the seller and its buyers alike. Read it from the
+ * listing as signed: merged or filtered providers can hide a second service. A provider without a
+ * proper service list counts with every service it describes, though none of those can be requested.
+ */
+export function routingOffers<T extends { provider: string; services: readonly string[]; serviceApiProtocols?: object }>(
+  providers: readonly T[] | undefined,
+): RoutingOffer<T>[] {
+  if (!Array.isArray(providers)) return [];
+  const entries = (providers as readonly T[]).filter((entry) => entry !== null && typeof entry === 'object');
+  const offers = entries.flatMap((provider) => {
+    const { services, serviceApiProtocols } = provider;
+    const listed = Array.isArray(services) && services.length > 0 && services.every((service) => typeof service === 'string');
+    const named = isRoutableProviderName(provider.provider)
+      && !entries.some((other) => other.provider !== provider.provider && String(other.provider).toLowerCase() === provider.provider.toLowerCase());
+    return (listed ? services : Object.keys(serviceApiProtocols ?? {})).flatMap((serviceId): RoutingOffer<T>[] => {
+      const protocol = routingProtocolOf(serviceApiProtocolsOf(serviceApiProtocols, serviceId));
+      return protocol ? [{ provider, serviceId, protocol, addressable: listed && named && isRoutableName(serviceId) }] : [];
+    });
+  });
+  return offers.map((offer) => ({
+    ...offer,
+    addressable: offer.addressable
+      && (!ROUTING_WIRES[offer.protocol].oneServicePerSeller || offers.filter((other) => other.protocol === offer.protocol).length === 1),
+  }));
 }
 
 type ProtocolMatrix = Record<string, { services: Record<string, readonly string[] | undefined> } | undefined> | undefined;

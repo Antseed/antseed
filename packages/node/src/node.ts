@@ -138,7 +138,7 @@ import { encodeFreeTierDelegationsHeader, type FreeTierDelegation } from "./paym
 import { Contract as EthersContract, type AbstractProvider } from "ethers";
 import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
-import { SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
+import { SellerRequestHandler, SellerRoutingOffers, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
 import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
 import {
@@ -666,6 +666,8 @@ export class AntseedNode extends EventEmitter {
   private _dht: DHTNode | null = null;
   private _connectionManager: ConnectionManager | null = null;
   private _providers: Provider[] = [];
+  /** The providers the seller offers: those registered when it started. */
+  private _offeredProviders: readonly Provider[] | null = null;
   /** stop() stopped the registered providers: what their init() opened is released, and only their host can init them again. */
   private _providersStopped = false;
   private _provers: Prover[] = [];
@@ -2197,7 +2199,7 @@ export class AntseedNode extends EventEmitter {
     return endedColonyPool(
       channel.sellerEvmAddr,
       {
-        servesColony: this._providers.some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)),
+        servesColony: (this._offeredProviders ?? this._providers).some((provider) => provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)),
         channelWorkers: this._channelStore?.getChannelWorkers(channel.sessionId).length ?? 0,
       },
       this._config.sellerContract?.sellerContract,
@@ -2493,7 +2495,9 @@ export class AntseedNode extends EventEmitter {
     debugLog(`[Node] Starting seller — DHT port=${dhtPort}, signaling port=${signalingPort}`);
     // One set for the checks, the listing and the requests. What these providers offer is read live.
     const providers = [...this._providers];
+    this._offeredProviders = providers;
     assertSingleRoutingService(providers);
+    const routingOffers = new SellerRoutingOffers(providers);
     assertSameNameUpstreamsAgree(providers);
     const announcedName = (providerName: string): string =>
       announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
@@ -2513,6 +2517,7 @@ export class AntseedNode extends EventEmitter {
         // Read live: the model health checker updates it between refreshes.
         serviceHealth: () => announcedServiceHealth(p),
         servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
+        offersRouting: (service, protocol) => routingOffers.offers(p, service, protocol),
         maxConcurrency: p.maxConcurrency,
         // A colony pool offers only the services its connected workers serve: with none it
         // leaves the snapshot, since its configured protocols alone would still read as offers.
@@ -2720,6 +2725,7 @@ export class AntseedNode extends EventEmitter {
     this._sellerHandler = new SellerRequestHandler({
       identity,
       providers,
+      routingOffers,
       provers: this._provers,
       sellerPaymentManager: this._sellerPaymentManager,
       sellerFreeUsageManager: this._sellerFreeUsageManager,

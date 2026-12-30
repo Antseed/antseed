@@ -214,17 +214,23 @@ describe('ModelRoutingClient', () => {
     const [alpha] = peer.metadata!.providers
     const kept = { ...alpha!, services: ['route'] }
     const signed = { ...alpha!, services: ['route ', 'route'], serviceApiProtocols: { 'route ': ['irp-suggest' as const], route: ['irp-suggest' as const] } }
-    for (const providers of [[signed], [{ ...signed, provider: 'beta ', services: ['route '] }, kept]]) {
+    const others = [
+      { ...signed, provider: 'beta ', services: ['route '] },
+      { ...alpha!, provider: 'beta', services: ['other'], serviceApiProtocols: { other: [' IRP-SUGGEST ' as never] } },
+      { ...alpha!, provider: 'beta', services: 'other' as never, serviceApiProtocols: { other: ['irp-suggest' as const] } },
+      { ...alpha!, provider: 'beta', services: [], serviceApiProtocols: { other: ['irp-suggest' as const] } },
+    ]
+    for (const providers of [[signed], ...others.map((other) => [other, kept])]) {
       const state = setup()
       const filtered: PeerInfo = { ...peer, announcements: [kept], metadata: { ...peer.metadata!, providers } }
       await expect(state.client.selectRoute(request(), [filtered], state.context)).rejects.toThrow('more than one irp-suggest routing service')
       await expect(state.client.listModels(target, [filtered], state.context)).rejects.toThrow('more than one irp-suggest routing service')
       expect(state.sendRequest).not.toHaveBeenCalled()
     }
-    // An entry without a list of services says nothing about how many there are.
-    const malformed = setup()
-    const oddEntry: PeerInfo = { ...peer, announcements: [kept], metadata: { ...peer.metadata!, providers: [kept, { ...kept, services: 'route' as never }] } }
-    await expect(malformed.client.selectRoute(request(), [oddEntry], malformed.context)).resolves.toBeTruthy()
+    // Service names that every object has are no routing services.
+    const named = setup()
+    const inherited: PeerInfo = { ...peer, metadata: { ...peer.metadata!, providers: [kept, { ...kept, provider: 'openai', services: ['constructor', '__proto__', 'toString'], serviceApiProtocols: {} }] } }
+    await expect(named.client.selectRoute(request(), [inherited], named.context)).resolves.toBeTruthy()
   })
 
   it('routes an Anthropic tool loop on the user prompt and reuses it for tool-result follow-ups', async () => {

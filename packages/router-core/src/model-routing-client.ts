@@ -1,6 +1,6 @@
+import * as antseedNode from '@antseed/node'
 import {
   routingProtocolOf,
-  routingWireProtocol,
   type PeerInfo,
   type RouteRecommendation,
   type RouterModelEntry,
@@ -69,10 +69,10 @@ function findRouterPeer(peers: PeerInfo[], target: RoutingServiceTarget): { peer
   if (!protocol) throw new Error('Selected service does not advertise a routing protocol')
   // Protocols whose paths name no service need the router peer to offer exactly one service of that protocol.
   // Counted in what the seller signed: it can also answer with a service discovery has left out.
-  if (routingWireProtocol(protocol).oneServicePerSeller) {
-    const sameProtocol = (peer.metadata?.providers ?? announcements).flatMap(entry => (Array.isArray(entry.services) ? entry.services : [])
-      .filter(service => routingProtocolOf(entry.serviceApiProtocols?.[service]) === protocol))
-    if (sameProtocol.length !== 1) throw new Error(`Selected peer advertises more than one ${protocol} routing service`)
+  // Read through the namespace: `router-local` installs this package beside older nodes, without this export.
+  if (!antseedNode.routingOffers(peer.metadata?.providers ?? announcements).some(offer => offer.addressable
+    && offer.provider.provider === target.provider && offer.serviceId === target.serviceId)) {
+    throw new Error(`Selected peer advertises more than one ${protocol} routing service, or does not list the one it has`)
   }
   return { peer, protocol }
 }

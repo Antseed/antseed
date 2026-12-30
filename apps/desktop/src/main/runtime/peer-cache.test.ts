@@ -84,4 +84,10 @@ test('a default price of 0 replaces an earlier price, and a missing one keeps it
   assert.deepEqual(read({ defaultInputUsdPerMillion: 0, defaultOutputUsdPerMillion: 0 }), [0, 0]);
   assert.deepEqual(read({ defaultInputUsdPerMillion: 0 }), [0, 15]);
   assert.deepEqual(read({}), [3, 15]);
+  // A value that is no price says nothing.
+  for (const none of [null, NaN, Infinity, 'free', '', {}, []]) {
+    assert.deepEqual(read({ defaultInputUsdPerMillion: none, defaultOutputUsdPerMillion: none }), [3, 15]);
+    assert.equal(parsePeerFromRaw({ peerId, defaultInputUsdPerMillion: none })!.inputUsdPerMillion, 0);
+  }
+  assert.deepEqual(read({ defaultInputUsdPerMillion: 'free', defaultOutputUsdPerMillion: 0 }), [3, 0]);
 });

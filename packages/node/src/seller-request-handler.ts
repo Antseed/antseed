@@ -79,7 +79,7 @@ import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId, serviceProtocolsOf } from './discovery/provider-id.js';
-import { isNativeVideoProtocol, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
+import { isNativeVideoProtocol, serviceApiProtocolsOf, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
@@ -98,18 +98,64 @@ import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
-import { routingProtocolForPath, routingRequestOf, routingWireProtocol, type RoutingProtocol } from '@antseed/protocol/routing';
-import { ambiguousRoutingServices, routingServices } from './discovery/provider-announcement.js';
+import { routingOffers, routingProtocolForPath, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
 
 type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTokenPricingUsdPerMillion;
+
+/** The routing services of a seller's own providers, by the rules its buyers read its listing by. */
+function sellerRoutingOffers(providers: readonly Provider[], protocol: RoutingProtocol) {
+  // Two configured names may differ in letter case when buyers see provider IDs.
+  return routingOffers(providers.map((source) => ({ source, provider: source.name.toLowerCase(), services: source.services, serviceApiProtocols: source.serviceApiProtocols })))
+    .filter((offer) => offer.protocol === protocol)
+    .map(({ provider: { source }, serviceId, addressable }) => ({ provider: source, service: serviceId, addressable }));
+}
 
 /**
  * Routing protocols whose requests do not name a service (`oneServicePerSeller`) let a seller
  * offer at most one service of that protocol; the request path then addresses it.
  */
 export function assertSingleRoutingService(providers: readonly Provider[]): void {
-  for (const [protocol, found] of ambiguousRoutingServices(providers)) {
-    throw new Error(`A seller can offer at most one ${protocol} routing service; found ${found.map(entry => `${entry.provider.name}/${entry.service}`).join(', ')}`);
+  for (const protocol of ROUTING_PROTOCOLS) {
+    const found = sellerRoutingOffers(providers, protocol);
+    if (routingWireProtocol(protocol).oneServicePerSeller && found.length > 1) {
+      throw new Error(`A seller can offer at most one ${protocol} routing service; found ${found.map(entry => `${entry.provider.name}/${entry.service}`).join(', ')}`);
+    }
+  }
+}
+
+/**
+ * The service each routing protocol's requests mean, where they name none. It is fixed when the
+ * seller starts: a buyer prices such a request by a listing it may have read earlier, and nothing in
+ * the request says which service or price that was. One that is added, replaced or repriced while the
+ * seller runs is neither announced nor served until the next start.
+ */
+export class SellerRoutingOffers {
+  private readonly _started: Map<RoutingProtocol, ReturnType<SellerRoutingOffers['_read']>>;
+
+  constructor(private readonly _providers: readonly Provider[]) {
+    this._started = new Map(ROUTING_PROTOCOLS.map((protocol) => [protocol, this._read(protocol)]));
+  }
+
+  /** The service requests of this protocol get now; undefined while they are refused. */
+  current(protocol: RoutingProtocol): { provider: Provider; service: string } | undefined {
+    const started = this._started.get(protocol);
+    const now = this._read(protocol);
+    return started && now && now.provider === started.provider && now.service === started.service && now.price === started.price ? now : undefined;
+  }
+
+  /** Whether requests for this service of a provider are answered now. */
+  offers(provider: Provider, service: string, protocol: RoutingProtocol): boolean {
+    if (!routingWireProtocol(protocol).oneServicePerSeller) return true;
+    const current = this.current(protocol);
+    return current?.provider === provider && current.service === service;
+  }
+
+  private _read(protocol: RoutingProtocol): { provider: Provider; service: string; price: string } | undefined {
+    const offer = sellerRoutingOffers(this._providers, protocol).find(({ addressable }) => addressable);
+    if (!offer) return undefined;
+    const { provider, service } = offer;
+    const price = canonicalJson([provider.pricing.services?.[service] ?? provider.pricing.defaults, provider.serviceUnitBillingModels?.[service] ?? null]);
+    return { provider, service, price };
   }
 }
 
@@ -270,6 +316,8 @@ function takeHeader(headers: Record<string, string>, name: string): string | und
 export interface SellerRequestHandlerDeps {
   identity: Identity;
   providers: Provider[];
+  /** What requests of a routing protocol get. Default: what `providers` offer when the handler is created. */
+  routingOffers?: SellerRoutingOffers;
   provers?: Prover[];
   sellerPaymentManager: SellerPaymentManager | null;
   sellerFreeUsageManager?: SellerFreeUsageManager | null;
@@ -390,8 +438,11 @@ export class SellerRequestHandler {
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
 
+  private readonly _routingOffers: SellerRoutingOffers;
+
   constructor(deps: SellerRequestHandlerDeps) {
     this._deps = deps;
+    this._routingOffers = deps.routingOffers ?? new SellerRoutingOffers(deps.providers);
     this._inFlightRequestBytes = new ByteBudget(Math.max(
       deps.maxInFlightRequestBytes ?? DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES,
       deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES,
@@ -2042,7 +2093,7 @@ export class SellerRequestHandler {
       const { contentType, body } = wire.errorResponse(statusCode, reason, detail);
       return { requestId: request.requestId, statusCode, headers: { 'content-type': contentType }, body };
     };
-    const provider = this._onlyRoutingService(protocol)?.provider;
+    const provider = this._routingOffers.current(protocol)?.provider;
     if (!provider) return failure(404, 'no-router', `This seller offers no ${protocol} routing service.`);
     setTrustedHeader(request.headers, 'x-antseed-buyer-peer-id', buyerPeerId);
     try {
@@ -2101,6 +2152,10 @@ export class SellerRequestHandler {
     const requestedService = this._extractRequestedService(request);
     if (requestedService === null) {
       return undefined;
+    }
+    const routingProtocol = routingProtocolForPath(request.path);
+    if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
+      return this._routingOffers.current(routingProtocol)?.provider;
     }
     const requestedProvider = this._extractRequestedProvider(request);
     const videoRoute = nativeVideoRoute(request);
@@ -2214,7 +2269,7 @@ export class SellerRequestHandler {
     // Routing protocols whose paths name no service address this seller's single service of that protocol.
     const routingProtocol = routingProtocolForPath(request.path);
     if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
-      return named(this._onlyRoutingService(routingProtocol)?.service);
+      return named(this._routingOffers.current(routingProtocol)?.service);
     }
     const videoRoute = nativeVideoRoute(request);
     if (videoRoute?.action === 'retrieve') return named(requestService(request));
@@ -2223,12 +2278,6 @@ export class SellerRequestHandler {
     return videoRoute && requested.service !== null && requested.service !== requestService(request)
       ? { service: null, refusal: { code: 'model_required', message: 'A video request must name its service in a "model" field.' } }
       : requested;
-  }
-
-  /** This seller's service of a routing protocol. A service added while it runs can make two: then a request could mean either, and neither is announced. */
-  private _onlyRoutingService(protocol: RoutingProtocol): { provider: Provider; service: string } | undefined {
-    const found = routingServices(this._deps.providers, protocol);
-    return found.length === 1 ? found[0] : undefined;
   }
 
   private _extractRequestedProvider(request: SerializedHttpRequest): string | null {
@@ -2272,7 +2321,7 @@ export class SellerRequestHandler {
     service: string,
     request: SerializedHttpRequest,
   ): ServiceApiProtocol {
-    const protocols = provider.serviceApiProtocols?.[service];
+    const protocols = serviceApiProtocolsOf(provider.serviceApiProtocols, service) as ServiceApiProtocol[] | undefined;
     const billingProtocols = Object.keys(provider.serviceUnitBillingModels?.[service] ?? {}) as ServiceApiProtocol[];
     const candidates = protocols ?? billingProtocols;
     const requestProtocol = detectRequestServiceApiProtocol(request);

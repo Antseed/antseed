@@ -95,6 +95,7 @@ export {
   findRoutingService,
   listRoutingServices,
   routingProtocolForPath,
+  routingOffers,
   routingProtocolOf,
   routingRequestOf,
   routingWireProtocol,

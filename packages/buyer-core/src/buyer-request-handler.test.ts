@@ -5,6 +5,7 @@ import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
+import { mergeProviderAnnouncements, type ProviderAnnouncement } from '@antseed/protocol/peer-metadata';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
@@ -1824,24 +1825,54 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
 });
 
 describe('BuyerRequestHandler ranking requests', () => {
-  const rank: SerializedHttpRequest = { requestId: 'rank', method: 'POST', path: '/v1/routing/rank', headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') };
-  const model = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.001 }] };
-  const router = (...services: string[]): BuyerPeerView => ({
+  const rank = (headers: Record<string, string> = {}): SerializedHttpRequest => ({
+    requestId: 'rank', method: 'POST', path: '/v1/routing/rank', headers: { 'content-type': 'application/json', ...headers }, body: Buffer.from('{}'),
+  });
+  const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+  const router = (provider: string, services: string[], priceUsd: number, described = services): ProviderAnnouncement => ({
+    provider, services, defaultPricing: free, maxConcurrency: 1, currentLoad: 0,
+    serviceApiProtocols: Object.fromEntries(described.map((service) => [service, ['irp-suggest' as const]])),
+    serviceUnitBillingModels: Object.fromEntries(described.map((service) => [service, { 'irp-suggest': { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd }] } }])),
+  });
+  /** A seller as a buyer keeps it: the maps merged per provider name, and the listing they come from. */
+  const seller = (...providers: ProviderAnnouncement[]): BuyerPeerView => ({
     peerId: toPeerId('5'.repeat(40)),
-    providers: ['router'],
-    providerServiceApiProtocols: { router: { services: Object.fromEntries(services.map((service) => [service, ['irp-suggest']])) } },
-    providerServiceUnitBillingModels: { router: { services: Object.fromEntries(services.map((service) => [service, { 'irp-suggest': model }])) } },
+    providers: providers.map(({ provider }) => provider),
+    ...mergeProviderAnnouncements(providers),
+    metadata: { peerId: toPeerId('5'.repeat(40)), version: 12, region: 'test', timestamp: 1, signature: '', providers },
+  });
+  const chatOnly: ProviderAnnouncement = { provider: 'openai', services: ['k3'], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, maxConcurrency: 1, currentLoad: 0 };
+
+  it('are sent to a seller with one such service, at its price', async () => {
+    const { handler, negotiator } = makeHandler([response(200, {})]);
+    await handler.sendRequest(seller(chatOnly, router('alpha', ['route'], 0.001)), rank());
+    expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'route', expect.objectContaining({
+      provider: 'alpha', service: 'route', unitModel: expect.objectContaining({ components: [{ unit: 'completed_requests', priceUsd: 0.001 }] }),
+    }), undefined);
   });
 
-  it('are sent only to a seller with one service they can mean, since they name none', async () => {
-    for (const peer of [router(), router('route', 'other')]) {
-      const { handler, sendProxyRequest } = makeHandler([response(200, {})]);
-      await expect(handler.sendRequest(peer, rank)).rejects.toThrow('exactly one service');
-      expect(sendProxyRequest).not.toHaveBeenCalled();
-    }
-    const { handler, negotiator } = makeHandler([response(200, {})]);
-    await handler.sendRequest(router('route'), rank);
-    expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'route', expect.objectContaining({ provider: 'router', service: 'route' }), undefined);
+  it('are sent under the provider that offers the service, also when another lists the same name', async () => {
+    const { handler, sendProxyRequest } = makeHandler([response(200, {})]);
+    const peer = seller({ ...chatOnly, services: ['route'] }, router('alpha', ['route'], 0.001));
+    await handler.sendRequest(peer, rank());
+    expect(sendProxyRequest.mock.calls[0]![0].headers['x-antseed-provider']).toBe('alpha');
+    await expect(handler.sendRequest(peer, rank({ 'x-antseed-provider': 'openai' }))).rejects.toThrow('exactly one service');
+  });
+
+  const alpha = router('alpha', ['route'], 0.001);
+  it.each<[string, BuyerPeerView]>([
+    ['none', seller(chatOnly)],
+    ['two of one name at two prices, which merge into one', seller(alpha, router('alpha', ['route'], 0.02))],
+    ['one it lists and one it only describes', seller(alpha, router('any', [], 0.05, ['other']))],
+    ['two, where the buyer kept one', { ...seller(alpha), metadata: seller(alpha, router('beta', ['other'], 0.02)).metadata }],
+    ['one, but its listing was not kept', { ...seller(alpha), metadata: undefined }],
+  ])('are not sent to a seller with %s, while other requests are', async (_label, peer) => {
+    const { handler, sendProxyRequest, negotiator } = makeHandler([response(200, {})]);
+    await expect(handler.sendRequest(peer, rank())).rejects.toThrow('exactly one service');
+    expect(sendProxyRequest).not.toHaveBeenCalled();
+    expect(negotiator.trackRequestBillingContext).not.toHaveBeenCalled();
+    await handler.sendRequest(peer, chatRequest());
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
   });
 });
 

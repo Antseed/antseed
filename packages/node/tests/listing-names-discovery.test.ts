@@ -92,6 +92,8 @@ describe.each([10, 12, METADATA_VERSION])('a buyer reading a v%i listing signed 
     for (const providers of [
       [upstream('router', ['route ', 'route'], irp('route ', 'route')), upstream('openai', ['model-a'])],
       [upstream('router ', ['other'], irp('other')), upstream('router', ['route'], irp('route')), upstream('openai', ['model-a'])],
+      [upstream('any', [], irp('other')), upstream('router', ['route'], irp('route')), upstream('openai', ['model-a'])],
+      [upstream('any', [], irp('other')), upstream('openai', ['model-a'])],
     ]) {
       const { peer } = (await discover(version, providers))!;
       expect(peer.metadata!.providers).toHaveLength(providers.length);

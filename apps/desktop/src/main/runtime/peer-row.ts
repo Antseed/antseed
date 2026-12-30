@@ -1,5 +1,11 @@
 import type { DashboardNetworkPeer } from './peer-cache.js';
 
+/** A price in a row, or null when it holds none. */
+function readPrice(value: unknown): number | null {
+  const price = typeof value === 'number' || (typeof value === 'string' && value.trim() !== '') ? Number(value) : NaN;
+  return Number.isFinite(price) ? price : null;
+}
+
 export function parsePeerFromRaw(pr: Record<string, unknown>): DashboardNetworkPeer | null {
   if (typeof pr.peerId !== 'string') return null;
 
@@ -53,8 +59,8 @@ export function parsePeerFromRaw(pr: Record<string, unknown>): DashboardNetworkP
     providers,
     services,
     freeServices,
-    inputUsdPerMillion: Number(pr.defaultInputUsdPerMillion) || 0,
-    outputUsdPerMillion: Number(pr.defaultOutputUsdPerMillion) || 0,
+    inputUsdPerMillion: readPrice(pr.defaultInputUsdPerMillion) ?? 0,
+    outputUsdPerMillion: readPrice(pr.defaultOutputUsdPerMillion) ?? 0,
     capacityMsgPerHour: (Number(pr.maxConcurrency) || 0) * 60,
     reputation: 100,
     onChainReputationScore: typeof pr.onChainReputationScore === 'number' && Number.isFinite(pr.onChainReputationScore)
@@ -73,12 +79,12 @@ export function parsePeerFromRaw(pr: Record<string, unknown>): DashboardNetworkP
 /**
  * Fill in the catalog fields a row of the buyer's peer list leaves out with what was read before. An
  * empty list, or no prices, says the buyer can use nothing of this peer now, so it is taken as it is,
- * and so is a default price of 0.
+ * and so is a default price of 0. A price that is no number says nothing.
  */
 export function carryForwardCatalog(peer: DashboardNetworkPeer, raw: Record<string, unknown>, existing: DashboardNetworkPeer): void {
   if (raw.providers === undefined) peer.providers = existing.providers;
   if (raw.services === undefined) peer.services = existing.services;
   if (raw.providerPricing === undefined) peer.freeServices = existing.freeServices;
-  if (raw.defaultInputUsdPerMillion === undefined) peer.inputUsdPerMillion = existing.inputUsdPerMillion;
-  if (raw.defaultOutputUsdPerMillion === undefined) peer.outputUsdPerMillion = existing.outputUsdPerMillion;
+  if (readPrice(raw.defaultInputUsdPerMillion) === null) peer.inputUsdPerMillion = existing.inputUsdPerMillion;
+  if (readPrice(raw.defaultOutputUsdPerMillion) === null) peer.outputUsdPerMillion = existing.outputUsdPerMillion;
 }

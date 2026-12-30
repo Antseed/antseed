@@ -28,7 +28,7 @@ import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
-import { findRoutingService, routingProtocolForPath, routingRequestOf, routingWireProtocol } from '@antseed/protocol/routing';
+import { routingOffers, routingProtocolForPath, routingRequestOf, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -340,8 +340,8 @@ export class BuyerRequestHandler {
     // the seller's per-request gate so both sides classify the request the same way.
     if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
     // The seller would pick the service, and its price.
-    if (!requestedService && routingRequestOf(req.method, req.path)?.action === 'rank') {
-      throw new Error('A ranking request requires a seller that offers exactly one service of its routing protocol');
+    if (!billingRoute && routingRequestOf(req.method, req.path)?.action === 'rank') {
+      throw new Error('A ranking request requires a seller whose signed listing offers exactly one service of its routing protocol');
     }
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
     const isFreeByPrice = freeByPrice;
@@ -1204,14 +1204,25 @@ export class BuyerRequestHandler {
 }
 
 /**
+ * What a request on a routing protocol whose paths name no service buys: the seller's one service of
+ * that protocol, or null when there is no such service. Read from the listing the seller signed: the
+ * maps merged from it, or saved without it, can hide a second service at another price. Undefined for
+ * any other request.
+ */
+function routingOfferFor(peer: BuyerPeerView, request: SerializedHttpRequest): { provider: string; service: string } | null | undefined {
+  const protocol = routingProtocolForPath(request.path);
+  if (!protocol || !routingWireProtocol(protocol).oneServicePerSeller) return undefined;
+  const offer = routingOffers(peer.metadata?.providers).find((entry) => entry.protocol === protocol && entry.addressable);
+  return offer ? { provider: offer.provider.provider, service: offer.serviceId } : null;
+}
+
+/**
  * The requested service: on a routing protocol whose paths name no service, the peer's single
  * service of that protocol; else `service`/`model` from a JSON or multipart body.
  */
 function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
-  const routingProtocol = routingProtocolForPath(request.path);
-  if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
-    return findRoutingService(peer.providerServiceApiProtocols, routingProtocol)?.serviceId;
-  }
+  const routingOffer = routingOfferFor(peer, request);
+  if (routingOffer !== undefined) return routingOffer?.service;
   if (nativeVideoRoute(request)) return requestService(request);
   const parsed = extractRequestBodyFields(request.headers, request.body);
   const service = parsed?.service ?? parsed?.model;
@@ -1264,6 +1275,11 @@ function selectProviderForService(
   const named = requestedProvider
     ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
     : undefined;
+  const routingOffer = routingOfferFor(peer, request);
+  if (routingOffer !== undefined) {
+    const offering = routingOffer && providers.includes(routingOffer.provider) && providerOffersService(peer, routingOffer.provider, service);
+    return offering && (named === undefined || named === routingOffer.provider) ? routingOffer.provider : null;
+  }
   if (named) {
     return providerOffersService(peer, named, service) ? named : null;
   }

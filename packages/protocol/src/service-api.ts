@@ -50,6 +50,17 @@ export function isAudioSpeechProtocol(value: unknown): value is AudioSpeechProto
   return AUDIO_SPEECH_PROTOCOLS.includes(value as AudioSpeechProtocol);
 }
 
+/**
+ * The protocols a seller gives for a service, in Antseed's spelling. Undefined when its map holds no
+ * list for it: a listing arrives as JSON, and a service can be named "constructor".
+ */
+export function serviceApiProtocolsOf(map: unknown, service: string): string[] | undefined {
+  if (map === null || typeof map !== 'object' || !Object.hasOwn(map, service)) return undefined;
+  const protocols: unknown = (map as Record<string, unknown>)[service];
+  if (!Array.isArray(protocols)) return undefined;
+  return protocols.filter((protocol): protocol is string => typeof protocol === 'string').map((protocol) => protocol.trim().toLowerCase());
+}
+
 const SERVICE_API_PROTOCOL_SET = new Set<string>(WELL_KNOWN_SERVICE_API_PROTOCOLS);
 
 export function isKnownServiceApiProtocol(value: string): value is ServiceApiProtocol {

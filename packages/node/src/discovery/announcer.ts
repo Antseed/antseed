@@ -5,9 +5,10 @@ import { capabilityTopic, sellerTopics, topicToInfoHash } from "./dht-node.js";
 import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
+import { routingOffers, type RoutingProtocol } from "@antseed/protocol/routing";
 import { METADATA_VERSION } from "./peer-metadata.js";
 import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
-import { ambiguousRoutingServices, describeProvider, keepServices } from "./provider-announcement.js";
+import { describeProvider, keepServices } from "./provider-announcement.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -62,6 +63,8 @@ export interface AnnouncerConfig {
     maxConcurrency: number;
     /** Runtime availability predicate. Unavailable providers are omitted. */
     isAvailable?: () => boolean;
+    /** Whether the seller answers requests for this routing service now. Absent: as its listing says. */
+    offersRouting?: (service: string, protocol: RoutingProtocol) => boolean;
     /** Per-instance pricing. Takes precedence over the shared pricing Map. */
     pricing?: ProviderPricingMatrixEntry;
   }>;
@@ -338,19 +341,17 @@ export class PeerAnnouncer {
     const seq = ++this._snapshotSeq;
     // What a provider offers can change while it runs: a bad name costs that service its place, not every provider the refresh.
     const dropped = new Set<string>();
-    const described = this.config.providers
-      .filter((provider) => provider.isAvailable?.() !== false)
-      .map((p) => describeProvider(p, p.pricing ?? this.config.pricing.get(p.provider), this.loadMap.get(p.provider) ?? 0));
-    // Requests for these are refused too (`SellerRequestHandler`), until one is left.
-    const ambiguous = ambiguousRoutingServices(described);
-    for (const [protocol, found] of ambiguous) {
-      dropped.add(`A seller can offer at most one ${protocol} routing service, and this one has ${found.length}`);
+    const available = this.config.providers.filter((provider) => provider.isAvailable?.() !== false);
+    const described = available.map((p) => describeProvider(p, p.pricing ?? this.config.pricing.get(p.provider), this.loadMap.get(p.provider) ?? 0));
+    const refused = routingOffers(described).filter(({ provider, serviceId, protocol, addressable }) =>
+      !addressable || available[described.indexOf(provider)]!.offersRouting?.(serviceId, protocol) === false);
+    for (const { protocol } of refused) {
+      dropped.add(`${protocol} requests are refused: a seller can offer one such service, which it lists when it starts and keeps at the same price until it restarts`);
     }
-    const unaddressable = [...ambiguous.values()].flat();
     const providers: ProviderAnnouncement[] = described.flatMap((announcement) => keepServices(announcement, (service) => {
       const problem = announcedNameProblem("Service", service);
       if (problem) dropped.add(`${announcement.provider}: ${problem}`);
-      return !problem && !unaddressable.some((entry) => entry.provider === announcement && entry.service === service);
+      return !problem && !refused.some((offer) => offer.provider === announcement && offer.serviceId === service);
     }) ?? []);
 
     const droppedNames = [...dropped].join("; ");

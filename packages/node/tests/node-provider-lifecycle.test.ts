@@ -286,7 +286,16 @@ describe('seller providers', () => {
       expect([ask('new-model'), ask('late-model')]).toEqual(['honest', undefined]);
     });
 
-    it('neither announces nor serves a routing protocol while it has two services of it, and keeps the rest', async () => {
+    it('classifies ended channels by the providers it started with', async () => {
+      const contract = `0x${'44'.repeat(20)}`;
+      const node = await startSeller([provider('openai')]);
+      const internals = node as unknown as { _config: { sellerContract?: { sellerContract: string } }; _endedColonyPool(channel: { sessionId: string }): string | null };
+      internals._config.sellerContract = { sellerContract: contract };
+      node.registerProvider(provider('colony-pool', { peerCapabilities: [WORKER_E2E_CAPABILITY] }));
+      expect(internals._endedColonyPool({ sessionId: `0x${'aa'.repeat(32)}` })).toBeNull();
+    });
+
+    it('neither announces nor serves a routing protocol once its one service of it changes, and keeps the rest', async () => {
       const services = ['route'];
       const router = provider('router', { services, serviceApiProtocols: { route: ['irp-suggest'], 'route ': ['irp-suggest'], other: ['irp-suggest'] } });
       const node = await startSeller([router, provider('openai', { services: ['model-a'] })]);
@@ -304,8 +313,12 @@ describe('seller providers', () => {
       // The bad name comes first, where a request would have found it.
       expect(await read('route ', 'route')).toEqual([['openai'], undefined]);
       expect(await read('route', 'other')).toEqual([['openai'], undefined]);
-      expect(dropped.mock.calls[0]![0].message).toMatch(/A seller can offer at most one irp-suggest routing service, and this one has 2/);
-      expect(await read('other')).toEqual([['router', 'openai'], 'router']);
+      // Requests name no service, so one priced by the earlier listing would reach the replacement.
+      expect(await read('other')).toEqual([['openai'], undefined]);
+      expect(dropped.mock.calls[0]![0].message).toMatch(/irp-suggest requests are refused: a seller can offer one such service/);
+      expect(await read('route')).toEqual([['router', 'openai'], 'router']);
+      router.pricing.services = { route: { inputUsdPerMillion: 9, outputUsdPerMillion: 9 } };
+      expect(await read('route')).toEqual([['openai'], undefined]);
     });
 
     it('signs the price it charges for a service a provider adds while it runs', async () => {
