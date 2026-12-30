@@ -349,7 +349,7 @@ export function isSseContentType(contentType: string | undefined): boolean {
  * end event: a finish reason on each of a chat stream's choices, a chat
  * stream's `[DONE]`, Anthropic's stop reason or `message_stop`, or the
  * Responses API's last event, with no more of the answer after it; also one
- * with nothing but comments and lines that carry no data, or with some of the
+ * with nothing but blank lines, comments and lines that carry no data, or with some of the
  * answer in an event clients cannot read), `empty` (ended with
  * no text, refusal or tool call, and not cut at the output cap), `no_events`
  * (no complete event with a JSON payload at all) or `answered`. A stream in a
@@ -508,7 +508,7 @@ export class SseStreamTracker {
   private sawLastFrame = false
   /** A complete event was too large to read, and its name does not say what it was. */
   private unread = false
-  /** It had a comment or a field that brings no data (`event`, `id`, `retry`, an empty `data`). */
+  /** It had a blank line, a comment or a field that brings no data (`event`, `id`, `retry`, an empty `data`). */
   private sawMetadata = false
   /** It had any other line. */
   private sawOther = false
@@ -522,6 +522,8 @@ export class SseStreamTracker {
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
   private lineState: 'start' | 'event' | 'data' | 'ignore' = 'start'
+  /** The current line has nothing but whitespace so far. */
+  private blankLine = true
   private fieldName = ''
   private expectOptionalSpace = false
   // The event being read.
@@ -655,6 +657,7 @@ export class SseStreamTracker {
   /** `text[start, end)`: part of the current line, with no line break in it. */
   private lineText(text: string, start: number, end: number): void {
     let i = start
+    for (let at = start; this.blankLine && at < end; at += 1) this.blankLine = isAsciiWhitespace(text.charCodeAt(at))
     while (i < end) {
       if (this.lineState === 'ignore') return
       if (this.lineState === 'start') {
@@ -724,23 +727,27 @@ export class SseStreamTracker {
   }
 
   private endLine(): void {
-    if (this.lineState === 'start' && this.fieldName === '') this.dispatch()
+    if (this.lineState === 'start' && this.fieldName === '') {
+      this.sawMetadata = true
+      this.dispatch()
+    }
     else if (this.lineState === 'event' && isStreamErrorType(this.eventName.trim())) this.hasError = true
     else if (this.lineState === 'data') this.finishCurrentDataLine(true)
     this.noteField()
     this.lineState = 'start'
+    this.blankLine = true
     this.fieldName = ''
     this.expectOptionalSpace = false
   }
 
-  /** Notes the current line's field: `data` with nothing in it, or a name cut at the end of the stream, brings nothing either. */
+  /** Notes the current line's field: whitespace alone, `data` with nothing in it, or a name cut at the end of the stream, brings nothing either. */
   private noteField(): void {
     const name = this.fieldName
     if (name === '') return
     const noData = this.data.text === '' && !this.data.overflowed
-    const bringsNothing = this.lineState === 'start'
+    const bringsNothing = this.blankLine || (this.lineState === 'start'
       ? SSE_FIELDS.some((field) => field.startsWith(name))
-      : name === 'data' ? noData : SSE_FIELDS.includes(name)
+      : name === 'data' ? noData : SSE_FIELDS.includes(name))
     if (bringsNothing) this.sawMetadata = true
     else this.sawOther = true
   }
@@ -956,7 +963,7 @@ export class SseStreamTracker {
 }
 
 /** Whether clients take an error event for one: an `error` with nothing in it is no error to many of them. */
-export function tellsError(event: Json): boolean {
+function tellsError(event: Json): boolean {
   const error = event['error']
   return isStreamErrorType(event['type']) || (error !== null && typeof error === 'object' ? Object.keys(error).length > 0 : Boolean(error))
 }

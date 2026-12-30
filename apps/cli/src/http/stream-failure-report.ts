@@ -1,46 +1,65 @@
 import type * as http from 'node:http'
-import { parseSseBlock, SseBlockScanner, type ServiceApiProtocol } from '@antseed/api-adapter'
+import { Transform } from 'node:stream'
+import type { ServiceApiProtocol } from '@antseed/api-adapter'
 import { isSseContentType } from '../proxy/response-quality.js'
-import { clientReadsFailure, MAX_HELD_CHARS } from '../proxy/stream-end-hold.js'
-import { addStreamErrorTrailer, streamErrorEvent, type StreamError } from './stream-interruption.js'
+import { StreamEndHold } from '../proxy/stream-end-hold.js'
+import { addStreamErrorTrailer, type StreamError } from './stream-interruption.js'
 
 /**
- * Tells the client of `res`, which passes on the buyer proxy's reply, that the reply failed: with the stream error
- * trailer, or, where `res` cannot carry one (HTTP/1.0), with an error event of its `protocol`. Made once the headers
- * of `res` are sent.
+ * Passes the buyer proxy's reply on to the client of `res`, and tells it when the reply failed: with the stream error
+ * trailer, or, where `res` cannot carry one (HTTP/1.0), with an error event of its `protocol`. Clients read nothing
+ * after a stream's end, so that one is then held back until the reply has ended. A reply whose length its `headers`
+ * give passes on as it is. Made once the headers of `res` are sent.
  */
 export class StreamFailureReport {
-  /** Reads what the client gets, to tell it of one failure only; null when no error event is ever sent. */
-  private scanner: SseBlockScanner | null = null
-  private readonly decoder = new TextDecoder()
-  /** An event the client got already told it. */
-  private told = false
+  private readonly hold: StreamEndHold | null
 
   constructor(
     private readonly res: http.ServerResponse,
-    contentType: http.OutgoingHttpHeader | undefined,
-    private readonly protocol: ServiceApiProtocol | null,
+    headers: http.OutgoingHttpHeaders,
+    protocol: ServiceApiProtocol | null,
   ) {
-    if (!res.chunkedEncoding && protocol !== null && isSseContentType(String(contentType ?? ''))) this.scanner = new SseBlockScanner()
+    const answers = res.statusCode >= 200 && res.statusCode < 300
+    // The client did not ask for the hold: events that no SDK reads stay as they are.
+    const plain = !res.chunkedEncoding && headers['content-length'] === undefined
+    this.hold = plain && answers && protocol !== null && isSseContentType(String(headers['content-type'] ?? ''))
+      ? new StreamEndHold(protocol, undefined, false)
+      : null
   }
 
-  /** `chunk` of the reply goes to the client. */
-  passed(chunk: Uint8Array): void {
-    if (!this.scanner || !this.protocol || this.told) return
-    for (const block of this.scanner.push(this.decoder.decode(chunk, { stream: true }))) {
-      const event = parseSseBlock(block)
-      if (event && clientReadsFailure(this.protocol, event)) this.told = true
-    }
-    // No error event is that long.
-    if (this.scanner.pendingLength > MAX_HELD_CHARS) this.scanner = new SseBlockScanner()
+  /** What of `chunk` goes to the client now. */
+  pass(chunk: Buffer): Buffer {
+    return this.hold ? Buffer.from(this.hold.push(chunk)) : chunk
   }
 
-  /** Tells it, before the end of `res`. False when nothing can: the caller then has to break the reply off. */
-  send(error: StreamError): boolean {
-    if (addStreamErrorTrailer(this.res, error) || this.told) return true
-    if (!this.scanner) return false
-    // The blank line closes an event that was cut, so this one is read as its own.
-    this.res.write(`\n\n${streamErrorEvent(this.protocol, error)}`)
+  /** Ends `res`, of a reply that failed with `error`. False when nothing can tell the client: the caller then has to break the reply off. */
+  end(error: StreamError | null): boolean {
+    if (this.hold) this.res.end(this.lastOf(this.hold, error))
+    else if (error && !addStreamErrorTrailer(this.res, error)) return false
+    else this.res.end()
     return true
+  }
+
+  /** Passes all of `reply` on. `failure`, asked once it has ended, says how it failed; `breakOff` is called when nothing can tell the client. */
+  pipe(reply: http.IncomingMessage, failure: () => StreamError | null, breakOff: () => void): void {
+    const { hold, res } = this
+    let error: StreamError | null = null
+    // Listens before the pipe does, which ends `res`.
+    reply.once('end', () => {
+      error = failure()
+      if (error && !hold && !addStreamErrorTrailer(res, error)) breakOff()
+    })
+    if (!hold) {
+      reply.pipe(res)
+      return
+    }
+    reply.pipe(new Transform({
+      transform: (chunk: Buffer, _encoding, done) => done(null, this.pass(chunk)),
+      flush: (done) => done(null, this.lastOf(hold, error)),
+    })).pipe(res)
+  }
+
+  private lastOf(hold: StreamEndHold, error: StreamError | null): Buffer {
+    return Buffer.from(error ? hold.failAtEnd(error) : hold.release())
   }
 }

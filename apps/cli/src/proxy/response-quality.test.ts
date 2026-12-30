@@ -123,7 +123,16 @@ test('what a client got from a stream: a whole answer, an empty one, no events, 
   // What it does not read counts as an answer: another format, a cut at the output cap.
   assert.equal(streamAnswerState(SSE_TYPE, sse({ unknown: 'shape' })), 'answered')
   assert.equal(streamAnswerState(JSON_TYPE, json({ choices: [{ message: { content: '' } }] })), 'answered')
-  assert.equal(streamAnswerState(SSE_TYPE, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)), 'no_events', 'a body longer than 4 MiB is read too: this one has no event')
+  assert.equal(streamAnswerState(SSE_TYPE, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)), 'unfinished', 'a body longer than 4 MiB is read too: this one has nothing but spaces')
+  // Whitespace is no answer in another format.
+  for (const blank of ['\n\n', '  \t\n\n', ': ping\n\n \n', '\r\n', ' ', `${' '.repeat(100)}\n\n`]) {
+    for (const size of [undefined, 1]) {
+      assert.equal(summarize(blank, size).streamState, 'unfinished', JSON.stringify(blank))
+      assert.equal(summarize(blank, size).ending, 'cut_off', JSON.stringify(blank))
+      assert.equal(summarize(`${blank}plain text\n\n`, size).streamState, 'no_events', JSON.stringify(blank))
+      assert.equal(summarize(`${' '.repeat(100)}x\n${blank}`, size).streamState, 'no_events', JSON.stringify(blank))
+    }
+  }
   assert.equal(streamAnswerState(SSE_TYPE, sse(chat({ content: '' }, 'length'))), 'answered')
 })
 

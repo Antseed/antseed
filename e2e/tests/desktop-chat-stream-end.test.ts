@@ -1,11 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AssistantMessage } from '@mariozechner/pi-ai';
 import { AuthStorage, createAgentSession, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 import { AntseedRequestError, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest } from '@antseed/node';
+import { HttpRelay } from '@antseed/provider-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GatewayAccounting } from '../../apps/cli/src/gateway/accounting.js';
 import { GatewayServer } from '../../apps/cli/src/gateway/server.js';
@@ -51,6 +52,51 @@ describe('Desktop chat: how a streamed answer ended', () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   });
 
+  /** What a seller's relay makes of an upstream that sends `frames` and then fails with `reason`. */
+  async function relayed(frames: string, reason: string, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks): Promise<void> {
+    const relay = new HttpRelay({ baseUrl: 'http://127.0.0.1:9', authHeaderName: 'authorization', authHeaderValue: 'x', maxConcurrency: 1, allowedServices: [] } as never, {
+      onResponse: (response) => callbacks.onResponseStart?.(response, { streaming: true }),
+      onResponseChunk: (part) => callbacks.onResponseChunk?.(part),
+    });
+    const response = new Response(new ReadableStream({
+      start: (controller) => controller.enqueue(Buffer.from(frames)),
+      pull: (controller) => controller.error(new Error(reason)),
+    }, { highWaterMark: 0 }), { headers: { 'content-type': 'text/event-stream' } });
+    const nothing = () => {};
+    await (relay as any)._deliver(request, {
+      response, headers: {}, url: 'http://127.0.0.1:9', signal: new AbortController().signal, refreshTimeout: nothing, pauseTimeout: nothing, dispose: nothing,
+    });
+  }
+
+  /** Passes requests on to `port` over HTTP/1.0, as reverse proxies do unless told otherwise. */
+  async function reverseProxy(port: number): Promise<number> {
+    const server = createServer((req, res) => {
+      const parts: Buffer[] = [];
+      req.on('data', (part: Buffer) => parts.push(part));
+      req.on('end', () => {
+        const body = Buffer.concat(parts);
+        const upstream = connect(port, '127.0.0.1', () => {
+          upstream.write(`${req.method} ${req.url} HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: ${req.headers.authorization}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${body.length}\r\n\r\n`);
+          upstream.write(body);
+        });
+        let head = Buffer.alloc(0);
+        upstream.on('data', (data: Buffer) => {
+          if (res.headersSent) return void res.write(data);
+          head = Buffer.concat([head, data]);
+          const end = head.indexOf('\r\n\r\n');
+          if (end === -1) return;
+          res.writeHead(Number(head.toString().split(' ')[1]), { 'content-type': 'text/event-stream' });
+          res.write(head.subarray(end + 4));
+        });
+        upstream.on('end', () => res.end());
+        upstream.on('error', () => res.destroy());
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+    return (server.address() as AddressInfo).port;
+  }
+
   /** One message in a desktop chat whose seller sends `frames` first, then closes, or `fails` as the buyer sees it. Any later request gets a whole answer. */
   async function chat(protocol: Protocol, frames: string, fails?: () => Error, options: {
     /** The seller's protocol, when the buyer translates. */
@@ -58,8 +104,12 @@ describe('Desktop chat: how a streamed answer ended', () => {
     contentType?: string;
     /** How long the seller is silent after `frames`. */
     silentMs?: number;
+    /** Why the seller's relay lost its upstream after `frames`. */
+    relayFails?: string;
+    /** The chat reaches the gateway through a reverse proxy that speaks HTTP/1.0 and does not pass on the buyer's own headers. */
+    http10?: boolean;
   } = {}) {
-    const { seller = protocol, contentType = 'text/event-stream', silentMs = 0 } = options;
+    const { seller = protocol, contentType = 'text/event-stream', silentMs = 0, relayFails, http10 = false } = options;
     let sellerCalls = 0;
     const dir = mkdtempSync(join(tmpdir(), 'antseed-desktop-chat-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -76,6 +126,10 @@ describe('Desktop chat: how a streamed answer ended', () => {
           const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': contentType }, body: new Uint8Array() };
           sellerCalls += 1;
           const first = sellerCalls === 1;
+          if (first && relayFails !== undefined) {
+            await relayed(frames, relayFails, sent, callbacks);
+            return { ...head, body: Buffer.from(frames) };
+          }
           const body = Buffer.from(first ? frames : ANSWERS[seller].text + ANSWERS[seller].end);
           callbacks.onResponseStart?.(head, { streaming: true });
           callbacks.onResponseChunk?.({ requestId: sent.requestId, data: body, done: false });
@@ -107,8 +161,9 @@ describe('Desktop chat: how a streamed answer ended', () => {
       refreshSpendFeed: async () => {},
       streamResume,
     });
-    const port = await gateway.start();
+    const gatewayPort = await gateway.start();
     cleanups.push(() => gateway.stop());
+    const port = http10 ? await reverseProxy(gatewayPort) : gatewayPort;
     const { secret } = store.createKey({
       label: 'k', expiresAt: null,
       limits: { total: null, daily: null, weekly: null, monthly: null },
@@ -167,14 +222,55 @@ describe('Desktop chat: how a streamed answer ended', () => {
   }
 
   for (const protocol of Object.keys(ANSWERS) as Protocol[]) {
-    it(`${protocol}: a stream with no bytes: one request, and an error`, async () => {
-      const { reply, sellerCalls, reachedEnd } = await chat(protocol, '');
+    const { text, end } = ANSWERS[protocol];
+    const last = text.trimEnd().split('\n\n').at(-1)!;
+    for (const [label, frames, options] of [
+      ['no bytes', '', {}],
+      ['only blank lines', '\n\n', {}],
+      ['only whitespace', '  \t\n\n', {}],
+      ['only a comment and whitespace', ': ping\n\n \n', {}],
+      ['half, an event cut in its text, and a lost upstream', text + last.slice(0, last.indexOf('an answer') + 4), { relayFails: 'terminated' }],
+      ['half, an event cut in a name, and a lost upstream', `${text}data: {"cut`, { relayFails: 'terminated' }],
+      ['half, and an upstream that timed out', text, { relayFails: 'Upstream request timed out after 120000ms' }],
+      ['half, and an error with nothing in it', `${text}${protocol === 'anthropic-messages' ? 'event: error\n' : ''}data: {"error":{}}\n\n`, {}],
+      ['half, and an error that only has its type', `${text}event: error\ndata: {"type":"error"}\n\n`, {}],
+    ] as Array<[string, string, Parameters<typeof chat>[3]]>) {
+      it(`${protocol}: ${label}: one request, and an error`, async () => {
+        const { reply, sellerCalls, reachedEnd } = await chat(protocol, frames, undefined, options);
+        expect(sellerCalls).toBe(1);
+        expect(reply.stopReason).toBe('error');
+        expect(reply.errorMessage).toContain('The seller did not finish the answer');
+        expect(reachedEnd).toBe(false);
+      });
+    }
+
+    it(`${protocol}, over HTTP/1.0: whole, and refused by the buyer after its end: one request, and an error`, async () => {
+      const refused = () => new AntseedRequestError('failed verification', 'peer-protocol-violation', 'peer');
+      const { reply, sellerCalls } = await chat(protocol, text + end, refused, { http10: true });
       expect(sellerCalls).toBe(1);
       expect(reply.stopReason).toBe('error');
-      expect(reply.errorMessage).toContain('The seller did not finish the answer');
-      expect(reachedEnd).toBe(false);
+      expect(reply.errorMessage).toContain('failed verification');
+      const whole = await chat(protocol, text + end, undefined, { http10: true });
+      expect(whole.reply.stopReason).toBe('stop');
     });
+
+    for (const seller of (Object.keys(ANSWERS) as Protocol[]).filter((other) => other !== protocol)) {
+      it(`${protocol}, translated from ${seller}: half, and an upstream that timed out: one request, and an error`, async () => {
+        const { reply, sellerCalls, reachedEnd } = await chat(protocol, ANSWERS[seller].text, undefined, { seller, relayFails: 'Upstream request timed out after 120000ms' });
+        expect(sellerCalls).toBe(1);
+        expect(reply.stopReason).toBe('error');
+        expect(reply.errorMessage).toContain('The seller did not finish the answer');
+        expect(reachedEnd).toBe(false);
+      });
+    }
   }
+
+  it('anthropic-messages: an error whose name has a space after it: one request, and an error', async () => {
+    const { reply, sellerCalls } = await chat('anthropic-messages', `${ANSWERS['anthropic-messages'].text}event: error \ndata: {"type":"error","error":{"message":"refused"}}\n\n`);
+    expect(sellerCalls).toBe(1);
+    expect(reply.stopReason).toBe('error');
+    expect(reply.errorMessage).toContain('The seller did not finish the answer');
+  });
 
   for (const seller of ['openai-chat-completions', 'anthropic-messages'] as const) {
     for (const [label, fails] of [['a normal close', undefined], ['the idle timeout', timedOut], ['a lost connection', lost]] as const) {

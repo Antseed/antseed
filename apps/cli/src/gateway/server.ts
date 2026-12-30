@@ -1206,15 +1206,8 @@ export class GatewayServer {
             })
             return
           }
-          const report = new StreamFailureReport(res, responseHeaders['content-type'], protocol)
-          // Both listen before the pipe does, which ends `res`.
-          upstreamRes.on('data', (chunk: Buffer) => report.passed(chunk))
-          upstreamRes.once('end', () => {
-            if (upstreamInterrupted) return
-            const streamError = finishCompleteStream()
-            if (streamError && !report.send(streamError)) abortReply(res)
-          })
-          upstreamRes.pipe(res)
+          const report = new StreamFailureReport(res, responseHeaders, protocol)
+          report.pipe(upstreamRes, () => (upstreamInterrupted ? null : finishCompleteStream()), () => abortReply(res))
         })
 
         upstream.on('error', (error) => {

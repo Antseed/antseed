@@ -599,9 +599,24 @@ test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CRLF blank
 test('ResponsesSseNormalizer: flushes an unfinished passthrough block identically for LF and CRLF', () => {
   for (const eol of ['\n', '\r\n']) {
     const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
-    const out = normalizer.feed(Buffer.from(`: keep-alive${eol}`), true).map((chunk) => chunk.toString('utf8')).join('')
-    assert.equal(out, ': keep-alive\n\n', `eol=${JSON.stringify(eol)}`)
+    const event = 'data: {"note":1}\n\n'
+    const out = normalizer.feed(Buffer.from(`${event}: keep-alive${eol}`), true).map((chunk) => chunk.toString('utf8')).join('')
+    assert.equal(out, `${event}: keep-alive\n\n`, `eol=${JSON.stringify(eol)}`)
   }
+})
+
+test('ResponsesSseNormalizer: a reply with nothing but whitespace and comments failed', () => {
+  for (const reply of ['', '\n\n', '  \t\n\n', ': ping\n\n \n', ': ping\n']) {
+    for (const size of [1, 1_000]) {
+      const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse' })
+      let out = ''
+      for (let at = 0; at < reply.length; at += size) out += normalizer.feed(Buffer.from(reply.slice(at, at + size)), false).join('')
+      out += normalizer.feed(Buffer.alloc(0), true).join('')
+      assert.equal(out.split('event: error\ndata: {"type":"error","code":"upstream_stream_interrupted"').length - 1, 1, JSON.stringify(reply))
+    }
+  }
+  // Another format is not judged.
+  assert.equal(new ResponsesSseNormalizer({ kind: 'responses-sse' }).feed(Buffer.from('plain text\n\n'), true).join(''), 'plain text\n\n')
 })
 
 test('ResponsesSseNormalizer: trims padded event names before matching and re-emitting', () => {
@@ -1534,7 +1549,7 @@ test('Proxy: passes on the trailer that says a stream failed, and no other', { t
   const buyer = await startFakeBuyerProxy((_req, res) => {
     res.writeHead(200, { connection: 'close', ...head })
     res.write(frames)
-    res.addTrailers(trailers)
+    if (res.chunkedEncoding) res.addTrailers(trailers)
     res.end()
     return true
   })
@@ -1548,6 +1563,7 @@ test('Proxy: passes on the trailer that says a stream failed, and no other', { t
       ['a stream that failed', chat, { ...sse, ...ours }, failure, STREAM_ERROR_TRAILER_HEADER, failure],
       ['a stream that finished', chat, { ...sse, ...ours }, {}, STREAM_ERROR_TRAILER_HEADER, {}],
       ['a failed reply to a Responses route that is no event stream', workflow, { 'content-type': 'application/json', ...ours }, failure, STREAM_ERROR_TRAILER_HEADER, failure],
+      ['a stream of a given length, passed on byte for byte', chat, { ...sse, 'content-length': String(Buffer.byteLength(partial)) }, {}, undefined, {}],
       ['another trailer beside it', chat, { ...sse, trailer: `X-Example-Note, ${STREAM_ERROR_TRAILER_HEADER}` }, { ...failure, 'x-example-note': 'not for clients' }, STREAM_ERROR_TRAILER_HEADER, failure],
       ['only another trailer', chat, { ...sse, trailer: 'x-example-note' }, { 'x-example-note': 'not for clients' }, undefined, {}],
     ] as const) {
@@ -1566,15 +1582,19 @@ test('Proxy: passes on the trailer that says a stream failed, and no other', { t
     const told = 'data: {"error":{"message":"upstream refused"}}\n\n'
     const own = 'data: {"error":{"message":"The seller did not finish","type":"upstream_stream_interrupted"}}\n\n'
     for (const [label, request, headers, sent, body, end] of [
-      ['a stream that failed', chat, sse, failure, partial, `${partial}\n\n${own}`],
-      ['a Messages stream that failed', messages, sse, failure, partial, `${partial}\n\nevent: error\ndata: {"type":"error","error":{"type":"api_error","message":"The seller did not finish"}}\n\n`],
-      ['an event that was cut', chat, sse, failure, 'data: {"cut', `data: {"cut\n\n${own}`],
+      ['a stream that failed', chat, sse, failure, partial, partial + own],
+      ['a stream that failed after its end', chat, sse, failure, `${partial}data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n`, partial + own],
+      ['a stream that finished with its end', chat, sse, {}, `${partial}data: [DONE]\n\n`, `${partial}data: [DONE]\n\n`],
+      ['a Messages stream that failed', messages, sse, failure, partial, `${partial}event: error\ndata: {"type":"error","error":{"type":"api_error","message":"The seller did not finish"}}\n\n`],
+      ['an event that was cut', chat, sse, failure, 'data: {"cut', `\r\n\r\n${own}`],
+      ['an error that lacks its blank line', chat, sse, failure, partial + told.trimEnd(), partial + told],
       ['a stream that says it failed', chat, sse, failure, partial + told, partial + told],
-      ['a stream that says so in plain text', chat, sse, failure, `${partial}event: error\ndata: terminated\n\n`, `event: error\ndata: terminated\n\n\n\n${own}`],
+      ['a stream that says so in plain text', chat, sse, failure, `${partial}event: error\ndata: terminated\n\n`, `${partial}data: {"error":{"message":"The seller did not finish the answer","type":"upstream_stream_interrupted"}}\n\n`],
       ['a stream that finished', chat, sse, {}, partial, partial],
+      ['a stream of a given length, passed on byte for byte', chat, { ...sse, 'content-length': '14' }, {}, 'data: {}\r\n\r\n: ', '\r\n\r\ndata: {}\r\n\r\n: '],
       ['a reply that is no event stream', chat, { 'content-type': 'application/json' }, failure, '{"id":', null],
     ] as const) {
-      head = { ...headers, ...ours }
+      head = 'content-length' in headers ? headers : { ...headers, ...ours }
       trailers = sent
       frames = body
       // A connection that is cut ends without the closing message of TLS, which goes out as the server's socket finishes.

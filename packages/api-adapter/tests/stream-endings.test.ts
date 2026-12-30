@@ -258,6 +258,24 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     EXPECT_FAILED[to](translate(from, to, [...source.text, source.errorEvent, RELAY_ERROR_FRAME]), 'upstream failed');
   });
 
+  it('tells a failure a vendor explained from any other', () => {
+    const unexplained = (frames: string[]): boolean => {
+      const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
+      for (const data of [...frames.map((text) => encoder.encode(text)), null]) {
+        adapter.adaptChunk({ requestId: 'req', data: data ?? new Uint8Array(0), done: data === null });
+      }
+      return adapter.failedUnexplained();
+    };
+    expect(unexplained([...source.text, ...source.finish])).toBe(false);
+    expect(unexplained([...source.text, source.errorEvent])).toBe(false);
+    expect(unexplained([...source.text, frame({ error: { message: 'terminated' } })])).toBe(false);
+    expect(unexplained([...source.text, RELAY_ERROR_FRAME])).toBe(true);
+    expect(unexplained([...source.text, 'event: error\ndata: 404\n\n'])).toBe(true);
+    expect(unexplained([...source.text, 'event: error\ndata: \n\n'])).toBe(true);
+    for (const error of [null, {}, [], '', { message: '' }]) expect(unexplained([...source.text, frame({ error })])).toBe(true);
+    expect(unexplained(source.text)).toBe(true);
+  });
+
   it('reports a failure before any output', () => {
     EXPECT_FAILED[to](translate(from, to, [RELAY_ERROR_FRAME]), 'terminated');
   });

@@ -703,6 +703,8 @@ test('how a stream ended reaches the client, also one that takes it up again', {
     { label: 'whole', failed: false, retried: false },
     { label: 'whole, taken up again', failed: false, retried: true },
     { label: 'failed, taken up again', failed: true, retried: true },
+    { label: 'whole, HTTP/1.0', failed: false, retried: false, http10: true },
+    { label: 'whole, taken up again over HTTP/1.0', failed: false, retried: true, http10: true },
     { label: 'failed, HTTP/1.0', failed: true, retried: false, http10: true },
     { label: 'failed, taken up again over HTTP/1.0', failed: true, retried: true, http10: true },
   ]) {
@@ -758,7 +760,7 @@ test('how a stream ended reaches the client, also one that takes it up again', {
           assert.match(text, /^HTTP\/1\.1 200 /)
           assert.doesNotMatch(text, /trailer|x-antseed-stream-error/i, 'an HTTP/1.0 reply has no trailers')
           const error = 'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n'
-          assert.ok(text.endsWith(`${partial}${end}\n\n${error}`), 'the answer, and an event that says it failed')
+          assert.ok(text.endsWith(`\r\n\r\n${partial}${failed ? error : end}`), 'the text, and an event that says it failed in place of the end')
         } else {
           const outcome = await postStreamThroughGateway(port, secret, () => release(), { body })
           assert.equal(outcome.statusCode, 200)
@@ -787,10 +789,14 @@ test('an HTTP/1.0 client is told once that a stream failed, or its transfer brea
   const error = 'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n'
   const image = '{"data":['
   for (const [label, resumable, contentType, frames, received] of [
-    ['passed on', false, 'text/event-stream', partial, `${partial}\n\n${error}`],
-    ['kept for a retry', true, 'text/event-stream', partial, `${partial}\n\n${error}`],
+    ['passed on', false, 'text/event-stream', partial, partial + error],
+    ['kept for a retry', true, 'text/event-stream', partial, partial + error],
     ['passed on, the stream says it itself', false, 'text/event-stream', partial + told, partial + told],
     ['kept for a retry, the stream says it itself', true, 'text/event-stream', partial + told, partial + told],
+    ['passed on, the stream says it itself without a blank line', false, 'text/event-stream', partial + told.trimEnd(), partial + told],
+    ['kept for a retry, the stream says it itself without a blank line', true, 'text/event-stream', partial + told.trimEnd(), partial + told],
+    ['passed on, after the end', false, 'text/event-stream', `${partial}data: [DONE]\n\n`, partial + error],
+    ['kept for a retry, after the end', true, 'text/event-stream', `${partial}data: [DONE]\n\n`, partial + error],
     ['no event stream', false, 'application/json', image, null],
   ] as const) {
     await t.test(label, async () => {

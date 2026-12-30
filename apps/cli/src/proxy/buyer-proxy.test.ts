@@ -10962,6 +10962,8 @@ async function streamOverHttp(options: {
   statusCode?: number
   sellerHeaders?: Record<string, string>
   method?: string
+  /** What the seller's opening frame carries. */
+  opening?: string
   /** Headers the client sends beside its usual ones. */
   clientHeaders?: Record<string, string>
   /** How the seller's chunks split `frames`: as one, by the byte, or as one that is also the last. */
@@ -10989,7 +10991,7 @@ async function streamOverHttp(options: {
   ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks, requestOptions: NodeRequestOptions) => {
     signal = requestOptions.signal
     sentHeaders = sent.headers
-    const start = { requestId: sent.requestId, statusCode, headers: options.sellerHeaders ?? { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+    const start = { requestId: sent.requestId, statusCode, headers: options.sellerHeaders ?? { 'content-type': 'text/event-stream' }, body: Buffer.from(options.opening ?? '') }
     callbacks.onResponseStart?.(start, { streaming: true })
     const { chunks = 'one' } = options
     const parts = chunks === 'bytes' ? Array.from(Buffer.from(frames), (byte) => Buffer.of(byte)) : [Buffer.from(frames)]
@@ -11071,6 +11073,11 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['Chat: no bytes at all', { frames: '' }, 'broken off'],
     ['Messages: no bytes at all', { ...NATIVE_MESSAGES, frames: '' }, 'broken off'],
     ['Responses: no bytes at all', { ...NATIVE_RESPONSES, frames: '' }, 'broken off'],
+    ...['\n\n', '  \t\n\n', ': ping\n\n \n'].flatMap((frames): typeof cases => (['one', 'bytes'] as const).flatMap((chunks): typeof cases => [
+      [`Chat: only whitespace ${JSON.stringify(frames)}, ${chunks}`, { frames, chunks }, 'broken off'],
+      [`Messages: only whitespace ${JSON.stringify(frames)}, ${chunks}`, { ...NATIVE_MESSAGES, frames, chunks }, 'broken off'],
+      [`Responses: only whitespace ${JSON.stringify(frames)}, ${chunks}`, { ...NATIVE_RESPONSES, frames, chunks }, 'broken off'],
+    ])),
     ['only keepalive comments', { frames: ': keepalive\n\n' }, 'broken off'],
     ['keepalive comments and a retry time', { frames: ': keepalive\n\nretry: 1000\n\n' }, 'broken off'],
     ['only an event id', { frames: 'id: 1\n\n' }, 'broken off'],
@@ -11314,7 +11321,25 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ] as Array<[string, Parameters<typeof streamOverHttp>[0], RegExp]>).flatMap(([label, options, error]): Array<[string, Parameters<typeof streamOverHttp>[0], RegExp]> => [
       [`${label}: a failure in plain text`, { ...options, then: ['event: error\ndata: Upstream request timed out after 120000ms\n\n', ''] }, error],
       [`${label}: an event cut, then a failure in plain text`, { ...options, then: ['data: {"cut', '\n\nevent: error\ndata: terminated\n\n', ''] }, error],
+      [`${label}: an event cut, then a normal close`, { ...options, then: ['data: {"cut\n\n', ''] }, error],
+      [`${label}: an event cut, then a lost connection`, { ...options, then: ['data: {"cut\n\n'], end: LOST }, error],
+      [`${label}: an error with nothing in it`, { ...options, then: ['data: {"error":{}}\n\n', ''] }, error],
     ]),
+    ['an event cut, then a whole end', { frames: CHAT_HALF, then: ['data: {"cut\n\n' + CHAT_STOP + DONE, ''] }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['an event cut after a whole answer, then a lost connection', { frames: CHAT_HALF, then: [CHAT_STOP + 'data: {"cut\n\n' + DONE], end: LOST }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['Messages: an error event whose name has a space after it', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + ERROR_EVENT.replace('error\n', 'error \n') }, /\nevent: error\ndata: \{"type":"error","error":\{"type":"api_error","message":"The seller did not finish the answer"/],
+    ['Responses: an error that only has its type', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + 'event: error\ndata: {"type":"error"}\n\n' }, /\nevent: error\ndata: \{"type":"error","code":"upstream_stream_interrupted"/],
+    // The same in translation: the relay's words would reach the client as the error's own.
+    ...(['openai-chat-completions', 'anthropic-messages', 'openai-responses'] as const).flatMap((seller, from, all) => all.filter((client) => client !== seller)
+      .flatMap((client): Array<[string, Parameters<typeof streamOverHttp>[0], RegExp]> => {
+        const options = { seller, path: ['/v1/chat/completions', '/v1/messages', '/v1/responses'][all.indexOf(client)]!, frames: [CHAT_HALF, MESSAGES_HALF, RESPONSES_HALF][from]! }
+        const own = /\ndata: \{(?:"type":"error",)?"(?:error|code)":(?:\{(?:"type":"api_error",)?"message":"The seller did not finish the answer"|"upstream_stream_interrupted")/
+        return [
+          [`${seller} to ${client}: a failure in plain text`, { ...options, then: ['event: error\ndata: Upstream request timed out after 120000ms\n\n', ''] }, own],
+          [`${seller} to ${client}: an error with nothing in it`, { ...options, then: ['data: {"error":{}}\n\n', ''] }, own],
+        ]
+      })),
+    ['translated, all in the opening frame', { path: '/v1/responses', opening: CHAT_HALF + 'event: error\ndata: Upstream request timed out after 120000ms\n\n', frames: '' }, /"code":"upstream_stream_interrupted"/],
     // SDKs read an `error` in a Responses event's data whatever its type: the client gets the seller's own text.
     ['Responses: an error object with no type', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}data: {"error":{"message":"upstream refused"}}\n\n` }, /\ndata: \{"error":\{"message":"upstream refused"\}\}\n\n$/],
     ['Responses: an error object with no type, named', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}event: error\ndata: {"error":{"code":"context_length_exceeded","message":"too long"}}\n\n` }, /\nevent: error\ndata: \{"error":\{"code":"context_length_exceeded","message":"too long"\}\}\n\n$/],
@@ -11329,6 +11354,7 @@ test('a client that asks for it gets the end of a stream only once it is known h
       assert.match(run.outcome.body, /half/)
       assert.match(run.outcome.body, error)
       assert.doesNotMatch(run.outcome.body, stops, 'never both an error and an end')
+      assert.doesNotMatch(run.outcome.body, /\{"cut/, 'no event the SDKs throw on')
       assert.equal(run.outcome.body.split(/data: \{(?:"type":"(?:error|response\.failed)"|"error")/).length - 1, 1, 'one error')
       assert.doesNotMatch(run.outcome.body, /timed? ?out|terminated|server.?error/i, 'nothing that makes an app repeat the request')
       assert.equal(run.telemetry, 'failed')
@@ -11342,12 +11368,14 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['Messages', NATIVE_MESSAGES, /^event: error\ndata: \{"type":"error","error":\{[^\n]*\n\n$/],
     ['Responses', NATIVE_RESPONSES, /^event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted"[^\n]*\n\n$/],
   ] as const) {
-    await t.test(`${label}: no bytes at all`, async () => {
-      const run = await streamOverHttp({ ...options, frames: '', clientHeaders })
-      assert.equal(run.ended, 'told')
-      assert.match(run.outcome.body, error)
-      assert.equal(run.telemetry, 'failed')
-      assert.ok(!run.routerResults.includes(true), 'no success for the seller')
+    await t.test(`${label}: no bytes at all, or only whitespace`, async () => {
+      for (const frames of ['', '\n\n', '  \t\n\n', ': ping\n\n \n']) {
+        const run = await streamOverHttp({ ...options, frames, clientHeaders })
+        assert.equal(run.ended, 'told')
+        assert.match(run.outcome.body.replace(/^(?::.*|\s*)\n\n/, ''), error)
+        assert.equal(run.telemetry, 'failed')
+        assert.ok(!run.routerResults.includes(true), 'no success for the seller')
+      }
     })
   }
 

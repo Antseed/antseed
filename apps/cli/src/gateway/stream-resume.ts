@@ -196,7 +196,7 @@ export class StreamResumeStore {
 /** One streamed answer: delivered to its current client, and recorded for a client that comes back. */
 export class ResumableStream {
   private _target: http.ServerResponse | null = null
-  /** Tells the current client when the answer failed. */
+  /** Passes the answer on to the current client, and tells it when the answer failed. */
   private _report: StreamFailureReport | null = null
   private _replaying = false
   private _liveQueue: Buffer[] = []
@@ -308,8 +308,8 @@ export class ResumableStream {
     res.writeHead(this._status, withStreamErrorTrailer(this._status, this._headers, this._source, res))
     const report = this._report = this._reportTo(res)
     const write = (chunk: Buffer): Promise<boolean> => {
-      report.passed(chunk)
-      return writeTo(res, chunk)
+      const now = report.pass(chunk)
+      return now.length > 0 ? writeTo(res, now) : Promise.resolve(!res.destroyed)
     }
     // What was recorded up to now; chunks arriving during the replay queue behind it.
     const memoryFrames = [...this._frames]
@@ -380,12 +380,11 @@ export class ResumableStream {
   }
 
   private _endReply(res: http.ServerResponse): void {
-    if (this._error && !this._report?.send(this._error)) abortReply(res)
-    else res.end()
+    if (!this._report?.end(this._error)) abortReply(res)
   }
 
   private _reportTo(res: http.ServerResponse): StreamFailureReport {
-    return new StreamFailureReport(res, this._headers['content-type'], this._protocol)
+    return new StreamFailureReport(res, this._headers, this._protocol)
   }
 
   private _onDelivered(res: http.ServerResponse): void {
@@ -400,8 +399,8 @@ export class ResumableStream {
       this._liveQueue.push(chunk)
       return
     }
-    this._report?.passed(chunk)
-    if (target.write(chunk) || this._sourcePaused) return
+    const now = this._report ? this._report.pass(chunk) : chunk
+    if (now.length === 0 || target.write(now) || this._sourcePaused) return
     // The client reads slower than the buyer answers: hold the buyer back, as a pipe would.
     this._pauseSource()
     target.once('drain', () => { if (this._target === target && !this._replaying) this._resumeSource() })

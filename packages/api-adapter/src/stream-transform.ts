@@ -5,6 +5,7 @@ import {
   createChatStreamParser,
   encodeSseEvents,
   extractErrorMessage,
+  hasErrorDetail,
   extractReportedUsage,
   hasReasoningText,
   isSseFailure,
@@ -67,7 +68,8 @@ type CanonicalStreamEvent =
     toolCalls: CanonicalStreamToolCall[];
   }
   // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
-  | { type: 'response_error'; message: string; code: string | null };
+  // `explained`: a vendor's own error says why, not a relay's plain text or this adapter.
+  | { type: 'response_error'; message: string; code: string | null; explained: boolean };
 
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
 type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolStreamRenderer;
@@ -95,6 +97,7 @@ const STREAM_CUT_OFF: CanonicalStreamEvent = {
   type: 'response_error',
   message: 'The upstream ended the stream before the response finished',
   code: null,
+  explained: false,
 };
 
 const STREAM_NORMALIZERS: Partial<Record<ServiceApiProtocol, CanonicalStreamNormalizer>> = {
@@ -127,6 +130,7 @@ export function createStreamingAdapter(
   // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
   let ending: StreamingResponseOutcome | null = null;
+  let unexplained = false;
   let sawText = false;
   let sawToolCall = false;
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
@@ -150,10 +154,12 @@ export function createStreamingAdapter(
         }
       } else if (event.type === 'response_error') {
         ending = 'error';
+        unexplained = !event.explained;
       }
     }
     if (chunk.done && ending === null) {
       ending = 'cut_off';
+      unexplained = true;
       events.push(STREAM_CUT_OFF);
     }
     return renderer.render(events, chunk, ending);
@@ -166,8 +172,9 @@ export function createStreamingAdapter(
   ): SerializedHttpResponseChunk[] => {
     if (ending !== null) return [];
     ending = 'error';
+    unexplained = true;
     return renderer.render(
-      [{ type: 'response_error', message, code }],
+      [{ type: 'response_error', message, code, explained: false }],
       { requestId, data: new Uint8Array(0), done: true },
       ending,
     );
@@ -184,6 +191,7 @@ export function createStreamingAdapter(
     adaptChunk,
     failStream,
     outcome: () => ending,
+    failedUnexplained: () => unexplained,
   };
 }
 
@@ -1260,12 +1268,17 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 /** A canonical failure from what the stream reported: the relay's plain text, or a vendor's JSON error. */
 function responseError(failure: unknown): CanonicalStreamEvent {
   if (failure === null || typeof failure !== 'object') {
-    return { type: 'response_error', message: String(failure ?? '') || 'Upstream error', code: null };
+    return { type: 'response_error', message: String(failure ?? '') || 'Upstream error', code: null, explained: false };
   }
   const body = failure as Record<string, unknown>;
   const error = objectValue(body.error);
   const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
-  return { type: 'response_error', message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
+  return {
+    type: 'response_error',
+    message: extractErrorMessage(body),
+    code: typeof code === 'string' ? code : null,
+    explained: [body.error, body.message, body.code].some((part) => hasErrorDetail(part)),
+  };
 }
 
 function extractCompletedResponseText(response: Record<string, unknown>): string {

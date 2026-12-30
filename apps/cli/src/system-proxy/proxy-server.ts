@@ -15,6 +15,7 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
+import { SseStreamTracker } from '../proxy/response-quality.js'
 import { StreamEndHold } from '../proxy/stream-end-hold.js'
 import { StreamFailureReport } from '../http/stream-failure-report.js'
 import { observeResponseInterruption, readStreamErrorTrailer, SELLER_DID_NOT_FINISH, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
@@ -596,17 +597,24 @@ function pipeBuyerResponse(
 ): (reason?: string) => void {
   const status = proxyRes.statusCode ?? 200
   res.writeHead(status, withStreamErrorTrailer(status, headers, proxyRes, res))
-  const report = new StreamFailureReport(res, headers['content-type'], detectRequestServiceApiProtocol({ path, headers: {} }))
-  // Both listen before the pipe does, which ends `res`.
-  proxyRes.on('data', (chunk: Buffer) => report.passed(chunk))
-  proxyRes.once('end', () => {
-    const streamError = readStreamErrorTrailer(proxyRes)
-    if (streamError && !report.send(streamError)) res.destroy()
-  })
-  return pipeUpstreamResponse(proxyRes, res, label)
+  const report = new StreamFailureReport(res, headers, detectRequestServiceApiProtocol({ path, headers: {} }))
+  const abort = observeUpstreamResponse(proxyRes, res, label)
+  report.pipe(proxyRes, () => readStreamErrorTrailer(proxyRes), () => res.destroy())
+  return abort
 }
 
 function pipeUpstreamResponse(
+  upstreamRes: http.IncomingMessage,
+  res: http.ServerResponse,
+  label: string,
+): (reason?: string) => void {
+  const abort = observeUpstreamResponse(upstreamRes, res, label)
+  upstreamRes.pipe(res)
+  return abort
+}
+
+/** Breaks `res` off when `upstreamRes`, which passes on to it, does. */
+function observeUpstreamResponse(
   upstreamRes: http.IncomingMessage,
   res: http.ServerResponse,
   label: string,
@@ -625,7 +633,6 @@ function pipeUpstreamResponse(
     aborted: 'upstream response aborted',
     prematureClose: 'upstream response closed prematurely',
   })
-  upstreamRes.pipe(res)
   return abortDownstream
 }
 
@@ -998,6 +1005,8 @@ export class ResponsesSseNormalizer {
   private readonly hold = new StreamEndHold('openai-responses', (block) => this.normalizeBlock(block))
   /** Nothing of the reply has arrived. */
   private nothing = true
+  /** Reads the reply until its first event: one that ends before it may be of another format, or have nothing in it. */
+  private readonly opening = new SseStreamTracker('text/event-stream')
   private responseId: string | null = null
   private messageItemId: string | null = null
 
@@ -1008,12 +1017,14 @@ export class ResponsesSseNormalizer {
   /** `failure`: how the buyer says the reply failed once it is `done`; the client gets it unless an event already told it. */
   feed(chunk: Buffer, done: boolean, failure: StreamError | null = null): Buffer[] {
     if (chunk.length > 0) this.nothing = false
+    if (!this.hold.sawEvent) this.opening.feed(chunk)
     let out = this.hold.push(chunk)
     if (done) {
       // A last event with no blank line after it is passed on too.
       out += this.hold.push(Buffer.from('\n\n'))
-      // A reply that ends before its first byte failed too.
-      const error = failure ?? (this.nothing ? SELLER_DID_NOT_FINISH : null)
+      // A reply with nothing in it failed too.
+      const empty = this.nothing || (!this.hold.sawEvent && this.opening.finish().ending === 'cut_off')
+      const error = failure ?? (empty ? SELLER_DID_NOT_FINISH : null)
       out += error ? this.hold.fail(error) : this.hold.release()
     }
     return out.length > 0 ? [Buffer.from(out, 'utf8')] : []

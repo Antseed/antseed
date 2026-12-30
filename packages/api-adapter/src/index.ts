@@ -51,6 +51,7 @@ export {
   parseJsonObject,
   isStreamError,
   isStreamErrorType,
+  hasErrorDetail,
   SseLineScanner,
   parseMultipartFormFields,
   parseSseBlock,

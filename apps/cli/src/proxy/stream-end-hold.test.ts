@@ -38,16 +38,20 @@ test('a held stream passes its text on at once, and its end when released', () =
 
 test('a held stream starts at the first event any client takes for the end', () => {
   const text = chatFrame({ content: 'x' })
-  for (const [label, end] of [
+  for (const [label, end, broken = false] of [
     ['the second choice stops first', 'data: {"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null},{"index":1,"delta":{},"finish_reason":"stop"}]}\n\n'],
     ['[DONE], whatever the protocol', 'data: [DONE]\n\n'],
-    ['[DONE] on a line of its own', 'data: {"choices":[]}\ndata: [DONE]\n\n'],
-    ['a stop on a line of its own', `${chatFrame({ content: 'x' }).trimEnd()}\n${chatFrame({}, 'stop')}`],
-    ['the name of a last event whose data is broken', 'event: response.completed\ndata: {\n\n'],
+    ['[DONE] on a line of its own', 'data: {"choices":[]}\ndata: [DONE]\n\n', true],
+    ['a stop on a line of its own', `${chatFrame({ content: 'x' }).trimEnd()}\n${chatFrame({}, 'stop')}`, true],
+    ['the name of a last event whose data is broken', 'event: response.completed\ndata: {\n\n', true],
   ] as const) {
-    const hold = new StreamEndHold('openai-responses')
+    const hold = new StreamEndHold('openai-responses', undefined, false)
     assert.equal(hold.push(Buffer.from(text + end + text)), text, label)
     assert.equal(hold.release(), end + text, label)
+    // The SDKs throw on data that is no JSON: such an event fails a stream whose client asked for the hold.
+    const strict = new StreamEndHold('openai-responses')
+    assert.equal(strict.push(Buffer.from(text + end + text)).startsWith(`${text}event: error\n`), broken, label)
+    assert.equal(strict.broken, broken, label)
   }
 })
 
@@ -116,5 +120,59 @@ test('a held stream replaces a failure its client cannot read, and keeps one it 
     }
     const readable = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"upstream refused"}}\n\n'
     assert.equal(new StreamEndHold(protocol).push(Buffer.from(readable)), readable, protocol)
+    // An error with nothing in it says nothing to any client, whatever its name.
+    for (const error of ['{}', '[]', 'null', '""', '" "', '{"message":""}', '{"message":null,"code":null}']) {
+      for (const name of ['', 'event: error\n']) {
+        assert.match(new StreamEndHold(protocol).push(Buffer.from(`${name}data: {"error":${error}}\n\n`)), own[protocol], `${protocol}: ${name}${error}`)
+      }
+    }
+    for (const data of ['{"type":"error"}', '{"type":"error","message":""}', '{"type":"response.failed"}', '{"type":"response.failed","response":{}}']) {
+      assert.match(new StreamEndHold(protocol).push(Buffer.from(`data: ${data}\n\n`)), own[protocol], `${protocol}: ${data}`)
+    }
+    // A seller may wrap its upstream's error.
+    const nested = `event: error\ndata: {"type":"error","error":{"error":{"message":"upstream refused"}}}\n\n`
+    assert.equal(new StreamEndHold(protocol).push(Buffer.from(nested)), nested)
+    // The Messages SDK compares the whole name.
+    const spaced = readable.replace('error\n', 'error \n')
+    const passed = new StreamEndHold(protocol).push(Buffer.from(spaced))
+    if (protocol === 'anthropic-messages') assert.match(passed, own[protocol])
+    else assert.equal(passed, spaced)
+    // `error` beside the answer is no failure when it is empty.
+    const normal = 'data: {"error":null,"choices":[{"delta":{"content":"x"}}]}\n\n'
+    assert.equal(new StreamEndHold(protocol).push(Buffer.from(normal)), normal)
+  }
+})
+
+test('a held stream fails at an event whose JSON is cut, before the client gets it', () => {
+  const text = chatFrame({ content: 'x' })
+  for (const broken of ['data: {"cut', 'data: {"choices":[{"delta":{"content":"ha', 'event: content_block_delta\ndata: {"delta":{"text":"ha', 'data: not json']) {
+    for (const lineBreak of ['\n', '\r\n', '\r']) {
+      const hold = new StreamEndHold('openai-chat-completions')
+      const out = hold.push(Buffer.from(`${text}${broken}\n\nevent: error\ndata: terminated\n\n${text}`.replaceAll('\n', lineBreak)))
+      assert.equal(out, `${text}data: {"error":{"message":"The seller did not finish the answer","type":"upstream_stream_interrupted"}}\n\n`, broken)
+      assert.equal(hold.release(), '')
+    }
+  }
+  for (const fine of ['data: 1\n\n', 'data: null\n\n', 'event: ping\ndata:\n\n', ': comment\n\n']) {
+    assert.equal(new StreamEndHold('openai-chat-completions').push(Buffer.from(fine)), fine)
+  }
+})
+
+test('a held stream that ends in failure passes on a last event that says so itself', () => {
+  const error = { code: 'c', message: 'it failed' }
+  const refused = 'data: {"error":{"message":"refused"}}'
+  for (const [label, rest, out] of [
+    ['whole but for its blank line', refused, `${refused}\n\n`],
+    ['with its line break', `${refused}\n`, `${refused}\n\n`],
+    ['cut', refused.slice(0, -3), /^data: \{"error":\{"message":"it failed"/],
+    ['no error', chatFrame({ content: 'x' }).trimEnd(), /^data: \{"error":\{"message":"it failed"/],
+    ['nothing', '', /^data: \{"error":\{"message":"it failed"/],
+  ] as const) {
+    const hold = new StreamEndHold('openai-chat-completions')
+    assert.equal(hold.push(Buffer.from(rest)), '', label)
+    const last = hold.failAtEnd(error)
+    if (typeof out === 'string') assert.equal(last, out, label)
+    else assert.match(last, out, label)
+    assert.equal(hold.failAtEnd(error), '', 'told once')
   }
 })

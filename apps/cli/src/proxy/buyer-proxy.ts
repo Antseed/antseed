@@ -6764,7 +6764,11 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
-    // `failure`: how a client whose stream is held is told of a failure in `bytes` that the adapter made itself.
+    // How a client whose stream is held is told of a translated failure that no vendor explained: the words the
+    // adapter has for it, such as a relay's `timed out`, make apps repeat the request.
+    const unexplainedFailure = (): StreamError | undefined =>
+      streamResponseAdapter?.failedUnexplained() ? SELLER_DID_NOT_FINISH : undefined
+    // `failure`: how a client whose stream is held is told of a failure in `bytes` that is not the vendor's own.
     const writeToClient = (bytes: Uint8Array, failure?: StreamError): void => {
       if (bytes.length === 0) return
       flushStreamHead()
@@ -6828,7 +6832,7 @@ export class BuyerProxy {
             } else {
               pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             }
-            writeToClient(adaptedStartResponse.body)
+            writeToClient(adaptedStartResponse.body, unexplainedFailure())
             tracker.feed(startResponse.body)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
@@ -6843,7 +6847,7 @@ export class BuyerProxy {
               // Asked before the adapter reads the chunk: the seller's end in it would end the client's stream too.
               const dropped = chunk.done ? adapterDroppedAnswer() : started.tracker.droppedSoFar()
               const adapted = dropped ? failDroppedAnswer() : streamResponseAdapter.adaptChunk(chunk)
-              const failure = dropped || streamResponseAdapter.outcome() === 'cut_off' ? SELLER_DID_NOT_FINISH : undefined
+              const failure = dropped ? SELLER_DID_NOT_FINISH : unexplainedFailure()
               for (const adaptedChunk of adapted) writeToClient(adaptedChunk.data, failure)
             }
           },
@@ -6878,10 +6882,11 @@ export class BuyerProxy {
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
         const streamSummary = started?.tracker.finish() ?? null
-        // An event stream of a completion that closes before its first byte did not finish its answer either.
+        // An event stream of a completion that closes before its first byte did not finish its answer either,
+        // nor did one that is held and had an event its client could not read.
         const sentNothing = pendingStreamHead !== null && streamsAnswer
           && isCompletionRequestPath(requestForPeer.path) && isSseContentType(response.headers['content-type'])
-        const trackedSummary: SseStreamSummary | null = streamSummary && sentNothing
+        const trackedSummary: SseStreamSummary | null = streamSummary && (sentNothing || endHold?.broken)
           ? { ...streamSummary, streamState: 'unfinished', ending: 'cut_off' }
           : streamSummary
         const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
@@ -7145,7 +7150,7 @@ export class BuyerProxy {
         // post-terminal reset (billing still reads the seller's raw stream in the node).
         const connectionLost = fault === 'unknown' && faultCode === null && streamedStatusCode >= 200 && streamedStatusCode < 300
         const adapterOutcome = connectionLost && !adapterDroppedAnswer() ? (streamResponseAdapter?.outcome() ?? null) : null
-        const nativeSummary = connectionLost && !streamResponseAdapter ? (sellerTracker?.finish() ?? null) : null
+        const nativeSummary = connectionLost && !streamResponseAdapter && !endHold?.broken ? (sellerTracker?.finish() ?? null) : null
         let finishedAnswer: SellerStreamVerdict | null = null
         if (adapterOutcome === 'completed' || adapterOutcome === 'incomplete' || adapterOutcome === 'no_answer') {
           finishedAnswer = classifyAdaptedStream(adapterOutcome, false)

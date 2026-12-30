@@ -27,6 +27,11 @@ export interface StreamingResponseAdapter {
    * Chat Completions clients still receive their normal closing frames.
    */
   outcome?(): StreamingResponseOutcome | null;
+  /**
+   * Whether the stream failed with no reason from a vendor: it was cut off, a relay said so in plain text, or its
+   * error has nothing in it. The words the client got for it are then the relay's or this adapter's own.
+   */
+  failedUnexplained?(): boolean;
 }
 
 export interface ParsedSseEvent {
@@ -158,6 +163,13 @@ function hasErrorField(event: Record<string, unknown>): boolean {
   const { error } = event;
   if (error !== null && error !== '') return Boolean(error);
   return Object.values(event).every((value) => value === null || value === '');
+}
+
+/** Whether a failure's `error`, `message` or `code` says anything: some text or a number, itself or up to three levels down. */
+export function hasErrorDetail(value: unknown, levels = 3): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (value === null || typeof value !== 'object') return typeof value === 'number';
+  return levels > 0 && Object.values(value).some((part) => hasErrorDetail(part, levels - 1));
 }
 
 /**
