@@ -90,7 +90,7 @@ import {
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
-import { usageForBilling } from '@antseed/buyer-core';
+import { PROVIDER_FAILURE_MESSAGE, usageForBilling } from '@antseed/buyer-core';
 import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
@@ -223,9 +223,6 @@ async function sendInChunks(mux: ProxyMux, response: SerializedHttpResponse): Pr
 
 /** The operator notices about an upstream that sends no usage figure (see `_reportUsageWarning`). */
 type UsageWarningEvent = 'provider:usage-missing' | 'provider:compaction-withheld';
-
-/** What a buyer is told when the provider throws; the exception itself stays in the seller's log. */
-const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
 
 function jsonErrorResponse(
   requestId: string,

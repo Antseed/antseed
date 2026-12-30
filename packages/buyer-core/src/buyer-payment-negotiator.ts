@@ -36,8 +36,7 @@ import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
-import { parseResponseUsage } from './response-usage.js';
-import { boundedUsage, chatOutputLimit, failedStreamOwesNothing, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -1305,8 +1304,9 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const reportedUsage = unitBilling?.tokenUsage
-      ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+    const { usage: reportedUsage, owesNothing } = unitBilling
+      ? { usage: unitBilling.tokenUsage, owesNothing: false }
+      : usageForBilling(requestBody, response);
     const maxOutputTokens = requestBody ? requestedMaxOutputTokens(requestBody) : 0;
     const usage = requestBody
       ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, maxOutputTokens)
@@ -1349,9 +1349,10 @@ export class BuyerPaymentNegotiator {
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
 
     // What the seller may charge for this response, with its NeedAuth or
-    // through the buyer's own signing before a close. An error answer, or a stream that
-    // failed with no usage, is not a delivered response: nothing is owed for it, either way.
-    const delivered = response.statusCode < 400 && (unitBilling !== null || sealedByWorker || !failedStreamOwesNothing(response.body));
+    // through the buyer's own signing before a close. An error answer, or a failed stream
+    // the seller bills nothing for (nor would an older one), is not a delivered response: nothing
+    // is owed for it, either way.
+    const delivered = response.statusCode < 400 && (sealedByWorker || !owesNothing || olderSellerCostUsdc !== undefined);
     if (requestId && delivered) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       ...(olderSellerCostUsdc !== undefined ? { olderSellerCostUsdc } : {}),

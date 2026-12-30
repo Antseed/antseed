@@ -1,6 +1,6 @@
-import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
+import { extractUsage, isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
-import { parseResponseUsage, readStreamEvents, type ResponseUsage, type StreamEvent, type UsageReader } from './response-usage.js';
+import { readStreamEvents, UsageTally, type ResponseUsage, type StreamEvent, type UsageReader } from './response-usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -41,6 +41,12 @@ function choicesText(event: Record<string, unknown>): string | null {
   if (!Array.isArray(event.choices)) return null;
   return event.choices.map((choice: Record<string, unknown> | null) => generatedText(choice?.delta ?? choice?.message ?? choice?.text)).join('');
 }
+
+/**
+ * What a buyer learns when a seller's provider throws. A stream that had started ends in an `error`
+ * event with this text, which tells it from an error the upstream reported (`usageForBilling`).
+ */
+export const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
 
 const reportsFailure = (event: StreamEvent): boolean =>
   event.names.includes('error') || event.values.some((value) => isRecord(value) && isStreamError(value));
@@ -171,21 +177,6 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
   };
 }
 
-/** Whether `body` is a stream that reported it failed. */
-function streamReportedFailure(body: Uint8Array): boolean {
-  if (parseJsonObject(body)) return false;
-  for (const event of readStreamEvents(decoder.decode(body))) {
-    if (reportsFailure(event)) return true;
-  }
-  return false;
-}
-
-/** Whether `body`, all the seller sent, is a stream that reported it failed and no usage: `usageForBilling` bills nothing for it. */
-export function failedStreamOwesNothing(body: Uint8Array): boolean {
-  const usage = parseResponseUsage(body);
-  return usage.inputTokens + usage.outputTokens === 0 && streamReportedFailure(body);
-}
-
 /** Upstream calls a seller-side agent may make for one request, each up to the request's output limit. */
 const AGENT_OUTPUT_MULTIPLIER = 4;
 /** The output limit of a request that sets none: above what any current model writes in one answer. */
@@ -244,20 +235,50 @@ export function boundedUsage(
   };
 }
 
+/** An answer's usage figure, and whether it is a stream that reported it failed, read in one pass. */
+function readAnswer(body: Uint8Array, read: UsageReader = extractUsage): { usage: ResponseUsage; failed: boolean } {
+  const whole = parseJsonObject(body);
+  if (whole) return { usage: read(whole), failed: false };
+  const tally = new UsageTally(read);
+  let failed = false;
+  let last: StreamEvent | undefined;
+  for (const event of readStreamEvents(decoder.decode(body))) {
+    for (const value of event.values) tally.add(value);
+    failed ||= reportsFailure(event);
+    last = event;
+  }
+  // The seller bills nothing for a stream its provider threw in, whatever usage came before.
+  const cutBySeller = last !== undefined && last.names.includes('error') && last.data === PROVIDER_FAILURE_MESSAGE;
+  return { usage: cutBySeller ? new UsageTally(read).usage : tally.usage, failed };
+}
+
+const reportsTokens = (usage: ResponseUsage): boolean => usage.inputTokens + usage.outputTokens > 0;
+
+/** Whether `body`, all the seller sent, is a failed stream `usageForBilling` bills nothing for. */
+export function failedStreamOwesNothing(body: Uint8Array): boolean {
+  const { usage, failed } = readAnswer(body);
+  return failed && !reportsTokens(usage);
+}
+
 /**
  * The usage a paid answer is billed by. The buyer and the seller both call it
  * on the same request and answer bytes, so they agree on the charge: the
  * answer's own usage figure, or, for a delivered chat answer whose figure is
- * missing or all zeros, the estimate (`estimated` is then true).
+ * missing or all zeros, the estimate (`estimated` is then true). A stream that
+ * failed is billed the usage the upstream reported, wherever in the stream it
+ * came, and nothing (`owesNothing`) when it reported none or the seller's
+ * provider threw.
  */
 export function usageForBilling(
-  requestBody: Uint8Array,
+  requestBody: Uint8Array | undefined,
   response: { statusCode: number; body: Uint8Array },
   /** How the answer's usage figure is read; only the buyer's check of an older seller's charge passes another. */
   read?: UsageReader,
-): { usage: ResponseUsage; estimated: boolean } {
-  const usage = parseResponseUsage(response.body, read);
-  if (response.statusCode >= 400 || usage.inputTokens + usage.outputTokens > 0) return { usage, estimated: false };
-  const estimate = estimateChatAnswerUsage(requestBody, response.body);
-  return estimate ? { usage: estimate, estimated: true } : { usage, estimated: false };
+): { usage: ResponseUsage; estimated: boolean; owesNothing: boolean } {
+  const { usage, failed } = readAnswer(response.body, read);
+  const owesNothing = failed && !reportsTokens(usage);
+  const estimate = requestBody && response.statusCode < 400 && !failed && !reportsTokens(usage)
+    ? estimateChatAnswerUsage(requestBody, response.body)
+    : null;
+  return { usage: estimate ?? usage, estimated: estimate !== null, owesNothing };
 }

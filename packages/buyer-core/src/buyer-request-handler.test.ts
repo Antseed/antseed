@@ -11,6 +11,7 @@ import { BoundedChunkBuffer } from './stream-buffer.js';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
+import type { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
 
 const VIDEO_MODEL = {
@@ -72,7 +73,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackRequestBillingContext: vi.fn(),
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
-    estimateCostFromResponse: vi.fn(),
+    estimateCostFromResponse: vi.fn<BuyerPaymentNegotiator['estimateCostFromResponse']>(),
     bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
@@ -1215,7 +1216,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     const res = await pending;
     expect(res.body).toEqual(chunkBody);
     expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
-    const metered = negotiator.estimateCostFromResponse.mock.calls[0]![1] as SerializedHttpResponse;
+    const metered = negotiator.estimateCostFromResponse.mock.calls[0]![1];
     expect(Buffer.from(metered.body).toString('utf8')).toBe(wholeStream);
   });
 

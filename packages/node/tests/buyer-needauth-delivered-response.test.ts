@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Wallet } from 'ethers';
+import { PROVIDER_FAILURE_MESSAGE } from '@antseed/buyer-core';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
@@ -379,6 +380,8 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
       ['an error in the first frame', 200, failed + opening, false, false],
       ['a stream that failed after it reported usage', 200, opening + usage + failed, false, true],
       ['usage in the first frame', 200, usage + failed, false, true],
+      ['a failed stream with usage only an older seller counts', 200, `${opening}data: {"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":1000}}}\n\n${failed}`, false, true],
+      ['a stream the seller cut after it reported usage', 200, `${opening}${usage}event: error\ndata: ${PROVIDER_FAILURE_MESSAGE}\n\n`, false, false],
       ['a stream that ended without an answer', 200, opening, false, true],
       ['an error in a body that is no stream', 200, '{"error":{"message":"x"}}', false, true],
       ['a worker\'s sealed stream, judged by its own usage', 200, opening + failed, true, true],
@@ -426,14 +429,20 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     expect([signed(), manager.getVerifiedCost(sellerPeerId)]).toEqual([1_020n, 1_020n]);
   });
 
-  it('signs at close for usage in the first frame of a stream that finished, not of one that failed', async () => {
+  it('owes usage in the first frame of a stream that finished or that the upstream failed, not of one the seller cut', async () => {
     const negotiator = new BuyerPaymentNegotiator({} as Identity, manager, null, null, store, {}, { emit: vi.fn() });
     (negotiator as any)._lockedPeers.add(sellerPeerId);
     vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux);
     const usage = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":20}}}\n\n';
+    const cut = `event: error\ndata: ${PROVIDER_FAILURE_MESSAGE}\n\n`;
+    const overloaded = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
+    // What the seller asks for the stream (null: its report never came), and all the buyer has signed after a close.
     for (const [requestId, chunks, cost, owed] of [
-      ['failed', 'event: error\ndata: upstream failed\n\n', 0n, 0n],
-      ['finished', 'event: message_stop\ndata: {"type":"message_stop"}\n\n', 1_020n, 1_020n],
+      ['cut by the seller', cut, 0n, 0n],
+      ['cut by the seller, its report lost', cut, null, 0n],
+      ['an older seller\'s own error text', 'event: error\ndata: upstream failed\n\n', 0n, 0n],
+      ['failed upstream', overloaded, 1_020n, 1_020n],
+      ['finished, its report lost', 'event: message_stop\ndata: {"type":"message_stop"}\n\n', null, 2_040n],
     ] as const) {
       send(requestId);
       negotiator.estimateCostFromResponse(
@@ -441,8 +450,8 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
         Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'),
       );
       manager.endPaidRequest(sellerPeerId, requestId, true, true);
-      // A seller whose provider threw reports no cost for the failed stream.
-      if (cost === 0n) await sellerSends(claim(requestId, cost, signed()));
+      if (cost !== null) await sellerSends(claim(requestId, cost, signed() + cost));
+      if (cost) expect(signed(), requestId).toBe(owed);
       await negotiator.sendPostResponseAuthTo(toPeerId(sellerPeerId), {} as any);
       expect(signed(), requestId).toBe(owed);
     }

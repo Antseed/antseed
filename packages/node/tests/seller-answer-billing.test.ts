@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { failedStreamOwesNothing, usageForBilling } from '@antseed/buyer-core';
+import { failedStreamOwesNothing, PROVIDER_FAILURE_MESSAGE, usageForBilling } from '@antseed/buyer-core';
 import { computeCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
@@ -257,6 +257,30 @@ describe('seller billing of an answer without a usage report', () => {
       const priced = usageForBilling(REQUEST_BODY, { statusCode: 200, body: sent }).usage;
       expect(priced.inputTokens + priced.outputTokens).toBe(tokens);
       expect(spent).toBe(computeCostUsdc(priced.freshInputTokens, priced.outputTokens, PRICE, priced.cachedInputTokens));
+    }
+  });
+
+  it('bills usage in the first frame of a stream the upstream failed, and nothing for one it cuts itself, as the buyer prices them', async () => {
+    const opening = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1000,"output_tokens":0}}}\n\n';
+    const overloaded = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
+    const failedUpstream = streamingProvider([overloaded], PRICE, opening);
+    const throws: Provider = {
+      ...streamingProvider([]),
+      handleRequestStream: vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+        callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(opening) });
+        throw new Error('socket hang up');
+      }),
+    };
+    for (const [name, provider, ending, charged] of [
+      ['failed upstream', failedUpstream, overloaded, 1000n],
+      ['cut by the seller', throws, `event: error\ndata: ${PROVIDER_FAILURE_MESSAGE}\n\n`, 0n],
+    ] as const) {
+      const { response, chunks, spent, needAuth } = await serve(provider);
+      expect(chunks.join(''), name).toBe(ending);
+      expect([spent, needAuth!.lastRequestCost], name).toEqual([charged, String(charged)]);
+      const sent = Buffer.concat([response.body, Buffer.from(chunks.join(''))]);
+      const priced = usageForBilling(REQUEST_BODY, { statusCode: response.statusCode, body: sent }).usage;
+      expect(computeCostUsdc(priced.freshInputTokens, priced.outputTokens, PRICE, priced.cachedInputTokens), name).toBe(charged);
     }
   });
 
