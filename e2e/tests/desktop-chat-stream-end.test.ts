@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { AssistantMessage } from '@mariozechner/pi-ai';
 import { AuthStorage, createAgentSession, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 import { AntseedRequestError, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest } from '@antseed/node';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GatewayAccounting } from '../../apps/cli/src/gateway/accounting.js';
 import { GatewayServer } from '../../apps/cli/src/gateway/server.js';
 import { GatewayStore } from '../../apps/cli/src/gateway/store.js';
@@ -52,13 +52,20 @@ describe('Desktop chat: how a streamed answer ended', () => {
   });
 
   /** One message in a desktop chat whose seller sends `frames` first, then closes, or `fails` as the buyer sees it. Any later request gets a whole answer. */
-  async function chat(protocol: Protocol, frames: string, fails?: () => Error) {
+  async function chat(protocol: Protocol, frames: string, fails?: () => Error, options: {
+    /** The seller's protocol, when the buyer translates. */
+    seller?: Protocol;
+    contentType?: string;
+    /** How long the seller is silent after `frames`. */
+    silentMs?: number;
+  } = {}) {
+    const { seller = protocol, contentType = 'text/event-stream', silentMs = 0 } = options;
     let sellerCalls = 0;
     const dir = mkdtempSync(join(tmpdir(), 'antseed-desktop-chat-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const peer = {
       peerId: 'b'.repeat(40), lastSeen: Date.now(), providers: ['openai'],
-      providerServiceApiProtocols: { openai: { services: { 'open-model': [protocol] } } },
+      providerServiceApiProtocols: { openai: { services: { 'open-model': [seller] } } },
     } as unknown as PeerInfo;
     const proxy = new BuyerProxy({
       port: 0,
@@ -66,12 +73,14 @@ describe('Desktop chat: how a streamed answer ended', () => {
       node: {
         router: { allowsPeerForPolicy: () => true, onResult: () => {} },
         sendRequestStream: async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
-          const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() };
+          const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': contentType }, body: new Uint8Array() };
           sellerCalls += 1;
-          const body = Buffer.from(sellerCalls === 1 ? frames : ANSWERS[protocol].text + ANSWERS[protocol].end);
+          const first = sellerCalls === 1;
+          const body = Buffer.from(first ? frames : ANSWERS[seller].text + ANSWERS[seller].end);
           callbacks.onResponseStart?.(head, { streaming: true });
           callbacks.onResponseChunk?.({ requestId: sent.requestId, data: body, done: false });
-          if (sellerCalls === 1 && fails) throw fails();
+          if (first && silentMs > 0) await new Promise((resolve) => setTimeout(resolve, silentMs));
+          if (first && fails) throw fails();
           callbacks.onResponseChunk?.({ requestId: sent.requestId, data: new Uint8Array(), done: true });
           return { ...head, body };
         },
@@ -154,6 +163,63 @@ describe('Desktop chat: how a streamed answer ended', () => {
         expect(reachedEnd).toBe(false);
       });
     }
+  }
+
+  for (const seller of ['openai-chat-completions', 'anthropic-messages'] as const) {
+    for (const [label, fails] of [['a normal close', undefined], ['the idle timeout', timedOut], ['a lost connection', lost]] as const) {
+      it(`openai-responses, translated from ${seller}: half, then ${label}: one request, and an error`, async () => {
+        const { reply, sellerCalls, reachedEnd } = await chat('openai-responses', ANSWERS[seller].text, fails, { seller });
+        expect(sellerCalls).toBe(1);
+        expect(reply.stopReason).toBe('error');
+        expect(reply.errorMessage).toContain('The seller did not finish the answer');
+        expect(reachedEnd).toBe(false);
+      });
+    }
+  }
+
+  for (const protocol of Object.keys(ANSWERS) as Protocol[]) {
+    const { text, end } = ANSWERS[protocol];
+    for (const contentType of ['text/plain', 'application/json']) {
+      it(`${protocol} sent as ${contentType}: one request, and an error when it breaks off`, async () => {
+        for (const [frames, fails] of [[text, undefined], [text, lost], [text + end, timedOut]] as const) {
+          const { reply, sellerCalls } = await chat(protocol, frames, fails, { contentType });
+          expect(sellerCalls).toBe(1);
+          expect(reply.stopReason).toBe('error');
+          expect(reply.errorMessage).toContain('The seller did not finish the answer');
+        }
+        const whole = await chat(protocol, text + end, undefined, { contentType });
+        expect(whole.reply.stopReason).toBe('stop');
+        expect(whole.reachedEnd).toBe(true);
+      });
+    }
+
+    it(`${protocol}: finished, then silent for longer than fetch waits: one request, and an error`, async () => {
+      // Fetch gives up on a silent answer after 5 minutes, and the buyer sends a comment every 30 seconds: here 1 second and 0.2.
+      const dispatcher = Symbol.for('undici.globalDispatcher.1');
+      const globals = globalThis as unknown as Record<symbol, { constructor: new (options: object) => { close(): Promise<void> } }>;
+      await fetch('data:,');
+      const usual = globals[dispatcher]!;
+      const impatient = new usual.constructor({ bodyTimeout: 1_000 });
+      globals[dispatcher] = impatient as never;
+      const setIntervalFor = globalThis.setInterval;
+      const intervals = vi.spyOn(globalThis, 'setInterval').mockImplementation(((run: () => void, ms?: number) => setIntervalFor(run, ms === 30_000 ? 200 : ms)) as never);
+      cleanups.push(() => impatient.close(), () => { intervals.mockRestore(); globals[dispatcher] = usual; });
+
+      const { reply, sellerCalls, reachedEnd } = await chat(protocol, text + end, timedOut, { silentMs: 1_800 });
+      expect(sellerCalls).toBe(1);
+      expect(reply.stopReason).toBe('error');
+      expect(reply.errorMessage).toContain('The seller did not finish the answer');
+      expect(reachedEnd).toBe(false);
+    }, 20_000);
+  }
+
+  for (const [label, failure] of [['response.failed with empty data', 'event: response.failed\ndata: {}\n\n'], ['an error with no type', 'event: error\ndata: {"message":"x"}\n\n']] as const) {
+    it(`openai-responses: half, then ${label}: one request, and an error`, async () => {
+      const { reply, sellerCalls } = await chat('openai-responses', ANSWERS['openai-responses'].text + failure);
+      expect(sellerCalls).toBe(1);
+      expect(reply.stopReason).toBe('error');
+      expect(reply.errorMessage).toContain('The seller did not finish the answer');
+    });
   }
 
   it('openai-responses: output, [DONE] and response.failed: one request, and an error', async () => {

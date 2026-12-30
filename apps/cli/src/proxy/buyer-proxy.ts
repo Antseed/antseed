@@ -3,7 +3,7 @@ import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
-import { abortReply, addStreamErrorTrailer, SELLER_DID_NOT_FINISH, STREAM_ERROR_TRAILER_HEADER } from '../http/stream-interruption.js'
+import { abortReply, addStreamErrorTrailer, SELLER_DID_NOT_FINISH, STREAM_ERROR_TRAILER_HEADER, type StreamError } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
@@ -950,6 +950,16 @@ function dispatchFailure(
     ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
     ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
   }
+}
+
+/** How often a client that asked for the stream's end to be held gets a comment: well within the 5 minutes of silence after which `fetch` gives up, and apps then repeat the request. */
+const HELD_STREAM_KEEPALIVE_MS = 30_000
+
+/** The buyer's words for a stream that failed with `code`: none that makes apps repeat a request that may be charged for already, such as `timeout`. */
+function safeStreamError(code: string): StreamError {
+  if (code === HELD_STREAM_LIMIT.code) return HELD_STREAM_LIMIT
+  if (code === SELLER_DID_NOT_FINISH.code) return SELLER_DID_NOT_FINISH
+  return { code: 'buyer_stream_error', message: 'The buyer did not finish passing the answer on' }
 }
 
 /** Replies the proxy broke off itself: their `close` is not the client leaving. */
@@ -6717,6 +6727,7 @@ export class BuyerProxy {
     let clientTracker = null as SseStreamTracker | null
     // Set when the client asked for the stream's end to wait until it is known how it ended (`ANTSEED_HOLD_STREAM_END_HEADER`).
     let endHold = null as StreamEndHold | null
+    let holdKeepalive: ReturnType<typeof setInterval> | undefined
     // Asked once the seller's stream has ended, before the adapter ends the client's; answered once.
     let droppedAnswer: boolean | undefined
     const adapterDroppedAnswer = (): boolean =>
@@ -6727,10 +6738,8 @@ export class BuyerProxy {
     // trailer, which the gateway and the system proxy pass on; any other must not take what it got for a whole answer.
     const endFailedStream = (told: boolean, code: string, message: string): void => {
       if (endHold) {
-        // An aborted transfer, or a cause that names a timeout, makes apps repeat a request that may be charged for already.
-        res.write(endHold.fail(code === HELD_STREAM_LIMIT.code ? HELD_STREAM_LIMIT
-          : code === SELLER_DID_NOT_FINISH.code ? SELLER_DID_NOT_FINISH
-            : { code: 'buyer_stream_error', message: 'The buyer did not finish passing the answer on' }))
+        // An aborted transfer makes apps repeat a request too.
+        res.write(endHold.fail(safeStreamError(code)))
         told = true
         if (endHold.overflowed) ({ code, message } = HELD_STREAM_LIMIT)
       }
@@ -6754,10 +6763,11 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
-    const writeToClient = (bytes: Uint8Array): void => {
+    // `failure`: how a client whose stream is held is told of a failure in `bytes` that the adapter made itself.
+    const writeToClient = (bytes: Uint8Array, failure?: StreamError): void => {
       if (bytes.length === 0) return
       flushStreamHead()
-      res.write(endHold ? endHold.push(bytes) : Buffer.from(bytes))
+      res.write(endHold ? endHold.push(bytes, failure) : Buffer.from(bytes))
       clientTracker?.feed(bytes)
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
@@ -6774,8 +6784,9 @@ export class BuyerProxy {
             sellerClock.stopDeadline()
             const at = Date.now()
             // A stream the upstream sent without a content type is read as SSE, as it is served.
-            // So is any stream an adapter translates.
-            const tracker = new SseStreamTracker(streamContentType(streamResponseAdapter ? undefined : startResponse.headers['content-type']))
+            // So is any stream an adapter translates, and a completion whose end is held: the SDKs read it as SSE whatever its type.
+            const holdsCompletion = holdStreamEnd?.trim() === '1' && isCompletionRequestPath(requestForPeer.path)
+            const tracker = new SseStreamTracker(streamContentType(streamResponseAdapter || holdsCompletion ? undefined : startResponse.headers['content-type']))
             stream.start = { at, body: startResponse.body, tracker }
             sellerTracker = tracker
             const adaptedStartResponse = streamResponseAdapter
@@ -6799,7 +6810,16 @@ export class BuyerProxy {
             // Transfer-Encoding and Trailer are never passed on (`withoutRouterHeaders`).
             advertisedStreamErrorTrailer = streamsAnswer && res.useChunkedEncodingByDefault !== false
             if (advertisedStreamErrorTrailer) streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
-            if (holdStreamEnd?.trim() === '1' && requestProtocol && streamsAnswer && isSseContentType(streamingHeaders['content-type'])) endHold = new StreamEndHold(requestProtocol)
+            const sse = isSseContentType(streamingHeaders['content-type'])
+            // Any other stream of another type can be binary, such as speech.
+            if (holdStreamEnd?.trim() === '1' && requestProtocol && streamsAnswer && (sse || holdsCompletion)) {
+              const hold = endHold = new StreamEndHold(requestProtocol)
+              // Only whole events are passed on, so a comment never lands inside one.
+              holdKeepalive = setInterval(() => {
+                if (res.headersSent && !res.writableEnded && (sse || hold.sawEvent)) res.write(': keepalive\n\n')
+              }, HELD_STREAM_KEEPALIVE_MS)
+              holdKeepalive.unref()
+            }
             if (streamResponseAdapter) {
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
               traceFor(res)?.noteFirstByte(at)
@@ -6822,7 +6842,8 @@ export class BuyerProxy {
               // Asked before the adapter reads the chunk: the seller's end in it would end the client's stream too.
               const dropped = chunk.done ? adapterDroppedAnswer() : started.tracker.droppedSoFar()
               const adapted = dropped ? failDroppedAnswer() : streamResponseAdapter.adaptChunk(chunk)
-              for (const adaptedChunk of adapted) writeToClient(adaptedChunk.data)
+              const failure = dropped || streamResponseAdapter.outcome() === 'cut_off' ? SELLER_DID_NOT_FINISH : undefined
+              for (const adaptedChunk of adapted) writeToClient(adaptedChunk.data, failure)
             }
           },
         }, nodeRequestOptions)
@@ -7133,8 +7154,13 @@ export class BuyerProxy {
               trace.interrupted = fault === 'buyer' || endHold?.overflowed ? 'buyer' : 'seller'
             }
           }
+          const trailerCode = hitBufferLimit
+            ? 'buyer_stream_limit'
+            : (fault === 'buyer'
+              ? (faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error')
+              : 'upstream_stream_interrupted')
           for (const chunk of ending) {
-            writeToClient(chunk.data)
+            writeToClient(chunk.data, safeStreamError(trailerCode))
           }
           const clientEnding = (clientTracker ?? sellerTracker)?.finish().ending
           // A reply with no body, or with an error status, already said all it can: only the local limit cuts an error's body short.
@@ -7146,11 +7172,6 @@ export class BuyerProxy {
             // limit, where what came after that answer was dropped.
             const told = streamedStatusCode >= 200
               && (clientEnding === 'failed' || (clientEnding === 'finished' && !hitBufferLimit && !adapterDroppedAnswer()))
-            const trailerCode = hitBufferLimit
-              ? 'buyer_stream_limit'
-              : (fault === 'buyer'
-                ? (faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error')
-                : 'upstream_stream_interrupted')
             endFailedStream(told, trailerCode, hitBufferLimit ? 'Response exceeded local stream buffer limit' : message)
           }
         }
@@ -7231,6 +7252,7 @@ export class BuyerProxy {
 
       return failureResult
     } finally {
+      clearInterval(holdKeepalive)
       sellerClock.stopDeadline()
       const remaining = (this._inFlightBySeller.get(sellerKey) ?? 1) - 1
       if (remaining > 0) this._inFlightBySeller.set(sellerKey, remaining)

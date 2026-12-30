@@ -989,6 +989,8 @@ export class StreamEndHold {
   failed = false
   /** It failed because more had to be kept than `MAX_HELD_CHARS`. */
   overflowed = false
+  /** It had an event, so it is one whatever its content type says. */
+  sawEvent = false
   private scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
   private holding = false
@@ -999,14 +1001,15 @@ export class StreamEndHold {
     private readonly rewrite: (block: string) => string = (block) => `${block}\n\n`,
   ) {}
 
-  /** What of the stream passes on now. */
-  push(chunk: Uint8Array): string {
+  /** What of the stream passes on now. A failure in `chunk` is told as `toldAs`, when that is given. */
+  push(chunk: Uint8Array, toldAs?: StreamError): string {
     if (this.failed) return ''
     let out = ''
     for (const block of this.scanner.push(this.decoder.decode(chunk, { stream: true }))) {
       const event = parseSseBlock(block)
       const ending = event && endingForClient(event)
-      if (event && ending === 'failure') return out + this.passFailure(block, event)
+      if (event) this.sawEvent = true
+      if (event && ending === 'failure') return out + (toldAs ? this.fail(toldAs) : this.passFailure(block, event))
       if (ending === 'end') this.holding = this.scanner.dropComments = true
       if (!this.holding) out += this.rewrite(block)
       else if (event) this.held += this.rewrite(block)
@@ -1031,11 +1034,13 @@ export class StreamEndHold {
     return this.rewrite(streamErrorEvent(this.protocol, error).trimEnd())
   }
 
+  /** The seller's own failure event, or one of the buyer's for one that clients would skip. */
   private passFailure(block: string, { event: name, data }: ParsedSseEvent): string {
     const event = parseJsonObject(data)
-    // The SDKs go by the event's name over Messages, and by its `error` over Chat Completions.
+    // The SDKs go by the event's name over Messages, by its `type` over Responses, and by its `error` over Chat Completions.
     const readable = this.protocol === 'anthropic-messages' ? name?.trim() === 'error'
-      : this.protocol === 'openai-responses' || event === null || Boolean(event['error'])
+      : this.protocol === 'openai-responses' ? isStreamErrorType(event?.['type'])
+        : event === null || Boolean(event['error'])
     if (!readable) return this.fail(SELLER_DID_NOT_FINISH)
     this.noteFailure()
     return this.rewrite(block)

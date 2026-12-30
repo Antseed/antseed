@@ -10967,6 +10967,8 @@ async function streamOverHttp(options: {
   chunks?: 'one' | 'bytes' | 'last'
   /** The chunks the seller sends after `frames`; when it closes, the last of them ends the stream. */
   then?: string[]
+  /** Runs after `frames`, while the seller sends nothing. */
+  silent?: () => Promise<void>
   onReply?: (res: ServerResponse) => void
   /** `replyClosed` settles once the buyer has let go of the reply. */
   request?: (port: number, path: string, body: string, replyClosed: Promise<void>) => ReturnType<typeof collectStreamingHttpOutcome>
@@ -10992,6 +10994,7 @@ async function streamOverHttp(options: {
     const parts = chunks === 'bytes' ? Array.from(Buffer.from(frames), (byte) => Buffer.of(byte)) : [Buffer.from(frames)]
     for (const data of parts) callbacks.onResponseChunk?.({ requestId: sent.requestId, data, done: chunks === 'last' })
     if (chunks === 'last') return { ...start, body: Buffer.from(frames) }
+    await options.silent?.()
     then.forEach((data, index) => callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(data), done: end === 'closes' && index === then.length - 1 }))
     if (end !== 'closes') throw STREAM_END_ERRORS[end]()
     return { ...start, body: Buffer.from(frames + then.join('')) }
@@ -11267,6 +11270,26 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['Messages: half, closes', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF }, /event: error\ndata: \{"type":"error"/],
     ['Responses: half, closes', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF }, /event: error\ndata: \{"type":"error"/],
     ['more text after the finish reason', { frames: CHAT_HALF + CHAT_STOP + CHAT_HALF }, /\ndata: \{"error":\{/],
+    // The adapter's own failure would say `server_error`, which apps repeat a request on.
+    ...(['openai-chat-completions', 'anthropic-messages'] as const).flatMap((seller) => ([
+      ['closes', undefined], ['connection lost', LOST], ['timeout', 'timeout'],
+    ] as const).map(([label, end]): [string, Parameters<typeof streamOverHttp>[0], RegExp] => [
+      `Responses translated from ${seller}: half, ${label}`,
+      { path: '/v1/responses', seller, frames: seller === 'anthropic-messages' ? MESSAGES_HALF : CHAT_HALF, ...(end ? { end } : {}) },
+      /event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted","message":"The seller did not finish the answer"/,
+    ])),
+    ['Responses translated, part of the answer lost', { path: '/v1/responses', frames: CHAT_HALF, then: [CHAT_STOP + chatEvent({ content: 'more' }), DONE] }, /event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted"/],
+    // The SDKs read the stream as SSE whatever its type.
+    ...['text/plain', 'application/json'].flatMap((type): Array<[string, Parameters<typeof streamOverHttp>[0], RegExp]> => [
+      [`${type}: half, closes`, { frames: CHAT_HALF, sellerHeaders: { 'content-type': type } }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
+      [`${type}: half, connection lost`, { frames: CHAT_HALF, sellerHeaders: { 'content-type': type }, end: LOST }, /\ndata: \{"error":\{/],
+      [`${type}: whole, held open until the timeout`, { frames: CHAT_HALF + CHAT_STOP + DONE, sellerHeaders: { 'content-type': type }, end: 'timeout' }, /\ndata: \{"error":\{/],
+      [`${type}, Messages: whole, held open until the timeout`, { ...NATIVE_MESSAGES, frames: messagesWhole, sellerHeaders: { 'content-type': type }, end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
+      [`${type}, Responses: half, connection lost`, { ...NATIVE_RESPONSES, frames: RESPONSES_HALF, sellerHeaders: { 'content-type': type }, end: LOST }, /event: error\ndata: \{"type":"error"/],
+    ]),
+    // SDKs skip a Responses failure whose data does not say that it is one.
+    ['Responses: response.failed with empty data', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}event: response.failed\ndata: {}\n\n` }, /event: error\ndata: \{"type":"error"/],
+    ['Responses: an error whose data has no type', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}event: error\ndata: {"message":"x"}\n\n` }, /event: error\ndata: \{"type":"error"/],
   ]
   for (const [label, options, error] of failures) {
     await t.test(label, async () => {
@@ -11276,7 +11299,7 @@ test('a client that asks for it gets the end of a stream only once it is known h
       assert.match(run.outcome.body, error)
       assert.doesNotMatch(run.outcome.body, stops, 'never both an error and an end')
       assert.equal(run.outcome.body.split(/data: \{(?:"type":"(?:error|response\.failed)"|"error")/).length - 1, 1, 'one error')
-      assert.doesNotMatch(run.outcome.body, /timed? ?out|terminated/i, 'nothing that makes an app repeat the request')
+      assert.doesNotMatch(run.outcome.body, /timed? ?out|terminated|server.?error/i, 'nothing that makes an app repeat the request')
       assert.equal(run.telemetry, 'failed')
       assert.ok(!run.routerResults.includes(true), 'no success for the seller')
       assert.equal(run.sentHeaders['x-antseed-hold-stream-end'], undefined, 'the seller does not get the header')
@@ -11290,6 +11313,8 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['Messages', { ...NATIVE_MESSAGES, frames: messagesWhole }],
     ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + responsesEnd('completed') }],
     ['another format', { frames: namedEvent('image_generation.partial_image', { b64_json: 'AAAA' }) }],
+    ['text/plain', { frames: CHAT_HALF + CHAT_STOP + DONE, sellerHeaders: { 'content-type': 'text/plain' } }],
+    ['one JSON body', { frames: '{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"whole"},"finish_reason":"stop"}]}', sellerHeaders: { 'content-type': 'application/json' } }],
   ]
   for (const [label, options] of wholes) {
     for (const chunks of ['one', 'bytes'] as const) {
@@ -11313,6 +11338,39 @@ test('a client that asks for it gets the end of a stream only once it is known h
       assert.equal(run.peerFailed, false, 'the buyer\'s own limit')
     })
   }
+})
+
+test('a client that asks for the end to be held gets a comment while the seller is silent', async (t) => {
+  const quiet = async (options: Omit<Parameters<typeof streamOverHttp>[0], 'silent'>) => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    try {
+      return (await streamOverHttp({
+        ...options,
+        silent: async () => {
+          for (let i = 0; i < 3; i += 1) t.mock.timers.tick(30_000)
+          await new Promise((resolve) => setImmediate(resolve))
+        },
+      })).outcome.body
+    } finally {
+      t.mock.timers.reset()
+    }
+  }
+  const clientHeaders = { 'x-antseed-hold-stream-end': '1' }
+  const comments = ': keepalive\n\n'.repeat(3)
+  const end = CHAT_STOP + DONE
+  assert.equal(await quiet({ frames: CHAT_HALF + end, clientHeaders }), CHAT_HALF + comments + end, 'while the end is held')
+  assert.equal(await quiet({ frames: CHAT_HALF + CHAT_STOP.slice(0, 20), then: [CHAT_STOP.slice(20) + DONE, ''], clientHeaders }), CHAT_HALF + comments + end, 'never inside an event')
+  assert.match(await quiet({ path: '/v1/responses', frames: CHAT_HALF, then: [end, ''], clientHeaders }), /half[^]*(?:: keepalive\n\n){3}[^]*response\.completed/, 'translated')
+  assert.equal(await quiet({ frames: CHAT_HALF + end, sellerHeaders: { 'content-type': 'text/plain' }, clientHeaders }), CHAT_HALF + comments + end, 'events of another type')
+  const json = '{"id":"c1","choices":[]}'
+  assert.equal(await quiet({ frames: json, sellerHeaders: { 'content-type': 'application/json' }, clientHeaders }), json, 'no comment in a JSON body')
+  assert.equal(await quiet({ frames: CHAT_HALF + end }), CHAT_HALF + end, 'only a client that asks')
+})
+
+test('a held stream leaves speech as it is', async () => {
+  const frames = 'ID3\r\r\n\naudio: x\r\n'
+  const run = await streamOverHttp({ path: '/v1/audio/speech', seller: 'openai-audio-speech', frames, sellerHeaders: { 'content-type': 'audio/mpeg' }, clientHeaders: { 'x-antseed-hold-stream-end': '1' } })
+  assert.equal(run.outcome.body, frames)
 })
 
 test('an HTTP/1.0 client sees a stream that did not finish as a failed transfer', async (t) => {

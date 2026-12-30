@@ -8,6 +8,6 @@
   - A seller that finishes an answer but holds the stream open until the timeout no longer gets credit for it.
   - An HTTP/1.0 client, whose answer ends when the connection closes, gets a connection reset for one that broke off.
   - The system proxy tells an app that an answer failed also when it fails after its last event. Before, the app got that event and a normal end.
-  - A client that cannot read trailers can send `x-antseed-hold-stream-end: 1`: a streamed answer that fails or breaks off then ends with one error event, never with its last event or a dropped connection. It needs this version of the buyer proxy.
+  - A client that cannot read trailers can send `x-antseed-hold-stream-end: 1`: a streamed answer that fails or breaks off then ends with one error event, never with its last event or a dropped connection, also when the buyer translates it or the seller sends it with another content type. The buyer sends such a client a comment every 30 seconds, so it does not give up on a silent stream. It needs this version of the buyer proxy.
   - A stream whose lines end in a bare CR is read like any other.
 - Desktop: a chat reply that breaks off, or whose seller finishes the answer but holds the stream open until the timeout, ends with an error, not as a finished reply. The chat no longer sends the request again by itself, which could be charged twice.
