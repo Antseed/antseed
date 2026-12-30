@@ -55,6 +55,16 @@ export const TEE_REFERENCE_UPSTREAMS: ReadonlyMap<string, ReadonlySet<string>> =
 const VENICE = 'https://api.venice.ai'
 /** Other names of a maker in front of its model ids, besides the audited id's own prefix. */
 const MAKER_NAMES: Readonly<Record<string, readonly string[]>> = { 'z-ai': ['zai', 'zai-org'] }
+/**
+ * Venice's own ids of models it names without the dot of their version, by audited id, as its public model list gives them.
+ * Each is listed and none derived: `openai-gpt-61-sol-ultrafast` and `openai-gpt-62-sol-pro` are other models.
+ */
+const VENICE_IDS: ReadonlyMap<string, string> = new Map([
+  ['openai/gpt-6.1-sol', 'openai-gpt-61-sol'],
+  ['openai/gpt-6.1-terra', 'openai-gpt-61-terra'],
+  ['openai/gpt-6.2-astra', 'openai-gpt-62-astra'],
+  ['openai/gpt-6.2-sol', 'openai-gpt-62-sol'],
+])
 const NODE_EVIDENCE = 'seller-node-tee-genuine'
 const CONTROL_TIMEOUT_MS = 40_000
 /** The most the check before the first question may take, whoever still waits for it. */
@@ -153,9 +163,11 @@ export function judgeTeeReference(
 
 /**
  * Whether the upstream is asked for exactly the audited model. A path, `latest` or a date may name another snapshot or
- * a customer's own model, so only the case of A to Z, a version's `.` written as `-`, and the maker's own prefix may differ.
+ * a customer's own model, so only the case of A to Z, a version's `.` written as `-`, and the maker's own prefix may differ,
+ * or it is the id Venice has for the model (`VENICE_IDS`).
  */
-function isExactModel(attested: string, audited: string): boolean {
+function isExactModel(attested: string, audited: string, origin: string): boolean {
+  if (origin === VENICE && VENICE_IDS.get(audited.toLowerCase()) === attested) return true
   const plain = (id: string): string => id.replace(/[A-Z]/g, (letter) => letter.toLowerCase()).replaceAll('.', '-')
   const [, maker, model] = /^(?:([^/]+)\/)?(.+)$/.exec(plain(audited))!
   const makers = maker ? [maker, ...(MAKER_NAMES[maker] ?? [])] : []
@@ -207,7 +219,7 @@ function attestedUpstream(
     if (provider.fallbackUpstreams?.length) return `it may send ${service} to a fallback upstream`
     for (const [name, settings] of offered) {
       const model = settings.upstreamModel ?? name
-      if (!isExactModel(model, upstreamModel)) return `it serves ${service} as ${model}, not ${upstreamModel}`
+      if (!isExactModel(model, upstreamModel, origin)) return `it serves ${service} as ${model}, not ${upstreamModel}`
       const offer = { protocol, endpoint, model }
       if (served && !sameUpstream(served, offer)) {
         return `it may send ${service} to ${served.endpoint} as ${served.model} or to ${endpoint} as ${model}: a reference has one upstream`
@@ -244,7 +256,7 @@ function bodyInjectProblem({ bodyInject, bodyInjectOmitted }: AttestedSellerConf
 interface Gate {
   /** The rounds that passed `judgeTeeReference`, by nonce, with the protocol each is attested for. */
   accepted: Map<string, string>
-  /** Rounds, by nonce, on which the seller was asked in a protocol it is not attested for, and why that is refused. */
+  /** Rounds, by nonce, whose answers cannot count although they passed, and why: shared by every upstream asked of the seller. */
   misasked: Map<string, string>
   /** The check before the first request, shared by its callers; cleared when a round is refused, so nothing more is asked on an old pass. */
   ready: Promise<unknown> | null
@@ -252,12 +264,21 @@ interface Gate {
   readyAt: number
 }
 const gates = new Map<string, Gate>()
+const misaskedRounds = new Map<string, Gate['misasked']>()
+
+/** The entry of `key` in `map`, made when there is none. */
+function entryOf<T>(map: Map<string, T>, key: readonly unknown[], make: () => T): T {
+  const name = JSON.stringify(key)
+  const entry = map.get(name) ?? make()
+  map.set(name, entry)
+  return entry
+}
 
 function gateOf(route: TeeReferenceRoute): Gate {
-  const key = JSON.stringify([route.baseUrl, route.peerId, route.service, route.upstreamModel, route.upstream ?? null, route.dataDir])
-  const gate = gates.get(key) ?? { accepted: new Map(), misasked: new Map(), ready: null, readyAt: 0 }
-  gates.set(key, gate)
-  return gate
+  const seller = [route.baseUrl, route.peerId, route.service, route.upstreamModel, route.dataDir]
+  return entryOf(gates, [...seller, route.upstream ?? null], () => ({
+    accepted: new Map(), misasked: entryOf(misaskedRounds, seller, () => new Map()), ready: null, readyAt: 0,
+  }))
 }
 
 /**
@@ -301,7 +322,11 @@ export interface AnswerCover { nonce: string | null; protocol: string | null }
 export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, protocol }: AnswerCover, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
   const gate = gateOf(route)
   if (!isAttestationNonce(nonce)) {
-    throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: the buyer proxy did not name the attestation of its answer; update the buyer and its TEE verifier`)
+    const reason = 'the buyer proxy did not name the attestation of its answer; update the buyer and its TEE verifier'
+    // Which round covered it is unknown, so none seen so far counts any more: the seller is asked again only on a new one.
+    for (const known of gate.accepted.keys()) gate.misasked.set(known, reason)
+    gate.accepted.clear()
+    refuse(route, gate, reason)
   }
   // A round whose file was pruned meanwhile is read and kept again: each answer's evidence is there when it is recorded.
   if (gate.accepted.get(nonce) === protocol && await stat(teeAttestationPath(route.dataDir, nonce)).catch(() => null)) return nonce
@@ -391,18 +416,22 @@ interface Choice {
   search: Promise<TeeReferenceRoute> | null
   /** The seller in use, once found. */
   seller: TeeReferenceRoute | null
-  /** When each seller last failed as this reference (`performance.now()`): for a while it is tried only after the others. */
+  /**
+   * When each seller last failed as this reference (`performance.now()`): for a while it is tried only after the others.
+   * Shared by every upstream and price: a new bank, which looks on any upstream, must not start on the seller that just failed.
+   */
   failed: Map<string, number>
 }
 /** Routes that failed: each search gives a new one, so a late failure of an earlier choice says nothing about a later one. */
 const dropped = new WeakSet<TeeReferenceRoute>()
 const choices = new Map<string, Choice>()
+const failures = new Map<string, Choice['failed']>()
 
 function choiceOf({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice }: TeeReferenceSearch): Choice {
-  const key = JSON.stringify([baseUrl, service, upstreamModel, upstream ?? null, dataDir, maxPrice])
-  const choice = choices.get(key) ?? { search: null, seller: null, failed: new Map() }
-  choices.set(key, choice)
-  return choice
+  const model = [baseUrl, service, upstreamModel, dataDir]
+  return entryOf(choices, [...model, upstream ?? null, maxPrice], () => ({
+    search: null, seller: null, failed: entryOf(failures, model, () => new Map()),
+  }))
 }
 
 /**

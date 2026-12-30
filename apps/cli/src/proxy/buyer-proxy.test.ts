@@ -543,8 +543,8 @@ function makeRoutingPeer(seed: string): PeerInfo {
   return peer
 }
 
-function makePinnedRouterFixture() {
-  const fixture = makeRankedRoutingFixture([200, 200, 200])
+function makePinnedRouterFixture(statuses = [200, 200, 200]) {
+  const fixture = makeRankedRoutingFixture(statuses)
   const routingPeer = makeRoutingPeer('d')
   const peers = [...fixture.peers, routingPeer]
   ;(fixture.proxy as any)._getPeers = async () => peers
@@ -569,6 +569,21 @@ test('a routing service pinned as the model ranks and serves the request without
   assert.equal(calls.requests.length, 1)
   assert.equal(calls.requests[0]!.peer.peerId, peers[0]!.peerId)
   assert.equal(JSON.parse(Buffer.from(calls.requests[0]!.request.body).toString()).model, 'model-a')
+})
+
+test('an answer after a failed recommendation does not name the attestation of the seller that failed', async () => {
+  const { proxy, peers, calls, routingPeer, model } = makePinnedRouterFixture([503, 200])
+  for (const peer of [...peers, routingPeer]) peer.capabilities = ['verifier.antseed-verifier']
+  ;(proxy as any)._verifyPeer = async (peer: PeerInfo) => ({
+    ok: true, verified: true, sdk: 'antseed-verifier', sellerNodeVerified: true, boundTo: null,
+    ...(peer === peers[0] ? { attestation: { nonce: 'a'.repeat(64), channelBinding: null, evidence: {}, localOverrides: [] } } : {}),
+  })
+  const request = makeProxyRequest({ headers: { 'x-antseed-require-tee': '1' }, body: { model, messages: [{ role: 'user', content: 'Hello' }] } })
+  Object.assign(request, { socket: { remoteAddress: '127.0.0.1' } })
+  const response = await invokeProxy(proxy, request)
+  assert.equal(response.statusCode, 200, response.body)
+  assert.deepEqual(calls.requests.map(({ peer }) => peer.peerId), [peers[0]!.peerId, peers[1]!.peerId])
+  assert.deepEqual([response.headers['x-antseed-tee-attestation'], response.headers['x-antseed-service-protocol']], [undefined, undefined])
 })
 
 test('the body routing object sets the tradeoff for a pinned router and never reaches a seller', async () => {

@@ -118,6 +118,27 @@ test('an answer whose attestation the buyer proxy does not name is no reference 
   await refuses(context, attestedVerdict('glm-5.3', nonce('3')), /did not name the attestation of its answer/, { namesAttestation: false, asked: 1 })
 })
 
+test('answers whose attestation is not named are paid for once per round and seller, and another seller takes over', async (context) => {
+  const named = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('3')), () => 'answer', { namesAttestation: false })
+  const oracle = oracleOn(named)
+  for (let question = 0; question < 4; question += 1) assert.equal((await countTokens(oracle))[0]!.inputTokens, null)
+  assert.equal(named.asked.length, 1)
+
+  const cheaper = '1'.repeat(40)
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [other('1', 0.1, attestedVerdict('glm-5.3', nonce('b')))] })
+  const fetchFn: typeof fetch = async (url, init) => {
+    const response = await fetch(url, init)
+    if (new Headers(init?.headers).get('x-antseed-pin-peer') !== cheaper) return response
+    const headers = new Headers(response.headers)
+    headers.delete('x-antseed-tee-attestation')
+    return new Response(await response.arrayBuffer(), { status: response.status, headers })
+  }
+  for (let question = 0; question < 3; question += 1) {
+    assert.equal((await askOn(buyer, { config: anySeller, fetchFn })).results[0]!.attestation, nonce('a'))
+  }
+  assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [cheaper, TEE_PEER, TEE_PEER, TEE_PEER])
+})
+
 test('a seller attested again on another upstream loses the answer that shows it, is asked nothing more, and its round is kept', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('4')), () => 'answer')
   const oracle = oracleOn(buyer)
@@ -308,15 +329,20 @@ test('only the audited model\'s exact id is the reference: no other path, alias 
     ['tunedModels/gemini-2-5-flash', 'google/gemini-2.5-flash'],
     ['qwen3-max-2025-09-23', 'qwen/qwen3-max'],
     ['\u212Aimi-k3', 'moonshotai/kimi-k3'],
+    ['openai-gpt-61-sol-ultrafast', 'openai/gpt-6.1-sol'], ['openai-gpt-62-sol-pro', 'openai/gpt-6.2-sol'], ['openai-gpt-62-astra-pro', 'openai/gpt-6.2-astra'],
+    ['openai-gpt-61-sol', 'openai/gpt-6.2-sol'], ['openai-gpt-61-sol', 'openai/gpt-61-sol-preview'], ['openai-gpt-63-astra', 'openai/gpt-6.3-astra'],
   ] as const) {
     assert.equal(problemOf(attested, audited), `it serves ${TEE_SERVICE} as ${attested}, not ${audited}`)
   }
   for (const [attested, audited] of [
     ['glm-5.3', 'z-ai/glm-5.3'], ['GLM-5.3', 'z-ai/glm-5.3'], ['z-ai/glm-5.3', 'z-ai/glm-5.3'], ['zai-org-glm-5-3', 'z-ai/glm-5.3'],
     ['claude-opus-5-5', 'anthropic/claude-opus-5.5'], ['gpt-4o', 'openai/gpt-4o'], ['qwen3-max', 'qwen/qwen3-max'],
+    ['openai-gpt-61-sol', 'openai/gpt-6.1-sol'], ['openai-gpt-61-terra', 'openai/gpt-6.1-terra'], ['openai-gpt-62-astra', 'openai/gpt-6.2-astra'], ['openai-gpt-62-sol', 'openai/gpt-6.2-sol'],
   ] as const) {
     assert.equal(problemOf(attested, audited), null, attested)
   }
+  const onMaker = attestedVerdict('openai-gpt-61-sol', nonce('0'), { provider: { baseUrl: 'https://api.openai.com' } }).metadata!['sellerConfig'] as { configJson: string }
+  assert.equal(problemOf('openai-gpt-61-sol', 'openai/gpt-6.1-sol', onMaker.configJson), `it serves ${TEE_SERVICE} as openai-gpt-61-sol, not openai/gpt-6.1-sol`, 'Venice\'s ids count on Venice only')
 })
 
 test('a coding-only alias counts only for a request that names it, as when the buyer picks a service', () => {

@@ -458,6 +458,18 @@ test('a round stays readable as it was judged after later checks replace the ver
   service.close();
 });
 
+test('a pass whose round is of another connection is read without that round', async () => {
+  const service = new TeeVerification(strict);
+  const live = '1'.repeat(64);
+  service.noteRead(peer.peerId);
+  await service.verifyForDisplay(peer, async () => ({
+    ...pass, channelBinding: live, attestation: { nonce: '1'.repeat(64), channelBinding: '2'.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] },
+  }));
+  const [read] = service.snapshot([peer], { peerId: peer.peerId, connectionOf: () => live }).evidence;
+  assert.deepEqual([read!.sellerNodeVerified, read!.attestation], [true, undefined]);
+  service.close();
+});
+
 test('a per-seller read tells a pass only for the buyer\'s own live connection', async () => {
   const service = new TeeVerification(strict);
   const passOn = (digit: string) => async () => ({

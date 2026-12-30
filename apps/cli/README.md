@@ -705,7 +705,7 @@ use only that seller; `pricing` is its limit too.
 
 With `requireTee`, question sets, token counts and replies of that model are taken only
 from answers covered by a passing seller-node attestation whose config sends the model,
-under its exact id (no `-latest`, date or other path) and without a fallback, to a trusted upstream: the API of the model's own maker,
+under its exact id (no `-latest`, date or other path; Venice's own ids for GPT-6.1 and GPT-6.2 are known) and without a fallback, to a trusted upstream: the API of the model's own maker,
 Venice, or an upstream that runs the model in a TEE itself (Phala, RedPill), while the seller's
 attestation carries that upstream's own TEE quote, made for the same check, too (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
 system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
@@ -715,7 +715,14 @@ that accept more than the published rules (`ANTSEED_VERIFIER_NODE_BUILDS`,
 `ANTSEED_VERIFIER_CS_JWKS_URL`, or `ANTSEED_VERIFIER_REQUIRED_CAPS` without a default
 capability). Every raw attestation is kept in `verifier/tee-attestations/` in the data
 directory, which must be the running buyer's, up to 512 MB (the oldest go first), and the
-audit's records name the attestation of each reference answer. Contrast models still come from `referenceEndpoint`.
+audit's records name the attestation of each reference answer.
+
+The contrast models of such a model are asked on attested sellers too: any seller that qualifies for
+the contrast model by the same rule, for at most $3 per 1M input and $15 per 1M output tokens. This needs no
+setting. A contrast model for which none qualifies, or whose seller fails during the build, is asked at
+`referenceEndpoint`, so that is still needed. The build's log names the source of each, and the question set records the contrast models
+that stayed on an attested upstream (`generator.params.attestedContrasts`). A contrast model never decides which
+answer is right; the audited model itself is never asked at `referenceEndpoint`.
 
 An attestation proves which API the seller asks, not that one deployment answers there. So when
 the reference's answers name no provider, the tokenizer pre-check and the cap, echo and randomness

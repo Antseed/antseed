@@ -6218,7 +6218,8 @@ export class BuyerProxy {
         )
       }
       // Only a local caller that asked for TEE itself is told which attestation covered its answer, never a gateway client.
-      if (outcome.attestation && outcome.attestation.channelBinding === outcome.boundTo && !gatewayRouted && requestPolicy?.requireTee === true && !res.headersSent) {
+      // Not for a recommendation either: the next one may be answered by another seller.
+      if (source === 'direct' && outcome.attestation && outcome.attestation.channelBinding === outcome.boundTo && !gatewayRouted && requestPolicy?.requireTee === true && !res.headersSent) {
         res.setHeader(ANTSEED_TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
         const protocol = selectedPlan?.selection?.targetProtocol ?? requestProtocol
         if (protocol) res.setHeader(ANTSEED_SERVICE_PROTOCOL_HEADER, protocol)

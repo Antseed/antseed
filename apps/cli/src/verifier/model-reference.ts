@@ -114,6 +114,8 @@ const CANDIDATE_COUNT = 300
 const CANDIDATE_BATCH_SIZE = 20
 const DEFAULT_MAX_REQUESTS_PER_BUILD = 2_000
 const DEFAULT_BATCH_RETRY_COUNT = 3
+/** The most an attested seller may charge for a contrast model, per 1M tokens; above it, `referenceEndpoint` is asked. */
+const ATTESTED_CONTRAST_MAX_PRICE: VerifierModelPricingConfig = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }
 const DEFAULT_RETRY_BASE_DELAY_MS = 500
 /**
  * First wait after a 429 that gives no Retry-After, doubling per attempt up to
@@ -463,6 +465,21 @@ export async function buildModelReference(input: {
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
   }))
+  // An audited model that is asked on an attested seller has its contrast models asked on one too, where one qualifies.
+  const targetKey = normalized(modelConfig.upstreamModel)
+  const contrastModels = modelConfig.contrastModels.filter((model) => normalized(model) !== targetKey)
+  const endpointContrasts = new Map(contrastModels.map((model) => [normalized(model), routesByModel.get(normalized(model))!]))
+  const recordedContrasts = settings && recordedAttestedContrasts(settings)
+  for (const model of contrastModels) {
+    const recorded = recordedContrasts?.get(normalized(model))
+    // More questions of a bank ask each contrast where its first ones were asked.
+    if (settings && !recorded) continue
+    const route = await attestedContrastRoute(model, routesByModel.get(targetKey)!, recorded, input.fetchFn ?? fetch, input.log)
+    if (route) routesByModel.set(normalized(model), route)
+  }
+  /** Which source answers a contrast is no part of a build: the checkpoint keeps each answer under its own route. */
+  const buildRoutes = (): Array<[string, ReferenceRequestRoute]> => [...routesByModel.entries()]
+    .filter(([key]) => key === targetKey || !routesByModel.get(targetKey)!.tee)
   // The request timeout is part of the measurement (it decides which slow answers count), so a
   // bank keeps the one it was enrolled with.
   const timeoutMs = settings?.queryProfile.requestTimeoutMs ?? input.config?.probeRequestTimeoutMs ?? 120_000
@@ -488,14 +505,16 @@ export async function buildModelReference(input: {
   for (const entry of Object.values(initialDiscovery?.contrasts ?? {})) {
     const key = normalized(entry.model)
     const route = routesByModel.get(key)
-    if (route && route.type !== 'antseed') routesByModel.set(key, routeWithThinkingStrategy(route, entry.strategy))
+    // The recorded setting was found on the recorded source; on another one the model gets room to think instead.
+    const moved = recordedContrasts?.has(key) && !route?.tee
+    if (route) routesByModel.set(key, routeWithThinkingStrategy(route, moved ? 'bare-expanded' : entry.strategy))
   }
   const discoveryCheckpointPath = join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.thinking.json`)
   const discoveryCheckpoint = discover ? await ReferenceBuildCheckpoint.open(discoveryCheckpointPath, canonicalHashBytes32({
     version: 1,
     model: normalized(input.model),
     ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
-    routesByModel: [...routesByModel.entries()],
+    routesByModel: buildRoutes(),
   })) : null
   const discoveryUsedBefore = discoveryCheckpoint?.requestsUsed ?? 0
   if (discoveryUsedBefore > 0) {
@@ -516,14 +535,19 @@ export async function buildModelReference(input: {
   }) : null
   let thinkingDiscovery: ReferenceThinkingDiscoveryRecordV1 | undefined
   if (discoveryQuery) {
-    const targetKey = normalized(modelConfig.upstreamModel)
     const modelNames = new Map([modelConfig.upstreamModel, ...modelConfig.contrastModels].map((model) => [normalized(model), model]))
-    const discovered = await allSettledOrThrow([...routesByModel.entries()].map(async ([key, route]) => {
+    type Discovered = readonly [string, ReferenceRequestRoute, { strategy: ThinkingDiscoveryStrategy; attempts: ThinkingDiscoveryAttemptV1[] } | null]
+    const discoverRoute = async (key: string, route: ReferenceRequestRoute): Promise<Discovered> => {
       const isTarget = key === targetKey
       const model = modelNames.get(key) ?? route.model
-      if (route.type === 'antseed') return [key, route, null] as const
+      if (isTarget && route.type === 'antseed') return [key, route, null] as const
       try {
-        const probe: ThinkingDiscoveryProbe = (attempt) => discoveryQuery.probeThinking!(model, routeWithThinkingStrategy(route, attempt.strategy), attempt.maxTokens)
+        const probe: ThinkingDiscoveryProbe = async (attempt) => {
+          const reply = await discoveryQuery.probeThinking!(model, routeWithThinkingStrategy(route, attempt.strategy), attempt.maxTokens)
+          // No refusal of this setting: another one would fail on the seller in the same way.
+          if (route.tee && !reply.ok && (reply.status === null || reply.status >= 500 || reply.status === 429)) throw new TeeReferenceError(reply.failure)
+          return reply
+        }
         // The audited model's setting comes from the audit rules' table: checked, never chosen. Contrast models are
         // only asked to build the bank, and keep discovery.
         // Only on OpenRouter with a provider pin, where the table's field is OpenRouter's (`auditThinkingForBank`).
@@ -549,6 +573,10 @@ export async function buildModelReference(input: {
       } catch (error) {
         // Out of requests is not a finding about the route: stop, and the next run continues.
         if (error instanceof ReferenceRequestBudgetError) throw error
+        if (route.tee && !(error instanceof ThinkingDiscoveryError && error.attempts.some((attempt) => attempt.validAnswers !== null))) {
+          input.log?.(`contrast model ${model} is asked at referenceEndpoint: its attested seller did not answer (${asError(error).message})`)
+          return discoverRoute(key, endpointContrasts.get(key)!)
+        }
         if (isTarget && !(input.config?.referenceAllowThinking === true && error instanceof ThinkingDiscoveryError
           && !asError(error).message.includes('refused every request'))) {
           throw error
@@ -557,7 +585,8 @@ export async function buildModelReference(input: {
         const attempts = error instanceof ThinkingDiscoveryError ? error.attempts : []
         return [key, routeWithThinkingStrategy(route, 'bare-expanded'), { strategy: 'bare-expanded' as const, ...thinkingStrategyRequest('bare-expanded'), attempts }] as const
       }
-    }))
+    }
+    const discovered = await allSettledOrThrow([...routesByModel.entries()].map(([key, route]) => discoverRoute(key, route)))
     const contrasts: Record<string, ReferenceThinkingDiscoveryEntryV1> = {}
     let target: ReferenceThinkingDiscoveryEntryV1 | undefined
     for (const [key, route, result] of discovered) {
@@ -651,7 +680,7 @@ export async function buildModelReference(input: {
     layoutFilterPasses,
     timeoutMs,
     reasoningStrategy: targetReasoningStrategy,
-    routesByModel: [...routesByModel.entries()],
+    routesByModel: buildRoutes(),
     ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
     ...(input.excludedProbeIds ? { excludedProbeIds: canonicalHashBytes32([...input.excludedProbeIds].sort()) } : {}),
   })
@@ -664,7 +693,20 @@ export async function buildModelReference(input: {
     )
   }
   const exchangesPath = referenceExchangesPath(input.referencesDir, input.model)
+  /** Moves a contrast model whose attested seller failed to `referenceEndpoint`, for the rest of this build. */
+  const leaveAttestedContrast = (model: string, error: unknown): boolean => {
+    const key = normalized(model)
+    const backup = endpointContrasts.get(key)
+    if (!backup || error instanceof ReferenceRequestBudgetError || error instanceof EmptyReferenceResponseError) return false
+    if (!routesByModel.get(key)!.tee) return true
+    input.log?.(`contrast model ${model} is asked at referenceEndpoint from now on: its attested seller failed (${asError(error).message})`)
+    routesByModel.set(key, routeWithThinkingStrategy(backup, 'bare-expanded'))
+    const discovered = thinkingDiscovery?.contrasts[model]
+    if (discovered) discovered.strategy = 'bare-expanded'
+    return true
+  }
   const query = createReferenceQuery({
+    leaveAttestedRoute: leaveAttestedContrast,
     timeoutMs,
     fetchFn: input.fetchFn ?? fetch,
     checkpoint,
@@ -875,6 +917,7 @@ export async function buildModelReference(input: {
         } : {}),
         ...(thinkingDiscovery ?? initialDiscovery ? { thinkingDiscovery: thinkingDiscovery ?? initialDiscovery } : {}),
         ...(candidateWriting.summary() ? { candidateWriting: candidateWriting.summary() } : {}),
+        ...attestedContrastsRecord(contrastModels, routesByModel),
         ...(targetRoute.type === 'direct' ? {
           referenceProvider: {
             pinned: targetRoute.providerRouting
@@ -982,6 +1025,56 @@ function recordedAttestedUpstream(settings: KbfReferenceV1): AttestedUpstream | 
 
 function pinnedToAttested(route: ReferenceRequestRoute, upstream: AttestedUpstream | undefined): ReferenceRequestRoute {
   return route.tee && upstream ? { ...route, tee: { ...route.tee, upstream } } : route
+}
+
+/** The attested upstream that answered each contrast model of a bank's first build, by model id; the others were asked at `referenceEndpoint`. */
+function recordedAttestedContrasts(settings: KbfReferenceV1): Map<string, AttestedUpstream> {
+  const recorded = Object.entries((settings.generator.params.attestedContrasts ?? {}) as Record<string, unknown>)
+  return new Map(recorded.flatMap(([model, upstream]) => isAttestedUpstream(upstream) ? [[normalized(model), upstream] as const] : []))
+}
+
+/** `generator.params.attestedContrasts`: absent when no contrast model stayed on an attested seller. */
+function attestedContrastsRecord(
+  models: readonly string[],
+  routes: ReadonlyMap<string, ReferenceRequestRoute>,
+): { attestedContrasts?: Record<string, AttestedUpstream> } {
+  const attested = models.flatMap((model) => {
+    const upstream = routes.get(normalized(model))?.tee?.upstream
+    return upstream ? [[model, upstream] as const] : []
+  })
+  return attested.length > 0 ? { attestedContrasts: Object.fromEntries(attested) } : {}
+}
+
+/**
+ * The route that asks a contrast model of an attested seller, when the audited model is asked on one (`target`) and a seller
+ * qualifies for the contrast model by the same rule; null leaves it at `referenceEndpoint`. That is safe for a contrast
+ * model only: it never says which answer is right. `upstream` is the one a bank's first questions were asked on.
+ */
+async function attestedContrastRoute(
+  model: string,
+  target: ReferenceRequestRoute,
+  upstream: AttestedUpstream | undefined,
+  fetchFn: typeof fetch,
+  log: ((message: string) => void) | undefined,
+): Promise<ReferenceRequestRoute | null> {
+  if (!target.tee) return null
+  const route: ReferenceRequestRoute = {
+    type: 'antseed',
+    baseUrl: target.baseUrl,
+    model: model.slice(model.lastIndexOf('/') + 1),
+    tee: { upstreamModel: model, dataDir: target.tee.dataDir, ...(upstream ? { upstream } : {}) },
+    pricing: ATTESTED_CONTRAST_MAX_PRICE,
+    requestOverrides: {},
+    requestOmissions: [...target.requestOmissions],
+  }
+  try {
+    const attested = await withAttestedUpstream(route, undefined, { fetchFn, retryCount: 1, retryBaseDelayMs: DEFAULT_RETRY_BASE_DELAY_MS })
+    log?.(`contrast model ${model} is asked on an attested TEE seller (${attested.tee!.upstream!.endpoint})`)
+    return attested
+  } catch (error) {
+    log?.(`contrast model ${model} is asked at referenceEndpoint: ${asError(error).message}`)
+    return null
+  }
 }
 
 /**
@@ -2125,6 +2218,8 @@ function createReferenceQuery(input: {
   retryBaseDelayMs: number
   pricingForModel: (model: string) => VerifierModelPricingConfig
   routeForModel: (model: string) => ReferenceRequestRoute
+  /** Told of a request that failed for good on an attested route; true when `routeForModel` now gives another source to ask. */
+  leaveAttestedRoute?: (model: string, error: unknown) => boolean
   log?: (message: string) => void
 }): ReferenceQuery {
   assertPositiveInteger(input.maxRequests, 'referenceMaxRequestsPerBuild')
@@ -2270,6 +2365,7 @@ function createReferenceQuery(input: {
         const elapsedSeconds = ((Date.now() - requestStartedAt) / 1000).toFixed(1)
         if (!retryable || attempt >= input.retryCount + 1) {
           input.log?.(`reference request failed for ${model} (${purpose}) after ${elapsedSeconds}s, attempt ${attempt}/${input.retryCount + 1}: ${asError(error).message}`)
+          if (route.tee && input.leaveAttestedRoute?.(model, error)) return query(model, body, options)
           throw error
         }
         const delayMs = retryDelayMs(error, input.retryBaseDelayMs, attempt)
@@ -2310,12 +2406,15 @@ function createReferenceQuery(input: {
     // times, and any other 4xx means this strategy is refused.
     let failure: { status: number | null; failure: string } = { status: null, failure: 'not attempted' }
     for (let attempt = 1; attempt <= 3; attempt += 1) {
-      await reserve()
+      if (!route.tee) await reserve()
       try {
-        const response = await input.limiter.run(model, () => postChatCompletion(route, body, input.timeoutMs, input.fetchFn))
+        const response = await input.limiter.run(model, () => (
+          postChatCompletion(route, body, input.timeoutMs, input.fetchFn, undefined, route.tee ? reserve : undefined)
+        ))
+        const charged = response.charged
         const success: ReferenceCachedSuccessV1 = {
           outcome: 'success',
-          ...cachedCost(model, 'thinking-discovery', response.inputTokens, response.outputTokens),
+          ...cachedCost(model, 'thinking-discovery', response.inputTokens, response.outputTokens, charged),
           content: response.content,
           // Kept only when the reply reported a count: a replay of one that did not has an unknown count, not 0.
           ...(response.reasoningTokens !== null && response.reasoningTokens !== undefined ? { reasoningTokens: response.reasoningTokens } : {}),
@@ -2352,11 +2451,13 @@ function createReferenceQuery(input: {
           consumed.set(cacheKey, empty)
           return { ok: true, content: null, reasoningTokens: error.reasoningTokens ?? null }
         }
+        if (error instanceof ReferenceRequestBudgetError) throw error
         if (error instanceof ReferenceEndpointError) {
           failure = { status: error.status, failure: error.detail }
           if (error.status !== 429 && error.status < 500) return { ok: false, ...failure }
         } else {
           failure = { status: null, failure: asError(error).message }
+          if (error instanceof TeeReferenceError && !error.retryable) return { ok: false, ...failure }
         }
         if (attempt < 3) {
           await sleep(isThrottleError(error) ? retryDelayMs(error, 5_000 * attempt, 1) : Math.min(30_000, input.retryBaseDelayMs * 3 * attempt))
@@ -2370,8 +2471,9 @@ function createReferenceQuery(input: {
     purpose: ReferenceBuildCostPurposeV1['purpose'],
     inputTokens: number,
     outputTokens: number,
+    charged?: VerifierModelPricingConfig,
   ): ReferenceCachedResponseBaseV1 => {
-    const pricing = input.pricingForModel(model)
+    const pricing = charged ?? input.pricingForModel(model)
     return {
       model,
       purpose,

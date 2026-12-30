@@ -344,7 +344,9 @@ export class TeeVerification {
       }
       const { outcome } = latest
       const nonce = filterPeerId === undefined ? undefined : outcome?.attestation?.nonce
-      const attestation = nonce === undefined ? undefined : this.round(peer.peerId, nonce)?.attestation
+      const round = nonce === undefined ? undefined : this.round(peer.peerId, nonce)?.attestation
+      // A pass is for the current connection, so a round of another one does not back it.
+      const attestation = outcome?.sellerNodeVerified && options?.connectionOf && round?.channelBinding !== options.connectionOf(peer.peerId) ? undefined : round
       evidence.push({
         ...this.evidenceOf(peer, fingerprint, latest),
         ...(normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true && outcome.sellerConfig
