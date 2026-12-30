@@ -224,9 +224,19 @@ function clearAgentSignals(p: PeerInfo): void {
 
 /** Copy one batched trust read onto a peer. */
 function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): void {
-  // A proven wash trader that gave up its agent id: only its wash verdict is left.
-  if (read.agentId > 0) p.onChainAgentId = read.agentId;
-  else clearAgentSignals(p);
+  if (read.agentId > 0) {
+    // The verdicts on the peer were read for its old agent id: they say nothing about the new one.
+    if (p.onChainAgentId !== undefined && p.onChainAgentId !== read.agentId) {
+      delete p.onChainDiffServices;
+      delete p.onChainSameServices;
+      delete p.onChainVerificationStatus;
+      delete p.onChainVerificationFetchedAt;
+    }
+    p.onChainAgentId = read.agentId;
+  } else {
+    // A proven wash trader that gave up its agent id: only its wash verdict is left.
+    clearAgentSignals(p);
+  }
   if (read.channelCount !== undefined) p.onChainChannelCount = read.channelCount;
   if (read.ghostCount !== undefined) p.onChainGhostCount = read.ghostCount;
   if (read.totalVolumeUsdcMicros !== undefined) p.onChainTotalVolumeUsdcMicros = read.totalVolumeUsdcMicros;
@@ -241,6 +251,20 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   if (read.washFlagged !== undefined) p.onChainWashFlagged = read.washFlagged;
   if (read.washShareBps !== undefined) p.onChainWashShareBps = read.washShareBps;
   p.onChainStatsFetchedAt = fetchedAt;
+}
+
+/** One cached read of an agent's verification verdicts, for the `services` it covered. */
+type VerdictRead = { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number };
+
+/** Copy the verdicts of a peer's agent onto the peer, for the `services` the peer advertises. */
+function applyVerdicts(peer: PeerInfo, services: readonly string[], read: VerdictRead): void {
+  peer.onChainDiffServices = read.diffServices.filter((service) => services.includes(service));
+  peer.onChainSameServices = read.sameServices.filter((service) => services.includes(service));
+  if (read.agent) peer.onChainVerificationStatus = { ...read.agent };
+  else delete peer.onChainVerificationStatus;
+  peer.onChainVerificationFetchedAt = read.fetchedAt;
+  // The trust score carries the verification multiplier: recompute it from its parts.
+  applyTrust(peer);
 }
 
 /** The chain confirmed at `fetchedAt` that the peer has no agent id: score it without chain signals. */
@@ -735,7 +759,7 @@ export class AntseedNode extends EventEmitter {
   /** Batched reader for live DIFF verdicts on `AntseedVerificationResults`. */
   private _verificationSignalsClient: VerificationSignalsClient | null = null;
   /** Last good verification read per agent id, keyed by the services it covered. */
-  private _verificationStatusCache = new Map<number, { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }>();
+  private _verificationStatusCache = new Map<number, VerdictRead>();
   private _sellerAddressResolver: SellerAddressResolver | null = null;
   private _identityClient: IdentityClient | null = null;
   private _paymentMuxes = new Map<PeerId, PaymentMux>();
@@ -1523,11 +1547,17 @@ export class AntseedNode extends EventEmitter {
         results,
       });
       peer.verificationResults = results;
-      // The check can outlast the chain read this peer came with: a later read counts.
+      // The check can outlast the chain reads this peer came with: later ones count.
       const read = this._freshOnChainStats(peer);
       if (read && read.fetchedAt > (peer.onChainStatsFetchedAt ?? 0)) {
         if (read.signals) applyTrustSignals(peer, read.signals, read.fetchedAt);
         else applyNoAgentId(peer, read.fetchedAt);
+      }
+      const verdicts = peer.onChainAgentId === undefined ? undefined : this._verificationStatusCache.get(peer.onChainAgentId);
+      const services = advertisedVerificationKeys(peer);
+      if (verdicts && verdicts.fetchedAt > (peer.onChainVerificationFetchedAt ?? 0) && Date.now() - verdicts.fetchedAt < VERIFICATION_STATUS_STALE_MAX_MS
+        && services.length > 0 && services.every((service) => verdicts.services.includes(service))) {
+        applyVerdicts(peer, services, verdicts);
       }
       // Until the chain has answered for this peer, identity points alone would score it too low.
       if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined) applyTrust(peer);
@@ -1640,22 +1670,13 @@ export class AntseedNode extends EventEmitter {
       targets.push({ peer, agentId, services });
     }
     if (targets.length === 0) return;
-    const apply = (peer: PeerInfo, services: readonly string[], entry: { diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number }): void => {
-      peer.onChainDiffServices = entry.diffServices.filter((service) => services.includes(service));
-      peer.onChainSameServices = entry.sameServices.filter((service) => services.includes(service));
-      if (entry.agent) peer.onChainVerificationStatus = { ...entry.agent };
-      else delete peer.onChainVerificationStatus;
-      peer.onChainVerificationFetchedAt = entry.fetchedAt;
-      // The trust score carries the verification multiplier: recompute it from its parts.
-      applyTrust(peer);
-    };
     const stale = new Map<number, string[]>();
     for (const target of targets) {
       const cached = this._verificationStatusCache.get(target.agentId);
       // Peers sharing an agent id can advertise different services; a read that covered all of
       // this peer's services answers it too.
       if (cached && target.services.every((service) => cached.services.includes(service)) && nowMs - cached.fetchedAt < VERIFICATION_STATUS_TTL_MS) {
-        apply(target.peer, target.services, cached);
+        applyVerdicts(target.peer, target.services, cached);
         continue;
       }
       const services = stale.get(target.agentId) ?? [];
@@ -1701,7 +1722,7 @@ export class AntseedNode extends EventEmitter {
         applyTrust(target.peer);
         continue;
       }
-      apply(target.peer, target.services, entry);
+      applyVerdicts(target.peer, target.services, entry);
     }
   }
 

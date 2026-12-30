@@ -630,6 +630,33 @@ describe('AntseedNode incremental discovery enrichment', () => {
       else expect(slow.onChainReputationScore).toBe(score);
     });
 
+    it.each([
+      { cached: 'a DIFF verdict', entry: { diffServices: ['gpt-4o'], sameServices: [], agent: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 0 } } },
+      { cached: 'no verdict', entry: null },
+    ])('an identity check that ends after a change of agent id reports $cached read for the new agent, not those of the old one', async ({ entry }) => {
+      const { node, chain, readChain, verifyIdentity } = setup();
+      const offering = (): PeerInfo => ({ ...claimingPeer(), providerPricing: { openai: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } } as PeerInfo['providerPricing'] });
+      chain(async () => new Map([['seller', signals({ agentId: 7 })]]));
+      const slow = offering();
+      await readChain(slow);
+      const readAt = Date.now() - ON_CHAIN_STATS_TTL_MS;
+      Object.assign(slow, { onChainStatsFetchedAt: readAt, onChainDiffServices: [], onChainSameServices: ['gpt-4o'], onChainVerificationFetchedAt: readAt,
+        onChainVerificationStatus: { sameCount: 5, diffCount: 0, pointsMultiplierBps: 12_000 } });
+      node._onChainStatsCache.get(slow.peerId).fetchedAt = readAt;
+
+      chain(async () => new Map([['seller', signals({ agentId: 8 })]]));
+      await readChain(offering());
+      if (entry) node._verificationStatusCache.set(8, { services: ['gpt-4o'], ...entry, fetchedAt: Date.now() });
+      await verifyIdentity(slow);
+      expect(slow.onChainAgentId).toBe(8);
+      expect(slow.onChainSameServices ?? []).toEqual([]);
+      expect(slow.onChainDiffServices).toEqual(entry?.diffServices);
+      expect(slow.onChainVerificationStatus).toEqual(entry?.agent);
+      if (entry) expect(slow.onChainReputationScore).toBe(0);
+      else expect(slow.onChainVerificationFetchedAt).toBeUndefined();
+    });
+
     it('keeps a proven wash trader at zero when it gives up its agent id', async () => {
       const { node, chain, readChain, verifyIdentity } = setup();
       chain(async () => new Map([['seller', { agentId: 0, washFlagged: true }]]));

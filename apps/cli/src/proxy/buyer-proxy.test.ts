@@ -1267,8 +1267,9 @@ test('ranked routing looks up a recommended seller after a background refresh th
   const { proxy, peers: [offline, live], request } = rankedRoutingWithOfflineSeller()
   await proxy._refreshPeersNow()
   assert.deepEqual(await request(), { statusCode: 200, sentTo: [live.peerId], lookups: [offline.peerId] })
+  // The first one is known to be missing; the empty refresh leaves the other one to look up.
   await proxy._refreshPeersNow()
-  assert.deepEqual(await request(), { statusCode: 200, sentTo: [live.peerId], lookups: [] })
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [live.peerId], lookups: [live.peerId] })
 })
 
 test('a skipped recommended seller is used again once discovery finds it, and looked up again once the miss expires', async (t) => {
@@ -1301,6 +1302,59 @@ test('a late identity check of a seller seen before the miss does not count as f
   assert.deepEqual((await request()).sentTo, [live.peerId])
   discovered({ ...offline, lastSeen: Date.now() + 1 })
   assert.deepEqual((await request()).sentTo, [offline.peerId])
+})
+
+const threeRecommendations = ['a', 'b', 'c'].map((seed) => ({ serviceId: 'model-a', peerId: seed.repeat(40) as PeerInfo['peerId'] }))
+
+test('skipping a seller missed earlier leaves the next recommended seller its own lookup', async (t) => {
+  for (const second of ['moved', 'offline'] as const) {
+    await t.test(`the next one is ${second}`, async () => {
+      const { peers: [first, next, live], state, request } = rankedRoutingWithOfflineSeller(threeRecommendations)
+      state.offline.add(next.peerId)
+      // One seller passed over is enough for the first request: the next one is tried where it was last known.
+      assert.deepEqual(await request(), { statusCode: 502, sentTo: [next.peerId], lookups: [first.peerId] })
+      if (second === 'moved') {
+        state.findable.add(next.peerId)
+        state.offline.delete(next.peerId)
+      }
+      assert.deepEqual(await request(), { statusCode: 200, sentTo: [second === 'moved' ? next.peerId : live.peerId], lookups: [next.peerId] })
+      assert.deepEqual(await request(), { statusCode: 200, sentTo: [second === 'moved' ? next.peerId : live.peerId], lookups: [] })
+    })
+  }
+})
+
+test('a lookup that finds nothing does not mark a seller as missing that was seen or answered while it ran', async (t) => {
+  for (const [sign, expected] of [['seen by discovery', 'used'], ['answered a request', 'used'], ['nothing', 'skipped']] as const) {
+    await t.test(sign, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+      const { proxy, peers: [seller, other], state, request } = rankedRoutingWithOfflineSeller()
+      state.offline.clear()
+      const start = Date.now()
+      proxy._node.findPeer = async (peerId: string) => {
+        state.lookups.push(peerId)
+        t.mock.timers.setTime(start + 2_000)
+        if (sign === 'seen by discovery') proxy._replacePeers([{ ...seller, lastSeen: start + 2_000 }])
+        if (sign === 'answered a request') proxy._rememberReachedPeer(seller.peerId, start + 2_000)
+        t.mock.timers.setTime(start + 5_000)
+        return null
+      }
+      const target = expected === 'used' ? seller.peerId : other.peerId
+      assert.deepEqual(await request(), { statusCode: 200, sentTo: [target], lookups: [seller.peerId] })
+      t.mock.timers.setTime(start + 6_000)
+      assert.deepEqual(await request(), { statusCode: 200, sentTo: [target], lookups: [] })
+      // The miss dates from the start of the lookup: a later sighting ends it.
+      proxy._replacePeers([{ ...seller, lastSeen: start + 1_000 }])
+      assert.deepEqual((await request()).sentTo, [seller.peerId])
+    })
+  }
+})
+
+test('a seller its lookup finds is not looked up again for the next request', async () => {
+  const { proxy, peers: [seller], state, request } = rankedRoutingWithOfflineSeller()
+  // Its lookup reports the seller as it was last seen, before the empty refresh.
+  proxy._node.findPeer = async (peerId: string) => { state.lookups.push(peerId); return { ...seller, lastSeen: seller.lastSeen - 1_000 } }
+  assert.deepEqual((await request()).lookups, [seller.peerId])
+  assert.deepEqual((await request()).lookups, [])
 })
 
 test('the last recommended seller is tried at its last known address when no lookup finds a seller', async () => {
@@ -6970,6 +7024,159 @@ test('a score earned through a seller contract is not used for another address w
     assert.equal(seller().onChainAgentId, 8)
     assert.ok(trust()! > 0)
   }
+})
+
+test('a verification read for a different agent id still applies when the previous agent was read later', () => {
+  const now = Date.now()
+  const contract = 'c'.repeat(40)
+  const diffVerdict = {
+    onChainDiffServices: ['gpt-4o'],
+    onChainVerificationFetchedAt: now - 2_000,
+    onChainVerificationStatus: { sameCount: 0, diffCount: 5, pointsMultiplierBps: 0 },
+  }
+  const cleanVerdict = {
+    onChainDiffServices: [],
+    onChainVerificationFetchedAt: now - 1_000,
+    onChainVerificationStatus: { sameCount: 0, diffCount: 0, pointsMultiplierBps: 10_000 },
+  }
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, {}), { onChainAgentId: 8, ...diffVerdict }))
+  assert.equal(trust(), 0)
+
+  discovered(chainScored(announcedSeller(2_000, { sellerContract: contract }), { onChainAgentId: 7, ...cleanVerdict }))
+  discovered(chainScored(announcedSeller(3_000, {}), { onChainAgentId: 8, ...diffVerdict }))
+  assert.equal(seller().onChainAgentId, 8)
+  assert.equal(seller().onChainVerificationStatus?.pointsMultiplierBps, 0)
+  assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), true)
+  assert.equal(trust(), 0)
+})
+
+/** The fields of one verification read of an agent. */
+function verdicts(pointsMultiplierBps: number, readAt: number, diff: string[] = []): Partial<PeerInfo> {
+  return { onChainDiffServices: diff, onChainSameServices: pointsMultiplierBps > 10_000 ? ['gpt-4o'] : [], onChainVerificationFetchedAt: readAt,
+    onChainVerificationStatus: { sameCount: pointsMultiplierBps > 10_000 ? 5 : 0, diffCount: diff.length, pointsMultiplierBps } }
+}
+
+test('a live DIFF penalty stays through every read of another agent id until it expires, also after a restart', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const contract = { sellerContract: 'c'.repeat(40) }
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, {}), { onChainAgentId: 8, ...verdicts(0, NOW, ['gpt-4o']) }))
+  const reload = (peer: PeerInfo): PeerInfo[] => parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(peer)] })))
+  const other = (): PeerInfo => chainScored(announcedSeller(2_000, contract), { onChainAgentId: 7, ...verdicts(10_000, Date.now()) })
+  for (const age of [1_000, 60_000, VERIFICATION_STATUS_STALE_MAX_MS - 1]) {
+    t.mock.timers.setTime(NOW + age)
+    const restarted = discoveringProxy(reload(seller()))
+    for (const proxy of [{ discovered, seller, trust }, restarted]) {
+      proxy.discovered(other())
+      assert.equal(proxy.seller().onChainAgentId, 7)
+      assert.equal(proxy.trust(), 0, `after ${age} ms`)
+      assert.equal(hasLiveDiffVerdict(proxy.seller(), 'gpt-4o'), true)
+    }
+  }
+  t.mock.timers.setTime(NOW + VERIFICATION_STATUS_STALE_MAX_MS)
+  discovered(other())
+  assert.ok(trust()! > 0)
+  assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), false)
+  assert.equal(seller().onChainVerificationFetchedAt, Date.now())
+})
+
+test('the stricter of a kept penalty and the penalty of the new agent id applies', () => {
+  const now = Date.now()
+  for (const [kept, own] of [[5_000, 2_000], [2_000, 5_000]] as const) {
+    const { discovered, seller } = discoveringProxy()
+    discovered(chainScored(announcedSeller(1_000, {}), { onChainAgentId: 8, ...verdicts(kept, now - 2_000, ['gpt-4o']) }))
+    discovered(chainScored(announcedSeller(2_000, {}), { onChainAgentId: 7, ...verdicts(own, now - 1_000, ['other-model']) }))
+    assert.equal(seller().onChainVerificationStatus?.pointsMultiplierBps, 2_000)
+    assert.deepEqual([...seller().onChainDiffServices!].sort(), ['gpt-4o', 'other-model'])
+  }
+})
+
+test('a seller that moves to an agent id read earlier gets the verification bonus of that agent', () => {
+  const now = Date.now()
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, {}), { onChainAgentId: 7, ...verdicts(10_000, now - 1_000) }))
+  const shared = chainScored(announcedSeller(2_000, { sellerContract: 'c'.repeat(40) }), { onChainAgentId: 8, ...verdicts(12_000, now - 2_000) })
+  discovered(shared)
+  assert.equal(seller().onChainVerificationStatus?.pointsMultiplierBps, 12_000)
+  assert.equal(trust(), shared.onChainReputationScore)
+})
+
+test('the read time of dropped verdicts goes with them when the agent id changes', () => {
+  const { discovered, seller } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, {}), { onChainAgentId: 7, ...verdicts(12_000, Date.now()) }))
+  discovered(chainScored(announcedSeller(2_000, {}), { onChainAgentId: 8 }))
+  for (const field of ['onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt'] as const) {
+    assert.equal(seller()[field], undefined, field)
+  }
+})
+
+test('an earlier proof check reported with a new set of claims does not undo a later failed one', () => {
+  const now = Date.now()
+  const domains = [{ domain: 'one.example' }]
+  const { discovered, seller, trust } = discoveringProxy()
+  const first = announcedSeller(1_000, { verifications: { ...portfolioClaim, domains } })
+  const chainOnly = chainScored(first).onChainReputationScore!
+  const failed = { verified: false, checkedAtMs: now, domains: [{ domain: 'one.example', peerId: 'a'.repeat(40), verified: true, checkedAtMs: now, attempts: [] }],
+    github: [{ username: 'portfolio', repository: 'proof', peerId: 'a'.repeat(40), verified: false, checkedAtMs: now, error: 'HTTP 404' }] }
+  discovered(chainScored({ ...first, verificationResults: failed }))
+  discovered(chainScored(announcedSeller(2_000, { verifications: portfolioClaim }, verifiedIdentity(now - 1_000))))
+  assert.equal(seller().verificationResults?.verified, false)
+  assert.equal(trust(), chainOnly)
+  // A later check that succeeds counts again.
+  discovered(chainScored(announcedSeller(2_000, { verifications: portfolioClaim }, verifiedIdentity(now))))
+  assert.ok(trust()! > chainOnly + 1)
+})
+
+test('a check of one claim keeps the evidence of the claims it does not cover', () => {
+  const now = Date.now()
+  const domains = [{ domain: 'one.example' }]
+  const { discovered, seller } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, { verifications: portfolioClaim }, verifiedIdentity(now - 1_000))))
+  discovered(chainScored(announcedSeller(3_000, { verifications: { ...portfolioClaim, domains } })))
+  assert.equal(seller().verificationResults?.verified, false)
+  const domainOnly = { verified: true, checkedAtMs: now, github: [], domains: [{ domain: 'one.example', peerId: 'a'.repeat(40), verified: true, checkedAtMs: now, attempts: [] }] }
+  discovered(chainScored(announcedSeller(2_000, { verifications: { domains } }, { verificationResults: domainOnly })))
+  assert.equal(seller().trust?.identity?.kind, 'github')
+  assert.deepEqual([seller().verificationResults?.verified, seller().verificationResults?.domains, seller().verificationResults?.checkedAtMs], [true, domainOnly.domains, now])
+})
+
+test('an announcement time in the future does not block the announcements that follow', () => {
+  const now = Date.now()
+  const saved = announcedSeller(now + 86_400_000, { sellerContract: 'c'.repeat(40) }, { publicAddress: 'old.seller.example:6882' })
+  const { discovered, seller } = discoveringProxy(parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(saved)] }))))
+  discovered(announcedSeller(now, {}, { publicAddress: 'new.seller.example:6882' }))
+  assert.deepEqual([seller().metadata?.sellerContract, seller().publicAddress, seller().metadata?.timestamp], [undefined, 'new.seller.example:6882', now])
+
+  // Within the clock difference discovery accepts, the later announcement still wins.
+  const ahead = discoveringProxy()
+  ahead.discovered(announcedSeller(now + 60_000, {}, { publicAddress: 'new.seller.example:6882' }))
+  ahead.discovered(announcedSeller(now, {}, { publicAddress: 'old.seller.example:6882' }))
+  assert.equal(ahead.seller().publicAddress, 'new.seller.example:6882')
+})
+
+test('a failed proof check still drops the points of a claim kept across an announcement change', () => {
+  const now = Date.now()
+  const base = announcedSeller(1_000, { verifications: portfolioClaim })
+  const chainOnly = chainScored(base).onChainReputationScore!
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(chainScored({ ...base, ...verifiedIdentity(now - 5_000) }))
+  assert.ok(trust()! > chainOnly + 1)
+
+  const withFirst = { ...portfolioClaim, domains: [{ domain: 'one.example' }] }
+  const withSecond = { ...portfolioClaim, domains: [{ domain: 'two.example' }] }
+  discovered(chainScored(announcedSeller(2_000, { verifications: withFirst })))
+  discovered(chainScored(announcedSeller(3_000, { verifications: withSecond })))
+
+  const failed = {
+    verified: false,
+    checkedAtMs: now,
+    domains: [{ domain: 'one.example', peerId: 'a'.repeat(40), verified: false, checkedAtMs: now, attempts: [] }],
+    github: [{ username: 'portfolio', repository: 'proof', peerId: 'a'.repeat(40), verified: false, checkedAtMs: now, error: 'HTTP 404' }],
+  }
+  discovered(chainScored(announcedSeller(2_000, { verifications: withFirst }, { verificationResults: failed })))
+  assert.equal(seller().trust?.identity, null)
+  assert.equal(trust(), chainOnly)
 })
 
 test('parsePersistedPeers leaves metadata undefined when sellerContract is absent', () => {
