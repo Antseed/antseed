@@ -11,6 +11,7 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { SpendingAuthPayload } from '../src/types/protocol.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 import {
   encodeMetadata,
   makeChannelsDomain,
@@ -27,8 +28,8 @@ import {
  * counts an amount it can never settle, so every path refuses it.
  */
 
-const CHAIN_ID = 31337;
-const CONTRACT_ADDR = '0x' + 'dd'.repeat(20);
+// The local chain's deployed AntseedChannels: no seller facade, so no probe is needed to know the domain.
+const { evmChainId: CHAIN_ID, channelsContractAddress: CONTRACT_ADDR } = CHAIN_CONFIGS['base-local'];
 const DOMAIN = makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR);
 const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const ZERO_META = encodeMetadata(ZERO_METADATA);
