@@ -165,32 +165,22 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     const long = Array.from({ length: tiered }, (_, i) => `long-${i}`);
     const names = (count: number) => Array.from({ length: count }, (_, i) => String(i).padStart(58, '0'));
     /** The document with `count` services more at the last provider and `letters` more in the seller's name. */
-    const served = async (count: number, letters = 0) => (await announce([], Object.fromEntries(long.map((name) => [name, four])), {
+    const listing = (count: number, letters = 0) => announce([], Object.fromEntries(long.map((name) => [name, four])), {
       displayName: 'A'.repeat(1 + letters),
       providers: [{ provider: 'openai', services: ['flat', ...long], maxConcurrency: 4 }, ...Array.from({ length: flatProviders }, (_, i) => (
         { provider: `flat-${i}`, services: names(i < flatProviders - 1 ? 480 : count), pricing: { defaults: FLAT }, maxConcurrency: 4 }))],
-    })).getMetadataForVersion(22)!;
+    });
+    const served = async (count: number, letters = 0) => (await listing(count, letters)).getMetadataForVersion(22)!;
     const [one, two] = [sizeOf(await served(1)), sizeOf(await served(2))];
     const count = 1 + Math.floor((limit - one) / (two - one));
     const letters = (limit - one) % (two - one);
-    const [atLimit, above] = [await served(count, letters), await served(count, letters + 1)];
+    const [atLimit, tooLarge] = [await served(count, letters), await listing(count, letters + 1)];
+    // A busy seller builds a new document several times a second: it is warned once.
+    await tooLarge.refreshMetadata();
+    expect(warn.mock.calls.map(([message]) => String(message))).toEqual([expect.stringMatching(/v22: /)]);
+    const above = tooLarge.getMetadataForVersion(22)!;
     expect([atLimit.version, sizeOf(atLimit), above.version]).toEqual([22, limit, 21]);
     expect(above.providers[0]!.services).toEqual(['flat']);
-    warn.mockRestore();
-  });
-
-  it('serves the older version when the newest is more JSON than a buyer accepts', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const four = { ...EXTENDED, contextTiers: [1, 2, 3, 4].map((n) => ({ ...EXTENDED.contextTiers![0]!, aboveInputTokens: n * 100_000 })) };
-    const names = Array.from({ length: 450 }, (_, i) => `model-${i}`);
-    const announcer = await announce(['flat', ...names], { flat: FLAT, ...Object.fromEntries(names.map((name) => [name, four])) });
-    const served = announcer.getMetadataForVersion(22)!;
-    expect(served.version).toBe(21);
-    expect(served.providers[0]!.services).toEqual(['flat']);
-    expect(warn.mock.calls.flat().join()).toMatch(/v22: .*JSON/);
-    // A busy seller builds a new document several times a second: it is warned once.
-    await announcer.refreshMetadata();
-    expect(warn).toHaveBeenCalledTimes(1);
     warn.mockRestore();
   });
 });

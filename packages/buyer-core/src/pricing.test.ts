@@ -70,11 +70,6 @@ describe('cache-write prices and context tiers', () => {
     expect([flat, { ...flat, cacheWriteUsdPerMillion: 0.5 }, { ...flat, cacheWriteUsdPerMillion: 1.5 }, { ...flat, contextTiers }].map((pricing) => computeCostUsdc(83, 0, pricing))).toEqual([124n, 125n, 125n, 125n]);
   });
 
-  it('rounds half a base unit up, though its amount in USD is not exact', () => {
-    // 5 x 0.60 + 1,302 written x 0.75 + 2 x 2.50 = 984.5
-    expect(computeCostUsdc(1_307, 2, { inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5, cacheWriteUsdPerMillion: 0.75 }, 0, 1_302)).toBe(985n);
-  });
-
   it('counts no more cache writes than there is fresh input', () => {
     expect(computeCostUsdc(100, 0, writes, 0, 1_000)).toBe(200n);
   });

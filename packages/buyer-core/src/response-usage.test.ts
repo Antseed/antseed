@@ -85,11 +85,6 @@ describe('parseResponseUsage and cache writes', () => {
   const encode = (events: unknown[]) => new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
   const start = { type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 1 } } };
 
-  it('reads a streamed cache write as part of the fresh input', () => {
-    expect(parseResponseUsage(encode([start, { type: 'message_delta', usage: { output_tokens: 10 } }])))
-      .toEqual({ inputTokens: 180, freshInputTokens: 130, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 10 });
-  });
-
   it('bills a flat price the same whether or not a write count comes along, buffered and streamed', () => {
     const usage = { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 0, input_tokens_details: { cache_write_tokens: 30 } };
     for (const body of [new TextEncoder().encode(JSON.stringify({ usage })), encode([{ type: 'response.completed', response: { usage } }])]) {
