@@ -2559,14 +2559,6 @@ export class BuyerProxy {
     return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
   }
 
-  /**
-   * Whether `peerId` asked this buyer identity to retry later, through
-   * `provider`, for this advertised service, and that time has not come.
-   */
-  private _isRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null, now: number): boolean {
-    return this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceId), now) !== undefined
-  }
-
   /** The mark under `key` that has not run out yet; one that has is dropped. */
   private _rateLimitEntry(key: string, now: number): RateLimitMark | undefined {
     if (this._rateLimitedUntil.size === 0) return undefined
@@ -5813,6 +5805,12 @@ export class BuyerProxy {
       // at fault: only failures that can only be the seller's count, and only
       // while the buyer itself is known to be healthy.
       const failedSellers = new Map<string, { serviceId: string; failure: FailedAttempt }>()
+      /** Keeps a seller's failure for `countFailures`, unless its reply is one that is not counted against it. */
+      const recordFailure = ({ peerId, serviceId }: (typeof candidates)[number], result: DispatchFailure): FailedAttempt => {
+        const failure = classifyFailedAttempt(result)
+        if (!result.uncounted) failedSellers.set(peerId, { serviceId, failure })
+        return failure
+      }
       const countFailures = (servedBy: string | null): void => {
         const buyerHealthy = this._attribution.isBuyerHealthy(this._now())
         for (const [peerId, { serviceId, failure }] of failedSellers) {
@@ -5848,8 +5846,10 @@ export class BuyerProxy {
       const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
       const queue = new SellerQueue(candidates, ({ selected, tries }) =>
         !unfunded || servesUnfunded(selected) || (tries > 0 && sessionPeers?.has(selected.peerId.toLowerCase()) === true))
-      const isRateLimited = ({ selected }: QueuedSeller<(typeof candidates)[number]>): boolean => this._isRateLimited(
-        buyerIdentity, selected.peerId, selected.offer.provider, selected.serviceId, this._now())
+      const rateLimitKeyOf = (seller: (typeof candidates)[number]): string =>
+        rateLimitedSellerKey(buyerIdentity, seller.peerId, seller.offer.provider, seller.serviceId)
+      const isRateLimited = ({ selected }: QueuedSeller<(typeof candidates)[number]>): boolean =>
+        this._rateLimitEntry(rateLimitKeyOf(selected), this._now()) !== undefined
       /**
        * Whether the next seller not asked yet goes before the retries: not one
        * that is failing or limited, nor any once the comparison is used, as its
@@ -5917,7 +5917,7 @@ export class BuyerProxy {
             pick: afterFailure ? 'failover' : orderedPick,
           }))
         }
-        const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
+        const rateLimitKey = rateLimitKeyOf(selected)
         dispatchedTo.add(selected.peerId)
         if (queued.tries === 0) heldReply = null
         // A busy seller is no alternative to this one, whether it waits for its
@@ -5958,7 +5958,8 @@ export class BuyerProxy {
               holdsReply: heldReply !== null,
               retryWaiting: queue.nextRetry() !== undefined,
               // A seller the buyer would only ask again on a 429 keeps its own retries: they cover more time.
-              handlesRateLimit: failsOverAtOnce(queued),
+              // So does a video seller, as a video is never sent to another one.
+              handlesRateLimit: !nativeVideo && failsOverAtOnce(queued),
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -6008,8 +6009,7 @@ export class BuyerProxy {
           if (result.emptyAnswer && result.statusCode >= 400) mayBeCharged = true
           else if (mayBeCharged) result.mayBeCharged = true
           if (heldReply && result.emptyAnswer) {
-            // Its failure counts if another seller serves, but a reply that was only empty for the client does not.
-            if (!result.uncounted) failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure: classifyFailedAttempt(result) })
+            recordFailure(selected, result)
             if (queue.nextRetry()) {
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... answered nothing on its retry; asking the next busy seller again.`)
               break
@@ -6023,8 +6023,7 @@ export class BuyerProxy {
           // A seller first asked after the 402 that fails, and is not just busy, is the newer answer.
           if (queued.tries === 0 && result.statusCode !== 429) fundingRefusal = null
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
-            const failure = classifyFailedAttempt(result)
-            if (!result.uncounted) failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
+            const failure = recordFailure(selected, result)
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
               if ((result.emptyAnswer || result.statusCode < 500) && queue.nextRetry()) heldReply = result
@@ -6495,7 +6494,7 @@ export class BuyerProxy {
       freeOnly?: boolean
       routingConversationKey?: string | null
       extraAttempt?: boolean
-      /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
+      /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client and no busy seller waits (`retryWaiting`), or is only empty once translated. */
       failedReply?: DispatchFailure | null
       /** An earlier seller may have charged for this request: an error sent from here tells the client's SDK not to repeat it. */
       mayBeCharged?: boolean
@@ -6629,7 +6628,8 @@ export class BuyerProxy {
         // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
         const trace = traceFor(res)
         if (trace) trace.firstByteAtMs = null
-        if (failedReply) return failedReply
+        // A failed reply ends the request, unless a busy seller can still answer it instead of one that sent nothing.
+        if (failedReply && !(retryWaiting && noAnswer)) return failedReply
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true, uncounted: !emptyAutoRoutedAnswer }
       }
       if (mayBeCharged && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'

@@ -2007,6 +2007,20 @@ test('native video creates are not retried automatically', async () => {
   assert.equal(sent[0]!.headers['x-antseed-pin-peer'], undefined)
 })
 
+test('a video seller keeps its own 429 retries, as the buyer never sends the video to another seller', async () => {
+  const peers = [makePeer('a', ['venice']), makePeer('b', ['venice'])]
+  for (const peer of peers) peer.providerServiceApiProtocols = { venice: { services: { model: ['venice-video'] } } }
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter())
+  const sent: SerializedHttpRequest[] = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    sent.push(request)
+    return jsonResponse(request.requestId, 429, { error: { message: 'busy' } })
+  }
+  const result = await invokeProxy(proxy, makeProxyRequest({ path: '/api/v1/video/queue', body: { model: 'model', duration: '8s' } }))
+  assert.equal(result.statusCode, 429)
+  assert.deepEqual(sent.map(({ headers }) => headers[RATE_LIMIT_HANDLED_BY_HEADER]), [undefined])
+})
+
 test('native video options are validated by the seller without buyer filtering or retries', async () => {
   const peers = [makePeer('a', ['venice']), makePeer('b', ['venice'])]
   for (const peer of peers) peer.providerServiceApiProtocols = { venice: { services: { model: ['venice-video'] } } }
@@ -10048,6 +10062,34 @@ for (const [name, { retry, withThird }, expected] of [
     if (retry === 200) assert.match(res.body, /served/)
     else assert.equal(res.body, '')
     assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.failures ?? 0, 0)
+  })
+}
+
+for (const [name, second, expected] of [
+  ['serves', 200, { status: 200, retry: undefined, failures: [0, 0, 1] }],
+  ['stays busy', 429, { status: 424, retry: 'false', failures: [0, 0, 0] }],
+  ['goes down', 503, { status: 424, retry: 'false', failures: [0, 1, 0] }],
+] as const) {
+  test(`after a 200 that said it failed, a retry with no body still lets the other busy seller be retried: it ${name}`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier, extra } = makeModelSellers()
+    extra.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    const peers = [cheap, pricier, extra]
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
+      if (attempts.length <= 2) return tooManyRequests(request.requestId, '0', 'rate_limited')
+      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 200, { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] })
+      if (peer.peerId === cheap.peerId) return { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
+      if (second === 429) return tooManyRequests(request.requestId, '0', 'rate_limited')
+      return second === 200 ? jsonResponse(request.requestId, 200, answer('served')) : jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual(attempts, ['cheap', 'pricier', 'extra', 'cheap', 'pricier', ...(second === 429 ? ['pricier'] : [])])
+    const failures = peers.map((peer) => sellerHealthOf(proxy, peer, clock.now())?.failures ?? 0)
+    assert.deepEqual({ status: res.statusCode, retry: res.headers['x-should-retry'], failures }, expected)
+    assert.match(res.body, second === 200 ? /served/ : /The seller could not complete this request/)
   })
 }
 
