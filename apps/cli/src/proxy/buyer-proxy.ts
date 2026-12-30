@@ -2348,8 +2348,8 @@ export class BuyerProxy {
       })
     }
     const now = this._now()
-    const planned = routeCandidates
-    const withReputation = (candidate: (typeof planned)[number], preferCachedPricing: boolean) => {
+    const preferCachedPricing = routeCandidates.some((candidate) => candidate.hasCachedInputPricing)
+    const ranked = routeCandidates.map((candidate) => {
       const health = this._peerHealth.get(candidate.peer.peerId)
       const isFree = modelRouteTotalPrice(candidate) === 0
       return {
@@ -2365,14 +2365,11 @@ export class BuyerProxy {
         peerCooldownUntil: health?.cooldownUntil ?? null,
         peerFailureStreak: health?.failureStreak ?? 0,
       }
-    }
+    })
+    let candidates: typeof ranked
     const routingPreferences = this._routingPreferences
-    const exclusionReasons = (candidate: ReturnType<typeof withReputation>): string[] => {
-      if (!requestPolicy) {
-        return routingPreferences && !isModelRouteEligible(candidate, routingPreferences)
-          ? preferenceExclusionReasons(routingPreferences, candidate.peerId, modelRouteReputationScore(candidate), trustPenalty(candidate))
-          : []
-      }
+    const advanceRotation = input.deterministic !== true
+    if (requestPolicy && effectivePolicy) {
       // Exclusions from the merged chain, reported per level: the gateway's
       // policy on raw trust, the buyer's preferences on the effective trust
       // its own automatic routing uses. (The buyer's hard limits were
@@ -2380,34 +2377,42 @@ export class BuyerProxy {
       // policy exactly when excluded by either level.
       const buyerPreferences = this._buyerPreferencePolicy()
       const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
-      const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
-      const reasons = policyExclusionReasons(requestPolicy, facts)
-      if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
-        reasons.push(candidate.nativeBillingReason)
-      }
-      addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
-        ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
-      }))
-      return reasons
-    }
-    // A missing cached-input price lowers a seller's trust only when one this request may go to advertises it.
-    const route = findModelRoute(effectivePolicy, requestedService)
-    const strictPeerIds = route?.strict ? route.peerIds.map(normalizePolicyPeerId) : null
-    const preferCachedPricing = planned.some((candidate) =>
-      candidate.hasCachedInputPricing && strictPeerIds?.includes(normalizePolicyPeerId(candidate.peerId)) !== false && exclusionReasons(withReputation(candidate, true)).length === 0)
-    const ranked = planned.map((candidate) => withReputation(candidate, preferCachedPricing))
-    const allowed = ranked.filter((candidate) => {
-      const reasons = exclusionReasons(candidate)
-      verdicts.get(candidate.peerId)?.reasons.push(...reasons)
-      return reasons.length === 0
-    })
-    const advance = input.deterministic !== true
-    let candidates = routingPreferences
-      ? rankModelRoutes(allowed, effectivePolicy ? rankingPreferences(routingPreferences, effectivePolicy) : routingPreferences, now, {
-        rotationKey: requestedService,
-        advance,
+      const allowed = ranked.filter((candidate) => {
+        const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
+        const reasons = policyExclusionReasons(requestPolicy, facts)
+        if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
+          reasons.push(candidate.nativeBillingReason)
+        }
+        addBuyerConfigReasons(reasons, policyExclusionReasons(buyerPreferences, {
+          ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
+        }))
+        if (reasons.length === 0) return true
+        verdicts.get(candidate.peerId)?.reasons.push(...reasons)
+        return false
       })
-      : this._readyFirst(allowed, verdicts, now, { advance, key: requestedService })
+      candidates = routingPreferences
+        ? rankModelRoutes(allowed, rankingPreferences(routingPreferences, effectivePolicy), now, {
+          rotationKey: requestedService,
+          advance: advanceRotation,
+        })
+        : this._readyFirst(allowed, verdicts, now, { advance: advanceRotation, key: requestedService })
+    } else if (routingPreferences) {
+      candidates = []
+      for (const candidate of rankModelRoutes(ranked, routingPreferences, now, {
+        rotationKey: requestedService,
+        advance: advanceRotation,
+      })) {
+        if (isModelRouteEligible(candidate, routingPreferences)) {
+          candidates.push(candidate)
+        } else {
+          verdicts.get(candidate.peerId)?.reasons.push(
+            ...preferenceExclusionReasons(routingPreferences, candidate.peerId, modelRouteReputationScore(candidate), trustPenalty(candidate)),
+          )
+        }
+      }
+    } else {
+      candidates = this._readyFirst(ranked, verdicts, now, { advance: !input.deterministic, key: requestedService })
+    }
     const isCooling = (candidate: (typeof ranked)[number]): boolean => isModelRouteCoolingDown(candidate, now)
     // A seller that asked this buyer to come back later, through this
     // provider, for this service goes after the others until then: it draws

@@ -434,24 +434,6 @@ test('candidates are collected without keeping a copy of the request for every s
   assert.ok(grownMiB < 4, `holds ${grownMiB.toFixed(1)} MiB more after ${ids.length} services`)
 })
 
-test('an offer the request excludes does not mark down one it allows for having no cached price', () => {
-  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
-  const seller = (id: string, provider: string, prices: object) => ({
-    ...peer, peerId: id.repeat(40), providers: [provider],
-    providerPricing: { [provider]: { defaults: base, services: { 'model-a': { ...base, ...prices } } } },
-    providerServiceApiProtocols: { [provider]: { services: { 'model-a': ['openai-chat-completions'] } } },
-  }) as unknown as PeerInfo
-  const plain = seller('b', 'openai', {})
-  const discounted = seller('c', 'other', { cachedInputUsdPerMillion: 0.1 })
-  // Trust 90, or 45 for a seller without the discount another one offers.
-  const allowed = (headers: Record<string, string>, allowsPeer: (id: string) => boolean) =>
-    eligibleRouterCandidates({ ...request, headers: { ...request.headers, ...headers } }, [plain, discounted], [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 60 }, (_request, { peerId }) => allowsPeer(peerId))
-      .map((candidate) => candidate.peerId[0])
-  assert.deepEqual(allowed({}, () => true), ['c'])
-  assert.deepEqual(allowed({ 'x-antseed-provider': 'openai' }, () => true), ['b'])
-  assert.deepEqual(allowed({}, (id) => id === plain.peerId), ['b'])
-})
-
 test('a router ranks a seller whose cache writes cost more than input by the cache-write price', () => {
   const seller = (id: string, prices: object) => ({ ...peer, peerId: id.repeat(40), providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { outputUsdPerMillion: 2, ...prices } } } } }) as unknown as PeerInfo
   const found = eligibleRouterCandidates(request, [seller('b', { inputUsdPerMillion: 1, cacheWriteUsdPerMillion: 2 }), seller('c', { inputUsdPerMillion: 1.5 })], [], null, () => true)
@@ -480,23 +462,6 @@ test('a router\'s price limit judges the input price it is sent, on every level'
   // The cached price it falls back to is the input price, not the cache-write price.
   assert.deepEqual(await ranked(writes, 2), [{ inputUsdPerMillion: 2, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 }])
   assert.deepEqual(await ranked({ contextTiers: [{ aboveInputTokens: 900_000, inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 2 }] }, 1.5), [])
-})
-
-test('a cached price of another model, or of one the router may not pick, does not mark down a seller', () => {
-  const seller = (id: string, services: Record<string, object>) => ({
-    ...peer, peerId: id.repeat(40),
-    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: Object.fromEntries(Object.entries(services).map(([name, prices]) => [name, { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...prices }])) } },
-    providerServiceApiProtocols: { openai: { services: Object.fromEntries(Object.keys(services).map((name) => [name, ['openai-chat-completions']])) } },
-  }) as unknown as PeerInfo
-  const cached = { cachedInputUsdPerMillion: 0.1 }
-  const found = (peers: PeerInfo[], allowedModels?: Array<{ provider: string; serviceId: string }>) =>
-    eligibleRouterCandidates(request, peers, [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 60 }, () => true, { ...(allowedModels ? { allowedModels } : {}) })
-      .map((candidate) => `${candidate.peerId[0]}/${candidate.serviceId}`)
-  assert.deepEqual(found([seller('b', { 'model-a': {} }), seller('c', { 'model-b': cached })]), ['b/model-a', 'c/model-b'])
-  // One model under two names: only the first is allowed.
-  const names = [seller('b', { 'model-a': {} }), seller('c', { 'Model-A': cached })]
-  assert.deepEqual(found(names), ['c/Model-A'])
-  assert.deepEqual(found(names, [{ provider: 'openai', serviceId: 'model-a' }]), ['b/model-a'])
 })
 
 /** Sellers of one model on one provider, each under the names and prices given for it. */
@@ -551,14 +516,3 @@ test('a name of a model over the router\'s price limit does not hide the seller\
   await assert.rejects(sentToRouter(sellers, { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 2 }, { selection: { allowedModels } }), /can be ranked by this router/)
 })
 
-test('a cached price does not mark down another seller when the router or the buyer\'s block list refuses the one that has it', async () => {
-  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
-  const cached = { ...base, cachedInputUsdPerMillion: 0.1 }
-  const limit = { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 5 }
-  // Trust 90, or 45 for a seller without the discount another one offers.
-  const sent = (discounted: object, blockedPeerIds: string[] = []) =>
-    sentToRouter(sellersOf({ b: { 'model-a': base }, c: { 'model-a': discounted } }), limit, { minTrustScore: 60, blockedPeerIds })
-  assert.deepEqual(await sent(cached), ['c/model-a'])
-  assert.deepEqual(await sent({ ...cached, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 8, outputUsdPerMillion: 8 }] }), ['b/model-a'])
-  assert.deepEqual(await sent(cached, ['c'.repeat(40)]), ['b/model-a'])
-})

@@ -1,5 +1,5 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, canonicalModelKey, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest, type ServiceApiProtocol, type ServiceTokenPricing, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest, type ServiceApiProtocol, type ServiceTokenPricing, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { comparedPricing, hasTokenPrices, highestTokenPrices, requestPricer } from './offer-pricing.js'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, isBilledOffer, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions, type RouterTakes } from './routing.js'
@@ -92,13 +92,15 @@ export function eligibleRouterCandidates(
     })
     : rawOffers
   const pricesOf = requestPricer(request)
+  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
+  // only when some seller of the same request does advertise one.
+  const preferCachedPricing = offers.some(offer => offer.type === 'text' && hasTokenPrices(offer) && pricesOf(offer).billed.cachedInputUsdPerMillion !== undefined)
   const allowedFor = (offer: ServiceTokenPricing & Pick<RouteCandidate, 'provider' | 'serviceId'>): boolean =>
     isAllowedModel(options.allowedModels, offer)
     && options.routerTakes?.(offer.serviceId, comparedPricing(highestTokenPrices(offer))) !== false
   // Judged before one of a seller's names for a model is picked, so a name that is refused does not hide one that is not.
   const withinCaps: RoutePlanOptions['withinCaps'] = (peer, offer, targetProtocol) =>
     hasTokenPrices(offer) && allowedFor(offer) && options.withinCaps?.(peer, offer, targetProtocol) !== false
-  const allowed: Array<{ peer: PeerInfo; billed: TokenPricingUsdPerMillion; candidate: ExecutionCandidate }> = []
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
     const peer = peerById.get(offer.peerId)
@@ -119,31 +121,21 @@ export function eligibleRouterCandidates(
     const targetProtocol = plan.selection?.targetProtocol ?? protocol
     if (!allowsPeer(policyRequest, peer, targetProtocol)) continue
     const { billed, compared: { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } } = pricesOf(selectedOffer)
-    allowed.push({ peer, billed, candidate: {
+    const candidate: ExecutionCandidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion, outputUsdPerMillion,
       ...(cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion } : {}),
       highestPrices: comparedPricing(highestTokenPrices(selectedOffer)),
-    } })
-  }
-  const isEligible = ({ peer, billed, candidate }: (typeof allowed)[number], preferCachedPricing: boolean): boolean => {
+    }
     const effectiveReputationScore = effectiveModelReputationScore(
       normalizedModelReputationScore(peer),
       billed.cachedInputUsdPerMillion !== undefined,
       preferCachedPricing,
-      candidate.inputUsdPerMillion === 0 && candidate.outputUsdPerMillion === 0,
+      inputUsdPerMillion === 0 && outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
-      hasLiveDiffVerdict(peer, candidate.serviceId),
+      hasLiveDiffVerdict(peer, plan.serviceId),
     )
-    return !preferences || isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)
-  }
-  // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
-  // only when some seller this request may go to does advertise one for the same model.
-  const modelsWithCachedPrice = new Set(allowed.flatMap((entry) =>
-    entry.billed.cachedInputUsdPerMillion !== undefined && isEligible(entry, true) ? canonicalModelKey(entry.candidate.serviceId) : []))
-  for (const entry of allowed) {
-    const { candidate } = entry
-    if (!isEligible(entry, modelsWithCachedPrice.has(canonicalModelKey(candidate.serviceId)))) continue
+    if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) continue
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)

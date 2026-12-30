@@ -11297,25 +11297,6 @@ test('automatic routing compares a seller whose cache writes cost more than inpu
   assert.equal(await sellersOfKimi({ a: { openai: { ...flat, inputUsdPerMillion: 3, cacheWriteUsdPerMillion: 1 } }, b: { openai: flat } }, priceAndTrustPreferences).chat('Hi'), 'b/openai/kimi-k3')
 })
 
-test('a cached price does not mark down another seller when the gateway policy or the buyer refuses the one that has it', async () => {
-  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
-  const discounted = { ...base, cachedInputUsdPerMillion: 0.1, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9, cachedInputUsdPerMillion: 0.9 }] }
-  // Trust 90, or 45 for a seller without the discount another one offers; the buyer's minimum is 60.
-  const eligible = async (preferences: ModelRoutingPreferences, policy: object | null) => {
-    const { proxy } = sellersOfKimi({ a: { openai: base }, b: { openai: discounted } }, preferences)
-    const candidates = await (proxy as any)._routePreview('kimi-k3', policy) as Array<{ peerId: string; eligible: boolean; reasons: string[] }>
-    return candidates.filter((candidate) => candidate.eligible).map((candidate) => candidate.peerId[0])
-  }
-  assert.deepEqual(await eligible(priceAndTrustPreferences, null), ['b'])
-  assert.deepEqual(await eligible(priceAndTrustPreferences, { maxInputUsdPerMillion: 5 }), ['a'])
-  assert.deepEqual(await eligible({ ...priceAndTrustPreferences, blockedPeerIds: ['b'.repeat(40)] }, null), ['a'])
-  assert.deepEqual(await eligible({ ...priceAndTrustPreferences, blockedPeerIds: ['b'.repeat(40)] }, {}), ['a'])
-  // Nor when a strict route for the model leaves that seller out.
-  const route = (strict: boolean) => ({ modelRoutes: { 'kimi-k3': { peerIds: ['a'.repeat(40)], strict } } })
-  assert.deepEqual(await eligible(priceAndTrustPreferences, route(true)), ['a'])
-  assert.deepEqual(await eligible(priceAndTrustPreferences, route(false)), ['b'])
-})
-
 test('a provider over the price cap does not hide the seller\'s other one in a route preview', async () => {
   const { proxy } = sellersOfKimi({ a: { first: { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }, second: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } })
   const [candidate] = await (proxy as any)._routePreview('kimi-k3', { maxInputUsdPerMillion: 5 }) as Array<{ eligible: boolean; inputUsdPerMillion: number }>
