@@ -1,3 +1,5 @@
+import { tryParseJsonObject } from './json-codec.js';
+import { CHANNEL_RESERVE_IN_FLIGHT_CODE } from './messages.js';
 export const ANTSEED_STREAMING_RESPONSE_HEADER = 'x-antseed-streaming';
 /**
  * After trimming and case-folding, an empty value, `0`, or `false` adds no
@@ -98,6 +100,19 @@ export function isPermanentVideoTooLargeResponse(
     && Number.isFinite(sellerMaxBytes)
     && sellerMaxBytes > 0
     && bytes > sellerMaxBytes;
+}
+/**
+ * True for a seller's retryable 429 whose `{ error: { code } }` is CHANNEL_RESERVE_IN_FLIGHT_CODE:
+ * before the buyer's first payment on a session channel, the paid requests still running on it
+ * already use its reserve. Read it on the seller's own reply: a translation into another API
+ * format can drop the code. The buyer retries it on that seller (`sendRequest`) and returns it only
+ * once it stopped, so a caller does not retry it there again.
+ */
+export function isChannelReserveInFlight(response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>): boolean {
+  if (response.statusCode !== 429) return false;
+  const error = tryParseJsonObject(response.body)?.error;
+  return typeof error === 'object' && error !== null && !Array.isArray(error)
+    && (error as Record<string, unknown>).code === CHANNEL_RESERVE_IN_FLIGHT_CODE;
 }
 /**
  * Request header of a `video-stream-v1` download: how many chunks the buyer
