@@ -67,7 +67,6 @@ import {
   dropTeeSeller,
   findTeeSeller,
   type TeeReferenceSearch,
-  upstreamKey,
 } from './tee-reference.js'
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
@@ -86,7 +85,6 @@ import {
   THINKING_FALLBACK_MAX_TOKENS,
   THINKING_TABLE_RULE,
   ThinkingDiscoveryError,
-  THINKING_DISCOVERY_MAX_TOKENS,
   checkThinkingSetting,
   discoverThinkingSuppression,
   referenceStrategyForLevel,
@@ -430,42 +428,25 @@ interface ModelReferenceBuild {
 /** A new bank's model is to be asked on an attested seller, and none can answer. */
 class NoAttestedReferenceError extends Error {}
 
-/** The sellers of the attested upstream chosen for a new bank did not answer: another upstream may. */
-class SilentUpstreamError extends Error {}
-
 /**
- * Builds a question set. When no attested seller qualifies for a model that is to be asked on one, a new bank is built at
- * `referenceEndpoint`. When its seller fails later, `referenceEndpoint` answers for the rest of the call (`EndpointTakeover`).
+ * Builds a question set. When no attested seller qualifies for a model that is to be asked on one, or none answers, a new
+ * bank is built at `referenceEndpoint`. When its seller fails later, `referenceEndpoint` answers for the rest of the call (`EndpointTakeover`).
  */
 export async function buildModelReference(input: ModelReferenceBuildInput): Promise<ModelReferenceBuild> {
   const { config, settingsReference: settings } = input
   if (!config || !usesAttestedReference(config, input.model)) return buildOnConfiguredSource(input)
   if (settings) return buildOnConfiguredSource({ ...input, config: configOfBank(config, input.model, settings) })
-  if (input.maxNewRequests !== undefined) assertPositiveInteger(input.maxNewRequests, 'maxNewRequests')
-  const runBudget: RunRequestBudget | null = input.maxNewRequests === undefined ? null : { limit: input.maxNewRequests, used: 0 }
   // A build goes on where its paid answers came from, whichever sellers there are now.
   const start = await ReferenceBuildCheckpoint.startOf(buildCheckpointPath(input), input.epoch ?? null)
-  /** Attested upstreams whose sellers did not answer. */
-  const silent = new Set<string>()
-  // The test questions of all upstreams share one checkpoint, so that they count toward the build's total.
-  const trial = await ReferenceBuildCheckpoint.open(
-    join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.trial.json`),
-    canonicalHashBytes32({ version: 1, model: normalized(input.model), epoch: input.epoch ?? null }),
-  )
-  const withoutTrial = ({ finalize, ...built }: ModelReferenceBuild): ModelReferenceBuild => ({
-    ...built, finalize: async () => { await finalize(); await trial.remove() },
-  })
-  while (start?.upstream !== null) {
+  if (start?.upstream !== null) {
     try {
-      return withoutTrial(await buildOnConfiguredSource(input, { upstream: start?.upstream, runBudget, silent, trial }))
+      return await buildOnConfiguredSource(input, start?.upstream)
     } catch (error) {
-      if (error instanceof SilentUpstreamError) continue
       if (!(error instanceof NoAttestedReferenceError)) throw error
       input.log?.(`${error.message}; building the ${input.model} question set at referenceEndpoint instead`)
-      break
     }
   }
-  return withoutTrial(await buildOnConfiguredSource({ ...input, config: withoutAttestedReference(config, input.model) }, { upstream: null, runBudget, trial }))
+  return buildOnConfiguredSource({ ...input, config: withoutAttestedReference(config, input.model) }, null)
 }
 
 function buildCheckpointPath(input: Pick<ModelReferenceBuildInput, 'referencesDir' | 'model'>): string {
@@ -544,16 +525,8 @@ class EndpointTakeover {
   }
 }
 
-async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested: {
-  /** Where an earlier run of this build started; null is `referenceEndpoint`, for a model that is to be asked on an attested seller. */
-  upstream?: AttestedUpstream | null
-  /** Shared by the attempts of one call. */
-  runBudget?: RunRequestBudget | null
-  /** Upstreams (`upstreamKey`) whose sellers did not answer in this call. */
-  silent?: Set<string>
-  /** The test questions a new bank's attested sellers are asked first. */
-  trial?: ReferenceBuildCheckpoint
-} = {}): Promise<ModelReferenceBuild> {
+/** `startedOn`: where an earlier run of this build started; null is `referenceEndpoint`, for a model that is to be asked on an attested seller. */
+async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedOn?: AttestedUpstream | null): Promise<ModelReferenceBuild> {
   const endpoint = input.config?.referenceEndpoint
   if (!endpoint) throw new Error('verifier.referenceEndpoint is required')
   const modelConfig = resolveVerifierModelConfig(input.config, input.model, input.catalog)
@@ -606,22 +579,19 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     const targetKey = normalized(modelConfig.upstreamModel)
     routesByModel.set(targetKey, await withListedProviders(routesByModel.get(targetKey)!, input.fetchFn ?? fetch, input.log))
   }
-  const configuredTarget = pinnedToAttested(routesByModel.get(normalized(modelConfig.upstreamModel))!, attested.upstream ?? undefined)
+  const configuredTarget = pinnedToAttested(routesByModel.get(normalized(modelConfig.upstreamModel))!, startedOn ?? undefined)
   let unavailable: unknown
   const attestedTarget = await withAttestedUpstream(configuredTarget, settings, {
     fetchFn: input.fetchFn ?? fetch,
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
-    silent: attested.silent,
   }).catch((error: unknown) => {
-    const known = settings ? recordedAttestedUpstream(settings) : attested.upstream
+    const known = settings ? recordedAttestedUpstream(settings) : startedOn
     if (!known) throw settings ? error : new NoAttestedReferenceError(asError(error).message, { cause: error })
     unavailable = error
     return pinnedToAttested(configuredTarget, known)
   })
   routesByModel.set(normalized(modelConfig.upstreamModel), attestedTarget)
-  const chosenUpstream = attestedTarget.tee && upstreamKey(attestedTarget.tee.upstream!)
-  if (chosenUpstream && attested.silent?.has(chosenUpstream)) throw new NoAttestedReferenceError(`no attested seller answers for ${input.model}`)
   const takeover = attestedTarget.tee ? new EndpointTakeover({
     config: input.config!, model: input.model, catalog: input.catalog ?? null, fetchFn: input.fetchFn ?? fetch, log: input.log,
     probe: (route, maxTokens) => query.probeThinking!(modelConfig.upstreamModel, route, maxTokens),
@@ -648,7 +618,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
   const limiter = input.requestLimiter ?? createReferenceRequestLimiter(input.config)
   if (input.maxNewRequests !== undefined) assertPositiveInteger(input.maxNewRequests, 'maxNewRequests')
   // Shared by the discovery and build queries: both count toward this call's new requests.
-  const runBudget: RunRequestBudget | null = attested.runBudget ?? (input.maxNewRequests === undefined ? null : { limit: input.maxNewRequests, used: 0 })
+  const runBudget: RunRequestBudget | null = input.maxNewRequests === undefined ? null : { limit: input.maxNewRequests, used: 0 }
   const pricingForModel = (model: string): VerifierModelPricingConfig => {
     if (normalized(model) === targetKey && takeover?.pricing) return takeover.pricing
     const pricing = pricingByModel.get(normalized(model))
@@ -673,29 +643,6 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     if (route) routesByModel.set(key, routeWithThinkingStrategy(route, moved ? 'bare-expanded' : entry.strategy))
   }
   const maxBuildRequests = input.config?.referenceMaxRequestsPerBuild ?? DEFAULT_MAX_REQUESTS_PER_BUILD
-  // An attestation does not show that the seller answers. A new bank belongs to the upstream it starts on, so one test
-  // question is asked before anything else; an upstream that fails it is not chosen again in this call.
-  if (discover && chosenUpstream && !attested.upstream && attested.trial) {
-    const reply = await createReferenceQuery({
-      timeoutMs: THINKING_DISCOVERY_TIMEOUT_MS,
-      fetchFn: input.fetchFn ?? fetch,
-      checkpoint: attested.trial,
-      limiter,
-      runBudget,
-      maxRequests: maxBuildRequests,
-      retryCount: 0,
-      retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
-      pricingForModel,
-      routeForModel: () => attestedTarget,
-      log: input.log,
-    }).probeThinking!(modelConfig.upstreamModel, attestedTarget, THINKING_DISCOVERY_MAX_TOKENS)
-    if (!reply.ok) {
-      attested.silent?.add(chosenUpstream)
-      input.log?.(`the attested seller of ${input.model} on ${attestedTarget.tee!.upstream!.endpoint} does not answer (${reply.failure})`)
-      throw new SilentUpstreamError(reply.failure)
-    }
-  }
-  const trialRequests = attested.trial?.requestsUsed ?? 0
   const discoveryCheckpointPath = join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.thinking.json`)
   const discoveryCheckpoint = discover ? await ReferenceBuildCheckpoint.open(discoveryCheckpointPath, canonicalHashBytes32({
     version: 1,
@@ -713,7 +660,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     checkpoint: discoveryCheckpoint,
     limiter,
     runBudget,
-    maxRequests: Math.max(1, maxBuildRequests - trialRequests),
+    maxRequests: maxBuildRequests,
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
     pricingForModel,
@@ -871,7 +818,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     ...(input.excludedProbeIds ? { excludedProbeIds: canonicalHashBytes32([...input.excludedProbeIds].sort()) } : {}),
   })
   const checkpoint = await ReferenceBuildCheckpoint.open(buildCheckpointPath(input), compatibilityHash,
-    discover && (attestedTarget.tee || attested.upstream === null) ? { epoch: input.epoch ?? null, upstream: attestedTarget.tee?.upstream ?? null } : undefined)
+    discover && (attestedTarget.tee || startedOn === null) ? { epoch: input.epoch ?? null, upstream: attestedTarget.tee?.upstream ?? null } : undefined)
   const usedBefore = checkpoint.requestsUsed + discoveryUsedBefore
   if (usedBefore > 0) {
     input.log?.(
@@ -883,7 +830,13 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
   /** Moves a model whose attested seller failed to `referenceEndpoint`, for the rest of this call. */
   const leaveAttestedRoute = async (model: string, error: unknown): Promise<boolean> => {
     const key = normalized(model)
-    if (key === targetKey) return takeover!.after(error)
+    if (key === targetKey) {
+      // A new bank belongs to the source it starts on, so one whose seller never answered starts at `referenceEndpoint`.
+      if (discover && !startedOn && checkpoint.answers.length === 0 && !isContentFilterRefusal(error)) {
+        throw new NoAttestedReferenceError(`no attested seller answers (${asError(error).message})`)
+      }
+      return takeover!.after(error)
+    }
     const backup = endpointContrasts.get(key)
     if (!backup) return false
     if (!routesByModel.get(key)!.tee) return true
@@ -903,7 +856,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     limiter,
     runBudget,
     // Discovery requests count toward the same per-build budget.
-    maxRequests: Math.max(1, maxBuildRequests - trialRequests - (discoveryCheckpoint?.requestsUsed ?? 0)),
+    maxRequests: Math.max(1, maxBuildRequests - (discoveryCheckpoint?.requestsUsed ?? 0)),
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
     pricingForModel,
@@ -1063,7 +1016,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     path: exchangesPath,
     model: input.model,
     upstream: withUnattestedAnswers(upstreamProvenance, endpoint, checkpoint),
-    checkpoints: [...(attested.trial ? [attested.trial] : []), ...(discoveryCheckpoint ? [discoveryCheckpoint] : []), checkpoint],
+    checkpoints: [...(discoveryCheckpoint ? [discoveryCheckpoint] : []), checkpoint],
   })
   const reference: KbfReferenceV1 = {
     version: KBF_REFERENCE_VERSION,
@@ -1153,7 +1106,6 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
   const path = referencePath(input.referencesDir, input.model)
   await writeJsonAtomic(path, validated)
   const cost = summarizeReferenceCosts([
-    ...(attested.trial?.answers ?? []),
     ...(discoveryQuery?.consumedResponses?.() ?? []),
     ...(query.consumedResponses?.() ?? []),
   ])
@@ -1279,7 +1231,6 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   fetchFn: typeof fetch
   retryCount: number
   retryBaseDelayMs: number
-  silent?: ReadonlySet<string>
 }): Promise<ReferenceRequestRoute> {
   const pinned = pinnedToAttested(route, settings && recordedAttestedUpstream(settings))
   const tee = teeRouteOf(pinned)
@@ -1287,7 +1238,7 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   for (let attempt = 1; ; attempt += 1) {
     try {
       // A build or an audit starts here: on the sellers and prices of now, not on an earlier choice of this process.
-      const seller = tee.peerId ? await teeSellerOf(tee, options.fetchFn) : await findTeeSeller(tee.search, options.fetchFn, undefined, true, options.silent)
+      const seller = tee.peerId ? await teeSellerOf(tee, options.fetchFn) : await findTeeSeller(tee.search, options.fetchFn, undefined, true)
       const upstream = await currentAttestedUpstream(seller, options.fetchFn).catch((error: unknown) => { throw afterSellerFailure(tee, seller, error) })
       return pinnedToAttested(pinned, upstream)
     } catch (error) {

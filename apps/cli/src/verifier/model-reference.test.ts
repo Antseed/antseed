@@ -944,8 +944,7 @@ test('an antseed entry in verifier.upstreams routes target requests to that pinn
   }
 })
 
-/** An attested stand-in seller's answer, also to the test question a new bank starts with. */
-const sellerContent = (prompt: string): string => prompt.includes(DISCOVERY_MARKER) ? DISCOVERY_ANSWERS : successfulContent('upstream-test', prompt)
+const sellerContent = (prompt: string): string => successfulContent('upstream-test', prompt)
 /** Requests to the local buyer proxy reach it; `referenceEndpoint` is a stand-in. */
 const buyerOrEndpoint: typeof fetch = async (url, init) => String(url).startsWith('http://127.0.0.1:') ? fetch(url, init) : answerThinkingDiscovery(async (_url, sent) => {
   const body = JSON.parse(String(sent?.body)) as { model: string; messages: Array<{ content: string }> }
@@ -1175,28 +1174,16 @@ test('a question set goes on at referenceEndpoint when its attested seller fails
   assert.ok(upstream.unattested.answers > 0)
 })
 
-const silentSellers = (count: number) => Array.from({ length: count }, (_, index) => ({
-  peerId: String(index + 1).repeat(40), pricing: { inputUsdPerMillion: 0.01, outputUsdPerMillion: 0.01 }, statusCode: 402,
-  verdict: attestedVerdict('upstream-test', '5'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api' } }),
-}))
-
-test('a new question set starts on no upstream whose sellers do not answer: on another trusted one, or at referenceEndpoint', async (context) => {
-  let failing = false
-  // More sellers than one test question tries.
-  const h = await contrastBuild(context, { answer: () => failing ? { statusCode: 402 } : undefined, others: silentSellers(5) })
-  const fromSilent = () => h.buyer.asked.filter(({ peerId }) => peerId !== TEE_PEER).length
-  const built = await h.build()
-  assert.deepEqual(sourceOf(built), [ON_VENICE, false])
-  assert.equal(fromSilent(), 3, 'one question and its retries')
-  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: unknown[] }
-  assert.equal(exchanges.length, h.buyer.asked.length - 3 + h.endpointAsked.length, 'the answered test question is kept too')
-  await built.finalize()
-  failing = true
+test('a new question set whose attested seller never answers is built at referenceEndpoint, and stays there', async (context) => {
+  let failing = true
+  const h = await contrastBuild(context, { answer: () => failing ? { statusCode: 402 } : undefined })
+  await assert.rejects(h.build({ maxNewRequests: 100 }), /request budget exhausted for this run/)
+  assert.match(h.logs.join('\n'), /no attested seller answers.*building the gpt-test question set at referenceEndpoint instead/)
+  failing = false
   const asked = h.buyer.asked.length
-  const elsewhere = await h.build({ epoch: '8' })
-  assert.deepEqual(sourceOf(elsewhere), ['test-source', false])
-  assert.ok(h.buyer.asked.length - asked < 20)
-  await elsewhere.finalize()
+  const built = await h.build()
+  assert.deepEqual([h.buyer.asked.length, ...sourceOf(built)], [asked, 'test-source', false])
+  await built.finalize()
   assert.deepEqual((await readdir(join(h.directory, '.checkpoints'))).filter((name) => name.endsWith('.json')), [])
 })
 
@@ -1216,13 +1203,6 @@ test('a build that went on at referenceEndpoint stays there when it is resumed, 
   const asked = h.askedOnSeller(TEE_SERVICE)
   assert.deepEqual(sourceOf(await h.build()), [ON_VENICE, true])
   assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
-})
-
-test('test questions to sellers that do not answer count toward the total of the build, over all runs', async (context) => {
-  const h = await contrastBuild(context, { answer: () => ({ statusCode: 402 }), others: silentSellers(1), config: { referenceMaxRequestsPerBuild: 20 } })
-  for (let run = 0; run < 4; run += 1) await assert.rejects(h.build({ maxNewRequests: 10 }), /budget exhausted/)
-  // Each query may always send one request.
-  assert.ok(h.buyer.asked.length + h.endpointAsked.length <= 22, `${h.buyer.asked.length} + ${h.endpointAsked.length}`)
 })
 
 test('a build that stopped before its first answer starts on the seller there is now', async (context) => {
