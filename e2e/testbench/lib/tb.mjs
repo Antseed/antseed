@@ -114,6 +114,19 @@ async function captureRawResponse(response, verb) {
   return { headers, bytes, head, sha256, json, text, interrupted, error };
 }
 
+/** Why a node a fail point killed is not coming back, from its crash record; null while it still may, or did. */
+const restartProblem = ({ restartError, restartCanceledAt }) => restartError ?? (restartCanceledAt ? 'a stop or crash request cancelled its restart' : null);
+
+/** A load's result with the fail point crashes during or after it as its restart windows; `restart` is the first. */
+function withCrashRestarts(run, crashes) {
+  const restarts = crashes.map((crash) => restartFromCrash(crash, run.startedAt));
+  if (restarts.length === 0) return { ...run, restarts };
+  return { ...run, restarts, restart: restarts[0], client: clientSummary(run.results, { startedAt: run.startedAt, restarts }) };
+}
+const severalRestarts = ({ restarts }) => (restarts?.length > 1 ? { restarts } : {});
+/** What metrics.load records of a load. */
+const loadMetrics = (run) => ({ ...run.client, loadMs: run.loadMs, restart: run.restart, ...severalRestarts(run) });
+
 /**
  * The object every scenario receives. Talks to the buyer proxy like a real client and to the
  * supervisor control API for privileged actions. Records events, checks and metrics for the report.
@@ -181,8 +194,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
   const failpointWatch = async (who, specIds) => {
     const seen = ((await control.health()).failpointCrashes ?? []).length;
     const mine = async () => crashesOfArming(((await control.health()).failpointCrashes ?? []).slice(seen), { who, specIds });
-    // A node that did not come back (restartError) is not waited for: the load goes on and fails on its own.
-    const down = (crashes) => crashes.some((crash) => !crash.restartedAt && !crash.restartError);
+    // A node that did not come back (restartError, or its restart was cancelled) is not waited for: the load goes on and fails on its own.
+    const down = (crashes) => crashes.some((crash) => !crash.restartedAt && !restartProblem(crash));
     let crashes = [];
     let waiting = null;
     let checking = null;
@@ -541,7 +554,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       async waitForFailpointRestart(who, { specId, timeoutMs = 120_000 } = {}) {
         const record = await tb.waitFor(async () => {
           const crash = crashesOfArming((await control.health()).failpointCrashes, { who, ...(specId !== undefined ? { specIds: [specId] } : {}) }).at(-1);
-          if (crash?.restartError) throw new Error(`${who} did not come back after fail point ${crash.point}: ${crash.restartError}`);
+          if (crash && restartProblem(crash)) throw new Error(`${who} did not come back after fail point ${crash.point}: ${restartProblem(crash)}`);
           return crash?.restartedAt ? crash : null;
         }, `${who} to be killed by a fail point and restarted`, { timeoutMs, intervalMs: 250 });
         await event('failpoint-restart', record);
@@ -556,8 +569,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       async waitForFailpointRestarts({ specIds, who, timeoutMs = 120_000 } = {}) {
         return tb.waitFor(async () => {
           const crashes = await tb.faults.failpointCrashes({ specIds, who });
-          const failed = crashes.find((crash) => crash.restartError);
-          if (failed) throw new Error(`${failed.who} did not come back after fail point ${failed.point}: ${failed.restartError}`);
+          const failed = crashes.find(restartProblem);
+          if (failed) throw new Error(`${failed.who} did not come back after fail point ${failed.point}: ${restartProblem(failed)}`);
           return crashes.every((crash) => crash.restartedAt) ? crashes : null;
         }, 'every node a fail point killed to be started again', { timeoutMs, intervalMs: 250 });
       },
@@ -650,13 +663,10 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       if (onTopUp) tb.check('the seller restarted while its topUp() transaction was held', run.restart?.heldTopUpDropped === true, run.restart ?? { restart: null });
       if (settled) run.restart = { ...run.restart, settleOnDisconnectMs: await settled };
       if (watch) {
-        run.restarts = (await watch.stop()).map((crash) => restartFromCrash(crash, run.startedAt));
-        if (run.restarts.length) run.restart = run.restarts[0];
-        if (run.restarts.length) run.client = clientSummary(run.results, { startedAt: run.startedAt, restarts: run.restarts });
+        run = withCrashRestarts(run, await watch.stop());
       }
-      const several = run.restarts?.length > 1 ? { restarts: run.restarts } : {};
-      metrics.load = [...(metrics.load ?? []), { ...run.client, loadMs: run.loadMs, restart: run.restart, ...several }];
-      await event('load', { client: run.client, restart: run.restart, ...several, loadMs: run.loadMs });
+      metrics.load = [...(metrics.load ?? []), loadMetrics(run)];
+      await event('load', { client: run.client, restart: run.restart, ...severalRestarts(run), loadMs: run.loadMs });
       return { ...run, gate, gateProblems: gate ? gateProblems(run.client, gate) : [] };
     },
 
@@ -668,13 +678,11 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
      * lists them all and `restart` is the first.
      */
     withFailpointRestart(run, crash) {
-      const restarts = [crash].flat().map((record) => restartFromCrash(record, run.startedAt));
-      if (restarts.length === 0) return run;
-      const restart = restarts[0];
-      const client = clientSummary(run.results, { startedAt: run.startedAt, restarts });
-      const several = restarts.length > 1 ? { restarts } : {};
-      if (metrics.load?.length) metrics.load[metrics.load.length - 1] = { ...client, loadMs: run.loadMs, restart, ...several };
-      return { ...run, restart, restarts, client, gateProblems: run.gate ? gateProblems(client, run.gate) : [] };
+      const crashes = [crash].flat();
+      if (crashes.length === 0) return run;
+      const judged = withCrashRestarts(run, crashes);
+      if (metrics.load?.length) metrics.load[metrics.load.length - 1] = loadMetrics(judged);
+      return { ...judged, gateProblems: run.gate ? gateProblems(judged.client, run.gate) : [] };
     },
 
     /** Records a load gate as a check: a load's result, or { client, gate, gateProblems } for several loads judged together. */
@@ -782,8 +790,8 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
         () => checkAll([
           { name: 'no crash lines in peer logs', ok: Object.keys(crashes).length === 0, detail: crashes },
           { name: 'no peer exited unexpectedly', ok: health.unexpectedExits.length === 0, detail: byPeer(health.unexpectedExits) },
-          // A node a fail point killed is no unexpected exit, but it has to come back.
-          ...(health.failpointCrashes?.length ? [{ name: 'every node a fail point killed was started again', ok: health.failpointCrashes.every((crash) => crash.restartedAt), detail: byPeer(health.failpointCrashes) }] : []),
+          // A node a fail point killed is no unexpected exit, but it has to come back, unless the scenario stopped it meanwhile.
+          ...(health.failpointCrashes?.length ? [{ name: 'every node a fail point killed was started again', ok: health.failpointCrashes.every((crash) => crash.restartedAt || crash.restartCanceledAt), detail: byPeer(health.failpointCrashes) }] : []),
           { name: 'no peer needed SIGKILL to stop', ok: health.forcedStops.length === 0, detail: byPeer(health.forcedStops) },
           { name: 'no unhandled rejections', ok: health.unhandledRejections.length === 0, detail: health.unhandledRejections },
         ]),

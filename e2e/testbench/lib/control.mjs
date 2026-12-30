@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { assertLocalUrl } from './env.mjs';
+import { sameProcess } from './lock.mjs';
 import { readJson } from './manifest.mjs';
 import { isValidVideoDownloadBytes, isValidVideoDownloadCount, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from './topology.mjs';
 
@@ -99,10 +100,16 @@ export function controlClient({ url, token }) {
     setFailpoints: (who, spec) => call('POST', `/failpoints/${who}`, { spec }),
     clearFailpoints: (who) => call('POST', `/failpoints/${who}`, { clear: true }),
     failpoints: (who) => call('GET', `/failpoints/${who}`),
-    shutdown: () => call('POST', '/shutdown', {}, 10_000),
+    /** `supervisor` (its process entry): only that supervisor shuts down; another one refuses. */
+    shutdown: (supervisor) => call('POST', '/shutdown', supervisor ? { supervisor } : {}, 10_000),
     heartbeat: (entry) => call('POST', '/heartbeat', entry, 5000),
     releaseStarter: (entry) => call('POST', '/starter/release', entry, 10_000),
   };
+}
+
+/** Refuses (409) a shutdown request that names another supervisor than `own`: the slot changed hands since the caller looked. */
+export function assertShutdownTarget({ supervisor }, own) {
+  if (supervisor && !sameProcess(supervisor, own)) throw Object.assign(new Error(`This testbench belongs to another supervisor (pid ${own?.pid}), not pid ${supervisor.pid}; left it alone`), { statusCode: 409 });
 }
 
 export async function loadControlClient(controlPath) {
@@ -128,7 +135,7 @@ const BUYER_CONFIG_RULES = new Map([
  * so a concurrent `POST /buyer/config` while CLI startup is in progress returns 409.
  */
 export function createBuyerControl({ state, getRuntime, launchBuyer, stopBuyerProcess }) {
-  const start = async (port) => {
+  const start = async (port, { signal } = {}) => {
     if (state.buyer) return { started: false, port: null, limits: null };
     if (state.buyerStarting) {
       throw Object.assign(new Error('Buyer is already starting'), { statusCode: 409 });
@@ -140,7 +147,7 @@ export function createBuyerControl({ state, getRuntime, launchBuyer, stopBuyerPr
         maxVideoDownloadBytes: runtime.maxVideoDownloadBytes ?? null,
         maxVideoDownloads: runtime.maxVideoDownloads ?? null,
       };
-      const boundPort = await launchBuyer(port);
+      const boundPort = await launchBuyer(port, { signal });
       return { started: true, port: boundPort, limits };
     } finally {
       state.buyerStarting = false;

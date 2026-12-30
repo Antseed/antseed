@@ -13,7 +13,7 @@ import { loadSourceConfig, resolveConfigSource, workspacePluginDirs } from './li
 import { loadControlClient } from './lib/control.mjs';
 import { BUYER_KEY_ENV, isolatedEnv, parseEnvFile, resolveBuyerKey, resolveForkUrl, resolveLiveKeys, writeBuyerKey } from './lib/env.mjs';
 import { assertAttachOnlyPlatform, attachOnlyEnv, electronRootArgs, FFMPEG_INSTALL, playwrightFfmpeg, startTestbenchGateway } from './lib/desktop.mjs';
-import { inspectLock, isOwnedProcessAlive, killOwned, ownProcessEntry } from './lib/lock.mjs';
+import { inspectLock, isOwnedProcessAlive, killOwned, ownProcessEntry, sameProcess } from './lib/lock.mjs';
 import { failpointPlanText, scenarioFile, scenarioFiles, SCENARIOS_DIR } from './lib/scenarios.mjs';
 import { cleanupStale, settleSlot } from './lib/stale.mjs';
 import { forgetAttachedDesktop, recordAttachedDesktop, stopAttachedDesktop, stopAttachedDesktops } from './lib/attached-desktop.mjs';
@@ -75,13 +75,13 @@ async function retireOrphan(ctx, state) {
   return runningState(ctx.paths);
 }
 
-const slotTaken = (ctx) => new Error(`Testbench ${ctx.name} is running, starting or stopping, and --no-reuse only runs on a testbench this run starts; left it alone. Use a slot of its own (--slot NAME)`);
+const slotTaken = (options, ctx) => new Error(`Testbench ${ctx.name} is running, starting or stopping, and ${options.freshFor ? `scenario ${options.freshFor}` : '--no-reuse'} only runs on a testbench this run starts; left it alone. Use a slot of its own (--slot NAME)`);
 
 /** The slot as a command finds it, after retireOrphan. With --no-reuse a held slot is refused instead, whoever holds it. */
 async function slotState(options, ctx) {
   const state = await runningState(ctx.paths);
   if (!options.noReuse) return retireOrphan(ctx, state);
-  if (state.lock.state === 'held') throw slotTaken(ctx);
+  if (state.lock.state === 'held') throw slotTaken(options, ctx);
   return state;
 }
 
@@ -150,7 +150,7 @@ async function up(options, ctx, topologyOverride) {
     readState: () => runningState(paths),
     cleanup: async (manifest) => {
       // The lock is read before the manifest: a supervisor that took the slot in between is alive, not stale.
-      if (options.noReuse && isOwnedProcessAlive(manifest?.supervisor)) throw slotTaken(ctx);
+      if (options.noReuse && isOwnedProcessAlive(manifest?.supervisor)) throw slotTaken(options, ctx);
       for (const problem of await stopAttachedDesktops(paths.dir, { say })) say(`Warning: ${problem}`);
       return cleanupStale(paths, manifest);
     },
@@ -158,7 +158,7 @@ async function up(options, ctx, topologyOverride) {
   });
   const current = settled.state;
   if (settled.action === 'reattach') {
-    if (options.noReuse) throw slotTaken(ctx);
+    if (options.noReuse) throw slotTaken(options, ctx);
     if (options.chain && (current.manifest.target ?? 'fork') !== options.chain) {
       throw new Error(`Testbench ${ctx.name} is running on chain ${current.manifest.target ?? 'fork'}; run pnpm testbench down first or use --slot`);
     }
@@ -266,7 +266,7 @@ async function up(options, ctx, topologyOverride) {
     if (manifest?.running && manifest.supervisor?.pid === child.pid) {
       validateManifest(manifest, { dir: paths.dir });
       if (expectedBuyer && manifest.buyer?.address?.toLowerCase() !== expectedBuyer.toLowerCase()) {
-        await down({}, ctx).catch(() => {});
+        await down({ supervisor: manifest.supervisor }, ctx).catch(() => {});
         throw new Error(`Testbench buyer pays from ${manifest.buyer?.address}, not ${expectedBuyer} from ${BUYER_KEY_ENV}; stopped it`);
       }
       return { manifest, startedHere: true };
@@ -284,12 +284,25 @@ async function up(options, ctx, topologyOverride) {
   throw new Error(`Timed out waiting for the testbench to start (see ${logPath}); told its supervisor (pid ${child.pid}) to stop, pnpm testbench down waits for it`);
 }
 
-async function down(options, ctx) {
+/** Throws unless the slot still belongs to `supervisor`: someone else's testbench took it over since. */
+function assertSlotOf(supervisor, { lock, manifest }, ctx) {
+  const other = [lock.state === 'held' ? lock.holder : null, manifest?.supervisor].find((entry) => entry && !sameProcess(entry, supervisor));
+  if (other) throw new Error(`Testbench ${ctx.name} of this run (supervisor pid ${supervisor.pid}) is gone and another one (pid ${other.pid}) took its slot; left that one alone`);
+}
+
+/**
+ * Stops the slot's testbench. With `options.supervisor` (the process entry of the supervisor a run started) it stops only
+ * that one: its request names it, so a testbench that takes the slot at any moment before refuses it.
+ */
+export async function down(options, ctx) {
   const { paths } = ctx;
+  const { supervisor } = options;
+  if (supervisor) assertSlotOf(supervisor, await runningState(paths), ctx);
   await stopShare(ctx, { quiet: true });
   // First, so a desktop whose launcher died is not left running against a stopped testbench.
   const desktopProblems = await stopAttachedDesktops(paths.dir, { say });
   const state = await runningState(paths);
+  if (supervisor) assertSlotOf(supervisor, state, ctx);
   if (state.lock.state === 'free' && !state.manifest?.running) {
     // Its shutdown may already have run (the watchdog, an earlier down) and failed; that still fails `down`.
     const problems = [...shutdownProblems(state.manifest), ...desktopProblems];
@@ -315,7 +328,7 @@ async function down(options, ctx) {
     } else {
       say('Settling channels and stopping (Anvil stays up until channels close)...');
       // The watchdog may have started the same shutdown and closed the control API already.
-      await control.shutdown().catch(async (error) => { if (!(await readJson(paths.manifest))?.stoppingAt) throw error; });
+      await control.shutdown(supervisor).catch(async (error) => { if (!(await readJson(paths.manifest))?.stoppingAt) throw error; });
     }
     const deadline = Date.now() + 300_000;
     while (Date.now() < deadline && isOwnedProcessAlive(state.lock.holder)) await new Promise((r) => setTimeout(r, 500));
@@ -324,6 +337,8 @@ async function down(options, ctx) {
     say(`Force-stopping owned processes: ${(await cleanupStale(paths, state.manifest)).results.join(', ') || 'none alive'}`);
   }
   const manifest = await readJson(paths.manifest);
+  // Another testbench may have started right after this one stopped; its manifest says nothing about this shutdown.
+  if (supervisor) assertSlotOf(supervisor, { lock: { state: 'free' }, manifest }, ctx);
   const ports = [manifest?.anvil?.port, manifest?.proxyPort, manifest?.bootstrap?.port, ...(manifest?.sellers ?? []).map((seller) => seller.signalingPort)].filter(Boolean);
   const open = [];
   for (const port of ports) if (await portOpen(port)) open.push(port);
@@ -383,6 +398,8 @@ async function prepareRun(options, ctx, report) {
   report.description = scenario.description;
   report.target = options.chain ?? scenario.targets[0];
   if (options.chain === 'mainnet' || (!options.chain && scenario.targets[0] === 'mainnet')) return { scenario, mainnet: await prepareMainnetRun(options, ctx, scenario) };
+  // As --no-reuse, for a scenario whose checks assume that nothing was paid on the testbench before.
+  if (scenario.freshTestbench) options = { ...options, noReuse: true, freshFor: scenario.name };
   let before = await slotState(options, ctx);
   const target = chooseTarget(scenario, { requested: options.chain, running: before.running ? (before.manifest.target ?? 'fork') : null });
   const mode = chooseMode(scenario, { requested: options.mode, running: before.running ? (before.manifest.mode ?? 'sdk') : null });
@@ -508,9 +525,7 @@ async function runTestbenchScenario(options, ctx, { scenario, target, manifest, 
   await saveHtmlReport(report, reportDir);
   if (startedHere && !options.keep) {
     try {
-      const { lock } = await runningState(ctx.paths);
-      if (lock.state === 'held' && lock.holder.pid !== manifest.supervisor.pid) throw new Error('the testbench this run started is gone and another one holds its slot; left that one alone');
-      await down({}, ctx);
+      await down({ supervisor: manifest.supervisor }, ctx);
     } catch (error) {
       say(`Teardown failed: ${error.message}`);
       recordTeardownFailure(report, error);
@@ -886,7 +901,10 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(`[testbench] ${error.message}`);
-  process.exitCode = error.exitCode ?? 1;
-});
+// Not when a test imports this file (undefined on a Node older than 24.2, which checkBuilt() then refuses).
+if (import.meta.main !== false) {
+  main().catch((error) => {
+    console.error(`[testbench] ${error.message}`);
+    process.exitCode = error.exitCode ?? 1;
+  });
+}

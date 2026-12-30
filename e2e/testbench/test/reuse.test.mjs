@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { down } from '../cli.mjs';
 import { loadSourceConfig, resolveConfigSource } from '../lib/config.mjs';
+import { assertShutdownTarget, controlClient, newToken, startControlServer } from '../lib/control.mjs';
 import { ownProcessEntry } from '../lib/lock.mjs';
 import { MANIFEST_VERSION, shutdownProblems } from '../lib/manifest.mjs';
 import { testbenchName, testbenchPaths, worktreeRoot } from '../lib/paths.mjs';
@@ -306,6 +308,37 @@ describe('a slot another session takes', () => {
     const report = await lastReport(other.paths);
     assert.equal(report.reusedTestbench, true, run.output);
     assert.ok(!other.requests.includes('/shutdown'), other.requests.join(' '));
+  });
+
+  it('a scenario that needs a fresh testbench does not reuse a running one, without --no-reuse', async (t) => {
+    const other = await otherSession(t, { mode: 'cli' });
+    const run = await runAsync('cli.mjs', other.home, 'run', 'stress-failpoint-exit', '--chain', 'local');
+    assert.equal(run.code, 2, run.output);
+    assert.match((await lastReport(other.paths)).error, /scenario stress-failpoint-exit only runs on a testbench this run starts; left it alone/);
+    await untouched(other);
+  });
+
+  it('the teardown of a run leaves a testbench alone that took the slot of its own', async (t) => {
+    const mine = { pid: 2 ** 22 + 1, startedAt: 'gone' };
+    const other = await otherSession(t);
+    await assert.rejects(down({ supervisor: mine }, { name: 'slot', paths: other.paths }), /supervisor pid 4194305\) is gone and another one \(pid \d+\) took its slot; left that one alone/);
+    await untouched(other);
+  });
+
+  it('a testbench that takes the slot after the teardown looked refuses the shutdown request', async (t) => {
+    // The slot still reads as this run's own, but the control API is already the next supervisor's.
+    const next = { pid: 2 ** 22 + 2, startedAt: 'next' };
+    let stopped = 0;
+    const token = newToken();
+    const server = await startControlServer({ token, routes: { 'POST /shutdown': ({ body }) => { assertShutdownTarget(body, next); stopped += 1; return { stopping: true }; } } });
+    t.after(() => server.stop());
+    const { paths } = await fakeTestbench({ supervisor: ownProcessEntry() });
+    await writeFile(paths.control, JSON.stringify({ url: server.url, token }));
+    await assert.rejects(down({ supervisor: ownProcessEntry() }, { name: 'slot', paths }), /belongs to another supervisor \(pid 4194306\), not pid \d+; left it alone/);
+    assert.equal(stopped, 0);
+    // A plain `pnpm testbench down` names nobody: it stops whatever runs in the slot.
+    await controlClient({ url: server.url, token }).shutdown();
+    assert.equal(stopped, 1);
   });
 
   it('a sweep ends without a scenario or a stop when its run finds the slot taken', async (t) => {

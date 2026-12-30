@@ -1,5 +1,4 @@
-import { failpointCoverage } from '../../lib/crashes-and-delays.mjs';
-import { armedSpec, crashSpec, drawCloseCrash, triggeredInJournal } from '../../lib/failpoints.mjs';
+import { armedSpec, crashSpec, drawCloseCrash, failpointCoverage, triggeredInJournal } from '../../lib/failpoints.mjs';
 import { createPrng, derive } from '../../lib/prng.mjs';
 import { closeWhenReachable, GATES, runAll, stressTopology, STRESS_MODEL, warmUp } from '../../lib/stress.mjs';
 

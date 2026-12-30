@@ -11,6 +11,9 @@ export const FAILPOINTS_FILE_ENV = 'ANTSEED_TESTBENCH_FAILPOINTS_FILE';
 export const FAILPOINT_ACTIONS = ['crash', 'error', 'delay'];
 export const MAX_FAILPOINT_DELAY_MS = 120_000;
 
+/** An integer from `min` to `max`, both included, from one draw. */
+const between = (random, min, max) => min + Math.floor(random() * (max - min + 1));
+
 const seller = { nodes: ['seller'] };
 const buyer = { nodes: ['buyer'] };
 /**
@@ -195,7 +198,7 @@ export function restartDelayFor(spec, { who, crashNumber, specId, fallbackMs }) 
   const range = spec?.restartDelayMs;
   if (!range || (specId !== undefined && spec.id !== specId)) return fallbackMs;
   const random = createPrng(derive(spec.seed ?? 0, `failpoint-restart:${who}#${crashNumber}`));
-  return range[0] + Math.floor(random() * (range[1] - range[0] + 1));
+  return between(random, ...range);
 }
 
 /**
@@ -208,7 +211,7 @@ export function graceFor(spec, { who, crashNumber, specId }) {
   if (grace === undefined || (specId !== undefined && spec.id !== specId)) return 0;
   if (!Array.isArray(grace)) return grace;
   const random = createPrng(derive(spec.seed ?? 0, `failpoint-grace:${who}#${crashNumber}`));
-  return grace[0] + Math.floor(random() * (grace[1] - grace[0] + 1));
+  return between(random, ...grace);
 }
 
 /**
@@ -285,7 +288,7 @@ export function createFailpointRegistry() {
         triggers[key] = fired + 1;
         if (isCrash) crashes += 1;
         const skipped = rule.action === 'delay' && sync;
-        const ms = Array.isArray(rule.ms) ? rule.ms[0] + Math.floor(random() * (rule.ms[1] - rule.ms[0] + 1)) : rule.ms;
+        const ms = Array.isArray(rule.ms) ? between(random, ...rule.ms) : rule.ms;
         const waits = rule.action === 'delay' && !skipped;
         if (waits) delays[name] = (delays[name] ?? 0) + 1;
         return {
@@ -399,6 +402,11 @@ export function crashesOfArming(records, { specIds, who } = {}) {
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 }
 
+/** What a run covered, for a sweep's summary: the points armed per node and where a crash fired (`who` without the seller id). */
+export function failpointCoverage(armed, crashes) {
+  return { armed, crashes: crashes.map((crash) => ({ node: crash.who.split(':')[0], point: crash.point })) };
+}
+
 // ── Crashes and delays: every point armed at once, no cap on the crashes ─────
 
 /** The points of `phase` that `node` ('seller' or 'buyer') reaches, as `{ point, sync, hits }`. */
@@ -430,8 +438,6 @@ export function allPointsSpec({ catalog = POINT_CATALOG, crashesPerPoint, delay,
   }
   return { points };
 }
-
-const between = (random, min, max) => min + Math.floor(random() * (max - min + 1));
 
 /**
  * The seeded plan of a crashes-and-delays run on the seller: `{ expectedCrashes, crashesPerPoint, graceMs: [min, max],

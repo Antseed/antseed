@@ -1,7 +1,7 @@
 // Crashes and delays: every load-phase fail point of the seller armed at once with a seeded chance to kill it, no cap
 // on the crashes (a grace window after each restart sets the rate), a drawn time down, delays at the points that can
 // wait, and the seller's settle and close points armed through the close (stress-crashes-and-delays).
-import { armedSpec, closeCrashCandidates, crashesAndDelaysSpec, crashesInJournal, delaysInJournal, drawCrashesAndDelaysPlan, POINT_CATALOG, pointsOfNode } from './failpoints.mjs';
+import { armedSpec, closeCrashCandidates, crashesAndDelaysSpec, crashesInJournal, delaysInJournal, drawCrashesAndDelaysPlan, failpointCoverage, POINT_CATALOG, pointsOfNode } from './failpoints.mjs';
 import { createPrng, derive } from './prng.mjs';
 import { closeWhenReachable, crashesDuringLoad, crashesGate, stressRun, stressTopology, warmUp } from './stress.mjs';
 
@@ -79,11 +79,6 @@ export function crashesEvidence({ crashes, journalCrashes }) {
     { name: 'fault path ran: at least one fail point crash fired', ok: crashes.length > 0 && journalCrashes > 0, detail: { crashes: summary, journalCrashes } },
     { name: 'fault path ran: every fail point crash was followed by a restart', ok: journalCrashes === crashes.length && crashes.every((crash) => crash.restartedAt), detail: { crashes: summary, journalCrashes } },
   ];
-}
-
-/** What a run covered, for a sweep's summary: the points armed per node and where a crash fired (`who` without the seller id). */
-export function failpointCoverage(armed, crashes) {
-  return { armed, crashes: crashes.map((crash) => ({ node: crash.who.split(':')[0], point: crash.point })) };
 }
 
 /**

@@ -5,7 +5,8 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cliEntry, cliNodeEnv } from './cli-node.mjs';
-import { armedSpec, failpointCrashOfExit, failpointJournalPath, normalizeFailpointSpec, parseJournal } from './failpoints.mjs';
+import { readJournal } from './failpoint-journal.mjs';
+import { armedSpec, failpointCrashOfExit, normalizeFailpointSpec } from './failpoints.mjs';
 
 const CLOCK_PRELOAD = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'clock-preload.mjs')).href;
 
@@ -121,9 +122,7 @@ export function createCliRunner({ repo, manifest, event = async () => {}, baseEn
     const armed = failpoints ? armCommand(failpoints) : null;
     const result = await runCli({ entry: entry ?? cliEntry(tree ?? repo), dataDir, configPath, args, env: cliCommandEnv(baseEnv, home, env, { clockOffsetMs, tree, failpointsFile: armed?.file }), timeoutMs, input });
     if (armed) {
-      let journal = [];
-      try { journal = parseJournal(readFileSync(failpointJournalPath(armed.file), 'utf8')); } catch { /* the command reached no point */ }
-      result.failpoint = cliFailpointOutcome(journal, result, armed.id);
+      result.failpoint = cliFailpointOutcome(readJournal(armed.file), result, armed.id);
     }
     await event('cli', { ...cliEventData(who, args, result, { secret }), ...(clock === 'chain' ? { clockOffsetMs: Math.round(clockOffsetMs) } : {}), ...(armed ? { failpoints, failpointCrash: result.failpoint.crash } : {}) });
     return result;

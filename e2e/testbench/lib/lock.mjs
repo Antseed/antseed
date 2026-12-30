@@ -57,6 +57,9 @@ export function ownProcessEntry(pid = process.pid) {
   return { pid, startedAt: processStartTime(pid) };
 }
 
+/** Whether two entries record the same process. */
+export const sameProcess = (a, b) => (a?.pid ?? null) === (b?.pid ?? null) && (a?.startedAt ?? null) === (b?.startedAt ?? null);
+
 /** The lock file's text and parsed holder; `corrupt` when it does not parse, null when there is no lock. */
 async function readLockText(path) {
   let text;

@@ -334,7 +334,8 @@ export function validateScenarioModule(mod, name) {
   const budgets = mod.topology?.budgets ?? {};
   for (const [key, max] of Object.entries(budgets)) if (!(Number.isFinite(max) && max > 0)) throw new Error(`Scenario ${name} topology.budgets.${key} must be a positive number`);
   if (mod.failpointPlan !== undefined && typeof mod.failpointPlan !== 'function') throw new Error(`Scenario ${name} failpointPlan must be a function of the run seed`);
-  return { name, description: meta.description ?? '', targets, requires, topology: mod.topology, budgets, run: mod.run, ...(mod.failpointPlan ? { failpointPlan: mod.failpointPlan } : {}) };
+  if (meta.freshTestbench !== undefined && typeof meta.freshTestbench !== 'boolean') throw new Error(`Scenario ${name} meta.freshTestbench must be a boolean`);
+  return { name, description: meta.description ?? '', targets, requires, ...(meta.freshTestbench ? { freshTestbench: true } : {}), topology: mod.topology, budgets, run: mod.run, ...(mod.failpointPlan ? { failpointPlan: mod.failpointPlan } : {}) };
 }
 
 export function assertScenarioSupported(scenario, target, mode = 'sdk') {

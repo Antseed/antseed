@@ -6,8 +6,7 @@
 // The commands are processes of their own, not the buyer node: tb.cli({ failpoints }) preloads the fail point handler
 // into them with a spec and a journal per command. A command a fail point killed died of SIGKILL with the trigger in
 // its journal (result.failpoint.crash); anything else is the command's own failure.
-import { failpointCoverage } from '../../lib/crashes-and-delays.mjs';
-import { armedSpec, crashSpec, drawExitCrashes } from '../../lib/failpoints.mjs';
+import { armedSpec, crashSpec, drawExitCrashes, failpointCoverage } from '../../lib/failpoints.mjs';
 import { createPrng, derive } from '../../lib/prng.mjs';
 import { runAll } from '../../lib/stress.mjs';
 
@@ -15,6 +14,8 @@ export const meta = {
   description: 'The buyer\'s unilateral exit under crashes (cli mode, local): after paid traffic the seller is killed and stays down; antseed buyer channels request-close is killed (SIGKILL) at one drawn chain.request-close.* fail point and run again until the close request is on chain exactly once; after the 15 min grace antseed buyer channels withdraw is killed at one drawn chain.withdraw.* point and run again until the channel has timed out. Both points must be seen firing, each step must match the chain, and at the end the money adds up to the original deposit with no reserve left. Run it across seeds.',
   targets: ['local'],
   requires: ['mockControl', 'sellerControl', 'warpTime', 'failpoints'],
+  // It compares the buyer's balance with the original deposit, which an earlier run on the same testbench has spent from.
+  freshTestbench: true,
   covers: ['unilateral exit request-close, grace, withdraw through the buyer CLI under a crash (apps/cli/src/cli/commands/buyer/channel-withdraw.ts)'],
 };
 
@@ -78,7 +79,8 @@ export async function run(tb) {
     const sent = !point.endsWith('.before-send');
     const mined = sent ? await tb.waitFor(async () => (await tb.transactionCount(buyer)) === nonceBefore + 1 && done(), `the ${name} transaction the killed command had sent to be mined`, { timeoutMs: 20_000, intervalMs: 500 }).then(() => true, () => false) : false;
     const afterCrash = await tb.channelState(channelId);
-    tb.check(`${name} killed at ${point}: ${sent ? 'its transaction is mined although the command died' : 'nothing was sent'}`, sent ? mined && sentAfterCrash(afterCrash) : (await tb.transactionCount(buyer)) === nonceBefore && !sentAfterCrash(afterCrash), { channel: afterCrash, transactionsSent: (await tb.transactionCount(buyer)) - nonceBefore });
+    const sentByCrash = (await tb.transactionCount(buyer)) - nonceBefore;
+    tb.check(`${name} killed at ${point}: ${sent ? 'its transaction is mined although the command died' : 'nothing was sent'}`, sent ? mined && sentAfterCrash(afterCrash) : sentByCrash === 0 && !sentAfterCrash(afterCrash), { channel: afterCrash, transactionsSent: sentByCrash });
     const reruns = [];
     for (let attempt = 0; attempt < MAX_RERUNS; attempt += 1) {
       await sleep(RERUN_AFTER_MS);

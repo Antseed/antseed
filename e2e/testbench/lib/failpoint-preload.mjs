@@ -3,7 +3,8 @@
 // (packages/buyer-core/src/failpoints.ts); nothing in packages/, apps/ or plugins/ installs one. The spec file is re-read
 // when it changes, so a scenario arms a running node; a node from an older tree simply never calls the handler.
 import { appendFileSync, readFileSync, statSync, writeSync } from 'node:fs';
-import { crashBlocked, createFailpointRegistry, FAILPOINT_HANDLER_KEY, FailpointError, FAILPOINTS_FILE_ENV, failpointJournalPath, failpointSharedStatePath, normalizeFailpointSpec, parseJournal } from './failpoints.mjs';
+import { readJournal } from './failpoint-journal.mjs';
+import { crashBlocked, createFailpointRegistry, FAILPOINT_HANDLER_KEY, FailpointError, FAILPOINTS_FILE_ENV, failpointJournalPath, failpointSharedStatePath, normalizeFailpointSpec } from './failpoints.mjs';
 
 const RELOAD_EVERY_MS = 200;
 const SHARED_MAX_AGE_MS = 50;
@@ -37,9 +38,6 @@ if (specPath) {
   const journal = (entry) => {
     try { appendFileSync(journalPath, `${JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...entry })}\n`); } catch { /* evidence only */ }
   };
-  const readJournal = () => {
-    try { return parseJournal(readFileSync(journalPath, 'utf8')); } catch { return []; }
-  };
   /** Straight to fd 2, so the line is in the node log even when the next statement kills the process. */
   const say = (line) => {
     try { writeSync(2, `${line}\n`); } catch { /* a full pipe must not change what the point does */ }
@@ -68,7 +66,7 @@ if (specPath) {
     } catch (error) {
       say(`[Failpoint] spec ignored: ${error.message}`);
     }
-    registry.arm(spec, readJournal());
+    registry.arm(spec, readJournal(specPath));
     if (spec && Object.keys(spec.points).length) say(`[Failpoint] armed ${Object.entries(spec.points).map(([point, rule]) => `${point}=${[rule].flat().map(ruleLabel).join('+')}`).join(' ')}`);
   };
 

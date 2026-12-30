@@ -15,10 +15,11 @@ import { sanitizeConfig, DEFAULT_SOURCE_CONFIG } from '../lib/config.mjs';
 import {
   allPointsSpec, armedSpec, drawExitCrashes, CATALOG_LOAD_REQUESTS, closeCrashCandidates, crashBlocked, crashesAndDelaysSpec, crashesInJournal, crashesOfArming, crashSpec,
   crashStateAfterKill, crashStateAfterRestart, createFailpointRegistry, delaysInJournal, drawCloseCrash, drawCrashesAndDelaysPlan, emptyCrashState,
-  FAILPOINT_HANDLER_KEY, failpointCrashOfExit, FailpointError, failpointFileName, failpointJournalPath, FAILPOINTS_FILE_ENV, failpointSharedStatePath, graceFor, MAX_RARE_POINT_P,
+  FAILPOINT_HANDLER_KEY, failpointCoverage, failpointCrashOfExit, FailpointError, failpointFileName, failpointJournalPath, FAILPOINTS_FILE_ENV, failpointSharedStatePath, graceFor, MAX_RARE_POINT_P,
   normalizeFailpointSpec, parseJournal, POINT_CATALOG, pointsOfNode, restartDelayFor, restartFromCrash, triggeredInJournal,
 } from '../lib/failpoints.mjs';
-import { closePhaseSpec, CRASHES_AND_DELAYS_LOAD, crashesAndDelays, crashesAndDelaysPlan, crashesEvidence, crashesFiredLine, crashesPlanLine, drawClosePhasePlan, failpointCoverage } from '../lib/crashes-and-delays.mjs';
+import { closePhaseSpec, CRASHES_AND_DELAYS_LOAD, crashesAndDelays, crashesAndDelaysPlan, crashesEvidence, crashesFiredLine, crashesPlanLine, drawClosePhasePlan } from '../lib/crashes-and-delays.mjs';
+import { createFailpointRestarts } from '../lib/failpoint-restarts.mjs';
 import { createPrng, derive } from '../lib/prng.mjs';
 import { clientSummary, closeWhenReachable, CRASHES_GATE_SLACK, crashesDuringLoad, crashesGate, gateProblems, GATES, runLoad, stressRun, stressTopology } from '../lib/stress.mjs';
 import { scenarioFiles, failpointPlanText } from '../lib/scenarios.mjs';
@@ -47,6 +48,20 @@ function codeFiles(dir, out = []) {
     else if (/\.(ts|tsx|js|mjs|cjs|jsx)$/.test(entry.name) && statSync(path).size < 5_000_000) out.push(path);
   }
   return out;
+}
+
+/**
+ * The points a source file reaches: the argument of every hitFailpoint or hitFailpointSync call, comments left out. A
+ * template (`chain.${op}.before-send`) stands for the names its placeholder makes with the plain strings of that file.
+ */
+function reachedPoints(source) {
+  // Strings are matched too, and kept, so that a // inside one does not start a comment.
+  const code = source.replace(/('(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/.*/g, (_, text) => text ?? ' ');
+  const words = [...new Set([...code.matchAll(/'([a-z]+(?:-[a-z]+)*)'/g)].map((match) => match[1]))];
+  return [...code.matchAll(/\bhitFailpoint(?:Sync)?\(\s*(['"`])(.*?)\1/g)].flatMap(([, , name]) => {
+    const parts = name.split(/\$\{\w+\}/);
+    return parts.length === 1 ? [name] : words.map((word) => parts.join(word));
+  });
 }
 
 describe('fail points are inert in production', () => {
@@ -78,15 +93,17 @@ describe('fail points are inert in production', () => {
     for (const { name, sync } of declared) assert.equal(Boolean(POINT_CATALOG[name].sync), sync, `${name} sync`);
   });
 
-  it('every declared point is reached somewhere in the payment code', () => {
-    const text = ['packages/buyer-core/src', 'packages/node/src'].flatMap((dir) => codeFiles(join(repo, dir))).filter((file) => !/failpoints(\.test)?\.ts$/.test(file) && !/\.test\.ts$/.test(file)).map((file) => readFileSync(file, 'utf8')).join('\n');
-    for (const { name } of declared) {
-      const [area, ...rest] = name.split('.');
-      // Chain and buyer send points are spelled with a template (`chain.${op}.before-send`); the rest literally.
-      const literal = text.includes(`'${name}'`);
-      const templated = (area === 'chain' && text.includes(`\`chain.\${op}.${rest.at(-1)}\``)) || (area === 'buyer' && text.includes(`\`buyer.\${kind}.${rest.at(-1)}\``));
-      assert.ok(literal || templated, `${name} is declared but never reached`);
-    }
+  it('every declared point is reached by a call in the payment code', () => {
+    const files = ['packages/buyer-core/src', 'packages/node/src'].flatMap((dir) => codeFiles(join(repo, dir))).filter((file) => !/failpoints(\.test)?\.ts$/.test(file) && !/\.test\.ts$/.test(file));
+    const reached = new Set(files.flatMap((file) => reachedPoints(readFileSync(file, 'utf8'))));
+    assert.deepEqual(declared.map(({ name }) => name).filter((name) => !reached.has(name)), [], 'declared but never reached');
+  });
+
+  it('a point counts as reached only as the argument of a hit call, templates filled from the same file', () => {
+    assert.deepEqual(reachedPoints("await hitFailpoint('a.one'); hitFailpointSync(\n  \"a.two\",\n);"), ['a.one', 'a.two']);
+    assert.deepEqual(reachedPoints("// hitFailpoint('a.one')\n/* hitFailpointSync('a.two') */\nconst name = 'a.three'; log('https://x'); other('a.four');"), []);
+    assert.deepEqual(reachedPoints("const op = up ? 'top-up' : 'close'; hitFailpoint(`chain.${op}.after-send`);").sort(), ['chain.close.after-send', 'chain.top-up.after-send']);
+    assert.deepEqual(reachedPoints("// 'settle'\nhitFailpoint(`chain.${op}.after-send`);"), []);
   });
 });
 
@@ -1183,6 +1200,76 @@ describe('fail point plumbing', () => {
     } finally {
       await server.stop();
     }
+  });
+});
+
+describe('the restart of a node a fail point killed', () => {
+  /** Resolves with false instead of hanging when `promise` takes longer than a second. */
+  const soon = (promise) => Promise.race([promise, new Promise((late) => setTimeout(late, 1000, false).unref())]);
+  const untilAborted = (signal) => new Promise((_, reject) => { signal.addEventListener('abort', () => reject(signal.reason), { once: true }); });
+
+  it('starts the node after its delay and records when; a start that fails is recorded, not thrown', async () => {
+    const settled = [];
+    const restarts = createFailpointRestarts({ start: async (who) => { if (who === 'buyer') throw new Error('buyer start timeout'); }, onSettled: (who) => settled.push(who) });
+    const [back, failed] = [{ restartDelayMs: 1 }, { restartDelayMs: 1 }];
+    restarts.schedule('seller:seller', back);
+    restarts.schedule('buyer', failed);
+    await restarts.done();
+    assert.ok(back.restartedAt);
+    assert.deepEqual([failed.restartedAt, failed.restartError], [undefined, 'buyer start timeout']);
+    assert.deepEqual(settled.sort(), ['buyer', 'seller:seller']);
+    assert.equal(await restarts.cancel('seller:seller'), false, 'nothing is pending any more');
+  });
+
+  it('a stop or crash request cancels it in its delay at once: the node is never started', async () => {
+    const started = [];
+    const restarts = createFailpointRestarts({ start: async (who) => { started.push(who); } });
+    const record = { restartDelayMs: 1500 };
+    const other = { restartDelayMs: 1500 };
+    restarts.schedule('seller:a', record);
+    restarts.schedule('seller:b', other);
+    assert.equal(await soon(restarts.cancel('seller:a')), true, 'the request must not wait for the restart');
+    assert.ok(record.restartCanceledAt);
+    await restarts.done();
+    assert.deepEqual(started, ['seller:b'], 'only the other node came back');
+    assert.deepEqual([record.restartedAt, record.restartError, other.restartCanceledAt], [undefined, undefined, undefined]);
+  });
+
+  it('cancels a start under way through its signal, and resolves only once the start has ended', async () => {
+    let ended = false;
+    let entered;
+    const starting = new Promise((resolveStarting) => { entered = resolveStarting; });
+    const restarts = createFailpointRestarts({
+      start: async (who, signal) => {
+        entered();
+        try { await untilAborted(signal); } finally { await new Promise((stopped) => setTimeout(stopped, 50)); ended = true; }
+      },
+    });
+    const record = { restartDelayMs: 0 };
+    restarts.schedule('buyer', record);
+    await starting;
+    assert.equal(await soon(restarts.cancel('buyer')), true);
+    assert.equal(ended, true);
+    assert.ok(record.restartCanceledAt && !record.restartError);
+  });
+
+  it('starts nothing once the testbench shuts down', async () => {
+    const record = { restartDelayMs: 1 };
+    const restarts = createFailpointRestarts({ start: async () => assert.fail('started'), stopping: () => true });
+    await restarts.schedule('buyer', record);
+    assert.deepEqual(record, { restartDelayMs: 1 });
+  });
+
+  it('a cancelled restart is not waited for, and is no node that failed to come back', async () => {
+    const health = structuredClone(CLEAN_HEALTH);
+    health.failpointCrashes.push({ who: 'seller:seller', point: 'store.after-write', hit: 1, at: 't', pid: 7, spec: 'a', restartCanceledAt: 't2' });
+    await withTb({ control: { health: async () => health } }, async (tb) => {
+      const cancelled = /seller:seller did not come back after fail point store.after-write: a stop or crash request cancelled its restart/;
+      await assert.rejects(tb.faults.waitForFailpointRestart('seller:seller', { timeoutMs: 500 }), cancelled);
+      await assert.rejects(tb.faults.waitForFailpointRestarts({ timeoutMs: 500 }), cancelled);
+      await tb.assertNoCrashes().catch(() => {});
+      assert.equal(tb.summary().checks.find((check) => check.name === 'every node a fail point killed was started again').ok, true);
+    });
   });
 });
 
