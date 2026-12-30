@@ -328,9 +328,8 @@ export class LocalRouter implements Router {
 
   /**
    * Why the cap rejects a request. The price the buyer is billed at is held to the caps of the provider
-   * and service it is billed under. That is not always the provider chosen here: when that one only
-   * describes the service, the provider that offers it is billed. On a node that can't say what is
-   * billed, or without a price to bill, the offer of the provider chosen here counts.
+   * and service it is billed under. The offer of the provider chosen here counts too, unless another one
+   * is billed: when the chosen one only describes the service, the provider that offers it is.
    */
   private _capRejection(
     req: SerializedHttpRequest,
@@ -340,8 +339,13 @@ export class LocalRouter implements Router {
     offer: TokenPricingUsdPerMillion,
   ): string | null {
     const billed = requestSentBilling?.(peer, req);
-    if (!billed) return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, service));
-    for (const name of billed.providers.length > 0 ? billed.providers : [provider]) {
+    const billedProviders = billed && billed.providers.length > 0 ? billed.providers : [provider];
+    if (billedProviders.includes(provider)) {
+      const rejection = this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, service));
+      if (rejection) return rejection;
+    }
+    if (!billed) return null;
+    for (const name of billedProviders) {
       const rejection = this._maxPriceRejection(billed.tokenPricing, this._resolveBuyerMaxPrice(name, billed.service ?? service));
       if (rejection) return rejection;
     }

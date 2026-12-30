@@ -495,7 +495,7 @@ describe('connect by seller ID', () => {
     await client.close();
   });
 
-  it('sends no ranking request to a seller that lists two services it could mean, however they merge', async () => {
+  it('sends no ranking request to a seller that lists two services it could mean, and routes to neither', async () => {
     const at = (priceUsd: number) => ({
       provider: 'alpha', services: ['route'], defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, maxConcurrency: 1, currentLoad: 0,
       serviceApiProtocols: { route: ['irp-suggest' as const] },
@@ -509,7 +509,8 @@ describe('connect by seller ID', () => {
     const send = vi.spyOn(connection, 'send');
     const client = ephemeralClient();
     const session = await client.connect(listedPeerId);
-    expect(Object.keys(session.peer.providerServiceApiProtocols!.alpha!.services)).toEqual(['route']);
+    expect(session.peer.providers).toEqual([]);
+    expect(session.peer.metadata!.providers).toHaveLength(2);
     send.mockClear();
     await expect(session.request({ path: '/v1/routing/rank', body: '{}' })).rejects.toThrow('exactly one service');
     expect(send).not.toHaveBeenCalled();
