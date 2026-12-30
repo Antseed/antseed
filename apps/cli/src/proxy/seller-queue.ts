@@ -52,7 +52,10 @@ export class SellerQueue<T> {
    * because they can no longer serve.
    */
   take(untriedFirst: boolean, onPassedOver: (selected: T) => void): QueuedSeller<T> | undefined {
-    while (this.untried[0] && !this.canServe(this.untried[0].selected)) onPassedOver(this.untried.shift()!.selected)
+    for (let next = this.untried[0]; next && !this.canServe(next.selected); next = this.untried[0]) {
+      this.untried.shift()
+      onPassedOver(next.selected)
+    }
     const retry = this.nextRetry()
     if (!retry || untriedFirst) return this.untried.shift()
     this.waiting.splice(this.waiting.indexOf(retry), 1)

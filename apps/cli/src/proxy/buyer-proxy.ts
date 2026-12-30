@@ -927,6 +927,8 @@ type PeerDispatchResult =
     modelNotFound?: boolean
     /** A 2xx answer with no text and no tool call, held back so another seller can be asked. */
     emptyAnswer?: boolean
+    /** With `emptyAnswer`: the seller's reply is not counted against it, as it had no body or was only empty once translated. */
+    uncounted?: boolean
     /** A seller asked before this one sent a 2xx that said it failed, and may have charged for it. */
     mayBeCharged?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
@@ -5870,12 +5872,14 @@ export class BuyerProxy {
         if (selection && !res.headersSent) {
           // A seller asked again is in the set itself.
           const othersAsked = queued.tries > 0 ? dispatchedTo.size - 1 : 0
+          const afterFailure = othersAsked > 0 || (index > 0 && (failedSellers.size > 0 || lastRetry !== null))
+          const orderedPick = index === 0 ? firstPick : 'order'
           res.setHeader(ROUTE_SELECTION_HEADER, encodeServedSelection({
             ...selection,
             rank: index + 1,
             of: candidates.length,
             attempt: queued.tries > 0 ? othersAsked : index,
-            pick: othersAsked > 0 ? 'failover' : index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
+            pick: afterFailure ? 'failover' : orderedPick,
           }))
         }
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
@@ -5968,7 +5972,13 @@ export class BuyerProxy {
             return result
           }
           if (heldReply && result.emptyAnswer) {
-            // The comparison is used: a retry that answers nothing ends the request with the reply held for it.
+            // Its failure counts if another seller serves, but a reply that was only empty for the client does not.
+            if (!result.uncounted) failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure: classifyFailedAttempt(result) })
+            if (queue.nextRetry()) {
+              log(`Peer ${selected.peer.peerId.slice(0, 12)}... answered nothing on its retry; asking the next busy seller again.`)
+              break
+            }
+            // The comparison is used: with no retry left, the client gets the reply held for it.
             res.removeHeader(ROUTE_SELECTION_HEADER)
             countFailures(null)
             return heldReply
@@ -6572,7 +6582,8 @@ export class BuyerProxy {
         // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
         const trace = traceFor(res)
         if (trace) trace.firstByteAtMs = null
-        return failedReply ?? { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true }
+        if (failedReply && !holdsReply) return failedReply
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true, uncounted: !emptyAutoRoutedAnswer }
       }
       if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
