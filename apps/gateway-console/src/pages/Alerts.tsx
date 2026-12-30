@@ -48,7 +48,7 @@ function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
   )
 }
 
-function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: AlertSettings }) {
+function Thresholds({ workspaceId, settings, verifierAvailable }: { workspaceId: string; settings: AlertSettings; verifierAvailable: boolean }) {
   const [draft, setDraft] = useState<AlertSettingsDraft>(() => alertSettingsDraft(settings))
   useEffect(() => setDraft(alertSettingsDraft(settings)), [settings])
   const errors = alertSettingsErrors(draft)
@@ -74,6 +74,10 @@ function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: 
             hint="For every key, member and workspace limit in this workspace." />
           <SelectField label="Repeat an open alert" value={draft.repeatMinutes} onChange={set('repeatMinutes')} options={REPEAT_OPTIONS}
             hint="Until it is resolved, e.g. the credits are topped up." />
+          {verifierAvailable && draft.verifierRepeatMinutes !== undefined && (
+            <SelectField label="Repeat an open verifier alert" value={draft.verifierRepeatMinutes} onChange={set('verifierRepeatMinutes')} options={REPEAT_OPTIONS}
+              hint="Until the verifier recovers. Only organization admins see and change this." />
+          )}
         </div>
         {save.error ? <ErrorAlert error={save.error} title="Could not save" /> : null}
         <div className="gc-actions">
@@ -307,7 +311,7 @@ export default function Alerts() {
               {liveCanManageVerifier && data.verifierAvailable && data.verifier && <VerifierStatus verifier={data.verifier} />}
               <div className="gc-stack">
                 <Destinations workspaceId={workspace.id} config={data} canManageVerifier={liveCanManageVerifier} />
-                <Thresholds workspaceId={workspace.id} settings={data.settings} />
+                <Thresholds workspaceId={workspace.id} settings={data.settings} verifierAvailable={liveCanManageVerifier && data.verifierAvailable === true} />
                 <Deliveries workspaceId={workspace.id} destinations={data.destinations} canManageVerifier={liveCanManageVerifier} />
               </div>
             </>

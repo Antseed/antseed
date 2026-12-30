@@ -8,6 +8,7 @@ import { Brand, ThemeToggle } from '../components/Shell'
 import { ROLE_LABELS } from '../lib/nav'
 import { qk, useAuthConfig } from '../lib/queries'
 import { isPasskeyCancel, PASSKEY_CANCELLED } from '../lib/reauth'
+import { rememberReturnPath, returnPathFor, signedInPath } from '../lib/return-path'
 import { navigate } from '../lib/router'
 
 const WalletSignIn = lazy(() => import('../wallet/WalletSignIn'))
@@ -64,11 +65,12 @@ function AuthLayout({ title, subtitle, children }: { title: ReactNode; subtitle?
   )
 }
 
-function useSignedIn() {
+function useSignedIn(back: string | null = null) {
   const queryClient = useQueryClient()
   return (me: MeResponse) => {
     queryClient.setQueryData(qk.me, me)
-    navigate(me.kind === 'key' ? 'key' : 'overview', { replace: true })
+    rememberReturnPath(null)
+    navigate(signedInPath(me.kind, back), { replace: true })
   }
 }
 
@@ -140,13 +142,13 @@ function PasskeyMethod({ mode, enrollment, onSignedIn }: { mode: 'login' | 'enro
   }} />
 }
 
-function MethodList({ config, enrollment, onSignedIn, mode }: { config: AuthConfig; enrollment?: string; onSignedIn: (me: MeResponse) => void; mode: 'login' | 'enroll' }) {
+function MethodList({ config, enrollment, back = null, onSignedIn, mode }: { config: AuthConfig; enrollment?: string; back?: string | null; onSignedIn: (me: MeResponse) => void; mode: 'login' | 'enroll' }) {
   const methods: ReactNode[] = []
   if (config.passkey) methods.push(<PasskeyMethod key="passkey" mode={mode} enrollment={enrollment} onSignedIn={onSignedIn} />)
   if (config.wallet) methods.push(<WalletMethod key="wallet" enrollment={enrollment} onSignedIn={onSignedIn} />)
   if (config.oidc) {
     methods.push(
-      <Button key="oidc" variant="outline" fullWidth href={api.auth.oidcStartUrl(enrollment)}>Continue with {config.oidc.label}</Button>,
+      <Button key="oidc" variant="outline" fullWidth href={api.auth.oidcStartUrl(enrollment)} onClick={() => rememberReturnPath(back)}>Continue with {config.oidc.label}</Button>,
     )
   }
   if (methods.length === 0) {
@@ -157,8 +159,10 @@ function MethodList({ config, enrollment, onSignedIn, mode }: { config: AuthConf
 
 export function LoginPage() {
   const config = useAuthConfig()
-  const onSignedIn = useSignedIn()
-  const errorCode = new URLSearchParams(window.location.search).get('error')
+  const query = new URLSearchParams(window.location.search)
+  const back = returnPathFor(query)
+  const onSignedIn = useSignedIn(back)
+  const errorCode = query.get('error')
 
   return (
     <AuthLayout title="Sign in" subtitle="Manage keys, budgets, routing and funding for this gateway.">
@@ -178,7 +182,7 @@ export function LoginPage() {
               Get a one-time setup link by running <code>antseed gateway console-link</code> on the gateway, or ask the operator for it.
             </Alert>
           )}
-          <MethodList config={config.data} mode="login" onSignedIn={onSignedIn} />
+          <MethodList config={config.data} mode="login" back={back} onSignedIn={onSignedIn} />
           {config.data.cloudflareAccess && (
             <p className="gc-fineprint">This gateway also accepts Cloudflare Access. If you signed in there, reload this page.</p>
           )}

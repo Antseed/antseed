@@ -43,6 +43,7 @@ export function mockSaveAlertSettings(workspaceId: string, body: Record<string, 
     topupTarget: usd(body['topupTargetUsd']),
     limitWarnPercent: typeof body['limitWarnPercent'] === 'number' ? body['limitWarnPercent'] : null,
     repeatMinutes: typeof body['repeatMinutes'] === 'number' ? body['repeatMinutes'] : null,
+    ...(body['verifierRepeatMinutes'] === undefined ? {} : { verifierRepeatMinutes: body['verifierRepeatMinutes'] as number | null }),
   }
   settings.set(workspaceId, next)
   return next

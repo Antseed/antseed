@@ -15,6 +15,14 @@ import {
 } from './queries'
 
 describe('alert settings form', () => {
+  it('carries the verifier reminder only for a caller the gateway shows it to', () => {
+    const settings = { lowBalance: null, topupTarget: null, limitWarnPercent: null, repeatMinutes: 60 }
+    expect(alertSettingsInput(alertSettingsDraft(settings))).not.toHaveProperty('verifierRepeatMinutes')
+    const draft = alertSettingsDraft({ ...settings, verifierRepeatMinutes: null })
+    expect(alertSettingsInput(draft)).toMatchObject({ repeatMinutes: 60, verifierRepeatMinutes: null })
+    expect(alertSettingsInput({ ...draft, repeatMinutes: '', verifierRepeatMinutes: '360' })).toMatchObject({ repeatMinutes: null, verifierRepeatMinutes: 360 })
+  })
+
   it('shows saved USD amounts without trailing zeros and sends them back as typed', () => {
     const draft = alertSettingsDraft({ lowBalance: '10.000000', topupTarget: '50.500000', limitWarnPercent: 80, repeatMinutes: 1440 })
     expect(draft).toEqual({ lowBalanceUsd: '10', topupTargetUsd: '50.5', limitWarnPercent: '80', repeatMinutes: '1440' })

@@ -60,6 +60,8 @@ export interface AlertSettingsDraft {
   topupTargetUsd: string
   limitWarnPercent: string
   repeatMinutes: string
+  /** Absent for a caller who may not manage verifier alerts. */
+  verifierRepeatMinutes?: string
 }
 
 export function alertSettingsDraft(settings: AlertSettings): AlertSettingsDraft {
@@ -68,6 +70,7 @@ export function alertSettingsDraft(settings: AlertSettings): AlertSettingsDraft 
     topupTargetUsd: usdcForInput(settings.topupTarget),
     limitWarnPercent: settings.limitWarnPercent === null ? '' : String(settings.limitWarnPercent),
     repeatMinutes: settings.repeatMinutes === null ? '' : String(settings.repeatMinutes),
+    ...(settings.verifierRepeatMinutes === undefined ? {} : { verifierRepeatMinutes: String(settings.verifierRepeatMinutes ?? '') }),
   }
 }
 
@@ -93,6 +96,7 @@ export function alertSettingsInput(draft: AlertSettingsDraft): AlertSettingsInpu
     topupTargetUsd: usd(draft.topupTargetUsd),
     limitWarnPercent: draft.limitWarnPercent.trim() ? Number(draft.limitWarnPercent) : null,
     repeatMinutes: draft.repeatMinutes ? Number(draft.repeatMinutes) : null,
+    ...(draft.verifierRepeatMinutes === undefined ? {} : { verifierRepeatMinutes: draft.verifierRepeatMinutes ? Number(draft.verifierRepeatMinutes) : null }),
   }
 }
 

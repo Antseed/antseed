@@ -8,6 +8,7 @@ import { SellerShell } from '../components/SellerShell'
 import { ErrorAlert, LoadingRows } from '../components/ui'
 import { canOpen, isSellerPage, movedPagePath, viewerFor, type PageId, NAV_ITEMS } from '../lib/nav'
 import { useBranding, useMe } from '../lib/queries'
+import { loginPath, rememberedReturnPath, rememberReturnPath } from '../lib/return-path'
 import { navigate, parseLocation, pathWithoutParam, useLocation } from '../lib/router'
 import { EnrollPage, LoginPage } from '../pages/Auth'
 import { ConsoleContext, linkedWorkspace, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
@@ -85,9 +86,12 @@ function MemberConsole({ me, page }: { me: Me; page: string }) {
   const location = useLocation()
   const linked = linkedWorkspace(me, location.query)
   const workspace = pickWorkspace(me, linked ?? workspaceId)
-  const moved = movedPagePath(location.page, location.rest)
+  // Single sign-on comes back to the start page; the link that asked for it opens from there.
+  const moved = movedPagePath(location.page, location.rest) ?? (location.page === '' ? rememberedReturnPath() : null)
   useEffect(() => {
-    if (moved) navigate(moved, { replace: true })
+    if (!moved) return
+    rememberReturnPath(null)
+    navigate(moved, { replace: true })
   }, [moved])
   // A link's workspace becomes the open one; without the parameter, the switcher works as usual again.
   useEffect(() => {
@@ -167,14 +171,15 @@ const sellerLinkToken = ((): string | null => {
 })()
 
 function SessionGate({ page }: { page: string }) {
+  const login = loginPath(useLocation())
   const sellerSession = useQuery({ queryKey: ['seller-session'], queryFn: () => api.auth.sellerSession(sellerLinkToken!).then(() => true), enabled: sellerLinkToken !== null, retry: false, staleTime: Infinity, gcTime: Infinity })
   const me = useMe(sellerLinkToken === null || !sellerSession.isPending)
   // The seller dashboard has no sign-in page: its session comes from the link the CLI printed.
   const sellerLink = isApiError(me.error, 'seller_link_required')
   const unauthorized = isApiError(me.error) && me.error.status === 401 && !sellerLink
   useEffect(() => {
-    if (unauthorized) navigate('login', { replace: true })
-  }, [unauthorized])
+    if (unauthorized) navigate(login, { replace: true })
+  }, [unauthorized, login])
 
   if ((sellerLinkToken !== null && sellerSession.isPending) || me.isLoading || unauthorized) return <div className="gc-centered"><LoadingRows rows={3} /></div>
   if (sellerLink) {
@@ -184,7 +189,7 @@ function SessionGate({ page }: { page: string }) {
     return (
       <div className="gc-centered gc-stack">
         <ErrorAlert error={me.error} title="Could not open the console" onRetry={() => void me.refetch()} />
-        <Button variant="ghost" onClick={() => navigate('login')}>Go to sign in</Button>
+        <Button variant="ghost" onClick={() => navigate(login)}>Go to sign in</Button>
       </div>
     )
   }
