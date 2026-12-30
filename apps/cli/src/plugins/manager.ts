@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdir, readFile, writeFile, access } from 'node:fs/promises'
-import { constants, existsSync } from 'node:fs'
-import { join, win32 } from 'node:path'
+import { constants, existsSync, readFileSync } from 'node:fs'
+import { dirname, join, relative, sep, win32 } from 'node:path'
 import { homedir } from 'node:os'
 import { hostPeerInstallSpecs } from './bundled-versions.js'
+import { isTruthyEnv } from './env.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -12,6 +13,8 @@ const execFileAsync = promisify(execFile)
 const INSTALL_TIMEOUT_MS = 120_000
 /** A native rebuild may compile from source when no prebuilt binary fits this platform. */
 const REBUILD_TIMEOUT_MS = 600_000
+/** A source build prints far more than execFile's 1 MiB default, which would kill it. */
+const REBUILD_MAX_BUFFER = 64 * 1024 * 1024
 /** Dedupe concurrent installs of the same package so first-requests can't race npm. */
 const inflightInstalls = new Map<string, Promise<void>>()
 
@@ -34,68 +37,135 @@ export interface InstalledPlugin {
 
 /**
  * Native modules a plugin may depend on, each with the binding its install
- * script builds. Plugins install with `--ignore-scripts`, so these are rebuilt
- * on their own afterwards: the CLI runs the same packages' scripts when it is
- * installed itself, and no other package's script ever runs.
+ * script builds. Plugins install with `--ignore-scripts`, so that script is run
+ * afterwards, and no other package's script ever runs.
  */
-export const PLUGIN_NATIVE_MODULES: Readonly<Record<string, string>> = {
+const PLUGIN_NATIVE_MODULES: Readonly<Record<string, string>> = {
   'better-sqlite3': join('build', 'Release', 'better_sqlite3.node'),
   'node-datachannel': join('build', 'Release', 'node_datachannel.node'),
 }
 
-/** The plugins dir's package.json with the native modules' scripts allowed (npm 11 skips any not listed). */
-export function pluginsPackageJson(existing: Record<string, unknown> | null): Record<string, unknown> {
-  const base = existing ?? { name: 'antseed-plugins', version: '1.0.0', private: true, dependencies: {} }
-  const current = base['allowScripts']
-  const allowScripts: Record<string, unknown> = current && typeof current === 'object' ? { ...(current as Record<string, unknown>) } : {}
-  for (const name of Object.keys(PLUGIN_NATIVE_MODULES)) allowScripts[name] ??= true
-  return { ...base, allowScripts }
-}
-
-async function ensurePluginsDir(pluginsDir = resolvePluginsDir()): Promise<void> {
-  const pluginsPackageJsonPath = join(pluginsDir, 'package.json')
+async function ensurePluginsDir(): Promise<void> {
+  const pluginsDir = resolvePluginsDir()
+  const pluginsPackageJson = join(pluginsDir, 'package.json')
   await mkdir(pluginsDir, { recursive: true })
-  let existing: Record<string, unknown> | null = null
-  let raw = ''
   try {
-    await access(pluginsPackageJsonPath, constants.R_OK)
-    raw = await readFile(pluginsPackageJsonPath, 'utf-8')
-    existing = JSON.parse(raw) as Record<string, unknown>
+    await access(pluginsPackageJson, constants.R_OK)
   } catch {
-    existing = null
+    await writeFile(
+      pluginsPackageJson,
+      JSON.stringify({ name: 'antseed-plugins', version: '1.0.0', private: true, dependencies: {} }, null, 2),
+      'utf-8'
+    )
   }
-  if (raw && existing === null) return // an unreadable package.json is npm's to report, not ours to replace
-  const next = JSON.stringify(pluginsPackageJson(existing), null, 2)
-  if (next !== raw) await writeFile(pluginsPackageJsonPath, next, 'utf-8')
 }
 
-/** The native modules installed in the plugins dir whose binding was never built. */
-export function missingNativeBindings(pluginsDir = getPluginsDir()): string[] {
-  return Object.entries(PLUGIN_NATIVE_MODULES)
-    .filter(([name, binding]) => {
-      const dir = join(pluginsDir, 'node_modules', name)
-      return existsSync(join(dir, 'package.json')) && !existsSync(join(dir, binding))
-    })
-    .map(([name]) => name)
+interface PackageManifest {
+  name?: string
+  dependencies?: Record<string, string>
+  optionalDependencies?: Record<string, string>
+  peerDependencies?: Record<string, string>
 }
 
-type NpmRunner = (args: string[], options: { cwd: string; timeout?: number }) => Promise<unknown>
+function readJson<T>(file: string): T | null {
+  try {
+    return JSON.parse(readFileSync(file, 'utf-8')) as T
+  } catch {
+    return null
+  }
+}
 
-/** Builds the binding of each native module a plugin installed without one, so the plugin loads. */
+/** Where Node finds `name` from the package in `fromDir`, looking no higher than the plugins dir. */
+function resolveDependencyDir(name: string, fromDir: string, pluginsDir: string): string | null {
+  for (let dir = fromDir; ; dir = dirname(dir)) {
+    const candidate = join(dir, 'node_modules', name)
+    if (existsSync(join(candidate, 'package.json'))) return candidate
+    if (dir === pluginsDir || dir === dirname(dir)) return null
+  }
+}
+
+export interface NativeInstance {
+  name: string
+  dir: string
+}
+
+/** The native modules this plugin resolves, itself or through its dependencies, that have no binding. */
+export function missingNativeBindings(pluginName: string, pluginsDir = getPluginsDir()): NativeInstance[] {
+  const root = resolveDependencyDir(pluginName, pluginsDir, pluginsDir)
+  const pending = root ? [root] : []
+  const seen = new Set(pending)
+  const missing: NativeInstance[] = []
+  for (const dir of pending) { // grows while it is walked
+    const manifest = readJson<PackageManifest>(join(dir, 'package.json'))
+    const dependencies = { ...manifest?.dependencies, ...manifest?.optionalDependencies, ...manifest?.peerDependencies }
+    for (const name of Object.keys(dependencies)) {
+      const found = resolveDependencyDir(name, dir, pluginsDir)
+      if (!found || seen.has(found)) continue
+      seen.add(found)
+      pending.push(found)
+      const binding = Object.hasOwn(PLUGIN_NATIVE_MODULES, name) ? PLUGIN_NATIVE_MODULES[name] : undefined
+      if (binding && !existsSync(join(found, binding))) missing.push({ name, dir: found })
+    }
+  }
+  return missing
+}
+
+type NpmRunner = (args: string[], options: { cwd: string; timeout?: number; maxBuffer?: number }) => Promise<unknown>
+
+/**
+ * Whether the files in `instance.dir` are the registry's package of that name.
+ * A dependency alias, a git URL or a tarball can put any package there, so the
+ * integrity npm recorded at install must be the one the registry publishes.
+ */
+async function isRegistryPackage({ name, dir }: NativeInstance, pluginsDir: string, run: NpmRunner): Promise<boolean> {
+  if (readJson<PackageManifest>(join(dir, 'package.json'))?.name !== name) return false
+  const lock = readJson<{ packages?: Record<string, { version?: string; integrity?: string }> }>(
+    join(pluginsDir, 'node_modules', '.package-lock.json'),
+  )
+  const entry = lock?.packages?.[relative(pluginsDir, dir).split(sep).join('/')]
+  if (!entry?.version || !entry.integrity) return false
+  const published = await run(['view', `${name}@${entry.version}`, 'dist.integrity'], { cwd: pluginsDir, timeout: INSTALL_TIMEOUT_MS })
+  return (published as { stdout: string }).stdout.trim() === entry.integrity
+}
+
+/**
+ * Builds each native module the plugin resolves without a binding, by running
+ * that one copy's install script (`npm rebuild <name>` would run every package
+ * installed under the name). A failure is only reported: a plugin that needs
+ * the binding says so when it uses it, and nothing else should stop loading.
+ */
 export async function ensurePluginNativeModules(
+  pluginName: string,
   pluginsDir = getPluginsDir(),
   run: NpmRunner = runNpm,
 ): Promise<void> {
-  const missing = missingNativeBindings(pluginsDir)
-  if (missing.length === 0) return
-  await ensurePluginsDir(pluginsDir)
-  await run(['rebuild', ...missing], { cwd: pluginsDir, timeout: REBUILD_TIMEOUT_MS })
-  const still = missingNativeBindings(pluginsDir)
-  if (still.length > 0) {
-    throw new Error(
-      `Could not build ${still.join(', ')} in ${pluginsDir}. Install a C++ toolchain (build-essential, python3) and retry: cd ${pluginsDir} && npm rebuild ${still.join(' ')}`,
-    )
+  for (const instance of missingNativeBindings(pluginName, pluginsDir)) {
+    const { name, dir } = instance
+    try {
+      if (!await isRegistryPackage(instance, pluginsDir, run)) {
+        console.warn(`Not building ${name} in ${dir}: it is not the registry's ${name} package.`)
+        continue
+      }
+      await run(['run', 'install'], { cwd: dir, timeout: REBUILD_TIMEOUT_MS, maxBuffer: REBUILD_MAX_BUFFER })
+      if (!existsSync(join(dir, PLUGIN_NATIVE_MODULES[name]!))) throw new Error('its install script produced no binding')
+    } catch (error) {
+      console.warn(
+        `Could not build ${name} in ${dir}: ${error instanceof Error ? error.message : String(error)}\n`
+        + `Install a C++ toolchain (build-essential, python3) and retry: cd ${dir} && npm run install`,
+      )
+    }
   }
+}
+
+/** Repairs, at load, an install from before native builds. The plugin update opt-out skips it. */
+export async function repairPluginNativeModules(
+  pluginName: string,
+  pluginsDir = getPluginsDir(),
+  run: NpmRunner = runNpm,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  if (isTruthyEnv(env['ANTSEED_SKIP_PLUGIN_UPDATE_CHECK'])) return
+  await ensurePluginNativeModules(pluginName, pluginsDir, run)
 }
 
 /**
@@ -132,7 +202,7 @@ export function npmCommand(args: readonly string[], npm = npmInvocation()): { fi
   return { file: npm.file, args: [...npm.leadingArgs, ...args] }
 }
 
-function runNpm(args: string[], options: { cwd: string; timeout?: number }): Promise<unknown> {
+function runNpm(args: string[], options: { cwd: string; timeout?: number; maxBuffer?: number }): Promise<unknown> {
   const command = npmCommand(args)
   return execFileAsync(command.file, command.args, options)
 }
@@ -174,7 +244,8 @@ export async function installPluginSpec(
     if (hostSpecs.length === 0) throw error
     await run(pluginInstallArgs(packageSpec), options)
   }
-  await ensurePluginNativeModules(pluginsDir, run)
+  const name = packageSpec.replace(/(?<=.)@[^@/]*$/, '')
+  await ensurePluginNativeModules(name, pluginsDir, run)
 }
 
 export async function installPlugin(
