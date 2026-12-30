@@ -2887,6 +2887,10 @@ export class GatewayStore {
     const next = { ...current, ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) }
     this._stmt('UPDATE alert_destinations SET label = ?, target = ?, secret = ?, events = ?, enabled = ? WHERE id = ?')
       .run(next.label, next.target, next.secret, JSON.stringify(next.events), next.enabled ? 1 : 0, id)
+    // The latest delivery may have been the verifier's, which whoever sees the destination from now on may not see.
+    if (current.events.includes('verifier') && !next.events.includes('verifier')) {
+      this._stmt('UPDATE alert_destinations SET last_sent_at = NULL, last_error = NULL WHERE id = ?').run(id)
+    }
     return this.getAlertDestination(id)!
   }
 
@@ -2894,17 +2898,10 @@ export class GatewayStore {
     return this._stmt('DELETE FROM alert_destinations WHERE id = ?').run(id).changes > 0
   }
 
-  /** The outcome of the latest delivery to a destination; non-verifier status is tracked separately for privacy. */
-  markAlertDestination(id: string, result: { ok: boolean; error: string | null; verifier?: boolean }): void {
-    const sentAt = result.ok ? this._now() : null
-    const error = result.ok ? null : result.error
-    const verifier = result.verifier ? 1 : 0
-    this._stmt(`
-      UPDATE alert_destinations SET last_sent_at = COALESCE(?, last_sent_at), last_error = ?,
-        non_verifier_last_sent_at = CASE WHEN ? THEN non_verifier_last_sent_at ELSE COALESCE(?, non_verifier_last_sent_at) END,
-        non_verifier_last_error = CASE WHEN ? THEN non_verifier_last_error ELSE ? END
-      WHERE id = ?
-    `).run(sentAt, error, verifier, sentAt, verifier, error, id)
+  /** The outcome of the latest delivery to a destination, shown next to it. */
+  markAlertDestination(id: string, result: { ok: boolean; error: string | null }): void {
+    if (result.ok) this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL WHERE id = ?').run(this._now(), id)
+    else this._stmt('UPDATE alert_destinations SET last_error = ? WHERE id = ?').run(result.error, id)
   }
 
   getAlertIncident(workspaceId: string, incident: string): AlertIncidentRecord | null {
@@ -2918,10 +2915,8 @@ export class GatewayStore {
       .run(workspaceId, incident, this._now()).changes > 0
   }
 
-  /** Records that `eventId` alerts the incident now. */
-  touchAlertIncident(workspaceId: string, incident: string, eventId: string): void {
-    this._stmt('UPDATE alert_incidents SET last_sent_at = ?, last_event_id = ? WHERE workspace_id = ? AND incident = ?')
-      .run(this._now(), eventId, workspaceId, incident)
+  touchAlertIncident(workspaceId: string, incident: string): void {
+    this._stmt('UPDATE alert_incidents SET last_sent_at = ? WHERE workspace_id = ? AND incident = ?').run(this._now(), workspaceId, incident)
   }
 
   /** Closes an incident; the closed record, or null when it was not open. */
@@ -2970,13 +2965,6 @@ export class GatewayStore {
       error: row.error,
       at: row.at,
     }))
-  }
-
-  /** The logged attempts to send one alert, oldest first. */
-  alertDeliveriesOf(workspaceId: string, eventId: string): Array<Pick<AlertDeliveryRecord, 'destinationId' | 'ok'>> {
-    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? AND event_id = ? ORDER BY id')
-      .all(workspaceId, eventId) as AlertDeliveryRow[])
-      .map((row) => ({ destinationId: row.destination_id, ok: row.ok === 1 }))
   }
 
   // ── Settings ────────────────────────────────────────────────────────────
@@ -3473,9 +3461,6 @@ export interface AlertDestinationRecord {
   createdAt: number
   lastSentAt: number | null
   lastError: string | null
-  /** Last delivery status from non-verifier alerts only, shown to callers without verifier access. */
-  nonVerifierLastSentAt?: number | null
-  nonVerifierLastError?: string | null
 }
 
 interface AlertDestinationRow {
@@ -3490,8 +3475,6 @@ interface AlertDestinationRow {
   created_at: number
   last_sent_at: number | null
   last_error: string | null
-  non_verifier_last_sent_at: number | null
-  non_verifier_last_error: string | null
 }
 
 function alertDestinationRecord(row: AlertDestinationRow): AlertDestinationRecord {
@@ -3507,8 +3490,6 @@ function alertDestinationRecord(row: AlertDestinationRow): AlertDestinationRecor
     createdAt: row.created_at,
     lastSentAt: row.last_sent_at,
     lastError: row.last_error,
-    nonVerifierLastSentAt: row.non_verifier_last_sent_at,
-    nonVerifierLastError: row.non_verifier_last_error,
   }
 }
 
@@ -3518,8 +3499,6 @@ export interface AlertIncidentRecord {
   incident: string
   openedAt: number
   lastSentAt: number | null
-  /** The latest alert about it: its deliveries are logged under this id. */
-  lastEventId: string | null
 }
 
 interface AlertIncidentRow {
@@ -3527,11 +3506,10 @@ interface AlertIncidentRow {
   incident: string
   opened_at: number
   last_sent_at: number | null
-  last_event_id: string | null
 }
 
 function alertIncidentRecord(row: AlertIncidentRow): AlertIncidentRecord {
-  return { workspaceId: row.workspace_id, incident: row.incident, openedAt: row.opened_at, lastSentAt: row.last_sent_at, lastEventId: row.last_event_id }
+  return { workspaceId: row.workspace_id, incident: row.incident, openedAt: row.opened_at, lastSentAt: row.last_sent_at }
 }
 
 export interface AlertDeliveryRecord {

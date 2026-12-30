@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-export const BASE_PATH = '/console'
+const BASE_PATH = '/console'
 
 export interface Location {
   /** Path below the console base, without leading slash: '', 'keys', 'setup'. */
@@ -37,19 +37,6 @@ export function navigate(path: string, options: { replace?: boolean } = {}): voi
   if (options.replace) window.history.replaceState(null, '', url)
   else window.history.pushState(null, '', url)
   listeners.forEach((listener) => listener())
-}
-
-/** The path of `location`, for `navigate`. */
-export function pathOf({ page, rest, query, hash }: Location): string {
-  const search = query.toString()
-  return `${[page, ...rest].map(encodeURIComponent).join('/')}${search ? `?${search}` : ''}${hash ? `#${hash}` : ''}`
-}
-
-/** The path of `location` without one query parameter, for `navigate`. */
-export function pathWithoutParam(location: Location, name: string): string {
-  const query = new URLSearchParams(location.query)
-  query.delete(name)
-  return pathOf({ ...location, query })
 }
 
 /** Calls `listener` after every console navigation, including back and forward. */

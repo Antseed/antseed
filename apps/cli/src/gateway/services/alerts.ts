@@ -45,11 +45,9 @@ export function alertSettingsView(record: AlertSettingsRecord, access?: AlertDes
   }
 }
 
-export function alertDestinationView(
-  record: AlertDestinationRecord,
-  options: { includeVerifierStatus?: boolean } = {},
-): AlertDestination {
-  const includeVerifierStatus = options.includeVerifierStatus !== false
+export function alertDestinationView(record: AlertDestinationRecord, access?: AlertDestinationAccess): AlertDestination {
+  // The latest delivery to a destination that gets verifier alerts may be one, so its status is theirs.
+  const hidden = record.events.includes('verifier') && !access?.allowVerifier
   return {
     id: record.id,
     kind: record.kind,
@@ -59,8 +57,8 @@ export function alertDestinationView(
     events: record.events,
     enabled: record.enabled,
     createdAt: record.createdAt,
-    lastSentAt: includeVerifierStatus ? record.lastSentAt : (record.nonVerifierLastSentAt ?? null),
-    lastError: includeVerifierStatus ? record.lastError : (record.nonVerifierLastError ?? null),
+    lastSentAt: hidden ? null : record.lastSentAt,
+    lastError: hidden ? null : record.lastError,
   }
 }
 
@@ -191,7 +189,7 @@ export function createAlertDestination(
     workspaceId: workspace.id, kind, label, target, secret, events, enabled: input.enabled !== false,
   })
   recordAudit(ctx, actor, 'alerts.destination.create', auditTarget(created), { workspaceId: workspace.id, kind, events: created.events })
-  return { destination: alertDestinationView(created, { includeVerifierStatus: access?.allowVerifier }), signingSecret }
+  return { destination: alertDestinationView(created, access), signingSecret }
 }
 
 export function updateAlertDestination(
@@ -219,7 +217,7 @@ export function updateAlertDestination(
     workspaceId: workspace.id,
     changed: Object.keys(patch).map((field) => (field === 'secret' ? 'botToken' : field)),
   })
-  return alertDestinationView(updated, { includeVerifierStatus: access?.allowVerifier })
+  return alertDestinationView(updated, access)
 }
 
 export function rotateAlertSigningSecret(
@@ -230,7 +228,7 @@ export function rotateAlertSigningSecret(
   const signingSecret = newSigningSecret()
   const updated = ctx.store.updateAlertDestination(id, { secret: signingSecret })
   recordAudit(ctx, actor, 'alerts.destination.rotate_secret', auditTarget(updated), { workspaceId: workspace.id })
-  return { destination: alertDestinationView(updated, { includeVerifierStatus: access?.allowVerifier }), signingSecret }
+  return { destination: alertDestinationView(updated, access), signingSecret }
 }
 
 export function deleteAlertDestination(

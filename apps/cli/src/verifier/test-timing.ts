@@ -1,7 +1,7 @@
 import { SELLER_RETRY_SPACING_SECONDS, CONFIRMATION_RECHECK_SPACING_SECONDS } from './epoch-plan.js'
 import { CONFIRMATION_WINDOW_SECONDS } from './pending-confirmations.js'
 import { CONFIRMATION_MIN_DELAY_SECONDS } from './same-check.js'
-import { isLocalUrl, localRpcRequired } from './test-publication.js'
+import { isLocalUrl } from './test-publication.js'
 
 /**
  * The waits of an epoch's audits, in seconds: a failed seller's retry (`SELLER_RETRY_SPACING_SECONDS`), the delay
@@ -40,8 +40,8 @@ export function testTimingFor(config: TestTimingConfig | undefined, rpcUrl: stri
   const set = Object.fromEntries(KEYS.filter((key) => config[key] !== undefined).map((key) => [key, config[key]])) as TestTimingConfig
   if (Object.keys(set).length === 0) return null
   if (!isLocalUrl(rpcUrl)) {
-    throw new Error('verifier.testTiming is for a dry run on a local fork only: '
-      + `${localRpcRequired(rpcUrl)}. Remove it to wait as the audit rules say.`)
+    throw new Error('verifier.testTiming is for a dry run on a local fork only: the chain RPC must be on this machine '
+      + `(127.0.0.1 or localhost), not ${rpcUrl ? new URL(rpcUrl).host : 'the default Base RPC'}. Remove it to wait as the audit rules say.`)
   }
   return set
 }

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Wallet } from 'ethers'
-import { modelHash, serviceHash, verifierVerdict } from '@antseed/node/payments'
+import { modelHash, verifierVerdict } from '@antseed/node/payments'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
 import { modelAuditEvidencePath, prepareModelAudits } from '../../../verifier/model-audit.js'
 import { FIXTURE_CONFIG, writeSignedAuditRun } from '../../../verifier/model-audit-fixtures.test-support.js'
@@ -14,14 +14,11 @@ import { ChainUnreadableError } from '../../../verifier/errors.js'
 import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import { loadBlockTimestamps } from '../../../verifier/pending-confirmations.js'
 import { createPublishedFlagReader } from '../../../verifier/same-check.js'
-import { webhookBody } from '../../../gateway/alerts/channels.js'
-import { verifierIssueEvent } from '../../../gateway/alerts/events.js'
-import { checkVerifier, verifierSummary } from '../../../gateway/alerts/verifier.js'
+import { checkVerifier } from '../../../gateway/alerts/verifier.js'
 import {
-  applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, modelsHeldBack, ownEpochSubmissions,
-  readIdleGasTelemetry, readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckAuditBeforeSend, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch, rereadBalanceAfterSend,
-  sameSellerResults, sendModelAudits, shouldRecordSubmitHealth, standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor, withLedgerKey,
-  type SendLoopDeps,
+  applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, modelsHeldBack, ownEpochSubmissions, recheckAuditBeforeSend, RunInProgressError,
+  recheckStuckSubmitOnIdle, recordSubmitCatch, sameSellerResults, sendModelAudits, shouldRecordSubmitHealth, standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor,
+  withLedgerKey, type SendLoopDeps,
 } from './submit.js'
 
 const audit = (evidenceHash: string): PreparedModelAudit => ({
@@ -102,7 +99,7 @@ test('a result that needs a newer audit keeps its model pending when another mod
     assert.deepEqual([audits, decisions.map((row) => [row.model, row.decision])], [[], [['model-a', 'superseded'], ['model-b', 'already-on-chain']]])
 
     const epoch = { epoch: '7', endsAt: now / 1_000 + 3_600 }
-    await updateVerifierHealth(evidenceDir, () => ({ epoch: epochHealth(undefined, { ...epoch, unsubmittedModels: ['model-a', 'model-b'] }, now) }), now)
+    await updateVerifierHealth(evidenceDir, () => ({ epoch: epochHealth(undefined, { ...epoch, unsubmittedModels: ['model-a', 'model-b'] }) }), now)
     await recordSubmitHealth(evidenceDir, { errors: [{ stage: 'other', error: new Error('refused') }], epoch }, now)
     const held = modelsHeldBack(decisions, heldBack)
     const report: SubmitReport = { errors: [], epoch, unsubmittedModels: unsubmittedModelsFor([], { models: {} }, held) }
@@ -112,9 +109,8 @@ test('a result that needs a newer audit keeps its model pending when another mod
 
     const health = (await readVerifierHealth(evidenceDir))!
     assert.deepEqual(health.epoch!.unsubmittedModels, ['model-a'])
-    const { issues, recovered } = checkVerifier({ health, watchAlive: true }, now + 60_000)
+    const { issues } = checkVerifier({ health, watchAlive: true }, now + 60_000)
     assert.deepEqual(issues.map(({ type }) => type).sort(), ['verifier.deadline_risk', 'verifier.submit_failed'])
-    assert.ok(!recovered.some(({ type }) => type === 'verifier.deadline_ok'), 'the deadline still stands')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -425,96 +421,8 @@ test('send loop: an earlier attempt whose evidence is on chain is recorded, noth
     assert.deepEqual(health.epoch!.unsubmittedModels, ['model-a'])
     assert.equal(health.submit!.ok, false)
     assert.equal(health.submit!.kind, 'failed')
-    assert.match(health.submit!.message ?? '', /results left to send/)
+    assert.match(health.submit!.message ?? '', /^model-a: some results are not sent yet/)
     assert.deepEqual(health.submit!.unsentPreviousEpoch, { epoch: '2', summary: 'old' })
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('watch tick starting with an imminent confirmation clears its deadline alert once submit confirms it', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-confirm-'))
-  const NOW = Date.UTC(2026, 10, 10, 12)
-  const ENDS_AT = NOW / 1_000 + 24 * 3_600
-  try {
-    // Run recorded one imminent confirmation (<3h left) before auditing.
-    await updateVerifierHealth(dir, () => ({
-      watch: { pid: 42, intervalMs: 600_000, startedAt: NOW - 60_000, lastTickStartedAt: NOW - 30_000, lastTickFinishedAt: null, tickCount: 1 },
-      epoch: epochHealth(undefined, { epoch: '3', endsAt: ENDS_AT, unsubmittedModels: ['model-a'], confirmations: [{ id: 'a', endsAt: NOW / 1_000 + 1_800 }] }, NOW),
-    }), NOW)
-    const before = (await readVerifierHealth(dir))!
-    assert.deepEqual(
-      checkVerifier({ health: before, watchAlive: true }, NOW + 1_000).issues.map((issue) => issue.type),
-      ['verifier.deadline_risk'],
-    )
-
-    // Submit lands the confirmation on-chain and refreshes pending confirmations (now empty).
-    const { ledger, deps } = sendLoop()
-    const items = [{ audit: sendable('0x02'), previous: null }]
-    const tally = await sendModelAudits(items, ledger, deps)
-    const report: SubmitReport = { errors: [], epoch: { epoch: '3', endsAt: ENDS_AT } }
-    applySendTallyToReport(report, tally, items, ledger, [])
-    const refreshed = await readLiveConfirmationDeadline({
-      events: [],
-      endsAt: ENDS_AT,
-      nowSec: Math.floor((NOW + 10_000) / 1_000),
-      observedAt: NOW + 10_000,
-      pending: async () => [],
-      dropSettled: async (entries) => [...entries],
-      servicesFor: () => ['model-a'],
-    })
-    report.confirmations = refreshed.confirmations
-    report.confirmationCheckedAt = refreshed.confirmationCheckedAt
-    await recordSubmitHealth(dir, report, NOW + 10_000)
-
-    const after = (await readVerifierHealth(dir))!
-    assert.deepEqual(after.epoch!.unsubmittedModels, [])
-    assert.deepEqual(after.epoch!.confirmations!.map(({ over }) => over), ['settled'])
-    const checked = checkVerifier({ health: after, watchAlive: true }, NOW + 11_000)
-    assert.deepEqual(checked.issues, [])
-    assert.ok(checked.recovered.some((entry) => entry.incidents.some((incident) => incident.includes(':confirmation:a:'))))
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('a slow failed submit anchors confirmation deadlines to when they were read, not when submit finished', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-slow-confirm-'))
-  const READ_AT = Date.UTC(2026, 10, 10, 12, 0)
-  const FAILED_AT = READ_AT + 70 * 60_000 // 70 minutes later (slow tx timeout, no post-submit refresh)
-  const ENDS_AT = READ_AT / 1_000 + 24 * 3_600
-  try {
-    // At READ_AT, confirmation has 4h left (outside the 3h warning window).
-    const read = await readLiveConfirmationDeadline({
-      events: [],
-      endsAt: ENDS_AT,
-      nowSec: Math.floor(READ_AT / 1_000),
-      observedAt: READ_AT,
-      pending: async () => [{
-        mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash('model-a'), modelHash: modelHash('model-a'), round: 1,
-        turnEndsAt: Math.floor(READ_AT / 1_000) + 4 * 3_600,
-      } as never],
-      dropSettled: async (entries) => [...entries],
-      servicesFor: () => ['model-a'],
-    })
-    assert.deepEqual(read.confirmations.map(({ endsAt }) => endsAt), [READ_AT / 1_000 + 4 * 3_600])
-    assert.equal(read.confirmationCheckedAt, READ_AT)
-
-    // Send fails after 70 minutes without running the post-submit refresh.
-    const report: SubmitReport = {
-      errors: [{ error: new Error('receipt timeout') }],
-      epoch: { epoch: '3', endsAt: ENDS_AT },
-      unsubmittedModels: ['model-a'],
-      confirmations: read.confirmations,
-      confirmationCheckedAt: read.confirmationCheckedAt,
-    }
-    await recordSubmitHealth(dir, report, FAILED_AT)
-    const health = (await readVerifierHealth(dir))!
-    assert.equal(health.epoch!.confirmationCheckedAt, READ_AT, 'must stay anchored to the pre-send read time')
-    // At FAILED_AT, only 2h50m remain (<3h warning window), so deadline_risk fires immediately.
-    const checked = checkVerifier({ health, watchAlive: true }, FAILED_AT)
-    assert.deepEqual(checked.issues.map((issue) => issue.type), ['verifier.submit_failed', 'verifier.deadline_risk'])
-    assert.equal(checked.issues[1]!.data['confirmation_remaining_seconds'], 4 * 3_600 - 70 * 60)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -628,53 +536,6 @@ test('only standard unscoped submits or watch child submits record shared verifi
   assert.equal(shouldRecordSubmitHealth({ auditor: '0x1' }), false)
 })
 
-test('readSubmitGasTelemetry marks the buyer identity as signer and skips --dry-run / --publish-only', async () => {
-  const address = '0x00000000000000000000000000000000000000Aa'
-  let balanceCalls = 0
-  const getBalance = async () => { balanceCalls += 1; return 5n }
-  assert.deepEqual(await readSubmitGasTelemetry({ skipped: true, address, source: 'keystore', getBalance }), {})
-  assert.equal(balanceCalls, 0)
-  assert.deepEqual(
-    await readSubmitGasTelemetry({ skipped: false, address, source: 'keystore', getBalance }),
-    { auditorAddress: address, auditorUsesBuyerIdentity: false, ethBalanceWei: 5n },
-  )
-  assert.deepEqual(
-    await readSubmitGasTelemetry({ skipped: false, address, source: 'data-dir', getBalance }),
-    { auditorAddress: address, auditorUsesBuyerIdentity: true, ethBalanceWei: 5n },
-  )
-})
-
-test('gas alerts and their webhook name no wallet address, whatever signer or older snapshot they come from', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-gas-alert-'))
-  const auditorAddress = '0x00000000000000000000000000000000000000Aa'
-  const separate = /Top up ETH on Base in the wallet of your separate approved auditor keystore \(verifier\.keystore\).*not the buyer’s wallet/
-  try {
-    const outOfGas = Object.assign(new Error('insufficient funds for gas'), { code: 'INSUFFICIENT_FUNDS' })
-    const check = async (type: string, advice: RegExp) => {
-      const snapshot = { health: (await readVerifierHealth(dir))!, watchAlive: true }
-      const { issues } = checkVerifier(snapshot, Date.now())
-      assert.deepEqual(issues.map((issue) => issue.type), [type])
-      assert.doesNotMatch(JSON.stringify(verifierSummary(snapshot, Date.now())), /0x/, 'what the console gets')
-      const body = webhookBody(verifierIssueEvent({ id: 'w', name: 'Default' } as never, issues[0]!, null, 0))
-      assert.doesNotMatch(body, /0x|auditor_address/)
-      assert.match(body, advice)
-    }
-    for (const [type, errors] of [['verifier.gas_low', []], ['verifier.gas_out', [{ stage: 'transaction' as const, error: outOfGas }]]] as const) {
-      // A keystore's signer: a separate wallet, or by mistake a named buyer identity or a buyer whose key is locked. Submit cannot tell.
-      await recordSubmitHealth(dir, { errors: [...errors], auditorAddress, auditorUsesBuyerIdentity: false, ethBalanceWei: 1n })
-      await check(type, separate)
-      // The same from a snapshot an earlier build wrote.
-      const old = (await readVerifierHealth(dir))!
-      await writeFile(join(dir, 'health.json'), JSON.stringify({ ...old, submit: { ...old.submit, buyerAddressUnknown: true } }))
-      await check(type, separate)
-      await recordSubmitHealth(dir, { errors: [...errors], auditorAddress, auditorUsesBuyerIdentity: true, ethBalanceWei: 1n })
-      await check(type, /Configure a separate approved auditor keystore/)
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
 test('an audit held right before its send is reported as what happened, and an RPC error only from the second in a row', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-recheck-'))
   try {
@@ -704,129 +565,39 @@ test('an audit held right before its send is reported as what happened, and an R
       })
       await recordSubmitHealth(dir, { errors: [], sent: true })
       const [first, quiet] = await submitWith(unreadable)
-      assert.deepEqual([first.kind, quiet], ['rpc_error', []])
-      assert.match(first.message!, /could not re-read this epoch's reports/)
+      assert.deepEqual([first.kind, first.message, quiet], ['rpc_error', 'model-a: the Base RPC did not answer', []])
       assert.deepEqual((await submitWith(unreadable))[1], ['verifier.submit_failed'])
     }
 
     const [held] = await submitWith(async () => '1 of its 1 result(s) changed since it was prepared (agent 4242: the waiting DIFF it answers changed)')
-    assert.equal(held.kind, 'failed')
-    assert.match(held.message!, /^model-a: not sent: some of its results changed since it was prepared$/, 'which seller it is stays in the local output')
-    assert.doesNotMatch(held.message!, /earlier submission/)
+    assert.deepEqual([held.kind, held.message], ['failed', 'model-a: some results are not sent yet; the next submit prepares them again'], 'which seller it is stays in the local output')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('declining the interactive submit prompt preserves previous submit health without opening or resolving incidents', async () => {
+test('declining the submit prompt keeps the last outcome', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-cancel-'))
   try {
-    // Previously healthy -> cancel must not raise verifier.submit_failed.
-    await recordSubmitHealth(dir, { errors: [] }, 10)
-    const cancelFromHealthy: SubmitReport = { errors: [] }
-    recordSubmitCatch(cancelFromHealthy, new SubmissionCancelledError())
-    assert.equal(cancelFromHealthy.skipped, true)
-    await recordSubmitHealth(dir, cancelFromHealthy, 20)
-    const afterHealthyCancel = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 30)
-    assert.deepEqual(afterHealthyCancel.issues, [])
-
-    // Previously failed -> cancel must not clear or recover verifier.submit_failed.
-    await recordSubmitHealth(dir, { errors: [{ error: new Error('rpc broke') }] }, 40)
-    const cancelFromFailed: SubmitReport = { errors: [] }
-    recordSubmitCatch(cancelFromFailed, new SubmissionCancelledError())
-    await recordSubmitHealth(dir, cancelFromFailed, 50)
-    const afterFailedCancel = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 60)
-    assert.deepEqual(afterFailedCancel.issues.map((issue) => issue.type), ['verifier.submit_failed'])
-    assert.deepEqual(afterFailedCancel.recovered, [])
+    for (const errors of [[], [{ stage: 'publish' as const, error: new Error('x') }]]) {
+      await recordSubmitHealth(dir, { errors, sent: true }, 10)
+      const before = (await readVerifierHealth(dir))!.submit!
+      const cancelled: SubmitReport = { errors: [] }
+      recordSubmitCatch(cancelled, new SubmissionCancelledError())
+      await recordSubmitHealth(dir, cancelled, 20)
+      assert.deepEqual((await readVerifierHealth(dir))!.submit, { ...before, at: 20 })
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('gas_out classification applies only to transaction errors, never to publication billing errors', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-stage-'))
-  try {
-    // Pinata upload billing error containing "insufficient funds" -> submit_failed, never gas_out.
-    const pubLoop = sendLoop()
-    pubLoop.deps.publish = async () => { throw new Error('Pinata upload failed with HTTP 402: insufficient funds') }
-    const pubItems = [{ audit: sendable('0x10'), previous: null }]
-    const pubTally = await sendModelAudits(pubItems, pubLoop.ledger, pubLoop.deps)
-    assert.equal(pubTally.failures[0]!.stage, 'publish')
-    const pubReport: SubmitReport = { errors: [] }
-    applySendTallyToReport(pubReport, pubTally, pubItems, pubLoop.ledger, [])
-    await recordSubmitHealth(dir, pubReport, 100)
-    const pubHealth = (await readVerifierHealth(dir))!
-    assert.equal(pubHealth.submit!.kind, 'failed')
-    assert.deepEqual(
-      checkVerifier({ health: pubHealth, watchAlive: true }, 110).issues.map((issue) => issue.type),
-      ['verifier.submit_failed'],
-    )
-
-    // Transaction send error containing "insufficient funds" -> gas_out.
-    const txLoop = sendLoop()
-    txLoop.deps.submit = async () => { throw new Error('insufficient funds for gas * price + value') }
-    const txItems = [{ audit: sendable('0x20'), previous: null }]
-    const txTally = await sendModelAudits(txItems, txLoop.ledger, txLoop.deps)
-    assert.equal(txTally.failures[0]!.stage, 'transaction')
-    const txReport: SubmitReport = { errors: [] }
-    applySendTallyToReport(txReport, txTally, txItems, txLoop.ledger, [])
-    await recordSubmitHealth(dir, txReport, 200)
-    const txHealth = (await readVerifierHealth(dir))!
-    assert.equal(txHealth.submit!.kind, 'gas_out')
-    assert.deepEqual(
-      checkVerifier({ health: txHealth, watchAlive: true }, 210).issues.map((issue) => issue.type),
-      ['verifier.gas_out'],
-    )
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('idle submit ticks recheck a known stuck transaction and clear it once the wallet has zero pending', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-idle-stuck-'))
-  const auditor = '0x00000000000000000000000000000000000000Aa'
-  try {
-    await recordSubmitHealth(dir, { errors: [], auditorAddress: auditor, pendingTxCount: 1 }, 10)
-    await recordSubmitHealth(dir, { errors: [], auditorAddress: auditor, pendingTxCount: 1 }, 20)
-    assert.equal((await readVerifierHealth(dir))!.submit!.kind, 'stuck_tx')
-    assert.equal((await readVerifierHealth(dir))!.submit!.consecutiveStuckTicks, 2)
-
-    // Unreadable nonce on idle tick keeps stuck_tx open.
-    const unreadable: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
-    await recheckStuckSubmitOnIdle({
-      health: await readVerifierHealth(dir), report: unreadable,
-      checkPending: async () => null,
-    })
-    await recordSubmitHealth(dir, unreadable, 30)
-    assert.equal((await readVerifierHealth(dir))!.submit!.kind, 'stuck_tx')
-
-    // Still pending keeps stuck_tx open.
-    const stillPending: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
-    await recheckStuckSubmitOnIdle({
-      health: await readVerifierHealth(dir), report: stillPending,
-      checkPending: async () => 1,
-    })
-    await recordSubmitHealth(dir, stillPending, 40)
-    assert.equal((await readVerifierHealth(dir))!.submit!.kind, 'stuck_tx')
-    assert.equal((await readVerifierHealth(dir))!.submit!.consecutiveStuckTicks, 3)
-
-    // Confirmed zero pending clears stuck_tx and triggers verifier.submit_ok recovery.
-    const cleared: SubmitReport = { errors: [], idle: true, unsubmittedModels: [] }
-    await recheckStuckSubmitOnIdle({
-      health: await readVerifierHealth(dir), report: cleared,
-      checkPending: async (addr) => { assert.equal(addr, auditor); return 0 },
-    })
-    assert.equal(cleared.stuckCleared, true)
-    await recordSubmitHealth(dir, cleared, 50)
-    const afterClear = (await readVerifierHealth(dir))!
-    assert.equal(afterClear.submit!.ok, true)
-    assert.equal(afterClear.submit!.kind, 'ok')
-    assert.deepEqual(
-      checkVerifier({ health: afterClear, watchAlive: true }, 60).recovered.map((entry) => entry.type),
-      ['verifier.submit_ok'],
-    )
-  } finally {
-    await rm(dir, { recursive: true, force: true })
+test('send loop: a failure says which step and model it stopped', async () => {
+  const fail = async () => { throw new Error('insufficient funds') }
+  for (const [stage, change] of [['publish', { publish: fail }], ['transaction', { submit: fail }], ['other', { writeEvidence: fail }]] as const) {
+    const { ledger, deps } = sendLoop()
+    const { failures } = await sendModelAudits([{ audit: sendable('0x10'), previous: null }], ledger, { ...deps, ...change })
+    assert.deepEqual(failures.map((failure) => [failure.stage, failure.model]), [[stage, 'model-a']])
   }
 })
 
@@ -835,7 +606,6 @@ test('an idle submit checks only the wallet that sent the pending transaction', 
   const buyer = '0x00000000000000000000000000000000000000Aa'
   const keystore = '0x00000000000000000000000000000000000000Bb'
   try {
-    const recovered = async () => checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, Date.now()).recovered.map(({ type }) => type)
     // Nothing to send: with a signer when a run had results that were all held or sent, without one when no run completed.
     const idle = async (pending: Record<string, number>, signer: Partial<SubmitReport> = {}) => {
       const checked: string[] = []
@@ -852,30 +622,9 @@ test('an idle submit checks only the wallet that sent the pending transaction', 
     assert.deepEqual(await idle(pending), [[buyer], 'stuck_tx'])
     const switched = { auditorAddress: keystore, auditorUsesBuyerIdentity: false }
     assert.deepEqual(await idle(pending, switched), [[buyer], 'stuck_tx'])
-    await recordSubmitHealth(dir, { errors: [{ error: new ChainUnreadableError('no chain') }], ...switched })
+    await recordSubmitHealth(dir, { errors: [{ stage: 'other', error: new ChainUnreadableError('no chain') }], ...switched })
     assert.deepEqual(await idle(pending, switched), [[buyer], 'stuck_tx'])
-    assert.ok(!(await recovered()).includes('verifier.submit_ok'))
     assert.deepEqual(await idle({ [buyer]: 0 }), [[buyer], 'ok'])
-    assert.ok((await recovered()).includes('verifier.submit_ok'))
-
-    // Snapshots of earlier builds do not say who sent it: nothing is checked, and only a real submit ends the incident.
-    const old = {
-      at: 1, ok: false, consecutiveStuckTicks: 2, consecutiveRpcErrors: 0, pendingTxCount: 1, message: 'x',
-      ethBalanceWei: '1500000000000000', ethBalanceAt: 1, auditorAddress: null, usesBuyerIdentity: true, unsentPreviousEpoch: null,
-    }
-    const writeOld = (submit: object) => writeFile(join(dir, 'health.json'), JSON.stringify({ version: 1, updatedAt: 1, submit: { ...old, ...submit } }))
-    await writeOld({ kind: 'stuck_tx' })
-    assert.deepEqual(await idle({}), [[], 'stuck_tx'])
-    assert.deepEqual(await idle({}, switched), [[], 'stuck_tx'])
-    assert.deepEqual(await idle({}, switched), [[], 'stuck_tx'])
-    assert.ok(!(await recovered()).includes('verifier.submit_ok'))
-    await recordSubmitHealth(dir, { errors: [], ...switched, sent: true })
-    assert.ok((await recovered()).includes('verifier.submit_ok'))
-
-    // Nor whose gas ran out: the same balance is no top-up.
-    await writeOld({ kind: 'gas_out', pendingTxCount: 0, gasOut: { at: 1, balanceWei: '1500000000000000' } })
-    await idle({}, { ...switched, ethBalanceWei: 1_500_000_000_000_000n })
-    assert.deepEqual(await recovered(), [])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -906,139 +655,32 @@ test('a submit that held every audit for a run ends no earlier failure, and a st
   }
 })
 
-test('the balance is read again after a send: a batch that spends a top-up warns, and a failed second reading ends no gas alert', async () => {
-  const before = 1_100_000_000_000_000n
-  const cases: Array<{ name: string; read: () => Promise<bigint>; submitted?: number; unmined?: boolean; expect: [string[], boolean, string] }> = [
-    { name: 'spent below the level', read: async () => 900_000_000_000_000n, expect: [['verifier.gas_low'], false, '900000000000000'] },
-    { name: 'still enough', read: async () => 1_050_000_000_000_000n, expect: [[], true, '1050000000000000'] },
-    { name: 'the second reading fails', read: async () => { throw new Error('RPC down') }, expect: [[], false, String(before)] },
-    { name: 'the second reading hangs', read: () => new Promise(() => undefined), expect: [[], false, String(before)] },
-    { name: 'the RPC node is behind', read: async () => before, expect: [[], false, String(before)] },
-    { name: 'a transaction is not mined yet', read: async () => before - 1n, unmined: true, expect: [[], false, String(before - 1n)] },
-    { name: 'nothing was sent', read: async () => { throw new Error('not read again') }, submitted: 0, expect: [[], true, String(before)] },
-  ]
-  for (const { name, read, submitted = 1, unmined, expect } of cases) {
-    const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-balance-'))
-    try {
-      const gas = async (report: SubmitReport) => {
-        await recordSubmitHealth(dir, report)
-        const health = (await readVerifierHealth(dir))!
-        const { issues, recovered } = checkVerifier({ health, watchAlive: true }, Date.now())
-        return [issues.map(({ type }) => type).filter((type) => type.startsWith('verifier.gas')), recovered.some(({ type }) => type === 'verifier.gas_ok'), health.submit!.ethBalanceWei]
-      }
-      assert.deepEqual(await gas({ errors: [], ethBalanceWei: 1n }), [['verifier.gas_low'], false, '1'])
-      const report: SubmitReport = { errors: [], ethBalanceWei: before, sent: submitted > 0 }
-      await rereadBalanceAfterSend(report, { submitted, notMined: unmined ? 1 : 0, failures: [] }, read, 20)
-      assert.deepEqual(await gas(report), expect, name)
-      if (!report.ethBalanceBeforeSend) continue
-      assert.equal((await gas({ errors: [], idle: true }))[1], false, `${name}: nor does a later submit that reads no balance`)
-      assert.equal((await gas({ errors: [], idle: true, ethBalanceWei: before }))[1], true, `${name}: the next reading does`)
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  }
-})
-
-test('a gas alert ends with a balance read after the send while the submit failure stays', async () => {
-  const enough = 5_000_000_000_000_000n
-  const failures = [{ stage: 'transaction' as const, error: new Error('execution reverted') }]
-  for (const readAfterSend of [true, false]) {
-    const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-mixed-'))
-    try {
-      const recovered = async (report: SubmitReport) => {
-        await new Promise((resolve) => setTimeout(resolve, 5))
-        await recordSubmitHealth(dir, report)
-        const health = (await readVerifierHealth(dir))!
-        assert.equal(health.submit!.kind, 'failed')
-        return checkVerifier({ health, watchAlive: true }, Date.now()).recovered.some(({ type }) => type === 'verifier.gas_ok')
-      }
-      await recordSubmitHealth(dir, { errors: [], ethBalanceWei: 1n })
-      // One model sent, another failed.
-      const report: SubmitReport = { errors: [...failures], sent: true, ethBalanceWei: enough }
-      await rereadBalanceAfterSend(report, { submitted: 1, notMined: 0, failures }, async () => {
-        if (!readAfterSend) throw new Error('RPC down')
-        return enough - 1n
-      })
-      assert.equal(await recovered(report), readAfterSend)
-      if (!readAfterSend) assert.equal(await recovered({ errors: [], idle: true, ethBalanceWei: enough }), true, 'a submit with only held work reads the balance')
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  }
-})
-
-test('a submit with nothing to send reports no gas, stuck or failed alert as over, also when this epoch is on-chain already', async () => {
-  const auditor = '0x00000000000000000000000000000000000000Aa'
+test('a submit with nothing to send ends no gas or stuck problem, also when this epoch is on-chain already', async () => {
+  const auditorAddress = '0x00000000000000000000000000000000000000Aa'
   const enoughEth = 1_500_000_000_000_000n
-  const nothingToSend = (minedNow: boolean, ethBalanceWei = enoughEth): SubmitReport => {
-    const report: SubmitReport = { errors: [], auditorAddress: auditor, ethBalanceWei, unsubmittedModels: [] }
-    applyNothingToSend(report, { minedNow, onChain: true })
-    return report
-  }
-  const gasOut = { stage: 'transaction' as const, error: new Error('insufficient funds for gas * price + value') }
-  const cases: Array<[string, SubmitReport, string]> = [
-    ['gas_out', { errors: [gasOut] }, 'verifier.gas_ok'],
-    ['stuck_tx', { errors: [], pendingTxCount: 1 }, 'verifier.submit_ok'],
-    ['failed', { errors: [{ stage: 'publish', error: new Error('Pinata is down') }] }, 'verifier.submit_ok'],
+  const cases: Array<[string, SubmitReport]> = [
+    ['gas_out', { errors: [{ stage: 'transaction', error: new Error('insufficient funds for gas * price + value') }] }],
+    ['stuck_tx', { errors: [], pendingTxCount: 1 }],
+    ['failed', { errors: [{ stage: 'publish', error: new Error('Pinata is down') }] }],
   ]
-  for (const [kind, before, recovery] of cases) {
+  for (const [kind, before] of cases) {
     const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-nothing-'))
     try {
-      const after = async (report: SubmitReport) => {
-        const health = await readVerifierHealth(dir)
-        if (report.idle) await recheckStuckSubmitOnIdle({ health, report, checkPending: async () => 1 })
+      const nothingToSend = async (minedNow: boolean, ethBalanceWei = enoughEth) => {
+        const report: SubmitReport = { errors: [], auditorAddress, ethBalanceWei, unsubmittedModels: [] }
+        applyNothingToSend(report, { minedNow, onChain: true })
+        if (report.idle) await recheckStuckSubmitOnIdle({ health: await readVerifierHealth(dir), report, checkPending: async () => 1 })
         await recordSubmitHealth(dir, report)
-        const now = (await readVerifierHealth(dir))!
-        return [now.submit!.kind, checkVerifier({ health: now, watchAlive: true }, Date.now()).recovered.some((entry) => entry.type === recovery)]
+        return (await readVerifierHealth(dir))!.submit!.kind
       }
-      await recordSubmitHealth(dir, { ...before, auditorAddress: auditor, ethBalanceWei: enoughEth })
-      // A failure whose results are on-chain is no problem any more, but nothing proved that sending works.
-      assert.deepEqual(await after(nothingToSend(false)), [kind === 'failed' ? 'ok' : kind, false], `${kind} is not reported as over`)
-      assert.deepEqual(await after(nothingToSend(true)), ['ok', true], `${kind} ends once a transaction is found mined`)
+      await recordSubmitHealth(dir, { ...before, auditorAddress, ethBalanceWei: enoughEth })
+      assert.equal(await nothingToSend(false), kind === 'failed' ? 'ok' : kind, 'only a failure whose results are on-chain is no problem any more')
+      assert.equal(await nothingToSend(true), 'ok', `${kind} ends once a transaction is found mined`)
       if (kind !== 'gas_out') continue
-      await recordSubmitHealth(dir, { ...before, auditorAddress: auditor, ethBalanceWei: enoughEth })
-      assert.deepEqual(await after(nothingToSend(false, 2n * enoughEth)), ['ok', true], 'gas_out ends with a top-up')
+      await recordSubmitHealth(dir, { ...before, auditorAddress, ethBalanceWei: enoughEth })
+      assert.equal(await nothingToSend(false, 2n * enoughEth), 'ok', 'gas_out ends with a top-up')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
   }
-})
-
-test('a confirmed send with enough ETH left ends an out-of-gas alert, though another model of the batch failed', async () => {
-  const enough = 2_000_000_000_000_000n
-  const outOfGas = { stage: 'transaction' as const, error: new Error('insufficient funds for gas * price + value') }
-  const reverted = { stage: 'transaction' as const, error: new Error('execution reverted') }
-  const cases: Array<{ name: string; failure: typeof reverted; after: () => Promise<bigint>; ends: boolean }> = [
-    { name: 'enough left', failure: reverted, after: async () => enough - 1n, ends: true },
-    { name: 'too little left', failure: reverted, after: async () => 1n, ends: false },
-    { name: 'not read again', failure: reverted, after: async () => { throw new Error('RPC down') }, ends: false },
-    { name: 'the next one cannot pay', failure: outOfGas, after: async () => enough - 1n, ends: false },
-  ]
-  for (const { name, failure, after, ends } of cases) {
-    const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-gas-out-'))
-    try {
-      const wallet = { auditorAddress: '0x00000000000000000000000000000000000000Aa', ethBalanceWei: enough }
-      await recordSubmitHealth(dir, { errors: [outOfGas], ...wallet })
-      const report: SubmitReport = { errors: [failure], sent: true, ...wallet }
-      await rereadBalanceAfterSend(report, { submitted: 1, notMined: 0, failures: [failure] }, after)
-      await recordSubmitHealth(dir, report)
-      const { issues, recovered } = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, Date.now())
-      assert.equal(!issues.some(({ type }) => type === 'verifier.gas_out'), ends, name)
-      assert.equal(recovered.some(({ type }) => type === 'verifier.gas_ok'), ends, name)
-      if (ends) assert.deepEqual(issues.map(({ type }) => type), ['verifier.submit_failed'], 'the other failure is still reported')
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  }
-})
-
-test('the balance of a submit without a run is best effort: an unknown address, a failed read or a hanging one records none', async () => {
-  const address = '0x00000000000000000000000000000000000000Aa'
-  const signer = async () => ({ address, source: 'keystore' as const })
-  assert.deepEqual(await readIdleGasTelemetry(signer, async () => 5n), { auditorAddress: address, auditorUsesBuyerIdentity: false, ethBalanceWei: 5n })
-  const unread = async (): Promise<bigint> => { throw new Error('not read') }
-  assert.deepEqual(await readIdleGasTelemetry(async () => null, unread), {})
-  assert.deepEqual(await readIdleGasTelemetry(async () => { throw new Error('locked') }, unread), {})
-  assert.deepEqual(await readIdleGasTelemetry(signer, unread), {})
-  assert.deepEqual(await readIdleGasTelemetry(signer, () => new Promise(() => undefined), 10), {})
 })

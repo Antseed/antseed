@@ -14,17 +14,17 @@ const watch = (change: Partial<WatchHealth> = {}): WatchHealth => ({
   pid: 42, intervalMs: 10 * MINUTE, startedAt: NOW - HOUR, lastTickStartedAt: NOW - 3 * MINUTE, lastTickFinishedAt: NOW - 2 * MINUTE, tickCount: 3, ...change,
 })
 const run = (change: Partial<RunHealth> = {}): RunHealth => ({
-  at: NOW, ok: false, kind: 'failed', consecutiveRpcErrors: 0, message: 'buyer proxy is not connected', failedModels: [], depositShortfall: null, ...change,
+  at: NOW, ok: false, kind: 'failed', consecutiveRpcErrors: 0, message: 'the run stopped with an error', failedModels: [], depositShortfall: null, ...change,
 })
 const submit = (change: Partial<SubmitHealth> = {}): SubmitHealth => ({
   at: NOW, ok: true, kind: 'ok', consecutiveStuckTicks: 0, consecutiveRpcErrors: 0, pendingTxCount: 0, message: null,
-  ethBalanceWei: '5000000000000000', auditorAddress: '0xauditor', unsentPreviousEpoch: null, ...change,
+  ethBalanceWei: '5000000000000000', auditorAddress: '0xauditor', gasOut: null, unsentPreviousEpoch: null, ...change,
 })
 const epoch = (change: Partial<EpochHealth> = {}): EpochHealth => ({
-  epoch: '7', endsAt: NOW / 1_000 + 24 * 3_600, unsubmittedModels: [], confirmationCheckedAt: null, ...change,
+  epoch: '7', endsAt: NOW / 1_000 + 24 * 3_600, unsubmittedModels: [], confirmation: null, ...change,
 })
 const snapshot = (sections: Partial<VerifierHealthV1>, watchAlive = true): VerifierSnapshot => ({ health: { version: 1, updatedAt: NOW - 2 * MINUTE, ...sections }, watchAlive })
-const incidents = (sections: Partial<VerifierHealthV1>, alive = true) => checkVerifier(snapshot(sections, alive), NOW).issues.map((issue) => issue.incidents[0]!)
+const incidents = (sections: Partial<VerifierHealthV1>, alive = true) => checkVerifier(snapshot(sections, alive), NOW).issues.map((issue) => issue.incident)
 const recoveries = (sections: Partial<VerifierHealthV1>, alive = true) => checkVerifier(snapshot(sections, alive), NOW).recovered.map((entry) => entry.type)
 
 test('a host has a verifier while a watch holds the lock or once one has recorded itself', async () => {
@@ -114,52 +114,47 @@ test('stopped: a dead process, or no tick for two intervals; a long tick gets lo
     },
     watchAlive: true,
   }, NOW)
-  assert.deepEqual(stalledWithFreshUpdatedAt.issues.map((issue) => issue.incidents[0]), ['verifier.stopped'])
+  assert.deepEqual(stalledWithFreshUpdatedAt.issues.map((issue) => issue.incident), ['verifier.stopped'])
   assert.deepEqual(incidents({ watch: watch({ once: true }) }, false), [], '--once is gone between ticks on purpose')
   assert.deepEqual(recoveries({ watch: watch({ once: true }) }, false), [], '--once never falsely resolves verifier.stopped')
   assert.deepEqual(recoveries({ watch: watch({ once: true }) }, true), [], 'a running --once tick is not a continuous watch')
 })
 
 test('runs: a shortfall, a failure, and RPC errors only from the second in a row', () => {
-  assert.deepEqual(incidents({ run: run({ kind: 'deposit_shortfall', message: 'x', depositShortfall: 'x' }) }), ['verifier.deposit_shortfall'])
-  assert.deepEqual(recoveries({ run: run({ kind: 'deposit_shortfall', depositShortfall: 'x' }) }), [])
-  assert.deepEqual(incidents({ run: run() }), ['verifier.run_failed'])
-  const rpc = (count: number) => snapshot({ run: run({ kind: 'rpc_error', consecutiveRpcErrors: count }) })
-  assert.deepEqual(checkVerifier(rpc(1), NOW).issues, [])
-  assert.ok(!checkVerifier(rpc(1), NOW).recovered.some((entry) => entry.type === 'verifier.run_ok'), 'one RPC error says nothing of an open failure')
-  const short = snapshot({ run: run({ kind: 'rpc_error', consecutiveRpcErrors: 1, depositShortfall: '$2.00 needed' }) })
-  assert.deepEqual(checkVerifier(short, NOW).recovered, [], 'nor of an open shortfall: the run stopped before it read the deposit')
-  assert.deepEqual(checkVerifier(short, NOW).issues.map((issue) => [issue.incidents[0], issue.data['reason']]), [['verifier.deposit_shortfall', '$2.00 needed']])
-  assert.equal(checkVerifier(rpc(2), NOW).issues.length, 1)
-  assert.deepEqual(recoveries({ run: run() }), ['verifier.deposit_ok'], 'a failure for another reason keeps no covered shortfall open')
-  assert.deepEqual(recoveries({ run: run({ ok: true, kind: 'ok' }) }), ['verifier.deposit_ok', 'verifier.run_ok'])
+  const check = (change: Partial<RunHealth>) => {
+    const { issues, recovered, closed } = checkVerifier(snapshot({ run: run(change) }), NOW)
+    return [issues.map(({ incident }) => incident), recovered.map(({ type }) => type), closed]
+  }
+  const rpc = { kind: 'rpc_error' as const, consecutiveRpcErrors: 1 }
+  assert.deepEqual(check({ kind: 'deposit_shortfall', depositShortfall: 'x' }), [['verifier.deposit_shortfall'], [], []])
+  assert.deepEqual(check({}), [['verifier.run_failed'], ['verifier.deposit_ok'], []], 'a failure for another reason keeps no covered shortfall open')
+  assert.deepEqual(check(rpc), [[], ['verifier.deposit_ok'], []], 'one RPC error says nothing of an open failure')
+  assert.deepEqual(check({ ...rpc, depositShortfall: '$2.00 needed' }), [['verifier.deposit_shortfall'], [], []], 'nor of an open shortfall: the run stopped before it read the deposit')
+  assert.deepEqual(check({ ...rpc, consecutiveRpcErrors: 2 })[0], ['verifier.run_failed'])
+  assert.deepEqual(check({ ok: true, kind: 'ok' }), [[], ['verifier.deposit_ok'], ['verifier.run_failed']], 'a failure that is over closes quietly')
+  assert.equal(
+    checkVerifier(snapshot({ run: run() }), NOW).issues[0]!.message,
+    'The run stopped with an error. See the output of verifier watch, or antseed verifier logs on its host.',
+  )
 })
 
 test('gas: low under 0.001 ETH, out when a submit could not pay, unknown when unread', () => {
   const gas = (change: Partial<SubmitHealth>) => {
-    const { issues, superseded, recovered } = checkVerifier(snapshot({ submit: submit(change) }), NOW)
-    return { issues: issues.map((issue) => issue.type), superseded, recovered: recovered.map((entry) => entry.type) }
+    const { issues, closed, recovered } = checkVerifier(snapshot({ submit: submit({ kind: 'rpc_error', ok: false, ...change }) }), NOW)
+    return [issues.map(({ type }) => type), closed, recovered.map(({ type }) => type)]
   }
-  assert.deepEqual(gas({ ethBalanceWei: '999999999999999' }), { issues: ['verifier.gas_low'], superseded: ['verifier.gas_out'], recovered: ['verifier.submit_ok'] })
-  assert.deepEqual(gas({ ethBalanceWei: '1000000000000000' }), { issues: [], superseded: [], recovered: ['verifier.gas_ok', 'verifier.submit_ok'] })
-  assert.deepEqual(gas({ ok: false, kind: 'gas_out' }), { issues: ['verifier.gas_out'], superseded: ['verifier.gas_low'], recovered: [] })
-  assert.deepEqual(
-    gas({ ok: false, kind: 'rpc_error', ethBalanceWei: '5000000000000000', ethBalanceAt: NOW - MINUTE, gasOut: { at: NOW - MINUTE, balanceWei: '5000000000000000' } }),
-    { issues: ['verifier.gas_out'], superseded: ['verifier.gas_low'], recovered: [] },
-    'an active gas_out stays open across an unrelated RPC error using a cached balance',
-  )
-  assert.deepEqual(
-    gas({ ok: false, kind: 'rpc_error', ethBalanceWei: '5000000000000000', ethBalanceAt: NOW - MINUTE, gasOut: null }),
-    { issues: [], superseded: [], recovered: [] },
-    'a stale cached balance on a failed submit never reports gas recovery',
-  )
-  assert.deepEqual(
-    gas({ ok: false, kind: 'failed', ethBalanceWei: '5000000000000000', ethBalanceAt: NOW, gasOut: null }),
-    { issues: ['verifier.submit_failed'], superseded: [], recovered: ['verifier.gas_ok'] },
-    'a fresh higher balance read can recover gas even when another step failed',
-  )
-  assert.deepEqual(gas({ ethBalanceWei: 'abc' }), { issues: [], superseded: [], recovered: ['verifier.submit_ok'] })
-  assert.deepEqual(gas({ ethBalanceWei: null }), { issues: [], superseded: [], recovered: ['verifier.submit_ok'] })
+  assert.deepEqual(gas({ ethBalanceWei: '999999999999999' }), [['verifier.gas_low'], ['verifier.gas_out'], []])
+  assert.deepEqual(gas({ ethBalanceWei: '1000000000000000' }), [[], [], ['verifier.gas_ok']])
+  assert.deepEqual(gas({ gasOut: { balanceWei: '5000000000000000' } }), [['verifier.gas_out'], ['verifier.gas_low'], []], 'out of gas for a dearer transaction')
+  assert.deepEqual(gas({ ethBalanceWei: 'abc' }), [[], [], []])
+  assert.deepEqual(gas({ ethBalanceWei: null }), [[], [], []])
+
+  // Whose wallet a keystore holds is not known for sure, so no alert names its address.
+  for (const change of [{ ethBalanceWei: '1' }, { gasOut: { balanceWei: '1' } }]) {
+    const [issue] = checkVerifier(snapshot({ submit: submit(change) }), NOW).issues
+    assert.doesNotMatch(JSON.stringify(issue), /0xauditor|auditor_address/)
+    assert.match(issue!.message, /Top up ETH on Base in the wallet of your separate approved auditor keystore \(verifier\.keystore\).*not the buyer’s wallet/)
+  }
 
   // When submit fell back to the buyer signing identity, gas alerts never direct ETH to that hot wallet.
   const buyerGasLow = checkVerifier(snapshot({
@@ -172,7 +167,7 @@ test('gas: low under 0.001 ETH, out when a submit could not pay, unknown when un
   assert.match(buyerGasLow[0]!.message, /separate approved auditor keystore/)
 
   const buyerGasOut = checkVerifier(snapshot({
-    submit: submit({ ok: false, kind: 'gas_out', ethBalanceWei: '0', auditorAddress: '0xbuyer', usesBuyerIdentity: true }),
+    submit: submit({ ok: false, kind: 'gas_out', gasOut: { balanceWei: '0' }, ethBalanceWei: '0', auditorAddress: '0xbuyer', usesBuyerIdentity: true }),
   }), NOW).issues
   assert.equal(buyerGasOut.length, 1)
   assert.equal(buyerGasOut[0]!.type, 'verifier.gas_out')
@@ -188,42 +183,35 @@ test('submits: failed, stuck or unreachable twice in a row, and an epoch\'s lost
   assert.deepEqual(failing({ kind: 'stuck_tx', consecutiveStuckTicks: 2 }), ['verifier.submit_failed'])
   assert.deepEqual(failing({ kind: 'rpc_error', consecutiveRpcErrors: 1 }), [])
   assert.deepEqual(failing({ kind: 'rpc_error', consecutiveRpcErrors: 2 }), ['verifier.submit_failed'])
+  assert.deepEqual(checkVerifier(snapshot({ submit: submit() }), NOW).closed, ['verifier.submit_failed'])
   assert.deepEqual(incidents({ submit: submit({ unsentPreviousEpoch: { epoch: '6', summary: 'model-a' } }) }), ['verifier.epoch_unsent:6'])
 })
 
-test('deadlines: unsent models in the last 2 hours, a confirmation in its last 3, and expiry never emits recovery', () => {
-  const ends = (hours: number, models = ['model-a']) => checkVerifier(
-    snapshot({ epoch: epoch({ endsAt: NOW / 1_000 + hours * 3_600, unsubmittedModels: models }) }), NOW,
-  )
-  assert.deepEqual(ends(3).issues.map((i) => i.incidents[0]), [])
-  assert.deepEqual(ends(2).issues.map((i) => i.incidents[0]), ['verifier.deadline_risk:7'])
-  assert.deepEqual(ends(1, []).issues.map((i) => i.incidents[0]), [])
-  assert.deepEqual(ends(1, []).recovered.map((r) => r.type), ['verifier.deadline_ok'], 'verified clear before cutoff recovers')
-
-  const expiredEpoch = ends(-1)
-  assert.deepEqual(expiredEpoch.issues, [], 'the epoch is over')
-  assert.deepEqual(expiredEpoch.recovered, [], 'expired unsubmitted epoch never emits verifier.deadline_ok')
-  assert.ok(expiredEpoch.superseded.includes('verifier.deadline_risk:7'))
-
-  const confirms = (remaining: number, checkedAgoMs = 0) => checkVerifier(
-    snapshot({ epoch: epoch({
-      confirmations: [{ id: 'a', endsAt: (NOW - checkedAgoMs) / 1_000 + remaining }],
-      confirmationCheckedAt: NOW - checkedAgoMs, confirmationChainNow: (NOW - checkedAgoMs) / 1_000,
-    }) }), NOW,
-  )
-  assert.deepEqual(confirms(4 * 3_600).issues.map((i) => i.incidents[0]), [])
-  assert.deepEqual(confirms(4 * 3_600, 2 * HOUR).issues.map((i) => i.incidents[0]), [`verifier.deadline_risk:7:confirmation:a:${NOW / 1_000 + 2 * 3_600}`], 'counted down since it was read')
+test('deadlines: unsent models in the last 2 hours and a confirmation in its last 3, each its own incident', () => {
+  const at = NOW / 1_000
+  const check = (change: Partial<EpochHealth>) => checkVerifier(snapshot({ epoch: epoch(change) }), NOW).issues
+  const ends = (hours: number, models = ['model-a']) => check({ endsAt: at + hours * 3_600, unsubmittedModels: models })
+  assert.deepEqual([ends(3), ends(1, []), ends(-1)], [[], [], []])
+  assert.deepEqual(ends(2).map(({ incident }) => incident), ['verifier.deadline_risk:7'])
   // Says what to do, in the message Telegram, email and webhooks all carry.
-  assert.equal(ends(1).issues[0]!.message, 'Epoch 7 ends in 1 h 0 min and 1 model is not submitted: model-a. '
+  assert.equal(ends(1)[0]!.message, 'Epoch 7 ends in 1 h 0 min and 1 model is not submitted: model-a. '
     + 'Send finished results with antseed verifier submit; if audits are still open, finish them with antseed verifier run first.')
-  assert.match(ends(1, ['model-a', 'model-b']).issues[0]!.message, /2 models are not submitted: model-a, model-b\. /)
-  assert.equal(confirms(3_600).issues[0]!.message, 'A DIFF waits for this auditor’s confirmation, due in 1 h 0 min. '
-    + 'Confirm it with antseed verifier run, then send it with antseed verifier submit.')
+  assert.match(ends(1, ['model-a', 'model-b'])[0]!.message, /2 models are not submitted: model-a, model-b\. /)
 
-  const expiredConfirm = confirms(3_600, 2 * HOUR)
-  assert.deepEqual(expiredConfirm.issues, [], 'another auditor\'s turn now')
-  assert.deepEqual(expiredConfirm.recovered.map((r) => r.incidents), [['verifier.deadline_risk:7']], 'expired confirmation turn never emits verifier.deadline_ok')
-  assert.deepEqual(expiredConfirm.superseded, [`verifier.deadline_risk:7:confirmation:a:${NOW / 1_000 - 3_600}`])
+  const confirms = (left: number, checkedAgo = 0, lag = 0) => check({
+    confirmation: { endsAt: at - checkedAgo + left, checkedAt: NOW - checkedAgo * 1_000, chainNow: at - checkedAgo - lag },
+  })
+  assert.deepEqual(confirms(4 * 3_600), [])
+  assert.deepEqual(confirms(4 * 3_600, 2 * 3_600).map(({ incident }) => incident), ['verifier.deadline_risk:7:confirmation'], 'counted down since the scan')
+  assert.equal(confirms(3_600)[0]!.message, 'A DIFF waits for this auditor’s confirmation, due in 1 h 0 min. '
+    + 'Confirm it with antseed verifier run, then send it with antseed verifier submit.')
+  assert.equal(confirms(3_600, 0, 60)[0]!.data['confirmation_remaining_seconds'], 3_660, 'in chain time, which the RPC may report late')
+  assert.deepEqual(confirms(3_600, 2 * 3_600), [], 'another auditor\'s turn now')
+  assert.deepEqual(check({ confirmation: { endsAt: null, checkedAt: NOW, chainNow: at } }), [], 'none waits')
+  assert.deepEqual(
+    check({ endsAt: at + 3_600, unsubmittedModels: ['model-a'], confirmation: { endsAt: at + 3_600, checkedAt: NOW, chainNow: at } }).map(({ incident }) => incident),
+    ['verifier.deadline_risk:7', 'verifier.deadline_risk:7:confirmation'],
+  )
 })
 
 test('the console summary lists the issues without their data', () => {
@@ -233,7 +221,7 @@ test('the console summary lists the issues without their data', () => {
   assert.deepEqual(Object.keys(stopped.issues[0]!), ['code', 'severity', 'title', 'message'])
   assert.deepEqual(verifierSummary({ health: null, watchAlive: true }, NOW), { running: true, lastTickAt: null, epoch: null, issues: [] })
   assert.deepEqual(verifierSummary({ health: null, watchAlive: false }, NOW), { running: false, notStarted: true, lastTickAt: null, epoch: null, issues: [] })
-  assert.deepEqual(checkVerifier({ health: null, watchAlive: false }, NOW), { issues: [], superseded: [], recovered: [], waiting: [] })
+  assert.deepEqual(checkVerifier({ health: null, watchAlive: false }, NOW), { issues: [], recovered: [], closed: [] })
   const trialFailed = verifierSummary(snapshot({ run: run() }, false), NOW)
   assert.equal(trialFailed.running, false)
   assert.equal(trialFailed.notStarted, true)

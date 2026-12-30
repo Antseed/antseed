@@ -6,6 +6,19 @@ import { epochRunManifests } from './epoch-overview.js'
 import { epochSubmissionRunId } from './epoch-plan.js'
 import { modelAuditsDirectory, type PreparedRowDecisionV1 } from './model-audit.js'
 
+export interface UnsentItem {
+  model: string
+  /** What the operator reads on this host. It can name a seller, so it stays in the record and the local output. */
+  detail: string
+}
+
+interface UnsentOutstanding {
+  at: string
+  items: string[]
+  /** The models of the items; absent in a record an earlier CLI wrote. */
+  models?: string[]
+}
+
 /**
  * What `verifier submit` last left unsent in an epoch, so the next epoch can say when results of this
  * one never reached the chain. The contract only takes results in the epoch they were audited in, so
@@ -15,40 +28,6 @@ import { modelAuditsDirectory, type PreparedRowDecisionV1 } from './model-audit.
  * Two things are kept: the runs a submit covered completely (everything sent or already on-chain,
  * nothing failed, nothing held back for later in the epoch), and what the latest submit left unsent.
  */
-/** Why a submit did not send something: codes, so an alert can say it without the local text, which names the seller. */
-const UNSENT_REASONS = {
-  'window-open': 'held while its audit window was open',
-  'confirmation-waiting': 'held for confirmations waiting to be audited again',
-  'confirmation-reaudit': 'confirmation waiting to be audited again on new questions',
-  'confirmation-hold': 'confirmation held',
-  'confirmation-recheck': 'confirmation held for its re-check',
-  'close-call-waiting': 'close call waiting for its extra questions',
-  superseded: 'held: older than this auditor’s own report',
-  'earlier-attempt': 'not sent: an earlier attempt was on-chain',
-  'no-publication': 'not sent: its evidence was not published',
-  changed: 'held for a new check',
-  'run-in-progress': 'held while a verifier run was in progress',
-  'not-mined': 'sent but not mined',
-  'after-unmined': 'not sent after an unmined transaction',
-  failed: 'failed to send',
-} as const
-
-export type UnsentReason = keyof typeof UNSENT_REASONS
-
-export interface UnsentItem {
-  model: string
-  reason: UnsentReason
-  /** What the operator reads on this host. It can name a seller, so it stays in the record and the local output. */
-  detail: string
-}
-
-interface UnsentOutstanding {
-  at: string
-  items: string[]
-  /** The model and reason of each item; absent in a record an earlier CLI wrote. */
-  causes?: Array<Pick<UnsentItem, 'model' | 'reason'>>
-}
-
 interface SubmittedRunsV1 {
   version: 1
   epoch: string
@@ -83,7 +62,7 @@ export async function recordSubmitOutcome(
       outstanding: {
         at: now.toISOString(),
         items: outstanding.map(({ detail }) => detail),
-        causes: outstanding.map(({ model, reason }) => ({ model, reason })),
+        models: [...new Set(outstanding.map(({ model }) => model))],
       },
     } : {}),
     ...(current?.unsentReportedAt ? { unsentReportedAt: current.unsentReportedAt } : {}),
@@ -154,17 +133,10 @@ export function unsentEpochRunsMessage(unsent: UnsentEpochRuns): string {
   return parts.join(' ')
 }
 
-/** The same in a few words for an alert, from model names, counts and reason codes only: the items' own text can name a seller. */
+/** The same in a few words for an alert, from model names and counts only: the items' own text can name a seller. */
 export function unsentEpochRunsSummary({ runIds, outstanding }: UnsentEpochRuns): string {
   if (!outstanding) return `${runIds.length} run(s) were never submitted in full`
-  if (!outstanding.causes?.length) return `${outstanding.items.length} item(s) of its last submit were not sent`
-  const counts = new Map<string, number>()
-  for (const { model, reason } of outstanding.causes) {
-    const line = `${model}: ${UNSENT_REASONS[reason] ?? 'not sent'}`
-    counts.set(line, (counts.get(line) ?? 0) + 1)
-  }
-  const lines = [...counts].map(([line, count]) => (count > 1 ? `${line} (${count})` : line))
-  return `${lines.slice(0, 2).join('; ')}${lines.length > 2 ? `; and ${lines.length - 2} more` : ''}`
+  return `${outstanding.items.length} item(s)${outstanding.models ? ` of ${outstanding.models.join(', ')}` : ''} not sent`
 }
 
 async function mergedSubmissionComplete(evidenceDir: string, epoch: string, runIds: readonly string[]): Promise<boolean> {

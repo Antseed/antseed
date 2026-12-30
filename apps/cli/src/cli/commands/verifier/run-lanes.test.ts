@@ -1835,8 +1835,7 @@ test('verifier run records its outcome and the epoch in the health snapshot, als
   fakeHolder.laneFakes['loadBuyerProxySnapshot'] = async () => { throw new Error('buyer proxy is not connected') }
   await assert.rejects(runCommand(), /buyer proxy is not connected/)
   const failed = (await readVerifierHealth(scenario.evidenceDir))!
-  assert.deepEqual([failed.run!.kind, failed.run!.message], ['failed', 'buyer proxy is not connected'])
-  assert.equal((await status(scenario)).state, 'failed')
+  assert.deepEqual([failed.run!.kind, failed.run!.message], ['failed', 'the run stopped with an error'])
 }))
 
 /** Runs the real `verifier run` of an auditor with assigned models; returns the run's health and the models it audited. */
@@ -1865,8 +1864,8 @@ async function healthScenario(body: (input: {
         registerVerifierRunCommand(program.command('verifier'))
         scenario.log.length = 0
         await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'run', '--skip-version-check'], { from: 'user' })
-        const { kind, failedModels, endedUnproven } = (await readVerifierHealth(scenario.evidenceDir))!.run!
-        return [endedUnproven ? 'closed' : kind, failedModels, [...new Set(scenario.log.filter((line) => line.startsWith('audit')).map((line) => line.match(/model-\w/)![0]))]]
+        const { kind, failedModels } = (await readVerifierHealth(scenario.evidenceDir))!.run!
+        return [kind, failedModels, [...new Set(scenario.log.filter((line) => line.startsWith('audit')).map((line) => line.match(/model-\w/)![0]))]]
       },
     })
   })
@@ -1891,7 +1890,7 @@ function nextEpoch(scenario: Scenario): void {
   scenario.window = { ...scenario.window, epoch: String(Number(scenario.window.epoch) + 1), startedAt, endsAt: startedAt + 86_400 }
 }
 
-test('a failed audit whose retry was given up stays in its epoch and closes without a recovery in the next', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+test('a failed audit whose retry was given up stays in its epoch and is over in the next', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
   sells(['model-a'])
   scenario.audit = async () => { throw new Error('something broke') }
   assert.deepEqual(await runCommand(), ['failed', ['model-a'], ['model-a']])
@@ -1899,8 +1898,8 @@ test('a failed audit whose retry was given up stays in its epoch and closes with
     sells(['model-c'])
     assert.deepEqual(await runCommand(), ['failed', ['model-a'], []])
     nextEpoch(scenario)
-    assert.deepEqual(await runCommand(), ['closed', [], []], 'no seller of an assigned model')
-    assert.deepEqual(await runCommand(), ['closed', [], []], 'another idle run changes nothing')
+    assert.deepEqual(await runCommand(), ['ok', [], []], 'no seller of an assigned model')
+    assert.deepEqual(await runCommand(), ['ok', [], []], 'another idle run changes nothing')
   })
 }))
 
@@ -1947,7 +1946,7 @@ function assignNothing(scenario: Scenario): void {
   ))
 }
 
-test('a failed confirmation another auditor took over stays in its epoch and closes without a recovery in the next', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
+test('a failed confirmation another auditor took over stays in its epoch and is over in the next', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
   assignNothing(scenario)
   sells(['model-a'])
   scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
@@ -1957,7 +1956,7 @@ test('a failed confirmation another auditor took over stays in its epoch and clo
   scenario.confirmations = []
   assert.deepEqual(await runCommand(), ['failed', ['model-a'], []])
   nextEpoch(scenario)
-  assert.deepEqual(await runCommand(), ['closed', [], []])
+  assert.deepEqual(await runCommand(), ['ok', [], []])
 }))
 
 test('a failed confirmation that waits holds the failure, also after a first look of the same seller', async () => healthScenario(async ({ scenario, sells, runCommand }) => {
@@ -1982,7 +1981,7 @@ test('a run that stopped with an error stays the outcome of an idle run until th
   fakeHolder.laneFakes['loadEpochAuditEvents'] = loadEpochAuditEvents!
   assert.deepEqual(await runCommand(), ['failed', [], []])
   nextEpoch(scenario)
-  assert.deepEqual(await runCommand(), ['closed', [], []])
+  assert.deepEqual(await runCommand(), ['ok', [], []])
 }))
 
 test('an RPC error while reading the DIFF hold is still one for the health snapshot', async () => withScenario(async (scenario) => {
@@ -2010,14 +2009,14 @@ test('a model without a price fails the round also when nothing else is left to 
   assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit')), [], 'nothing left')
   assert.equal(outcome.left, 0)
   assert.equal(outcome.failed, true)
-  assert.deepEqual([...outcome.problems!.failedModels], [['model-b', 'no reference price']])
+  assert.deepEqual([...outcome.problems!.failedModels], [['model-b', 'it has no reference price']])
 }))
 
 test('a submit with no run to send keeps an earlier submit\'s failure and balance in the health snapshot', async () => withScenario(async (scenario) => {
   const { loadConfig } = fakeHolder.laneFakes
   fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
   fakeHolder.laneFakes['createVerifierClient'] = () => ({ currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), endsAt: scenario.window.endsAt }) })
-  await recordSubmitHealth(scenario.evidenceDir, { errors: [{ error: new Error('PINATA_JWT is required') }], auditorAddress: AUDITOR, ethBalanceWei: 1n })
+  await recordSubmitHealth(scenario.evidenceDir, { errors: [{ stage: 'publish', error: new Error('PINATA_JWT is required') }], auditorAddress: AUDITOR, ethBalanceWei: 1n })
   const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
   registerVerifierSubmitCommand(program.command('verifier'))
   await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--skip-version-check'], { from: 'user' })
@@ -2031,41 +2030,6 @@ test('a submit with no run to send keeps an earlier submit\'s failure and balanc
   registerVerifierSubmitCommand(dryRun.command('verifier'))
   await dryRun.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--dry-run', '--skip-version-check'], { from: 'user' }).catch(() => undefined)
   assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.submit, health.submit)
-}))
-
-test('a submit without a run reads the auditor\'s balance: a low one is recorded before the first result, and a top-up too', async () => withScenario(async (scenario) => {
-  const { loadConfig } = fakeHolder.laneFakes
-  fakeHolder.laneFakes['loadConfig'] = async () => {
-    const config = loadConfig!() as { verifier: object }
-    return { ...config, verifier: { ...config.verifier, auditor: AUDITOR } }
-  }
-  fakeHolder.laneFakes['resolveAuditorSigner'] = () => { throw new Error('nothing to sign') }
-  let balance = 1n
-  let whileReading: () => Promise<unknown> = async () => undefined
-  fakeHolder.laneFakes['createVerifierClient'] = () => ({
-    provider: { getBalance: async (address: string) => {
-      assert.equal(address, AUDITOR)
-      await whileReading()
-      return balance
-    } },
-    currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), endsAt: scenario.window.endsAt }),
-  })
-  const submit = async () => {
-    await rm(join(scenario.evidenceDir, '.submit.lock'), { recursive: true, force: true })
-    const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
-    registerVerifierSubmitCommand(program.command('verifier'))
-    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--skip-version-check'], { from: 'user' })
-    const { issues, recovered } = checkVerifier({ health: await readVerifierHealth(scenario.evidenceDir), watchAlive: true }, Date.now())
-    return [issues.map(({ type }) => type), recovered.some(({ type }) => type === 'verifier.gas_ok')]
-  }
-  assert.deepEqual(await submit(), [['verifier.gas_low'], false])
-  balance = 10n ** 18n
-  // A run beside it finishes a model after this submit looked for runs.
-  whileReading = () => updateVerifierHealth(scenario.evidenceDir, (current) => ({
-    epoch: { ...current.epoch!, unsubmittedModels: ['model-a'], unsubmittedAddedAt: { 'model-a': Date.now() } },
-  }))
-  assert.deepEqual(await submit(), [[], true])
-  assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.epoch!.unsubmittedModels, ['model-a'])
 }))
 
 test('a model a submit sent during a run is not listed as pending again when the run\'s next model ends', async () => withScenario(async (scenario) => {
@@ -2090,7 +2054,7 @@ test('a model a submit sent during a run is not listed as pending again when the
   assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.epoch!.unsubmittedModels, [audited[1]])
 }))
 
-test('a submit whose results are all held rechecks a stuck transaction before it reports it gone', async () => withScenario(async (scenario) => {
+test('a submit whose results are all held reads the balance once and rechecks a stuck transaction before it reports it gone', async () => withScenario(async (scenario) => {
   scenario.clientAvailable = true
   scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
   scenario.questionSets = new Set(['model-a'])
@@ -2099,13 +2063,15 @@ test('a submit whose results are all held rechecks a stuck transaction before it
   assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open', 'held: its window is still open')
 
   let pendingTransactions: number | null = 1
+  let balance: () => Promise<bigint> = async () => 1n
+  let balanceReads = 0
   const { loadConfig } = fakeHolder.laneFakes
   fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
   fakeHolder.laneFakes['resolveAuditorSigner'] = async () => ({ wallet: {}, address: AUDITOR, source: 'flag' })
   fakeHolder.laneFakes['createVerifierClient'] = () => ({
     provider: {
       getBlock: async () => null,
-      getBalance: async () => 10n ** 18n,
+      getBalance: async () => { balanceReads += 1; return balance() },
       getNetwork: async () => ({ chainId: 31_337n }),
       getTransactionCount: async (_address: string, block: string) => {
         if (pendingTransactions === null) throw new Error('RPC down')
@@ -2146,6 +2112,16 @@ test('a submit whose results are all held rechecks a stuck transaction before it
   assert.deepEqual(await submit(), ['stuck_tx', 2], 'unreadable')
   pendingTransactions = 0
   assert.deepEqual(await submit(), ['ok', 0])
+
+  const saved = async () => (await readVerifierHealth(scenario.evidenceDir))!.submit!.ethBalanceWei
+  assert.equal(await saved(), '1')
+  balanceReads = 0
+  balance = async () => { throw new Error('RPC down') }
+  await submit()
+  assert.deepEqual([balanceReads, await saved()], [1, '1'], 'an unread balance fails nothing and keeps the last one')
+  balance = async () => 10n ** 18n
+  await submit()
+  assert.equal(await saved(), String(10n ** 18n))
 }))
 
 test('only a run that read a deposit covering a new channel ends an earlier shortfall', async () => {
@@ -2191,10 +2167,10 @@ test('only a run that read a deposit covering a new channel ends an earlier shor
   })
 })
 
-test('a scan that finds a confirmation turn over records it as missed, and counts from the scan\'s start', async () => withScenario(async (scenario) => {
+test('a run records its confirmation scan, counting from the scan\'s start', async () => withScenario(async (scenario) => {
   scenario.assigned = true
   await updateVerifierHealth(scenario.evidenceDir, () => ({
-    epoch: { epoch: EPOCH, endsAt: scenario.window.endsAt, unsubmittedModels: [], confirmations: [{ id: 'a', endsAt: 2 }], confirmationCheckedAt: 1_000 },
+    epoch: { epoch: EPOCH, endsAt: scenario.window.endsAt, unsubmittedModels: [], confirmation: { endsAt: 2, checkedAt: 1_000, chainNow: 1 } },
   }))
   let eventsReadAt = 0
   fakeHolder.laneFakes['loadEpochAuditEvents'] = async () => {
@@ -2203,9 +2179,9 @@ test('a scan that finds a confirmation turn over records it as missed, and count
     return []
   }
   await scenario.run({ confirm: true })
-  const { confirmations, confirmationCheckedAt } = (await readVerifierHealth(scenario.evidenceDir))!.epoch!
-  assert.deepEqual(confirmations, [{ id: 'a', endsAt: 2, over: 'missed' }])
-  assert.ok(eventsReadAt > 0 && confirmationCheckedAt! < eventsReadAt, 'the countdown counts from the scan\'s start')
+  const { confirmation } = (await readVerifierHealth(scenario.evidenceDir))!.epoch!
+  assert.equal(confirmation!.endsAt, null)
+  assert.ok(eventsReadAt > 0 && confirmation!.checkedAt < eventsReadAt && confirmation!.checkedAt > 1_000)
 }))
 
 test('a run of watch --no-submit reports the previous epoch\'s unsubmitted results, once', async () => withScenario(async (scenario) => {

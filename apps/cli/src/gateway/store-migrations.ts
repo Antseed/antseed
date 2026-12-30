@@ -553,15 +553,8 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX topup_payments_pending ON topup_payments(checked_at, created_at) WHERE status = 'pending';
   `,
-  // Separate non-verifier delivery status on alert destinations so callers without verifier access
-  // never see verifier send timestamps or transport errors even after delivery history is pruned, a
-  // reminder setting for verifier alerts that workspace admins cannot change, and the id of an incident's
-  // latest alert, which finds its logged deliveries after a restart.
+  // Reminders of verifier alerts have their own setting, which workspace admins cannot change.
   `
-  ALTER TABLE alert_destinations ADD COLUMN non_verifier_last_sent_at INTEGER;
-  ALTER TABLE alert_destinations ADD COLUMN non_verifier_last_error TEXT;
-  UPDATE alert_destinations SET non_verifier_last_sent_at = last_sent_at, non_verifier_last_error = last_error;
   ALTER TABLE alert_settings ADD COLUMN verifier_repeat_minutes INTEGER;
-  ALTER TABLE alert_incidents ADD COLUMN last_event_id TEXT;
   `,
 ]

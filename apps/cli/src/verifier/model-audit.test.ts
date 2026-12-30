@@ -974,7 +974,7 @@ test('a close call asked on a set a submit has since published is submitted UNDE
     const held = await prepare(confirmation)
     assert.deepEqual(held.audits, [])
     assert.match(held.excluded[0]!.reason, /^a confirmation whose extra questions were published before they could be asked: the seller is audited again/)
-    assert.deepEqual(held.heldBack, [{ model: 'model-a', reason: 'confirmation-reaudit', detail: 'model-a 3: confirmation audited again on new questions' }])
+    assert.deepEqual(held.heldBack, [{ model: 'model-a', detail: 'model-a 3: confirmation audited again on new questions' }])
     // Its last attempt, as the merged epoch hands it on once the attempts are used up, is submitted UNDETERMINED.
     const summaryPath = confirmation.models[0]!.summaryPath
     const summary = JSON.parse(await readFile(summaryPath, 'utf8')) as { results: Array<Record<string, unknown>> }

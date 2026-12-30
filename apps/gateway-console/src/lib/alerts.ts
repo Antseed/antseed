@@ -116,20 +116,6 @@ export function destinationLocked(destination: Pick<AlertDestination, 'events'>,
   return !canManageVerifier && destination.events.includes('verifier')
 }
 
-/**
- * The destination an open dialog is about, while it may still be changed; null once it is gone or locked. `opened` is as
- * the dialog found it: access and its alerts can change under an open dialog, so both are read from the `current` list.
- */
-export function openDestination<T extends Pick<AlertDestination, 'id' | 'events'>>(opened: T | null, current: readonly T[], canManageVerifier: boolean): T | null {
-  const row = opened && current.find(({ id }) => id === opened.id)
-  return row && !destinationLocked(row, canManageVerifier) ? opened : null
-}
-
-/** The draft without the verifier's alerts for a caller who may not manage them (any more); the same object otherwise. */
-export function permittedDraft(draft: DestinationDraft, canManageVerifier: boolean): DestinationDraft {
-  return destinationLocked(draft, canManageVerifier) ? { ...draft, events: draft.events.filter((group) => group !== 'verifier') } : draft
-}
-
 /** What a new destination sends; the bot token only for Telegram. */
 export function newDestinationInput(draft: DestinationDraft): AlertDestinationInput {
   return {

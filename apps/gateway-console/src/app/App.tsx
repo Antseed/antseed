@@ -5,13 +5,12 @@ import { api, isApiError } from '../api'
 import type { Me } from '../api/types'
 import { Shell } from '../components/Shell'
 import { SellerShell } from '../components/SellerShell'
-import { EmptyState, ErrorAlert, LoadingRows } from '../components/ui'
+import { ErrorAlert, LoadingRows } from '../components/ui'
 import { canOpen, isSellerPage, movedPagePath, viewerFor, type PageId, NAV_ITEMS } from '../lib/nav'
 import { useBranding, useMe } from '../lib/queries'
-import { loginPath, rememberedReturnPath, rememberReturnPath } from '../lib/return-path'
-import { navigate, parseLocation, pathWithoutParam, useLocation } from '../lib/router'
+import { navigate, parseLocation, useLocation } from '../lib/router'
 import { EnrollPage, LoginPage } from '../pages/Auth'
-import { ConsoleContext, linkedWorkspace, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
+import { ConsoleContext, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
 
 const loaders: Record<PageId, () => Promise<{ default: ComponentType }>> = {
   overview: () => import('../pages/Overview'),
@@ -82,28 +81,13 @@ function isPageId(value: string): value is PageId {
 
 function MemberConsole({ me, page }: { me: Me; page: string }) {
   const [workspaceId, setWorkspaceId] = useState<string | null>(() => pickWorkspace(me, rememberedWorkspace())?.id ?? null)
+  const workspace = pickWorkspace(me, workspaceId)
   const queryClientInstance = useQueryClient()
   const location = useLocation()
-  const link = linkedWorkspace(me, location.query)
-  const unavailable = link === 'unavailable'
-  const linked = link !== null && link !== 'unavailable' ? link.id : null
-  const workspace = pickWorkspace(me, linked ?? workspaceId)
-  // Single sign-on comes back to the start page; the link that asked for it opens from there.
-  const moved = movedPagePath(location.page, location.rest) ?? (location.page === '' ? rememberedReturnPath() : null)
+  const moved = movedPagePath(location.page, location.rest)
   useEffect(() => {
-    if (!moved) return
-    rememberReturnPath(null)
-    navigate(moved, { replace: true })
+    if (moved) navigate(moved, { replace: true })
   }, [moved])
-  // A link's workspace becomes the open one; without the parameter, the switcher works as usual again.
-  useEffect(() => {
-    if (moved || unavailable || !location.query.has('workspace')) return
-    if (linked) {
-      rememberWorkspace(linked)
-      setWorkspaceId(linked)
-    }
-    navigate(pathWithoutParam(location, 'workspace'), { replace: true })
-  }, [moved, unavailable, linked, location])
 
   const value = useMemo<ConsoleContextValue | null>(() => {
     if (!workspace) return null
@@ -124,14 +108,6 @@ function MemberConsole({ me, page }: { me: Me; page: string }) {
   if (moved) return <div className="gc-centered"><LoadingRows rows={3} /></div>
   if (!value) {
     return <div className="gc-centered"><Alert tone="warning" title="No workspace">You are not a member of any workspace yet. Ask an admin to add you.</Alert></div>
-  }
-  if (unavailable) {
-    return (
-      <div className="gc-centered">
-        <EmptyState title="Workspace not available" body="This link is for a workspace that no longer exists or that you cannot open. An admin can add you to it."
-          action={<Button onClick={() => navigate(pathWithoutParam(location, 'workspace'), { replace: true })}>Open {value.workspace.name}</Button>} />
-      </div>
-    )
   }
   const pageId: PageId = isPageId(page) ? page : 'overview'
   const allowed = canOpen(pageId, value.viewer)
@@ -181,15 +157,14 @@ const sellerLinkToken = ((): string | null => {
 })()
 
 function SessionGate({ page }: { page: string }) {
-  const login = loginPath(useLocation())
   const sellerSession = useQuery({ queryKey: ['seller-session'], queryFn: () => api.auth.sellerSession(sellerLinkToken!).then(() => true), enabled: sellerLinkToken !== null, retry: false, staleTime: Infinity, gcTime: Infinity })
   const me = useMe(sellerLinkToken === null || !sellerSession.isPending)
   // The seller dashboard has no sign-in page: its session comes from the link the CLI printed.
   const sellerLink = isApiError(me.error, 'seller_link_required')
   const unauthorized = isApiError(me.error) && me.error.status === 401 && !sellerLink
   useEffect(() => {
-    if (unauthorized) navigate(login, { replace: true })
-  }, [unauthorized, login])
+    if (unauthorized) navigate('login', { replace: true })
+  }, [unauthorized])
 
   if ((sellerLinkToken !== null && sellerSession.isPending) || me.isLoading || unauthorized) return <div className="gc-centered"><LoadingRows rows={3} /></div>
   if (sellerLink) {
@@ -199,7 +174,7 @@ function SessionGate({ page }: { page: string }) {
     return (
       <div className="gc-centered gc-stack">
         <ErrorAlert error={me.error} title="Could not open the console" onRetry={() => void me.refetch()} />
-        <Button variant="ghost" onClick={() => navigate(login)}>Go to sign in</Button>
+        <Button variant="ghost" onClick={() => navigate('login')}>Go to sign in</Button>
       </div>
     )
   }

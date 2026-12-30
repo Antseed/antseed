@@ -3,7 +3,7 @@ export class ChainUnreadableError extends Error {
   readonly code = 'RPC_UNAVAILABLE'
 }
 
-/** The reference endpoint answered from another provider than the pinned ones. The message names it, so it stays in local logs (`healthMessage`). */
+/** The reference endpoint answered from another provider than the pinned ones. The message names it, so it stays in local logs (`healthReason`). */
 export class PinnedProviderMismatchError extends Error {
   constructor(model: string, provider: string, pinned: readonly string[]) {
     super(`reference endpoint served ${model} from provider ${provider}, outside the pinned providers ${pinned.join(', ')}`)

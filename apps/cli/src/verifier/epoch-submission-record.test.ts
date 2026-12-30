@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { epochSubmissionRunId } from './epoch-plan.js'
 import {
-  markUnsentReported, recordSubmitOutcome, recordSubmittedRuns, unsentEpochRuns, unsentEpochRunsMessage, unsentEpochRunsSummary, type UnsentItem,
+  markUnsentReported, recordSubmitOutcome, recordSubmittedRuns, unsentEpochRuns, unsentEpochRunsMessage, unsentEpochRunsSummary,
 } from './epoch-submission-record.js'
 import { modelAuditLedgerPath } from './model-audit.js'
 
@@ -77,11 +77,11 @@ test('a data dir from before the record counts as submitted when the merged subm
 test('what the last submit left unsent is named, and held-back results do not count as submitted', () => withEvidenceDir(async (dir) => {
   await writeRun(dir, '7', A, '2026-11-01T10:00:00.000Z')
   // A submit with nothing to send while the window is still open: the run is not covered.
-  await recordSubmitOutcome(dir, '7', [A], [{ model: 'claude-opus-5.5', reason: 'window-open', detail: 'claude-opus-5.5 12: its audit window is still open' }], new Date('2026-11-01T11:00:00.000Z'))
+  await recordSubmitOutcome(dir, '7', [A], [{ model: 'claude-opus-5.5', detail: 'claude-opus-5.5 12: its audit window is still open' }], new Date('2026-11-01T11:00:00.000Z'))
   const held = await unsentEpochRuns(dir, '7')
   assert.deepEqual(held?.runIds, [A])
   assert.deepEqual(held?.outstanding, {
-    at: '2026-11-01T11:00:00.000Z', items: ['claude-opus-5.5 12: its audit window is still open'], causes: [{ model: 'claude-opus-5.5', reason: 'window-open' }],
+    at: '2026-11-01T11:00:00.000Z', items: ['claude-opus-5.5 12: its audit window is still open'], models: ['claude-opus-5.5'],
   })
   assert.match(unsentEpochRunsMessage(held!), /Its last submit \(2026-11-01T11:00:00.000Z\) did not send: claude-opus-5.5 12: its audit window is still open\./)
 
@@ -91,21 +91,16 @@ test('what the last submit left unsent is named, and held-back results do not co
 
   // A later run whose model fails to send names the model, and the earlier run stays covered.
   await writeRun(dir, '7', B, '2026-11-01T20:00:00.000Z')
-  await recordSubmitOutcome(dir, '7', [A, B], [{ model: 'gemini-4-argon', reason: 'failed', detail: 'gemini-4-argon: failed (execution reverted)' }])
+  await recordSubmitOutcome(dir, '7', [A, B], [{ model: 'gemini-4-argon', detail: 'gemini-4-argon: failed (execution reverted)' }])
   const failed = await unsentEpochRuns(dir, '7')
   assert.deepEqual(failed?.runIds, [B])
   assert.deepEqual(failed?.outstanding?.items, ['gemini-4-argon: failed (execution reverted)'])
 }))
 
-test('the summary for an alert counts models and reasons, and quotes none of the record\'s own text', () => {
-  const unsent = (outstanding: Parameters<typeof unsentEpochRunsSummary>[0]['outstanding']) => unsentEpochRunsSummary({ epoch: '7', runIds: [A, B], lastCompletedAt: null, outstanding })
-  const cause = (model: string, reason: string) => ({ model, reason }) as Pick<UnsentItem, 'model' | 'reason'>
+test('the summary for an alert names models and counts, and quotes none of the record\'s own text', () => {
+  const summary = (outstanding: Parameters<typeof unsentEpochRunsSummary>[0]['outstanding']) => unsentEpochRunsSummary({ epoch: '7', runIds: [A, B], lastCompletedAt: null, outstanding })
   const items = ['model-a SELLER: x', 'model-a SELLER: x', 'model-b SELLER: x']
-  assert.equal(unsent(null), '2 run(s) were never submitted in full')
-  assert.equal(unsent({ at: '', items }), '3 item(s) of its last submit were not sent', 'a record of an earlier CLI')
-  assert.equal(
-    unsent({ at: '', items, causes: [cause('model-a', 'window-open'), cause('model-a', 'window-open'), cause('model-b', 'failed'), cause('model-c', 'failed')] }),
-    'model-a: held while its audit window was open (2); model-b: failed to send; and 1 more',
-  )
-  assert.equal(unsent({ at: '', items, causes: [cause('model-a', 'SELLER')] }), 'model-a: not sent', 'a reason only a newer CLI knows')
+  assert.equal(summary(null), '2 run(s) were never submitted in full')
+  assert.equal(summary({ at: '', items, models: ['model-a', 'model-b'] }), '3 item(s) of model-a, model-b not sent')
+  assert.equal(summary({ at: '', items }), '3 item(s) not sent', 'a record of an earlier CLI')
 })

@@ -28,18 +28,13 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
   /** What the caller may do with verifier alerts, checked on every request. */
   const destinationAccess = (request: ConsoleRequest, ws: WorkspaceRecord) => ({ allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) })
 
-  /** The same for a read. `?verifier=omit` leaves verifier data out whatever the role: a console that asks as a workspace admin caches the answer as one. */
-  const readAccess = (request: ConsoleRequest, ws: WorkspaceRecord) => (
-    request.query.get('verifier') === 'omit' ? { allowVerifier: false } : destinationAccess(request, ws)
-  )
-
   router.add('GET', '/workspaces/:id/alerts', async (request): Promise<AlertsConfig> => {
     const ws = workspace(request)
-    const { allowVerifier } = readAccess(request, ws)
+    const { allowVerifier } = destinationAccess(request, ws)
     const verifier = allowVerifier ? (await deps.alerts?.verifier?.() ?? null) : null
     return {
       settings: alertSettingsView(store.getAlertSettings(ws.id), { allowVerifier }),
-      destinations: store.listAlertDestinations(ws.id).map((record) => alertDestinationView(record, { includeVerifierStatus: allowVerifier })),
+      destinations: store.listAlertDestinations(ws.id).map((record) => alertDestinationView(record, { allowVerifier })),
       emailAvailable: deps.alerts ? deps.alerts.emailConfigured() : emailConfigured(process.env),
       canManageVerifier: allowVerifier,
       verifierAvailable: allowVerifier && verifier !== null,
@@ -98,7 +93,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
 
   router.add('GET', '/workspaces/:id/alerts/deliveries', async (request): Promise<AlertDelivery[]> => {
     const ws = workspace(request)
-    const { allowVerifier } = readAccess(request, ws)
+    const { allowVerifier } = destinationAccess(request, ws)
     return store.listAlertDeliveries(ws.id, { includeVerifier: allowVerifier }).map(alertDeliveryView)
   })
 }

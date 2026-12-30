@@ -24,16 +24,11 @@ export interface TestPublicationConfig {
 export function testPublicationFor(config: TestPublicationConfig | undefined, rpcUrl: string | undefined): TestPublicationConfig | null {
   if (!config) return null
   if (!isLocalUrl(rpcUrl)) {
-    throw new Error('verifier.testPublication is for a dry run on a local fork only: '
-      + `${localRpcRequired(rpcUrl)}. Remove it to publish to IPFS.`)
+    throw new Error('verifier.testPublication is for a dry run on a local fork only: the chain RPC must be on this machine '
+      + `(127.0.0.1 or localhost), not ${rpcUrl ? new URL(rpcUrl).host : 'the default Base RPC'}. Remove it to publish to IPFS.`)
   }
   if (!isLocalUrl(config.gatewayUrl)) throw new Error('verifier.testPublication.gatewayUrl must be on this machine (127.0.0.1 or localhost)')
   return config
-}
-
-/** Why a dry run on a local fork is refused, for the operator. Alerts leave the RPC's host out (`healthMessage`). */
-export function localRpcRequired(rpcUrl: string | undefined): string {
-  return `the chain RPC must be on this machine (127.0.0.1 or localhost), not ${rpcUrl ? new URL(rpcUrl).host : 'the default Base RPC'}`
 }
 
 /** Whether a URL is on this machine: 127.0.0.1, localhost or [::1]. */

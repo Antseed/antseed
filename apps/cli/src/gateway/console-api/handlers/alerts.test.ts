@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { MAX_ALERT_DESTINATIONS } from '../../services/alerts.js'
-import { ALERT_DELIVERIES_KEPT, type AlertDestinationRecord } from '../../store.js'
+import type { AlertDestinationRecord } from '../../store.js'
 import { FakeConsoleAuth, addActiveMember, call, memberPrincipal, startConsole, tempDataDir, testDeps } from '../test-support.js'
 import type { AlertDelivery, AlertDestination, AlertDestinationCreated, AlertsConfig, AlertSettings, VerifierAlertSummary } from '../types.js'
 import { registerAlertRoutes } from './alerts.js'
@@ -198,64 +198,39 @@ test('host verifier alerts and status are restricted to org admins in the defaul
     assert.equal((await call(server.port, 'POST', `${base}/destinations/${destId}/test`, { who: 'wsAdmin' })).status, 403)
     assert.equal((await call(server.port, 'DELETE', `${base}/destinations/${destId}`, { who: 'wsAdmin' })).status, 403)
 
-    // Delivery log hides verifier.* entries from delegated admins BEFORE applying the 100-row limit,
-    // and destination lastSentAt/lastError only reflect non-verifier outcomes for callers without verifier access.
+    // The log leaves out verifier.* entries before its 100-row limit, and the status of a destination that gets them is theirs.
     store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: 'evt_b', eventType: 'balance.low', summary: 'balance low retained', ok: true, error: null })
-    store.markAlertDestination(destId, { ok: true, error: null })
-    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: verifierOnlyId, eventId: 'evt_vo_1', eventType: 'verifier.stopped', summary: 'stopped', ok: true, error: null })
-    store.markAlertDestination(verifierOnlyId, { ok: true, error: null, verifier: true })
-    store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: verifierOnlyId, eventId: 'evt_vo_2', eventType: 'verifier.stopped', summary: 'stopped', ok: false, error: 'HTTP 502 verifier' })
-    store.markAlertDestination(verifierOnlyId, { ok: false, error: 'HTTP 502 verifier', verifier: true })
     for (let i = 0; i < 105; i += 1) {
       store.recordAlertDelivery({ workspaceId: defaultWorkspaceId, destinationId: destId, eventId: `evt_v_${i}`, eventType: 'verifier.gas_low', summary: 'gas low', ok: false, error: 'HTTP 500 verifier' })
     }
-    store.markAlertDestination(destId, { ok: false, error: 'HTTP 500 verifier', verifier: true })
-
-    const ownerConfig = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
-    const adminConfig = (await call(server.port, 'GET', base, { who: 'wsAdmin' })).body as AlertsConfig
-    assert.equal(ownerConfig.canManageVerifier, true)
-    assert.equal(adminConfig.canManageVerifier, false)
-    assert.equal(ownerConfig.destinations.find((d) => d.id === verifierOnlyId)!.lastError, 'HTTP 502 verifier')
-    assert.notEqual(ownerConfig.destinations.find((d) => d.id === verifierOnlyId)!.lastSentAt, null)
-    assert.equal(ownerConfig.destinations.find((d) => d.id === destId)!.lastError, 'HTTP 500 verifier')
-
-    const adminVerifierOnly = adminConfig.destinations.find((d) => d.id === verifierOnlyId)!
-    assert.deepEqual([adminVerifierOnly.lastSentAt, adminVerifierOnly.lastError], [null, null], 'verifier-only destination leaks no send time or error')
-    const adminMixed = adminConfig.destinations.find((d) => d.id === destId)!
-    assert.notEqual(adminMixed.lastSentAt, null, 'ordinary balance delivery timestamp stays visible on mixed destination')
-    assert.equal(adminMixed.lastError, null, 'later verifier transport error is hidden on mixed destination')
-
+    for (const id of [destId, verifierOnlyId]) {
+      store.markAlertDestination(id, { ok: true, error: null })
+      store.markAlertDestination(id, { ok: false, error: 'HTTP 500 verifier' })
+    }
+    const status = async (who: string, id: string) => {
+      const config = (await call(server.port, 'GET', base, { who })).body as AlertsConfig
+      const { lastSentAt, lastError } = config.destinations.find((d) => d.id === id)!
+      return [config.canManageVerifier, lastSentAt !== null, lastError]
+    }
+    for (const id of [destId, verifierOnlyId]) {
+      assert.deepEqual(await status('owner', id), [true, true, 'HTTP 500 verifier'])
+      assert.deepEqual(await status('wsAdmin', id), [false, false, null])
+    }
     const ownerLog = (await call(server.port, 'GET', `${base}/deliveries`, { who: 'owner' })).body as AlertDelivery[]
     const adminLog = (await call(server.port, 'GET', `${base}/deliveries`, { who: 'wsAdmin' })).body as AlertDelivery[]
     assert.equal(ownerLog.length, 100)
     assert.ok(ownerLog.every((entry) => entry.eventType === 'verifier.gas_low'))
+    assert.equal(adminLog[0]?.summary, 'balance low retained')
     assert.ok(!adminLog.some((entry) => entry.eventType.startsWith('verifier.')))
-    assert.ok(adminLog.some((entry) => entry.summary === 'balance low retained' && entry.eventType === 'balance.low'))
 
-    // Even after verifier is removed from a destination AND delivery history rolls past the 500-row retention cap,
-    // former verifier timestamps and errors stay private to org admins and never reappear to delegated admins.
-    assert.equal(
-      (await call(server.port, 'PATCH', `${base}/destinations/${verifierOnlyId}`, { who: 'owner', body: { events: ['balance'] } })).status,
-      200,
-    )
+    // A destination that no longer gets them starts over, so the old status shows to nobody.
+    assert.equal((await call(server.port, 'PATCH', `${base}/destinations/${verifierOnlyId}`, { who: 'owner', body: { events: ['balance'] } })).status, 200)
+    for (const who of ['owner', 'wsAdmin']) assert.deepEqual((await status(who, verifierOnlyId)).slice(1), [false, null])
     const regular = await call(server.port, 'POST', `${base}/destinations`, {
       who: 'wsAdmin', body: { kind: 'email', label: 'Billing', target: 'billing@example.com', events: ['balance'] },
     })
     assert.equal(regular.status, 201)
     const regularId = (regular.body as AlertDestinationCreated).destination.id
-    for (let i = 0; i < ALERT_DELIVERIES_KEPT + 10; i += 1) {
-      store.recordAlertDelivery({
-        workspaceId: defaultWorkspaceId, destinationId: regularId, eventId: `evt_prune_${i}`, eventType: 'balance.low', summary: 'pruning filler', ok: true, error: null,
-      })
-    }
-    const adminAfterPrune = (await call(server.port, 'GET', base, { who: 'wsAdmin' })).body as AlertsConfig
-    const formerVerifier = adminAfterPrune.destinations.find((d) => d.id === verifierOnlyId)!
-    assert.deepEqual([formerVerifier.lastSentAt, formerVerifier.lastError], [null, null], 'pruned verifier delivery never leaks after events change')
-    const mixedAfterPrune = adminAfterPrune.destinations.find((d) => d.id === destId)!
-    assert.notEqual(mixedAfterPrune.lastSentAt, null, 'non-verifier timestamp survives delivery-history pruning')
-    assert.equal(mixedAfterPrune.lastError, null, 'verifier error stays hidden after delivery-history pruning')
-    const ownerAfterPrune = (await call(server.port, 'GET', base, { who: 'owner' })).body as AlertsConfig
-    assert.equal(ownerAfterPrune.destinations.find((d) => d.id === verifierOnlyId)!.lastError, 'HTTP 502 verifier')
 
     // Delegated admin can still manage regular non-verifier destinations (and cannot add verifier).
     const patchedFormer = await call(server.port, 'PATCH', `${base}/destinations/${verifierOnlyId}`, { who: 'wsAdmin', body: { label: 'Reassigned' } })
@@ -297,32 +272,6 @@ test('a workspace has at most twenty alert destinations', async () => {
   assert.equal(store.countAlertDestinations(workspaceId), MAX_ALERT_DESTINATIONS)
 })
 
-test('a console that asks as a workspace admin gets no verifier data, whatever role the caller has by then', async () => {
-  const ws = store.defaultWorkspace()
-  const member = addActiveMember(store, 'Riley', { orgRole: 'member', workspaces: [{ workspaceId: ws.id, role: 'admin' }] })
-  const savedVerifier = verifier
-  verifier = { running: true, lastTickAt: 1_000, epoch: '9', issues: [] }
-  try {
-    store.recordAlertDelivery({ workspaceId: ws.id, destinationId: 'gone', eventId: 'evt_role', eventType: 'verifier.stopped', summary: 'stopped', ok: true, error: null })
-    const read = async (query: string) => {
-      const config = (await call(server.port, 'GET', `${base}${query}`, { who: 'riley' })).body as AlertsConfig
-      const log = (await call(server.port, 'GET', `${base}/deliveries${query}`, { who: 'riley' })).body as AlertDelivery[]
-      return [config.canManageVerifier, config.verifier?.epoch ?? null, log.some((entry) => entry.eventType.startsWith('verifier.'))]
-    }
-    const hidden = [false, null, false]
-    auth.as('riley', memberPrincipal(store, member.id))
-    assert.deepEqual([await read(''), await read('?verifier=omit')], [hidden, hidden])
-    store.updateMember(member.id, { orgRole: 'admin' })
-    auth.as('riley', memberPrincipal(store, member.id))
-    assert.deepEqual([await read(''), await read('?verifier=omit')], [[true, '9', true], hidden], 'promoted: only an explicit read as one shows it')
-    store.updateMember(member.id, { orgRole: 'member' })
-    auth.as('riley', memberPrincipal(store, member.id))
-    assert.deepEqual(await read(''), hidden, 'a full read still needs the role')
-  } finally {
-    verifier = savedVerifier
-  }
-})
-
 test('only an organization admin in the default workspace sees and changes verifier reminders, and an ordinary save keeps them', async () => {
   const ws = store.defaultWorkspace()
   const other = store.createWorkspace({ name: 'Reminders', buyerIdentity: 'reminders' })
@@ -341,7 +290,6 @@ test('only an organization admin in the default workspace sees and changes verif
   }
   assert.deepEqual(saved(), [null, 1440], 'a refused save changes nothing')
   assert.equal('verifierRepeatMinutes' in ((await call(server.port, 'GET', base, { who: 'morgan' })).body as AlertsConfig).settings, false)
-  assert.equal('verifierRepeatMinutes' in ((await call(server.port, 'GET', `${base}?verifier=omit`, { who: 'owner' })).body as AlertsConfig).settings, false)
   assert.equal((await save('owner', { verifierRepeatMinutes: 60 }, `/console/api/workspaces/${other.id}/alerts`)).status, 403)
   assert.equal((await save('owner', { verifierRepeatMinutes: 1 })).status, 400)
   assert.equal((await save('owner', { verifierRepeatMinutes: null })).status, 200)

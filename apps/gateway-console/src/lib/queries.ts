@@ -1,7 +1,6 @@
-import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type ApiClient, type UsageFilter } from '../api'
-import type { AlertsConfig, Workspace } from '../api/types'
-import { isTerminalAlertsError } from './api-errors'
+import type { Workspace } from '../api/types'
 import { isDepositPending } from './channels'
 
 /**
@@ -205,60 +204,19 @@ export function useStatus() {
   return useQuery({ queryKey: qk.status, queryFn: api.settings.status, refetchInterval: 30_000 })
 }
 
-export const ALERTS_VERIFIER_POLL_MS = 60_000
-export const ALERTS_VERIFIER_REDISCOVER_MS = 5 * 60_000
-
-/**
- * Poll every minute while a verifier is present, slower when a current gateway explicitly reports none
- * or when the initial request fails with a transient error (so a verifier started later or a gateway
- * recovering from an outage still appears), and stop on older gateways that omit `verifierAvailable`,
- * for a viewer who may not see the verifier, or after auth/permission/not-found errors.
- */
-export function alertsRefetchInterval(
-  data: Pick<AlertsConfig, 'canManageVerifier' | 'verifierAvailable'> | undefined,
-  error?: unknown,
-): number | false {
-  if (isTerminalAlertsError(error) || data?.canManageVerifier === false) return false
-  if (data?.verifierAvailable === true) return ALERTS_VERIFIER_POLL_MS
-  if (data?.verifierAvailable === false) return ALERTS_VERIFIER_REDISCOVER_MS
-  if (data === undefined && error) return ALERTS_VERIFIER_REDISCOVER_MS
-  return false
-}
-
-export function alertsConfigQueryOptions(
-  workspaceId: string,
-  includeVerifier = false,
-  enabled = true,
-  fetchAlerts: (id: string, includeVerifier: boolean) => Promise<AlertsConfig> = api.alerts.get,
-) {
-  return queryOptions({
-    queryKey: qk.alerts(workspaceId, includeVerifier),
-    queryFn: () => fetchAlerts(workspaceId, includeVerifier),
-    enabled,
-    refetchInterval: (query) => alertsRefetchInterval(query.state.data, query.state.error),
-  })
-}
-
-export function alertDeliveriesQueryOptions(
-  workspaceId: string,
-  includeVerifier = false,
-  fetchDeliveries: (id: string, includeVerifier: boolean) => ReturnType<typeof api.alerts.deliveries> = api.alerts.deliveries,
-) {
-  return queryOptions({
-    queryKey: qk.alertDeliveries(workspaceId, includeVerifier),
-    queryFn: () => fetchDeliveries(workspaceId, includeVerifier),
-    refetchInterval: 30_000,
-  })
-}
-
-/** A workspace's alert setup (workspace admins); polls every minute with a verifier, slower without one on current gateways. */
+/** A workspace's alert setup (workspace admins), read again every minute where a verifier runs. */
 export function useAlertsConfig(workspaceId: string, includeVerifier = false, enabled = true) {
-  return useQuery(alertsConfigQueryOptions(workspaceId, includeVerifier, enabled))
+  return useQuery({
+    queryKey: qk.alerts(workspaceId, includeVerifier),
+    queryFn: () => api.alerts.get(workspaceId),
+    enabled,
+    refetchInterval: (query) => (query.state.data?.verifierAvailable ? 60_000 : false),
+  })
 }
 
-/** A workspace's recent alert deliveries, scoped to the viewer's current verifier access. */
+/** A workspace's recent alert deliveries, kept apart by whether the viewer may see the verifier's. */
 export function useAlertDeliveries(workspaceId: string, includeVerifier = false) {
-  return useQuery(alertDeliveriesQueryOptions(workspaceId, includeVerifier))
+  return useQuery({ queryKey: qk.alertDeliveries(workspaceId, includeVerifier), queryFn: () => api.alerts.deliveries(workspaceId), refetchInterval: 30_000 })
 }
 
 /** Antseed updates (org admins): polls fast while an update runs, so the console notices the restart. */

@@ -66,7 +66,7 @@ test('eighteen processes opening a v2 database at once migrate it exactly once',
     const store = new GatewayStore(dir)
     try {
       assert.equal(store.database.pragma('user_version', { simple: true }), MIGRATIONS.length)
-      assert.equal(MIGRATIONS.length, 24, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup, member join times, joins of enabled members, x402 top-ups handed to relayers and non-verifier destination status are twenty-two migrations on top of the two that shipped')
+      assert.equal(MIGRATIONS.length, 24, 'the console schema, chat history, free-seller requests, deposits, pinned-model splitting, response speed, video jobs, video commitments, routed requests, favorite models, route selections, transfer deposits, purchase statements, billing notes, video prices, the hourly usage rollup, alerts, the monthly statement rollup, member join times, joins of enabled members, x402 top-ups handed to relayers and verifier reminders are twenty-two migrations on top of the two that shipped')
       assert.equal(store.spendByPeriod({ keyId: 'key_team' }).total, 250_000, 'rollups were backfilled once')
       assert.deepEqual(store.listWorkspaces().map((ws) => ws.buyerIdentity), ['default', 'team-a'])
       assert.equal((store.database.prepare('SELECT COUNT(*) AS n FROM auth_schema_version').get() as { n: number }).n, 1)
@@ -524,33 +524,20 @@ test('reading one request never scans the whole ledger, with or without statisti
   }
 })
 
-for (const from of [20, 21, 22, 23]) test(`migration v24 from v${from} copies each destination's last delivery, and a verifier delivery after it stays separate`, () => {
+test('migration v24 adds the verifier\'s reminders, off, beside the workspace\'s', () => {
   const { dir, cleanup } = tempDir()
   try {
     mkdirSync(join(dir, 'gateway'), { recursive: true })
     const db = new Database(join(dir, 'gateway', 'gateway.db'))
-    for (const sql of MIGRATIONS.slice(0, from)) db.exec(sql)
-    db.pragma(`user_version = ${from}`)
-    db.prepare("INSERT INTO members (id, label, email, org_role, status, created_at) VALUES ('mem_owner', 'Owner', NULL, 'owner', 'active', 1)").run()
-    if (from >= 21) db.prepare('UPDATE members SET joined_at = 7').run()
-    db.prepare(`INSERT OR IGNORE INTO workspaces (id, name, buyer_identity, is_default, created_at)
-      VALUES ('ws_default', 'Default', 'default', 1, 1)`).run()
-    db.prepare(`INSERT INTO alert_destinations
-      (id, workspace_id, kind, label, target, secret, events, enabled, created_at, last_sent_at, last_error)
-      VALUES ('dest_plain', 'ws_default', 'webhook', 'Plain', 'https://hooks.example.test', NULL, '["balance"]', 1, 1, 100, 'HTTP 500 balance')`).run()
+    for (const sql of MIGRATIONS.slice(0, 23)) db.exec(sql)
+    db.pragma('user_version = 23')
+    db.prepare(`INSERT OR IGNORE INTO workspaces (id, name, buyer_identity, is_default, created_at) VALUES ('ws_default', 'Default', 'default', 1, 1)`).run()
     db.prepare("INSERT INTO alert_settings (workspace_id, repeat_minutes, updated_at) VALUES ('ws_default', 60, 1)").run()
     db.close()
-
     const store = new GatewayStore(dir)
     try {
-      assert.equal(store.database.pragma('user_version', { simple: true }), 24)
-      assert.equal(store.getMember('mem_owner')!.joinedAt, from >= 21 ? 7 : 1, 'the join times of v21 are filled in once')
       const { repeatMinutes, verifierRepeatMinutes } = store.getAlertSettings('ws_default')
       assert.deepEqual([repeatMinutes, verifierRepeatMinutes], [60, null])
-      store.markAlertDestination('dest_plain', { ok: false, error: 'HTTP 502 verifier', verifier: true })
-      const plain = store.getAlertDestination('dest_plain')!
-      assert.deepEqual([plain.lastSentAt, plain.lastError], [100, 'HTTP 502 verifier'])
-      assert.deepEqual([plain.nonVerifierLastSentAt, plain.nonVerifierLastError], [100, 'HTTP 500 balance'])
     } finally {
       store.close()
     }

@@ -8,7 +8,7 @@ import { Icon } from '../components/icons'
 import { Badge, CodeBlock, ConfirmDialog, EmptyState, ErrorAlert, Mono, PageHeader, Panel, QueryView, SecretReveal, Segmented, SelectField, Switch } from '../components/ui'
 import {
   ALERT_GROUPS, alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationLocked, destinationReady, EMPTY_DESTINATION, KIND_LABELS,
-  newDestinationInput, openDestination, permittedDraft, REPEAT_OPTIONS, TARGET_FIELD, verifierStatusText, WEBHOOK_VERIFY_SNIPPET, type AlertSettingsDraft, type DestinationDraft,
+  newDestinationInput, REPEAT_OPTIONS, TARGET_FIELD, verifierStatusText, WEBHOOK_VERIFY_SNIPPET, type AlertSettingsDraft, type DestinationDraft,
 } from '../lib/alerts'
 import { isTerminalAlertsError } from '../lib/api-errors'
 import { formatDateTime, formatRelative } from '../lib/format'
@@ -89,21 +89,17 @@ function Thresholds({ workspaceId, settings, verifierAvailable }: { workspaceId:
   )
 }
 
-function DestinationDialog({ workspaceId, emailAvailable, canManageVerifier, verifierAvailable, editing, onClose, onSecret }: {
+function DestinationDialog({ workspaceId, emailAvailable, verifierAvailable, editing, onClose, onSecret }: {
   workspaceId: string
   emailAvailable: boolean
-  canManageVerifier: boolean
   verifierAvailable: boolean
   editing: AlertDestination | null
   onClose: () => void
   onSecret: (secret: string) => void
 }) {
-  const [typed, setDraft] = useState<DestinationDraft>(() => (editing
+  const [draft, setDraft] = useState<DestinationDraft>(() => (editing
     ? { kind: editing.kind, label: editing.label, target: editing.kind === 'webhook' ? '' : editing.target, botToken: '', events: editing.events }
     : EMPTY_DESTINATION))
-  const draft = permittedDraft(typed, canManageVerifier)
-  // Dropped for good: access that comes back does not choose the verifier's alerts again.
-  useEffect(() => { if (draft !== typed) setDraft(draft) }, [draft, typed])
   const field = TARGET_FIELD[draft.kind]
   const save = useConsoleMutation({
     mutationFn: async () => {
@@ -177,18 +173,6 @@ function Destinations({ workspaceId, config, canManageVerifier }: { workspaceId:
   const [secret, setSecret] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<AlertDestination | null>(null)
   const [rotating, setRotating] = useState<AlertDestination | null>(null)
-  // What is open is checked against the latest list and access: a dialog that may no longer be used closes.
-  const editing = openDestination(dialog?.editing ?? null, config.destinations, canManageVerifier)
-  const rotatingNow = openDestination(rotating, config.destinations, canManageVerifier)
-  const deletingNow = openDestination(deleting, config.destinations, canManageVerifier)
-  const shut = dialog?.editing && !editing ? dialog.editing : rotating && !rotatingNow ? rotating : deleting && !deletingNow ? deleting : null
-  useEffect(() => {
-    if (!shut) return
-    setDialog(null)
-    setRotating(null)
-    setDeleting(null)
-    toast(`${shut.label} was removed or can no longer be changed by you`)
-  }, [shut, toast])
   const invalidate = [qk.alertsScope(workspaceId)]
   const onWriteError = (error: Error) => {
     toast(errorMessage(error), 'danger')
@@ -237,9 +221,9 @@ function Destinations({ workspaceId, config, canManageVerifier }: { workspaceId:
           { key: 'events', header: 'Alerts', render: (row) => ALERT_GROUPS.filter((group) => row.events.includes(group.id)).map((group) => group.label).join(', ') },
           { key: 'status', header: 'Last delivery', render: lastDelivery },
         ]} />
-      {dialog && (editing || !dialog.editing) && (
-        <DestinationDialog workspaceId={workspaceId} emailAvailable={config.emailAvailable} canManageVerifier={canManageVerifier}
-          verifierAvailable={canManageVerifier && config.verifierAvailable === true} editing={editing}
+      {dialog && (
+        <DestinationDialog workspaceId={workspaceId} emailAvailable={config.emailAvailable}
+          verifierAvailable={canManageVerifier && config.verifierAvailable === true} editing={dialog.editing}
           onClose={() => setDialog(null)} onSecret={setSecret} />
       )}
       <Modal isOpen={secret !== null} onClose={() => setSecret(null)} title="Webhook signing secret">
@@ -254,12 +238,12 @@ function Destinations({ workspaceId, config, canManageVerifier }: { workspaceId:
           </div>
         )}
       </Modal>
-      <ConfirmDialog isOpen={rotatingNow !== null} busy={rotate.isPending} error={rotate.error} onClose={() => setRotating(null)}
-        onConfirm={() => rotatingNow && rotate.mutate(rotatingNow)} title="Make a new signing secret?" confirmLabel="Make new secret"
-        body={`Deliveries to ${rotatingNow?.label ?? 'this webhook'} are signed with the new secret at once; the old one stops verifying.`} />
-      <ConfirmDialog isOpen={deletingNow !== null} busy={remove.isPending} error={remove.error} onClose={() => setDeleting(null)}
-        onConfirm={() => deletingNow && remove.mutate(deletingNow)} title="Remove this destination?" confirmLabel="Remove"
-        body={`${deletingNow?.label ?? 'It'} stops getting alerts.`} />
+      <ConfirmDialog isOpen={rotating !== null} busy={rotate.isPending} error={rotate.error} onClose={() => setRotating(null)}
+        onConfirm={() => rotating && rotate.mutate(rotating)} title="Make a new signing secret?" confirmLabel="Make new secret"
+        body={`Deliveries to ${rotating?.label ?? 'this webhook'} are signed with the new secret at once; the old one stops verifying.`} />
+      <ConfirmDialog isOpen={deleting !== null} busy={remove.isPending} error={remove.error} onClose={() => setDeleting(null)}
+        onConfirm={() => deleting && remove.mutate(deleting)} title="Remove this destination?" confirmLabel="Remove"
+        body={`${deleting?.label ?? 'It'} stops getting alerts.`} />
     </Panel>
   )
 }
@@ -280,11 +264,8 @@ const EVENT_LABELS: Record<string, string> = {
   'verifier.gas_out': 'Auditor out of ETH',
   'verifier.gas_ok': 'Auditor ETH topped up',
   'verifier.run_failed': 'Verifier run failed',
-  'verifier.run_ok': 'Verifier runs recovered',
   'verifier.submit_failed': 'Verifier submit failed',
-  'verifier.submit_ok': 'Verifier submits recovered',
   'verifier.deadline_risk': 'Verifier deadline close',
-  'verifier.deadline_ok': 'Verifier deadline risk over',
   test: 'Test',
 }
 
