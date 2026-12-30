@@ -18,7 +18,7 @@ function upstream(provider: string, services: string[], extra: Partial<ProviderA
 }
 
 /** What a buyer finds of a listing that a seller without today's name rules signed in this version. */
-async function discover(version: number, providers: ProviderAnnouncement[]): Promise<{ result: LookupResult; peer: PeerInfo; lookup: PeerLookup } | null> {
+async function discover(version: number, providers: ProviderAnnouncement[]): Promise<{ result: LookupResult; peer: PeerInfo; node: AntseedNode; lookup: PeerLookup } | null> {
   const wallet = new Wallet(`0x${bytesToHex(randomBytes(32))}`);
   const unsigned: PeerMetadata = {
     peerId: toPeerId(wallet.address.slice(2).toLowerCase()),
@@ -37,8 +37,10 @@ async function discover(version: number, providers: ProviderAnnouncement[]): Pro
   });
   const [result] = await lookup.findByPeerId(signed.peerId);
   if (!result) return null;
-  const peer = (new AntseedNode({ role: 'buyer' }) as unknown as { _lookupResultToPeerInfo(found: LookupResult): PeerInfo })._lookupResultToPeerInfo(result);
-  return { result, peer, lookup };
+  const node = new AntseedNode({ role: 'buyer' });
+  Object.assign(node, { _peerLookup: lookup, _startBackgroundPeerDiscoverySweep: () => {} });
+  const peer = await node.findPeer(signed.peerId);
+  return { result, peer: peer!, node, lookup };
 }
 
 const offered = (peer: PeerInfo) => buildNetworkServiceOffers([peer]).map((offer) => `${offer.provider}/${offer.serviceId}`);
@@ -62,10 +64,15 @@ describe.each([10, 12, METADATA_VERSION])('a buyer reading a v%i listing signed 
     expect(offered(found!.peer)).toEqual(['openai/model-a', 'any/model-c']);
     // A provider left without services would read as one that serves every model.
     expect(found!.peer.providers).toEqual(['openai', 'any']);
-    // Routing also reads the listing itself.
-    expect(found!.peer.metadata!.providers.map((p) => p.services)).toEqual([['model-a'], []]);
-    expect(found!.result.metadata.providers).toHaveLength(providers.length);
-    expect(await found!.lookup.verifyMetadataSignature(found!.result.metadata)).toBe(true);
+    // Callers get the document the seller signed, and beside it the part of it a buyer can route to.
+    for (const peer of [found!.peer, ...await found!.node.discoverPeers()]) {
+      expect(await found!.lookup.verifyMetadataSignature(peer.metadata!)).toBe(true);
+      expect(peer.metadata!.providers.map((p) => p.provider)).toEqual(providers.map((p) => p.provider));
+      expect(peer.announcements!.map((p) => p.services)).toEqual([['model-a'], []]);
+      expect(offered(peer)).toEqual(['openai/model-a', 'any/model-c']);
+    }
+    expect(await found!.node.discoverPeers('model-a')).toHaveLength(1);
+    expect(await found!.node.discoverPeers('model-b ')).toEqual([]);
   });
 
   it('leaves out providers whose names differ only in letter case, since either price could apply', async () => {

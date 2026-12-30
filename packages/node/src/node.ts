@@ -191,7 +191,7 @@ function advertisedVerificationKeys(p: PeerInfo): string[] {
     const key = verificationServiceKey(service);
     if (key.length > 0) keys.add(key);
   };
-  for (const announcement of p.metadata?.providers ?? []) {
+  for (const announcement of p.announcements ?? p.metadata?.providers ?? []) {
     for (const service of announcement.services ?? []) add(service);
   }
   for (const entry of Object.values(p.providerPricing ?? {})) {
@@ -3568,10 +3568,10 @@ export class AntseedNode extends EventEmitter {
 
   private _lookupResultToPeerInfo(result: LookupResult): PeerInfo {
     const displayName = sanitizePeerDisplayName(result.metadata.displayName);
-    const metadata = { ...result.metadata, providers: routableProviders(result.metadata.providers) };
-    const providers = metadata.providers.map((p) => p.provider);
-    const firstProvider = metadata.providers[0];
-    const matrices = mergeProviderAnnouncements(metadata.providers);
+    const announcements = routableProviders(result.metadata.providers);
+    const providers = announcements.map((p) => p.provider);
+    const firstProvider = announcements[0];
+    const matrices = mergeProviderAnnouncements(announcements);
     const nonEmpty = <T extends object>(matrix: T): T | undefined => (Object.keys(matrix).length > 0 ? matrix : undefined);
     const providerPricing = nonEmpty(matrices.providerPricing);
     const providerServiceCategories = nonEmpty(matrices.providerServiceCategories);
@@ -3590,8 +3590,9 @@ export class AntseedNode extends EventEmitter {
       // desktop online badges, carry-forward windows) compare timestamps from
       // the same clock.
       lastSeen: result.metadata.resolvedAtMs ?? Date.now(),
-      metadata,
+      metadata: result.metadata,
       providers,
+      announcements,
       ...(result.metadata.capabilities && result.metadata.capabilities.length > 0
         ? { capabilities: [...result.metadata.capabilities] }
         : {}),

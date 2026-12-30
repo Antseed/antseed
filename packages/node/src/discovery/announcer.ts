@@ -351,8 +351,16 @@ export class PeerAnnouncer {
       ) ?? []);
 
     const droppedNames = [...dropped].join("; ");
-    if (droppedNames && droppedNames !== this._droppedNames) this.config.onNamesDropped?.(droppedNames);
+    const changed = droppedNames !== this._droppedNames;
     this._droppedNames = droppedNames;
+    if (droppedNames && changed) {
+      try {
+        this.config.onNamesDropped?.(droppedNames);
+      } catch (err) {
+        // A listener's own error must not keep the listing from being refreshed.
+        debugWarn(`[Announcer] The listener for dropped names threw: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
 
     const capabilities = builtinPeerCapabilities(this.config.relaysSweeps === true);
     if (this.config.capabilities && this.config.capabilities.length > 0) {

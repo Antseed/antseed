@@ -59,8 +59,11 @@ export function describeProvider(
   };
 }
 
+/** The names in an announcement, whatever its maps say about the services: all that the name rules read. */
+type AnnouncedNames = Pick<ProviderAnnouncement, "provider" | "services"> & { [map in typeof SERVICE_MAPS[number]]?: Record<string, unknown> };
+
 /** Whether an announcement names services, in its list or in the maps that make an offer: measurements alone make none. */
-function namesServices(announcement: ProviderAnnouncement): boolean {
+function namesServices(announcement: AnnouncedNames): boolean {
   return announcement.services.length > 0 || SERVICE_MAPS.some((map) =>
     map !== "serviceHealth" && map !== "servicePerformance" && Object.keys(announcement[map] ?? {}).length > 0);
 }
@@ -69,10 +72,10 @@ function namesServices(announcement: ProviderAnnouncement): boolean {
  * The announcement with only the services `keep` accepts, or null when that empties its service list
  * or leaves none of the services it named: without any, it would read as one that serves every model.
  */
-export function keepServices(announcement: ProviderAnnouncement, keep: (service: string) => boolean): ProviderAnnouncement | null {
+export function keepServices<T extends AnnouncedNames>(announcement: T, keep: (service: string) => boolean): T | null {
   const services = announcement.services.filter(keep);
   if (services.length === 0 && announcement.services.length > 0) return null;
-  const kept: ProviderAnnouncement = { ...announcement, services };
+  const kept: T = { ...announcement, services };
   for (const map of SERVICE_MAPS) {
     const entries = Object.entries(announcement[map] ?? {}).filter(([service]) => keep(service));
     if (entries.length > 0) kept[map] = Object.assign(serviceMap(), Object.fromEntries(entries)) as never;
@@ -93,9 +96,9 @@ function isRoutableName(name: unknown): name is string {
  * that differ only in letter case none is kept, since a request could be billed at either's price.
  * A listing arrives as JSON, so what should be a list or a name can be anything.
  */
-export function routableProviders(providers: readonly ProviderAnnouncement[]): ProviderAnnouncement[] {
+export function routableProviders<T extends AnnouncedNames>(providers: readonly T[]): T[] {
   if (!Array.isArray(providers)) return [];
-  const named = (providers as readonly ProviderAnnouncement[]).filter(({ provider, services }) =>
+  const named = (providers as readonly T[]).filter(({ provider, services }) =>
     isRoutableName(provider) && !provider.includes(",") && Array.isArray(services));
   const spellings = new Map<string, Set<string>>();
   for (const { provider } of named) {
@@ -117,18 +120,23 @@ const PEER_MAPS = {
   servicePerformance: "providerServicePerformance",
 } as const satisfies Record<typeof SERVICE_MAPS[number], keyof PeerInfo>;
 
+/** What a saved peer keeps for one provider in one service map. */
+function savedServices(peer: PeerInfo, map: typeof SERVICE_MAPS[number], provider: string): { services?: Record<string, unknown> } | undefined {
+  const entries = peer[PEER_MAPS[map]] ?? {};
+  return Object.hasOwn(entries, provider) ? entries[provider] ?? undefined : undefined;
+}
+
+/** The names a saved peer keeps for one provider. */
+function savedNames(peer: PeerInfo, provider: string): AnnouncedNames {
+  // The price list names every service the provider lists.
+  const names: AnnouncedNames = { provider, services: Object.keys(savedServices(peer, "servicePricing", provider)?.services ?? {}) };
+  for (const map of SERVICE_MAPS) names[map] = savedServices(peer, map, provider)?.services;
+  return names;
+}
+
 /** A peer read back from a file, held to the rules of `routableProviders`: an older release saved it without them. */
 export function routableSavedPeer(peer: PeerInfo): PeerInfo {
-  const saved = (map: typeof SERVICE_MAPS[number], provider: string): { services?: Record<string, unknown> } | undefined => {
-    const entries = peer[PEER_MAPS[map]] ?? {};
-    return Object.hasOwn(entries, provider) ? entries[provider] ?? undefined : undefined;
-  };
-  const kept = routableProviders([...new Set(peer.providers)].map((provider) => ({
-    provider,
-    // The price list names every service the provider lists.
-    services: Object.keys(saved("servicePricing", provider)?.services ?? {}),
-    ...Object.fromEntries(SERVICE_MAPS.map((map) => [map, saved(map, provider)?.services])),
-  }) as unknown as ProviderAnnouncement));
+  const kept = routableProviders([...new Set(peer.providers)].map((provider) => savedNames(peer, provider)));
 
   // Several upstreams can share a name, which the peer then repeats.
   const names = new Set(kept.map(({ provider }) => provider));
@@ -136,7 +144,7 @@ export function routableSavedPeer(peer: PeerInfo): PeerInfo {
   for (const map of SERVICE_MAPS) {
     const entries = serviceMap<object>();
     for (const { provider, [map]: services } of kept) {
-      const entry = saved(map, provider);
+      const entry = savedServices(peer, map, provider);
       if (entry && services) entries[provider] = { ...entry, services };
       // Without prices per service, a provider still has its default.
       else if (entry && map === "servicePricing") entries[provider] = entry;

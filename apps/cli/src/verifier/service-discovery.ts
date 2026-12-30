@@ -40,7 +40,7 @@ export function advertisedServices(peer: PeerInfo): Map<string, string> {
     const normalized = original.toLowerCase()
     if (!services.has(normalized)) services.set(normalized, original)
   }
-  for (const announcement of peer.metadata?.providers ?? []) {
+  for (const announcement of peer.announcements ?? peer.metadata?.providers ?? []) {
     for (const service of announcement.services ?? []) add(service)
   }
   for (const entry of Object.values(peer.providerPricing ?? {})) {

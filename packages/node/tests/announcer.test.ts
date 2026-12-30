@@ -437,6 +437,19 @@ describe('PeerAnnouncer metadata limits', () => {
     }
   });
 
+  it('refreshes the listing when the listener for dropped names throws', async () => {
+    const dropped = vi.fn(() => { throw new Error('listener failed'); });
+    const announcer = new PeerAnnouncer({
+      ...makeBaseConfig(),
+      providers: [{ provider: 'openai', services: ['model-a', 'bad '], maxConcurrency: 1 }],
+      onNamesDropped: dropped,
+    });
+    await announcer.refreshMetadata();
+    expect(announcer.getLatestMetadata()?.providers.map((p) => p.services)).toEqual([['model-a']]);
+    await announcer.refreshMetadata();
+    expect(dropped).toHaveBeenCalledOnce();
+  });
+
   it('never signs a listing with provider names buyers could confuse', async () => {
     for (const names of [['openai', 'OpenAI'], ['openai '], ['caf\u00e9']]) {
       const announcer = new PeerAnnouncer({ ...makeBaseConfig(), providers: names.map((provider) => ({ provider, services: ['model-a'], maxConcurrency: 1 })) });

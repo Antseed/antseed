@@ -48,6 +48,14 @@ test('missing, ambiguous and token-only offers cannot become routing purchases',
   assert.deepEqual(await buildRoutingServices([missing, ambiguous, tokenOnly], client, node), []);
 });
 
+test('routing services come from what discovery kept of a listing, not from every name the seller signed', async () => {
+  const filtered = peer();
+  const [router] = filtered.metadata!.providers;
+  filtered.announcements = [router!];
+  filtered.metadata!.providers.push({ ...router!, provider: 'other ' });
+  assert.deepEqual((await buildRoutingServices([filtered], client, node)).map((service) => [service.provider, service.serviceId]), [['router', 'routing']]);
+});
+
 test('discovery caches listModels, surfaces failures and recovers without stale data', async (context) => {
   context.mock.timers.enable({ apis: ['Date'], now: 1_000 });
   let calls = 0;

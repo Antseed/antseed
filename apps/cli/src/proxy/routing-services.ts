@@ -10,7 +10,7 @@ type PeerProvider = NonNullable<PeerInfo['metadata']>['providers'][number]
  * cannot address them).
  */
 export function routingServicesOf(peer: PeerInfo): Array<{ provider: PeerProvider; serviceId: string; protocol: RoutingProtocol }> {
-  const all = (peer.metadata?.providers ?? []).flatMap(provider => provider.services.flatMap(serviceId => {
+  const all = (peer.announcements ?? peer.metadata?.providers ?? []).flatMap(provider => provider.services.flatMap(serviceId => {
     const protocol = routingProtocolOf(provider.serviceApiProtocols?.[serviceId])
     return protocol ? [{ provider, serviceId, protocol }] : []
   }))

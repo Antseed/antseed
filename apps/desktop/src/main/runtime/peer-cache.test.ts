@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { readPeerHealth } from './peer-health.js';
+import { carryForwardCatalog, parsePeerFromRaw } from './peer-row.js';
 import { computePeerSignature, type PeerSignatureInput } from './peer-signature.js';
 
 const NOW = 1_700_000_000_000;
@@ -52,4 +53,22 @@ test('peer signatures change when a pre-cooldown failure streak changes', () => 
   const failed = computePeerSignature([[peerId, { ...peer, failureStreak: 1 }]]);
 
   assert.notEqual(healthy, failed);
+});
+
+test('a peer row that says it offers nothing clears what was offered before', () => {
+  const peerId = 'a'.repeat(40);
+  const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+  const populated = { peerId, providers: ['openai'], services: ['model-a'], providerPricing: { openai: { defaults: free, services: { 'model-a': free } } } };
+  const read = (row: Record<string, unknown>) => {
+    const peer = parsePeerFromRaw(row)!;
+    carryForwardCatalog(peer, row, parsePeerFromRaw(populated)!);
+    return { providers: peer.providers, services: peer.services, freeServices: peer.freeServices };
+  };
+  // The buyer writes empty lists and no prices when it can match none of the seller's names.
+  assert.deepEqual(read({ peerId, providers: [], services: [], providerPricing: null }), { providers: [], services: [], freeServices: [] });
+  // A service that is no longer free is not listed as free.
+  const paid = { openai: { defaults: free, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } };
+  assert.deepEqual(read({ ...populated, providerPricing: paid }).freeServices, []);
+  // A row without these fields says nothing about them.
+  assert.deepEqual(read({ peerId }), { providers: ['openai'], services: ['model-a'], freeServices: ['model-a'] });
 });
