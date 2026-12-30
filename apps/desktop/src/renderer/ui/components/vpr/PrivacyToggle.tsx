@@ -22,29 +22,16 @@ const LOOK: Record<GatewayPrivacyMode, { icon: string; active: string; badge: st
   private: { icon: styles.iconPrivate, active: styles.activePrivate, badge: styles.badgePrivate },
 };
 
-type PrivacyOption = { mode: GatewayPrivacyMode; description: string };
+const MODES: readonly GatewayPrivacyMode[] = ['anonymous', 'sealed', 'private'];
 
-const OPTIONS: PrivacyOption[] = [
-  {
-    mode: 'anonymous',
-    description: 'Providers never see your name or email, only an anonymous address. Every model is open to you.',
-  },
-  {
-    mode: 'sealed',
-    description: 'The seller runs on sealed hardware (a TEE), checked before anything is sent, and forwards your chat straight to an approved model provider, such as the model’s own lab. That provider receives it in plain text, under its own terms.',
-  },
-  {
-    mode: 'private',
-    description: 'The seller and the model provider behind it both run on sealed hardware (TEEs), checked before anything is sent. Fewer models for now, mostly open ones.',
-  },
-];
+const DESCRIPTIONS: Record<GatewayPrivacyMode, string> = {
+  anonymous: 'Providers never see your name or email, only an anonymous address. Every model is open to you.',
+  sealed: 'The seller runs on sealed hardware (a TEE), checked before anything is sent, and forwards your chat straight to an approved model provider, such as the model’s own lab. That provider receives it in plain text, under its own terms.',
+  private: 'The seller and the model provider behind it both run on sealed hardware (TEEs), checked before anything is sent. Fewer models for now, mostly open ones.',
+};
 
-function optionFor(mode: GatewayPrivacyMode): PrivacyOption {
-  return OPTIONS.find((option) => option.mode === mode)!;
-}
-
-function optionHint(option: PrivacyOption): string {
-  return `${option.description} ${PRIVACY_SCOPE_HINT}`;
+function modeHint(mode: GatewayPrivacyMode): string {
+  return `${DESCRIPTIONS[mode]} ${PRIVACY_SCOPE_HINT}`;
 }
 
 /** While a switch reaches the chat's key and each connected app's, it isn't in effect yet. */
@@ -177,7 +164,7 @@ export function usePrivacyControl(onChange?: (mode: GatewayPrivacyMode, choice: 
   const hint = error
     ?? (pending ? pendingHint(pending)
       : !editable ? 'Your remote gateway sets its routing policy in its console.'
-      : `${optionHint(optionFor(current))}${floor === 'anonymous' ? '' : ` ${floorHint(floor)}`}`);
+      : `${modeHint(current)}${floor === 'anonymous' ? '' : ` ${floorHint(floor)}`}`);
 
   // Until the gateway has said which mode it is in, there is nothing to switch.
   return { current, pending, disabled: !privacy.data || !editable || !chatLoaded, floor, error, hint, select };
@@ -199,16 +186,16 @@ export function PrivacyToggle({ control, size = 'regular' }: { control: PrivacyC
       itemClassName={(mode, selected) => `${styles.option}${selected
         ? ` ${control.pending === mode ? styles.pending : LOOK[mode].active}`
         : ''}${privacyCovers(mode, control.floor) ? '' : ` ${styles.ruledOut}`}`}
-      options={OPTIONS.map((option) => {
-        const belowFloor = !privacyCovers(option.mode, control.floor);
+      options={MODES.map((mode) => {
+        const belowFloor = !privacyCovers(mode, control.floor);
         return {
-          value: option.mode,
+          value: mode,
           disabled: control.disabled || belowFloor,
-          title: belowFloor ? floorHint(control.floor) : optionHint(option),
+          title: belowFloor ? floorHint(control.floor) : modeHint(mode),
           label: (
             <>
-              <span className={`${styles.icon} ${LOOK[option.mode].icon}`} aria-hidden="true" />
-              {PRIVACY_NAMES[option.mode]}
+              <span className={`${styles.icon} ${LOOK[mode].icon}`} aria-hidden="true" />
+              {PRIVACY_NAMES[mode]}
             </>
           ),
         };
@@ -362,7 +349,7 @@ export function PrivacySwitchDialog() {
       <div className={styles.switchDialog}>
         {pending.explain ? (
           <>
-            <p>{optionFor(pending.mode).description}</p>
+            <p>{DESCRIPTIONS[pending.mode]}</p>
             <p>Applies to {reach}.</p>
           </>
         ) : null}

@@ -59,7 +59,14 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   // A chat pinned to a seller that dropped the model isn't served by Auto's pick.
   const servingOffer = pinned || pin?.peerId ? pinnedOffer : onlyOfferOf(model.offers, autoPeer)
   const callModel = pinned ? pinnedModelId(pinned.peerId, pinnedOffer?.serviceId ?? model.id) : model.id
-  const callable = pin ? model.offers.filter((offer, index) => model.offers.findIndex((entry) => routeOf(entry) === routeOf(offer)) === index) : model.offers
+  // A chat pins a seller, not a service: one entry each.
+  const listedRoutes = new Set<Route>()
+  const callable = pin ? model.offers.filter((offer) => {
+    const offerRoute = routeOf(offer)
+    if (listedRoutes.has(offerRoute)) return false
+    listedRoutes.add(offerRoute)
+    return true
+  }) : model.offers
   const format = modelCallFormat(model.type, pinnedOffer)
   const perImage = model.offers.some((offer) => offer.usdPerImage !== null)
   const latencyOf = (peerId: string) => offersOf(model.offers, peerId)[0]?.firstTokenMsP50 ?? null
