@@ -3625,6 +3625,36 @@ test('a reserve 429 the buyer already retried on a seller goes to the next selle
   assert.deepEqual(attempts, ['first', 'second'])
 })
 
+for (const [name, body] of [
+  ['a new request', { model: 'gpt-5', messages: [] }],
+  ['a conversation on its own seller', {
+    model: 'gpt-5', prompt_cache_key: 'chat',
+    messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'go on' }],
+  }],
+] as const) {
+  test(`a reserve 429 is not queued for another try when the next seller fails too: ${name}`, async () => {
+    const { proxy, first, attempts } = reserveInFlightSellers((peer, request) => peer.peerId === first.peerId
+      ? reserveInFlight(request.requestId)
+      : { requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"down"}}') })
+    const res = await invokeProxy(proxy, makeProxyRequest({ body }))
+    assert.equal(res.statusCode, 503)
+    assert.deepEqual(attempts, ['first', 'second'])
+  })
+}
+
+test('a rate-limited seller asked again is not asked a third time once it answers with a reserve 429', async () => {
+  let firstTurns = 0
+  const { proxy, first, attempts } = reserveInFlightSellers((peer, request): SerializedHttpResponse => {
+    if (peer.peerId !== first.peerId) return { requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"down"}}') }
+    firstTurns += 1
+    if (firstTurns > 1) return reserveInFlight(request.requestId)
+    return { requestId: request.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from('{"error":{"code":"rate_limited"}}') }
+  })
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
+  assert.equal(res.statusCode, 429)
+  assert.deepEqual(attempts, ['first', 'second', 'first'])
+})
+
 test('a reserve 429 the buyer already retried on the only seller is returned, not retried there again', async () => {
   const { proxy, attempts } = reserveInFlightSellers((_peer, request) => reserveInFlight(request.requestId), false)
   const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
