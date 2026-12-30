@@ -45,7 +45,6 @@ export function attestedVerdict(model: string, nonce: string, change: {
     attestation: {
       nonce,
       channelBinding: CONNECTION,
-      evidence: { 'seller-node-tee-genuine': Buffer.from('{"quote":"cXVvdGU=","appCompose":"{}"}').toString('base64'), 'seller-bound': 'c2lnbmF0dXJl' },
       ...(change.boundUpstream ? { boundUpstream: change.boundUpstream } : {}),
       localOverrides: change.localOverrides ?? [],
     },

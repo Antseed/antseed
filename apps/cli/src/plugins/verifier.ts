@@ -87,11 +87,8 @@ export interface VerifyOutcome {
   channelBinding?: string
   /** Optional sanitized seller TEE config metadata attested by the verifier. */
   sellerConfig?: AttestedSellerConfig
-  /**
-   * The raw round behind a passing seller-node attestation; a failed one is not kept, as anyone can send one.
-   * The verdict cache takes `evidence` out of it (`TeeVerification`).
-   */
-  attestation?: Omit<AttestationRound, 'evidence'> & { evidence?: AttestationRound['evidence'] }
+  /** The round behind a passing seller-node attestation. */
+  attestation?: AttestationRound
 }
 
 /** Stable fingerprint of a peer's verifier-relevant capabilities. */

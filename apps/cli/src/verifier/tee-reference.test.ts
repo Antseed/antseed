@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { copyFile, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import type { VerifyResult } from '@antseed/node'
 import { TEE_PROVIDER_CLAIM, TEE_REQUIRED_CLAIMS, parseAttestationRound, teeControlFileName, type TeeEvidence } from '@antseed/node/tee-status'
@@ -20,7 +19,7 @@ import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, measureTokenizerReference, runTokenizerPrecheck } from './methods/tokens/tokenizer-precheck.js'
-import { TEE_ATTESTATIONS_MAX_BYTES, currentAttestedUpstream, dropTeeSeller, findTeeSeller, judgeTeeReference, pruneAttestations, teeAttestationPath, type AttestedUpstream } from './tee-reference.js'
+import { currentAttestedUpstream, dropTeeSeller, findTeeSeller, judgeTeeReference, type AttestedUpstream } from './tee-reference.js'
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
@@ -55,7 +54,7 @@ function oracleOn(buyer: TeeBuyer): ReferenceOracle {
 const countTokens = async (oracle: ReferenceOracle, on = bank) =>
   (await oracle.inputTokens(on, ['count me'], { maxTokens: 16, limiter: createReferenceRequestLimiter(config) })).results
 
-test('an attested seller on a trusted upstream answers an audit\'s token counts and replies, each tied to its raw attestation', async (context) => {
+test('an attested seller on a trusted upstream answers an audit\'s token counts and replies, each tied to its attestation', async (context) => {
   const verdict = attestedVerdict('zai-org-glm-5-3', nonce('1'))
   const buyer = await startTeeBuyer(context, verdict, (prompt) => `echo ${prompt}`)
   const oracle = oracleOn(buyer)
@@ -73,9 +72,6 @@ test('an attested seller on a trusted upstream answers an audit\'s token counts 
 
   assert.equal(buyer.asked.length, 3)
   assert.ok(buyer.asked.every(({ headers }) => !Object.keys(headers).some((name) => name.startsWith('x-antseed-tee') || name.startsWith('x-antseed-max-') && name.endsWith('usd-per-million') || name === 'x-antseed-require-tee')), 'the seller is not told')
-  const kept = JSON.parse(await readFile(teeAttestationPath(buyer.dataDir, nonce('1')), 'utf8')) as TeeEvidence
-  assert.deepEqual(kept.attestation, verdict.attestation)
-  assert.deepEqual(kept.claims, verdict.claims)
 })
 
 /** The reference is refused for `reason`, and the seller was sent `asked` questions. */
@@ -104,7 +100,7 @@ for (const [name, change, reason] of [
   ['Venice adds its own system prompt', { bodyInject: null }, /adds its own system prompt/],
   ['a required claim fails', { result: { claims: [{ ...passing[0]!, ok: false }, passing[1]!] } }, /cannot be the reference/],
   ['a passing verdict leaves out a required claim', { result: { claims: [passing[0]!] } }, /Required seller-node claims did not pass/],
-  ['the verifier returns no raw attestation', { result: { attestation: undefined } }, /returned no raw attestation/],
+  ['the verifier names no attestation round', { result: { attestation: undefined } }, /does not name its attestation round/],
   ['local node builds are accepted', { localOverrides: ['ANTSEED_VERIFIER_NODE_BUILDS'] }, /weaken the check \(ANTSEED_VERIFIER_NODE_BUILDS\)/],
   ['another token key URL is used', { localOverrides: ['ANTSEED_VERIFIER_CS_JWKS_URL'] }, /weaken the check \(ANTSEED_VERIFIER_CS_JWKS_URL\)/],
   ['fewer claims are required', { localOverrides: ['ANTSEED_VERIFIER_REQUIRED_CAPS'] }, /weaken the check \(ANTSEED_VERIFIER_REQUIRED_CAPS\)/],
@@ -139,7 +135,7 @@ test('answers whose attestation is not named are paid for once per round and sel
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [cheaper, TEE_PEER, TEE_PEER, TEE_PEER])
 })
 
-test('a seller attested again on another upstream loses the answer that shows it, is asked nothing more, and its round is kept', async (context) => {
+test('a seller attested again on another upstream loses the answer that shows it and is asked nothing more', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('4')), () => 'answer')
   const oracle = oracleOn(buyer)
   assert.equal((await countTokens(oracle))[0]!.inputTokens, 7)
@@ -155,8 +151,6 @@ test('a seller attested again on another upstream loses the answer that shows it
     assert.equal(refused!.failure!.startsWith('an answer was received'), received)
     assert.equal(buyer.asked.length, 3, 'the changed seller got one question, whose answer does not count')
   }
-  const kept = JSON.parse(await readFile(teeAttestationPath(buyer.dataDir, nonce('6')), 'utf8')) as TeeEvidence
-  assert.equal(kept.attestation?.nonce, nonce('6'))
 })
 
 test('a refused seller is asked again as soon as it is fixed and restarted, on a new attestation', async (context) => {
@@ -178,8 +172,6 @@ test('a refused seller is asked again as soon as it is fixed and restarted, on a
 test('a pinned reference seller that discovery missed is looked up and attested', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer', { discovered: false })
   assert.deepEqual((await countTokens(oracleOn(buyer))).map((result) => [result.inputTokens, result.attestation, result.failure]), [[7, nonce('1'), null]])
-  const kept = JSON.parse(await readFile(teeAttestationPath(buyer.dataDir, nonce('1')), 'utf8')) as TeeEvidence
-  assert.equal(kept.attestation?.nonce, nonce('1'))
 })
 
 test('the control token of a buyer proxy on port 80, which a URL leaves out, is found', async (context) => {
@@ -293,10 +285,12 @@ test('a cancelled measurement gives its slot back during the shared attestation 
 
 test('a cancelled measurement gives its slot back during the look-up of an answer\'s attestation', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
-  const control = holdingControl((url) => url.includes('attestation='))
+  let look = false
+  const control = holdingControl(() => look)
   const requestLimiter = slots(1)
   assert.equal((await askOn(buyer, { fetchFn: control.fetchFn, requestLimiter })).results[0]!.inputTokens, 7)
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('2')))
+  look = true
   const stop = new AbortController()
   const cancelled = askOn(buyer, { fetchFn: control.fetchFn, requestLimiter, signal: stop.signal })
   await within(control.waiting, 'the look-up')
@@ -599,7 +593,7 @@ const calibrateOn = (buyer: TeeBuyer, fetchFn: typeof fetch = fetch) => calibrat
   checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
 })
 
-test('an answer that was paid is not bought again when its attestation cannot be read at once', async (context) => {
+test('an answer that was paid is not bought again when its attestation cannot be read', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
     { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   ] })
@@ -607,17 +601,10 @@ test('an answer that was paid is not bought again when its attestation cannot be
   buyer.asked.length = 0
   // The seller is attested again, so the next answer's round is one the audit has not judged yet.
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('c')))
-  let failures = 1
-  const once = fetchBut((path) => path.includes('attestation=') && failures-- > 0 ? new Response('busy', { status: 503 }) : null)
-  const [counted] = (await askOn(buyer, { config: anySeller, fetchFn: once })).results
-  assert.equal(counted!.attestation, nonce('c'))
-  assert.equal(buyer.asked.length, 1)
-
-  await buyer.reattest(attestedVerdict('glm-5.3', nonce('d')))
-  const [lost] = (await askOn(buyer, { config: anySeller, fetchFn: fetchBut((path) => path.includes('attestation=') ? new Response('busy', { status: 503 }) : null) })).results
+  const [lost] = (await askOn(buyer, { config: anySeller, fetchFn: fetchBut((path) => path.startsWith('/_antseed/verification') ? new Response('busy', { status: 503 }) : null) })).results
   assert.match(lost!.failure!, /an answer was received but its attestation is not proven/)
   assert.equal(lost!.inputTokens, null)
-  assert.equal(buyer.asked.length, 2, 'asked once more, not once per try or seller')
+  assert.equal(buyer.asked.length, 1, 'asked once, not once per try or seller')
 })
 
 test('a calibration records what the seller charged, not the maximum price', async (context) => {
@@ -799,14 +786,6 @@ test('a request the buyer proxy itself refuses drops no seller and is not repeat
   assert.equal((JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { requestsUsed: number }).requestsUsed, pins.length + endpoint.asked.length)
 })
 
-test('an answer on a round whose file was removed meanwhile keeps the round again', async (context) => {
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
-  await countTokens(oracleOn(buyer))
-  await rm(teeAttestationPath(buyer.dataDir, nonce('a')))
-  assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('a'))
-  assert.equal((JSON.parse(await readFile(teeAttestationPath(buyer.dataDir, nonce('a')), 'utf8')) as TeeEvidence).attestation!.nonce, nonce('a'))
-})
-
 for (const status of [503, 504]) {
   test(`a calibration goes on at referenceEndpoint when the buyer itself fails with ${status}`, async (context) => {
     const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
@@ -918,40 +897,4 @@ test('a pinned seller asked without attestation stays one provider', async (cont
   const counted = await oracle.inputTokens(bank, ['one'], { maxTokens: 16, limiter })
   const replied = await oracle.replies(bank, { contents: ['two'], maxTokens: 16 }, { limiter })
   assert.deepEqual([counted.results[0]!.inputTokens, counted.oneProvider, replied.oneProvider, replied.provenOneProvider], [7, true, true, true])
-})
-
-test('a seller the buyer attested before the audit is attested again, so that its raw round can be kept', async (context) => {
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
-  await buyer.reattest(attestedVerdict('glm-5.3', nonce('a')))
-  buyer.next(attestedVerdict('glm-5.3', nonce('b')))
-  assert.deepEqual((await countTokens(oracleOn(buyer))).map((result) => [result.inputTokens, result.attestation]), [[7, nonce('b')]])
-  assert.deepEqual(await readdir(dirname(teeAttestationPath(buyer.dataDir, nonce('b')))), [`${nonce('b')}.json`])
-})
-
-test('the saved rounds stay within their size, the oldest removed first', async (context) => {
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-tee-rounds-'))
-  context.after(() => rm(directory, { recursive: true, force: true }))
-  const [newest, oldest, middle] = ['1', '2', '3'].map((digit) => `${nonce(digit)}.json`) as [string, string, string]
-  // Another audit is still writing a round (`writeTextAtomic`); it is not saved yet, however old and large it is.
-  const others = [`${nonce('4')}.json.tmp-7-00000000-0000-4000-8000-000000000000`, `${nonce('A')}.json`, 'notes.json']
-  for (const [name, writtenAt] of [[newest, 30], [oldest, 10], [middle, 20], ...others.map((name) => [name, 1] as const)] as const) {
-    await writeFile(join(directory, name), 'x'.repeat(100))
-    await utimes(join(directory, name), writtenAt, writtenAt)
-  }
-  await pruneAttestations(directory, 300)
-  assert.equal((await readdir(directory)).length, 6)
-  await pruneAttestations(directory, 250)
-  assert.deepEqual((await readdir(directory)).sort(), [newest, middle, ...others].sort())
-})
-
-test('a new round removes the oldest saved ones once they are over the size limit', async (context) => {
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
-  const old = teeAttestationPath(buyer.dataDir, nonce('0'))
-  await mkdir(dirname(old), { recursive: true })
-  await writeFile(old, '')
-  // Sparse: it takes no space on the disk.
-  await truncate(old, TEE_ATTESTATIONS_MAX_BYTES)
-  await utimes(old, 1, 1)
-  assert.equal((await countTokens(oracleOn(buyer)))[0]!.inputTokens, 7)
-  assert.deepEqual(await readdir(dirname(old)), [`${nonce('1')}.json`])
 })

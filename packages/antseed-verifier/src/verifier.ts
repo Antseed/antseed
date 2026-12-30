@@ -181,11 +181,9 @@ export async function runVerify(
   const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  // As judged, to judge again later: the node cap's evidence holds the quote (or token), event log, app compose and build record.
   const attestation: AttestationRound = {
     nonce: Buffer.from(nonce).toString('hex'),
     ...(channelBinding ? { channelBinding } : {}),
-    evidence: Object.fromEntries(Object.entries(evidence).map(([id, bytes]) => [id, Buffer.from(bytes).toString('base64')])),
     ...(round.boundUpstream ? { boundUpstream: round.boundUpstream } : {}),
     localOverrides: localOverrides(),
   }

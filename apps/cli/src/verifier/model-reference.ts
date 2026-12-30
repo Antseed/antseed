@@ -360,7 +360,7 @@ export interface ReferenceExchangeV1 {
   requestBody: string
   status: number
   responseBody: string
-  /** Nonce of the TEE attestation round that covered the answer (`teeAttestationPath`), on an attested route. */
+  /** Nonce of the TEE attestation round that covered the answer, on an attested route. */
   attestation?: string
   receivedAt: string
 }

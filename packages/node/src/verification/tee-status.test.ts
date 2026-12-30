@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  MAX_ATTESTATION_EVIDENCE_LENGTH,
   MAX_ATTESTED_BODY_INJECT_LENGTH,
   MAX_ATTESTED_CONFIG_JSON_LENGTH,
   passedSellerNodeClaims,
@@ -214,17 +213,16 @@ describe('parseAttestedSellerConfig', () => {
 });
 
 describe('parseAttestationRound', () => {
-  const round = { nonce: '1'.repeat(64), channelBinding: 'c'.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: ['SETTING'] };
+  const round = { nonce: '1'.repeat(64), channelBinding: 'c'.repeat(64), localOverrides: ['SETTING'] };
   it('copies a well-formed round and drops fields it does not know', () => {
     expect(parseAttestationRound({ ...round, extra: 1 })).toEqual(round);
     const { channelBinding: _, ...unbound } = round;
     expect(parseAttestationRound(unbound)).toEqual(unbound);
     expect(parseAttestationRound({ ...round, boundUpstream: 'https://p.example' })).toEqual({ ...round, boundUpstream: 'https://p.example' });
   });
-  it('is none when a field is missing, malformed or too large, so unreported overrides never read as no overrides', () => {
+  it('is none when a field is missing or malformed, so unreported overrides never read as no overrides', () => {
     for (const bad of [
-      null, [], 'round', { ...round, nonce: '../x' }, { ...round, channelBinding: 'x' }, { ...round, evidence: ['YQ=='] },
-      { ...round, evidence: { cap: 1 } }, { ...round, evidence: { cap: 'a'.repeat(MAX_ATTESTATION_EVIDENCE_LENGTH) } },
+      null, [], 'round', { ...round, nonce: '../x' }, { ...round, channelBinding: 'x' },
       { ...round, localOverrides: undefined }, { ...round, localOverrides: [1] }, { ...round, boundUpstream: 1 },
     ]) expect(parseAttestationRound(bad)).toBeUndefined();
   });

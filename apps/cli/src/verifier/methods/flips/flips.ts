@@ -131,7 +131,7 @@ export interface FlipsReferenceReplyV1 {
   finishReason: string | null
   /** The provider the answer names; null when it names none. */
   provider: string | null
-  /** Nonce of the TEE attestation round that covered the reply (`teeAttestationPath`), on an attested route. */
+  /** Nonce of the TEE attestation round that covered the reply, on an attested route. */
   attestation?: string
   /** Requests the reference was sent for this reply, and how many of them were answered with a rate limit. */
   tries?: number

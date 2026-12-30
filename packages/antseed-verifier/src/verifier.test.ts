@@ -392,22 +392,14 @@ describe('runVerify — transport failures fail every required cap', () => {
 })
 
 describe('runVerify — the round as judged (attestation)', () => {
-  const text = (b64: string): Record<string, unknown> => JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as Record<string, unknown>
-
-  it('keeps the exact evidence bytes, the nonce and the session hash of a passing and of a failing round', async () => {
+  it('names the nonce and the session hash of a passing and of a failing round', async () => {
     for (const signer of [sign, signerFromPrivateKey('04'.repeat(32))]) {
-      let sent: Uint8Array = new Uint8Array()
-      const { ctx, seen } = makeCtx(async (nonce) => ok200(sent = await nodeEvidence(nonce, signer)))
+      const { ctx, seen } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce, signer)))
       const r = await runVerify(ctx, okVerify)
       expect(r.ok).toBe(signer === sign)
       const round = r.attestation!
       expect(round.nonce).toBe(Buffer.from(seen.nonce!).toString('hex'))
       expect(round.channelBinding).toBe(BINDING)
-      expect({ evidence: round.evidence }).toEqual(JSON.parse(new TextDecoder().decode(sent)))
-      const node = text(round.evidence['seller-node-tee-genuine']!)
-      expect(node['quote']).toBe(Buffer.from(boundNodeQuote(seen.nonce!)).toString('base64'))
-      expect(node['appCompose']).toBe(APP)
-      expect(node['eventLog']).toEqual(BOOT.eventLog)
     }
   })
 

@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { isAttestationNonce, teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
+import { teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
 import type { TeeSnapshotOptions } from './tee-verification.js'
 
 export class TeeControl {
@@ -60,17 +60,13 @@ export class TeeControl {
         reply(200, await snapshot())
         return
       }
-      const peerId = url.searchParams.get('peerId')
-      const attestation = url.searchParams.get('attestation')
-      if (!peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId) || url.searchParams.size !== (attestation === null ? 1 : 2)) {
+      const entries = [...url.searchParams.entries()]
+      const peerId = entries.length === 1 && entries[0]![0] === 'peerId' ? entries[0]![1] : undefined
+      if (!peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId)) {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      if (attestation !== null && !isAttestationNonce(attestation)) {
-        reply(400, { error: 'attestation must be the nonce of an attestation round' })
-        return
-      }
-      reply(200, await snapshot({ peerId, ...(attestation !== null ? { attestation } : {}) }))
+      reply(200, await snapshot({ peerId }))
       return
     }
     if (method !== 'POST' || url.pathname !== '/_antseed/verification/check' || url.search !== '') {

@@ -189,7 +189,7 @@ export interface TokenizerReferenceAskV1 {
   cache?: [Readonly<Record<string, number>>, Readonly<Record<string, number>>]
   /** The provider that answered A and the one that answered A + B; null where the endpoint named none. */
   providers: [string | null, string | null]
-  /** Nonces of the TEE attestation rounds that covered the two answers (`teeAttestationPath`), on an attested route. */
+  /** Nonces of the TEE attestation rounds that covered the two answers, on an attested route. */
   attestations?: [string | null, string | null]
 }
 

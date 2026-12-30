@@ -402,68 +402,11 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
 });
 
-test('raw rounds are held only for a seller a local audit reads, and for a while after its last read', async () => {
-  let now = 1_000;
-  const service = new TeeVerification(strict, () => now);
-  const round = (digit: string) => ({ nonce: digit.repeat(64), channelBinding: 'c'.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] });
-  const attested = (digit: string) => async () => ({ ...pass, attestation: round(digit) });
-  const read = (attestation?: string) => service.snapshot([peer], { peerId: peer.peerId, ...(attestation ? { attestation: attestation.repeat(64) } : {}) }).evidence[0]?.attestation;
-  const held = () => (service as unknown as { rounds: Map<string, unknown> }).rounds.size;
-
-  const outcome = await service.verify(peer, strict, attested('1'));
-  assert.equal(outcome.attestation?.nonce, round('1').nonce);
-  assert.equal('evidence' in outcome.attestation!, false, 'an ordinary buyer keeps no raw evidence');
-  assert.equal(held(), 0);
-  assert.equal(read(), undefined);
-  // That read is an audit's: the check it asks for next does not reuse the pass whose round is gone.
-  await service.verifyForDisplay(peer, attested('2'));
-  assert.deepEqual(read(), round('2'));
-  await service.verifyForDisplay(peer, async () => { throw new Error('its round is held, so the pass is reused'); });
-  assert.ok(service.snapshot([peer]).evidence.every((entry) => !('attestation' in entry)));
-  assert.ok(service.snapshot([peer], { includeSellerConfigForPeerId: peer.peerId }).evidence.every((entry) => !('attestation' in entry)));
-
-  await service.verify(peer, strict, attested('3'), false, 'member');
-  assert.deepEqual(read(), round('3'));
-  assert.deepEqual(read('2'), round('2'), 'by its nonce also after another identity was attested');
-  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId, attestation: '9'.repeat(64) }).evidence, []);
-  assert.deepEqual(service.snapshot([peer], { peerId: 'e'.repeat(40), attestation: '2'.repeat(64) }).evidence, [], 'only under its own seller');
-
-  now += 30 * 60_000;
-  service.snapshot([peer]);
-  assert.equal(held(), 0, 'let go once no audit reads the seller');
-  read();
-  for (let index = 0; index < 40; index += 1) {
-    await service.verify(peer, strict, async () => ({ ...pass, attestation: { ...round('0'), nonce: String(index).padStart(64, '0') } }), true);
-  }
-  assert.equal(held(), 32);
-  service.close();
-  assert.equal(held(), 0);
-});
-
-test('a round stays readable as it was judged after later checks replace the verdict', async () => {
-  const service = new TeeVerification(strict);
-  const round = (digit: string) => ({ nonce: digit.repeat(64), channelBinding: 'c'.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] });
-  const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: '{"seller":{"providers":{}}}' };
-  const read = (digit: string) => service.snapshot([peer], { peerId: peer.peerId, attestation: digit.repeat(64) }).evidence;
-  service.snapshot([peer], { peerId: peer.peerId });
-  await service.verify(peer, strict, async () => ({ ...pass, sellerConfig, attestation: round('1') }));
-  const [first] = read('1');
-  assert.deepEqual([first?.sellerNodeVerified, first?.sellerConfig, first?.attestation], [true, sellerConfig, round('1')]);
-
-  await service.verify(peer, strict, async () => ({ ...pass, attestation: round('2') }), true);
-  assert.deepEqual(read('1'), [first], 'another round');
-  await service.verify(peer, strict, async () => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'unapproved build' }), true);
-  assert.deepEqual(read('1'), [first], 'a failed check');
-  assert.equal(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.sellerNodeVerified, false, 'the latest verdict is the failure');
-  service.close();
-});
-
 test('a pass whose round is of another connection is read without that round', async () => {
   const service = new TeeVerification(strict);
   const live = '1'.repeat(64);
-  service.noteRead(peer.peerId);
   await service.verifyForDisplay(peer, async () => ({
-    ...pass, channelBinding: live, attestation: { nonce: '1'.repeat(64), channelBinding: '2'.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] },
+    ...pass, channelBinding: live, attestation: { nonce: '1'.repeat(64), channelBinding: '2'.repeat(64), localOverrides: [] },
   }));
   const [read] = service.snapshot([peer], { peerId: peer.peerId, connectionOf: () => live }).evidence;
   assert.deepEqual([read!.sellerNodeVerified, read!.attestation], [true, undefined]);
@@ -473,10 +416,9 @@ test('a pass whose round is of another connection is read without that round', a
 test('a per-seller read tells a pass only for the buyer\'s own live connection', async () => {
   const service = new TeeVerification(strict);
   const passOn = (digit: string) => async () => ({
-    ...pass, channelBinding: digit.repeat(64), attestation: { nonce: digit.repeat(64), channelBinding: digit.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] },
+    ...pass, channelBinding: digit.repeat(64), attestation: { nonce: digit.repeat(64), channelBinding: digit.repeat(64), localOverrides: [] },
   });
   const read = (live: string | null) => service.snapshot([peer], { peerId: peer.peerId, connectionOf: () => live }).evidence[0]!;
-  service.noteRead(peer.peerId);
   await service.verifyForDisplay(peer, passOn('1'));
   assert.equal(read('1'.repeat(64)).attestation?.nonce, '1'.repeat(64));
   // Another identity attests the seller later, on a connection of its own.
@@ -488,7 +430,8 @@ test('a per-seller read tells a pass only for the buyer\'s own live connection',
     assert.deepEqual([stale.sellerNodeVerified, stale.unavailable, stale.attestation], [false, true, undefined]);
     assert.match(stale.reason!, /not for the current connection/);
   }
-  assert.equal(service.snapshot([peer]).evidence[0]!.sellerNodeVerified, true, 'the list of every seller is as before');
+  const [listed] = service.snapshot([peer]).evidence;
+  assert.deepEqual([listed!.sellerNodeVerified, listed!.attestation], [true, undefined], 'the list of every seller is as before');
   service.close();
 });
 

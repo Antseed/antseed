@@ -28,13 +28,8 @@ function settledEntry(entry: Entry | undefined): Entry | undefined {
 }
 
 export interface TeeSnapshotOptions {
-  /**
-   * Return evidence only for this peer, including its bounded `sellerConfig` and raw `attestation` when verified. The
-   * read also makes the buyer hold that seller's raw rounds for a while (`READ_FOR_MS`).
-   */
+  /** Return evidence only for this peer, including its bounded `sellerConfig` and its `attestation` round when verified. */
   peerId?: string
-  /** With `peerId`: the held round with this nonce, whatever the seller's latest verdict is, or none. */
-  attestation?: string
   /** With `peerId`: the session hash of the buyer's connection to a seller. A pass for another connection is not told as one. */
   connectionOf?: (peerId: string) => string | null
   /** Return all TEE peers while attaching `sellerConfig` only for this peer (used by `/_antseed/verification/check`). */
@@ -44,15 +39,6 @@ export interface TeeSnapshotOptions {
 function normalizePeerId(id: string): string {
   return id.replace(/^0x/i, '').toLowerCase()
 }
-
-function roundKey(peerId: string, nonce: string): string {
-  return `${normalizePeerId(peerId)}:${nonce}`
-}
-
-/** How long after a read of one seller its new raw rounds are still held; no other seller's ever are. */
-const READ_FOR_MS = 30 * 60_000
-/** Raw rounds held at once, each up to 2 MB. */
-const MAX_HELD_ROUNDS = 32
 
 const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
 
@@ -65,10 +51,6 @@ export class TeeVerification {
   private activeChecks = 0
   private checksStarted = 0
   private readonly records = new Map<string, SellerRecord>()
-  /** Sellers a local caller reads one by one, by normalized peer id: when it last did. */
-  private readonly readAt = new Map<string, number>()
-  /** Those sellers' rounds as they were judged, by seller and nonce (`roundKey`), oldest first. A later check does not touch them. */
-  private readonly rounds = new Map<string, TeeEvidence>()
 
   constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
 
@@ -80,53 +62,6 @@ export class TeeVerification {
   async verifyForDisplay(peer: Peer, run: () => Promise<VerifyOutcome>, force = false): Promise<VerifyOutcome> {
     return this.verifyCached(peer,
       { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true, force })
-  }
-
-  /** A local caller reads this seller's attestation: its new raw rounds are held for a while (`READ_FOR_MS`). */
-  noteRead(peerId: string): void {
-    this.readAt.set(normalizePeerId(peerId), this.now())
-  }
-
-  /** The held round of the seller with this nonce. */
-  round(peerId: string, nonce: string): TeeEvidence | undefined {
-    return this.rounds.get(roundKey(peerId, nonce))
-  }
-
-  /** Holds the round of a seller that is read, and gives the outcome without its raw evidence for the verdict cache. */
-  private takeRound(peer: Peer, fingerprint: string, checkedAt: number, judged: Omit<VerifyOutcome, 'ok'>): Omit<VerifyOutcome, 'ok'> {
-    this.dropRounds()
-    if (!judged.attestation) return judged
-    const { evidence, ...attestation } = judged.attestation
-    const outcome = { ...judged, attestation }
-    if (evidence && this.readAt.has(normalizePeerId(peer.peerId))) {
-      this.rounds.set(roundKey(peer.peerId, attestation.nonce), {
-        ...this.evidenceOf(peer, fingerprint, { outcome, checkedAt, seq: 0 }),
-        ...(outcome.sellerConfig ? { sellerConfig: outcome.sellerConfig } : {}),
-        attestation: { ...attestation, evidence },
-      })
-      const oldest = this.rounds.keys().next()
-      if (this.rounds.size > MAX_HELD_ROUNDS && !oldest.done) this.rounds.delete(oldest.value)
-    }
-    return outcome
-  }
-
-  /** What is told of an entry in every read: neither the seller's config nor a raw round. */
-  private evidenceOf(peer: Peer, fingerprint: string, entry: Entry): TeeEvidence {
-    const { outcome } = entry
-    return {
-      peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version,
-      fingerprint, checkedAt: entry.checkedAt, expiresAt: outcome ? this.cacheExpiry(entry, TEE_BADGE_MAX_AGE_MS) : 0,
-      sellerNodeVerified: outcome?.sellerNodeVerified === true,
-      claims: outcome?.claims ?? [], reason: outcome?.reason,
-      checking: !outcome,
-      unavailable: outcome?.transient === true,
-    }
-  }
-
-  /** Lets go of the rounds of sellers that nobody has read for a while. */
-  private dropRounds(): void {
-    for (const [peerId, at] of this.readAt) if (at + READ_FOR_MS <= this.now()) this.readAt.delete(peerId)
-    for (const [key, { peerId }] of this.rounds) if (!this.readAt.has(normalizePeerId(peerId))) this.rounds.delete(key)
   }
 
   private cacheExpiry(entry: Entry, maxAgeMs: number): number {
@@ -198,10 +133,7 @@ export class TeeVerification {
       })
     // A display check does not reuse a pass while the seller has no verdict to show: it is there to bring one.
     const nothingShown = requireSellerNode && !rejection && !this.records.get(peer.peerId)?.verdict
-    // Nor one from before the seller was read: its raw round was not held.
-    const nonce = entry?.outcome?.attestation?.nonce
-    const roundMissing = requireSellerNode && nonce !== undefined && this.readAt.has(normalizePeerId(peer.peerId)) && !this.round(peer.peerId, nonce)
-    const reusable = (!overtaken || rejection?.rechecked === true) && !nothingShown && !roundMissing
+    const reusable = (!overtaken || rejection?.rechecked === true) && !nothingShown
     if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
       return { ok: !policy.require, verified: false, transient: true, code: 'busy', reason: 'Verification busy; retry shortly' }
@@ -220,8 +152,7 @@ export class TeeVerification {
       queryFn: async (): Promise<Entry> => {
         this.activeChecks += 1
         try {
-          const { ok: _allowed, ...ran } = await Promise.resolve().then(run)
-          const outcome = this.takeRound(peer, fingerprint, checkedAt, ran)
+          const { ok: _allowed, ...outcome } = await Promise.resolve().then(run)
           if (outcome.transient) return { checkedAt, seq, outcome, failures: entry?.failures, rejection }
           const rechecked = rejection !== undefined && overtaken
           if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, seq, outcome, rechecked }
@@ -307,12 +238,6 @@ export class TeeVerification {
     const evidence: TeeEvidence[] = []
     this.observePeers(peers)
     const filterPeerId = options?.peerId ? normalizePeerId(options.peerId) : undefined
-    if (filterPeerId !== undefined && peers.some((peer) => normalizePeerId(peer.peerId) === filterPeerId)) this.noteRead(filterPeerId)
-    this.dropRounds()
-    if (options?.attestation !== undefined) {
-      const round = filterPeerId === undefined ? undefined : this.round(filterPeerId, options.attestation)
-      return { sessionId: this.sessionId, verificationEnabled: Boolean(this.policy), evidence: round ? [round] : [] }
-    }
     const sellerConfigPeerId = filterPeerId
       ?? (options?.includeSellerConfigForPeerId ? normalizePeerId(options.includeSellerConfigForPeerId) : undefined)
     for (const peer of peers) {
@@ -330,29 +255,23 @@ export class TeeVerification {
       const retrying = verdict?.outcome?.sellerNodeVerified !== true && verdict === settledEntry(own)
       let latest = verdict && !(waiting && retrying) ? verdict : waiting
       if (!latest) continue
-      if (filterPeerId !== undefined && options?.connectionOf && latest.outcome?.sellerNodeVerified) {
-        const live = options.connectionOf(peer.peerId)
-        // The newest pass may be another identity's, for a connection of its own.
-        if (own?.outcome?.sellerNodeVerified && own.outcome.channelBinding === live) latest = own
-        if (latest.outcome?.channelBinding !== live) {
-          evidence.push({
-            ...this.evidenceOf(peer, fingerprint, latest),
-            sellerNodeVerified: false, unavailable: true, reason: 'its attestation is not for the current connection',
-          })
-          continue
-        }
-      }
+      const live = filterPeerId !== undefined && latest.outcome?.sellerNodeVerified ? options?.connectionOf?.(peer.peerId) : undefined
+      // The newest pass may be another identity's, for a connection of its own.
+      if (live !== undefined && own?.outcome?.sellerNodeVerified && own.outcome.channelBinding === live) latest = own
+      const moved = live !== undefined && latest.outcome?.channelBinding !== live
+      const checking = !latest.outcome
       const { outcome } = latest
-      const nonce = filterPeerId === undefined ? undefined : outcome?.attestation?.nonce
-      const round = nonce === undefined ? undefined : this.round(peer.peerId, nonce)?.attestation
-      // A pass is for the current connection, so a round of another one does not back it.
-      const attestation = outcome?.sellerNodeVerified && options?.connectionOf && round?.channelBinding !== options.connectionOf(peer.peerId) ? undefined : round
       evidence.push({
-        ...this.evidenceOf(peer, fingerprint, latest),
+        peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version,
+        fingerprint, checkedAt: latest.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(latest, TEE_BADGE_MAX_AGE_MS),
+        sellerNodeVerified: outcome?.sellerNodeVerified === true && !moved,
+        claims: outcome?.claims ?? [], reason: moved ? 'its attestation is not for the current connection' : outcome?.reason,
         ...(normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true && outcome.sellerConfig
           ? { sellerConfig: outcome.sellerConfig }
           : {}),
-        ...(attestation ? { attestation } : {}),
+        ...(filterPeerId !== undefined && outcome?.attestation && (live === undefined || outcome.attestation.channelBinding === live) ? { attestation: outcome.attestation } : {}),
+        checking,
+        unavailable: moved || outcome?.transient === true,
       })
     }
     return {
@@ -366,7 +285,5 @@ export class TeeVerification {
     this.closed = true
     this.queries.clear()
     this.records.clear()
-    this.readAt.clear()
-    this.rounds.clear()
   }
 }

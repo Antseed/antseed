@@ -3901,7 +3901,7 @@ export class BuyerProxy {
       await this._teeControl.handle(req, res, method, path,
         async (options) => {
           // The first read of one seller, which discovery may have missed.
-          if (options?.peerId && options.attestation === undefined) await this._knownPeer(options.peerId)
+          if (options?.peerId) await this._knownPeer(options.peerId)
           return this._teeVerification.snapshot(this._cachedPeers, { ...options, connectionOf: (peerId) => this._node.getChannelBinding(peerId as PeerInfo['peerId']) })
         },
         async (peerId) => {

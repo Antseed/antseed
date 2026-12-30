@@ -1,5 +1,5 @@
-import { readFile, readdir, rm, stat } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { buildNetworkServiceOffers, type AttestationRound } from '@antseed/node'
 import {
   isAttestationNonce,
@@ -13,7 +13,6 @@ import {
   type TeeSnapshot,
 } from '@antseed/node/tee-status'
 import { isRequestedServiceMatch } from '../proxy/routing.js'
-import { writeJsonAtomic } from './atomic-files.js'
 import type { VerifierModelPricingConfig } from './config-schema.js'
 import { sleep, untilAborted } from './utils.js'
 
@@ -65,20 +64,15 @@ const VENICE_IDS: ReadonlyMap<string, string> = new Map([
   ['openai/gpt-6.2-astra', 'openai-gpt-62-astra'],
   ['openai/gpt-6.2-sol', 'openai-gpt-62-sol'],
 ])
-const NODE_EVIDENCE = 'seller-node-tee-genuine'
 const CONTROL_TIMEOUT_MS = 40_000
 /** The most the check before the first question may take, whoever still waits for it. */
 const PREFLIGHT_TIMEOUT_MS = 90_000
 /** How long a seller that failed is asked only after the others. */
 const FAILED_LAST_MS = 30 * 60_000
-const EVIDENCE_TRIES = 4
-const EVIDENCE_RETRY_MS = 250
-/** How long questions rest on one check. Each check also makes the buyer proxy hold the seller's new rounds for longer than this. */
+/** How long questions rest on one check. */
 const READY_FOR_MS = 60_000
 /** The buyer starts at most one check a second. */
 const CHECK_INTERVAL_MS = 1_100
-/** The most the saved rounds may take on disk; the oldest go first. */
-export const TEE_ATTESTATIONS_MAX_BYTES = 512 * 1024 * 1024
 
 /** Where an attested config sends a question to a service: the upstream's API endpoint and protocol, and the exact model id asked of it. */
 export interface AttestedUpstream {
@@ -102,7 +96,7 @@ export interface TeeReferenceRoute extends TeeReferenceRequirement {
   peerId: string
   /** The service asked for. */
   service: string
-  /** Data directory of the buyer: it holds the proxy's control token, and the attestation records are kept in it. */
+  /** Data directory of the buyer: it holds the proxy's control token. */
   dataDir: string
 }
 
@@ -140,7 +134,7 @@ export function isAttestedUpstream(value: unknown): value is AttestedUpstream {
 
 /**
  * The upstream `evidence` proves to answer the service as the model, or, as text, why it proves no trusted reference.
- * `round` is the evidence's raw attestation, validated by the caller (`parseAttestationRound`).
+ * `round` is the evidence's attestation, validated by the caller (`parseAttestationRound`).
  */
 export function judgeTeeReference(
   evidence: TeeEvidence | undefined,
@@ -151,7 +145,7 @@ export function judgeTeeReference(
   if (!evidence?.sellerNodeVerified || !passedSellerNodeClaims(evidence.claims)) {
     return evidence?.reason ?? 'its TEE attestation did not pass'
   }
-  if (!round?.channelBinding || !round.evidence[NODE_EVIDENCE]) return 'the installed TEE verifier returned no raw attestation; update it'
+  if (!round?.channelBinding) return 'the installed TEE verifier does not name its attestation round; update it'
   if (round.localOverrides.length > 0) return `local verifier settings weaken the check (${round.localOverrides.join(', ')}); unset them on the buyer`
   if (!evidence.sellerConfig) return 'its attestation returned no seller config'
   try {
@@ -301,8 +295,7 @@ export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof 
 export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn: typeof fetch): Promise<AttestedUpstream> {
   const signal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)
   let evidence = await readEvidence(route, fetchFn, signal)
-  // A buyer keeps no raw round until this first read of the seller, so its earlier pass is attested again, as an expired one is.
-  if (!isFreshSellerNodeEvidence(evidence) || !evidence?.attestation) {
+  if (!isFreshSellerNodeEvidence(evidence)) {
     await checkSeller(route, fetchFn, signal)
     evidence = await readEvidence(route, fetchFn, signal)
     if (evidence?.sellerNodeVerified && !isFreshSellerNodeEvidence(evidence)) {
@@ -316,8 +309,7 @@ export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn:
 export interface AnswerCover { nonce: string | null; protocol: string | null }
 
 /**
- * Judges the round the buyer proxy names for the connection of an answer, and keeps it: each new round may bring another
- * config. `protocol` is the one the proxy says it asked the seller in: another API could reach another upstream.
+ * Judges the round the buyer proxy names for the connection of an answer: each new round may bring another config. `protocol` is the one the proxy says it asked the seller in: another API could reach another upstream.
  */
 export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, protocol }: AnswerCover, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
   const gate = gateOf(route)
@@ -328,14 +320,13 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, pr
     gate.accepted.clear()
     refuse(route, gate, reason)
   }
-  // A round whose file was pruned meanwhile is read and kept again: each answer's evidence is there when it is recorded.
-  if (gate.accepted.get(nonce) === protocol && await stat(teeAttestationPath(route.dataDir, nonce)).catch(() => null)) return nonce
-  const evidence = await readEvidence(route, fetchFn, signal, nonce)
+  if (gate.accepted.get(nonce) === protocol) return nonce
+  const evidence = await readEvidence(route, fetchFn, signal)
   if (evidence?.attestation?.nonce !== nonce) {
     gate.ready = null
-    throw new TeeReferenceError('the attestation of a reference answer is no longer held by the buyer proxy', true)
+    throw new TeeReferenceError('the attestation of a reference answer is not the seller\'s current one', true)
   }
-  const attested = await accept(route, gate, evidence)
+  const attested = accept(route, gate, evidence)
   if (attested.protocol !== protocol) {
     gate.misasked.set(nonce, `it is attested for ${attested.protocol}, but was asked in ${protocol ?? 'an unknown protocol'}`)
     refuse(route, gate, gate.misasked.get(nonce)!)
@@ -343,21 +334,13 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, pr
   return nonce
 }
 
-/**
- * `assertAttestedAnswer` for an answer that was received, and so paid. Only the local look-up of its round is tried
- * again, never the question.
- */
+/** `assertAttestedAnswer` for an answer that was received, and so paid: the question is not asked again when it fails. */
 export async function assertPaidAnswer(route: TeeReferenceRoute, cover: AnswerCover, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await assertAttestedAnswer(route, cover, fetchFn, signal)
-    } catch (error) {
-      if (!(error instanceof TeeReferenceError && error.retryable) || attempt === EVIDENCE_TRIES || signal?.aborted) {
-        throw new UnprovenAnswerError(`an answer was received but its attestation is not proven: ${error instanceof Error ? error.message : String(error)}`,
-          error instanceof TeeReferenceError && error.refused)
-      }
-      await untilAborted(sleep(EVIDENCE_RETRY_MS * attempt), signal, 'the look-up was cancelled').catch(() => undefined)
-    }
+  try {
+    return await assertAttestedAnswer(route, cover, fetchFn, signal)
+  } catch (error) {
+    throw new UnprovenAnswerError(`an answer was received but its attestation is not proven: ${error instanceof Error ? error.message : String(error)}`,
+      error instanceof TeeReferenceError && error.refused)
   }
 }
 
@@ -366,19 +349,8 @@ export function recheckReference(route: TeeReferenceRoute): void {
   gateOf(route).ready = null
 }
 
-/** Where the raw rounds of reference sellers are kept, one file per nonce. */
-export function teeAttestationPath(dataDir: string, nonce: string): string {
-  return join(dataDir, 'verifier', 'tee-attestations', `${nonce}.json`)
-}
-
-async function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidence | undefined): Promise<AttestedUpstream> {
+function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidence | undefined): AttestedUpstream {
   const round = parseAttestationRound(evidence?.attestation)
-  // Kept before it is judged: a refused round is evidence too.
-  if (round) {
-    const path = teeAttestationPath(route.dataDir, round.nonce)
-    await writeJsonAtomic(path, evidence)
-    await pruneAttestations(dirname(path))
-  }
   const judged = judgeTeeReference(evidence, round, route)
   const misasked = round && gate.misasked.get(round.nonce)
   if (typeof judged === 'string' || !round || misasked) {
@@ -391,24 +363,6 @@ async function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidenc
 function refuse(route: TeeReferenceRoute, gate: Gate, reason: string, retryable = false): never {
   gate.ready = null
   throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: ${reason}`, retryable, !retryable)
-}
-
-/**
- * Removes the oldest saved rounds of `directory` until the rest fit in `maxBytes`. Another audit may be doing the same,
- * or still be writing a round: only the finished `<nonce>.json` files count.
- */
-export async function pruneAttestations(directory: string, maxBytes = TEE_ATTESTATIONS_MAX_BYTES): Promise<void> {
-  const saved = (await readdir(directory)).filter((name) => name.endsWith('.json') && isAttestationNonce(name.slice(0, -'.json'.length)))
-  const files = (await Promise.all(saved.map(async (name) => {
-    const path = join(directory, name)
-    const found = await stat(path).catch(() => null)
-    return found?.isFile() ? [{ path, size: found.size, writtenAt: found.mtimeMs }] : []
-  }))).flat().sort((left, right) => right.writtenAt - left.writtenAt)
-  let kept = 0
-  for (const { path, size } of files) {
-    kept += size
-    if (kept > maxBytes) await rm(path, { force: true })
-  }
 }
 
 interface Choice {
@@ -539,8 +493,8 @@ async function control(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: 
   }
 }
 
-async function readEvidence(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal | undefined, nonce?: string): Promise<TeeEvidence | undefined> {
-  const response = await control(route, fetchFn, signal, `?peerId=${route.peerId}${nonce ? `&attestation=${nonce}` : ''}`)
+async function readEvidence(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal | undefined): Promise<TeeEvidence | undefined> {
+  const response = await control(route, fetchFn, signal, `?peerId=${route.peerId}`)
   if (!response.ok) throw new TeeReferenceError(`the buyer proxy's TEE verification answered ${response.status}`, true)
   return (await response.json() as TeeSnapshot).evidence[0]
 }

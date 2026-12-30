@@ -522,7 +522,7 @@ test('only a direct TEE-only answer of a pinned seller names its attestation, an
   const nonce = '1'.repeat(64)
   ;(h.proxy as any)._teeVerification.verify = async () => ({
     ok: true, verified: true, sdk: 'antseed-verifier', sellerNodeVerified: true, channelBinding: h.binding.current,
-    attestation: { nonce, channelBinding: h.binding.current, evidence: {}, localOverrides: [] },
+    attestation: { nonce, channelBinding: h.binding.current, localOverrides: [] },
   })
   const send = (h.proxy as any)._node.sendRequest
   ;(h.proxy as any)._node.sendRequest = async (...args: unknown[]) => {
@@ -548,7 +548,7 @@ test('a direct TEE-only answer names the protocol the seller was asked in and th
   let attestedOn: string | null = null
   ;(h.proxy as any)._runVerifier = async () => ({
     ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier', channelBinding: h.binding.current,
-    attestation: { nonce: String(++runs).repeat(64), channelBinding: attestedOn ?? h.binding.current, evidence: {}, localOverrides: [] },
+    attestation: { nonce: String(++runs).repeat(64), channelBinding: attestedOn ?? h.binding.current, localOverrides: [] },
   })
   const asked = async () => {
     const response = await chat(h, { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId, [ANTSEED_SERVICE_PROTOCOL_HEADER]: 'made-up' })
