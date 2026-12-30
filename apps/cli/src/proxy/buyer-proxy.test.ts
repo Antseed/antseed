@@ -1841,6 +1841,20 @@ test('a pinned JSON request sent as text/plain names no provider that lacks its 
   // The proxy reads no model from it. The buyer does, and names the provider it bills.
   assert.equal(sent!.headers['x-antseed-provider'], undefined)
   assert.deepEqual(requestSentPricing(seller, sent!), tiered)
+
+  // Else it names the one that speaks the request's protocol, also for a model nobody lists. Another spelling is another model.
+  const both = { claude: { services: { 'glm-5': ['anthropic-messages' as const] } }, openai: { services: { 'glm-5': chat } } }
+  for (const [protocols, model, named] of [
+    [both, 'glm-5', 'openai'],
+    [both, 'unlisted', 'openai'],
+    [{ other: { services: { 'glm-5': chat } }, openai: { services: { 'GLM-5': chat } } }, 'GLM-5', undefined],
+  ] as const) {
+    const peer: PeerInfo = { ...makePeer('a', Object.keys(protocols)), providerServiceApiProtocols: protocols }
+    const pinned = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    captureProxyRequests(pinned, (request) => { sent = request })
+    await invokeProxy(pinned, makeProxyRequest({ headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': peer.peerId }, body: { model, messages: [] } }))
+    assert.equal(sent!.headers['x-antseed-provider'], named, model)
+  }
 })
 
 test('the price cap judges a pin by the price it is billed at, whatever its content type', async () => {
