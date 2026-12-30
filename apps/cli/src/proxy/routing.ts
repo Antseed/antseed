@@ -21,8 +21,8 @@ import {
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
-import { isOnRoute, type SellerRoute } from './derived-affinity.js'
 import { log, normalizePeerId } from './request-utils.js'
+import { isOnRoute, type SellerRoute } from './seller-route.js'
 
 export type PeerProtocolRoutePlan = {
   provider: string

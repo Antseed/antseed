@@ -9828,9 +9828,10 @@ test('a stored response no allowed model can continue is refused alike, whicheve
 })
 
 test('a router ranks only the seller that stored the response a request names, and nothing when that one is gone', async () => {
-  const cases: Array<[string, (peers: PeerInfo[]) => void, number]> = [
+  const cases: Array<[string, (peers: PeerInfo[], node: { findPeer?: () => Promise<PeerInfo | undefined> }) => void, number]> = [
     ['there', () => {}, 200],
     ['offline', peers => { peers.splice(0, 1) }, 400],
+    ['missed by the peer list', (peers, node) => { const [seller] = peers.splice(0, 1); node.findPeer = async () => seller }, 200],
     ['without its provider', peers => {
       const seller = peers[0]!
       seller.providers = ['other']
@@ -9856,7 +9857,7 @@ test('a router ranks only the seller that stored the response a request names, a
     const send = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
       invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...headers }, body }))
     assert.equal((await send({ model: 'model-a', input: 'Hi' }, { 'x-antseed-pin-peer': owner.peerId })).statusCode, 200)
-    change(peers)
+    change(peers, (proxy as any)._node)
     const response = await send({ model: 'antseed', input: 'Go on.', previous_response_id: 'resp_1' })
     assert.equal(response.statusCode, status, `${name}: ${response.body}`)
     if (status === 200) {

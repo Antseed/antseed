@@ -39,7 +39,7 @@ const CLIENT_TOOL_CALL_TYPES = new Set([
   'apply_patch_call',
 ])
 
-function asObject(value: unknown): Json | null {
+export function asObject(value: unknown): Json | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
 }
 

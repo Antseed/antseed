@@ -1,14 +1,10 @@
 import { createHash } from 'node:crypto'
-import { MAX_INSPECTED_ANSWER_BYTES } from './response-quality.js'
+import { asObject, MAX_INSPECTED_ANSWER_BYTES } from './response-quality.js'
 
 type Json = Record<string, unknown>
 
 /** What a tool call or an item counts besides its text, so many empty ones reach the limit too. */
 const ITEM_BYTES = 128
-
-export function asObject(value: unknown): Json | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
-}
 
 export const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : []
 export const asText = (value: unknown): string => typeof value === 'string' ? value : ''

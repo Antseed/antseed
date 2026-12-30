@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import test from 'node:test'
 import type { SessionHashScope } from './conversation-identity.js'
-import { DerivedAffinity, isOnRoute, readAnonymousTurn, ReplyReader, type SellerRoute } from './derived-affinity.js'
+import { DerivedAffinity, readAnonymousTurn, ReplyReader } from './derived-affinity.js'
+import { isOnRoute, type SellerRoute } from './seller-route.js'
 
 type Body = Record<string, unknown>
 

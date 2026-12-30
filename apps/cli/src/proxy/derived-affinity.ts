@@ -1,8 +1,9 @@
 import { parseJsonObject } from '@antseed/api-adapter'
 import { createHash } from 'node:crypto'
 import { deriveSession, isModelItem, type DerivedSession, type SessionHashScope } from './conversation-identity.js'
-import { Answer, asList, asObject, asText, ReadLimit } from './model-answer.js'
-import { isSseContentType, MAX_INSPECTED_ANSWER_BYTES, SseStreamTracker } from './response-quality.js'
+import { Answer, asList, asText, ReadLimit } from './model-answer.js'
+import { asObject, isSseContentType, MAX_INSPECTED_ANSWER_BYTES, SseStreamTracker } from './response-quality.js'
+import type { SellerRoute } from './seller-route.js'
 
 /**
  * Which seller answered the requests of clients that name no session (plain
@@ -34,9 +35,6 @@ export type AnonymousTurn = {
   stored: boolean
 }
 
-/** One seller's service through one of its providers. With no service: any of that provider's. */
-export type SellerRoute = { peerId: string; provider: string; serviceId: string | null }
-
 type Answered = {
   /** The request's last `history` entry. */
   request: string
@@ -54,12 +52,6 @@ type Answered = {
 export function readAnonymousTurn(body: Json | null, scope: SessionHashScope): AnonymousTurn | null {
   if (!body) return null
   return { session: deriveSession(body, scope), buyerIdentity: scope.buyerIdentity, stored: body['store'] !== false }
-}
-
-export function isOnRoute(route: SellerRoute, peerId: string, provider: string, serviceId: string): boolean {
-  return peerId.toLowerCase() === route.peerId.toLowerCase()
-    && provider.toLowerCase() === route.provider.toLowerCase()
-    && (route.serviceId === null || serviceId === route.serviceId)
 }
 
 export class DerivedAffinity {
