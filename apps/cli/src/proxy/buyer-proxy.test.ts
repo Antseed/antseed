@@ -5403,46 +5403,64 @@ test('a request that forces a function it does not have gets a 400, and no selle
   }
 })
 
-test('a request that forces a function it does not have gets the 400 before a routing service is paid to rank it', async () => {
-  const inferencePeer = makeRankedRoutingFixture().peers[0]!
+/**
+ * Sends one Responses request through the router of `sellers`, over the real routing client with nothing cached: a request
+ * it ranks asks for the models, then for the ranking. The router ranks every candidate in the order it got them.
+ */
+async function askColdRouter(sellers: PeerInfo[], body: Record<string, unknown>, pinned = false) {
   const routingPeer = makeRoutingPeer('d')
-  const peers = [inferencePeer, routingPeer]
-  const tools = [{ type: 'namespace', name: 'mail', tools: [{ type: 'function', name: 'search', parameters: { type: 'object', properties: {} } }] }]
-  const run = async (model: string, choice: Record<string, string>) => {
-    const { events, telemetry } = makeTelemetry()
-    // The real routing client with nothing cached: a request it ranks asks for the models, then for the ranking.
-    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, undefined, undefined, { telemetry })
-    setRouter(proxy, { kind: 'router', service: { peerId: routingPeer.peerId, provider: 'alpha', serviceId: 'alpha-route' } })
-    const sent: string[] = []
-    const failed: string[] = []
-    ;(proxy as any)._recordSellerFailure = (peerId: string) => { failed.push(peerId) }
-    ;(proxy as any)._node.sendRequest = (proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
-      const path = request.path.split('?')[0]!
-      sent.push(path)
-      const body = path === '/v1/routing/models' ? { object: 'list', data: [{ id: 'model-a', object: 'model' }] }
-        : path === '/v1/routing/rank' ? { id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: [{ candidate_id: `openai:model-a@${inferencePeer.peerId}` }] }
-          : { id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, message: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }] }
-      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)) }
+  const peers = [...sellers, routingPeer]
+  const { events, telemetry } = makeTelemetry()
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, undefined, undefined, { telemetry })
+  setRouter(proxy, { kind: 'router', service: { peerId: routingPeer.peerId, provider: 'alpha', serviceId: 'alpha-route' } })
+  const sent: Array<{ path: string; peerId: string; body: any }> = []
+  const failed: string[] = []
+  ;(proxy as any)._recordSellerFailure = (peerId: string) => { failed.push(peerId) }
+  ;(proxy as any)._node.sendRequest = (proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    const path = request.path.split('?')[0]!
+    const payload = request.body.length > 0 ? JSON.parse(Buffer.from(request.body).toString()) : null
+    sent.push({ path, peerId: peer.peerId, body: payload })
+    const answers: Record<string, () => unknown> = {
+      '/v1/routing/models': () => ({ object: 'list', data: [{ id: 'model-a', object: 'model' }] }),
+      '/v1/routing/rank': () => ({ id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: payload.routing.candidates.map(({ id }: { id: string }) => ({ candidate_id: id })) }),
+      '/v1/chat/completions': () => ({ id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, message: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }] }),
+      '/v1/responses': () => ({ id: 'resp_1', object: 'response', model: 'model-a', status: 'completed', output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Hi', annotations: [] }] }] }),
     }
-    const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    try {
-      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/responses`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model, input: 'hi', tools, tool_choice: { type: 'function', ...choice } }),
-      })
-      return { status: res.status, routerNamed: res.headers.has('x-antseed-router-peer-id'), error: (await res.json() as { error?: unknown }).error, sent, failed, events }
-    } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-      await telemetry.close()
-    }
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(answers[path]!())) }
   }
+  const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: pinned ? `${routingPeer.peerId}@alpha-route` : 'antseed', input: 'hi', ...body }),
+    })
+    const { error } = await res.json() as { error?: any }
+    return { status: res.status, routerNamed: res.headers.has('x-antseed-router-peer-id'), error, sent, paths: sent.map(({ path }) => path), failed, events }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await telemetry.close()
+  }
+}
 
+/** The sellers `askColdRouter` can be given: one that speaks Chat Completions, one that speaks Responses. */
+function makeRoutedSellers(): { chat: PeerInfo; native: PeerInfo } {
+  const [chat, native] = makeRankedRoutingFixture().peers as [PeerInfo, PeerInfo]
+  native.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'], 'model-b': ['openai-responses'] } } }
+  return { chat, native }
+}
+
+test('a request that forces a function it does not have gets the 400 before a routing service is paid to rank it', async () => {
+  const { chat, native } = makeRoutedSellers()
+  const tools = [{ type: 'namespace', name: 'mail', tools: [{ type: 'function', name: 'search', parameters: { type: 'object', properties: {} } }] }]
   // The saved router, and one pinned as the model.
-  for (const model of ['antseed', `${routingPeer.peerId}@alpha-route`]) {
-    for (const [choice, asked] of [[{ namespace: 'docs', name: 'search' }, 'docs.search'], [{ name: 'search' }, 'search']] as const) {
-      const refused = await run(model, choice)
-      assert.deepEqual([refused.sent, refused.failed, refused.status, refused.routerNamed], [[], [], 400, false])
+  for (const pinned of [false, true]) {
+    for (const [choice, asked] of [
+      [{ type: 'function', namespace: 'docs', name: 'search' }, 'docs.search'], [{ type: 'function', name: 'search' }, 'search'],
+      [{ type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', name: 'search' }] }, 'search'],
+    ] as const) {
+      const refused = await askColdRouter([chat, native], { tools, tool_choice: choice }, pinned)
+      assert.deepEqual([refused.paths, refused.failed, refused.status, refused.routerNamed], [[], [], 400, false])
       assert.deepEqual(refused.error, {
         message: `Tool choice '${asked}' not found in 'tools' parameter.`, type: 'invalid_request_error', param: 'tool_choice', code: null,
       })
@@ -5450,8 +5468,74 @@ test('a request that forces a function it does not have gets the 400 before a ro
       assert.deepEqual(requests.map(({ event, properties }) => [event, properties['outcome'], properties['failure_reason'], properties['sellers_tried']]),
         [['buyer_request_finished', 'failed', 'local_error', '0']])
     }
-    const served = await run(model, { namespace: 'mail', name: 'search' })
-    assert.deepEqual([served.sent, served.status, served.routerNamed], [['/v1/routing/models', '/v1/routing/rank', '/v1/chat/completions'], 200, true])
+    const served = await askColdRouter([chat], { tools, tool_choice: { type: 'function', namespace: 'mail', name: 'search' } }, pinned)
+    assert.deepEqual([served.paths, served.status, served.routerNamed], [['/v1/routing/models', '/v1/routing/rank', '/v1/chat/completions'], 200, true])
+  }
+})
+
+test('a routed request keeps a function that a tool search loaded, for a seller of its own protocol and of another', async () => {
+  const { chat, native } = makeRoutedSellers()
+  const search = { type: 'function', name: 'search', description: 'Searches.', parameters: { type: 'object', properties: {} }, strict: false }
+  const request = {
+    tools: [{ type: 'namespace', name: 'mail', description: 'Mail.', tools: [search] }, { type: 'tool_search', execution: 'client', description: 'Finds tools.', parameters: { type: 'object', properties: {} } }],
+    input: [
+      { type: 'message', role: 'user', content: 'Find it.' },
+      { type: 'tool_search_call', call_id: 'find', execution: 'client', status: 'completed', arguments: { query: 'search' } },
+      { type: 'tool_search_output', call_id: 'find', execution: 'client', status: 'completed', tools: [search] },
+    ],
+    tool_choice: { type: 'function', name: 'search' },
+  }
+  const own = await askColdRouter([native], request)
+  assert.deepEqual([own.paths, own.status], [['/v1/routing/models', '/v1/routing/rank', '/v1/responses'], 200])
+  const { tools, input, tool_choice } = own.sent.at(-1)!.body
+  assert.deepEqual({ tools, input, tool_choice }, request)
+
+  const translated = await askColdRouter([chat], request)
+  assert.deepEqual([translated.paths.at(-1), translated.status], ['/v1/chat/completions', 200])
+  const { body } = translated.sent.at(-1)!
+  assert.deepEqual([body.tools.map((tool: any) => tool.function.name), body.tool_choice], [['mail__search', 'search'], { type: 'function', function: { name: 'search' } }])
+})
+
+test('a routed request whose tool choice only its own protocol can follow is ranked among those sellers, or refused before it is paid for', async () => {
+  const { chat, native } = makeRoutedSellers()
+  const fn = { type: 'function', name: 'read', parameters: { type: 'object', properties: {} } }
+  const request = { tools: [fn, { type: 'web_search' }], tool_choice: { type: 'allowed_tools', mode: 'required', tools: [{ type: 'web_search' }] } }
+  const ranked = await askColdRouter([chat, native], request)
+  assert.deepEqual([ranked.paths, ranked.status], [['/v1/routing/models', '/v1/routing/rank', '/v1/responses'], 200])
+  assert.ok(ranked.sent[1]!.body.routing.candidates.every(({ id }: { id: string }) => id.endsWith(`@${native.peerId}`)))
+  assert.deepEqual(ranked.sent[2]!.body.tool_choice, request.tool_choice)
+
+  const refused = await askColdRouter([chat], request)
+  assert.deepEqual([refused.paths, refused.failed, refused.status, refused.error.param], [[], [], 400, 'tool_choice'])
+})
+
+test('a seller of another protocol gets only the functions `allowed_tools` allows', async () => {
+  const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })
+  for (const [provider, protocol, required] of [['openai', 'openai-chat-completions', 'required'], ['anthropic', 'anthropic-messages', { type: 'any' }]] as const) {
+    const peer = makePeer('a', [provider])
+    peer.providerServiceApiProtocols = { [provider]: { services: { 'model-a': [protocol] } } }
+    const proxy = makeBuyerProxyWithPeers([peer], [peer])
+    let sent: any
+    // The seller calls `write` when it is offered.
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent = JSON.parse(Buffer.from(request.body).toString())
+      const offered: string[] = sent.tools.map((tool: any) => tool.function?.name ?? tool.name)
+      const name = offered.includes('write') ? 'write' : 'read'
+      const answer = protocol === 'anthropic-messages'
+        ? { id: 'msg_1', type: 'message', role: 'assistant', model: 'model-a', content: [{ type: 'tool_use', id: 'call_1', name, input: {} }], stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 } }
+        : { id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name, arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(answer)) }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses', headers: { 'x-antseed-pin-peer': peer.peerId },
+      body: {
+        model: 'model-a', input: 'hi', tools: [fn('read'), { type: 'namespace', name: 'files', tools: [fn('write')] }],
+        tool_choice: { type: 'allowed_tools', mode: 'required', tools: [{ type: 'function', name: 'read' }] },
+      },
+    }))
+    assert.equal(res.statusCode, 200, res.body)
+    assert.deepEqual([sent.tools.length, sent.tool_choice], [1, required])
+    assert.deepEqual(JSON.parse(res.body).output.map((item: any) => [item.type, item.namespace, item.name]), [['function_call', undefined, 'read']])
   }
 })
 

@@ -1065,12 +1065,14 @@ export interface ChatStreamCallbacks {
 }
 
 const LEAKED_THINK_CLOSERS = ['</mm:think>', '</think>'];
+// What goes on with a sentence that began with the tag: a space and a word, or punctuation that begins no answer.
+const TAG_IN_SENTENCE = /^(?:[ \t]+\S|[:;,.!?…–—：；，。、！？\p{Pe}\p{Pf}])/u;
 
 /**
  * Removes a closing think tag that opens a Chat Completions answer: some sellers send the model's reasoning
  * apart but leave the tag that ended it in `content`. Without reasoning (`reasoned`) the tag is the model's own
- * text and stays, as does one that a sentence goes on after (`</think> closes a block.`): a leaked tag has the
- * answer or a line break right behind it. `push` takes the content alone and holds a tag back until more of it
+ * text and stays, as does one that a sentence goes on after (`</think> closes a block.`, `</think>: the end`): a
+ * leaked tag has the answer or a line break right behind it. `push` takes the content alone and holds a tag back until more of it
  * comes. `flush`, when none will, gives up what is held: a tag nothing followed is the answer itself, unless the
  * answer has more than its content (`hasMore`: a tool call or a refusal).
  */
@@ -1097,7 +1099,7 @@ export function createLeakedThinkCloserFilter(): {
       settled = true;
       held = '';
       const rest = text.slice(closer?.length ?? 0);
-      return !/^[ \t]+\S/.test(rest) ? rest : text;
+      return TAG_IN_SENTENCE.test(rest) ? text : rest;
     },
     flush(hasMore) {
       const text = held;

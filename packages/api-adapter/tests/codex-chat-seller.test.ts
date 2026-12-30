@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { missingForcedFunctionRejection, transformRequest } from '../src/request-transform.js';
+import { toolChoiceRejection, transformRequest } from '../src/request-transform.js';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter, type ServiceApiStreamTransformOptions } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
@@ -135,7 +135,10 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
     }
   });
 
-  it.each(['</think> closes a reasoning block.', '</mm:think>\tcloses one too.'])(
+  it.each([
+    '</think> closes a reasoning block.', '</mm:think>\tcloses one too.', '</think>: closes the reasoning block.', '</mm:think>: closes the reasoning block.',
+    '</think>, like </mm:think>, closes one.', '</think>) ends it.', '</think>。', '</think>— the closing tag.',
+  ])(
     'stays when a sentence goes on after it, even after reasoning: %j', (text) => {
       for (const deltas of [[text], [...text]]) {
         const frames = [thoughts, ...deltas.map((content) => chunk({ content })), chunk({}, 'stop')];
@@ -150,6 +153,8 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
   it.each([
     ['a line break', { reasoning_content: 'Hm.' }, '</think>\n\nDone.', '\n\nDone.'],
     ['a space and a line break', { reasoning: 'Hm.' }, '</think> \nDone.', ' \nDone.'],
+    ['Markdown', { reasoning_content: 'Hm.' }, '</think>**Done.**', '**Done.**'],
+    ['a list', { reasoning_content: 'Hm.' }, '</think>- Done.', '- Done.'],
     ['text, after encrypted reasoning', { reasoning_content: 'opaque', reasoning_encrypted: true }, '</think>Done.', 'Done.'],
   ])('is removed before %s', (_case, reasoning, text, said) => {
     for (const deltas of [[text], [...text]]) {
@@ -184,6 +189,54 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
         output: [expect.objectContaining({ type: 'function_call', name: 'run', status: 'incomplete' })],
       });
     }
+  });
+});
+
+describe('text a chat seller sends between the parts of a call', () => {
+  const args = '{"file":"a"}';
+  const part = (index: number, fields: Json, id?: string): Json => ({ tool_calls: [{ index, ...(id ? { id, type: 'function' } : {}), function: fields }] });
+  /** Reads the blocks as a Messages client does: one open at a time, and nothing for one that has stopped. */
+  const blocks = (out: Json[]): Json[] => {
+    const read: Json[] = [];
+    let current: number | null = null;
+    for (const event of out) {
+      if (event.type === 'content_block_start') {
+        expect([current, event.index]).toEqual([null, read.length]);
+        current = event.index;
+        read.push(event.content_block.type === 'text' ? { text: '' } : { name: event.content_block.name, input: '' });
+      } else if (event.type === 'content_block_delta') {
+        expect(event.index).toBe(current);
+        if (event.delta.type === 'text_delta') read[event.index]!.text += event.delta.text;
+        else read[event.index]!.input += event.delta.partial_json;
+      } else if (event.type === 'content_block_stop') {
+        expect(event.index).toBe(current);
+        current = null;
+      }
+    }
+    expect(current).toBeNull();
+    expect(out.at(-1)!.type).toBe('message_stop');
+    return read;
+  };
+
+  it('comes after the call for a Messages client, whose block is stopped only when its arguments are whole', () => {
+    const toolNames = new Set(['read', 'read_file']);
+    const frames = [part(0, { name: 'read' }, 'a'), { content: 'Check' }, part(0, { name: '_file', arguments: '{"file":' }), { content: 'ing' }, part(0, { arguments: '"a"}' })];
+    const file = { name: 'read_file', input: args };
+    const end = chunk({}, 'tool_calls');
+    expect(blocks(stream(MESSAGES, [...frames.map((delta) => chunk(delta)), end], { toolNames }))).toEqual([file, { text: 'Checking' }]);
+    // The text is not held longer than the call needs.
+    const { feed } = open({ to: MESSAGES, toolNames });
+    expect(streamedText(frames.flatMap((delta) => feed(chunk(delta))))).toBe('Checking');
+    // With a second call behind the text, everything keeps the seller's order.
+    const second = [part(1, { name: 'read_file', arguments: '{"file":' }, 'b'), { content: 'Last' }, part(0, { arguments: '"a"}' }), part(1, { arguments: '"a"}' })];
+    expect(blocks(stream(MESSAGES, [...[...frames.slice(0, 4), ...second].map((delta) => chunk(delta)), end], { toolNames }))).toEqual([file, { text: 'Checking' }, file, { text: 'Last' }]);
+  });
+
+  it('is not lost when the arguments never become whole, and a call that got more after its end is not reopened', () => {
+    const cut = [part(0, { name: 'run', arguments: '{"file":' }, 'a'), { content: 'Checking' }].map((delta) => chunk(delta));
+    expect(blocks(stream(MESSAGES, [...cut, chunk({}, 'length')]))).toEqual([{ name: 'run', input: '{"file":' }, { text: 'Checking' }]);
+    const late = [part(0, { name: 'run', arguments: args }, 'a'), { content: 'Checking' }, part(0, { arguments: '\n' })].map((delta) => chunk(delta));
+    expect(blocks(stream(MESSAGES, [...late, chunk({}, 'tool_calls')]))).toEqual([{ name: 'run', input: args }, { text: 'Checking' }]);
   });
 });
 
@@ -631,20 +684,74 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     }
   });
 
-  it('can be checked for a missing forced function before a seller is known, with the answer a translation gives', () => {
-    const tools = [namespace('mail', [fn('search')]), fn('run')];
-    const early = (toolChoice: unknown, path = '/v1/responses', body = JSON.stringify({ model: 'm', input: 'hi', tools, tool_choice: toolChoice })) =>
-      missingForcedFunctionRejection({ requestId: 'r', method: 'POST', path, headers: {}, body: encoder.encode(body) });
-    for (const choice of [{ namespace: 'docs', name: 'search' }, { name: 'search' }]) {
-      const { rejection } = send(tools, 'hi', CHAT, { type: 'function', ...choice });
+  it('stay out when `allowed_tools` leaves them out, by the name the client gave them, and its mode is kept', () => {
+    const allow = (mode: string, ...allowed: Json[]): Json => ({ type: 'allowed_tools', mode, tools: allowed });
+    const read = { type: 'function', name: 'read' };
+    const tools = [fn('read'), namespace('files', [fn('write'), fn('search')]), namespace('mail', [fn('search')]), { type: 'web_search' }];
+    for (const [to, modes] of [[CHAT, { auto: 'auto', required: 'required' }], [MESSAGES, { auto: { type: 'auto' }, required: { type: 'any' } }]] as const) {
+      const offered = (choice: Json) => {
+        const { body, rejection, namespacedTools } = send(tools, 'hi', to, choice);
+        return { rejection, choice: body.tool_choice, tools: names(body).map((name) => [namespacedTools?.get(name)?.namespace, name]) };
+      };
+      for (const mode of ['auto', 'required'] as const) {
+        expect(offered(allow(mode, read, { type: 'web_search' }))).toEqual({ choice: modes[mode], tools: [[undefined, 'read']] });
+        // The names are given out after that: nothing else that is offered is called `search`.
+        expect(offered(allow(mode, { type: 'function', namespace: 'mail', name: 'search' }))).toEqual({ choice: modes[mode], tools: [['mail', 'search']] });
+        expect(offered(allow(mode, { type: 'namespace', name: 'files' })).tools).toEqual([['files', 'write'], ['files', 'search']]);
+        expect(offered(allow(mode, { type: 'namespace', name: 'files', tools: [{ type: 'function', name: 'write' }] })).tools).toEqual([['files', 'write']]);
+        for (const [missing, asked] of [[{ namespace: 'docs', name: 'search' }, 'docs.search'], [{ name: 'write' }, 'write'], [{ name: 'gone' }, 'gone']] as const) {
+          const { rejection } = offered(allow(mode, read, { type: 'function', ...missing }));
+          expect([rejection?.statusCode, JSON.parse(decoder.decode(rejection!.body)).error.message]).toEqual([400, `Tool choice '${asked}' not found in 'tools' parameter.`]);
+        }
+      }
+      // Only tools that such a seller can't run: it may answer without one, but it can't be made to call one.
+      expect(offered(allow('auto', { type: 'web_search' }))).toEqual({ choice: undefined, tools: [] });
+      expect(offered(allow('required', { type: 'web_search' })).rejection?.statusCode).toBe(400);
+    }
+  });
+
+  it('are told apart from a function that a tool search loaded', () => {
+    const loaded = (...found: Json[]): Json[] => [
+      { type: 'message', role: 'user', content: 'Find it.' },
+      { type: 'tool_search_call', call_id: 'find', execution: 'client', status: 'completed', arguments: { query: 'search' } },
+      { type: 'tool_search_output', call_id: 'find', execution: 'client', status: 'completed', tools: found },
+    ];
+    const tools = [namespace('mail', [fn('search')]), { type: 'tool_search', execution: 'client' }];
+    for (const to of [CHAT, MESSAGES]) {
+      const plain = send(tools, loaded(fn('search')), to, { type: 'function', name: 'search' });
+      expect([names(plain.body), plain.forcedToolName, plain.rejection]).toEqual([['mail__search', 'search'], 'search', undefined]);
+      const mail = send(tools, loaded(fn('search')), to, { type: 'function', namespace: 'mail', name: 'search' });
+      expect([mail.forcedToolName, mail.namespacedTools!.get('mail__search')]).toEqual(['mail__search', { namespace: 'mail', name: 'search' }]);
+      // One that the request also defines itself is sent once.
+      const again = send([...tools, fn('run')], [...loaded(namespace('mail', [fn('search'), fn('open')]), fn('run'))], to);
+      expect(names(again.body)).toEqual(['search', 'run', 'open']);
+      expect(again.namespacedTools!.get('open')).toEqual({ namespace: 'mail', name: 'open' });
+    }
+  });
+
+  it('can be checked for a tool choice no seller can follow before one is known, with the answer a translation gives', () => {
+    const tools = [namespace('mail', [fn('search')]), fn('run'), { type: 'web_search' }];
+    const early = (toolChoice: unknown, fields: Json = {}, path = '/v1/responses') =>
+      toolChoiceRejection({ requestId: 'r', method: 'POST', path, headers: {}, body: encoder.encode(JSON.stringify({ model: 'm', input: 'hi', tools, tool_choice: toolChoice, ...fields })) });
+    const search = { type: 'function', name: 'search' };
+    const allowed = { type: 'allowed_tools', mode: 'required', tools: [search] };
+    for (const choice of [{ ...search, namespace: 'docs' }, search, allowed]) {
+      const { rejection } = send(tools, 'hi', CHAT, choice);
       expect(rejection).toBeDefined();
-      expect(early({ type: 'function', ...choice })).toEqual(rejection);
-      expect(early({ type: 'function', ...choice }, '/v1/chat/completions')).toBeNull();
+      expect(early(choice)).toEqual({ response: rejection, translatedOnly: false });
+      expect(early(choice, {}, '/v1/chat/completions')).toBeNull();
+      // The function may be in what the request only points to: a seller that speaks Responses can tell.
+      for (const context of [{ previous_response_id: 'resp_1' }, { conversation: 'conv_1' }, { prompt: { id: 'pmpt_1' } }]) {
+        expect(early(choice, context)).toEqual({ response: rejection, translatedOnly: true });
+      }
     }
-    for (const choice of [undefined, 'required', { type: 'function', namespace: 'mail', name: 'search' }, { type: 'function', name: 'run' }, { type: 'function', name: 'gone' }]) {
-      expect(early(choice)).toBeNull();
+    const hosted = { ...allowed, tools: [{ type: 'web_search' }] };
+    expect(early(hosted)).toEqual({ response: send(tools, 'hi', CHAT, hosted).rejection, translatedOnly: true });
+    const loaded = { input: [{ type: 'tool_search_output', call_id: 'find', tools: [fn('search')] }] };
+    for (const [choice, fields] of [[undefined], ['required'], [{ ...search, namespace: 'mail' }], [{ type: 'function', name: 'run' }], [{ type: 'function', name: 'gone' }], [search, loaded], [allowed, loaded]] as Array<[unknown, Json?]>) {
+      expect(early(choice, fields)).toBeNull();
     }
-    expect(early(undefined, '/v1/responses', 'not json')).toBeNull();
+    expect(toolChoiceRejection({ requestId: 'r', method: 'POST', path: '/v1/responses', headers: {}, body: encoder.encode('not json') })).toBeNull();
   });
 
   it('leave a call to a plain function without a namespace', () => {

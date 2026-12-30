@@ -1,10 +1,10 @@
 import type { SerializedHttpRequest, SerializedHttpResponse, ServiceApiProtocol } from './types.js';
 import { detectRequestServiceApiProtocol } from './detect.js';
 import {
-  missingForcedFunction,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
+  normalizeResponsesToolUse,
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
@@ -179,29 +179,30 @@ export function transformRequest(
     namespacedTools: new Map((normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : []))),
     toolNames,
     ...(forcedToolName ? { forcedToolName } : {}),
-    ...(toolChoice?.type === 'missing_function' ? { rejection: missingFunctionResponse(request.requestId, toolChoice.name) } : {}),
+    ...(toolChoice?.type === 'refused' ? { rejection: refusedToolChoiceResponse(request.requestId, toolChoice.reason) } : {}),
   };
 }
 
 /**
- * The `rejection` that `transformRequest` gives a Responses request which forces a function it does not have, or
- * null. It is the same for every seller, so a caller can ask before it pays to find one.
+ * The `rejection` that `transformRequest` gives a request for its tool choice, or null, for a caller that must pay to
+ * find a seller. `translatedOnly`: a seller that speaks the request's own protocol may still take it.
  */
-export function missingForcedFunctionRejection(request: SerializedHttpRequest): SerializedHttpResponse | null {
+export function toolChoiceRejection(request: SerializedHttpRequest): { response: SerializedHttpResponse; translatedOnly: boolean } | null {
   if (detectRequestServiceApiProtocol(request) !== 'openai-responses') return null;
   const body = parseJsonObject(request.body);
-  const name = body ? missingForcedFunction(body) : undefined;
-  return name === undefined ? null : missingFunctionResponse(request.requestId, name);
+  const toolChoice = body ? normalizeResponsesToolUse(body).toolChoice : undefined;
+  if (typeof toolChoice !== 'object' || toolChoice.type !== 'refused') return null;
+  return { response: refusedToolChoiceResponse(request.requestId, toolChoice.reason), translatedOnly: toolChoice.translatedOnly };
 }
 
-/** What OpenAI answers a request that forces a function it does not have. Only a Responses request is refused here. */
-function missingFunctionResponse(requestId: string, name: string): SerializedHttpResponse {
+/** The 400 OpenAI gives a tool choice it can't follow. Only a Responses request is refused here. */
+function refusedToolChoiceResponse(requestId: string, message: string): SerializedHttpResponse {
   return {
     requestId,
     statusCode: 400,
     headers: { 'content-type': 'application/json' },
     body: encodeJson({
-      error: { message: `Tool choice '${name}' not found in 'tools' parameter.`, type: 'invalid_request_error', param: 'tool_choice', code: null },
+      error: { message, type: 'invalid_request_error', param: 'tool_choice', code: null },
     }),
   };
 }

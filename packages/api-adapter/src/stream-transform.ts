@@ -707,14 +707,15 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   let openTextIndex: number | null = null;
   const toolBlockIndexes = new Map<number, number>();
   let openToolIndex: number | null = null;
-  // The open tool block's arguments so far, and the calls that started while
-  // they were still incomplete. Some upstreams interleave parallel calls'
-  // argument chunks; an Anthropic block can't take deltas once stopped, so a
-  // later call waits (start and deltas, in order) until the open one's
-  // arguments are whole JSON, then streams. Calls that arrive one after
-  // another stream as they come.
+  // The open tool block's arguments so far, and what came while they were
+  // still incomplete: text, and calls with their deltas. Some upstreams
+  // interleave parallel calls' argument chunks, or text; an Anthropic block
+  // can't take deltas once stopped, so what comes later waits, in order,
+  // until the open call has ended or its arguments are whole JSON, then
+  // streams. What arrives one after another streams as it comes.
   let openToolArguments = '';
-  const heldTools = new Map<number, { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] }>();
+  const endedTools = new Set<number>();
+  const held: Array<{ start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] } | { text: string }> = [];
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
 
@@ -782,20 +783,40 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     openToolArguments = '';
   };
 
+  const canCloseTool = (): boolean => openToolIndex === null || endedTools.has(openToolIndex) || isWholeJson(openToolArguments);
+
+  const emitText = (emitted: Array<{ event?: string; data: unknown | string }>, text: string): void => {
+    closeOpenTool(emitted);
+    if (openTextIndex === null) {
+      openTextIndex = nextBlockIndex++;
+      emitted.push({
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: openTextIndex, content_block: { type: 'text', text: '' } },
+      });
+    }
+    emitted.push({
+      event: 'content_block_delta',
+      data: { type: 'content_block_delta', index: openTextIndex, delta: { type: 'text_delta', text } },
+    });
+  };
+
+  /** Only the open call: one whose block has stopped had its whole arguments, and can't take more. */
   const emitToolDelta = (emitted: Array<{ event?: string; data: unknown | string }>, index: number, partialJson: string): void => {
-    const blockIndex = toolBlockIndexes.get(index);
-    if (blockIndex === undefined) return;
+    if (index !== openToolIndex) return;
+    openToolArguments += partialJson;
     emitted.push({
       event: 'content_block_delta',
       data: {
         type: 'content_block_delta',
-        index: blockIndex,
+        index: toolBlockIndexes.get(index),
         delta: { type: 'input_json_delta', partial_json: partialJson },
       },
     });
   };
 
   const openTool = (emitted: Array<{ event?: string; data: unknown | string }>, event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>): void => {
+    closeText(emitted);
+    closeOpenTool(emitted);
     const blockIndex = nextBlockIndex++;
     toolBlockIndexes.set(event.index, blockIndex);
     emitted.push({
@@ -815,18 +836,22 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     openToolArguments = '';
   };
 
-  /** Streams held calls in order while the open block is done (`all`: every one, at the end of the response). */
-  const releaseHeldTools = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
-    while (heldTools.size > 0 && (all || openToolIndex === null || isWholeJson(openToolArguments))) {
-      const [index, held] = heldTools.entries().next().value!;
-      heldTools.delete(index);
-      closeOpenTool(emitted);
-      openTool(emitted, held.start);
-      for (const delta of held.deltas) {
-        emitToolDelta(emitted, index, delta);
-        openToolArguments += delta;
+  /** Streams what is held, in order, while the open block is done (`all`: everything, at the end of the response). */
+  const releaseHeld = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
+    while (held.length > 0 && (all || canCloseTool())) {
+      const next = held.shift()!;
+      if ('text' in next) {
+        emitText(emitted, next.text);
+        continue;
       }
+      openTool(emitted, next.start);
+      for (const delta of next.deltas) emitToolDelta(emitted, next.start.index, delta);
     }
+  };
+
+  const heldTool = (index: number) => {
+    for (const entry of held) if ('start' in entry && entry.start.index === index) return entry;
+    return undefined;
   };
 
   return {
@@ -864,55 +889,42 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         if (event.type === 'text_delta') {
           startMessage(emitted, null);
           closeThinking(emitted);
-          releaseHeldTools(emitted, true);
-          closeOpenTool(emitted);
-          if (openTextIndex === null) {
-            openTextIndex = nextBlockIndex++;
-            emitted.push({
-              event: 'content_block_start',
-              data: { type: 'content_block_start', index: openTextIndex, content_block: { type: 'text', text: '' } },
-            });
-          }
-          emitted.push({
-            event: 'content_block_delta',
-            data: { type: 'content_block_delta', index: openTextIndex, delta: { type: 'text_delta', text: event.delta } },
-          });
+          if (held.length > 0 || !canCloseTool()) held.push({ text: event.delta });
+          else emitText(emitted, event.delta);
           continue;
         }
 
         if (event.type === 'tool_call_start') {
           startMessage(emitted, null);
           closeThinking(emitted);
-          closeText(emitted);
-          if (openToolIndex === event.index || heldTools.has(event.index)) continue;
-          if (openToolIndex !== null && (heldTools.size > 0 || !isWholeJson(openToolArguments))) {
-            heldTools.set(event.index, { start: event, deltas: [] });
-            continue;
-          }
-          closeOpenTool(emitted);
-          openTool(emitted, event);
+          if (openToolIndex === event.index || heldTool(event.index)) continue;
+          if (held.length > 0 || !canCloseTool()) held.push({ start: event, deltas: [] });
+          else openTool(emitted, event);
           continue;
         }
 
         if (event.type === 'tool_call_delta') {
           startMessage(emitted, null);
-          const held = heldTools.get(event.index);
-          if (held) {
-            held.deltas.push(event.argumentsDelta);
+          const waiting = heldTool(event.index);
+          if (waiting) {
+            waiting.deltas.push(event.argumentsDelta);
             continue;
           }
           emitToolDelta(emitted, event.index, event.argumentsDelta);
-          if (event.index === openToolIndex) {
-            openToolArguments += event.argumentsDelta;
-            releaseHeldTools(emitted, false);
-          }
+          releaseHeld(emitted, false);
+          continue;
+        }
+
+        if (event.type === 'tool_call_done') {
+          endedTools.add(event.index);
+          releaseHeld(emitted, false);
           continue;
         }
 
         if (event.type === 'response_done') {
           startMessage(emitted, null);
           closeThinking(emitted);
-          releaseHeldTools(emitted, true);
+          releaseHeld(emitted, true);
           closeOpenTool(emitted);
           closeText(emitted);
           emitted.push({

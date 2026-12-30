@@ -91,10 +91,10 @@ import {
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   extractRequestBodyFields,
-  missingForcedFunctionRejection,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseOutcome,
+  toolChoiceRejection,
   transformRequest,
   transformResponseWithOutcome,
   withoutAdapterReasoningItems,
@@ -5178,17 +5178,19 @@ export class BuyerProxy {
     // Both paths return an inference answer; only the router path buys a recommendation first.
     // Set only when the request goes through the router and passed its checks.
     let routerPeers: PeerInfo[] | null = null
+    let refusedTranslation: SerializedHttpResponse | null = null
     if (activeSelection && useModelRouter) {
       if (invalidRouting) {
         sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' } })
         return
       }
-      // Before a ranking is paid for: no seller the router could name has the function either.
-      const rejection = missingForcedFunctionRejection(serializedReq)
-      if (rejection) {
-        writeDispatchFailure(res, adapterRejection(rejection))
+      // Before a ranking is paid for: no seller the router could name can follow the tool choice either.
+      const refusedToolChoice = toolChoiceRejection(serializedReq)
+      if (refusedToolChoice && !refusedToolChoice.translatedOnly) {
+        writeDispatchFailure(res, adapterRejection(refusedToolChoice.response))
         return
       }
+      refusedTranslation = refusedToolChoice?.response ?? null
       routerPeers = await this._getPeers()
       const refusal = this._routerRefusal(activeSelection, requestPolicy, routerPeers)
       if (refusal) {
@@ -5198,7 +5200,7 @@ export class BuyerProxy {
       }
     }
     try {
-      if (activeSelection && routerPeers) await this._dispatchViaModelRouter(res, context, activeSelection, routerPeers)
+      if (activeSelection && routerPeers) await this._dispatchViaModelRouter(res, context, activeSelection, routerPeers, refusedTranslation)
       else await this._dispatchDirectModelRequest(res, context)
     } finally {
       this._endRequestConversations(context.trackedRequestIds)
@@ -5208,12 +5210,14 @@ export class BuyerProxy {
   /**
    * Buy ranked recommendations, then send each one through the normal inference path
    * until one succeeds. A failed exact peer falls back to the next recommendation.
+   * `refusedTranslation` is the answer when no seller takes the request untranslated: its tool choice can't be translated.
    */
   private async _dispatchViaModelRouter(
     res: ServerResponse,
     context: BuyerDispatchContext,
     selection: RouterSelection,
     peers: PeerInfo[],
+    refusedTranslation: SerializedHttpResponse | null,
   ): Promise<void> {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
     const conversationId = this._trackRouterConversation(context)
@@ -5242,7 +5246,11 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly: refusedTranslation !== null }))
+      if (refusedTranslation && candidates.length === 0) {
+        writeDispatchFailure(res, adapterRejection(refusedTranslation))
+        return
+      }
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
