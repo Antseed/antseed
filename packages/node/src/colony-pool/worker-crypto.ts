@@ -635,7 +635,7 @@ export class ResponseOpener {
   private complete = false;
   private readonly authenticatedUsage = new UsageTally();
   /** The same authenticated usage as a seller from before the details subset reads it (`extractUsageBeforeDetailsSubset`). */
-  private readonly authenticatedUsageBeforeDetailsSubset = new UsageTally(false, false, extractUsageBeforeDetailsSubset);
+  private readonly authenticatedUsageBeforeDetailsSubset = new UsageTally(false, extractUsageBeforeDetailsSubset);
   private readonly clearUsage = new UsageTally();
 
   /** The response's own key, once its worker and salt arrived. */

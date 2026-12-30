@@ -16,7 +16,6 @@ import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
-import { createStreamingAdapter } from '@antseed/api-adapter';
 import { estimateRequestPromptTokens, parseResponseUsage, promptForChecks, requestSentPricing } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
@@ -237,7 +236,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
-  it('counts a split Messages stream whole at its context tier, in the bill, the buyer\'s check and the translation, and a flat price as every buyer reads it', async () => {
+  it('counts a split Messages stream whole at its context tier, in the bill and the buyer\'s check, and a flat price as every buyer reads it', async () => {
     // 100 + 50 when it starts and 30 writes when it ends: only the whole 180 reach the tier.
     const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 });
     const tiered: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 160, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 3 }] };
@@ -247,12 +246,6 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect(served.spent).toBe(430n);
     expect(await settle(tiered, served)).toEqual({ owed: 430n, verified: 430n, signed: 430n });
     expect([...served.response.body.toString().matchAll(/"estimated_cost":([^,}]+)/g)].at(-1)![1]).toBe('0.00043');
-
-    const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: 'openai-chat-completions' })!;
-    adapter.adaptStart({ ...served.response, body: new Uint8Array(0) });
-    const translated = Buffer.concat(adapter.adaptChunk({ requestId: 'req-1', data: served.response.body, done: true }).map((chunk) => chunk.data)).toString();
-    expect(JSON.parse(translated.split('\n').filter((line) => line.includes('"usage":{')).at(-1)!.slice(6)).usage)
-      .toMatchObject({ prompt_tokens: 180, prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } });
 
     // At a flat price an older buyer counts 150, so that stays the bill.
     for (const capabilities of [[], [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1]]) {

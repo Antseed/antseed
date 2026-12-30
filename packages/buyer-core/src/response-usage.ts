@@ -27,7 +27,7 @@ export function parseResponseUsage(body: Uint8Array, pricing?: ServiceTokenPrici
  * `estimated` counts only when the stream reports nothing else.
  */
 export function streamUsage(events: Iterable<StreamEvent>, mergeSplit = false, read: UsageReader = extractUsage): ResponseUsage {
-  const tally = new UsageTally(mergeSplit, false, read);
+  const tally = new UsageTally(mergeSplit, read);
   for (const event of events) {
     for (const value of event.values) tally.add(value);
   }

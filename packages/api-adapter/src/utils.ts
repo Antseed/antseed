@@ -404,8 +404,7 @@ const emptyUsage = (): TokenUsage => ({ inputTokens: 0, outputTokens: 0, freshIn
  * A Messages stream may split its input over events, each naming some of the counts. With `mergeSplit` the
  * last value named for each count stands, 0 included, unless that leaves no input at all. Without it each
  * event is read alone, and the report with the most input counts: how flat prices are billed, since every released
- * buyer checks them that way. The last input report counts instead with `mergeSplit`, in every API's stream, and with
- * `lastInput`: what a client of a translated answer is shown.
+ * buyer checks them that way. The last input report counts instead with `mergeSplit`, in every API's stream.
  */
 export class UsageTally {
   private readonly final = emptyUsage();
@@ -415,7 +414,7 @@ export class UsageTally {
   private readonly finalFields: Record<string, unknown> = {};
   private readonly estimatedFields: Record<string, unknown> = {};
 
-  constructor(private readonly mergeSplit = false, private readonly lastInput = false, private readonly read: UsageReader = extractUsage) {}
+  constructor(private readonly mergeSplit = false, private readonly read: UsageReader = extractUsage) {}
 
   /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
   add(value: unknown): void {
@@ -433,7 +432,7 @@ export class UsageTally {
     if (merge && hasInput) for (const [name, count] of named) fields[name] = count;
     this.reportedAny = true;
     if (!estimated) this.finalReported = true;
-    if (hasInput && (this.mergeSplit || this.lastInput || usage.inputTokens >= total.inputTokens)) {
+    if (hasInput && (this.mergeSplit || usage.inputTokens >= total.inputTokens)) {
       // A report that repeats the input without naming its cache writes leaves the known count standing.
       const repeated = usage.inputTokens === total.inputTokens && usage.cachedInputTokens === total.cachedInputTokens;
       const cacheWrites = usage.cacheWriteInputTokens ?? (repeated ? total.cacheWriteInputTokens : undefined);
@@ -454,17 +453,6 @@ export class UsageTally {
   get usage(): TokenUsage {
     return { ...(this.finalReported ? this.final : this.estimated) };
   }
-}
-
-/**
- * `usage`, as a stream reported it last, with the input counts the tally read, so a translated answer keeps
- * the cache hits and cache writes that a later report leaves out.
- */
-export function withBilledInput(usage: ReportedUsage, tally: UsageTally): ReportedUsage {
-  const { outputTokens: _last, ...input } = tally.usage;
-  if (input.inputTokens === 0 && usage.inputTokens === 0) return usage;
-  const { cacheWriteInputTokens: _replaced, ...reported } = usage;
-  return { ...reported, ...input };
 }
 
 export function extractProviderResponseFacts(parsed: Record<string, unknown>): ProviderResponseFacts {
@@ -897,43 +885,15 @@ export function anthropicStopReasonToCanonical(stopReason: unknown): string | nu
   return stopReason;
 }
 
-/** The cache hits and cache writes inside an OpenAI input count, under the details field of its API; nothing when there are none. */
-function openAICacheDetails(usage: ReportedUsage, detailsField: 'prompt_tokens_details' | 'input_tokens_details'): Record<string, unknown> {
-  const details = {
-    ...(usage.cachedInputTokens > 0 ? { cached_tokens: usage.cachedInputTokens } : {}),
-    ...(usage.cacheWriteInputTokens ? { cache_write_tokens: usage.cacheWriteInputTokens } : {}),
-  };
-  return Object.keys(details).length > 0 ? { [detailsField]: details } : {};
-}
-
 export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     input_tokens: usage.inputTokens,
     output_tokens: usage.outputTokens,
     total_tokens: usage.inputTokens + usage.outputTokens,
-    ...openAICacheDetails(usage, 'input_tokens_details'),
+    ...(usage.cachedInputTokens > 0
+      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+      : {}),
     ...reasoningUsageFields(usage, 'openai-responses'),
-  };
-}
-
-export function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...openAICacheDetails(usage, 'prompt_tokens_details'),
-    ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-/** Messages usage: `input_tokens` is what is left beside the cache hits and the cache writes. */
-export function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.freshInputTokens - (usage.cacheWriteInputTokens ?? 0),
-    output_tokens: usage.outputTokens,
-    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-    ...(usage.cacheWriteInputTokens ? { cache_creation_input_tokens: usage.cacheWriteInputTokens } : {}),
-    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 
@@ -1177,7 +1137,6 @@ export function createChatStreamParser(
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
-  const tally = new UsageTally(false, true);
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   let sawDoneMarker = false;
@@ -1244,8 +1203,7 @@ export function createChatStreamParser(
         if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
 
         if (p.usage && typeof p.usage === 'object') {
-          tally.add(p);
-          usage = withBilledInput(extractReportedUsage(p, 'openai-chat-completions'), tally);
+          usage = extractReportedUsage(p, 'openai-chat-completions');
         }
 
         // Once the first finish reason arrives, only trailing usage and [DONE] still matter.
