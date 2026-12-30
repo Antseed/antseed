@@ -373,7 +373,8 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
             const id = typeof block.id === 'string' ? block.id : `call_${index + 1}`;
-            const name = typeof block.name === 'string' ? block.name : 'tool';
+            // Left empty when the seller gave none: the client's renderer names a stand-in, never a real tool.
+            const name = typeof block.name === 'string' ? block.name : '';
             toolCalls.set(index, { index, id, name, arguments: '' });
             emitted.push({ type: 'tool_call_start', index, id, name });
           }
@@ -403,7 +404,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             emitStart(emitted);
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
-            const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
+            const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: '', arguments: '' };
             toolCalls.set(index, { ...existing, arguments: existing.arguments + delta.partial_json });
             emitted.push({ type: 'tool_call_delta', index, argumentsDelta: delta.partial_json });
           }

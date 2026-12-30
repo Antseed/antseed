@@ -1122,7 +1122,10 @@ export interface SellerToolNames {
  */
 function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames): {
   add(part: string): void;
-  /** The name as far as it came, or null when it can be read as two of `toolNames` and neither was forced. */
+  /**
+   * The name as far as it came, or null when the call can't be told: the name can be read as two of `toolNames`
+   * and neither was forced, or it went from one of them to another.
+   */
   read(): string | null;
   /** Whether the name is `name`, or can become it with more parts. */
   canBe(name: string): boolean;
@@ -1130,12 +1133,16 @@ function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames):
   isReady(): boolean;
 } {
   let readings = new Set(['']);
+  // Readings of what came after a whole name of `toolNames`, as a name of its own.
+  let switched = new Set<string>();
   // The name when it is none of `toolNames`.
   let unknown = '';
+  const isKnown = (name: string): boolean => toolNames?.has(name) === true;
   const read = (): string | null => {
     if (forcedToolName && readings.has(forcedToolName)) return forcedToolName;
-    const known = [...readings].filter((name) => toolNames?.has(name));
-    return known.length > 1 ? null : known[0] ?? unknown;
+    const known = [...readings].filter(isKnown);
+    if (known.length > 1 || (known.length === 0 && [...switched].some(isKnown))) return null;
+    return known[0] ?? unknown;
   };
   const canBe = (name: string): boolean =>
     (toolNames ? [...readings].some((reading) => name.startsWith(reading)) : name === unknown);
@@ -1145,16 +1152,18 @@ function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames):
     isReady() {
       if (!toolNames) return unknown.length > 0;
       const name = read();
-      if (name === null || !toolNames.has(name)) return false;
+      if (name === null || !isKnown(name)) return false;
       return ![...toolNames].some((other) => other !== name && canBe(other));
     },
     add(part) {
       unknown = part.startsWith(unknown) ? part : unknown + part;
       if (!toolNames) return;
       const names = [...toolNames];
-      readings = new Set([...readings]
+      const extend = (from: Iterable<string>): Set<string> => new Set([...from]
         .flatMap((name) => (part.startsWith(name) ? [part, name + part] : [name + part]))
         .filter((name) => names.some((known) => known.startsWith(name))));
+      switched = extend([...readings].some(isKnown) ? [...switched, ''] : switched);
+      readings = extend(readings);
     },
   };
 }
@@ -1197,7 +1206,7 @@ export function createChatStreamParser(
     if (waiting.length > 0) waiting.push(report);
     else report();
   };
-  // A call that can't be told from one to another tool: the client is told of no more, so it runs neither.
+  // A call that can't be told from one to another tool (see `read`): the client is told of no more, so it runs neither.
   let ambiguous = false;
   const failAmbiguous = () => {
     ambiguous = true;

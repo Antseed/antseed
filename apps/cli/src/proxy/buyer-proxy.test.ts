@@ -5365,7 +5365,7 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
   }
 })
 
-test('a request that forces a function it does not have gets a 400, and no seller of another protocol gets the request', async () => {
+test('a request that forces a function it does not have gets a 400, and no seller of another protocol gets the request or counts as tried', async () => {
   const peers = ['a', 'b'].map((id) => {
     const peer = makePeer(id, ['openai'])
     peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
@@ -5374,20 +5374,31 @@ test('a request that forces a function it does not have gets a 400, and no selle
   })
   const tools = [{ type: 'namespace', name: 'mail', tools: [{ type: 'function', name: 'search', parameters: { type: 'object', properties: {} } }] }]
   for (const headers of [{}, { 'x-antseed-pin-peer': peers[0]!.peerId }] as Array<Record<string, string>>) {
-    for (const stream of [false, true]) {
-      const proxy = makeBuyerProxyWithPeers(peers, peers)
+    for (const [stream, name] of [[false, 'search'], [true, 'search'], [false, 'timeout']] as const) {
+      const { events, telemetry } = makeTelemetry()
+      const proxy = makeBuyerProxyWithPeers(peers, peers, null, undefined, undefined, undefined, { telemetry })
       let sent = 0
       const failed: string[] = []
       ;(proxy as any)._node.sendRequest = (proxy as any)._node.sendRequestStream = async () => { sent += 1; throw new Error('not expected') }
       ;(proxy as any)._recordSellerFailure = (peerId: string) => { failed.push(peerId) }
-      const res = await invokeProxy(proxy, makeProxyRequest({
-        path: '/v1/responses', headers,
-        body: { model: 'model-a', stream, input: 'hi', tools, tool_choice: { type: 'function', namespace: 'docs', name: 'search' } },
-      }))
-      assert.deepEqual([res.statusCode, sent, failed], [400, 0, []])
-      assert.deepEqual(JSON.parse(res.body).error, {
-        message: "Tool choice 'docs.search' not found in 'tools' parameter.", type: 'invalid_request_error', param: 'tool_choice', code: null,
-      })
+      const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/responses`, {
+          method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+          body: JSON.stringify({ model: 'model-a', stream, input: 'hi', tools, tool_choice: { type: 'function', namespace: 'docs', name } }),
+        })
+        assert.deepEqual([res.status, sent, failed], [400, 0, []])
+        assert.deepEqual((await res.json() as { error: unknown }).error, {
+          message: `Tool choice 'docs.${name}' not found in 'tools' parameter.`, type: 'invalid_request_error', param: 'tool_choice', code: null,
+        })
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+        await telemetry.close()
+      }
+      const requests = events.filter((event) => event.event.startsWith('buyer_') && /request_finished|seller_attempt/.test(event.event))
+      assert.deepEqual(requests.map(({ event, properties }) => [event, properties['outcome'], properties['failure_reason'], properties['sellers_tried'], properties['seller_id']]),
+        [['buyer_request_finished', 'failed', 'local_error', '0', undefined]])
     }
   }
 })

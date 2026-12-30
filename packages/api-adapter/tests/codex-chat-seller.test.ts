@@ -490,6 +490,28 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       }
     });
 
+    it('get no call when the name changes from one tool to another while the call waits', () => {
+      const declared = [fn('Read'), fn('ReadMcpResourceTool'), fn('Write')];
+      const deltas = (...parts: Json[]): Json[][] => parts.map((delta, index) => [{ ...(index === 0 ? first() : {}), ...delta }]);
+      for (const forced of [undefined, { name: 'Read' }, { name: 'Write' }]) {
+        for (const parts of [
+          [part('Read', ''), part(undefined, '{}'), part('Write', '')],
+          [part('Read', '{}'), part('Wri', ''), part('te', '')],
+          [part('Read', ''), part('Read', '{}'), part('Wri', ''), part('Write', '')],
+        ]) {
+          const out = answer(deltas(...parts), { declared, forced });
+          expect([added(out), out.at(-1)!.type]).toEqual([[], 'response.failed']);
+          const messages = answer(deltas(...parts), { declared, forced, to: MESSAGES });
+          expect([messages.some((event) => event.type === 'content_block_start'), messages.at(-1)!.type]).toEqual([false, 'error']);
+        }
+      }
+      // The rest of the longer name, and a name no tool has, are still read as they come.
+      for (const [rest, name] of [['McpResourceTool', 'ReadMcpResourceTool'], ['Directory', 'ReadDirectory']]) {
+        const out = answer(deltas(part('Read', ''), part(undefined, '{}'), part(rest, '')), { declared });
+        expect(named(out.at(-1)!.response.output)).toEqual([[undefined, name]]);
+      }
+    });
+
     it('get the longer call when arguments without a name come between the parts of its name', () => {
       const deltas = [[{ ...first(), ...part('read', '') }], [part(undefined, '{"path":')], [part('_file', '"a"')], [part(undefined, '}')]];
       for (const forced of [undefined, { name: 'read' }, { name: 'read_file' }]) {
@@ -567,6 +589,28 @@ describe('the functions of a Responses namespace tool, for a seller of another p
         expect(item).not.toHaveProperty('namespace');
       }
     });
+  });
+
+  it('are never picked for a call a Messages seller did not name, only for one it named tool', () => {
+    const { namespacedTools, toolNames } = send([namespace('example', [fn('tool')]), fn('run')], 'hi', MESSAGES);
+    const sse = (event: Json): string => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+    const answer = (name?: string, started = true): Json[] => {
+      const out = stream(RESPONSES, [
+        { type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 1 } } },
+        ...(started ? [{ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'use_1', input: {}, ...(name === undefined ? {} : { name }) } }] : []),
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } },
+        { type: 'message_stop' },
+      ].map(sse), { from: MESSAGES, namespacedTools, toolNames });
+      return [...out.filter((event) => /output_item\.(added|done)$/.test(event.type)).map((event) => event.item), ...out.at(-1)!.response.output];
+    };
+    for (const items of [answer(), answer(''), answer(undefined, false)]) {
+      expect(items.length).toBeGreaterThan(1);
+      for (const item of items) expect([item.namespace, item.name]).toEqual([undefined, 'tool']);
+    }
+    expect(answer('tool').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill(['example', 'tool']));
+    expect(answer('run').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill([undefined, 'run']));
   });
 
   it('are never picked in place of a forced function the request does not have: the client gets the 400 of its own API', () => {

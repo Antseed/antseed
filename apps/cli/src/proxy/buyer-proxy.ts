@@ -6392,7 +6392,6 @@ export class BuyerProxy {
       teeBinding?: string | null
     } = {},
   ): Promise<PeerDispatchResult> {
-    traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
@@ -6539,7 +6538,7 @@ export class BuyerProxy {
       if (transformed.rejection) {
         // The client's own mistake: no other seller is tried, and none is blamed.
         const { statusCode, headers, body } = transformed.rejection
-        return dispatchFailure(statusCode, { ...headers, [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' }, body)
+        return dispatchFailure(statusCode, { ...headers, [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' }, body, { buyerFault: true })
       }
       requestForPeer = {
         ...transformed.request,
@@ -6594,6 +6593,8 @@ export class BuyerProxy {
       log(`Outbound request shape: ${summarizeRequestShape(requestForPeer)}`)
     }
     log(`Routing to peer ${selectedPeer.peerId.slice(0, 12)}...`)
+    // Only from here on: a request refused above was sent to no seller.
+    traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     this._markModelActivity()
 
     // Forward through P2P
