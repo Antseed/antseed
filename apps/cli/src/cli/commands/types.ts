@@ -1,7 +1,6 @@
 import type { Command } from 'commander';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { isTruthyEnv } from '../../plugins/env.js';
 
 /** All command registration functions follow this signature */
 export type RegisterCommandFn = (program: Command) => void;
@@ -28,6 +27,12 @@ function resolvePathWithHome(pathLike: string, fallbackAbsolutePath: string): st
     return join(homedir(), raw.slice(2));
   }
   return resolve(raw);
+}
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on';
 }
 
 /**
