@@ -38,7 +38,7 @@ import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
 import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesFast, type ServicePricing } from './pricing.js';
+import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { extractUsageBeforeDetailsSubset, nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
@@ -1221,13 +1221,13 @@ export class BuyerPaymentNegotiator {
       ? sentPricing
       : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
-    const inputTokens = estimateTokensFromBytesFast(request.body);
+    const inputTokens = estimateTokensFromBytesSampled(request.body);
     const outputLimit = requestedMaxOutputTokens(request.body);
     const usage = boundedUsage({
       inputTokens,
       freshInputTokens: inputTokens,
       cachedInputTokens: 0,
-      outputTokens: Math.max(estimateTokensFromBytesFast(partial.body), outputLimit),
+      outputTokens: Math.max(estimateTokensFromBytesSampled(partial.body), outputLimit),
     }, request.body.length, undefined, outputLimit);
     const costUsdc = computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing);
     debugLog(
