@@ -41,21 +41,26 @@ function waitingRead<T>(value: T) {
   return { reached, release, read: async (): Promise<T> => { reach(); await released; return value; } };
 }
 
-/** Serves one request, and measures the heap it holds while `chainRead` waits. */
+/** Serves one request, after `first` when given (left running), and measures the heap it holds while `chainRead` waits. */
 async function serveWhileWaiting(options: {
   path: string;
   body: Uint8Array;
+  first?: Uint8Array;
   chainRead: { reached: Promise<void>; release: () => void };
   provider?: Partial<Provider>;
   deps?: Record<string, unknown>;
 }): Promise<{ statusCode: number; heldBytes: number }> {
+  const upstream = waitingRead(undefined);
   const provider: Provider = {
     name: 'p',
     services: ['test-model'],
     pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
-    maxConcurrency: 1,
-    handleRequest: vi.fn(async (request: SerializedHttpRequest) => ({ requestId: request.requestId, statusCode: 200, headers: HEADERS, body: encoder.encode('{}') })),
-    getCapacity: () => ({ current: 0, max: 1 }),
+    maxConcurrency: 2,
+    handleRequest: vi.fn(async (request: SerializedHttpRequest) => {
+      await upstream.read();
+      return { requestId: request.requestId, statusCode: 200, headers: HEADERS, body: encoder.encode('{}') };
+    }),
+    getCapacity: () => ({ current: 0, max: 2 }),
     ...options.provider,
   };
   const handler = new SellerRequestHandler({
@@ -76,22 +81,33 @@ async function serveWhileWaiting(options: {
     emit: () => false,
     ...options.deps,
   } as any);
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false), remoteAddress: '127.0.0.1' };
+  const conn = { on: vi.fn(), send: vi.fn(), hasRemoteCapability: vi.fn(() => false), remoteAddress: '127.0.0.1' };
   const { mux } = handler.handleConnection(
     conn as any,
     '22'.repeat(20),
     { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any,
     new VerificationMux(conn as any),
   );
-  const payload = encodeHttpRequest({ requestId: 'req-1', method: 'POST', path: options.path, headers: HEADERS, body: options.body });
+  const frame = (messageId: number, requestId: string, body: Uint8Array) => ({
+    type: MessageType.HttpRequest, messageId, payload: encodeHttpRequest({ requestId, method: 'POST', path: options.path, headers: HEADERS, body }),
+  });
+  let running: Promise<void> | undefined;
+  if (options.first) {
+    running = mux.handleFrame(frame(1, 'first', options.first)) as Promise<void>;
+    await upstream.reached;
+  }
+  const measured = frame(2, 'measured', options.body);
   const before = await heapInUse();
-  const served = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload });
+  const served = mux.handleFrame(measured);
   await Promise.race([options.chainRead.reached, served.then(() => { throw new Error('answered without the chain read'); })]);
   const heldBytes = await heapInUse() - before;
   options.chainRead.release();
   await served;
-  const frame = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).find((m) => m.type === MessageType.HttpResponse)!;
-  return { statusCode: decodeHttpResponse(frame.payload).statusCode, heldBytes };
+  upstream.release();
+  await running;
+  const answer = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message)
+    .filter((m) => m.type === MessageType.HttpResponse).map((m) => decodeHttpResponse(m.payload)).find((r) => r.requestId === 'measured')!;
+  return { statusCode: answer.statusCode, heldBytes };
 }
 
 // Only a request's bytes count toward the seller's limit on requests in flight, so what a waiting
@@ -137,5 +153,41 @@ describe('the memory a request holds while the seller waits', () => {
     });
     expect(heldBytes).toBeLessThan(body.length / 4);
     expect(statusCode).toBe(402);
+  });
+
+  /** A buyer with an open channel it has not signed a payment on, whose reserve one request in flight nearly fills. */
+  const unpaidChannel = (firstPayment: () => Promise<unknown>) => ({
+    hasSession: () => true,
+    hasClosingChannel: () => false,
+    getChannelByPeer: () => ({ sessionId: '0x' + 'ab'.repeat(32), authMax: '0' }),
+    waitForPendingAuths: async () => {},
+    getAcceptedCumulative: () => 0n,
+    getCumulativeSpend: () => 0n,
+    getEffectiveReserveMax: () => 1_500_000n,
+    getReserveMax: () => 1_500_000n,
+    isChannelBlocked: () => false,
+    beginBillableRequest: () => {},
+    endBillableRequest: () => {},
+    recordSpend: () => {},
+    awaitAcceptedAtLeast: firstPayment,
+  });
+
+  it('holds only bytes while a request with only a unit price waits for room on an unpaid channel', async () => {
+    const image = { model: 'test-model', prompt: 'a cat', n: 1 };
+    const body = bodyOfSmallValues(image);
+    const firstPayment = waitingRead(false);
+    const { statusCode, heldBytes } = await serveWhileWaiting({
+      path: '/v1/images/generations',
+      first: encoder.encode(JSON.stringify(image)),
+      body,
+      chainRead: firstPayment,
+      provider: {
+        serviceApiProtocols: { 'test-model': ['openai-images'] },
+        serviceUnitBillingModels: { 'test-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 1 }] } } },
+      } as Partial<Provider>,
+      deps: { sellerPaymentManager: unpaidChannel(firstPayment.read) },
+    });
+    expect(heldBytes).toBeLessThan(body.length / 4);
+    expect(statusCode).toBe(429);
   });
 });

@@ -11,6 +11,7 @@ import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import { VerificationMux } from '../src/verification/index.js';
+import { paymentManager } from './helpers/paid-seller.js';
 
 // Counts how often a request's prompt is counted; the count itself is the real one.
 vi.mock('@antseed/buyer-core', async (importOriginal) => {
@@ -40,16 +41,23 @@ function provider(price = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }): Pr
 
 async function serveAndCountLargeDecodes(
   body: Uint8Array,
-  options: { freeTier?: SellerFreeTierLimiter; limiter?: SellerBuyerLimiter; price?: { inputUsdPerMillion: number; outputUsdPerMillion: number } } = {},
+  options: {
+    freeTier?: SellerFreeTierLimiter;
+    limiter?: SellerBuyerLimiter;
+    price?: { inputUsdPerMillion: number; outputUsdPerMillion: number };
+    /** The buyer has an open channel it has paid nothing on yet. */
+    unpaidChannel?: boolean;
+    contentType?: string;
+  } = {},
 ): Promise<{ statusCode: number; largeDecodes: number }> {
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
     providers: [provider(options.price)],
-    sellerPaymentManager: {
+    sellerPaymentManager: (options.unpaidChannel ? paymentManager(true).manager : {
       hasSession: () => false,
       getChannelByPeer: () => null,
       getPaymentRequirements: () => ({ minBudgetPerRequest: '0', suggestedAmount: '0' }),
-    } as any,
+    }) as any,
     sessionTracker: null,
     channelsClient: {} as any,
     announcer: null,
@@ -79,7 +87,7 @@ async function serveAndCountLargeDecodes(
         requestId: 'req-1',
         method: 'POST',
         path: '/v1/chat/completions',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': options.contentType ?? 'application/json' },
         body,
       }),
     });
@@ -122,8 +130,34 @@ describe('how often a seller reads and counts a request', () => {
 
   it('does not count a paid request without a payment session', async () => {
     const body = encoder.encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'seed '.repeat(400_000) }] }));
-    expect((await serveAndCountLargeDecodes(body, { price: PAID })).statusCode).toBe(402);
+    const { statusCode, largeDecodes } = await serveAndCountLargeDecodes(body, { price: PAID });
+    expect(statusCode).toBe(402);
+    // The two JSON parses only.
+    expect(largeDecodes).toBeLessThanOrEqual(2);
     expect(counts()).toBe(0);
+  });
+
+  it('counts a request once for the buyer limits and its hold on an unpaid channel', async () => {
+    const body = encoder.encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'seed '.repeat(400_000) }] }));
+    const limiter = new SellerBuyerLimiter({ maxTokensPerBuyer: 10_000_000, windowMinutes: 60 }, () => null);
+    const { statusCode, largeDecodes } = await serveAndCountLargeDecodes(body, { price: PAID, limiter, unpaidChannel: true });
+    expect(statusCode).toBe(200);
+    // The two JSON parses, and the count.
+    expect(largeDecodes).toBeLessThanOrEqual(3);
+    expect(counts()).toBe(1);
+  });
+
+  it('counts a multipart form once for the buyer limits and its hold on an unpaid channel', async () => {
+    const part = (name: string, value: string) => `--b0undary\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+    const file = `--b0undary\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\n${'seed '.repeat(400_000)}\r\n`;
+    const body = encoder.encode(`${part('model', 'test-model')}${file}--b0undary--\r\n`);
+    const limiter = new SellerBuyerLimiter({ maxTokensPerBuyer: 10_000_000, windowMinutes: 60 }, () => null);
+    const { statusCode, largeDecodes } = await serveAndCountLargeDecodes(body, {
+      price: PAID, limiter, unpaidChannel: true, contentType: 'multipart/form-data; boundary=b0undary',
+    });
+    expect(statusCode).toBe(200);
+    // The form's fields are read once, and its size is counted once.
+    expect(largeDecodes).toBeLessThanOrEqual(2);
   });
 
   it('counts a paid request once for the buyer limits and a free allowance', async () => {
