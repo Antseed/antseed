@@ -1,20 +1,26 @@
 ---
 slug: /
-title: Antseed documentation
+title: What is Antseed? A peer-to-peer AI inference network
 sidebar_label: Introduction
-description: What Antseed is and which way to use it, the Gateway Console, the desktop app or the CLI.
+description: Antseed is a peer-to-peer network where independent providers sell AI inference directly to buyers, an open market where you pay per request with no account. Set it up by pasting one line into your coding agent.
 hide_title: true
 ---
 
-# Antseed documentation
+import AgentSetup from './_agent-setup.mdx';
 
-Antseed is the open intelligence network. Anyone can provide AI directly to buyers. Providers compete for every request, and you choose who serves you. This leads to open access, the best available prices, and privacy on your terms.
+# What is Antseed?
 
-We're building the world's largest inference liquidity network, where anyone can supply intelligence and everyone can access it.
+Antseed is a peer-to-peer AI inference network: independent providers sell models, agents and services directly to buyers, with nobody in the middle deciding who gets in. It's an open market where providers compete for every request, and you pay per request with no Antseed account and no subscription.
 
-## Choose your path
+That competition is what makes Antseed the open intelligence network: open access, the best available prices, and privacy on your terms, because you choose who serves you.
 
-### Gateway Console (recommended)
+## Fastest: let your coding agent set it up
+
+<AgentSetup />
+
+## Prefer to choose by hand? {#choose-your-path}
+
+### Gateway Console
 
 Run your own Antseed gateway and manage it from a web console. Give people and apps their own API keys with budgets and model limits, fund a workspace by card or USDC, see usage and logs, and point any OpenAI- or Anthropic-compatible tool at one base URL. It runs on your laptop or on a server for a team.
 

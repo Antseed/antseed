@@ -17,7 +17,7 @@ import { paidRequest } from '../shared/signed-free-allowance.js'
 import { createCrowdDeadline, createCrowdVoteCache } from '../shared/crowd-votes.js'
 import { tallyCrowdVotes } from '../shared/token-tolerance.js'
 import { asError, peerComparisonKey, untilAbortedOr } from '../../utils.js'
-import { askSignedInput, checkSignedInput } from './signed-input.js'
+import { askSignedInput, checkSignedInput, type SignedCountReading } from './signed-input.js'
 
 /**
  * The tokenizer pre-check: a cheap screen `verifier run` runs before a seller's KBF questions.
@@ -937,6 +937,22 @@ export function describeTokenizerMismatch(record: TokenizerPrecheckV1): string {
  * `auditedPeerId` is the seller the evidence is about: no other seller's pair may be its own.
  */
 export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPeerId?: string): void {
+  // Evidence holds no record of which reader counted it. A CLI from before `prompt_tokens_details.cached_tokens`
+  // beside `input_tokens` was read as part of the input counted every response the older way, so a record holds
+  // when it follows wholly from one reading: counts from both in one record could make a difference neither run
+  // would have signed.
+  try {
+    validateTokenizerPrecheckAs(record, auditedPeerId, 'current')
+  } catch (error) {
+    try {
+      validateTokenizerPrecheckAs(record, auditedPeerId, 'beforeDetailsSubset')
+    } catch {
+      throw error
+    }
+  }
+}
+
+function validateTokenizerPrecheckAs(record: TokenizerPrecheckV1, auditedPeerId: string | undefined, reading: SignedCountReading): void {
   const rule = tokenizerPrecheckRuleById(record.rule?.id)
   // Stored evidence is canonical JSON, so its keys are not in the rule's order.
   if (!rule || canonicalJsonStringify(rule) !== canonicalJsonStringify(record.rule)) throw new Error('tokenizer pre-check uses an unknown rule')
@@ -952,7 +968,7 @@ export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPe
     if (round.seller.length > rule.sellerAsks) throw new Error(`${where}: the seller was asked more often than the rule allows`)
     for (const ask of round.seller) {
       for (const [request, content] of askedTexts(ask, round)) {
-        const problem = checkSignedInput(request, content)
+        const problem = checkSignedInput(request, content, reading)
         if (problem === 'usage') throw new Error(`${where}: the seller's input tokens are not the ones in its signed responses`)
         if (problem === 'mismatch') throw new Error(`${where}: the seller's signed request is not the round's text`)
       }
@@ -1000,7 +1016,7 @@ export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPe
     const tallied = tokenizerCrowd(crowd.deltas, firstRound, rule, crowd.requests, crowd.backers)
     if (canonicalJsonStringify(tallied) !== canonicalJsonStringify(crowd)) throw new Error('tokenizer pre-check crowd does not follow from its differences')
     if (!crowd.deltas.includes(record.rounds[0]!.seller[0]!.delta)) throw new Error('tokenizer pre-check crowd leaves out the seller\'s own difference')
-    validateTokenizerBackers(crowd, record.rounds[0]!, firstRound, rule, new Set(requestIds), auditedPeerId)
+    validateTokenizerBackers(crowd, record.rounds[0]!, firstRound, rule, new Set(requestIds), auditedPeerId, reading)
   }
   // A seller off in every round is a mismatch only when the model's other sellers back the reference.
   const outcome = judgedOutcome === 'mismatch' && tokenizerCrowdObjection(crowd, judged[0]!.referenceDelta, rule) !== null ? 'inconclusive' : judgedOutcome
@@ -1025,6 +1041,7 @@ function validateTokenizerBackers(
   rule: TokenizerPrecheckRule,
   requestIds: Set<string>,
   auditedPeerId: string | undefined,
+  reading: SignedCountReading,
 ): void {
   const backers = Array.isArray(crowd.backers) ? crowd.backers : []
   if (backers.length !== crowd.agree) {
@@ -1042,7 +1059,7 @@ function validateTokenizerBackers(
     if (!ask?.probed) throw new Error(`${where} has no signed pair`)
     if (cacheBlocks(ask, rule)) throw new Error(`${where}: its response reports cached input`)
     for (const [request, content] of askedTexts(ask, probe)) {
-      const problem = checkSignedInput(request, content)
+      const problem = checkSignedInput(request, content, reading)
       if (problem === 'usage') throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
       if (problem === 'mismatch') throw new Error(`${where}: its signed request is not the first round's text`)
       const signer = request.responseAuth?.record?.sellerPeerId
@@ -1307,6 +1324,8 @@ const SAMPLE_USAGE_BODIES: readonly string[] = [
   '{"usage":{"prompt_tokens":1e3}}',
   '{"usage":{"prompt_tokens":0,"completion_tokens":0}}',
   '{"usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":108}}}',
+  // Fresh-only input_tokens beside prompt_tokens_details: the cached tokens are part of the input, not added to it.
+  '{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30},"cache_read_input_tokens":20}}',
   '{"usage":{"prompt_tokens":802,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":770}}}',
   '{"choices":[]}',
   '{"usage":{"prompt_tokens":0,"prompt_tokens_details":{"cached_tokens":12}}}',

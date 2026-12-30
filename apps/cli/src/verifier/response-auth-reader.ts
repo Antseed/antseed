@@ -12,6 +12,7 @@ import {
   type StoredResponseAuth,
 } from '@antseed/node'
 import { BUYER_ERROR_HEADER } from '../proxy/telemetry.js'
+import { sameModelService } from './service-discovery.js'
 import { normalized, sleep } from './utils.js'
 
 export const DEFAULT_RESPONSE_AUTH_WAIT_TIMEOUT_MS = 35_000
@@ -170,9 +171,14 @@ export function createResponseAuthReader(
   }
 }
 
+/**
+ * Whether a seller signed for the service asked: any spelling of it by the rule sellers are admitted with
+ * (`sameModelService`), or another enrolled name of the model. The buyer proxy may send another spelling the seller
+ * lists (`gpt-6-2-sol` for `gpt-6.2-sol`), and the seller signs the name it was sent.
+ */
 export function matchesEnrolledService(requested: string, signed: string, serviceAliases: readonly string[] = []): boolean {
   const aliases = serviceAliases.map(normalized)
-  return normalized(requested) === normalized(signed)
+  return sameModelService(requested, signed)
     || (aliases.includes(normalized(requested)) && aliases.includes(normalized(signed)))
 }
 

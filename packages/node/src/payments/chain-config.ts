@@ -102,7 +102,7 @@ export type VerificationV2ModuleKey = (typeof VERIFICATION_V2_MODULE_KEYS)[numbe
 export type VerificationV2Addresses = Record<VerificationV2AddressKey, string> & Partial<Record<VerificationV2ModuleKey, string>>;
 export type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey | VerificationV2ModuleKey}Address`, string>>;
 /**
- * V2 verification (M006) deployment fields: `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
+ * V2 verification (M007) deployment fields: `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
  * `AntseedVerificationRewards`, `AntseedKbfAuditsV2`, and their deployment block floor. All four
  * addresses or none (`verificationV2Addresses`); without them a chain has only V1, if anything.
  * `AntseedEpochBoundaries` and `AntseedBillingAudits` (M008) are optional modules on top of them.
@@ -205,6 +205,17 @@ export function getChainConfig(chainId?: ChainId | string): ChainConfig {
   if (!chainId) return withRecognizedUsageDefaults(CHAIN_CONFIGS[DEFAULT_CHAIN_ID]);
   const config = CHAIN_CONFIGS[chainId as ChainId];
   return withRecognizedUsageDefaults(config ?? CHAIN_CONFIGS[DEFAULT_CHAIN_ID]);
+}
+
+/**
+ * Whether `channelsAddress` is the AntseedChannels contract a chain config
+ * deploys on `evmChainId`. Any other address may be a seller facade in front
+ * of it, which only a probe of the contract tells.
+ */
+export function isDeployedChannelsContract(evmChainId: number, channelsAddress: string): boolean {
+  const address = channelsAddress.toLowerCase();
+  return Object.values(CHAIN_CONFIGS).some((chain) =>
+    chain.evmChainId === evmChainId && chain.channelsContractAddress.toLowerCase() === address);
 }
 
 /**

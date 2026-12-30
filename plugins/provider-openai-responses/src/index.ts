@@ -1,6 +1,6 @@
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 
 import type {
   AntseedProviderPlugin,
@@ -23,6 +23,7 @@ import {
   parseServicePricingJson,
   servicesAwaitingReasoning,
   upstreamModelOf,
+  writeJsonFileAtomic,
 } from '@antseed/provider-core';
 import { announceCodexReasoning, CODEX_LISTING_PROTOCOLS } from './reasoning.js';
 
@@ -176,9 +177,9 @@ function writeAuthContext(authFilePath: string, persisted: AuthFileShape, auth: 
     last_refresh: new Date().toISOString(),
   };
 
-  const tempPath = `${authFilePath}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(next, null, 2), 'utf8');
-  renameSync(tempPath, authFilePath);
+  // Owner-only, through a temp file of this write's own, so a concurrent refresh never shares it. Codex's directory may
+  // not be listable; failing after the new tokens are in place would only block the retry that needs them.
+  writeJsonFileAtomic(dirname(authFilePath), basename(authFilePath), next, { bestEffortDirectorySync: true });
 }
 
 async function refreshAuthContext(authFilePath: string): Promise<AuthContext> {

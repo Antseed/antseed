@@ -873,6 +873,25 @@ reported is not sent again.
 After a submit the CLI lists the results still waiting for another auditor (`agent 1234: DIFF 1/2`). Auditors don't recheck their own DIFFs; the
 confirmer's independent audit is the second check.
 
+To read other auditors' evidence through your own IPFS gateway, pass
+`--ipfs-gateway <url>` to `verifier run` and `verifier submit`. If you use
+`verifier watch`, it passes the URL to both steps for you.
+
+```bash
+antseed verifier watch --ipfs-gateway https://gateway.example.com/ipfs
+```
+
+Use the gateway's HTTP or HTTPS base URL, including its path (usually `/ipfs`).
+Leave out credentials, query strings and fragments. Keep secrets out of the
+path too, since error messages can include the URL.
+
+The CLI appends the CID and file path to the URL and uses only that gateway.
+Without the flag it tries `ipfs.io`, `gateway.pinata.cloud` and `dweb.link` in
+order. The verifier checks the evidence against the on-chain hash either way.
+Publishing to Pinata still requires `PINATA_JWT`.
+On a local fork, `verifier.testPublication` takes precedence and requires both
+the chain RPC and the test gateway to be local.
+
 Every seller of a model gets the same questions: the auditor's question set for
 the model and epoch (`<banksDir>/<model>/epochs/<epoch>/set.json`, method
 `epoch-shared-set-v1`), with two extra sets for close calls. Unless the run uses

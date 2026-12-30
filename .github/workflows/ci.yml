@@ -288,7 +288,7 @@ jobs:
             tests: test/verification/modules
           - part: migrations
             tests: test/migrations
-            args: --match-path 'test/migrations/{M006VerificationModules,M007TeeAttestation,M008BillingAudits}.t.sol' --skip 'test/migrations/M00[1-5]*'
+            args: --match-path 'test/migrations/M007VerificationModules.t.sol' --skip 'test/migrations/M00[1-6]*'
 
     steps:
       - *checkout

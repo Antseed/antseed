@@ -10,6 +10,7 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { PaymentRequiredPayload } from '../src/types/protocol.js';
+import { buyerFault } from '@antseed/buyer-core/errors';
 import { estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
 
 const enc = new TextEncoder();
@@ -228,6 +229,53 @@ describe('BuyerPaymentNegotiator', () => {
 
       expect(bpm.topUpReserve).toHaveBeenCalledOnce();
     });
+
+    describe('when a top-up after the last response fails', () => {
+      const channelId = '0x' + 'cc'.repeat(32);
+      const noDeposit = buyerFault('Insufficient buyer deposits for reserve top-up', 'buyer-deposits-insufficient');
+
+      beforeEach(async () => {
+        (bpm.signPerRequestAuth as ReturnType<typeof vi.fn>).mockResolvedValue({
+          payload: { channelId, cumulativeAmount: '90000', metadataHash: '0x' + 'aa'.repeat(32), metadata: '0x00', spendingAuthSig: '0x' + 'bb'.repeat(65) },
+          topUpNeeded: true,
+        });
+        (bpm as Record<string, unknown>).buildCloseChannelRequest = vi.fn().mockResolvedValue({ version: 1, channelId });
+        await simulateSuccessfulNegotiation(negotiator, bpm, peer, conn);
+        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue({ sessionId: channelId });
+        negotiator.estimateCostFromResponse(peer, {
+          requestId: 'req-1', statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 50 } })),
+        });
+      });
+
+      const close = () => negotiator.requestChannelClose(peer.peerId, conn, { timeoutMs: 50 });
+      const closeSent = () => (bpm as unknown as { buildCloseChannelRequest: ReturnType<typeof vi.fn> }).buildCloseChannelRequest.mock.calls.length > 0;
+
+      it('a close goes on without it when the deposits are too low', async () => {
+        (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(noDeposit);
+        await expect(close()).rejects.toThrow(/did not answer/);
+        expect(bpm.topUpReserve).toHaveBeenCalledOnce();
+        expect(closeSent()).toBe(true);
+      });
+
+      it('a close stops on any other top-up failure', async () => {
+        (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('persistence failed'));
+        await expect(close()).rejects.toThrow('persistence failed');
+        expect(closeSent()).toBe(false);
+      });
+
+      it('a close stops when the signing itself reports too low deposits', async () => {
+        (bpm.signPerRequestAuth as ReturnType<typeof vi.fn>).mockRejectedValue(noDeposit);
+        await expect(close()).rejects.toThrow(noDeposit.message);
+        expect(closeSent()).toBe(false);
+      });
+
+      it('signing outside a close still reports too low deposits', async () => {
+        (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(noDeposit);
+        await expect(negotiator.sendPostResponseAuth(peer, conn)).rejects.toThrow(noDeposit.message);
+      });
+    });
   });
 
   describe('recoverPendingReserveBeforeRequest', () => {
@@ -392,7 +440,6 @@ describe('BuyerPaymentNegotiator', () => {
         expect.anything(),
         85119n, // <— the catch-up target the seller asked for
         req.requestId,
-        1,
       );
       expect(result.action).toBe('retry');
     });
@@ -1292,6 +1339,52 @@ describe('BuyerPaymentNegotiator', () => {
       expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
     });
 
+    it('counts no more than 2,000,000 tokens added to the request\'s input, however long the answer took', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-slow', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 4_000_000, completion_tokens: 6 } })),
+      }, 'm', 'req-slow', requestBody, 20_000);
+
+      const inputTokens = requestBody.length + 2_000_000;
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, inputTokens, 6);
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-slow', expect.objectContaining({
+        costUsdc: BigInt(inputTokens + 6),
+      }));
+    });
+
+    it('counts cached input within the input bound', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.25 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-cached', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 4_000_000 } })),
+      }, 'm', 'req-cached', requestBody, 100);
+
+      // 100 ms: input, cache reads included, up to the request's bytes + 32,768 + 0.1 s × 200,000.
+      const inputTokens = requestBody.length + 32_768 + 20_000;
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-cached', expect.objectContaining({
+        costUsdc: BigInt(Math.round(inputTokens * 0.25 + 1)),
+        usage: expect.objectContaining({ inputTokens: BigInt(inputTokens), cachedInputTokens: BigInt(inputTokens) }),
+      }));
+      // 4,000,000 input tokens is far over the bound: flagged.
+      expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
+    });
+
+    it('pays cached input in full within the input bound', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.25 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-cached-in-bound', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 8_000 } })),
+      }, 'm', 'req-cached-in-bound', requestBody, 100);
+
+      // 100 fresh at $1, 8,000 cached at $0.25 and 10 output at $1 per million: priced as reported.
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-cached-in-bound', expect.objectContaining({ costUsdc: 2_110n }));
+      expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
+    });
+
     it('counts no more output than a few times the limit the request set', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', max_tokens: 1_000, messages: [{ role: 'user', content: 'Hi' }] }));
@@ -1310,6 +1403,43 @@ describe('BuyerPaymentNegotiator', () => {
         body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5_000 } })),
       }, 'm', 'req-little-over', requestBody, 60_000);
       expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
+    });
+
+    describe('an answer the caller gave up', () => {
+      const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+      const stream = (text: string) => enc.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text } }] })}\n\n`);
+      const outputCost = (requestId: string, body: Record<string, unknown>, partial: Uint8Array): bigint => {
+        const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }], ...body }));
+        negotiator.estimateCostFromPartialResponse(peer, { requestId, body: requestBody }, {
+          requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: partial,
+        }, 'm', pricing);
+        const call = (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.find((c) => c[1] === requestId);
+        expect(call?.[2]).toMatchObject({ cutOff: true });
+        // What is left after the request's input, at $1 per million: the output's cost.
+        return (call![2].costUsdc as bigint) - BigInt(estimateTokensFromBytesSampled(requestBody));
+      };
+      const longText = 'Seeds store a young plant, its food and a coat. '.repeat(90_000);
+
+      it('counts no more output than a few times the limit the request set, however much arrived', () => {
+        // max_tokens 10 allows 4 turns of 10 tokens, at $2 per million: 80.
+        expect(outputCost('cut-limited', { max_tokens: 10 }, stream(longText))).toBe(80n);
+      });
+
+      it('counts no more output than the bound of a request without a limit', () => {
+        const arrived = stream(longText);
+        expect(estimateTokensFromBytesSampled(arrived)).toBeGreaterThan(512_000);
+        // 4 turns of 128,000 tokens at $2 per million.
+        expect(outputCost('cut-unlimited', {}, arrived)).toBe(1_024_000n);
+      });
+
+      it('counts an honest answer cut off as before: its limit, or what arrived without one', () => {
+        const arrived = stream('Seeds grow. '.repeat(200));
+        expect(outputCost('cut-honest-limited', { max_tokens: 1_000 }, arrived)).toBe(2_000n);
+        expect(outputCost('cut-honest', {}, arrived)).toBe(BigInt(estimateTokensFromBytesSampled(arrived) * 2));
+        const reasoning = enc.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: 'Think about seeds. '.repeat(300) } }] })}\n\n`);
+        expect(outputCost('cut-reasoning', { max_completion_tokens: 4_000 }, reasoning)).toBe(8_000n);
+        expect(outputCost('cut-reasoning-unlimited', {}, reasoning)).toBe(BigInt(estimateTokensFromBytesSampled(reasoning) * 2));
+      });
     });
 
     it('counts no more output than a few times the default limit when the request sets none, however long it took', () => {

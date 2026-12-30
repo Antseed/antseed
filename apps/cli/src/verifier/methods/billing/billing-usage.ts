@@ -133,7 +133,7 @@ function validatedCount(value: unknown): number | undefined {
  * The usage counts of one answer body, read exactly as `extractUsage` bills them, from the top-level `usage` only.
  * Chat Completions: `prompt_tokens` is the whole input and the read (`prompt_tokens_details.cached_tokens`, or a
  * top-level `cache_read_input_tokens` / `prompt_cache_hit_tokens`, the larger) is a part of it. Responses:
- * `input_tokens` is the whole input when `input_tokens_details.cached_tokens` is there (even zero or null), and the
+ * `input_tokens` is the whole input when `cached_tokens` is in either details object (even zero or null), and the
  * read is that member. Messages: `input_tokens` is fresh only, and `cache_creation_input_tokens` and the read are
  * added. The total must equal `promptTokensOfBody` of the same bytes. Null when there is no strict reading.
  */
@@ -171,9 +171,9 @@ export function readSignedUsageCounts(body: Uint8Array): SignedUsageCountsV1 | n
   // The counts are what `extractUsage` bills of these accepted members; the verifier only decides which bytes pass.
   const extracted = extractUsage(answer)
   if (!Number.isSafeInteger(extracted.inputTokens) || extracted.inputTokens !== strictInput) return null
-  // As `extractUsage`: the input field decides the shape, and a Responses `cached_tokens` that is there, whatever its
-  // value (including null), makes `input_tokens` the whole input.
-  const subset = promptTokens !== undefined || inputDetails['cached_tokens'] !== undefined
+  // As `extractUsage`: `prompt_tokens`, or a `cached_tokens` in either details object, whatever its value (including
+  // null), makes the input count the whole input.
+  const subset = promptTokens !== undefined || promptDetails['cached_tokens'] !== undefined || inputDetails['cached_tokens'] !== undefined
   const cacheWrite = subset
     ? (validatedCount(promptDetails['cache_write_tokens']) ?? validatedCount(inputDetails['cache_write_tokens']) ?? 0)
     : (validatedCount(usage['cache_creation_input_tokens']) ?? 0)

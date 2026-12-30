@@ -1517,6 +1517,49 @@ test('the only seller of a model that is off the reference is asked its question
   assert.doesNotThrow(() => validateAuditMatchesSummary(evidence, result))
 })
 
+test('evidence stored before prompt_tokens_details beside input_tokens was read as part of the input can still be submitted', async () => {
+  // A seller that reports fresh-only input_tokens with its cache hits under prompt_tokens_details, the same on every
+  // ask, so the cache cancels out. A CLI from before the change stored each count with the 30 cached tokens added.
+  const { result, evidence } = await audit({ usage: (content) => ({ input_tokens: 300 + MODEL_TOKENIZER(content), output_tokens: 3, prompt_tokens_details: { cached_tokens: 30 } }) })
+  assert.equal(result.tokenizerPrecheck!.outcome, 'match')
+  assert.doesNotThrow(() => validateAuditMatchesSummary(evidence, result))
+  const storedWith = (added: number) => {
+    const copy = structuredClone(evidence)
+    for (const round of copy.tokenizerPrecheck!.rounds) {
+      for (const ask of round.seller) {
+        for (const request of [ask.base, ...(ask.probed ? [ask.probed] : [])]) request.signedInputTokens! += added
+      }
+    }
+    return copy
+  }
+  assert.doesNotThrow(() => validateAuditMatchesSummary(storedWith(30), result))
+  // A count that is neither reading of the signed bytes is still refused.
+  assert.throws(() => validateAuditMatchesSummary(storedWith(31), result), /not the ones in its signed responses/)
+})
+
+test('a stored pre-check holds under one usage reading at a time, never counts mixed from both', async () => {
+  // Fresh-only input_tokens with cache hits under prompt_tokens_details that differ between the asks (30, then 40):
+  // the cache does not cancel, so the check ends inconclusive on the first ask, whatever its difference.
+  const target = seller({ usage: (content, call) => ({ input_tokens: 300 + OTHER_TOKENIZER(content), output_tokens: 3, prompt_tokens_details: { cached_tokens: call % 2 === 1 ? 30 : 40 } }) })
+  const record = await precheck(target)
+  assert.equal(record.outcome, 'inconclusive')
+  assert.equal(record.rounds[0]!.seller.length, 1)
+  assert.doesNotThrow(() => validateTokenizerPrecheck(record))
+  const stored = (base: number, probed: number): TokenizerPrecheckV1 => {
+    const copy = structuredClone(record)
+    const ask = copy.rounds[0]!.seller[0]!
+    ask.base.signedInputTokens! += base
+    ask.probed!.signedInputTokens! += probed
+    ask.delta! += probed - base
+    return copy
+  }
+  // Written wholly by a CLI from before the change: each count has its cached tokens added.
+  assert.doesNotThrow(() => validateTokenizerPrecheck(stored(30, 40)))
+  // The base read as this CLI reads it and the follow-up the older way: each count is a reading of its own bytes,
+  // but their difference (40 larger) is neither run's.
+  assert.throws(() => validateTokenizerPrecheck(stored(0, 40)), /not the ones in its signed responses/)
+})
+
 test('a signed response with cached input and no count leaves a result that can be submitted', async () => {
   // A cheating seller could otherwise send this once and keep every verdict of its questions from being sent.
   // It is submitted on its questions: the pre-check had no result, which blocks no SAME.

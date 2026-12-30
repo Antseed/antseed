@@ -59,7 +59,7 @@ test('verifier submit and rewards expose the auditor controls', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')!
   const options = (name: string) => verifier.commands.find((entry) => entry.name() === name)!
     .options.map((option) => option.long)
-  assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--dry-run', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
+  assert.deepEqual(options('submit'), ['--run-id', '--no-publish-ipfs', '--ipfs-gateway', '--dry-run', '--auditor', '--yes', '--rpc-url', '--keystore', '--skip-version-check'])
   assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--recipient', '--rpc-url', '--keystore'])
 })
 
@@ -68,10 +68,48 @@ test('verifier run accepts one model, all configured models, or an auditor assig
   const run = verifier.commands.find((entry) => entry.name() === 'run')!
   assert.deepEqual(
     run.options.map((option) => option.long),
-    ['--all', '--auditor', '--peer', '--resume-run', '--fresh', '--skip-version-check',
+    ['--all', '--auditor', '--peer', '--resume-run', '--fresh', '--ipfs-gateway', '--skip-version-check',
       '--no-enroll', '--max-enrollment-requests', '--ignore-pre-run-checks', '--max-rounds', '--no-confirm'],
   )
   assert.deepEqual(run.registeredArguments.map((argument) => argument.name()), ['model'])
+})
+
+function parseGateway(name: string, ...args: string[]): string | undefined {
+  const verifier = command().commands.find((entry) => entry.name() === 'verifier')!
+  const step = verifier.commands.find((entry) => entry.name() === name)!
+  step.parseOptions(['--ipfs-gateway', ...args])
+  return step.opts<{ ipfsGateway?: string }>().ipfsGateway
+}
+
+test('run, watch, submit and exchange reject a missing --ipfs-gateway value before it can consume another flag', () => {
+  for (const [name, flags] of [
+    ['watch', ['--no-submit', '--once', '--no-publish-ipfs']],
+    ['submit', ['--dry-run', '--no-publish-ipfs']],
+    ['run', ['--no-confirm']],
+    ['exchange', ['--no-publish-ipfs']],
+  ] as const) {
+    assert.throws(() => parseGateway(name), { code: 'commander.optionMissingArgument' })
+    for (const value of [...flags, '', '  ']) {
+      assert.throws(() => parseGateway(name, value), /--ipfs-gateway/)
+    }
+  }
+})
+
+test('run, watch, submit and exchange accept HTTP(S) gateway paths and reject invalid URLs without echoing them', () => {
+  const gateway = 'https://gateway.example.com/ipfs'
+  for (const name of ['run', 'watch', 'submit', 'exchange']) {
+    for (const value of [
+      'https://user:pass@gateway.example.com/ipfs', 'not a URL', 'ftp://gateway.example.com',
+      gateway + '?token=secret', gateway + '#fragment', gateway + '?', gateway + '#',
+    ]) {
+      assert.throws(() => parseGateway(name, value), {
+        message: '--ipfs-gateway must be an HTTP(S) URL without credentials, query, or fragment',
+      })
+    }
+    for (const url of [gateway, 'http://localhost:8080/custom/ipfs']) {
+      assert.equal(parseGateway(name, url + '/'), url)
+    }
+  }
 })
 
 test('enrollment is on by default (2000 requests per model), off with --no-enroll and for repair runs', () => {

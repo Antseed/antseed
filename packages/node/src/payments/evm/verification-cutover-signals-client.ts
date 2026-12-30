@@ -10,7 +10,7 @@ const USAGE_ACCOUNTING_IFACE = new Interface(USAGE_ACCOUNTING_ABI);
 /**
  * For a chain that has both the V1 and the V2 verification contracts: reads V1 while its points policy
  * is registered in the points policy registry, and V2 once the owner has swapped it out. The swap is the
- * cutover (M006 README), so buyers keep live V1 DIFFs through V2's shadow period and follow the switch
+ * cutover (M007 README), so buyers keep live V1 DIFFs through V2's shadow period and follow the switch
  * without an update. Without `pointsPolicyRegistry` the registry is the one `usageAccounting` applies now. The V2 client checks the registration again in its own multicall (`replacedPolicy`).
  */
 export class VerificationCutoverSignalsClient {
