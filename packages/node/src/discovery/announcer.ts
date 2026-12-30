@@ -6,7 +6,8 @@ import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { METADATA_VERSION } from "./peer-metadata.js";
-import { announcedNameProblem, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
+import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
+import { describeProvider, keepServices } from "./provider-announcement.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -17,10 +18,8 @@ import {
 } from "./metadata-validator.js";
 
 import type { ServiceApiProtocol } from "../types/service-api.js";
-import { isKnownServiceApiProtocol } from "../types/service-api.js";
 import type { ServiceUnitBillingModelsV1 } from "../types/billing.js";
 import { encodeMetadataForSigning, getMetadataCodec, negotiateMetadataVersion, SERVED_METADATA_VERSIONS } from "./metadata-codec.js";
-import { serviceMap } from "./metadata/wire.js";
 import { getAddress } from "ethers";
 import { debugWarn } from "../utils/debug.js";
 import { bytesToHex } from "../utils/hex.js";
@@ -346,60 +345,10 @@ export class PeerAnnouncer {
     };
     const providers: ProviderAnnouncement[] = this.config.providers
       .filter((provider) => provider.isAvailable?.() !== false)
-      .flatMap((p) => {
-        const services = p.services.filter((service) => announceable(p.provider, service));
-        // An empty list would announce every service.
-        return services.length === 0 && p.services.length > 0 ? [] : [{ ...p, services }];
-      })
-      .map((p) => {
-        const listed = new Set(p.services);
-        /** The entries for services this provider announces: those it lists, or any with a valid name when it has no list. */
-        const announced = <T>(entries: Record<string, T> | undefined): Record<string, T> | undefined => entries && Object.fromEntries(
-          Object.entries(entries).filter(([service]) => listed.size > 0 ? listed.has(service) : announceable(p.provider, service)),
-        );
-        const pricing = p.pricing ?? this.config.pricing.get(p.provider) ?? {
-          defaults: {
-            inputUsdPerMillion: 0,
-            outputUsdPerMillion: 0,
-          },
-        };
-        const providerAnnouncement: ProviderAnnouncement = {
-          provider: p.provider,
-          services: p.services,
-          defaultPricing: pricing.defaults,
-          maxConcurrency: p.maxConcurrency,
-          currentLoad: this.loadMap.get(p.provider) ?? 0,
-        };
-        const servicePricing = announced(pricing.services);
-        if (servicePricing) {
-          providerAnnouncement.servicePricing = servicePricing;
-        }
-        const normalizedServiceCategories = this._normalizeServiceCategories(announced(p.serviceCategories), p.services);
-        if (normalizedServiceCategories) {
-          providerAnnouncement.serviceCategories = normalizedServiceCategories;
-        }
-        const normalizedServiceApiProtocols = this._normalizeServiceApiProtocols(announced(p.serviceApiProtocols), p.services);
-        if (normalizedServiceApiProtocols) {
-          providerAnnouncement.serviceApiProtocols = normalizedServiceApiProtocols;
-        }
-        const normalizedServiceUnitBillingModels = this._normalizeServiceUnitBillingModels(announced(p.serviceUnitBillingModels), p.services);
-        if (normalizedServiceUnitBillingModels) {
-          providerAnnouncement.serviceUnitBillingModels = normalizedServiceUnitBillingModels;
-        }
-        const normalizedServiceCapabilities = this._normalizeServiceCapabilities(announced(p.serviceCapabilities), p.services);
-        if (normalizedServiceCapabilities) {
-          providerAnnouncement.serviceCapabilities = normalizedServiceCapabilities;
-        }
-        const normalizedServiceHealth = this._normalizeServiceMeasurements(announced(p.serviceHealth?.()), p.services);
-        if (normalizedServiceHealth) {
-          providerAnnouncement.serviceHealth = normalizedServiceHealth;
-        }
-        const normalizedServicePerformance = this._normalizeServiceMeasurements(announced(p.servicePerformance?.()), p.services);
-        if (normalizedServicePerformance) {
-          providerAnnouncement.servicePerformance = normalizedServicePerformance;
-        }
-        return providerAnnouncement;
-      });
+      .flatMap((p) => keepServices(
+        describeProvider(p, p.pricing ?? this.config.pricing.get(p.provider), this.loadMap.get(p.provider) ?? 0),
+        (service) => announceable(p.provider, service),
+      ) ?? []);
 
     const droppedNames = [...dropped].join("; ");
     if (droppedNames && droppedNames !== this._droppedNames) this.config.onNamesDropped?.(droppedNames);
@@ -464,7 +413,7 @@ export class PeerAnnouncer {
       ...metadata,
       signature: bytesToHex(signature),
     };
-    const errors = validateMetadata(signedMetadata);
+    const errors = [...validateMetadata(signedMetadata), ...announcedNameErrors(signedMetadata.providers)];
     if (errors.length > 0) {
       throw new Error(`Invalid metadata snapshot: ${errors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
     }
@@ -526,133 +475,5 @@ export class PeerAnnouncer {
       debugWarn(`[Announcer] Announce failed for ${topic}: ${err instanceof Error ? err.message : err}`);
       return false;
     }
-  }
-
-  /** Copies of the live per-service measurements (health, performance) for services the provider lists. */
-  private _normalizeServiceMeasurements<T extends object>(
-    measurements: Record<string, T> | undefined,
-    supportedServices: string[],
-  ): Record<string, T> | undefined {
-    if (!measurements) return undefined;
-    const hasWildcardServices = supportedServices.length === 0;
-    const supportedServiceSet = new Set(supportedServices);
-    const normalized: Record<string, T> = serviceMap();
-    for (const [service, measurement] of Object.entries(measurements)) {
-      if (!hasWildcardServices && !supportedServiceSet.has(service)) continue;
-      normalized[service] = { ...measurement };
-    }
-    return Object.keys(normalized).length > 0 ? normalized : undefined;
-  }
-
-  private _normalizeServiceCategories(
-    serviceCategories: Record<string, string[]> | undefined,
-    supportedServices: string[],
-  ): Record<string, string[]> | undefined {
-    if (!serviceCategories) {
-      return undefined;
-    }
-
-    const hasWildcardServices = supportedServices.length === 0;
-    const supportedServiceSet = new Set(supportedServices);
-    const normalized: Record<string, string[]> = serviceMap();
-    for (const [service, categories] of Object.entries(serviceCategories)) {
-      if (!hasWildcardServices && !supportedServiceSet.has(service)) {
-        continue;
-      }
-      const deduped = Array.from(
-        new Set(
-          categories
-            .map((category) => category.trim().toLowerCase())
-            .filter((category) => category.length > 0),
-        ),
-      );
-      if (deduped.length === 0) {
-        continue;
-      }
-      normalized[service] = deduped;
-    }
-
-    return Object.keys(normalized).length > 0 ? normalized : undefined;
-  }
-
-  private _normalizeServiceApiProtocols(
-    serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
-    supportedServices: string[],
-  ): Record<string, ServiceApiProtocol[]> | undefined {
-    if (!serviceApiProtocols) {
-      return undefined;
-    }
-
-    const hasWildcardServices = supportedServices.length === 0;
-    const supportedServiceSet = new Set(supportedServices);
-    const normalized: Record<string, ServiceApiProtocol[]> = serviceMap();
-    for (const [service, protocols] of Object.entries(serviceApiProtocols)) {
-      if (!hasWildcardServices && !supportedServiceSet.has(service)) {
-        continue;
-      }
-      const deduped = Array.from(
-        new Set(
-          protocols
-            .map((protocol) => protocol.trim().toLowerCase())
-            .filter((protocol): protocol is ServiceApiProtocol => isKnownServiceApiProtocol(protocol)),
-        ),
-      );
-      if (deduped.length === 0) {
-        continue;
-      }
-      normalized[service] = deduped;
-    }
-
-    return Object.keys(normalized).length > 0 ? normalized : undefined;
-  }
-
-  private _normalizeServiceUnitBillingModels(
-    serviceUnitBillingModels: ServiceUnitBillingModelsV1 | undefined,
-    supportedServices: string[],
-  ): ServiceUnitBillingModelsV1 | undefined {
-    if (!serviceUnitBillingModels) {
-      return undefined;
-    }
-
-    const hasWildcardServices = supportedServices.length === 0;
-    const supportedServiceSet = new Set(supportedServices);
-    const normalized: ServiceUnitBillingModelsV1 = serviceMap();
-    for (const [service, protocolModels] of Object.entries(serviceUnitBillingModels)) {
-      if (!hasWildcardServices && !supportedServiceSet.has(service)) {
-        continue;
-      }
-      const entries = Object.entries(protocolModels)
-        .filter(([protocol, model]) => isKnownServiceApiProtocol(protocol) && model?.version === 1 && Array.isArray(model.components));
-      if (entries.length === 0) {
-        continue;
-      }
-      normalized[service] = Object.fromEntries(entries) as ServiceUnitBillingModelsV1[string];
-    }
-
-    return Object.keys(normalized).length > 0 ? normalized : undefined;
-  }
-
-  private _normalizeServiceCapabilities(
-    serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
-    supportedServices: string[],
-  ): Record<string, ServiceCapabilities> | undefined {
-    if (!serviceCapabilities) {
-      return undefined;
-    }
-
-    const hasWildcardServices = supportedServices.length === 0;
-    const supportedServiceSet = new Set(supportedServices);
-    const normalized: Record<string, ServiceCapabilities> = serviceMap();
-    for (const [service, caps] of Object.entries(serviceCapabilities)) {
-      if (!hasWildcardServices && !supportedServiceSet.has(service)) {
-        continue;
-      }
-      if (!caps || typeof caps !== "object" || Object.keys(caps).length === 0) {
-        continue;
-      }
-      normalized[service] = caps;
-    }
-
-    return Object.keys(normalized).length > 0 ? normalized : undefined;
   }
 }

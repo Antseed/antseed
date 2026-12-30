@@ -437,6 +437,13 @@ describe('PeerAnnouncer metadata limits', () => {
     }
   });
 
+  it('never signs a listing with provider names buyers could confuse', async () => {
+    for (const names of [['openai', 'OpenAI'], ['openai '], ['caf\u00e9']]) {
+      const announcer = new PeerAnnouncer({ ...makeBaseConfig(), providers: names.map((provider) => ({ provider, services: ['model-a'], maxConcurrency: 1 })) });
+      await expect(announcer.refreshMetadata()).rejects.toThrow(/Provider name/);
+    }
+  });
+
   it('announces only the prices of services a provider with a service list offers', async () => {
     const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
     const announcer = new PeerAnnouncer({ ...makeBaseConfig(), providers: [

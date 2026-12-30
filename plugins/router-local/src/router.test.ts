@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
+import plugin from './index.js';
 import { LocalRouter } from './router.js';
 
 function makePeer(overrides?: Partial<PeerInfo>): PeerInfo {
@@ -566,6 +567,27 @@ describe('LocalRouter', () => {
     });
     expect(protoShadow.allowsPeerForPolicy(named('constructor'), seller('constructor', 50))).toBe(false);
     expect(protoShadow.allowsPeerForPolicy(named('constructor'), seller('constructor', 1))).toBe(true);
+  });
+
+  it('keeps price caps for names like __proto__ from the JSON config', async () => {
+    const router = async (providers: string) => (await plugin.createRouter({
+      ANTSEED_MAX_PRICING_JSON: `{"defaults":{"inputUsdPerMillion":100,"outputUsdPerMillion":100},"providers":${providers}}`,
+    })) as LocalRouter;
+    const cap = '{"inputUsdPerMillion":1,"outputUsdPerMillion":1}';
+    const allows = (local: LocalRouter, provider: string, model: string, usd: number) => local.allowsPeerForPolicy(
+      { ...makeRequest(model), headers: { ...makeRequest(model).headers, 'x-antseed-provider': provider } },
+      makePeer({ providers: [provider], providerPricing: Object.fromEntries([[provider, { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } }]]) }),
+    );
+    for (const others of ['', ',"openai":{}']) {
+      const byProvider = await router(`{"__proto__":{"defaults":${cap}}${others}}`);
+      expect([allows(byProvider, '__proto__', 'model-a', 50), allows(byProvider, '__proto__', 'model-a', 1)]).toEqual([false, true]);
+    }
+    for (const others of ['', `,"model-a":${cap}`]) {
+      const byService = await router(`{"openai":{"services":{"__proto__":${cap}${others}}}}`);
+      expect([allows(byService, 'openai', '__proto__', 50), allows(byService, 'openai', '__proto__', 1)]).toEqual([false, true]);
+      // The cap is for that service alone.
+      expect(allows(byService, 'openai', 'model-b', 50)).toBe(true);
+    }
   });
 
   it('keeps a provider default cap when another spelling caps only the service, and higher', () => {

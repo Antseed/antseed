@@ -94,7 +94,7 @@ export interface ValidationError {
   message: string;
 }
 
-/** Why buyers could not match or show a name as it is written; null when they can. Buyers join provider names with commas. */
+/** Why a seller may not announce a name: buyers could not always match or show it as it is written. Null when they can. Buyers join provider names with commas. */
 export function announcedNameProblem(kind: "Provider" | "Service", name: string): string | null {
   const provider = kind === "Provider";
   if (/^[\x20-\x7e]+$/.test(name) && name === name.trim() && (provider ? !name.includes(",") : name.length <= MAX_SERVICE_NAME_LENGTH)) return null;
@@ -104,13 +104,14 @@ export function announcedNameProblem(kind: "Provider" | "Service", name: string)
 }
 
 /** The announced maps keyed by service. Each key is an offer to buyers, also when `services` does not list it. */
-const SERVICE_MAPS = [
+export const SERVICE_MAPS = [
   "servicePricing", "serviceCategories", "serviceApiProtocols", "serviceUnitBillingModels", "serviceCapabilities", "serviceHealth", "servicePerformance",
 ] as const;
 
 /**
- * The provider and service names buyers cannot match as they are written. Provider names are
- * matched in any letter case, so each needs one spelling; several upstreams may share one exact name.
+ * The provider and service names a seller may not announce. Provider names are matched in any
+ * letter case, so each needs one spelling; several upstreams may share one exact name. For a
+ * seller's own listing only: a buyer leaves such names out instead (`routableProviders`).
  */
 export function announcedNameErrors(
   providers: readonly Pick<ProviderAnnouncement, "provider" | "services" | typeof SERVICE_MAPS[number]>[],
@@ -134,9 +135,7 @@ export function announcedNameErrors(
       if (serviceProblem) errors.push({ field: `providers[${i}].services[${j}]`, message: serviceProblem });
     }
     for (const map of SERVICE_MAPS) {
-      for (const [service, described] of Object.entries(announcement[map] ?? {})) {
-        // An empty list announces nothing: the seller leaves it out, and a buyer rejects it as empty.
-        if (Array.isArray(described) && described.length === 0) continue;
+      for (const service of Object.keys(announcement[map] ?? {})) {
         const serviceProblem = announcedNameProblem("Service", service);
         if (serviceProblem) errors.push({ field: `providers[${i}].${map}`, message: serviceProblem });
       }
@@ -435,9 +434,6 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
     });
   }
 
-  // For every supported metadata version: a version exempt from the name rules would let a listing avoid them by announcing it.
-  errors.push(...announcedNameErrors(metadata.providers));
-
   // each provider
   for (let i = 0; i < metadata.providers.length; i++) {
     const p = metadata.providers[i]!;
@@ -449,6 +445,17 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
         field: `providers[${i}].services`,
         message: `Service count ${p.services.length} exceeds max ${MAX_SERVICES_PER_PROVIDER}`,
       });
+    }
+
+    // service name length
+    for (let j = 0; j < p.services.length; j++) {
+      const service = p.services[j]!;
+      if (service.length > MAX_SERVICE_NAME_LENGTH) {
+        errors.push({
+          field: `providers[${i}].services[${j}]`,
+          message: `Service name length ${service.length} exceeds max ${MAX_SERVICE_NAME_LENGTH}`,
+        });
+      }
     }
 
     // default pricing

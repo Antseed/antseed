@@ -1,0 +1,81 @@
+import { randomBytes } from 'node:crypto';
+import { Wallet } from 'ethers';
+import { describe, expect, it } from 'vitest';
+import { AntseedNode } from '../src/node.js';
+import type { DHTNode } from '../src/discovery/dht-node.js';
+import { decodeMetadata, encodeMetadata, encodeMetadataForSigning } from '../src/discovery/metadata-codec.js';
+import { DEFAULT_LOOKUP_CONFIG, PeerLookup, type LookupResult } from '../src/discovery/peer-lookup.js';
+import { METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
+import { buildNetworkServiceOffers } from '../src/discovery/service-catalog.js';
+import { signData } from '../src/p2p/identity.js';
+import { toPeerId, type PeerInfo } from '../src/types/peer.js';
+import { bytesToHex } from '../src/utils/hex.js';
+
+const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+
+function upstream(provider: string, services: string[], extra: Partial<ProviderAnnouncement> = {}): ProviderAnnouncement {
+  return { provider, services, defaultPricing: price(1), maxConcurrency: 1, currentLoad: 0, ...extra };
+}
+
+/** What a buyer finds of a listing that a seller without today's name rules signed in this version. */
+async function discover(version: number, providers: ProviderAnnouncement[]): Promise<{ result: LookupResult; peer: PeerInfo; lookup: PeerLookup } | null> {
+  const wallet = new Wallet(`0x${bytesToHex(randomBytes(32))}`);
+  const unsigned: PeerMetadata = {
+    peerId: toPeerId(wallet.address.slice(2).toLowerCase()),
+    version,
+    providers,
+    region: 'test',
+    timestamp: Date.now(),
+    signature: '',
+  };
+  const signed: PeerMetadata = { ...unsigned, signature: bytesToHex(signData(wallet, encodeMetadataForSigning(unsigned))) };
+  const lookup = new PeerLookup({
+    ...DEFAULT_LOOKUP_CONFIG,
+    dht: { lookup: async () => [{ host: '127.0.0.1', port: 6882 }] } as unknown as DHTNode,
+    metadataResolver: { resolve: async () => decodeMetadata(encodeMetadata(signed)) },
+    requireValidSignature: true,
+  });
+  const [result] = await lookup.findByPeerId(signed.peerId);
+  if (!result) return null;
+  const peer = (new AntseedNode({ role: 'buyer' }) as unknown as { _lookupResultToPeerInfo(found: LookupResult): PeerInfo })._lookupResultToPeerInfo(result);
+  return { result, peer, lookup };
+}
+
+const offered = (peer: PeerInfo) => buildNetworkServiceOffers([peer]).map((offer) => `${offer.provider}/${offer.serviceId}`);
+
+describe.each([10, 12, METADATA_VERSION])('a buyer reading a v%i listing signed without the name rules', (version) => {
+  it('finds a service whose name has visible characters a header can carry', async () => {
+    const found = await discover(version, [upstream('openai', ['café-model', 'model-a'])]);
+    expect(offered(found!.peer)).toEqual(['openai/café-model', 'openai/model-a']);
+  });
+
+  it('leaves out only the services it cannot match, and keeps the signed document as it was', async () => {
+    const bad = [' model-b', 'model-b ', 'model\u0000b', 'model-b\u200b', 'model\u00adb', 'model\u00a0b', 'mod\u0435l-b'];
+    const providers = [
+      upstream('openai', ['model-a', ...bad], { servicePricing: Object.fromEntries(['model-a', ...bad].map((service) => [service, price(2)])) }),
+      upstream('any', [], { serviceApiProtocols: { 'model-c': ['openai-chat-completions'], 'model-d ': ['openai-chat-completions'] } }),
+      upstream('all-bad', ['model-e ']),
+      upstream('two,names', ['model-f']),
+      upstream(' padded', ['model-g']),
+    ];
+    const found = await discover(version, providers);
+    expect(offered(found!.peer)).toEqual(['openai/model-a', 'any/model-c']);
+    // A provider left without services would read as one that serves every model.
+    expect(found!.peer.providers).toEqual(['openai', 'any']);
+    // Routing also reads the listing itself.
+    expect(found!.peer.metadata!.providers.map((p) => p.services)).toEqual([['model-a'], []]);
+    expect(found!.result.metadata.providers).toHaveLength(providers.length);
+    expect(await found!.lookup.verifyMetadataSignature(found!.result.metadata)).toBe(true);
+  });
+
+  it('leaves out providers whose names differ only in letter case, since either price could apply', async () => {
+    const found = await discover(version, [
+      upstream('openai', ['model-a']),
+      upstream('OpenAI', ['model-a'], { defaultPricing: price(50) }),
+      upstream('Anthropic', ['model-b'], { defaultPricing: price(3) }),
+      upstream('Anthropic', ['model-c'], { defaultPricing: price(3) }),
+    ]);
+    expect(offered(found!.peer)).toEqual(['Anthropic/model-b', 'Anthropic/model-c']);
+    expect(found!.peer.defaultInputUsdPerMillion).toBe(3);
+  });
+});

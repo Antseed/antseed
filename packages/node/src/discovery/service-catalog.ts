@@ -118,7 +118,8 @@ const VALID_PROTOCOLS = new Set<string>([
   ...AUDIO_SPEECH_PROTOCOLS,
 ]);
 
-export function inferServiceProtocol(provider: string): Exclude<CatalogServiceProtocol, 'openai-images'> | null {
+export function inferServiceProtocol(announcedProvider: string): Exclude<CatalogServiceProtocol, 'openai-images'> | null {
+  const provider = announcedProvider.toLowerCase();
   if (provider === 'openai-responses') return 'openai-responses';
   if (provider === 'openai' || provider === 'openrouter' || provider === 'local-llm') {
     return 'openai-chat-completions';

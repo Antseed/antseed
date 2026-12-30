@@ -51,6 +51,13 @@ test('a provider announced with capital letters is a candidate, named or not', (
   assert.deepEqual(eligibleRouterCandidates(named('other'), [capitalized], [], null, () => true), [])
 })
 
+test('a provider announced with capital letters and no protocols gets the ones its name implies', () => {
+  const announced = (provider: string) => ({ ...peer, providers: [provider], providerPricing: { [provider]: peer.providerPricing!['openai'] }, providerServiceApiProtocols: undefined }) as PeerInfo
+  for (const provider of ['openai', 'OpenAI']) {
+    assert.deepEqual(eligibleRouterCandidates(request, [announced(provider)], [], null, () => true).map((candidate) => [candidate.provider, candidate.serviceId]), [[provider, 'model-a']])
+  }
+})
+
 test('capitalized provider names honor per-provider max pricing caps in router candidates', async () => {
   const expensiveCapitalized = {
     ...peer, providers: ['OpenAI'],

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  announcedNameErrors,
   validateMetadata,
   MAX_METADATA_SIZE,
   MAX_PROVIDERS,
@@ -222,7 +223,7 @@ describe('validateMetadata', () => {
     expect(errors.some((e) => e.field.includes('servicePricing'))).toBe(true);
   });
 
-  describe('provider and service names', () => {
+  describe('provider and service names in a seller\'s own listing', () => {
     const listing = (...providers: (Partial<ProviderAnnouncement> & { provider: string })[]): Partial<PeerMetadata> => ({
       providers: providers.map((provider) => ({
         services: ['model-a'],
@@ -232,8 +233,8 @@ describe('validateMetadata', () => {
         ...provider,
       })),
     });
-    const describeErrors = (metadata: Partial<PeerMetadata>) => validateMetadata(validMetadata(metadata)).map((error) => `${error.field}: ${error.message}`);
-    const errorsFor = (...providers: (Partial<ProviderAnnouncement> & { provider: string })[]) => describeErrors(listing(...providers));
+    const errorsFor = (...providers: (Partial<ProviderAnnouncement> & { provider: string })[]) =>
+      announcedNameErrors(listing(...providers).providers!).map((error) => `${error.field}: ${error.message}`);
     /** The error for `name`, quoted with characters that may not show escaped. */
     const badProvider = (name: string) => `Provider name ${quoted(name)} must not be empty, start or end with whitespace, or contain a comma or anything but printable ASCII`;
     const badService = (name: string) => `Service name ${quoted(name)} must not be empty, longer than ${MAX_SERVICE_NAME_LENGTH} characters, start or end with whitespace, or contain anything but printable ASCII`;
@@ -288,13 +289,9 @@ describe('validateMetadata', () => {
       expect(errorsFor({ provider: 'openai', servicePricing })).toEqual([`providers[0].servicePricing: ${badService('model-a ')}`]);
     });
 
-    it('applies the same name rules to every metadata version, so an older one is no way around them', () => {
+    it('are no reason for a buyer to refuse a whole listing, in any metadata version', () => {
       for (const version of [10, 12, METADATA_VERSION]) {
-        const errors = (...providers: Parameters<typeof listing>) => describeErrors({ version, ...listing(...providers) });
-        expect(errors({ provider: 'openai' })).toEqual([]);
-        expect(errors({ provider: 'openai ' })).toEqual([`providers[0].provider: ${badProvider('openai ')}`]);
-        expect(errors({ provider: 'openai', services: [' model-a'] })).toEqual([`providers[0].services[0]: ${badService(' model-a')}`]);
-        expect(errors({ provider: 'openai' }, { provider: 'OpenAI' })).toHaveLength(1);
+        expect(validateMetadata(validMetadata({ version, ...listing({ provider: 'openai', services: ['café-model', 'model-a '] }, { provider: 'OpenAI' }) }))).toEqual([]);
       }
     });
 

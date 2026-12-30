@@ -137,7 +137,7 @@ describe('seller providers', () => {
 
     it('refuses to start when two names differ only in letter case, and names both', async () => {
       await expect(start(named('openai', 'OpenAI'))).rejects.toThrow(
-        /buyers would reject its listing.*providers\[1\]\.provider: Provider name "OpenAI" differs from "openai" only in letter case or whitespace/,
+        /buyers could not match every name in its listing.*providers\[1\]\.provider: Provider name "OpenAI" differs from "openai" only in letter case or whitespace/,
       );
     });
 
@@ -157,6 +157,20 @@ describe('seller providers', () => {
       for (const unlisted of [priced, described]) {
         expect(await published(await startSeller([provider('openai', unlisted)]))).toEqual(['openai']);
       }
+    });
+
+    it('ignores a bad name whose entry announces nothing, at the start and at every refresh', async () => {
+      const empty = { serviceCategories: { 'model-b ': [' ', ''] }, serviceApiProtocols: { 'model-b ': [] }, serviceCapabilities: { 'model-b ': {} } };
+      const node = await startSeller([
+        provider('openai', { services: [], ...empty }),
+        // A pool without workers is not announced, and with workers it lists their services.
+        provider('colony-pool', { services: [], serviceCategories: { 'model-c ': ['chat'] }, peerCapabilities: [WORKER_E2E_CAPABILITY] }),
+      ]);
+      const dropped = vi.fn();
+      node.on('listing:names-dropped', dropped);
+      await node.refreshSellerMetadata();
+      expect(await published(node)).toEqual(['openai']);
+      expect(dropped).not.toHaveBeenCalled();
     });
 
     it('checks the measured performance it would announce too, before it opens storage or a port', async () => {

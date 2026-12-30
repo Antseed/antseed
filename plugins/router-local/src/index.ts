@@ -45,7 +45,8 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
       throw new Error('ANTSEED_MAX_PRICING_JSON.providers must be an object');
     }
 
-    const providersOut: NonNullable<BuyerMaxPricingConfig['providers']> = {};
+    // Without a prototype, a cap for a name like `__proto__` is an entry like any other.
+    const providersOut: NonNullable<BuyerMaxPricingConfig['providers']> = Object.create(null);
     for (const [provider, rawProviderConfig] of Object.entries(providersRaw as Record<string, unknown>)) {
       if (!rawProviderConfig || typeof rawProviderConfig !== 'object' || Array.isArray(rawProviderConfig)) {
         throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider} must be an object`);
@@ -76,7 +77,7 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
           throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider}.services must be an object`);
         }
 
-        const servicesOut: NonNullable<BuyerMaxPricingConfig['providers']>[string]['services'] = {};
+        const servicesOut: NonNullable<NonNullable<BuyerMaxPricingConfig['providers']>[string]['services']> = Object.create(null);
         for (const [service, servicePricingRaw] of Object.entries(servicePricing as Record<string, unknown>)) {
           if (!servicePricingRaw || typeof servicePricingRaw !== 'object' || Array.isArray(servicePricingRaw)) {
             throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider}.services.${service} must be an object`);
