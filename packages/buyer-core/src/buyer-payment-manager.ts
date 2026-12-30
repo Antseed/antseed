@@ -426,6 +426,8 @@ export class BuyerPaymentManager {
   private readonly _verifiedCost = new Map<string, bigint>();
   /** sellerPeerId -> paid requests dispatched and not yet answered */
   private readonly _inFlightPaidRequests = new Map<string, number>();
+  /** Requests per seller that may lock nothing more (`noNewReserve`), while they run. */
+  private readonly _topUpHolds = new Map<string, number>();
   /** Per seller: the tail of the queue of reserve top-ups (see topUpReserve). */
   private readonly _topUpLocks = new Map<string, Promise<unknown>>();
   /** Per seller: top-ups queued or running, so one that waited can tell. */
@@ -2051,6 +2053,16 @@ export class BuyerPaymentManager {
     return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
   }
 
+  /** Answer this seller's NeedAuths without a reserve top-up until the returned function is called. */
+  holdTopUps(sellerPeerId: string): () => void {
+    this._topUpHolds.set(sellerPeerId, (this._topUpHolds.get(sellerPeerId) ?? 0) + 1);
+    return () => {
+      const remaining = (this._topUpHolds.get(sellerPeerId) ?? 0) - 1;
+      if (remaining > 0) this._topUpHolds.set(sellerPeerId, remaining);
+      else this._topUpHolds.delete(sellerPeerId);
+    };
+  }
+
   /** Count a paid request to this seller as in flight until endPaidRequest. */
   beginPaidRequest(sellerPeerId: string): void {
     this._inFlightPaidRequests.set(sellerPeerId, (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) + 1);
@@ -2497,8 +2509,11 @@ export class BuyerPaymentManager {
       await this._handleOneOffNeedAuth(sellerPeerId, payload, paymentMux);
       return;
     }
+    // Also read on arrival: signing can wait until the answer is delivered, when the request is over.
+    const held = this._topUpHolds.has(sellerPeerId);
     const topUp = await this._withSellerLock(sellerPeerId, () => this._signForNeedAuth(sellerPeerId, payload, paymentMux));
-    if (topUp) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'handleNeedAuth');
+    // Delivered work is paid either way; without the top-up, a later NeedAuth or 402 asks for it again.
+    if (topUp && !held && !this._topUpHolds.has(sellerPeerId)) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'handleNeedAuth');
   }
 
   /**

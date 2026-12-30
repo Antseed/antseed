@@ -9822,6 +9822,38 @@ test(`the seller's own deadline stops while the buyer negotiates its 402`, async
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
 })
 
+for (const [name, paymentMs] of [
+  ['its payment is never acknowledged', 5 * 60_000],
+  ['it is paid late and then hangs', 20_000],
+] as const) {
+  test(`a seller tried early gets one deadline for the whole attempt when ${name}`, async (t) => {
+    const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
+    await goDown()
+    clock.advance(10_000)
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    const deadlineMs = (proxy as any)._attemptTimeoutMs({ peerId: pricier.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed: false }, 0)
+    assert.ok(deadlineMs > 20_000 && deadlineMs < 50_000)
+    let usualAskedAt = 0
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) {
+        options.onSellerStart?.(Date.now())
+        await abortableSleep(100, options.signal)
+        options.onPaymentWait?.()
+        await abortableSleep(paymentMs, options.signal)
+        options.onSellerStart?.(Date.now())
+        await abortableSleep(5 * 60_000, options.signal)
+      }
+      usualAskedAt = Date.now()
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    attempts.length = 0
+    assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+    assert.ok(usualAskedAt - 1_000_000 <= deadlineMs + 1_000, `moved on after ${usualAskedAt - 1_000_000}ms`)
+  })
+}
+
 test('seller health survives a restart', async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-health-'))
   try {

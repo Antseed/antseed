@@ -97,6 +97,48 @@ describe('BuyerPaymentManager 402 catch-up', () => {
   });
 });
 
+describe('BuyerPaymentManager top-up hold', () => {
+  it('pays a NeedAuth without a top-up while a request that may lock nothing more runs, and tops up after it', async () => {
+    const { manager, mux, sent } = await sessionSignedUpTo(1_000n);
+    const channelId = manager.getActiveSession(SELLER)!.sessionId;
+    let signed = 1_000n;
+    const deliver = (cost: bigint, requestId: string): Promise<void> => {
+      manager.recordDeliveredResponse(SELLER, requestId, { costUsdc: cost });
+      const accepted = signed;
+      signed += cost;
+      return manager.handleNeedAuth(SELLER, {
+        channelId,
+        requiredCumulativeAmount: signed.toString(),
+        currentAcceptedCumulative: accepted.toString(),
+        deposit: '10000000',
+        requestId,
+        lastRequestCost: cost.toString(),
+      }, mux);
+    };
+    const topUps = () => sent.filter((auth) => auth.reserveMaxAmount != null).length;
+
+    const releases = [manager.holdTopUps(SELLER), manager.holdTopUps(SELLER)];
+    await deliver(9_500_000n, 'held');
+    expect(manager.getCumulativeAmount(SELLER)).toBe(signed);
+    releases[0]!();
+    await deliver(1_000n, 'one still runs');
+    // It ends while the NeedAuth is being signed.
+    const late = deliver(1_000n, 'ends meanwhile');
+    releases[1]!();
+    await late;
+    expect(manager.getCumulativeAmount(SELLER)).toBe(signed);
+    // It starts while the NeedAuth is being signed.
+    const early = deliver(1_000n, 'starts meanwhile');
+    const release = manager.holdTopUps(SELLER);
+    await early;
+    release();
+    expect(topUps()).toBe(0);
+
+    await deliver(1_000n, 'after');
+    expect(topUps()).toBe(1);
+  });
+});
+
 describe('BuyerPaymentManager opening reserve', () => {
   it('reports the opening reserve as pending until the seller acknowledges it', async () => {
     const manager = newPaymentManager();

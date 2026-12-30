@@ -73,7 +73,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
+    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false), holdTopUps: vi.fn(() => () => {}) },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -779,6 +779,52 @@ describe('BuyerRequestHandler seller timing', () => {
       expect((await sent).statusCode).toBe(200);
       expect((handle402.mock.calls as unknown[][])[0]![4]).toBe(noNewReserve);
     }
+  });
+
+  it('holds the seller\'s top-ups while a request that may not open a reserve runs, however it ends', async () => {
+    for (const [noNewReserve, fails] of [[true, false], [true, true], [false, false]]) {
+      const { handler, handle402, negotiator, sendProxyRequest } = makeHandler([]);
+      const steps: string[] = [];
+      negotiator.bpm.holdTopUps.mockImplementation(((peerId: string) => {
+        steps.push(`hold ${peerId}`);
+        return () => { steps.push('release'); };
+      }) as never);
+      sendProxyRequest.mockImplementationOnce(after(50, sellerWantsPayment)).mockImplementationOnce(after(50, ok));
+      handle402.mockImplementation(async () => {
+        steps.push('pay');
+        if (fails) throw new Error('refused');
+        return { action: 'retry' };
+      });
+      const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, { noNewReserve }).then(() => 'ok', () => 'failed');
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await sent).toBe(fails ? 'failed' : 'ok');
+      expect(steps).toEqual(noNewReserve ? [`hold ${chatPeer().peerId}`, 'pay', 'release'] : ['pay']);
+    }
+  });
+
+  it('ends the payment wait of a request that may not open a reserve when it is aborted', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(50, sellerWantsPayment));
+    // The seller never acknowledges: the wait fails after its own 30 s, unheard.
+    handle402.mockImplementation(() => new Promise((_, reject) => setTimeout(() => reject(new Error('lock timed out')), 30_000)));
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 5_000);
+    const startedAt = Date.now();
+    const failed = handler.sendRequest(chatPeer(), chatRequest(), undefined, { signal: controller.signal, noNewReserve: true })
+      .catch((error: unknown) => `${error} after ${Date.now() - startedAt}`);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(await failed).toBe('Error: Request chat-request aborted after 5000');
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+
+  it('returns a reserve 429 at once to a request that may not open a reserve', async () => {
+    const { handler, sendProxyRequest } = makeHandler([]);
+    const inFlight = response(429, { error: { code: CHANNEL_RESERVE_IN_FLIGHT_CODE, message: 'retry shortly' } });
+    sendProxyRequest.mockImplementationOnce(after(50, inFlight)).mockImplementation(after(50, ok));
+    const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, { noNewReserve: true });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await sent).statusCode).toBe(429);
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
   });
 
   it('negotiates nothing when the payment-wait callback aborts the request', async () => {

@@ -86,6 +86,7 @@ import {
   FlaggedPeers,
   isChannelReserveInFlight,
 } from '@antseed/node'
+import { CHANNEL_KIND } from '@antseed/node/payments'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
@@ -613,9 +614,10 @@ function typicalFirstTokenMs(measured: Array<number | null | undefined>): number
 
 /**
  * One dispatch's clock for the seller: when the attempt the seller answers went out, and the
- * seller's own deadline from its usual time (`attemptTimeoutMs`; none without it).
+ * seller's own deadline from its usual time (`attemptTimeoutMs`; none without it). With `wholeDispatch` that
+ * deadline covers the dispatch from its start: no 402 pauses it and no retry restarts it.
  */
-function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null) {
+function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null, wholeDispatch = false) {
   // When the attempt the seller answered went out, as the node reports it: the 402 and the
   // channel it opened are not the seller's time. Null: the seller may have held it for an opening
   // reserve, so the answer is not timed (timing attribution only — the deadline still runs).
@@ -630,6 +632,7 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
   }
   const startAttempt = (at: number | null): void => {
     sellerStartedAt = at
+    if (wholeDispatch && attemptTimer) return
     stopDeadline()
     if (!attemptTimeoutMs) return
     attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s`)), attemptTimeoutMs)
@@ -646,12 +649,13 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
      * start skips first-token timing only; the seller's deadline still runs.
      */
     startAttempt,
-    /**
-     * Stops the deadline: when the seller starts answering, at the end, and while the buyer
-     * negotiates a 402 (signs, reserves, waits for the lock), when no attempt is out; the retry
-     * starts it again.
-     */
+    /** Stops the deadline: when the seller starts answering, and at the end. */
     stopDeadline,
+    /**
+     * Stops it while the buyer negotiates a 402 (signs, reserves, waits for the lock), when no
+     * attempt is out; the retry starts it again.
+     */
+    pauseDeadline: (): void => { if (!wholeDispatch) stopDeadline() },
     /** The seller's own time up to `at`; null when the answer cannot be timed. */
     elapsedAt: (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt,
   }
@@ -2206,7 +2210,7 @@ export class BuyerProxy {
     const node = this._node as Partial<Pick<AntseedNode, 'getActiveBuyerChannels'>>
     if (typeof node.getActiveBuyerChannels !== 'function') return null
     try {
-      return node.getActiveBuyerChannels(buyerIdentity).filter((channel) => channel.channelKind !== 'one_off')
+      return node.getActiveBuyerChannels(buyerIdentity).filter((channel) => channel.channelKind !== CHANNEL_KIND.ONE_OFF)
     } catch {
       return null
     }
@@ -2604,15 +2608,16 @@ export class BuyerProxy {
       else if (conversationFirst || (input.affinityKey && pool.length > 1 && pool.includes(first) && first === adaptive.ordered[0])) firstPick = 'conversation'
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
+    /** Which of two sellers the policy puts first if both are up; the first of them when it has no preference. */
+    const policyFirst = (pair: Array<(typeof ranked)[number]>) => orderingPolicy
+      ? orderByPolicy(pair, orderingPolicy, requestedService, { ...orderingFacts, coolingDown: () => false, unhealthy: () => false }).ordered[0]
+      : pair[0]
     // Whether a seller that is set aside may go before `usual` for one request: never under a route for the
     // model or a sort by trust or latency, never when the policy puts `usual` first or it is the cheaper one for
     // this request. It is judged as if it were up, on its record without the failures an answer would take back:
     // it must not be failing, and must share the traffic unless the policy itself puts it first.
     const mayGoEarly = (candidate: (typeof ranked)[number], usual: (typeof ranked)[number]): boolean => {
       if (findModelRoute(effectivePolicy, requestedService) || policySort === 'trust' || policySort === 'latency') return false
-      const policyFirst = (pair: Array<(typeof ranked)[number]>) => orderingPolicy
-        ? orderByPolicy(pair, orderingPolicy, requestedService, { ...orderingFacts, coolingDown: () => false, unhealthy: () => false }).ordered[0]
-        : pair[0]
       if (policyFirst([candidate, usual]) !== candidate) return false
       if ((healthOf(candidate).expectedPriceUsd ?? Infinity) > (healthOf(usual).expectedPriceUsd ?? Infinity)) return false
       const recovered: Pick<SellerHealthBook, 'stats'> = {
@@ -5952,7 +5957,8 @@ export class BuyerProxy {
       }
       // Failures that only maybe are the seller's (a client error, an empty
       // answer) get one extra seller to compare against, not the whole list:
-      // when every seller fails, the client gets that answer quickly.
+      // when every seller fails, the client gets that answer quickly. A seller
+      // tried early is not that one: the request goes on as if it had not been.
       let comparisonUsed = false
       // The error of a seller whose 2xx said it failed: the extra seller's empty buffered answer does not replace it.
       let failedReply: DispatchFailure | null = null
@@ -6102,7 +6108,7 @@ export class BuyerProxy {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
-              comparisonUsed = true
+              if (selected !== probe) comparisonUsed = true
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
               break
             }
@@ -6134,6 +6140,8 @@ export class BuyerProxy {
             )
             if (tooLong) break
           }
+          // A seller tried early is not waited for: the usual one is next.
+          if (selected === probe) break
           if (peerAttempt + 1 >= MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) break
           const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
@@ -6557,7 +6565,7 @@ export class BuyerProxy {
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
       teeBinding?: string | null
-      /** Pay on the seller's open channel only, and return any 402 instead of sending it to the client. */
+      /** Pay on the seller's open channel only, payment included in `attemptTimeoutMs`, and return any 402 instead of sending it to the client. */
       noNewReserve?: boolean
     } = {},
   ): Promise<PeerDispatchResult> {
@@ -6849,12 +6857,12 @@ export class BuyerProxy {
       return { response: prepared, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound, reserveInFlight }
     }
     const startTime = Date.now()
-    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs, noNewReserve)
     const nodeRequestOptions = {
       signal: sellerClock.signal,
       pinned,
       onSellerStart: sellerClock.startAttempt,
-      onPaymentWait: sellerClock.stopDeadline,
+      onPaymentWait: sellerClock.pauseDeadline,
       captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
       ...(buyerIdentity ? { buyerIdentity } : {}),
       ...(teeBinding ? { channelBinding: teeBinding } : {}),

@@ -2599,6 +2599,35 @@ test('an early retry that would need a new reserve goes on to the usual seller, 
   }
 })
 
+test('a failed early retry leaves the request its extra seller, and a rate-limited one is not asked again', async (t) => {
+  const seller = (seed: string, price: number) => makePeer(seed, { input: price, output: price, trust: 90 })
+  const cases: Array<{ name: string; early: number; retryAfter?: string; usualStatus: number; asked: string[] }> = [
+    { name: 'both refuse the request', early: 400, usualStatus: 400, asked: ['b', 'a', 'c'] },
+    { name: 'rate-limited', early: 429, usualStatus: 200, asked: ['b', 'a'] },
+    { name: 'rate-limited for 5 seconds', early: 429, retryAfter: '5', usualStatus: 200, asked: ['b', 'a'] },
+  ]
+  for (const { name, early, retryAfter, usualStatus, asked: expected } of cases) {
+    await t.test(name, async (t) => {
+      const [usual, down, third] = [seller('a', 1), seller('b', 1), seller('c', 3)]
+      const { h, asked } = await startWithRestartedSeller(t, usual, down, { others: [third] })
+      const proxy = h.proxy as any
+      const send = proxy._node.sendRequest
+      proxy._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        const response = await send(peer, request)
+        const statusCode = peer.peerId === down.peerId ? early : peer.peerId === usual.peerId ? usualStatus : 200
+        return statusCode === 200 ? response : {
+          requestId: request.requestId, statusCode, body: Buffer.from('{"error":{"message":"no"}}'),
+          headers: { 'content-type': 'application/json', ...(retryAfter && statusCode === 429 ? { 'retry-after': retryAfter } : {}) },
+        }
+      }
+      asked.length = 0
+      assert.equal((await chat(h)).status, 200)
+      assert.deepEqual(asked, expected.map((seed) => seed.repeat(40)))
+      assert.equal(proxy._rateLimitedUntil.size, retryAfter ? 1 : 0, 'a long wait it asked for is still remembered')
+    })
+  }
+})
+
 test('no second early retry goes out while one is under way, also when another request to the seller fails', async (t) => {
   const seller = (seed: string) => makePeer(seed, { input: 1, output: 1, trust: 90 })
   const [usual, down] = [seller('a'), seller('b')]

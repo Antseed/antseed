@@ -127,7 +127,8 @@ export interface RequestExecutionOptions {
    * Pay on the seller's open channel only, with what is locked in it now. When the request can only be paid with a
    * new or larger reserve (there is no channel, or it is exhausted, was never opened on-chain, cannot catch up or can
    * credit no more workers), it is rejected with a buyer fault. No reserve or top-up is signed or sent again, and an
-   * open channel is neither closed nor dropped.
+   * open channel is neither closed nor dropped. While it runs, the seller's NeedAuths get no top-up either. It does not
+   * outwait the seller: `signal` also ends its payment wait, and a reserve 429 is returned instead of retried.
    */
   noNewReserve?: boolean;
 }
@@ -229,6 +230,20 @@ export class BuyerRequestHandler {
   }
 
   async sendRequest(
+    peer: BuyerPeerView,
+    req: SerializedHttpRequest,
+    callbacks?: RequestStreamCallbacks,
+    options?: RequestExecutionOptions,
+  ): Promise<SerializedHttpResponse> {
+    const releaseTopUps = options?.noNewReserve ? this._deps.negotiator?.bpm?.holdTopUps(peer.peerId) : undefined;
+    try {
+      return await this._sendRequest(peer, req, callbacks, options);
+    } finally {
+      releaseTopUps?.();
+    }
+  }
+
+  private async _sendRequest(
     peer: BuyerPeerView,
     req: SerializedHttpRequest,
     callbacks?: RequestStreamCallbacks,
@@ -971,7 +986,7 @@ export class BuyerRequestHandler {
       for (let attempt = 1; ; attempt++) {
         const answer = await executeCountedRequest();
         if (!isChannelReserveInFlight(answer)) return answer;
-        if (attempt >= RESERVE_IN_FLIGHT_MAX_ATTEMPTS) return giveUpReserveRetry(answer);
+        if (options?.noNewReserve || attempt >= RESERVE_IN_FLIGHT_MAX_ATTEMPTS) return giveUpReserveRetry(answer);
         if (mux.activeRequestCount() === 0) {
           if (idleRetriesLeft === 0) return giveUpReserveRetry(answer);
           idleRetriesLeft -= 1;
@@ -1030,7 +1045,10 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
-        const result = await negotiator.handle402(paymentResponse, peer, conn, req, options?.noNewReserve === true);
+        const negotiation = negotiator.handle402(paymentResponse, peer, conn, req, options?.noNewReserve === true);
+        const result = options?.noNewReserve
+          ? await untilAborted(negotiation, options.signal, `Request ${req.requestId} aborted`)
+          : await negotiation;
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }
@@ -1412,6 +1430,22 @@ function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<bo
     }, ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+/** Settles as `work` does, or rejects with `message` as soon as `signal` aborts; `work` then goes on unheard. */
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined, message: string): Promise<T> {
+  if (!signal) return work;
+  let onAbort = (): void => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new Error(message));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /** True when a 402 body carries the seller's payment_required contract (flat or wrapped). */
