@@ -359,25 +359,17 @@ export class LocalRouter implements Router {
    * counts: a long request is billed at its tier's prices.
    */
   private _maxPriceRejection(offer: ServiceTokenPricing, max: TokenPricingUsdPerMillion): string | null {
-    const maxCachedInput = max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion;
-    const maxCacheWrite = CACHE_WRITE_CAP_INPUT_MULTIPLE * max.inputUsdPerMillion;
+    const over = (label: string, price: number | undefined, cap: number, note = ''): string | null =>
+      price !== undefined && price > cap ? `${label} price ${formatUsd(price)} over buyer cap ${formatUsd(cap)}${note}` : null;
     const levels = [offer, ...(offer.contextTiers ?? [])];
+    // A level that names no cached price bills cache hits at its input price: judged so unless the prices are flat.
     const judgesCached = offer.cachedInputUsdPerMillion != null || offer.cacheWriteUsdPerMillion !== undefined || levels.length > 1;
     for (const level of levels) {
-      // A level that names no cached price bills cache hits at its input price: judged so unless the prices are flat.
-      const cachedInput = level.cachedInputUsdPerMillion ?? (judgesCached ? level.inputUsdPerMillion : 0);
-      if (level.inputUsdPerMillion > max.inputUsdPerMillion) {
-        return `input price ${formatUsd(level.inputUsdPerMillion)} over buyer cap ${formatUsd(max.inputUsdPerMillion)}`;
-      }
-      if (level.outputUsdPerMillion > max.outputUsdPerMillion) {
-        return `output price ${formatUsd(level.outputUsdPerMillion)} over buyer cap ${formatUsd(max.outputUsdPerMillion)}`;
-      }
-      if (cachedInput > maxCachedInput) {
-        return `cached input price ${formatUsd(cachedInput)} over buyer cap ${formatUsd(maxCachedInput)}`;
-      }
-      if ((level.cacheWriteUsdPerMillion ?? 0) > maxCacheWrite) {
-        return `cache-write price ${formatUsd(level.cacheWriteUsdPerMillion!)} over buyer cap ${formatUsd(maxCacheWrite)} (${CACHE_WRITE_CAP_INPUT_MULTIPLE}x the input cap)`;
-      }
+      const rejection = over('input', level.inputUsdPerMillion, max.inputUsdPerMillion)
+        ?? over('output', level.outputUsdPerMillion, max.outputUsdPerMillion)
+        ?? over('cached input', level.cachedInputUsdPerMillion ?? (judgesCached ? level.inputUsdPerMillion : undefined), max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion)
+        ?? over('cache-write', level.cacheWriteUsdPerMillion, CACHE_WRITE_CAP_INPUT_MULTIPLE * max.inputUsdPerMillion, ` (${CACHE_WRITE_CAP_INPUT_MULTIPLE}x the input cap)`);
+      if (rejection) return rejection;
     }
     return null;
   }
