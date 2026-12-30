@@ -460,7 +460,7 @@ Keep `antseed verifier watch` running (see [Keeping a verifier running](#keeping
 
 Auditors share the verification part of ANTS emissions by credits, in one pool per epoch that every verification method credits: one credit per model audit by default, at most once per payout address, model and epoch, or the amount the contract owner set for that model. An audit earns credit only when at least one seller in it has a staked pool.
 
-By default an epoch can be claimed as soon as it ends, so epoch 40 from the start of epoch 41. Each epoch is claimed on its own:
+An epoch can be claimed as soon as it ends, so epoch 40 from the start of epoch 41. Each epoch is claimed on its own:
 
 ```bash
 antseed verifier rewards --epochs 40            # credits and pending ANTS
