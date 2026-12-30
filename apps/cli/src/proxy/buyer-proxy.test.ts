@@ -5290,7 +5290,7 @@ test('a translated stream is kept alive while the seller is silent, and a call t
 test('a call whose name a chat seller streams in parts reaches a Responses client as the tool it forced, or not at all', async () => {
   const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })
   const namespace = (name: string, tool: string) => ({ type: 'namespace', name, tools: [fn(tool)] })
-  const run = async (tools: unknown[], forced: Record<string, string> | undefined, parts: Array<[index: number, name: string, args: string]>) => {
+  const run = async (tools: unknown[], forced: Record<string, string> | undefined, parts: Array<[index: number, name: string, args: string]>, input: unknown = 'hi') => {
     const peer = makePeer('a', ['openai'])
     peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
     const proxy = makeBuyerProxyWithPeers([peer], [peer])
@@ -5313,7 +5313,7 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
     }
     const res = await invokeProxy(proxy, makeProxyRequest({
       path: '/v1/responses', headers: { 'x-antseed-pin-peer': peer.peerId },
-      body: { model: 'model-a', stream: true, input: 'hi', tools, ...(forced ? { tool_choice: { type: 'function', ...forced } } : {}) },
+      body: { model: 'model-a', stream: true, input, tools, ...(forced ? { tool_choice: { type: 'function', ...forced } } : {}) },
     }))
     const events = res.body.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice('data: '.length)))
     const named = (type: string) => events.filter((event) => event.type === type).map(({ item }) => [item.namespace, item.name])
@@ -5334,6 +5334,20 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
 
     const unforced = await run(tools, undefined, parts)
     assert.deepEqual([unforced.added, unforced.done, unforced.last.type], [[], [], 'response.failed'])
+  }
+
+  // A function that is gone is still in the history, and may still be forced.
+  const history = [{ type: 'function_call', call_id: 'old', name: 'go', arguments: '{}' }, { type: 'function_call_output', call_id: 'old', output: 'ok' }]
+  const repeated: Array<[number, string, string]> = [[0, 'go', '{'], [0, 'go', '}']]
+  const stale = await run([namespace('one', 'gogo')], { name: 'go' }, repeated, history)
+  assert.deepEqual([stale.forcedName, stale.added, stale.done], ['go', [[undefined, 'go']], [[undefined, 'go']]])
+  const gone = await run([namespace('one', 'gogo')], undefined, repeated, history)
+  assert.deepEqual([gone.added, gone.last.type], [[], 'response.failed'])
+
+  // The name so far, sent again and again.
+  for (const forced of [undefined, { name: 'gogo' }]) {
+    const grown = await run([fn('gogo')], forced, [[0, 'go', ''], [0, 'go', '{'], [0, 'gog', '}'], [0, 'gogo', '']])
+    assert.deepEqual([grown.done, grown.last.type], [[[undefined, 'gogo']], 'response.completed'])
   }
 
   const tools = [fn('search'), namespace('docs', 'search'), namespace('plain', 'docs')]
