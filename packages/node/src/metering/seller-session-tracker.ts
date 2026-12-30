@@ -162,7 +162,11 @@ export class SellerSessionTracker {
     inputBytes: number;
     outputBytes: number;
     responseBody: Uint8Array;
-    /** Pre-computed usage from parseResponseUsage — avoids re-parsing the same body. */
+    /**
+     * The usage the channel charge was computed from. The record follows it, even when it is zero:
+     * an answer the channel billed nothing for is recorded as nothing, never estimated from its bytes.
+     * Left out, the usage is read from the response body.
+     */
     providerUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number };
     /** Service (model id) the buyer asked for, recorded for the seller's request log. */
     service?: string;
@@ -185,10 +189,12 @@ export class SellerSessionTracker {
         confidence: 'high',
       };
       debugLog(`[SessionTracker] Metering: provider-usage tokens=${totalTokens} (in=${providerUsage.inputTokens} out=${providerUsage.outputTokens})`);
-    } else if (statusCode >= 400 || input.error) {
-      // A failed request is not charged, so it is not priced either.
+    } else if (statusCode >= 400 || input.error || input.providerUsage) {
+      // A failed request is not charged, so it is not priced either. Nor is an answer the channel
+      // billed nothing for: its bytes, stream framing included, would count hundreds of thousands
+      // of tokens that were never charged.
       tokens = { inputTokens: 0, outputTokens: 0, totalTokens: 0, method: 'fallback', confidence: 'low' };
-      debugLog(`[SessionTracker] Metering: failed request (status=${statusCode}), no tokens counted`);
+      debugLog(`[SessionTracker] Metering: no billed usage (status=${statusCode}), no tokens counted`);
     } else {
       tokens = this.estimateTokens(request.body, outputBytes);
       debugLog(`[SessionTracker] Metering: estimated tokens=${tokens.totalTokens} from ${inputBytes}+${outputBytes} bytes`);
