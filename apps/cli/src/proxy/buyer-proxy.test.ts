@@ -5350,6 +5350,10 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
     assert.deepEqual([grown.done, grown.last.type], [[[undefined, 'gogo']], 'response.completed'])
   }
 
+  // Arguments without a name between two parts of it.
+  const parted = await run([fn('read'), fn('read_file')], undefined, [[0, 'read', ''], [0, '', '{'], [0, '_file', '}']])
+  assert.deepEqual([parted.added, parted.done, parted.last.response.output[0].arguments], [[[undefined, 'read_file']], [[undefined, 'read_file']], '{}'])
+
   const tools = [fn('search'), namespace('docs', 'search'), namespace('plain', 'docs')]
   const split: Array<[string, string]> = [['docs', '{'], ['__search', '}']]
   for (const [forced, before] of [[{ namespace: 'docs', name: 'search' }, []], [undefined, []], [undefined, [[0, 'search', '']]]] as Array<[Record<string, string> | undefined, Array<[number, string, string]>]>) {
@@ -5358,6 +5362,33 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
     assert.deepEqual([added, done], [expected, expected])
     assert.equal(last.type, 'response.completed')
     assert.equal(last.response.output.at(-1).arguments, '{}')
+  }
+})
+
+test('a request that forces a function it does not have gets a 400, and no seller of another protocol gets the request', async () => {
+  const peers = ['a', 'b'].map((id) => {
+    const peer = makePeer(id, ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+    peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } }
+    return peer
+  })
+  const tools = [{ type: 'namespace', name: 'mail', tools: [{ type: 'function', name: 'search', parameters: { type: 'object', properties: {} } }] }]
+  for (const headers of [{}, { 'x-antseed-pin-peer': peers[0]!.peerId }] as Array<Record<string, string>>) {
+    for (const stream of [false, true]) {
+      const proxy = makeBuyerProxyWithPeers(peers, peers)
+      let sent = 0
+      const failed: string[] = []
+      ;(proxy as any)._node.sendRequest = (proxy as any)._node.sendRequestStream = async () => { sent += 1; throw new Error('not expected') }
+      ;(proxy as any)._recordSellerFailure = (peerId: string) => { failed.push(peerId) }
+      const res = await invokeProxy(proxy, makeProxyRequest({
+        path: '/v1/responses', headers,
+        body: { model: 'model-a', stream, input: 'hi', tools, tool_choice: { type: 'function', namespace: 'docs', name: 'search' } },
+      }))
+      assert.deepEqual([res.statusCode, sent, failed], [400, 0, []])
+      assert.deepEqual(JSON.parse(res.body).error, {
+        message: "Tool choice 'docs.search' not found in 'tools' parameter.", type: 'invalid_request_error', param: 'tool_choice', code: null,
+      })
+    }
   }
 })
 

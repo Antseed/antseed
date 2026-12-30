@@ -6536,6 +6536,11 @@ export class BuyerProxy {
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
       }
+      if (transformed.rejection) {
+        // The client's own mistake: no other seller is tried, and none is blamed.
+        const { statusCode, headers, body } = transformed.rejection
+        return dispatchFailure(statusCode, { ...headers, [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' }, body)
+      }
       requestForPeer = {
         ...transformed.request,
         headers: {

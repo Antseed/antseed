@@ -46,7 +46,9 @@ export type CanonicalToolChoice =
   | 'auto'
   | 'none'
   | 'required'
-  | { type: 'function'; name: string };
+  | { type: 'function'; name: string }
+  /** A forced function the request does not have. No other may be called in its place: `transformRequest` refuses the request. */
+  | { type: 'missing_function'; name: string };
 
 // Anthropic requires max_tokens; the OpenAI protocols treat it as optional.
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16_384;
@@ -1901,9 +1903,9 @@ function createCalledToolNamer(tools: CanonicalFunctionTool[] | undefined): (cal
   };
 }
 
-function isResponsesFunctionTool(value: unknown): value is Record<string, unknown> & { name: string } {
-  const tool = value as Record<string, unknown> | null;
-  return tool?.type === 'function' && typeof tool.name === 'string' && tool.name.length > 0;
+function normalizeResponsesFunctionTool(raw: unknown): CanonicalFunctionTool | undefined {
+  const tool = raw as Record<string, unknown> | null;
+  return tool?.type === 'function' ? normalizeOpenAIFunctionTool(tool, true) : undefined;
 }
 
 /**
@@ -1913,25 +1915,27 @@ function isResponsesFunctionTool(value: unknown): value is Record<string, unknow
  * (`web_search`) have no counterpart and are left out.
  */
 function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
-  const out: CanonicalFunctionTool[] = [];
-  const push = (tool: Record<string, unknown>, name: string, origin?: NamespacedTool): void => {
-    const entry = normalizeOpenAIFunctionTool(tool, true);
-    if (entry) out.push({ ...entry, name, ...(origin ? { origin } : {}) });
-  };
-  const taken = new Set(tools.filter(isResponsesFunctionTool).map((tool) => tool.name));
-  for (const raw of tools) {
+  const functions = tools.flatMap((raw) => {
     const group = raw as Record<string, unknown> | null;
-    if (group?.type !== 'namespace' || typeof group.name !== 'string' || !group.name || !Array.isArray(group.tools)) {
-      if (isResponsesFunctionTool(raw)) push(raw, raw.name);
+    const namespace = group?.type === 'namespace' && typeof group.name === 'string' && Array.isArray(group.tools) ? group.name : '';
+    const members = namespace ? group!.tools as unknown[] : [raw];
+    return members.flatMap((member) => {
+      const tool = normalizeResponsesFunctionTool(member);
+      return tool ? [{ tool, namespace }] : [];
+    });
+  });
+  const taken = new Set(functions.flatMap(({ tool, namespace }) => (namespace ? [] : [tool.name])));
+  const out: CanonicalFunctionTool[] = [];
+  for (const { tool, namespace } of functions) {
+    if (!namespace) {
+      out.push(tool);
       continue;
     }
-    for (const tool of group.tools.filter(isResponsesFunctionTool)) {
-      const origin = { namespace: group.name, name: tool.name };
-      if (toolNamed(out, origin)) continue;
-      const name = freeToolName(taken, group.name, tool.name);
-      taken.add(name);
-      push(tool, name, origin);
-    }
+    const origin = { namespace, name: tool.name };
+    if (toolNamed(out, origin)) continue;
+    const name = freeToolName(taken, namespace, tool.name);
+    taken.add(name);
+    out.push({ ...tool, name, origin });
   }
   return out.length > 0 ? out : undefined;
 }
@@ -2014,9 +2018,10 @@ function normalizeResponsesToolChoice(toolChoice: unknown, tools: CanonicalFunct
   if (choice.type === 'function' && typeof choice.name === 'string') {
     const tool = toolNamed(tools, choice);
     if (tool) return { type: 'function', name: tool.name };
-    // The function is not in the request. Its bare name may be how another namespace's function is sent, so the
-    // choice is left out rather than forced onto that one.
-    if (choice.namespace || tools?.some(({ name }) => name === choice.name)) return undefined;
+    // The function is not in the request. The seller can't be told: it knows no namespaces, and the bare name may
+    // be how another namespace's function is sent. Any other name goes to the seller, which refuses it itself.
+    if (choice.namespace) return { type: 'missing_function', name: `${choice.namespace}.${choice.name}` };
+    if (tools?.some(({ name }) => name === choice.name)) return { type: 'missing_function', name: choice.name };
     return { type: 'function', name: choice.name };
   }
   return undefined;

@@ -1,4 +1,4 @@
-import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
+import type { SerializedHttpRequest, SerializedHttpResponse, ServiceApiProtocol } from './types.js';
 import {
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
@@ -39,6 +39,8 @@ export interface ServiceApiRequestTransformResult extends SellerToolNames {
    * to `createStreamingAdapter` and `transformResponse`, which then name a call to one as the client defined it.
    */
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
+  /** Set when no seller may get `request`: the answer to give the client, in its own protocol. */
+  rejection?: SerializedHttpResponse;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -158,7 +160,8 @@ export function transformRequest(
   }
 
   // A tool choice goes out only with tools, but it may name one that is gone, as an earlier call may.
-  const forcedToolName = normalized.tools?.length && typeof normalized.toolChoice === 'object' ? normalized.toolChoice.name : undefined;
+  const toolChoice = typeof normalized.toolChoice === 'object' ? normalized.toolChoice : undefined;
+  const forcedToolName = normalized.tools?.length && toolChoice?.type === 'function' ? toolChoice.name : undefined;
   const calledNames = normalized.input.flatMap((item) => (item.type === 'function_call' ? [item.name] : []));
   const toolNames = new Set([...(normalized.tools ?? []).map(({ name }) => name), ...calledNames, forcedToolName ?? ''].filter(Boolean));
   return {
@@ -174,6 +177,19 @@ export function transformRequest(
     namespacedTools: new Map((normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : []))),
     toolNames,
     ...(forcedToolName ? { forcedToolName } : {}),
+    ...(toolChoice?.type === 'missing_function' ? { rejection: missingFunctionResponse(request.requestId, toolChoice.name) } : {}),
+  };
+}
+
+/** What OpenAI answers a request that forces a function it does not have. Only a Responses request is refused here. */
+function missingFunctionResponse(requestId: string, name: string): SerializedHttpResponse {
+  return {
+    requestId,
+    statusCode: 400,
+    headers: { 'content-type': 'application/json' },
+    body: encodeJson({
+      error: { message: `Tool choice '${name}' not found in 'tools' parameter.`, type: 'invalid_request_error', param: 'tool_choice', code: null },
+    }),
   };
 }
 

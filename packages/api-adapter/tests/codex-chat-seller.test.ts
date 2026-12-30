@@ -481,8 +481,7 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     it('get no finished call when the name turns out to be another than the one sent', () => {
       for (const [declared, parts] of [
         [[fn('gogo')], [part('go', '{'), part('go', '}'), part('gog', '')]],
-        [read, [part('read', ''), part(undefined, '{'), part('_file', '}')]],
-        [[fn('go'), fn('gogo')], [part('go', ''), part(undefined, '{'), part('go', '}')]],
+        [[fn('read')], [part('read', ''), part(undefined, '{'), part('_file', '}')]],
       ] as Array<[Json[], Json[]]>) {
         const out = answer(parts.map((delta, index) => [{ ...(index === 0 ? first() : {}), ...delta }]), { declared });
         expect(added(out)).toHaveLength(1);
@@ -491,16 +490,21 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       }
     });
 
-    it('stream a call whose name begins another one from the first arguments that come without a name', () => {
-      for (const to of [RESPONSES, MESSAGES]) {
-        const { namespacedTools, toolNames } = send(read);
-        const { feed } = open({ to, namespacedTools, toolNames });
-        const starts = (toolCall: Json): number =>
-          feed(chunk({ tool_calls: [toolCall] })).filter((event) => event.type === 'response.output_item.added' || event.type === 'content_block_start').length;
-        expect([starts({ ...first(0), ...part('read', '', 0) }), starts(part(undefined, '{"path":', 0)), starts(part(undefined, '"a"}', 0))]).toEqual([0, 1, 0]);
-        expect([starts({ ...first(1), ...part('read', '{"path":', 1) }), starts(part(undefined, '"b"}', 1))]).toEqual([0, 1]);
-        expect(starts({ ...first(2), ...part('write', '{}', 2) })).toBe(1);
+    it('get the longer call when arguments without a name come between the parts of its name', () => {
+      const deltas = [[{ ...first(), ...part('read', '') }], [part(undefined, '{"path":')], [part('_file', '"a"')], [part(undefined, '}')]];
+      for (const forced of [undefined, { name: 'read' }, { name: 'read_file' }]) {
+        const out = answer(deltas, { declared: read, forced });
+        expect([out.at(-1)!.type, named(added(out))]).toEqual(['response.completed', [[undefined, 'read_file']]]);
+        expect(out.at(-1)!.response.output).toEqual([expect.objectContaining({ name: 'read_file', arguments: '{"path":"a"}', status: 'completed' })]);
+
+        const messages = answer(deltas, { declared: read, forced, to: MESSAGES });
+        expect(messages.at(-1)!.type).toBe('message_stop');
+        expect(messages.filter((event) => event.type === 'content_block_start').map((event) => event.content_block.name)).toEqual(['read_file']);
+        expect(messages.map((event) => event.delta?.partial_json ?? '').join('')).toBe('{"path":"a"}');
       }
+      // Without more of the name it is the shorter one, whole.
+      const short = answer([[{ ...first(), ...part('read', '') }], [part(undefined, '{"path":')], [part(undefined, '"a"}')]], { declared: read });
+      expect(short.at(-1)!.response.output).toEqual([expect.objectContaining({ name: 'read', arguments: '{"path":"a"}' })]);
     });
 
     it('stay before the text that comes after them, and an answer cut at the limit was cut in what the seller wrote last', () => {
@@ -554,14 +558,6 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       expect(argumentsFirst.at(-1)!.response.output).toEqual([expect.objectContaining({ name: 'read_file', arguments: '{}' })]);
     });
 
-    it('stream a forced call whose name begins another one from the first arguments that come without a name', () => {
-      const { namespacedTools, toolNames, forcedToolName } = send(read, 'hi', CHAT, { type: 'function', name: 'read' });
-      const { feed } = open({ to: RESPONSES, namespacedTools, toolNames, forcedToolName });
-      const starts = (toolCall: Json): number =>
-        feed(chunk({ tool_calls: [toolCall] })).filter((event) => event.type === 'response.output_item.added').length;
-      expect([starts({ ...first(), ...part('read', '{') }), starts(part(undefined, '}'))]).toEqual([0, 1]);
-    });
-
     it('never get a call the seller did not name', () => {
       const out = calls([[first()], [part(undefined, '{}')]]);
       const items = [out.find((event) => event.type === 'response.output_item.added')!.item, ...out.at(-1)!.response.output];
@@ -573,13 +569,20 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     });
   });
 
-  it('are never forced in place of a function the request does not have', () => {
+  it('are never picked in place of a forced function the request does not have: the client gets the 400 of its own API', () => {
     const tools = [namespace('mail', [fn('search')])];
     for (const to of [CHAT, MESSAGES]) {
       for (const choice of [{ namespace: 'docs', name: 'search' }, { namespace: 'docs', name: 'open' }, { name: 'search' }]) {
-        const { body } = send(tools, 'hi', to, { type: 'function', ...choice });
-        expect(names(body)).toEqual(['search']);
-        expect(body.tool_choice).toBeUndefined();
+        const { rejection } = send(tools, 'hi', to, { type: 'function', ...choice });
+        expect([rejection?.statusCode, rejection?.headers['content-type']]).toEqual([400, 'application/json']);
+        const asked = choice.namespace ? `${choice.namespace}.${choice.name}` : choice.name;
+        expect(JSON.parse(decoder.decode(rejection!.body))).toEqual({ error: {
+          message: `Tool choice '${asked}' not found in 'tools' parameter.`, type: 'invalid_request_error', param: 'tool_choice', code: null,
+        } });
+      }
+      // No choice, one that is there and a plain name no function is sent under are for the seller to answer.
+      for (const choice of [undefined, 'auto', { type: 'function', namespace: 'mail', name: 'search' }, { type: 'function', name: 'gone' }]) {
+        expect(send(tools, 'hi', to, choice as Json).rejection).toBeUndefined();
       }
     }
   });

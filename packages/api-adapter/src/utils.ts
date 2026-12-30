@@ -1126,11 +1126,8 @@ function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames):
   read(): string | null;
   /** Whether the name is `name`, or can become it with more parts. */
   canBe(name: string): boolean;
-  /**
-   * Whether the client can be told the name: it is one of `toolNames`, and more of it can't make it another.
-   * `ended`: arguments came without a name, so no more of it is expected, unless it begins the forced one.
-   */
-  isReady(ended: boolean): boolean;
+  /** Whether the client can be told the name: it is one of `toolNames`, and more of it can't make it another. */
+  isReady(): boolean;
 } {
   let readings = new Set(['']);
   // The name when it is none of `toolNames`.
@@ -1145,12 +1142,11 @@ function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames):
   return {
     read,
     canBe,
-    isReady(ended) {
+    isReady() {
       if (!toolNames) return unknown.length > 0;
       const name = read();
       if (name === null || !toolNames.has(name)) return false;
-      const others = ended ? [forcedToolName ?? name] : [...toolNames];
-      return !others.some((other) => other !== name && canBe(other));
+      return ![...toolNames].some((other) => other !== name && canBe(other));
     },
     add(part) {
       unknown = part.startsWith(unknown) ? part : unknown + part;
@@ -1169,8 +1165,6 @@ interface StreamedCall {
   /** The name the client was told; null until the call starts. */
   name: string | null;
   streamedName: ReturnType<typeof createStreamedToolName>;
-  /** The last delta brought arguments and no name. */
-  nameEnded: boolean;
   arguments: string;
 }
 
@@ -1215,7 +1209,7 @@ export function createChatStreamParser(
         next();
         continue;
       }
-      if (!atEnd && (next.arguments.length === 0 || !next.streamedName.isReady(next.nameEnded))) return;
+      if (!atEnd && (next.arguments.length === 0 || !next.streamedName.isReady())) return;
       next.name = next.streamedName.read();
       if (next.name === null) return failAmbiguous();
       callbacks.onToolCallStart(next.index, next.id, next.name);
@@ -1339,7 +1333,7 @@ export function createChatStreamParser(
           lastSlot = idx;
           let call = toolCalls.get(idx);
           if (!call) {
-            call = { index: idx, id: '', name: null, streamedName: createStreamedToolName(sellerTools), nameEnded: false, arguments: '' };
+            call = { index: idx, id: '', name: null, streamedName: createStreamedToolName(sellerTools), arguments: '' };
             toolCalls.set(idx, call);
             waiting.push(call);
             lastWritten = lastToolWritten = idx;
@@ -1347,10 +1341,7 @@ export function createChatStreamParser(
           if (incomingId) call.id = incomingId;
           const namePart = typeof fn.name === 'string' ? fn.name : '';
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
-          if (namePart.length > 0 || argsDelta.length > 0) {
-            lastWritten = lastToolWritten = idx;
-            call.nameEnded = namePart.length === 0;
-          }
+          if (namePart.length > 0 || argsDelta.length > 0) lastWritten = lastToolWritten = idx;
           if (namePart.length > 0) {
             call.streamedName.add(namePart);
             // The call is to another tool than the client was told.
