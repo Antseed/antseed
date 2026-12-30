@@ -18,7 +18,7 @@ export default function Top(): JSX.Element {
         <CommandChip command={JOIN_BUYER_SKILL_COMMAND} />
         <Button href="/docs/install/" variant="ghost" size="page">Install the CLI</Button>
       </>}
-      note="Give your agent the skill. Free models to start, no account, no API key."
+      note="Give your agent the skill. It starts you on free models, with no account."
       painting={{
         day: '/site/assets/colony/many-day.webp',
         night: '/site/assets/colony/many-night.webp',
