@@ -15,7 +15,11 @@ export interface TdxVerificationRecord {
   verifiedAt: number
 }
 
-/** Intel may publish a new TCB level or revoke a certificate before the next update, so no part is reused longer than this. */
+/**
+ * Intel may publish a new TCB level or revoke a certificate before the next update, so after this
+ * time each check fetches again. A part that is still the newest genuine one stays in use until
+ * its next update, also when that fetch brings a part that isn't genuine.
+ */
 const MAX_AGE_SECS = 24 * 60 * 60
 /** One entry per platform model, far more than there are TDX ones. */
 const MAX_PLATFORMS = 32

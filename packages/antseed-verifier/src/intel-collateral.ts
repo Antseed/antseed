@@ -16,7 +16,7 @@ export interface Platform {
   tee: 'tdx' | 'sgx'
   /** Hex, lower case. */
   fmspc: string
-  /** The authority that issued the machine's certificate. */
+  /** The authority that issued the machine's certificate: `platform` or `processor`. */
   ca: string
 }
 
@@ -39,10 +39,12 @@ interface DerElement {
   raw: Buffer
 }
 const DER_INTEGER = 0x02
+const DER_BIT_STRING = 0x03
+const DER_SEQUENCE = 0x30
 const DER_UTC_TIME = 0x17
 const DER_GENERALIZED_TIME = 0x18
 
-/** The DER elements in `der`, one after another. Throws when one runs past the end. */
+/** The DER elements in `der`, one after another. Throws when one runs past the end or its length isn't in the shortest form. */
 function derElements(der: Buffer): DerElement[] {
   const elements: DerElement[] = []
   for (let at = 0; at < der.length;) {
@@ -50,8 +52,10 @@ function derElements(der: Buffer): DerElement[] {
     const length = der.readUInt8(at + 1)
     // From 0x80 on, the low bits count the length bytes that follow.
     const lengthBytes = length < 0x80 ? 0 : length & 0x7f
+    const size = length < 0x80 ? length : der.readUIntBE(at + 2, lengthBytes)
+    if (lengthBytes > 0 && (size < 0x80 || der.readUInt8(at + 2) === 0)) throw new Error('length is not in the shortest form')
     const start = at + 2 + lengthBytes
-    const end = start + (length < 0x80 ? length : der.readUIntBE(at + 2, lengthBytes))
+    const end = start + size
     if (end > der.length) throw new Error('truncated DER')
     elements.push({ tag, content: der.subarray(start, end), raw: der.subarray(at, end) })
     at = end
@@ -75,8 +79,11 @@ function toBytes(value: number[] | string): Buffer {
   return typeof value === 'string' ? Buffer.from(value, 'hex') : Buffer.from(value)
 }
 
-/** The first certificate of a PEM chain, once the chain leads to Intel's root. Throws when it doesn't. */
-function trustedSigner(chain: string, root: X509Certificate, now: number): X509Certificate {
+/**
+ * The first certificate of a PEM chain, once the chain leads to Intel's root and the certificate
+ * has this common name: every TDX machine has a certificate under that root too.
+ */
+function trustedSigner(chain: string, commonName: string, root: X509Certificate, now: number): X509Certificate {
   const pems = chain.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g) ?? []
   const certificates = pems.map((pem) => new X509Certificate(pem))
   certificates.forEach((certificate, i) => {
@@ -84,17 +91,20 @@ function trustedSigner(chain: string, root: X509Certificate, now: number): X509C
     if (!issuer.ca || !certificate.checkIssued(issuer) || !certificate.verify(issuer.publicKey)) {
       throw new Error("certificate chain does not lead to Intel's root")
     }
-    if (now < Date.parse(certificate.validFrom) / 1000 || now > Date.parse(certificate.validTo) / 1000) {
+    // Also fails for a date that can't be read.
+    if (!(now >= Date.parse(certificate.validFrom) / 1000 && now <= Date.parse(certificate.validTo) / 1000)) {
       throw new Error('certificate is not in date')
     }
   })
   const [signer] = certificates
-  if (!signer) throw new Error('no certificate')
+  if (!signer?.subject.split('\n').includes(`CN=${commonName}`)) throw new Error('signed by another certificate')
   return signer
 }
 
-/** A TCB info or QE identity, once `signer` signed it. */
-function signedJson(json: string, signature: number[] | string, signer: X509Certificate) {
+/** A TCB info or QE identity, once Intel's signer for these signed it. */
+function signedJson(json: string, signature: number[] | string, chain: string, root: X509Certificate, now: number) {
+  const signer = trustedSigner(chain, 'Intel SGX TCB Signing', root, now)
+  if (signer.ca) throw new Error('signed by an authority')
   // Its signature is the two raw numbers, not DER.
   const key = { key: signer.publicKey, dsaEncoding: 'ieee-p1363' as const }
   if (!verifySignature('sha256', Buffer.from(json), key, toBytes(signature))) throw new Error('signature is invalid')
@@ -102,20 +112,33 @@ function signedJson(json: string, signature: number[] | string, signer: X509Cert
   return { id, fmspc, issuedAt: Date.parse(issueDate) / 1000, nextUpdate: Date.parse(nextUpdate) / 1000 }
 }
 
-/** The dates of a CRL (RFC 5280, 5.1), once `issuer` signed it. */
+/** The only elements in `der`, which must have these tags. */
+function exactElements(der: Buffer, ...tags: number[]): DerElement[] {
+  const elements = derElements(der)
+  if (elements.length !== tags.length || elements.some(({ tag }, i) => tag !== tags[i])) throw new Error('unexpected DER structure')
+  return elements
+}
+
+/**
+ * The dates of a CRL (RFC 5280, 5.1), once `issuer` signed it. The signature doesn't cover the
+ * bytes around the signed part, and the DCAP library before 0.5.6 ignores a CRL it can't read, so
+ * those bytes must be exactly what the RFC says.
+ */
 function signedCrl(crl: number[] | string, issuer: X509Certificate) {
-  const [certificateList] = derElements(toBytes(crl))
+  const [certificateList] = exactElements(toBytes(crl), DER_SEQUENCE)
   if (!certificateList) throw new Error('empty CRL')
-  const [tbsCertList, _algorithm, signature] = derElements(certificateList.content)
-  if (!tbsCertList || !signature) throw new Error('incomplete CRL')
-  // The signature is a BIT STRING: its first byte counts unused bits.
+  const [tbsCertList, algorithm, signature] = exactElements(certificateList.content, DER_SEQUENCE, DER_SEQUENCE, DER_BIT_STRING)
+  if (!tbsCertList || !algorithm || !signature) throw new Error('incomplete CRL')
+  // The first byte of a BIT STRING counts its unused bits.
+  if (signature.content.readUInt8(0) !== 0) throw new Error('CRL signature has unused bits')
   if (!issuer.ca || !verifySignature('sha256', tbsCertList.raw, issuer.publicKey, signature.content.subarray(1))) {
     throw new Error('CRL signature is invalid')
   }
   const fields = derElements(tbsCertList.content)
   // The version in front is optional.
   if (fields[0]?.tag === DER_INTEGER) fields.shift()
-  const [_signatureAlgorithm, _issuer, thisUpdate, nextUpdate] = fields
+  const [signedAlgorithm, _issuer, thisUpdate, nextUpdate] = fields
+  if (!signedAlgorithm?.raw.equals(algorithm.raw)) throw new Error('CRL names two signature algorithms')
   if (!thisUpdate || !nextUpdate) throw new Error('CRL without dates')
   return { issuedAt: derTime(thisUpdate), nextUpdate: derTime(nextUpdate) }
 }
@@ -133,18 +156,17 @@ export function authenticParts(
   const { pck_crl, pck_crl_issuer_chain, root_ca_crl } = collateral
   const readers: Record<CollateralPartName, () => CollateralPart> = {
     tcbInfo: () => {
-      const { id, fmspc, ...dates } = signedJson(tcb_info, tcb_info_signature, trustedSigner(tcb_info_issuer_chain, root, now))
+      const { id, fmspc, ...dates } = signedJson(tcb_info, tcb_info_signature, tcb_info_issuer_chain, root, now)
       if (id.toLowerCase() !== platform.tee || fmspc?.toLowerCase() !== platform.fmspc) throw new Error('TCB info of another platform')
       return { fields: { tcb_info, tcb_info_signature, tcb_info_issuer_chain }, ...dates }
     },
     qeIdentity: () => {
-      const { id, issuedAt, nextUpdate } = signedJson(qe_identity, qe_identity_signature, trustedSigner(qe_identity_issuer_chain, root, now))
+      const { id, issuedAt, nextUpdate } = signedJson(qe_identity, qe_identity_signature, qe_identity_issuer_chain, root, now)
       if (id !== (platform.tee === 'tdx' ? 'TD_QE' : 'QE')) throw new Error('identity of another enclave')
       return { fields: { qe_identity, qe_identity_signature, qe_identity_issuer_chain }, issuedAt, nextUpdate }
     },
     pckCrl: () => {
-      const issuer = trustedSigner(pck_crl_issuer_chain, root, now)
-      if (!issuer.subject.toLowerCase().includes(`pck ${platform.ca} ca`)) throw new Error('CRL of another authority')
+      const issuer = trustedSigner(pck_crl_issuer_chain, `Intel SGX PCK ${platform.ca === 'platform' ? 'Platform' : 'Processor'} CA`, root, now)
       return { fields: { pck_crl, pck_crl_issuer_chain }, ...signedCrl(pck_crl, issuer) }
     },
     rootCrl: () => ({ fields: { root_ca_crl }, ...signedCrl(root_ca_crl, root) }),

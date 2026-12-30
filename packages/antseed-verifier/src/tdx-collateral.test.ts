@@ -321,6 +321,7 @@ describe('TDX collateral cache', () => {
     ['is signed by a certificate that is no authority', () => ({ pck_crl: newerCrl(PKI.tcbSigner), pck_crl_issuer_chain: PKI.tcbSigner.chain })],
     ["is another authority's", () => ({ pck_crl: newerCrl(PKI.processorCa), pck_crl_issuer_chain: PKI.processorCa.chain })],
     ['is not valid yet', () => ({ pck_crl: newerCrl(PKI.platformCa, START + HOUR) })],
+    ['was changed outside its signed part', () => ({ pck_crl: [0x31, ...newerCrl(PKI.platformCa).slice(1)] })],
     ['was changed after signing', () => ({ pck_crl: Buffer.from(newerCrl(PKI.platformCa)).toString('latin1').replace('300131', '300130').split('').map((c) => c.charCodeAt(0)) })],
   ])('ignores a newer CRL that %s', async (_case, parts) => {
     // With a cached CRL, it does not bring a revoked machine back.
@@ -336,6 +337,7 @@ describe('TDX collateral cache', () => {
 
   it.each<[string, (json: string) => Partial<FakeCollateral>]>([
     ['is not signed by Intel', (json) => ({ tcb_info: json, tcb_info_signature: signJson(OTHER_PKI.tcbSigner, json) })],
+    ['is signed with the certificate of a machine', (json) => ({ tcb_info: json, tcb_info_signature: signJson(PKI.machine, json), tcb_info_issuer_chain: PKI.machine.chain })],
     ['is for another platform', (json) => { const other = json.replace('"fmspc":"00"', '"fmspc":"01"'); return { tcb_info: other, tcb_info_signature: signJson(PKI.tcbSigner, other) } }],
   ])('ignores a newer TCB info that %s', async (_case, part) => {
     service.levels = { 0: 'UpToDate', 1: 'OutOfDate' }
