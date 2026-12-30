@@ -8,7 +8,6 @@ import { IAntseedEpochSchedule } from "../interfaces/IAntseedEpochSchedule.sol";
 import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol";
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
 import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
-import { IAntseedVerificationRegistry } from "../interfaces/IAntseedVerificationRegistry.sol";
 import { IVerificationModule, VerificationEffects } from "../interfaces/IVerificationModule.sol";
 
 /// @notice The hub of every verification method. It holds no verdicts: each method is an
@@ -34,7 +33,7 @@ import { IVerificationModule, VerificationEffects } from "../interfaces/IVerific
 ///
 ///         Epochs: audits only ever target `currentEpoch()`. An epoch closes the second the next one
 ///         starts; no module records anything about it after that.
-contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPointsModifier, Ownable2Step {
+contract AntseedVerificationRegistry is IAntseedPointsModifier, Ownable2Step {
     uint256 public constant BPS = 10_000;
     uint8 public constant MAX_MODULES = 16;
     uint16 public constant MAX_GOOD_BONUS_BPS = 10_000;
@@ -80,7 +79,8 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     IAntseedUsageAccounting public immutable usageAccounting;
 
     // One storage slot: every setting the settlement path reads.
-    bool public override policyActive;
+    /// @notice Whether settlements' points are adjusted; false is shadow mode, points pass unchanged.
+    bool public policyActive;
     /// @dev Bit `i` is set while slot `i` holds an enabled module.
     uint16 private _enabledSlotsMask;
     uint16 public maxTotalBonusBps = 10_000;
@@ -195,16 +195,12 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
         return ((sellerPoints * sellerBps) / BPS, (buyerPoints * buyerBps) / BPS);
     }
 
-    /// @inheritdoc IAntseedVerificationRegistry
-    function settlementMultipliers(uint256 agentId) external view override returns (uint16, uint16) {
-        return _settlementMultipliers(agentId);
-    }
-
-    /// @inheritdoc IAntseedVerificationRegistry
+    /// @notice The seller and buyer multipliers for a settlement of `agentId` now, in bps (10,000
+    ///         neutral), as `points` applies them once the policy is active, and whether a fault is live.
+    ///         Calls every enabled module directly and reverts if any enabled module reverts.
     function agentMultipliers(uint256 agentId)
         external
         view
-        override
         returns (uint16 sellerBps, uint16 buyerBps, bool anyFault)
     {
         uint256 mask = _enabledSlotsMask;
@@ -218,26 +214,21 @@ contract AntseedVerificationRegistry is IAntseedVerificationRegistry, IAntseedPo
     //                        VIEWS
     // ═══════════════════════════════════════════════════════════════════
 
-    function emissionsGate() external view override returns (address) {
+    function emissionsGate() external view returns (address) {
         return address(_gate);
     }
 
-    function currentEpoch() public view override returns (uint256) {
+    function currentEpoch() public view returns (uint256) {
         return _gate.currentEpoch();
     }
 
-    function epochStartTime(uint256 epoch) public view override returns (uint256) {
+    function epochStartTime(uint256 epoch) public view returns (uint256) {
         return genesis + epoch * epochDuration;
     }
 
     function moduleSlot(uint8 slotIdx) external view returns (ModuleSlot memory) {
         if (slotIdx >= MAX_MODULES) revert InvalidSlot();
         return _slots[slotIdx];
-    }
-
-    /// @notice Bit `i` is set while slot `i` holds an enabled module, the ones a settlement asks.
-    function enabledSlotsMask() external view returns (uint16) {
-        return _enabledSlotsMask;
     }
 
     // ═══════════════════════════════════════════════════════════════════

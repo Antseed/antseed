@@ -46,11 +46,6 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
     /// @param credits Credits an audit of `modelHash` earns; 0 means it earns `creditsPerAudit`.
     event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits);
     event MaxCreditsPerModelPerEpochSet(uint32 maxCredits);
-    event AuditCredited(
-        uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited
-    );
-    event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
-    event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash);
 
     error NotAuditor();
     error RewardsDisabled();
@@ -66,7 +61,9 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
         address sellerPools_,
         address initialOwner
     ) Ownable(initialOwner) EIP712("AntseedVerification", "1") {
-        if (auditorRegistry_.code.length == 0 || identityRegistry_.code.length == 0) revert InvalidAddress();
+        if (auditorRegistry_.code.length == 0 || identityRegistry_.code.length == 0) {
+            revert InvalidAddress();
+        }
         emissionsGate = IAntseedEmissionsGateSource(auditorRegistry_).emissionsGate();
         if (emissionsGate.code.length == 0) revert InvalidAddress();
         _checkAuditorRegistry(auditorRegistry_);
@@ -175,20 +172,14 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
 
     /// @dev Validates one agent in an audit batch: reverts on `agentId == 0`, skips unknown agents and
     ///      self-audits (`_isOwnAgent`), and checks whether the agent has active stake.
-    function _checkBatchAgent(address auditor, uint256 agentId, uint256 epoch, bytes32 modelHash, address reporter)
+    function _checkBatchAgent(address auditor, uint256 agentId, uint256 epoch, address reporter)
         internal
+        view
         returns (bool skip, bool staked)
     {
         if (agentId == 0) revert VerificationLib.UnknownAgent();
         (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
-        if (!known) {
-            emit UnknownAgentSkipped(agentId, modelHash);
-            return (true, false);
-        }
-        if (_isOwnAgent(auditor, owner, epoch, reporter)) {
-            emit SelfAuditSkipped(agentId, modelHash);
-            return (true, false);
-        }
+        if (!known || _isOwnAgent(auditor, owner, epoch, reporter)) return (true, false);
         staked = address(sellerPools) != address(0) && VerificationLib.poolWeight(sellerPools, agentId, epoch) != 0;
     }
 
@@ -221,7 +212,6 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
             credited = granted;
         } catch { }
         if (credited != 0) creditedAudits[epoch][reporter][modelHash] += 1;
-        emit AuditCredited(epoch, reporter, modelHash, requested, credited);
     }
 
     /// @dev The auditor part of every report round: moves when an auditor loses a role or the auditor registry is

@@ -119,35 +119,6 @@
     },
     {
       "type": "function",
-      "name": "agentBillingStatus",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "cleanCount",
-          "type": "uint32",
-          "internalType": "uint32"
-        },
-        {
-          "name": "faultCount",
-          "type": "uint32",
-          "internalType": "uint32"
-        },
-        {
-          "name": "penaltyBps",
-          "type": "uint16",
-          "internalType": "uint16"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "auditorRegistry",
       "inputs": [],
       "outputs": [
@@ -371,30 +342,6 @@
     },
     {
       "type": "function",
-      "name": "faultFlagCount",
-      "inputs": [
-        {
-          "name": "key",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "checkBit",
-          "type": "uint8",
-          "internalType": "uint8"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "faultReplacementReports",
       "inputs": [],
       "outputs": [
@@ -415,49 +362,6 @@
           "name": "",
           "type": "address",
           "internalType": "contract IERC8004Registry"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "isBillingClean",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "bool",
-          "internalType": "bool"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "liveBillingVerdict",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint8",
-          "internalType": "enum AntseedBillingAudits.BillingVerdict"
         }
       ],
       "stateMutability": "view"
@@ -585,54 +489,6 @@
       "inputs": [],
       "outputs": [],
       "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "reportCount",
-      "inputs": [
-        {
-          "name": "key",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "verdict",
-          "type": "uint8",
-          "internalType": "enum AntseedBillingAudits.BillingVerdict"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "reportFlagsOf",
-      "inputs": [
-        {
-          "name": "key",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "reporter",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint16",
-          "internalType": "uint16"
-        }
-      ],
-      "stateMutability": "view"
     },
     {
       "type": "function",
@@ -907,41 +763,6 @@
     },
     {
       "type": "function",
-      "name": "setChecks",
-      "inputs": [
-        {
-          "name": "checkBits",
-          "type": "uint8[]",
-          "internalType": "uint8[]"
-        },
-        {
-          "name": "configs",
-          "type": "tuple[]",
-          "internalType": "struct AntseedBillingAudits.CheckConfig[]",
-          "components": [
-            {
-              "name": "enabled",
-              "type": "bool",
-              "internalType": "bool"
-            },
-            {
-              "name": "penaltyBps",
-              "type": "uint16",
-              "internalType": "uint16"
-            },
-            {
-              "name": "requiredReports",
-              "type": "uint8",
-              "internalType": "uint8"
-            }
-          ]
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "setCreditsPerAudit",
       "inputs": [
         {
@@ -1122,43 +943,6 @@
         }
       ],
       "stateMutability": "view"
-    },
-    {
-      "type": "event",
-      "name": "AuditCredited",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "recipient",
-          "type": "address",
-          "indexed": true,
-          "internalType": "address"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "requested",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        },
-        {
-          "name": "credited",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        }
-      ],
-      "anonymous": false
     },
     {
       "type": "event",
@@ -1503,25 +1287,6 @@
     },
     {
       "type": "event",
-      "name": "SelfAuditSkipped",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
       "name": "SellerPoolsSet",
       "inputs": [
         {
@@ -1596,25 +1361,6 @@
           "type": "uint256",
           "indexed": false,
           "internalType": "uint256"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "UnknownAgentSkipped",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
         }
       ],
       "anonymous": false

@@ -59,12 +59,13 @@ contract MockNonCreditedModule is AntseedVerificationModuleBase {
         _creditAudit(epoch, modelHash, reporter);
     }
 
-    function checkAgent(uint256 agentId, uint256 epoch, bytes32 modelHash)
+    function checkAgent(uint256 agentId, uint256 epoch)
         external
+        view
         returns (bool skip, bool staked, address reporter)
     {
         reporter = _requireAuditor(msg.sender, epoch);
-        (skip, staked) = _checkBatchAgent(msg.sender, agentId, epoch, modelHash, reporter);
+        (skip, staked) = _checkBatchAgent(msg.sender, agentId, epoch, reporter);
     }
 }
 
@@ -173,11 +174,29 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     }
 
     function _credits(address auditor) private view returns (uint256) {
-        return rewards.recipientCredits(EPOCH, registry.payoutOf(auditor));
+        return rewards.recipientCredits(EPOCH, registry.payoutOfAt(auditor, EPOCH));
     }
 
     function _key() private view returns (bytes32) {
         return kbf.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, kbf.reportRound(agentId, SERVICE_A));
+    }
+
+    /// @dev Distinct reporters of `verdict` under `key`: `_reportCounts` (slot 12).
+    function _reportCount(bytes32 key, AntseedKbfAuditsV2.ModelVerdict verdict) private view returns (uint256) {
+        bytes32 counts = keccak256(abi.encode(key, uint256(12)));
+        return uint256(vm.load(address(kbf), keccak256(abi.encode(verdict, counts))));
+    }
+
+    /// @dev Distinct reporters flagging `checkBit` under `key`: `_checkCounts` (slot 15) packs one uint128 per check.
+    function _checkReports(bytes32 key, uint8 checkBit) private view returns (uint256) {
+        uint256 counts = uint256(vm.load(address(kbf), keccak256(abi.encode(key, uint256(15)))));
+        return uint128(counts >> (128 * uint256(checkBit)));
+    }
+
+    /// @dev Whether the agent has a live SAME and no live DIFF.
+    function _isModelVerified() private view returns (bool) {
+        (uint32 same, uint32 diff) = kbf.modelStatus(agentId);
+        return same > 0 && diff == 0;
     }
 
     // ── admission ────────────────────────────────────────────────────
@@ -220,8 +239,6 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         // Self-owned agents are skipped without reverting the batch, earn no credits, and record no verdict.
         _addAuditor(sellerOwner, roleKbf);
         vm.prank(sellerOwner);
-        vm.expectEmit(true, true, false, false, address(kbf));
-        emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
         kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
         assertEq(uint8(_verdict()), uint8(NONE));
         assertEq(_credits(sellerOwner), 0);
@@ -235,8 +252,6 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         batch[0] = _row(agentId, SERVICE_A, SAME);
         batch[1] = _row(honestAgent, SERVICE_A, SAME);
         vm.prank(auditorA);
-        vm.expectEmit(true, true, false, false, address(kbf));
-        emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
         kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch));
         assertEq(uint8(_verdict()), uint8(NONE), "payout-owned agent skipped");
         assertEq(uint8(kbf.liveModelVerdict(honestAgent, SERVICE_A)), uint8(SAME), "honest agent still audited");
@@ -257,13 +272,11 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         }
         for (uint256 i; i < 2; ++i) {
             uint256 ofOther = own[1 - i];
-            vm.expectEmit(true, true, false, false, address(kbf));
-            emit AntseedVerificationModuleBase.SelfAuditSkipped(ofOther, MODEL_A);
             _submit(keys[i], MODEL_A, _one(ofOther, SERVICE_A, SAME));
             _submit(keys[i], MODEL_A, _one(ofOther, SERVICE_B, DIFF));
             assertEq(uint8(kbf.liveModelVerdict(ofOther, SERVICE_A)), uint8(NONE), "no verdict");
             bytes32 key = kbf.reportKey(EPOCH, ofOther, SERVICE_B, MODEL_A, kbf.reportRound(ofOther, SERVICE_B));
-            assertEq(kbf.reportCount(key, DIFF), 0, "no vote");
+            assertEq(_reportCount(key, DIFF), 0, "no vote");
         }
         assertEq(rewards.recipientCredits(EPOCH, cold), 0, "no credit");
 
@@ -406,12 +419,12 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         list[0] = _row(agentId, SERVICE_A, SAME);
         list[1] = _row(999, SERVICE_A, DIFF);
         uint256 epoch = verificationRegistry.currentEpoch();
-        vm.expectEmit(true, true, false, false, address(kbf));
-        emit AntseedVerificationModuleBase.UnknownAgentSkipped(999, MODEL_A);
         vm.prank(auditorA);
         kbf.submitModelAudits(OwnAudit.model(epoch, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         assertEq(uint8(_verdict()), uint8(SAME));
         assertEq(uint8(kbf.liveModelVerdict(999, SERVICE_A)), 0);
+        bytes32 key = kbf.reportKey(EPOCH, 999, SERVICE_A, MODEL_A, kbf.reportRound(999, SERVICE_A));
+        assertEq(uint8(kbf.reportOf(key, auditorA)), uint8(NONE), "no vote on the unknown agent");
     }
 
     // ── verdicts ─────────────────────────────────────────────────────
@@ -422,7 +435,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         AntseedKbfAuditsV2.ModelServiceStatus memory status = kbf.serviceStatus(agentId, SERVICE_A);
         assertEq(status.modelHash, MODEL_A);
         assertEq(status.validUntilEpoch, EPOCH + 2, "validityEpochs");
-        assertTrue(kbf.isModelVerified(agentId));
+        assertTrue(_isModelVerified());
     }
 
     function test_diff_needsTwoAuditorsAndRoutesCreditsToPayout() public {
@@ -448,7 +461,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_diff_sameAuditorRepeatDoesNotConfirmAlone() public {
         _report(auditorA, DIFF);
         _report(auditorA, DIFF);
-        assertEq(kbf.reportCount(_key(), DIFF), 1);
+        assertEq(_reportCount(_key(), DIFF), 1);
         assertEq(uint8(_verdict()), 0);
     }
 
@@ -460,7 +473,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
         _report(auditorB, DIFF);
         bytes32 key = kbf.reportKey(EPOCH + 1, agentId, SERVICE_A, MODEL_A, kbf.reportRound(agentId, SERVICE_A));
-        assertEq(kbf.checkReports(key, ModelCheckCodes.CHECK_QUESTIONS), 1, "the vote before the change is gone");
+        assertEq(_checkReports(key, ModelCheckCodes.CHECK_QUESTIONS), 1, "the vote before the change is gone");
         assertEq(uint8(_verdict()), uint8(NONE), "no quorum in either epoch");
         _assertNeutral();
 
@@ -479,8 +492,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _payoutNow(auditorB, operator);
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
-        assertEq(kbf.reportCount(_key(), DIFF), 1, "one reporter");
-        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 1);
+        assertEq(_reportCount(_key(), DIFF), 1, "one reporter");
+        assertEq(_checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 1);
         assertEq(uint8(_verdict()), uint8(NONE));
 
         _report(auditorC, DIFF);
@@ -503,8 +516,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _reportChecks(auditorA, QUESTIONS);
         _reportChecks(auditorB, RANDOMNESS);
         assertEq(kbf.reportChecksOf(_key(), operator), RANDOMNESS);
-        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 0);
-        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 1);
+        assertEq(_checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 0);
+        assertEq(_checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 1);
     }
 
     /// @dev Two keys the owner maps to one cold wallet on a fresh auditor registry are one reporter from the moment the
@@ -521,7 +534,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
         _report(auditorA, DIFF);
         _report(auditorB, DIFF);
-        assertEq(kbf.reportCount(_key(), DIFF), 1, "one reporter in the current epoch");
+        assertEq(_reportCount(_key(), DIFF), 1, "one reporter in the current epoch");
         assertEq(uint8(kbf.reportOf(_key(), cold)), uint8(DIFF));
         assertEq(uint8(_verdict()), uint8(NONE));
         assertEq(rewards.recipientCredits(EPOCH, cold), 1, "and one credit");
@@ -562,7 +575,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         registry.setAuditorRoles(auditorA, 0);
         assertEq(registry.revocationNonce(), nonce + 1);
         assertTrue(_key() != oldKey, "a new round");
-        assertEq(kbf.reportCount(_key(), DIFF), 0, "the revoked key's vote no longer waits");
+        assertEq(_reportCount(_key(), DIFF), 0, "the revoked key's vote no longer waits");
         vm.prank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF)));
@@ -650,12 +663,12 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(_credits(auditorA), 1, "the audit still earns its routine credit");
         (uint32 same, uint32 diff) = kbf.modelStatus(agentId);
         assertEq(same + diff, 0);
-        assertFalse(kbf.isModelVerified(agentId), "no live SAME");
+        assertFalse(_isModelVerified(), "no live SAME");
         _assertNeutral();
 
         _report(auditorC, SAME);
         assertEq(uint8(_verdict()), uint8(SAME), "one SAME replaces it");
-        assertTrue(kbf.isModelVerified(agentId));
+        assertTrue(_isModelVerified());
     }
 
     /// @dev An inconclusive service never costs the agent its other services' bonus or verification.
@@ -663,7 +676,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         _report(auditorA, SAME);
         _submit(auditorA, MODEL_A, _one(agentId, SERVICE_B, UNDETERMINED));
         assertEq(uint8(kbf.liveModelVerdict(agentId, SERVICE_B)), uint8(UNDETERMINED));
-        assertTrue(kbf.isModelVerified(agentId));
+        assertTrue(_isModelVerified());
         IVerificationModule.Effect memory e = _effect();
         assertEq(e.sellerCapBps, BPS);
         assertEq(e.buyerCapBps, BPS);
@@ -1001,12 +1014,12 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         // Role check and `_checkBatchAgent` work with `sellerPools == address(0)`.
         vm.prank(auditorA); // holds ROLE_KBF only
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        mod.checkAgent(agentId, EPOCH, MODEL_A);
+        mod.checkAgent(agentId, EPOCH);
 
         address teeAuditor = address(0x7EE1);
         _addAuditor(teeAuditor, registry.ROLE_TEE_ATTESTATION());
         vm.prank(teeAuditor);
-        (bool skip, bool staked, address reporter) = mod.checkAgent(agentId, EPOCH, MODEL_A);
+        (bool skip, bool staked, address reporter) = mod.checkAgent(agentId, EPOCH);
         assertFalse(skip);
         assertFalse(staked);
         assertEq(reporter, teeAuditor);
@@ -1260,12 +1273,12 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         kbf.clearModelServiceStatuses(agentId, services);
         _assertNeutral();
         assertEq(_settledBps(), BPS);
-        assertFalse(kbf.isModelVerified(agentId));
+        assertFalse(_isModelVerified());
     }
 
     function _settledBps() private view returns (uint16 sellerBps) {
         uint16 buyerBps;
-        (sellerBps, buyerBps) = verificationRegistry.settlementMultipliers(agentId);
+        (sellerBps, buyerBps,) = verificationRegistry.agentMultipliers(agentId);
         assertEq(buyerBps, sellerBps, "symmetric");
     }
 
@@ -1286,14 +1299,9 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     uint16 private constant QUESTIONS = ModelCheckCodes.DIFF_QUESTIONS;
     uint16 private constant RANDOMNESS = ModelCheckCodes.DIFF_RANDOMNESS;
 
-    function test_checks_twoFixedBits() public {
+    function test_checks_twoFixedBits() public view {
         assertEq(kbf.CHECK_COUNT(), 2);
         assertEq(QUESTIONS | RANDOMNESS, 3);
-        bytes32 key = _key();
-        assertEq(kbf.checkReports(key, ModelCheckCodes.CHECK_QUESTIONS), 0);
-        assertEq(kbf.checkReports(key, ModelCheckCodes.CHECK_RANDOMNESS), 0);
-        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.checkReports(key, 2);
     }
 
     function test_checks_aDiffNamesAtLeastOneKnownCheckAndOtherVerdictsNone() public {
@@ -1320,9 +1328,9 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_perCheck_twoAuditorsOnDifferentChecksRecordNoDiff() public {
         _reportChecks(auditorA, QUESTIONS);
         _reportChecks(auditorB, RANDOMNESS);
-        assertEq(kbf.reportCount(_key(), DIFF), 2, "two DIFF reports");
-        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 1);
-        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 1);
+        assertEq(_reportCount(_key(), DIFF), 2, "two DIFF reports");
+        assertEq(_checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 1);
+        assertEq(_checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 1);
         assertTrue(_verdict() != DIFF, "no check has two auditors");
         (, uint32 diffs) = kbf.modelStatus(agentId);
         assertEq(diffs, 0);
@@ -1357,10 +1365,10 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_perCheck_anAuditorChangingItsChecksMovesItsSupport() public {
         _reportChecks(auditorA, QUESTIONS | RANDOMNESS);
         _reportChecks(auditorA, RANDOMNESS);
-        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 0);
-        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 1);
+        assertEq(_checkReports(_key(), ModelCheckCodes.CHECK_QUESTIONS), 0);
+        assertEq(_checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 1);
         _report(auditorA, SAME);
-        assertEq(kbf.checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 0, "a SAME withdraws the DIFF's checks");
+        assertEq(_checkReports(_key(), ModelCheckCodes.CHECK_RANDOMNESS), 0, "a SAME withdraws the DIFF's checks");
         assertEq(kbf.reportChecksOf(_key(), auditorA), 0);
         _reportChecks(auditorB, QUESTIONS);
         assertTrue(_verdict() != DIFF);

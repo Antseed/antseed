@@ -132,28 +132,10 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
         return _revocationNonce;
     }
 
-    /// @notice The same in every epoch: roles are not checkpointed, so a removal applies to every epoch.
-    function revocationNonceAt(uint256) external view override returns (uint256) {
-        return _revocationNonce;
-    }
-
-    function payoutOf(address auditor) external view override returns (address) {
-        return payoutOfAt(auditor, emissionsGate.currentEpoch());
-    }
-
     function payoutOfAt(address auditor, uint256 epoch) public view override returns (address) {
         uint256 configured =
             epoch > type(uint48).max ? _payouts[auditor].latest() : _payouts[auditor].upperLookupRecent(uint48(epoch));
         return configured == 0 ? auditor : address(uint160(configured));
-    }
-
-    /// @notice `auditor`'s roles now, whatever `epoch` is.
-    function rolesAt(address auditor, uint256) external view override returns (uint32) {
-        return roles[auditor];
-    }
-
-    function hasRoleAt(address auditor, uint256, uint32 roleMask) external view override returns (bool) {
-        return _holds(auditor, roleMask);
     }
 
     function canActAt(address auditor, uint256, uint32 requiredRole) external view override returns (bool) {
@@ -164,20 +146,8 @@ contract AntseedAuditorRegistry is IAntseedAuditorRegistry, Ownable2Step {
         return _auditors(roleMask);
     }
 
-    function actorsAt(uint256, uint32 roleMask) external view override returns (address[] memory) {
-        return _auditors(roleMask);
-    }
-
     function auditorCount() external view returns (uint256) {
         return _auditorList.length;
-    }
-
-    function auditorAt(uint256 index) external view returns (address) {
-        return _auditorList[index];
-    }
-
-    function isListed(address auditor) external view returns (bool) {
-        return _listIndex[auditor] != 0;
     }
 
     function auditorProfile(address auditor) external view override returns (AuditorProfile memory) {

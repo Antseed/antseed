@@ -28,17 +28,15 @@ interface IM007UsageAccounting {
 ///         N+5 `AntseedBillingAudits(auditorRegistry, rewards, sellerPools, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring the verification owner can do itself: KBF, TEE and
 ///         billing in slots 0, 1 and 2 of the verification registry, KBF and billing as audits on the
-///         rewards contract, the rewards start epoch, and the optional auditor roles. The
-///         rewards always start (by default in the rewards contract's `firstEpoch`), so once the gate gives
-///         the V2 minter a share, no epoch has a budget but no started rewards. Auditors get their roles
-///         last, so nobody can audit before everything is wired. Every setting is logged as set, in place or
-///         kept.
+///         rewards contract, and the rewards start epoch. The rewards always start (in the rewards
+///         contract's `firstEpoch`), so once the gate gives the V2 minter a share, no epoch has a budget but
+///         no started rewards. Every setting is logged as set, in place or kept.
 ///         Resumable with the ORIGINAL N: deploys whose predicted address has code are skipped, and a
 ///         nonce just past an earlier M007 deployment is refused. The wiring only fills what is still
-///         unset (an empty slot, an audit not allowed while the rewards are off, rewards off,
-///         an auditor with no roles while no revocation has occurred), so a re-run
-///         keeps every value the owner set after the deployment. The emissions gate minter and the points
-///         policy registry belong to other owners and stay manual; see README.
+///         unset (an empty slot, an audit not allowed while the rewards are off, rewards off), so a re-run
+///         keeps every value the owner set after the deployment. Approving auditors stays a manual owner step.
+///         The emissions gate minter and the points policy registry belong to other owners and stay manual;
+///         see README.
 contract M007DeployVerificationModules is Script {
     bytes32 public constant V2_MINTER_ID = keccak256("antseed.emissions.verification.v2");
     /// @notice How many contracts M007 deploys, from nonce N.
@@ -47,17 +45,10 @@ contract M007DeployVerificationModules is Script {
     ///         and the wiring a broadcast sends after them.
     uint256 public constant EARLIER_DEPLOYMENT_LOOKBACK = 64;
     uint256 public constant BPS = 10_000;
-    /// @notice Marks an optional setting that is left as the contract has it.
-    uint256 public constant UNSET = type(uint256).max;
-
-    uint256 public constant BASE_MAINNET_CHAIN_ID = 8453;
 
     uint8 public constant KBF_SLOT = 0;
     uint8 public constant TEE_SLOT = 1;
     uint8 public constant BILLING_SLOT = 2;
-
-    /// @notice The verification registry's bonus cap (`MAX_GOOD_BONUS_BPS`).
-    uint256 public constant MAX_BONUS_BPS = 10_000;
 
     struct Config {
         uint256 chainId;
@@ -68,16 +59,6 @@ contract M007DeployVerificationModules is Script {
         address pointsPolicyRegistry;
         address owner;
         uint256 deploymentNonce;
-        AntseedVerificationRegistry.ModuleGuardrails kbfSlot;
-        /// @dev `UNSET`: the rewards contract's `firstEpoch`, or the current epoch when resumed later.
-        ///      Rewards are never left off.
-        uint256 rewardsStartEpoch;
-        /// @dev 0: no review check. When non-zero, `runWith` fails before broadcasting if the effective
-        ///      rewards start epoch would differ from the reviewed dry-run plan (e.g. after an epoch rollover).
-        uint256 expectedRewardsStartEpoch;
-        address[] auditors;
-        /// @dev 0: the KBF, TEE and billing roles, read from the auditor registry.
-        uint256 auditorRoleMask;
     }
 
     struct Deployment {
@@ -99,20 +80,10 @@ contract M007DeployVerificationModules is Script {
         config.pointsPolicyRegistry = vm.envAddress("POINTS_POLICY_REGISTRY");
         config.owner = vm.envAddress("VERIFICATION_OWNER");
         config.deploymentNonce = vm.envUint("VERIFICATION_V2_DEPLOYMENT_NONCE");
-        return runWith(withEnvOptions(config));
+        return runWith(config);
     }
 
-    /// @notice `config` with every optional setting read from the environment, or its default.
-    function withEnvOptions(Config memory config) public view returns (Config memory) {
-        config.kbfSlot = _envGuardrails("KBF", defaultGuardrails());
-        config.rewardsStartEpoch = vm.envOr("V2_REWARDS_START_EPOCH", UNSET);
-        config.expectedRewardsStartEpoch = vm.envOr("V2_EXPECTED_REWARDS_START_EPOCH", uint256(0));
-        config.auditors = vm.envOr("V2_AUDITORS", ",", new address[](0));
-        config.auditorRoleMask = vm.envOr("V2_AUDITOR_ROLE_MASK", uint256(0));
-        return config;
-    }
-
-    /// @notice KBF's default guardrails: it may cut both sides to 0, gives at most +50% (matching V1),
+    /// @notice KBF's guardrails: it may cut both sides to 0, gives at most +50% (matching V1),
     ///         and never revokes other modules' bonuses.
     function defaultGuardrails() public pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
@@ -156,21 +127,14 @@ contract M007DeployVerificationModules is Script {
         });
         address gate = IM007UsageAccounting(config.usageAccounting).emissionsGate();
         if (p[0].code.length == 0) _rejectEarlierDeployment(config, gate);
-        if (config.expectedRewardsStartEpoch != 0) {
-            require(
-                _plannedRewardsStartEpoch(config, d, gate) == config.expectedRewardsStartEpoch,
-                "M007: rewards start epoch changed since review"
-            );
-        }
         _logPlan(config, p);
 
         vm.startBroadcast(config.owner);
         _deploy(config, p, gate);
-        _setSlot(d.verificationRegistry, KBF_SLOT, "KBF", p[3], config.kbfSlot);
+        _setSlot(d.verificationRegistry, KBF_SLOT, "KBF", p[3], defaultGuardrails());
         _setSlot(d.verificationRegistry, TEE_SLOT, "TEE", p[4], teeGuardrails());
         _setSlot(d.verificationRegistry, BILLING_SLOT, "billing", p[5], billingGuardrails());
-        _wireRewards(config, d);
-        _wireAuditors(config, d);
+        _wireRewards(d);
         vm.stopBroadcast();
 
         _check(config, d);
@@ -235,34 +199,15 @@ contract M007DeployVerificationModules is Script {
     /// @dev An audit never allowed is allowed; one the owner stopped stays stopped. The rewards start
     ///      only while they are off: a start epoch already set, by an earlier run or the owner, is kept.
     ///      The rewards contract takes no start before its `firstEpoch` or the current epoch, so a run
-    ///      resumed after the configured start epoch passed starts the rewards in the current one:
-    ///      nothing could be credited before.
-    function _plannedRewardsStartEpoch(Config memory config, Deployment memory d, address gate)
-        private
-        view
-        returns (uint256 startEpoch)
-    {
-        if (address(d.rewards).code.length > 0) {
-            uint64 current = d.rewards.rewardsStartEpoch();
-            if (current != d.rewards.REWARDS_OFF()) return current;
-        }
-        uint256 epoch = IAntseedEpochSchedule(gate).currentEpoch();
-        uint256 firstEpoch = address(d.rewards).code.length > 0 ? d.rewards.firstEpoch() : epoch + 1;
-        startEpoch = epoch < firstEpoch ? firstEpoch : epoch;
-        if (config.rewardsStartEpoch != UNSET && config.rewardsStartEpoch > startEpoch) {
-            startEpoch = config.rewardsStartEpoch;
-        }
-    }
-
-    function _wireRewards(Config memory config, Deployment memory d) private {
+    ///      resumed after `firstEpoch` passed starts the rewards in the current one: nothing could be
+    ///      credited before.
+    function _wireRewards(Deployment memory d) private {
         AntseedVerificationRewards rewards = d.rewards;
         _allowAudit(rewards, address(d.kbf), "KBF");
         _allowAudit(rewards, address(d.billing), "billing");
-        uint256 startEpoch = _plannedRewardsStartEpoch(config, d, address(rewards.emissionsGate()));
-        if (config.expectedRewardsStartEpoch != 0) {
-            require(startEpoch == config.expectedRewardsStartEpoch, "M007: rewards start epoch changed since review");
-        }
-        _setRewardsStart(rewards, startEpoch);
+        uint256 epoch = rewards.emissionsGate().currentEpoch();
+        uint256 firstEpoch = rewards.firstEpoch();
+        _setRewardsStart(rewards, epoch < firstEpoch ? firstEpoch : epoch);
     }
 
     /// @dev Uses rewardsStartEpoch as the bootstrap marker: if the audit is not allowed and rewards are still
@@ -287,38 +232,6 @@ contract M007DeployVerificationModules is Script {
         } else {
             console2.log(string.concat("M007 rewards start epoch: kept at ", vm.toString(uint256(current))));
         }
-    }
-
-    /// @dev An auditor with no roles on the auditor registry gets the mask during initial bootstrap (while
-    ///      `revocationNonce == 0`); once any role has been revoked, bootstrap grants are skipped so
-    ///      a re-run never re-approves a revoked auditor. An auditor that already has roles keeps them.
-    function _wireAuditors(Config memory config, Deployment memory d) private {
-        if (config.auditors.length == 0) return;
-        if (d.auditorRegistry.revocationNonce() != 0) {
-            console2.log("M007 auditors: bootstrap grants skipped after revocation");
-            return;
-        }
-        uint32 mask = auditorRoleMask(config, d.auditorRegistry);
-        for (uint256 i; i < config.auditors.length; ++i) {
-            uint32 roles = d.auditorRegistry.roles(config.auditors[i]);
-            if (roles == 0) {
-                d.auditorRegistry.setAuditorRoles(config.auditors[i], mask);
-                roles = mask;
-                console2.log("M007 auditor approved, roles:", config.auditors[i], uint256(roles));
-            } else {
-                console2.log("M007 auditor kept, roles:", config.auditors[i], uint256(roles));
-            }
-        }
-    }
-
-    /// @notice The role mask M007 gives each auditor in `config.auditors`.
-    function auditorRoleMask(Config memory config, AntseedAuditorRegistry auditorRegistry)
-        public
-        view
-        returns (uint32)
-    {
-        if (config.auditorRoleMask != 0) return uint32(config.auditorRoleMask);
-        return auditorRegistry.ROLE_KBF() | auditorRegistry.ROLE_TEE_ATTESTATION() | auditorRegistry.ROLE_BILLING();
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -514,42 +427,5 @@ contract M007DeployVerificationModules is Script {
             "M007: wrong points policy registry"
         );
         require(config.owner != address(0), "M007: missing owner");
-        require(
-            config.rewardsStartEpoch == UNSET || config.rewardsStartEpoch < type(uint64).max,
-            "M007: rewards cannot be left off"
-        );
-        _validateGuardrails(config.kbfSlot);
-        require(config.auditorRoleMask <= type(uint32).max, "M007: auditor role mask too large");
-        for (uint256 i; i < config.auditors.length; ++i) {
-            require(config.auditors[i] != address(0), "M007: zero auditor");
-        }
-    }
-
-    function _validateGuardrails(AntseedVerificationRegistry.ModuleGuardrails memory g) private pure {
-        require(g.minSellerCapBps <= BPS && g.minBuyerCapBps <= BPS, "M007: slot cap above 10000");
-        require(
-            g.maxSellerBonusBps <= MAX_BONUS_BPS && g.maxBuyerBonusBps <= MAX_BONUS_BPS, "M007: slot bonus above 10000"
-        );
-    }
-
-    function _envGuardrails(string memory prefix, AntseedVerificationRegistry.ModuleGuardrails memory g)
-        private
-        view
-        returns (AntseedVerificationRegistry.ModuleGuardrails memory)
-    {
-        string memory p = string.concat(prefix, "_SLOT_");
-        g.enabled = vm.envOr(string.concat(p, "ENABLED"), g.enabled);
-        g.canRevokeBonuses = vm.envOr(string.concat(p, "CAN_REVOKE_BONUSES"), g.canRevokeBonuses);
-        g.minSellerCapBps = _envBps(string.concat(p, "MIN_SELLER_CAP_BPS"), g.minSellerCapBps);
-        g.minBuyerCapBps = _envBps(string.concat(p, "MIN_BUYER_CAP_BPS"), g.minBuyerCapBps);
-        g.maxSellerBonusBps = _envBps(string.concat(p, "MAX_SELLER_BONUS_BPS"), g.maxSellerBonusBps);
-        g.maxBuyerBonusBps = _envBps(string.concat(p, "MAX_BUYER_BONUS_BPS"), g.maxBuyerBonusBps);
-        return g;
-    }
-
-    function _envBps(string memory name, uint16 defaultValue) private view returns (uint16) {
-        uint256 value = vm.envOr(name, uint256(defaultValue));
-        require(value <= BPS, string.concat("M007: ", name, " above 10000"));
-        return uint16(value);
     }
 }

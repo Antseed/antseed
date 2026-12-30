@@ -102,30 +102,6 @@
     },
     {
       "type": "function",
-      "name": "claimAuditorRewardFor",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "recipient",
-          "type": "address",
-          "internalType": "address"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "claimedAmount",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
       "name": "claimed",
       "inputs": [
         {

@@ -434,8 +434,6 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         vm.expectRevert(bytes("module down"));
         verificationRegistry.points(bytes32(0), buyer, seller, RAW, RAW);
         vm.expectRevert(bytes("module down"));
-        verificationRegistry.settlementMultipliers(AGENT);
-        vm.expectRevert(bytes("module down"));
         verificationRegistry.agentMultipliers(AGENT);
         vm.expectRevert(bytes("module down"));
         chain.points(bytes32(0), buyer, seller, RAW);
@@ -780,7 +778,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
             if (i == 15) mod.setLive(5_000, 5_000, 0, 1);
             _registerModule(i, address(mod));
         }
-        assertEq(verificationRegistry.enabledSlotsMask(), 0xffff);
+        assertEq(_enabledSlotsMask(verificationRegistry), 0xffff);
         _sweepWarmSettle(_deploySettleFixture(), 100_000_000);
     }
 

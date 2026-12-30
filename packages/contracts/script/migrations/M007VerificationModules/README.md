@@ -69,14 +69,14 @@ for all six contracts as the dry run's; otherwise it stops before it saves or se
 builds again too, and must match the build the deployment started with. A refused resume leaves the wrong build in
 `out/`, so restore the original Foundry version and settings and run
 `(cd packages/contracts && FOUNDRY_OUT=out forge build --via-ir)` from the repo root before you retry.
-At its first run it pins N (the owner's pending nonce), the owner, the baseline addresses and any optional setting, KBF's slot guardrails included, in a
-checkpoint, and every later run passes those to the script. A later run that asks for other values is
+At its first run it pins N (the owner's pending nonce), the owner and the baseline addresses in a
+checkpoint, and every later run passes those to the script. A later run with another owner or baseline is
 refused. Broadcast well before an epoch ends: if the epoch turns between the simulation and the last
 transaction, setting the rewards start epoch reverts, and a new `--dry-run` and `--broadcast` resume from
 the contracts already deployed. The runner compares each deployed contract's code with the local build and checks its
 constructor wiring and owner. Once the history record exists it checks only what can never change, so a
 new owner, or a module moved to another auditor registry, never breaks a later run. The deployment counts as active only once
-KBF, TEE and billing hold slots 0, 1 and 2, the rewards have a start epoch and every optional setting is in place. The runner then writes the history record `007-verification-modules`, adds
+KBF, TEE and billing hold slots 0, 1 and 2 and the rewards have a start epoch. The runner then writes the history record `007-verification-modules`, adds
 the six contracts to `current.json` and regenerates the node's contract addresses
 (`verificationV2DeployBlock` is the auditor registry's block, the first of the six).
 
@@ -96,8 +96,6 @@ The wiring only fills what is still unset:
 | Module slots 0, 1 and 2 | the slot is empty |
 | KBF and billing on the rewards | the audit is not allowed and the rewards are off (a stopped audit stays stopped) |
 | Rewards start epoch | the rewards are off |
-| Timing | the value is still the contract's default |
-| Auditor roles | the auditor has no roles and no auditor was ever revoked |
 
 Once the history record exists, the runner never wires again, so an audit the owner stopped or rewards
 it turned off stay that way. A bare `forge script` has no such record: it reads both as unset and sets
@@ -120,30 +118,23 @@ In the same broadcast, from `VERIFICATION_OWNER`:
 4. **KBF and billing as rewards audits**: `setAudit(kbf, true)` and `setAudit(billing, true)`, then
    `setRewardsStartEpoch(epoch)`. Every allowed audit credits into one pool per epoch, split by credits alone.
    Rewards start in `rewards.firstEpoch()`. The rewards contract takes no start epoch in the past, so a run resumed
-   after that epoch starts them in the current one.
-5. **Optional settings**, below. The auditors come last.
+   after that epoch starts them in the current one. The epoch is read at the broadcast: if a new epoch began since the
+   dry run, the rewards start one epoch later than the dry run showed.
 
-The guardrails of slots 1 and 2 are fixed in the script; the owner changes them later with `setModule`.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `KBF_SLOT_ENABLED`, `KBF_SLOT_CAN_REVOKE_BONUSES` | `true`, `false` | KBF's guardrail flags |
-| `KBF_SLOT_MIN_SELLER_CAP_BPS`, `KBF_SLOT_MIN_BUYER_CAP_BPS` | 0 | Floors on its cuts |
-| `KBF_SLOT_MAX_SELLER_BONUS_BPS`, `KBF_SLOT_MAX_BUYER_BONUS_BPS` | 5,000 | Ceilings on its bonuses |
-| `V2_REWARDS_START_EPOCH` | `rewards.firstEpoch()` | First epoch credits count; the current epoch if it has passed. Rewards cannot be left off |
-| `V2_AUDITORS` | none | Comma-separated auditor addresses |
-| `V2_AUDITOR_ROLE_MASK` | KBF, TEE and billing (7) | Role mask for every address in `V2_AUDITORS` |
-
-The script checks every range above before it sends anything. A run stops before Forge starts when `packages/contracts/.env`
-gives one of these settings another value than the run uses, since Forge reads that file itself; write a list there on one line.
+The guardrails of all three slots are fixed in the script; the owner changes them later with `setModule`.
 
 ## Manual owner steps after the broadcast
 
 The script does none of these. Until they are done the V2 rewards contract cannot mint and V2 verdicts
 change no points. Do them in this order:
 
-1. **Verification owner, when the script did not:** approve auditors
-   (`auditorRegistry.setAuditorRoles`, which sets the whole mask, so include the roles an auditor already has). Check that `rewards.rewardsStartEpoch()` is no later than the epoch
+1. **Verification owner:** approve the auditors, each in this order: first `auditorRegistry.setAuditorPayout` for an
+   auditor with a separate payout address, then `auditorRegistry.setAuditorRoles`. For an address that never held a
+   role the payout applies at once only in that order; set after the roles, it applies from the next epoch.
+   Only the payout address can claim its rewards, so it must be able to call `rewards.claimAuditorReward` itself: a
+   wallet, a Safe, or a contract made for it.
+   `setAuditorRoles` sets the whole mask, so include the roles an auditor already has: KBF is 1, TEE 2 and billing 4,
+   so 7 for all three. Check that `rewards.rewardsStartEpoch()` is no later than the epoch
    the gate switch below takes effect. Budget of an epoch nobody earned credits in simply stays unminted.
 2. **Emissions gate owner:** give the V2 rewards contract a minter under the new id, and stop the V1
    verification minter's share. Shares on the gate never sum above 100,000, so lower the V1 share first,
@@ -165,8 +156,9 @@ change no points. Do them in this order:
 3. **Shadow period (keep V1 points active while V2 collects verdicts):** before touching the points
    policy registry, leave `verificationPointsPolicyV1` registered and `verificationRegistry.policyActive`
    set to `false`. Wait for V2 auditors to re-audit every service with a still-live V1 verdict
-   (including enough distinct reports to confirm any live V1 `DIFF`s), and verify coverage on
-   `verificationRegistry.agentMultipliers(agentId)`. Removing V1 before V2 has replacement verdicts
+   (including enough distinct reports to confirm any live V1 `DIFF`s), and check each of these services with
+   `kbf.liveModelVerdict(agentId, serviceHash)` on the V2 KBF module. `verificationRegistry.agentMultipliers(agentId)`
+   shows only the combined effect: it can look complete while a service has no V2 verdict. Removing V1 before V2 has replacement verdicts
    drops live V1 penalties and bonuses on new settlements until V2 audits land.
 
    **Before step 4, buyers must be able to follow the swap:**
@@ -212,7 +204,7 @@ change no points. Do them in this order:
      trailing last-only modifier in shadow mode and batch `removePolicy(v1)` + `setPolicyActive(true)`
      together.
 
-On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `wireVerificationV2()` does steps 2 and 3 from
+On a local Anvil chain, `script/DeployLocalFull.s.sol`'s `wireVerificationV2()` does steps 2 and 4 at once, without the shadow period, from
 `EMISSIONS_GATE`, `POINTS_POLICY_REGISTRY`, `VERIFICATION_REGISTRY` and `VERIFICATION_REWARDS`, with `VERIFICATION_POINTS_POLICY`
 (the V1 policy) and `VERIFICATION_V2_MINTER_SHARE` optional. It verifies `POINTS_POLICY_REGISTRY` is the live
 policy attached to `usageAccounting`, refuses to move the share while KBF is stopped or the rewards would start

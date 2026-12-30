@@ -176,11 +176,26 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     }
 
     function _settledSellerBps() private view returns (uint16 s) {
-        (s,) = verificationRegistry.settlementMultipliers(agentId);
+        (s,,) = verificationRegistry.agentMultipliers(agentId);
     }
 
     function _key(AntseedTeeAttestationAudits.TeeLevel level, bytes32 image) private view returns (bytes32) {
         return tee.reportKey(EPOCH, agentId, sellerOwner, level, image, tee.currentRound(agentId));
+    }
+
+    /// @dev Whether a report key reached its quorum: `confirmed` (slot 13).
+    function _confirmed(bytes32 key) private view returns (bool) {
+        return uint256(vm.load(address(tee), keccak256(abi.encode(key, uint256(13))))) != 0;
+    }
+
+    /// @dev `agentId`'s confirmed revocations and owner clears: `revocationRound` (slot 11).
+    function _revocationRound() private view returns (uint256) {
+        return uint256(vm.load(address(tee), keccak256(abi.encode(agentId, uint256(11)))));
+    }
+
+    /// @dev Quorum changes so far: `quorumRound`, packed into slot 10 (`test_storageLayoutIsPacked`).
+    function _quorumRound() private view returns (uint256) {
+        return uint48(uint256(vm.load(address(tee), bytes32(uint256(10)))) >> 48);
     }
 
     // ── quorum ───────────────────────────────────────────────────────
@@ -198,7 +213,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(uint8(a.level), uint8(NODE));
         assertEq(a.auditedEpoch, EPOCH);
         assertEq(a.validUntilEpoch, EPOCH + 2);
-        assertTrue(tee.confirmed(_key(NODE, IMAGE)));
+        assertTrue(_confirmed(_key(NODE, IMAGE)));
 
         IVerificationModule.Effect memory e = tee.liveEffect(agentId);
         assertEq(e.sellerCapBps, BPS);
@@ -218,7 +233,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(e.sellerBonusBps, 2_500, "Full TEE gives +25% seller bonus");
         assertEq(e.buyerBonusBps, 2_500, "Full TEE gives +25% buyer bonus symmetrically");
         assertEq(e.flags, 0);
-        (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(agentId);
+        (uint16 sellerBps, uint16 buyerBps,) = verificationRegistry.agentMultipliers(agentId);
         assertEq(sellerBps, 12_500);
         assertEq(buyerBps, 12_500);
     }
@@ -295,7 +310,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(uint8(tee.latestAttestation(agentId).level), uint8(FULL));
         assertEq(tee.reportCount(_key(NODE, IMAGE)), 0);
         assertEq(tee.reportCount(_key(FULL, IMAGE)), 2);
-        assertTrue(tee.confirmed(_key(NODE, IMAGE)));
+        assertTrue(_confirmed(_key(NODE, IMAGE)));
     }
 
     function test_reporterCorrectsItsReport() public {
@@ -333,7 +348,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(_bonus(), 2_500);
         _attest(auditors[1], NONE, bytes32(0));
         assertEq(_bonus(), 0, "two reporters revoked");
-        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(_revocationRound(), 1);
     }
 
     function test_reportsEndWithTheirEpoch() public {
@@ -623,7 +638,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE));
         assertTrue(tee.hasReported(agentId, true, auditors[2]));
         assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, sellerOwner, NONE, bytes32(0), round)), 1);
-        assertEq(tee.revocationRound(agentId), 0);
+        assertEq(_revocationRound(), 0);
 
         // New owner confirms its own NODE attestation -> replaces _latest.owner with newOwner.
         vm.prank(auditors[2]);
@@ -644,7 +659,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         vm.prank(auditors[1]);
         tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE));
         assertFalse(tee.isTeeVerified(agentId), "revocations naming the new owner confirm");
-        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(_revocationRound(), 1);
     }
 
     function test_h3_nftHoppingCannotDefeatRevocation() public {
@@ -669,7 +684,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         // Auditor 1 completes revocation quorum despite the NFT hop!
         vm.prank(auditors[1]);
         tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE));
-        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(_revocationRound(), 1);
         assertEq(uint8(tee.latestAttestation(agentId).level), uint8(NONE));
 
         // The seller takes the NFT back, B2 -> sellerOwner: the bonus is gone for good.
@@ -776,7 +791,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _revoke(auditors[1]);
         assertEq(_bonus(), 0);
         assertFalse(tee.isTeeVerified(agentId));
-        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(_revocationRound(), 1);
         assertEq(uint8(tee.latestAttestation(agentId).level), uint8(NONE));
 
         assertFalse(tee.hasReported(agentId, false, auditors[0]), "a new round");
@@ -788,7 +803,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _attest(auditors[0], FULL, IMAGE);
         _revoke(auditors[1]);
         _revoke(auditors[2]);
-        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(_revocationRound(), 1);
         _attest(auditors[3], FULL, IMAGE);
         assertEq(_bonus(), 0, "the pre-revocation report is in the old round");
         _attest(auditors[0], FULL, IMAGE);
@@ -816,7 +831,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         tee.clearAttestation(agentId);
         assertEq(_bonus(), 0);
         assertFalse(tee.isTeeVerified(agentId));
-        assertEq(tee.revocationRound(agentId), 1);
+        assertEq(_revocationRound(), 1);
 
         _confirm(FULL);
         assertEq(_bonus(), 2_500, "the new round can attest again");
@@ -908,7 +923,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(_settledSellerBps(), BPS);
 
         tee.setParams(500, 2_500, 2, 2);
-        (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(agentId);
+        (uint16 sellerBps, uint16 buyerBps,) = verificationRegistry.agentMultipliers(agentId);
         assertEq(sellerBps, 10_500);
         assertEq(buyerBps, 10_500);
         uint256 live = vm.snapshotState();
@@ -944,7 +959,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _confirm(FULL);
         tee.setParams(0, 5_000, 2, 2);
         assertEq(_bonus(), 5_000);
-        (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(agentId);
+        (uint16 sellerBps, uint16 buyerBps,) = verificationRegistry.agentMultipliers(agentId);
         assertEq(sellerBps, 12_500);
         assertEq(buyerBps, 12_500);
     }
@@ -964,7 +979,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         MockVerificationModule other = new MockVerificationModule();
         other.setLive(10_000, 10_000, 200, 0);
         _registerModule(SHADOW_SLOT, address(other));
-        (uint16 withOther, uint16 buyerWithOther) = verificationRegistry.settlementMultipliers(agentId);
+        (uint16 withOther, uint16 buyerWithOther,) = verificationRegistry.agentMultipliers(agentId);
         assertEq(withOther, sellerBps + 200, "another module's bonus stands");
         assertGe(buyerWithOther, buyerBps);
     }
@@ -1079,8 +1094,8 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
                 logs[i].topics[0] != AntseedTeeAttestationAudits.TeeAttestationConfirmed.selector, "no confirmation"
             );
         }
-        assertTrue(tee.confirmed(_key(NODE, IMAGE)), "quorum is recorded");
-        assertTrue(tee.confirmed(_key(FULL, OTHER_IMAGE)));
+        assertTrue(_confirmed(_key(NODE, IMAGE)), "quorum is recorded");
+        assertTrue(_confirmed(_key(FULL, OTHER_IMAGE)));
         assertEq(uint8(tee.latestAttestation(agentId).level), uint8(FULL));
         assertEq(_bonus(), 2_500);
     }
@@ -1141,7 +1156,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertEq(tee.fullStackSellerBonusBps(), 2_500);
         assertEq(tee.validityEpochs(), 2);
         assertEq(tee.quorum(), 2);
-        assertEq(tee.quorumRound(), 0);
+        assertEq(_quorumRound(), 0);
 
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         tee.setParams(1_001, 1_000, 2, 2);
@@ -1160,16 +1175,16 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
 
         // Partial TEE (NODE) may be set to 0 while FULL_STACK is positive.
         tee.setParams(0, 5_000, 52, 5);
-        assertEq(tee.quorumRound(), 1);
+        assertEq(_quorumRound(), 1);
         tee.setParams(1, 1, 1, 1);
-        assertEq(tee.quorumRound(), 2);
+        assertEq(_quorumRound(), 2);
 
         vm.expectEmit(address(tee));
         emit AntseedTeeAttestationAudits.ParamsSet(300, 800, 4, 2);
         tee.setParams(300, 800, 4, 2);
-        assertEq(tee.quorumRound(), 3);
+        assertEq(_quorumRound(), 3);
         tee.setParams(300, 800, 4, 2);
-        assertEq(tee.quorumRound(), 3, "an unchanged quorum keeps the round");
+        assertEq(_quorumRound(), 3, "an unchanged quorum keeps the round");
         _confirm(NODE);
         assertEq(_bonus(), 300);
         assertEq(tee.liveEffect(agentId).buyerBonusBps, 300, "symmetric bonus");

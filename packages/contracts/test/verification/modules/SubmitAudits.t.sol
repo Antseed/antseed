@@ -138,25 +138,31 @@ contract SubmitAuditsTest is ActivityTestBase {
     }
 
     function _signBilling(uint256 key, address module, AntseedBillingAudits.BillingAudit memory a) private view {
-        AntseedBillingAudits.ServiceBillingResult memory r = a.serviceResults[0];
-        bytes32 row = keccak256(
-            abi.encode(
-                keccak256("ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"),
-                r.agentId,
-                r.serviceHash,
-                uint8(r.verdict),
-                r.faultFlags
-            )
-        );
+        bytes memory rows;
+        for (uint256 i; i < a.serviceResults.length; ++i) {
+            AntseedBillingAudits.ServiceBillingResult memory r = a.serviceResults[i];
+            rows = abi.encodePacked(
+                rows,
+                keccak256(
+                    abi.encode(
+                        keccak256(
+                            "ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
+                        ),
+                        r.agentId,
+                        r.serviceHash,
+                        uint8(r.verdict),
+                        r.faultFlags
+                    )
+                )
+            );
+        }
         bytes32 typeHash = keccak256(
             "BillingAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceBillingResult[] serviceResults)ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
         );
         a.signature = _sign(
             key,
             module,
-            keccak256(
-                abi.encode(typeHash, a.auditor, a.epoch, a.modelHash, a.evidenceHash, keccak256(abi.encodePacked(row)))
-            )
+            keccak256(abi.encode(typeHash, a.auditor, a.epoch, a.modelHash, a.evidenceHash, keccak256(rows)))
         );
     }
 
@@ -313,7 +319,8 @@ contract SubmitAuditsTest is ActivityTestBase {
     }
 
     function _billingVerdict() private view returns (uint8) {
-        return uint8(billing.liveBillingVerdict(agentId, SERVICE));
+        AntseedBillingAudits.BillingServiceStatus memory s = billing.serviceStatus(agentId, SERVICE);
+        return billing.currentEpoch() < s.validUntilEpoch ? uint8(s.verdict) : 0;
     }
 
     // ── KBF ──
@@ -329,21 +336,20 @@ contract SubmitAuditsTest is ActivityTestBase {
         vm.expectEmit(address(kbf));
         emit AntseedKbfAuditsV2.ModelAudited(MODEL, auditorA, EPOCH, EVIDENCE_A, URI, 1);
         vm.expectEmit(address(kbf));
-        emit AntseedVerificationModuleBase.AuditCredited(EPOCH, auditorA, MODEL, 1, 1);
-        vm.expectEmit(address(kbf));
         emit AntseedKbfAuditsV2.ServiceAudited(
             agentId, SERVICE, auditorB, auditorB, MODEL, DIFF, questions, round, 2, 2
         );
         vm.expectEmit(address(kbf));
         emit AntseedKbfAuditsV2.ModelAudited(MODEL, auditorB, EPOCH, EVIDENCE_B, URI, 1);
-        vm.expectEmit(address(kbf));
-        emit AntseedVerificationModuleBase.AuditCredited(EPOCH, auditorB, MODEL, 1, 1);
         _send(audits);
 
         assertEq(_modelVerdict(), uint8(DIFF));
         assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL), 1);
         assertEq(kbf.creditedAudits(EPOCH, auditorB, MODEL), 1);
         assertEq(kbf.creditedAudits(EPOCH, sender, MODEL), 0);
+        assertEq(rewards.recipientCredits(EPOCH, auditorA), 1);
+        assertEq(rewards.recipientCredits(EPOCH, auditorB), 1);
+        assertEq(rewards.recipientCredits(EPOCH, sender), 0);
     }
 
     function test_model_refusesASenderWithoutTheRole() public {
@@ -400,8 +406,25 @@ contract SubmitAuditsTest is ActivityTestBase {
 
         // All or none: the valid first audit of every refused batch left nothing behind.
         bytes32 key = kbf.reportKey(EPOCH, agentId, SERVICE, MODEL, kbf.reportRound(agentId, SERVICE));
-        assertEq(kbf.reportCount(key, DIFF), 0);
+        assertEq(uint8(kbf.reportOf(key, auditorA)), uint8(AntseedKbfAuditsV2.ModelVerdict.NONE));
         assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL), 0);
+    }
+
+    function test_model_theSignatureCoversEveryService() public {
+        bytes32 other = keccak256("other service");
+        AntseedKbfAuditsV2.ModelAudit[] memory audits = new AntseedKbfAuditsV2.ModelAudit[](1);
+        audits[0] = _model(keyA, SAME, 0, EVIDENCE_A);
+        audits[0].serviceResults = new AntseedKbfAuditsV2.ServiceResult[](2);
+        audits[0].serviceResults[0] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE, SAME, 0);
+        audits[0].serviceResults[1] =
+            AntseedKbfAuditsV2.ServiceResult(agentId, other, AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED, 0);
+        _signModel(keyA, address(kbf), audits[0]);
+        audits[0].serviceResults[1].verdict = SAME;
+        _refused(audits, AntseedVerificationModuleBase.InvalidSignature.selector);
+        _signModel(keyA, address(kbf), audits[0]);
+        _send(audits);
+        assertEq(_modelVerdict(), uint8(SAME));
+        assertEq(uint8(kbf.liveModelVerdict(agentId, other)), uint8(SAME));
     }
 
     function test_model_refusesASignatureForAnotherChain() public {
@@ -578,11 +601,28 @@ contract SubmitAuditsTest is ActivityTestBase {
         // The same bundle again keeps the fault and earns nothing.
         _send(audits);
         assertEq(_billingVerdict(), uint8(FAULT));
-        (, uint32 faults,) = billing.agentBillingStatus(agentId);
-        assertEq(faults, 1);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000, "one fault");
         assertEq(billing.creditedAudits(EPOCH, auditorA, MODEL), 1);
         assertEq(billing.creditedAudits(EPOCH, auditorB, MODEL), 1);
         assertEq(billing.creditedAudits(EPOCH, sender, MODEL), 0);
+    }
+
+    function test_billing_theSignatureCoversEveryService() public {
+        bytes32 other = keccak256("other service");
+        AntseedBillingAudits.BillingAudit[] memory audits = new AntseedBillingAudits.BillingAudit[](1);
+        audits[0] = _billing(keyA, CLEAN, 0, EVIDENCE_A);
+        audits[0].serviceResults = new AntseedBillingAudits.ServiceBillingResult[](2);
+        audits[0].serviceResults[0] = AntseedBillingAudits.ServiceBillingResult(agentId, SERVICE, CLEAN, 0);
+        audits[0].serviceResults[1] = AntseedBillingAudits.ServiceBillingResult(
+            agentId, other, AntseedBillingAudits.BillingVerdict.UNDETERMINED, 0
+        );
+        _signBilling(keyA, address(billing), audits[0]);
+        audits[0].serviceResults[1].verdict = CLEAN;
+        _refused(audits, AntseedVerificationModuleBase.InvalidSignature.selector);
+        _signBilling(keyA, address(billing), audits[0]);
+        _send(audits);
+        assertEq(_billingVerdict(), uint8(CLEAN));
+        assertEq(uint8(billing.serviceStatus(agentId, other).verdict), uint8(CLEAN));
     }
 
     function test_billing_refusesBadBatches() public {

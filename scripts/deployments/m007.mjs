@@ -3,7 +3,7 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { call, cast, chainId, firstValue, hasCode, numberValue, sameAddress } from './runtime/chain.mjs';
 import { sourceCommit } from './runtime/exec.mjs';
-import { assertDotEnvMatches, requireEnvironment } from './runtime/env.mjs';
+import { requireEnvironment } from './runtime/env.mjs';
 import { fileExists, readJson } from './runtime/fsx.mjs';
 import { CONTRACTS_ROOT } from './runtime/paths.mjs';
 import { buildForgeContracts, collectDeploymentReceipts, receiptPath, runForgeScript } from './runtime/foundry.mjs';
@@ -21,9 +21,8 @@ import { verificationOwner } from './m003.mjs';
  * and billing modules), deployed from `VERIFICATION_OWNER` at nonces N..N+5 and wired by
  * their owner in the same broadcast.
  *
- * The checkpoint pins N, the owner, the baseline and any requested optional
- * wiring (KBF's slot guardrails included) at the first run, so a resumed run always passes the ORIGINAL N and
- * wiring settings to the script.
+ * The checkpoint pins N, the owner and the baseline at the first run, so a resumed run always passes the
+ * ORIGINAL N to the script.
  */
 export const RELEASE = '007-verification-modules';
 export const POLICY_NOTE = 'M007 deploys the V2 verification contracts and wires what their owner can wire alone: KBF, TEE and '
@@ -35,67 +34,6 @@ const ZERO = '0x0000000000000000000000000000000000000000';
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const TARGET = 'script/migrations/M007VerificationModules/DeployVerificationModules.s.sol:M007DeployVerificationModules';
 const REWARDS_OFF = (1n << 64n) - 1n;
-const MAX_UINT32 = 0xffff_ffff;
-const MAX_BPS = 10_000;
-const BASE_MAINNET = 8453;
-const parseUintEnv = (name, max) => (env) => {
-  const value = env[name]?.trim();
-  if (value === undefined || value === '') return undefined;
-  if (!/^\d+$/.test(value)) throw new Error(`${name} must be a non-negative integer`);
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed > max) {
-    throw new Error(`${name} must be an integer from 0 to ${max}`);
-  }
-  return parsed;
-};
-const parseBoolEnv = (name) => (env) => {
-  const value = env[name]?.trim();
-  if (value === undefined || value === '') return undefined;
-  if (value !== 'true' && value !== 'false') throw new Error(`${name} must be true or false`);
-  return value === 'true';
-};
-const parseStartEpochEnv = (env) => {
-  const raw = env.V2_REWARDS_START_EPOCH?.trim();
-  if (raw === undefined || raw === '') return undefined;
-  if (!/^\d+$/.test(raw) || BigInt(raw) >= REWARDS_OFF || !Number.isSafeInteger(Number(raw))) {
-    throw new Error('V2_REWARDS_START_EPOCH must be a non-negative integer below 2^64 - 1');
-  }
-  return Number(raw);
-};
-const parseAuditorsEnv = (env) => {
-  const raw = env.V2_AUDITORS?.trim();
-  if (raw === undefined || raw === '') return undefined;
-  const auditors = raw.split(',').map((entry) => entry.trim());
-  if (auditors.some((entry) => !ADDRESS.test(entry) || sameAddress(entry, ZERO))) {
-    throw new Error('V2_AUDITORS must be a comma-separated list of nonzero addresses');
-  }
-  return auditors;
-};
-
-function sameAddressList(left, right) {
-  return left.length === right.length && left.every((address, index) => sameAddress(address, right[index]));
-}
-
-/** Single descriptor table for optional M007 owner wiring: parsing, defaults, resume checks, and env binding. */
-const OPTIONAL_WIRING = [
-  { env: 'KBF_SLOT_ENABLED', field: 'kbfSlotEnabled', parse: parseBoolEnv('KBF_SLOT_ENABLED') },
-  { env: 'KBF_SLOT_MIN_SELLER_CAP_BPS', field: 'kbfSlotMinSellerCapBps', parse: parseUintEnv('KBF_SLOT_MIN_SELLER_CAP_BPS', MAX_BPS) },
-  { env: 'KBF_SLOT_MIN_BUYER_CAP_BPS', field: 'kbfSlotMinBuyerCapBps', parse: parseUintEnv('KBF_SLOT_MIN_BUYER_CAP_BPS', MAX_BPS) },
-  { env: 'KBF_SLOT_MAX_SELLER_BONUS_BPS', field: 'kbfSlotMaxSellerBonusBps', parse: parseUintEnv('KBF_SLOT_MAX_SELLER_BONUS_BPS', MAX_BPS) },
-  { env: 'KBF_SLOT_MAX_BUYER_BONUS_BPS', field: 'kbfSlotMaxBuyerBonusBps', parse: parseUintEnv('KBF_SLOT_MAX_BUYER_BONUS_BPS', MAX_BPS) },
-  { env: 'KBF_SLOT_CAN_REVOKE_BONUSES', field: 'kbfSlotCanRevokeBonuses', parse: parseBoolEnv('KBF_SLOT_CAN_REVOKE_BONUSES') },
-  { env: 'V2_REWARDS_START_EPOCH', field: 'rewardsStartEpoch', parse: parseStartEpochEnv },
-  {
-    env: 'V2_AUDITORS', field: 'auditors', parse: parseAuditorsEnv, fallback: () => [],
-    format: (auditors) => (auditors.length ? auditors.join(',') : null), equal: sameAddressList,
-  },
-  { env: 'V2_AUDITOR_ROLE_MASK', field: 'auditorRoleMask', parse: parseUintEnv('V2_AUDITOR_ROLE_MASK', MAX_UINT32) },
-];
-
-/** Every setting the deploy script reads with a default (`vm.envOr`). */
-export const OPTIONAL_ENV = [
-  ...OPTIONAL_WIRING.map(({ env }) => env), 'V2_EXPECTED_REWARDS_START_EPOCH',
-];
 
 /** Solidity contract name → ledger key, in deployment (nonce) order. */
 const CONTRACT_NAMES = {
@@ -116,26 +54,6 @@ const BASELINE = [...IMMUTABLE_BASELINE, ...MUTABLE_BASELINE];
 
 function receiptFile(context, simulated = false) {
   return receiptPath(context, 'DeployVerificationModules.s.sol', simulated);
-}
-
-/**
- * Optional owner wiring requested at the first run. Only the settings explicitly provided in `env`
- * are included in the returned object so checkpoints without optional wiring stay compact.
- */
-export function parseOptionalWiring(env = process.env) {
-  const result = {};
-  for (const descriptor of OPTIONAL_WIRING) {
-    const value = descriptor.parse(env);
-    if (value !== undefined) result[descriptor.field] = value;
-  }
-  return result;
-}
-
-function optionalWiringOf(checkpoint) {
-  return Object.fromEntries(OPTIONAL_WIRING.map((descriptor) => [
-    descriptor.field,
-    checkpoint[descriptor.field] ?? (descriptor.fallback ? descriptor.fallback() : null),
-  ]));
 }
 
 export function validateBaseline(canonical) {
@@ -236,13 +154,11 @@ function sameValue(actual, expected) {
 }
 
 /**
- * KBF, TEE and billing hold slots 0, 1 and 2, the rewards have a start epoch, and the bootstrap auditors requested at
- * the first run are approved. Rewards must have started whether or not an epoch was
- * asked for: a V2 minter share without started rewards would leave epochs whose budget nobody can earn.
+ * KBF, TEE and billing hold slots 0, 1 and 2, and the rewards have a start epoch: a V2 minter share without
+ * started rewards would leave epochs whose budget nobody can earn.
  * The script allows KBF and billing on the rewards before it sets the start epoch, so a start epoch means
- * both were allowed. Every check preserves deliberate non-default owner changes: any start epoch, a stopped audit,
- * or any auditor role (or `revocationNonce() > 0`) counts as wired, while a
- * setting still at its contract default keeps the deployment `'ready'` so an interrupted broadcast
+ * both were allowed. Every check preserves deliberate non-default owner changes: any start epoch or a stopped audit
+ * counts as wired, while a setting still at its contract default keeps the deployment `'ready'` so an interrupted broadcast
  * resumes instead of activating early. Only asked until the release is recorded in history (`observe`).
  */
 export function wired(rpcUrl, checkpoint, read = call) {
@@ -252,17 +168,6 @@ export function wired(rpcUrl, checkpoint, read = call) {
     numberValue(read(rpcUrl, registry, 'moduleSlotPlusOne(address)(uint8)', [checkpoint[field]])) !== slot + 1
   ))) return false;
   if (BigInt(firstValue(read(rpcUrl, rewards, 'rewardsStartEpoch()(uint64)').trim())) === REWARDS_OFF) return false;
-
-  const optional = optionalWiringOf(checkpoint);
-  if (optional.auditors.length > 0) {
-    const auditorRegistry = checkpoint.auditorRegistryAddress;
-    const revocationNonce = BigInt(firstValue(read(rpcUrl, auditorRegistry, 'revocationNonce()(uint256)').trim()));
-    if (revocationNonce === 0n && optional.auditors.some((auditor) => (
-      numberValue(read(rpcUrl, auditorRegistry, 'roles(address)(uint32)', [auditor])) === 0
-    ))) {
-      return false;
-    }
-  }
   return true;
 }
 
@@ -291,39 +196,14 @@ function checkpointFromHistory(record) {
   };
 }
 
-/** Effective rewards start epoch that Deploy.s.sol will write (or keep) for `checkpoint` at current chain state. */
-export function computeEffectiveRewardsStartEpoch(rpcUrl, checkpoint, rewardsDeployed, read = call) {
-  if (rewardsDeployed) {
-    const current = BigInt(firstValue(read(rpcUrl, checkpoint.verificationRewardsAddress, 'rewardsStartEpoch()(uint64)').trim()));
-    if (current !== REWARDS_OFF) return Number(current);
-  }
-  const epoch = BigInt(firstValue(read(rpcUrl, checkpoint.emissionsGate, 'currentEpoch()(uint256)').trim()));
-  const firstEpoch = rewardsDeployed
-    ? BigInt(firstValue(read(rpcUrl, checkpoint.verificationRewardsAddress, 'firstEpoch()(uint64)').trim()))
-    : epoch + 1n;
-  let startEpoch = epoch < firstEpoch ? firstEpoch : epoch;
-  if (checkpoint.rewardsStartEpoch !== undefined && BigInt(checkpoint.rewardsStartEpoch) > startEpoch) {
-    startEpoch = BigInt(checkpoint.rewardsStartEpoch);
-  }
-  return Number(startEpoch);
-}
-
 /** Normalized deployment inputs captured in the dry-run plan and verified before broadcast. */
-export function deploymentInputsOf(checkpoint, effectiveRewardsStartEpoch = undefined) {
+export function deploymentInputsOf(checkpoint) {
   return {
     owner: checkpoint.owner,
     deploymentNonce: checkpoint.deploymentNonce,
     ...Object.fromEntries(BASELINE.map((key) => [key, checkpoint[key]])),
     ...Object.fromEntries(DEPLOYMENTS.map(([, field]) => [field, checkpoint[field]])),
-    optionalWiring: optionalWiringOf(checkpoint),
-    ...(effectiveRewardsStartEpoch !== undefined ? { effectiveRewardsStartEpoch } : {}),
   };
-}
-
-function sameOptionalWiring(left, right) {
-  return OPTIONAL_WIRING.every(({ field, equal }) => (
-    equal ? equal(left?.[field], right?.[field]) : (left?.[field] ?? undefined) === (right?.[field] ?? undefined)
-  ));
 }
 
 function firstInputDrift(planned, current) {
@@ -332,8 +212,6 @@ function firstInputDrift(planned, current) {
   for (const key of [...BASELINE, ...DEPLOYMENTS.map(([, field]) => field)]) {
     if (!sameAddress(planned[key], current[key])) return key;
   }
-  if (!sameOptionalWiring(planned.optionalWiring, current.optionalWiring)) return 'optionalWiring';
-  if (planned.effectiveRewardsStartEpoch !== current.effectiveRewardsStartEpoch) return 'effectiveRewardsStartEpoch';
   return null;
 }
 
@@ -418,23 +296,11 @@ async function observe(context) {
     // No artifact hashes yet: a fresh checkout has no build. The dry run and the broadcast add those of their own.
     checkpoint = {
       ...expected, owner, deploymentNonce, ...predictAddresses(rpcUrl, owner, deploymentNonce),
-      ...parseOptionalWiring(),
       sourceCommit: sourceCommit(), contracts: {}, transactions: [],
     };
   } else {
     const checkedBaseline = recorded ? IMMUTABLE_BASELINE : BASELINE;
     if (checkedBaseline.some((key) => !sameAddress(checkpoint[key], expected[key]))) throw new Error('M007 checkpoint baseline mismatch');
-    const providedOptional = OPTIONAL_WIRING.filter(({ env }) => process.env[env]?.trim());
-    if (providedOptional.length) {
-      const asked = optionalWiringOf(parseOptionalWiring());
-      const recordedOptional = optionalWiringOf(checkpoint);
-      const differs = providedOptional.some(({ field, equal }) => (
-        equal ? !equal(asked[field], recordedOptional[field]) : asked[field] !== recordedOptional[field]
-      ));
-      if (differs) {
-        throw new Error('M007 optional wiring differs from the original deployment; change it on the contracts instead');
-      }
-    }
     if (!recorded) checkpoint = await collectReceipts(context, checkpoint);
   }
   if (!recorded && process.env.VERIFICATION_OWNER !== undefined && !sameAddress(verificationOwner(), checkpoint.owner)) {
@@ -472,16 +338,10 @@ async function observe(context) {
   }
   const active = count === DEPLOYMENTS.length && (recorded || wired(rpcUrl, checkpoint));
   const state = active ? 'active' : 'ready';
-  const effectiveRewardsStartEpoch = !recorded && !active
-    ? computeEffectiveRewardsStartEpoch(rpcUrl, checkpoint, count > 2)
-    : undefined;
   // The gate minter and the points policy cutover are manual steps outside M007 (README).
   return {
     state,
-    deployment: {
-      checkpoint,
-      ...(effectiveRewardsStartEpoch !== undefined ? { effectiveRewardsStartEpoch } : {}),
-    },
+    deployment: { checkpoint },
   };
 }
 
@@ -540,10 +400,7 @@ const deployPhase = {
       throw new Error('M007 requires a reviewed --dry-run plan before broadcasting; run with --dry-run first');
     }
     if (reviewedPlan?.inputs) {
-      const drift = firstInputDrift(
-        reviewedPlan.inputs,
-        deploymentInputsOf(checkpoint, observation.deployment.effectiveRewardsStartEpoch),
-      );
+      const drift = firstInputDrift(reviewedPlan.inputs, deploymentInputsOf(checkpoint));
       if (drift) {
         throw new Error(
           `M007 broadcast settings differ from the reviewed dry-run plan (${drift}); `
@@ -561,7 +418,7 @@ const deployPhase = {
   plan: (context, observation) => ({
     release: RELEASE, phaseId: 'deploy', simulationFile: receiptFile(context, true),
     inputs: {
-      ...deploymentInputsOf(observation.deployment.checkpoint, observation.deployment.effectiveRewardsStartEpoch),
+      ...deploymentInputsOf(observation.deployment.checkpoint),
       artifactHashes: observation.deployment.checkpoint.artifactHashes,
     },
     pointerChanges: {
@@ -571,12 +428,7 @@ const deployPhase = {
       }])),
       'verificationRegistry.slots': { before: 'empty', after: 'KBF in slot 0, TEE in slot 1 (bonus-only), billing in slot 2 (empty slots only)' },
       'verificationRewards.audits': { before: 'none', after: 'KBF and billing allowed and the rewards start epoch set (unset values only)' },
-      'auditorRegistry.roles': {
-        before: 'none',
-        after: optionalWiringOf(observation.deployment.checkpoint).auditors.length
-          ? `${observation.deployment.checkpoint.auditorRoleMask ? `role mask ${observation.deployment.checkpoint.auditorRoleMask}` : 'KBF, TEE and billing'} for ${observation.deployment.checkpoint.auditors.join(', ')}`
-          : 'none',
-      },
+      'auditorRegistry.roles': { before: 'none', after: 'none (the owner approves auditors afterwards; README)' },
       'emissionsGate.minters': { before: 'unchanged', after: 'unchanged (the gate owner adds the V2 minter; README)' },
       'pointsPolicyRegistry.policies': { before: 'unchanged', after: 'unchanged (the registry owner cuts over; README)' },
     },
@@ -584,7 +436,6 @@ const deployPhase = {
   async run(context, mode, environment, observation, wallet) {
     // `out` is the directory the hashes are read from, whatever FOUNDRY_OUT says.
     const env = { ...environment, FOUNDRY_OUT: 'out' };
-    await assertDotEnvMatches(OPTIONAL_ENV, env);
     if (mode === 'broadcast') {
       const hasCheckpoint = await fileExists(context.checkpointFile);
       // Every broadcast, a resume too, builds with its own compiler settings and compares that build before it saves or
@@ -649,8 +500,7 @@ export const migration = {
   expectedSigner: (_role, _context, observation) => observation.deployment.checkpoint.owner,
   environment(context, observation, signers, extra = {}) {
     const checkpoint = observation.deployment.checkpoint;
-    const optional = optionalWiringOf(checkpoint);
-    const env = {
+    return {
       ...process.env, ...extra, EXPECTED_CHAIN_ID: String(context.canonical.chainId),
       ANTSEED_REGISTRY: checkpoint.registry, EXPECTED_IDENTITY_REGISTRY: checkpoint.identityRegistry,
       SELLER_POOLS: checkpoint.sellerPools, USAGE_ACCOUNTING: checkpoint.usageAccounting,
@@ -660,16 +510,6 @@ export const migration = {
       // Where `receiptFile` reads, whatever FOUNDRY_BROADCAST says: receipts written elsewhere would look like none.
       FOUNDRY_BROADCAST: path.join(context.forkTest ? context.receiptDirectory : CONTRACTS_ROOT, 'broadcast'),
     };
-    delete env.V2_EXPECTED_REWARDS_START_EPOCH;
-    if (observation.deployment?.effectiveRewardsStartEpoch !== undefined) {
-      env.V2_EXPECTED_REWARDS_START_EPOCH = String(observation.deployment.effectiveRewardsStartEpoch);
-    }
-    for (const { env: envName, field, format } of OPTIONAL_WIRING) {
-      const formatted = format ? format(optional[field]) : optional[field];
-      if (formatted === null || formatted === undefined) delete env[envName];
-      else env[envName] = String(formatted);
-    }
-    return env;
   },
   verifyRoles(context, observation, environment) {
     if (!sameAddress(environment.VERIFICATION_OWNER, observation.deployment.checkpoint.owner)) throw new Error('M007 wrong verificationOwner signer');
