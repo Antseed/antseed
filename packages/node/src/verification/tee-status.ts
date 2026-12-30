@@ -1,3 +1,5 @@
+import type { AttestationRound } from '../interfaces/plugin.js'
+
 export const TEE_VERIFIER_ID = 'antseed-verifier'
 export const TEE_MAX_AGE_MS = 5 * 60_000
 export const TEE_BADGE_MAX_AGE_MS = 24 * 60 * 60_000
@@ -12,6 +14,8 @@ export const TEE_UPSTREAMS_CLAIM = 'antseed-verifier:seller-node-upstreams'
 
 export const MAX_ATTESTED_CONFIG_JSON_LENGTH = 262_144
 export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
+/** The verifier reads attestation responses of at most this many bytes, so a round's base64 evidence fits in it. */
+export const MAX_ATTESTATION_EVIDENCE_LENGTH = 2 * 1024 * 1024
 
 export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
@@ -40,6 +44,8 @@ export interface TeeEvidence {
   sellerNodeVerified: boolean
   claims: TeeClaim[]
   sellerConfig?: AttestedSellerConfig
+  /** The raw round behind a passing verdict; only in a read of this one seller. */
+  attestation?: AttestationRound
   reason?: string
   checking?: boolean
   unavailable?: boolean
@@ -143,6 +149,27 @@ export function parseAttestedSellerConfig(raw: unknown): AttestedSellerConfig | 
       return { platform, configJson, bodyInjectOmitted: true }
     }
     return { platform, configJson }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Validate and copy an untrusted `attestation` from a verifier plugin. Undefined unless every field
+ * is there and well-formed, so a round from a verifier that does not report its overrides is none.
+ */
+export function parseAttestationRound(raw: unknown): AttestationRound | undefined {
+  try {
+    if (!isPlainObject(raw)) return undefined
+    const { nonce, channelBinding, evidence, localOverrides } = raw
+    if (typeof nonce !== 'string' || !/^[0-9a-f]{64}$/.test(nonce)) return undefined
+    if (channelBinding !== undefined && (typeof channelBinding !== 'string' || !/^[0-9a-f]{64}$/i.test(channelBinding))) return undefined
+    if (!Array.isArray(localOverrides) || !localOverrides.every((name): name is string => typeof name === 'string')) return undefined
+    if (!isPlainObject(evidence)) return undefined
+    const entries = Object.entries(evidence)
+    if (!entries.every((entry): entry is [string, string] => typeof entry[1] === 'string')) return undefined
+    if (entries.reduce((size, [id, bytes]) => size + id.length + bytes.length, 0) > MAX_ATTESTATION_EVIDENCE_LENGTH) return undefined
+    return { nonce, ...(channelBinding !== undefined ? { channelBinding } : {}), evidence: Object.fromEntries(entries), localOverrides: [...localOverrides] }
   } catch {
     return undefined
   }

@@ -11,6 +11,7 @@ import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './bu
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
+import { TEE_ATTESTATION_HEADER } from './tee-verification.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import {
   EXCLUDE_VIDEO_MODELS_HEADER,
@@ -514,6 +515,31 @@ test('x-antseed-require-tee enforces TEE on direct loopback requests, strips the
     assert.equal(h.dispatched.at(-1)?.peerId, cheap.peerId)
     assert.equal(h.dispatched.at(-1)?.headers[ANTSEED_REQUIRE_TEE_HEADER], undefined)
   }
+})
+
+test('only a direct TEE-only answer names its attestation, and a seller cannot name one itself', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  const nonce = '1'.repeat(64)
+  ;(h.proxy as any)._teeVerification.verify = async () => ({
+    ok: true, verified: true, sdk: 'antseed-verifier', sellerNodeVerified: true, channelBinding: h.binding.current,
+    attestation: { nonce, channelBinding: h.binding.current, evidence: {}, localOverrides: [] },
+  })
+  const send = (h.proxy as any)._node.sendRequest
+  ;(h.proxy as any)._node.sendRequest = async (...args: unknown[]) => {
+    const response = await send(...args)
+    return { ...response, headers: { ...response.headers, [TEE_ATTESTATION_HEADER]: '2'.repeat(64) } }
+  }
+  const named = async (headers: Record<string, string>): Promise<string | null> => {
+    const response = await chat(h, headers)
+    assert.equal(response.status, 200)
+    return response.headers.get(TEE_ATTESTATION_HEADER)
+  }
+  const pin = { 'x-antseed-pin-peer': tee.peerId }
+  assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1' }), nonce)
+  assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...pin }), nonce)
+  assert.equal(await named(pin), null)
+  assert.equal(await named({ ...withPolicy({ requireTee: true }), ...pin }), null, 'a gateway client is not told')
 })
 
 test('x-antseed-require-tee fails closed 502 on pinned TEE failure while requests without it keep existing behavior', async (t) => {

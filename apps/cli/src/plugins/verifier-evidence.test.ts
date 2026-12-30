@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AntseedVerifierPlugin, VerifyResult } from '@antseed/node';
-import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH, TEE_REQUIRED_CLAIMS } from '@antseed/node/tee-status';
+import { MAX_ATTESTATION_EVIDENCE_LENGTH, MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH, TEE_REQUIRED_CLAIMS } from '@antseed/node/tee-status';
 import { runVerifier } from './verifier.js';
 
 const claims = TEE_REQUIRED_CLAIMS.map((claim) => ({ claim, ok: true }));
@@ -118,5 +118,20 @@ test('runVerifier forwards sanitized metadata.sellerConfig only on passing selle
     assert.equal(sanitized.ok, true);
     assert.equal(sanitized.sellerNodeVerified, true);
     assert.equal('sellerConfig' in sanitized, false);
+  }
+});
+
+test('runVerifier keeps the raw attestation round of a passing seller node, and only a well-formed one', async () => {
+  const attestation = { nonce: '1'.repeat(64), channelBinding: 'c'.repeat(64), evidence: { 'seller-bound': 'YQ==' }, localOverrides: [] };
+  const run = (result: Record<string, unknown>) => runVerifier(policy, 'seller', caps, reach, undefined, loader({ ok: true, claims, ...result } as VerifyResult));
+  assert.deepEqual((await run({ attestation })).attestation, attestation);
+  assert.equal('attestation' in await run({ ok: false, attestation }), false);
+  for (const bad of [
+    undefined, { ...attestation, nonce: '../x' }, { ...attestation, localOverrides: undefined }, { ...attestation, evidence: { cap: 1 } },
+    { ...attestation, evidence: { cap: 'a'.repeat(MAX_ATTESTATION_EVIDENCE_LENGTH) } },
+  ]) {
+    const outcome = await run({ attestation: bad });
+    assert.equal(outcome.sellerNodeVerified, true);
+    assert.equal('attestation' in outcome, false);
   }
 });

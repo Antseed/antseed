@@ -40,11 +40,25 @@ export interface ClaimResult {
   detail?: string
 }
 
+/** One attestation round as the verifier judged it, so that it can be judged again later. */
+export interface AttestationRound {
+  /** Hex of the round's fresh 32-byte nonce, which also names the round. */
+  nonce: string
+  /** Hex session hash of the buyer's connection that carried the evidence. */
+  channelBinding?: string
+  /** Capability id to base64 of the exact evidence bytes the seller returned. */
+  evidence: Record<string, string>
+  /** Names of this buyer's own settings in force that accept more than the verifier's published rules. */
+  localOverrides: string[]
+}
+
 export interface VerifyResult {
   /** Overall pass/fail. The buyer applies its own policy (optional vs required). */
   ok: boolean
   claims: ClaimResult[]
   readonly metadata?: Record<string, unknown>
+  /** The round this verdict judged; absent when the seller returned no readable evidence, or from an older verifier. */
+  attestation?: AttestationRound
 }
 
 /** A request the verifier issues to the seller over the existing buyer<->seller comms. */

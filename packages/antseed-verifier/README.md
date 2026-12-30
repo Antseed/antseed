@@ -62,6 +62,11 @@ The **buyer** needs no special hardware. Optional policy knobs:
 | `ANTSEED_VERIFIER_STRICT_TCB` | `true` requires TCB exactly `UpToDate` (default also accepts `SWHardeningNeeded`) |
 | `ANTSEED_VERIFIER_NRAS_URL` / `_NRAS_JWKS_URL` | override NVIDIA NRAS endpoints for `gpu-cc` |
 
+`verify()` also returns the round it judged as `attestation`: each capability's raw evidence, the
+nonce, the session hash, and in `localOverrides` which of `ANTSEED_VERIFIER_REQUIRED_CAPS` (without a
+default capability), `ANTSEED_VERIFIER_CS_JWKS_URL` and `ANTSEED_VERIFIER_NODE_BUILDS` were in force.
+A model audit refuses a reference judged under any of them.
+
 `seller-node-tee-genuine` runs only on a real Intel TDX VM. `configfs` mints via
 `/sys/kernel/config/tsm/report` (needs root). `dstack` mints via the guest-agent socket
 (Phala and other dstack CVMs, where configfs-tsm is absent). Both bind the same `antseed-rd-v1`

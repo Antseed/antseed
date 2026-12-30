@@ -197,7 +197,7 @@ import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierP
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
-import { TeeVerification } from './tee-verification.js'
+import { TEE_ATTESTATION_HEADER, TeeVerification } from './tee-verification.js'
 import { TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
@@ -5509,6 +5509,12 @@ export class BuyerProxy {
     let serializedReq = request
     const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey } = context
+    // Only a local caller that asked for TEE itself is told which attestation covered its answer, never a gateway client.
+    const nameAttestation = (outcome: VerifyOutcome): void => {
+      if (gatewayRouted || requestPolicy?.requireTee !== true || res.headersSent) return
+      if (outcome.attestation) res.setHeader(TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
+      else res.removeHeader(TEE_ATTESTATION_HEADER)
+    }
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5816,6 +5822,7 @@ export class BuyerProxy {
             log(`${lastVerificationError} Trying the next model peer.`)
             continue
           }
+          nameAttestation(outcome)
         }
 
         // Why this seller serves the request, for the gateway's request log. A
@@ -6170,6 +6177,7 @@ export class BuyerProxy {
           + 'Pick a different peer, or run without --require-verifier.',
         )
       }
+      nameAttestation(outcome)
     }
 
     log(`Using pinned peer ${selectedPeer.peerId.slice(0, 12)}...`)

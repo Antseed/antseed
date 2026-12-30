@@ -17,6 +17,7 @@ export type {
   Prover,
   VerifyContext,
   VerifyResult,
+  AttestationRound,
   ClaimResult,
   SellerRequest,
   SellerResponse,

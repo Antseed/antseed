@@ -402,6 +402,19 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
 });
 
+test('a read of one seller returns the raw round, by its nonce also after another identity was attested, and no other read does', async () => {
+  const service = new TeeVerification(strict);
+  const round = (digit: string) => ({ nonce: digit.repeat(64), channelBinding: 'c'.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] });
+  await service.verify(peer, strict, async () => ({ ...pass, attestation: round('1') }));
+  await service.verify(peer, strict, async () => ({ ...pass, attestation: round('2') }), false, 'member');
+  assert.ok(service.snapshot([peer]).evidence.every((entry) => !('attestation' in entry)));
+  assert.ok(service.snapshot([peer], { includeSellerConfigForPeerId: peer.peerId }).evidence.every((entry) => !('attestation' in entry)));
+  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.attestation, round('2'));
+  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId, attestation: '1'.repeat(64) }).evidence[0]?.attestation, round('1'));
+  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId, attestation: '3'.repeat(64) }).evidence, []);
+  service.close();
+});
+
 test('snapshot omits sellerConfig on bulk reads, returns it on per-peer/checked reads, and hides it on refresh or failure', async () => {
   const peerB = { peerId: 'b'.repeat(40), capabilities: ['verifier.antseed-verifier'] };
   const sellerConfig: AttestedSellerConfig = {

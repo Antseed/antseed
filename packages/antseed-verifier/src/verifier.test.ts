@@ -391,6 +391,53 @@ describe('runVerify — transport failures fail every required cap', () => {
   })
 })
 
+describe('runVerify — the round as judged (attestation)', () => {
+  const text = (b64: string): Record<string, unknown> => JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as Record<string, unknown>
+
+  it('keeps the exact evidence bytes, the nonce and the session hash of a passing and of a failing round', async () => {
+    for (const signer of [sign, signerFromPrivateKey('04'.repeat(32))]) {
+      let sent: Uint8Array = new Uint8Array()
+      const { ctx, seen } = makeCtx(async (nonce) => ok200(sent = await nodeEvidence(nonce, signer)))
+      const r = await runVerify(ctx, okVerify)
+      expect(r.ok).toBe(signer === sign)
+      const round = r.attestation!
+      expect(round.nonce).toBe(Buffer.from(seen.nonce!).toString('hex'))
+      expect(round.channelBinding).toBe(BINDING)
+      expect({ evidence: round.evidence }).toEqual(JSON.parse(new TextDecoder().decode(sent)))
+      const node = text(round.evidence['seller-node-tee-genuine']!)
+      expect(node['quote']).toBe(Buffer.from(boundNodeQuote(seen.nonce!)).toString('base64'))
+      expect(node['appCompose']).toBe(APP)
+      expect(node['eventLog']).toEqual(BOOT.eventLog)
+    }
+  })
+
+  it('names each local setting that widens what passes, and none under the published rules', async () => {
+    const names = ['ANTSEED_VERIFIER_NODE_BUILDS', 'ANTSEED_VERIFIER_CS_JWKS_URL', 'ANTSEED_VERIFIER_REQUIRED_CAPS'] as const
+    const before = names.map((name) => process.env[name])
+    const overridesWith = async (env: Partial<Record<(typeof names)[number], string>>): Promise<string[]> => {
+      for (const name of names) {
+        if (env[name] === undefined) delete process.env[name]
+        else process.env[name] = env[name]
+      }
+      const { ctx } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+      return (await runVerify(ctx, okVerify)).attestation!.localOverrides
+    }
+    try {
+      expect(await overridesWith({})).toEqual([])
+      expect(await overridesWith({ ANTSEED_VERIFIER_NODE_BUILDS: '{"images":[]}' })).toEqual(['ANTSEED_VERIFIER_NODE_BUILDS'])
+      expect(await overridesWith({ ANTSEED_VERIFIER_CS_JWKS_URL: 'https://keys.example' })).toEqual(['ANTSEED_VERIFIER_CS_JWKS_URL'])
+      expect(await overridesWith({ ANTSEED_VERIFIER_REQUIRED_CAPS: 'seller-bound' })).toEqual(['ANTSEED_VERIFIER_REQUIRED_CAPS'])
+      // More required caps than the default widen nothing.
+      expect(await overridesWith({ ANTSEED_VERIFIER_REQUIRED_CAPS: 'seller-bound,seller-node-tee-genuine,gpu-cc' })).toEqual([])
+    } finally {
+      names.forEach((name, i) => {
+        if (before[i] === undefined) delete process.env[name]
+        else process.env[name] = before[i]
+      })
+    }
+  })
+})
+
 describe('runVerify — attested sellerConfig metadata', () => {
   const sampleConfig = JSON.stringify({
     seller: {

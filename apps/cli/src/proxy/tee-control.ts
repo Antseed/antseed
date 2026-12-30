@@ -60,13 +60,17 @@ export class TeeControl {
         reply(200, snapshot())
         return
       }
-      const entries = [...url.searchParams.entries()]
-      const peerId = entries.length === 1 && entries[0]![0] === 'peerId' ? entries[0]![1] : undefined
-      if (!peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId)) {
+      const peerId = url.searchParams.get('peerId')
+      const attestation = url.searchParams.get('attestation')
+      if (!peerId || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId) || url.searchParams.size !== (attestation === null ? 1 : 2)) {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      reply(200, snapshot({ peerId }))
+      if (attestation !== null && !/^[a-f0-9]{64}$/.test(attestation)) {
+        reply(400, { error: 'attestation must be the nonce of an attestation round' })
+        return
+      }
+      reply(200, snapshot({ peerId, ...(attestation !== null ? { attestation } : {}) }))
       return
     }
     if (method !== 'POST' || url.pathname !== '/_antseed/verification/check' || url.search !== '') {

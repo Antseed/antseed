@@ -27,9 +27,18 @@ function settledEntry(entry: Entry | undefined): Entry | undefined {
   return entry?.outcome?.transient ? entry.rejection : entry
 }
 
+/**
+ * Buyer-set response header: the nonce of the attestation round that covered the request, for a local
+ * caller that asked for TEE itself (`x-antseed-require-tee`). `GET /_antseed/verification?peerId=…&attestation=<nonce>`
+ * returns that round. A seller's own header of this name is dropped (`withoutRouterHeaders`).
+ */
+export const TEE_ATTESTATION_HEADER = 'x-antseed-tee-attestation'
+
 export interface TeeSnapshotOptions {
-  /** Return evidence only for this peer, including its bounded `sellerConfig` when verified. */
+  /** Return evidence only for this peer, including its bounded `sellerConfig` and raw `attestation` when verified. */
   peerId?: string
+  /** With `peerId`: the verdict of the round with this nonce, under whichever buyer identity it ran, or none. */
+  attestation?: string
   /** Return all TEE peers while attaching `sellerConfig` only for this peer (used by `/_antseed/verification/check`). */
   includeSellerConfigForPeerId?: string
 }
@@ -251,7 +260,11 @@ export class TeeVerification {
         ? { checkedAt: Number(query.meta?.checkedAt), seq: 0 }
         : own?.outcome?.transient ? own : undefined
       const retrying = verdict?.outcome?.sellerNodeVerified !== true && verdict === settledEntry(own)
-      const latest = verdict && !(waiting && retrying) ? verdict : waiting
+      const latest = options?.attestation !== undefined
+        ? this.queries.getQueryCache().findAll({ queryKey: [peer.peerId, TEE_VERIFIER_ID, fingerprint] })
+          .map((entry) => entry.state.data as Entry | undefined)
+          .find((entry) => entry?.outcome?.attestation?.nonce === options.attestation)
+        : verdict && !(waiting && retrying) ? verdict : waiting
       if (!latest) continue
       const checking = !latest.outcome
       const { outcome } = latest
@@ -263,6 +276,7 @@ export class TeeVerification {
         ...(normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true && outcome.sellerConfig
           ? { sellerConfig: outcome.sellerConfig }
           : {}),
+        ...(filterPeerId !== undefined && outcome?.attestation ? { attestation: outcome.attestation } : {}),
         checking,
         unavailable: outcome?.transient === true,
       })
