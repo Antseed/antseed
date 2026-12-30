@@ -1,4 +1,4 @@
-import { responsesToolNameFields, unnamedToolName, type NamespacedTool } from './canonical.js';
+import { responsesToolNameFields, type NamespacedTool } from './canonical.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
@@ -44,6 +44,8 @@ export interface ServiceApiStreamTransformOptions extends SellerToolNames {
   includeReasoning?: boolean;
   /** See `namespacedTools` on transformRequest. */
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
+  /** See `unnamedToolName` on transformRequest. */
+  unnamedToolName?: string;
 }
 
 interface CanonicalStreamToolCall {
@@ -85,6 +87,7 @@ interface StreamTransformInternals extends SellerToolNames {
   fallbackModel: string | null;
   includeReasoning: boolean;
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
+  unnamedToolName: string;
 }
 
 interface ProtocolStreamNormalizer {
@@ -134,6 +137,7 @@ export function createStreamingAdapter(
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
     namespacedTools: options.namespacedTools,
+    unnamedToolName: options.unnamedToolName ?? 'tool',
     toolNames: options.toolNames,
     forcedToolName: options.forcedToolName,
   };
@@ -660,7 +664,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
               index: event.index,
               id: event.id || `call_${event.index + 1}`,
               type: 'function',
-              function: { name: event.name || unnamedToolName(options.toolNames), arguments: '' },
+              function: { name: event.name || options.unnamedToolName, arguments: '' },
             }],
           }));
           continue;
@@ -822,7 +826,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         content_block: {
           type: 'tool_use',
           id: event.id || `toolu_${event.index + 1}`,
-          name: event.name || unnamedToolName(options.toolNames),
+          name: event.name || options.unnamedToolName,
           input: {},
         },
       },
@@ -1049,7 +1053,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   const clientTool = (name: string): { name: string; namespace?: string } =>
-    (name ? responsesToolNameFields(name, options.namespacedTools) : { name: unnamedToolName(options.toolNames) });
+    (name ? responsesToolNameFields(name, options.namespacedTools) : { name: options.unnamedToolName });
 
   const startedResponse = (usage: ReportedUsage): Record<string, unknown> => ({
     id: getResponseId(),

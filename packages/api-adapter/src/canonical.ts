@@ -185,6 +185,8 @@ export interface CanonicalLlmRequest {
   topP?: number;
   stop?: string | string[];
   tools?: CanonicalFunctionTool[];
+  /** The names of all tools the client defined, also those that `tools` leaves out, when some may be. */
+  clientToolNames?: string[];
   toolChoice?: CanonicalToolChoice;
   /** Set only to turn parallel calls off: on is the default of every protocol. */
   parallelToolCalls?: false;
@@ -988,8 +990,9 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   };
   if (typeof body.instructions === 'string') appendInstructions(request, body.instructions);
   // Before the input: an earlier call to a namespaced function takes the name its tool has here.
-  const { tools, toolChoice } = normalizeResponsesToolUse(body);
+  const { tools, toolChoice, clientToolNames } = normalizeResponsesToolUse(body);
   if (tools) request.tools = tools;
+  request.clientToolNames = clientToolNames;
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   const calledToolName = createCalledToolNamer(request.tools);
 
@@ -1317,8 +1320,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(
   };
 }
 
-/** `toolNames`: the functions the seller was told of, see `unnamedToolName`. */
-export function renderCanonicalResponseToAnthropicMessagesBody(response: CanonicalLlmResponse, toolNames?: ReadonlySet<string>): Record<string, unknown> {
+export function renderCanonicalResponseToAnthropicMessagesBody(response: CanonicalLlmResponse, unnamedToolName = 'tool'): Record<string, unknown> {
   const content: Record<string, unknown>[] = [];
   if (response.reasoning) {
     const signature = adapterThinkingSignature(response.reasoningModel ?? response.model, response.id);
@@ -1332,7 +1334,7 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     content.push({
       type: 'tool_use',
       id: item.id,
-      name: item.name || unnamedToolName(toolNames),
+      name: item.name || unnamedToolName,
       input: parseToolArguments(item.arguments),
     });
   }
@@ -1886,9 +1888,9 @@ function freeToolName(taken: ReadonlySet<string>, namespace: unknown, name: stri
   return free;
 }
 
-/** What the client is told a call is to when the seller gave no name: a name that no tool in `toolNames` has. */
-export function unnamedToolName(toolNames: ReadonlySet<string> | undefined): string {
-  return freeToolName(toolNames ?? new Set(), '', 'tool');
+/** What the client is told a call is to when the seller gave no name: one that is not `taken`. */
+export function freeUnnamedToolName(taken: ReadonlySet<string>): string {
+  return freeToolName(taken, '', 'tool');
 }
 
 /**
@@ -1925,14 +1927,10 @@ interface ResponsesFunction {
 }
 
 /**
- * The functions a Responses request defines: in `tools`, and in what a tool search has loaded since. Codex groups
- * some in a `namespace` tool. Tools the provider itself runs (`web_search`) have no counterpart and are left out.
+ * The tools a Responses request defines: in `tools`, and in what a tool search has loaded since. Codex groups some
+ * in a `namespace` tool.
  */
-function responsesFunctions(body: Record<string, unknown>): ResponsesFunction[] {
-  const functionsOf = (members: unknown[], namespace: string) => members.flatMap((member) => {
-    const tool = normalizeResponsesFunctionTool(member);
-    return tool ? [{ tool, namespace }] : [];
-  });
+function responsesTools(body: Record<string, unknown>): Array<{ raw: unknown; namespace: string }> {
   const loaded = (Array.isArray(body.input) ? body.input as unknown[] : []).flatMap((raw) => {
     const item = raw as Record<string, unknown> | null;
     return item?.type === 'tool_search_output' && Array.isArray(item.tools) ? item.tools as unknown[] : [];
@@ -1940,9 +1938,10 @@ function responsesFunctions(body: Record<string, unknown>): ResponsesFunction[] 
   return [...(Array.isArray(body.tools) ? body.tools as unknown[] : []), ...loaded].flatMap((raw) => {
     const group = raw as Record<string, unknown> | null;
     if (group?.type === 'namespace' && typeof group.name === 'string' && group.name && Array.isArray(group.tools)) {
-      return functionsOf(group.tools, group.name);
+      const namespace = group.name;
+      return (group.tools as unknown[]).map((member) => ({ raw: member, namespace }));
     }
-    return functionsOf([raw], '');
+    return [{ raw, namespace: '' }];
   });
 }
 
@@ -2039,10 +2038,10 @@ function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | und
 /** Whether what the client sent has the fields that a tool choice, or an entry of its `allowed_tools`, is read by. */
 function isResponsesToolChoice(raw: unknown): boolean {
   const { type, name, namespace, mode, tools } = (raw ?? {}) as Record<string, unknown>;
-  if (typeof type !== 'string') return false;
+  if (!isNonEmptyString(type)) return false;
   if (type === 'function') return isNonEmptyString(name) && typeof (namespace ?? '') === 'string';
-  if (type === 'namespace') return isNonEmptyString(name) && (!tools || (Array.isArray(tools) && tools.every(isResponsesToolChoice)));
-  if (type === 'allowed_tools') return ['auto', 'required'].includes((mode ?? 'auto') as string) && Array.isArray(tools) && tools.every(isResponsesToolChoice);
+  if (type === 'namespace') return isNonEmptyString(name) && (tools === undefined || (Array.isArray(tools) && tools.every(isResponsesToolChoice)));
+  if (type === 'allowed_tools') return (mode === undefined || mode === 'auto' || mode === 'required') && Array.isArray(tools) && tools.every(isResponsesToolChoice);
   return true;
 }
 
@@ -2050,14 +2049,31 @@ function isResponsesToolChoice(raw: unknown): boolean {
  * The functions of a Responses request and its tool choice. `allowed_tools` leaves functions out before they are
  * named, so a seller is never offered one the client excluded.
  */
-export function normalizeResponsesToolUse(body: Record<string, unknown>): { tools?: CanonicalFunctionTool[]; toolChoice?: CanonicalToolChoice } {
-  const functions = responsesFunctions(body);
+export function normalizeResponsesToolUse(body: Record<string, unknown>): Pick<CanonicalLlmRequest, 'tools' | 'toolChoice' | 'clientToolNames'> {
+  const defined = responsesTools(body);
+  const clientToolNames = defined.flatMap(({ raw }) => {
+    const name = (raw as Record<string, unknown> | null)?.name;
+    return typeof name === 'string' ? [name] : [];
+  });
+  return { ...offeredResponsesTools(body, defined), clientToolNames };
+}
+
+function offeredResponsesTools(
+  body: Record<string, unknown>,
+  defined: ReturnType<typeof responsesTools>,
+): Pick<CanonicalLlmRequest, 'tools' | 'toolChoice'> {
+  // Tools the provider itself runs (`web_search`) have no counterpart and are left out.
+  const functions = defined.flatMap(({ raw, namespace }): ResponsesFunction[] => {
+    const tool = normalizeResponsesFunctionTool(raw);
+    return tool ? [{ tool, namespace }] : [];
+  });
   // A function may also be in what the request only points to, which a seller of its own protocol can look up.
   const translatedOnly = Boolean(body.previous_response_id ?? body.conversation ?? body.prompt);
   const missing = ({ namespace, name }: Record<string, unknown>): CanonicalToolChoice => ({
     type: 'refused', reason: `Tool choice '${namespace ? `${namespace}.` : ''}${name}' not found in 'tools' parameter.`, translatedOnly,
   });
-  if (body.tool_choice && typeof body.tool_choice === 'object' && !isResponsesToolChoice(body.tool_choice)) {
+  const given = body.tool_choice ?? 'auto';
+  if (!['auto', 'none', 'required'].includes(given as string) && !isResponsesToolChoice(given)) {
     return { tools: nameResponsesFunctions(functions), toolChoice: { type: 'refused', reason: "Invalid value for 'tool_choice'.", translatedOnly: false } };
   }
   const choice = body.tool_choice as Record<string, unknown> | null | undefined;
@@ -2086,11 +2102,8 @@ function normalizeResponsesToolChoice(
   tools: CanonicalFunctionTool[] | undefined,
   missing: (choice: Record<string, unknown>) => CanonicalToolChoice,
 ): CanonicalToolChoice | undefined {
-  if (typeof toolChoice === 'string') {
-    if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
-    return undefined;
-  }
-  if (!toolChoice || typeof toolChoice !== 'object') return undefined;
+  if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
+  if (!toolChoice) return undefined;
   const choice = toolChoice as Record<string, unknown>;
   // A tool the provider itself runs, or a kind that other protocols don't have: without it the seller could call any function.
   if (choice.type !== 'function') {

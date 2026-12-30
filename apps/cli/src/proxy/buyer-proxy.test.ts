@@ -5290,7 +5290,7 @@ test('a translated stream is kept alive while the seller is silent, and a call t
 test('a call whose name a chat seller streams in parts reaches a Responses client as the tool it forced, or not at all', async () => {
   const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })
   const namespace = (name: string, tool: string) => ({ type: 'namespace', name, tools: [fn(tool)] })
-  const run = async (tools: unknown[], forced: Record<string, string> | undefined, parts: Array<[index: number, name: string, args: string]>, input: unknown = 'hi') => {
+  const run = async (tools: unknown[], forced: Record<string, string> | undefined, parts: Array<[index: number, name: string, args: string]>, input: unknown = 'hi', choice?: unknown) => {
     const peer = makePeer('a', ['openai'])
     peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
     const proxy = makeBuyerProxyWithPeers([peer], [peer])
@@ -5303,7 +5303,7 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
     frames.push('data: {"id":"chatcmpl-1","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n', 'data: [DONE]\n\n')
     let forcedName: string | undefined
     ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
-      forcedName = JSON.parse(new TextDecoder().decode(request.body)).tool_choice?.function.name
+      forcedName = JSON.parse(new TextDecoder().decode(request.body)).tool_choice?.function?.name
       const headers = { 'content-type': 'text/event-stream' }
       callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
       for (const [index, data] of frames.entries()) {
@@ -5313,7 +5313,7 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
     }
     const res = await invokeProxy(proxy, makeProxyRequest({
       path: '/v1/responses', headers: { 'x-antseed-pin-peer': peer.peerId },
-      body: { model: 'model-a', stream: true, input, tools, ...(forced ? { tool_choice: { type: 'function', ...forced } } : {}) },
+      body: { model: 'model-a', stream: true, input, tools, tool_choice: forced ? { type: 'function', ...forced } : choice },
     }))
     const events = res.body.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice('data: '.length)))
     const named = (type: string) => events.filter((event) => event.type === type).map(({ item }) => [item.namespace, item.name])
@@ -5335,6 +5335,11 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
     const unforced = await run(tools, undefined, parts)
     assert.deepEqual([unforced.added, unforced.done, unforced.last.type], [[], [], 'response.failed'])
   }
+
+  // Not named at all: never one that the client left out for this seller either.
+  const onlyRead = { type: 'allowed_tools', mode: 'required', tools: [{ type: 'function', name: 'read' }] }
+  const unnamed = await run([fn('tool'), fn('read')], undefined, [[0, '', '{}']], 'hi', onlyRead)
+  assert.deepEqual([unnamed.added, unnamed.done], [[[undefined, 'tool_2']], [[undefined, 'tool_2']]])
 
   // A function that is gone is still in the history, and may still be forced.
   const history = [{ type: 'function_call', call_id: 'old', name: 'go', arguments: '{}' }, { type: 'function_call_output', call_id: 'old', output: 'ok' }]
@@ -5481,6 +5486,18 @@ test('a request that forces a function it does not have gets the 400 before a ro
   }
 })
 
+test('a malformed tool choice gets a 400 before a routing service is paid to rank the request', async () => {
+  const { chat, native } = makeRoutedSellers()
+  const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })
+  const tools = [fn('run'), { type: 'namespace', name: 'files', tools: [fn('read'), fn('write')] }]
+  const allow = (entry: unknown, mode: unknown = 'required') => ({ type: 'allowed_tools', mode, tools: [entry] })
+  for (const choice of ['bogus', 123, true, { type: '' }, allow({ type: '' }), allow({ type: 'function', name: 'run' }, null), allow({ type: 'namespace', name: 'files', tools: false })]) {
+    const refused = await askColdRouter([chat, native], { tools, tool_choice: choice })
+    assert.deepEqual([refused.paths, refused.failed, refused.status], [[], [], 400], JSON.stringify(choice))
+    assert.deepEqual(refused.error, { message: "Invalid value for 'tool_choice'.", type: 'invalid_request_error', param: 'tool_choice', code: null })
+  }
+})
+
 test('a routed request keeps a function that a tool search loaded, for a seller of its own protocol and of another', async () => {
   const { chat, native } = makeRoutedSellers()
   const search = { type: 'function', name: 'search', description: 'Searches.', parameters: { type: 'object', properties: {} }, strict: false }
@@ -5547,6 +5564,35 @@ test('a request whose tool choice only its own protocol can follow goes past the
     assert.equal(refused.error.message, "Tool choice 'web_search' can't be used with this seller's API.")
     assert.deepEqual(attempts(refused.events), [['failed', 'local_error', '0']])
   }
+})
+
+test('a seller with a cheaper offer for another API still gets a request whose tool choice only its own protocol can follow', async () => {
+  const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  // Two providers with the model, and one provider with it under two names.
+  const twoProviders = makePeer('a', ['cheap', 'openai'])
+  twoProviders.providerServiceApiProtocols = { cheap: { services: { 'model-a': ['openai-chat-completions'] } }, openai: { services: { 'model-a': ['openai-responses'] } } }
+  twoProviders.providerPricing = { cheap: { defaults: price(1), services: { 'model-a': price(1) } }, openai: { defaults: price(2), services: { 'model-a': price(2) } } }
+  const twoNames = makePeer('b', ['openai'])
+  twoNames.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'], 'vendor/model-a': ['openai-responses'] } } }
+  twoNames.providerPricing = { openai: { defaults: price(1), services: { 'model-a': price(1), 'vendor/model-a': price(2) } } }
+  for (const [peer, service] of [[twoProviders, 'model-a'], [twoNames, 'vendor/model-a']] as const) {
+    peer.reputationScore = 90
+    for (const model of ['model-a', `${peer.peerId}@model-a`, undefined]) {
+      const request = { ...HOSTED_CHOICE_REQUEST, ...(model ? { model } : {}) }
+      const served = await askColdRouter([peer], request)
+      const { path, body } = served.sent.at(-1) ?? {}
+      assert.deepEqual([served.status, path, body?.model, body?.tool_choice], [200, '/v1/responses', service, request.tool_choice], `${service} asked as ${model}`)
+      // Any other request still goes to the cheaper one.
+      const other = await askColdRouter([peer], { ...request, tool_choice: 'auto' })
+      if (model) assert.deepEqual([other.status, other.paths], [200, ['/v1/chat/completions']])
+    }
+  }
+
+  // A pinned seller is asked through the offer that can take the request, also one it reports failing.
+  const plan = (nativeOnly: boolean, serviceFilterMode: 'strict' | 'lenient' = 'lenient') =>
+    resolvePeerRoutePlan(twoProviders, 'openai-responses', 'model-a', null, { serviceFilterMode, nativeOnly })?.provider
+  twoProviders.providerServiceHealth = { openai: { services: { 'model-a': { status: 'failing', checkedAt: Date.now() } } } } as PeerInfo['providerServiceHealth']
+  assert.deepEqual([plan(false), plan(true), plan(true, 'strict')], ['cheap', 'openai', 'cheap'])
 })
 
 test('a recommended seller that needs a translation by the time it is asked is passed over when the tool choice can not be translated', async () => {

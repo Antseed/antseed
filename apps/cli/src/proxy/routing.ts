@@ -98,6 +98,8 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** Take an offer of the request's own protocol, also a dearer one; without any, the ordinary plan, so that the caller can explain the refusal. */
+  nativeOnly?: boolean
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -437,6 +439,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  nativeOnly: boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -457,7 +460,7 @@ function selectAdvertisedServiceByProtocol(
         supportedProtocols = [offer.protocol]
       }
       const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
-      if (!selection) continue
+      if (!selection || (nativeOnly && selection.requiresTransform)) continue
       compatible.push({
         offer,
         plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
@@ -501,7 +504,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], nativeOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -557,7 +560,9 @@ export function resolvePeerRoutePlan(
   }
 
   if (requestedService?.trim()) {
-    for (const includeFailing of healthPasses) {
+    const passes = healthPasses.map((includeFailing) => ({ includeFailing, untranslated: false }))
+    if (nativeOnly) passes.unshift(...healthPasses.map((includeFailing) => ({ includeFailing, untranslated: true })))
+    for (const { includeFailing, untranslated } of passes) {
       const exactPlan = selectAdvertisedServiceByProtocol(
         peer,
         candidates,
@@ -567,6 +572,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        untranslated,
       )
       if (exactPlan) return exactPlan
     }

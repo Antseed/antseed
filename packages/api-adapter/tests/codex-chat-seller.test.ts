@@ -439,8 +439,8 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     const part = (name?: string, args?: string, index = 0): Json => ({ index, function: { ...(name !== undefined ? { name } : {}), ...(args !== undefined ? { arguments: args } : {}) } });
     const first = (index = 0): Json => ({ index, id: `call_${index}`, type: 'function' });
     const calls = (deltas: Json[][], to: ServiceApiProtocol = RESPONSES, declared = tools, forced?: Json): Json[] => {
-      const { namespacedTools, toolNames, forcedToolName } = send(declared, 'hi', CHAT, forced && { type: 'function', ...forced });
-      return stream(to, [...deltas.map((toolCalls) => chunk({ tool_calls: toolCalls })), chunk({}, 'tool_calls')], { namespacedTools, toolNames, forcedToolName });
+      const { namespacedTools, toolNames, forcedToolName, unnamedToolName } = send(declared, 'hi', CHAT, forced && { type: 'function', ...forced });
+      return stream(to, [...deltas.map((toolCalls) => chunk({ tool_calls: toolCalls })), chunk({}, 'tool_calls')], { namespacedTools, toolNames, forcedToolName, unnamedToolName });
     };
     const added = (out: Json[]): Json[] => out.filter((event) => event.type === 'response.output_item.added').map((event) => event.item);
 
@@ -669,15 +669,15 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       }
       expect(block(named('tool'))).toMatchObject({ name: 'tool' });
 
-      const { toolNames, namespacedTools } = send(declared);
+      const { toolNames, namespacedTools, unnamedToolName } = send(declared);
       const message = { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { arguments: '{}' } }] };
-      expect(JSON.parse(buffered(MESSAGES, message, { toolNames })).content).toEqual([expect.objectContaining({ type: 'tool_use', name: 'tool_3' })]);
-      expect(JSON.parse(buffered(RESPONSES, message, { toolNames, namespacedTools })).output[0]).toMatchObject({ name: '' });
+      expect(JSON.parse(buffered(MESSAGES, message, { toolNames, unnamedToolName })).content).toEqual([expect.objectContaining({ type: 'tool_use', name: 'tool_3' })]);
+      expect(JSON.parse(buffered(RESPONSES, message, { toolNames, namespacedTools, unnamedToolName })).output[0]).toMatchObject({ name: '' });
     });
   });
 
   it('are never picked for a call a Messages seller did not name, only for one it named tool', () => {
-    const { namespacedTools, toolNames } = send([namespace('example', [fn('tool')]), fn('tool'), fn('run')], 'hi', MESSAGES);
+    const { namespacedTools, toolNames, unnamedToolName } = send([namespace('example', [fn('tool')]), fn('tool'), fn('run')], 'hi', MESSAGES);
     const sse = (event: Json): string => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
     const answer = (name?: string, started = true): Json[] => {
       const out = stream(RESPONSES, [
@@ -687,7 +687,7 @@ describe('the functions of a Responses namespace tool, for a seller of another p
         { type: 'content_block_stop', index: 0 },
         { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } },
         { type: 'message_stop' },
-      ].map(sse), { from: MESSAGES, namespacedTools, toolNames });
+      ].map(sse), { from: MESSAGES, namespacedTools, toolNames, unnamedToolName });
       return [...out.filter((event) => /output_item\.(added|done)$/.test(event.type)).map((event) => event.item), ...out.at(-1)!.response.output];
     };
     for (const items of [answer(), answer(''), answer(undefined, false)]) {
@@ -697,6 +697,46 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     expect(answer('tool').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill([undefined, 'tool']));
     expect(answer('example__tool').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill(['example', 'tool']));
     expect(answer('run').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill([undefined, 'run']));
+  });
+
+  it('are never picked for an unnamed call when the request has them but the seller was not told of them', () => {
+    // Left out by `allowed_tools`: a plain function, one in a namespace, one that a tool search loaded, and a tool of another kind.
+    const tools = [fn('tool'), fn('read'), namespace('files', [fn('tool_2')]), { type: 'custom', name: 'tool_4' }];
+    const input = [{ role: 'user', content: 'hi' }, { type: 'tool_search_output', call_id: 'find', tools: [fn('tool_3')] }];
+    const choice = { type: 'allowed_tools', mode: 'required', tools: [{ type: 'function', name: 'read' }] };
+    const messagesCall = [
+      { type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 1 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'use_1', input: {} } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } },
+      { type: 'message_stop' },
+    ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    const message = { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { arguments: '{}' } }] };
+    const chatCall = [chunk({ tool_calls: [{ index: 0, ...message.tool_calls[0] }] }), chunk({}, 'tool_calls')];
+    for (const [from, frames] of [[CHAT, chatCall], [MESSAGES, messagesCall]] as const) {
+      const { body, namespacedTools, toolNames, forcedToolName, unnamedToolName } = send(tools, input, from, choice);
+      expect([names(body), [...toolNames!]]).toEqual([['read'], ['read']]);
+      const out = stream(RESPONSES, [...frames], { from, namespacedTools, toolNames, forcedToolName, unnamedToolName });
+      const items = [...out.filter((event) => /output_item\.(added|done)$/.test(event.type)).map((event) => event.item), ...out.at(-1)!.response.output];
+      expect(items.map((item) => [item.namespace, item.name])).toEqual(Array(3).fill([undefined, 'tool_5']));
+    }
+    const { toolNames, unnamedToolName } = send(tools, input, CHAT, choice);
+    expect(JSON.parse(buffered(RESPONSES, message, { toolNames, unnamedToolName })).output[0].name).toBe('');
+  });
+
+  it('are never picked for a call that a Responses seller did not name', () => {
+    const { toolNames, unnamedToolName } = transformRequest({
+      requestId: 'r', method: 'POST', path: '/v1/messages', headers: {},
+      body: encoder.encode(JSON.stringify({ model: 'm', max_tokens: 9, messages: [{ role: 'user', content: 'hi' }], tools: [{ name: 'tool', input_schema: { type: 'object' } }] })),
+    }, { from: MESSAGES, to: RESPONSES })!;
+    const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', arguments: '{}' };
+    const frames = [
+      { type: 'response.output_item.added', output_index: 0, item },
+      { type: 'response.completed', response: { id: 'resp_1', model: 'm', status: 'completed', output: [item] } },
+    ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    expect(stream(MESSAGES, frames, { from: RESPONSES, toolNames, unnamedToolName }).find((event) => event.type === 'content_block_start')!.content_block.name).toBe('tool_2');
+    expect(stream(CHAT, frames, { from: RESPONSES, toolNames, unnamedToolName }).find((event) => event.choices[0].delta.tool_calls)!.choices[0].delta.tool_calls[0].function.name).toBe('tool_2');
   });
 
   it('are never picked in place of a forced function the request does not have: the client gets the 400 of its own API', () => {
@@ -785,18 +825,21 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     const odd = { toString: null, valueOf: null };
     const allow = (...allowed: unknown[]): Json => ({ type: 'allowed_tools', mode: 'auto', tools: allowed });
     for (const choice of [
-      {}, [], { type: odd }, { type: 'function' }, { type: 'function', name: '' }, { type: 'function', name: odd }, { type: 'function', name: 'search', namespace: odd },
-      { type: 'function', name: 'search', namespace: 1 }, { type: 'allowed_tools', mode: 'auto', tools: odd }, { ...allow({ type: 'function', name: 'run' }), mode: odd },
-      allow(null), allow('run'), allow({ type: odd }), allow({ type: 'function', name: odd }), allow({ type: 'function', name: 'search', namespace: odd }),
+      'bogus', '', 123, 0, true, false, {}, [], { type: odd }, { type: '' }, { type: ' ' }, { type: 'function' }, { type: 'function', name: '' }, { type: 'function', name: odd }, { type: 'function', name: 'search', namespace: odd },
+      { type: 'function', name: 'search', namespace: 1 }, { type: 'allowed_tools', mode: 'auto', tools: odd }, { ...allow({ type: 'function', name: 'run' }), mode: odd }, { ...allow({ type: 'function', name: 'run' }), mode: null },
+      allow(null), allow('run'), allow({ type: odd }), allow({ type: '' }), allow({ type: 'function', name: 'run' }, { type: '' }),
+      ...[false, 0, '', null].map((members) => allow({ type: 'namespace', name: 'mail', tools: members })), allow({ type: 'function', name: odd }), allow({ type: 'function', name: 'search', namespace: odd }),
       allow({ type: 'namespace', name: odd }), allow({ type: 'namespace', name: 'mail', tools: odd }), allow({ type: 'namespace', name: 'mail', tools: [{ type: 'function', name: odd }] }),
     ]) {
-      const { rejection } = send(mixedTools, 'hi', CHAT, choice);
+      const { rejection } = send(mixedTools, 'hi', CHAT, choice as Json);
       expect(rejection?.statusCode, JSON.stringify(choice)).toBe(400);
       expect(JSON.parse(decoder.decode(rejection!.body))).toEqual({ error: {
         message: "Invalid value for 'tool_choice'.", type: 'invalid_request_error', param: 'tool_choice', code: null,
       } });
       expect(early(choice)).toEqual({ response: rejection, translatedOnly: false });
     }
+    // Left out is not malformed.
+    for (const choice of [undefined, null, { type: 'allowed_tools', tools: [{ type: 'namespace', name: 'mail' }] }]) expect(early(choice)).toBeNull();
   });
 
   it('can be checked for a tool choice no seller can follow before one is known, with the answer a translation gives', () => {

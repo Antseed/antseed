@@ -1,6 +1,7 @@
 import type { SerializedHttpRequest, SerializedHttpResponse, ServiceApiProtocol } from './types.js';
 import { detectRequestServiceApiProtocol } from './detect.js';
 import {
+  freeUnnamedToolName,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
@@ -41,6 +42,11 @@ export interface ServiceApiRequestTransformResult extends SellerToolNames {
    * to `createStreamingAdapter` and `transformResponse`, which then name a call to one as the client defined it.
    */
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
+  /**
+   * What to tell the client a call is to when the seller gave no name: no tool of the client is called that, also none
+   * that the seller was not told of. Pass it to `createStreamingAdapter` and `transformResponse`.
+   */
+  unnamedToolName?: string;
   /** Set when no seller may get `request`: the answer to give the client, in its own protocol. */
   rejection?: SerializedHttpResponse;
 }
@@ -178,6 +184,7 @@ export function transformRequest(
     includeReasoning: requestsReasoningState(options.from, body),
     namespacedTools: new Map((normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : []))),
     toolNames,
+    unnamedToolName: freeUnnamedToolName(new Set([...toolNames, ...normalized.clientToolNames ?? []])),
     ...(forcedToolName ? { forcedToolName } : {}),
     ...(toolChoice?.type === 'refused' ? { rejection: refusedToolChoiceResponse(request.requestId, toolChoice.reason) } : {}),
   };

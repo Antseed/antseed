@@ -35,8 +35,8 @@ export interface ServiceApiResponseTransformOptions {
   includeReasoning?: boolean;
   /** See `namespacedTools` on transformRequest. */
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
-  /** See `toolNames` on transformRequest. */
-  toolNames?: ReadonlySet<string>;
+  /** See `unnamedToolName` on transformRequest. */
+  unnamedToolName?: string;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -62,7 +62,7 @@ const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalize
 };
 
 const RESPONSE_RENDERERS: Partial<Record<ServiceApiProtocol, ResponseRenderer>> = {
-  'anthropic-messages': (response, { toolNames }) => renderCanonicalResponseToAnthropicMessagesBody(response, toolNames),
+  'anthropic-messages': (response, { unnamedToolName }) => renderCanonicalResponseToAnthropicMessagesBody(response, unnamedToolName),
   'openai-chat-completions': (response) => renderCanonicalResponseToOpenAIChatBody(response),
   'openai-responses': (response, { namespacedTools }) => renderCanonicalResponseToOpenAIResponsesBody(response, namespacedTools),
 };
