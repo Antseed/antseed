@@ -493,6 +493,141 @@ describe('Sealed and Private', () => {
     expect(uiState.chatSelectedModelId).toBe('closed-model');
     expect(chatAiSetModel).toHaveBeenLastCalledWith('conv-a', 'closed-model');
   });
+
+  const PIN = 'a'.repeat(40);
+  /** conv-a, pinned to a seller, was moved to open-model by Private, and is closed (unless `stayOpen`) when Sealed lands. */
+  async function pinnedChatFromPrivateToSealed(sealedSellers: string[], stayOpen = false) {
+    const pinned = `${PIN}@closed-model`;
+    let listed: unknown[] = [open];
+    const chats = [conv('conv-a', pinned), conv('conv-b', 'open-model')];
+    const { api, uiState, bridge, chatAiSetModel } = setup({ models: [model('closed-model', 'text', false), open], conversations: chats, listModels: async () => ({ ok: true, data: listed }) });
+    bridge.chatAiSetModel = vi.fn(async (id: string, service: string) => {
+      const chat = chats.find((candidate) => candidate.id === id);
+      if (chat) chat.service = service;
+      return { ok: true };
+    }) as typeof chatAiSetModel;
+    privacyResource.setData(privacy('private'));
+    await api.openConversation('conv-a');
+    await api.privacySwitchLanded('private');
+    expect(uiState.chatSelectedModelId).toBe('open-model');
+    if (!stayOpen) await api.openConversation('conv-b');
+
+    listed = [{ ...closed, sellers: sealedSellers.length, sellerIds: sealedSellers }, open];
+    privacyResource.setData(privacy('sealed'));
+    await api.privacySwitchLanded('sealed');
+    if (!stayOpen) {
+      expect(uiState.chatSelectedModelId).toBe('open-model');
+      await api.openConversation('conv-a');
+    }
+    return { api, uiState, pinned, list: (next: unknown[]) => { listed = next; } };
+  }
+
+  it('a chat pinned to a seller Sealed leaves out gets its model back without the pin, and the pin once Anonymous', async () => {
+    for (const stayOpen of [false, true]) {
+      const { api, uiState, pinned, list } = await pinnedChatFromPrivateToSealed(['b'.repeat(40)], stayOpen);
+      expect(uiState.chatSelectedModelId).toBe('closed-model');
+
+      list([model('closed-model', 'text', false), open]);
+      privacyResource.setData(privacy('anonymous'));
+      await api.privacySwitchLanded('anonymous');
+      expect(uiState.chatSelectedModelId).toBe(pinned);
+    }
+  });
+
+  it('a closed chat pinned to a seller that qualifies for Sealed gets its pin back', async () => {
+    const { uiState, pinned } = await pinnedChatFromPrivateToSealed([PIN, 'b'.repeat(40)]);
+    expect(uiState.chatSelectedModelId).toBe(pinned);
+  });
+
+  it('a refused prompt and its files go out again on the model picked instead, through the privacy checks', async () => {
+    let answer: unknown = blocked;
+    const { api, uiState, bridge, chatAiSendStream } = setup({ send: async () => answer });
+    const file = { attachmentId: 'file-1', name: 'notes.txt', mimeType: 'text/plain', size: 5, kind: 'text', status: 'ready', text: 'notes' };
+    bridge.chatPrepareAttachments = (async () => ({ ok: true, data: [file] })) as never;
+    privacyResource.setData(privacy('private'));
+    await api.openConversation('conv-1');
+    api.sendMessage('hello', [{ id: 'raw-1', name: 'notes.txt', mimeType: 'text/plain', size: 5, base64: 'bm90ZXM=' }] as never);
+    await tick(20);
+    expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block });
+
+    // Browse, then a pick: nothing goes out by itself, and Try again is still on screen.
+    api.selectChatModel('model-a');
+    await tick();
+    expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+    expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block, modelChanged: true });
+
+    // The checks still hold it back: the chat went out in Private before, and Private is off now.
+    uiState.chatPrivacyByConversation = { 'conv-1': 'private' };
+    privacyResource.setData(privacy('sealed'));
+    api.retryAfterPayment();
+    await tick();
+    expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+    expect(uiState.chatError).toMatch(/sent in Private/);
+    expect(uiState.chatTeeNotice).not.toBeNull();
+
+    answer = { ok: true };
+    privacyResource.setData(privacy('private'));
+    api.retryAfterPayment();
+    await tick(20);
+    expect(chatAiSendStream).toHaveBeenCalledTimes(2);
+    expect(chatAiSendStream.mock.calls[1]?.slice(0, 4)).toEqual(['conv-1', 'hello', 'model-a', [file]]);
+    expect(chatAiSendStream.mock.calls[1]?.[5]).toMatchObject({ requirePrivacy: 'private' });
+    expect(uiState.chatTeeNotice).toBeNull();
+    api.retryAfterPayment();
+    await tick();
+    expect(chatAiSendStream).toHaveBeenCalledTimes(2);
+  });
+
+  it('a refused prompt kept for another model belongs to its chat, and a new message or Dismiss ends it', async () => {
+    for (const end of ['message', 'dismiss'] as const) {
+      let answer: unknown = blocked;
+      const { api, uiState, chatAiSendStream } = setup({ send: async () => answer, conversations: [conv('conv-1', 'model-b'), conv('conv-2', 'model-b')] });
+      privacyResource.setData(privacy('private'));
+      await api.openConversation('conv-1');
+      api.sendMessage('hello');
+      await tick(20);
+      api.selectChatModel('model-a');
+      await api.openConversation('conv-2');
+      expect(uiState.chatTeeNotice).toBeNull();
+      api.retryAfterPayment();
+      await tick();
+      expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+
+      await api.openConversation('conv-1');
+      expect(uiState.chatTeeNotice).not.toBeNull();
+      answer = { ok: true };
+      if (end === 'message') api.sendMessage('something else');
+      else api.dismissFundsNotice();
+      await tick(20);
+      expect(uiState.chatTeeNotice).toBeNull();
+      const sends = chatAiSendStream.mock.calls.length;
+      api.retryAfterPayment();
+      await tick();
+      expect(chatAiSendStream).toHaveBeenCalledTimes(sends);
+    }
+  });
+
+  it('a prompt refused in a chat Private had moved can still go out once Sealed gives the chat its model back', async () => {
+    let answer: unknown = blocked;
+    let listed: unknown[] = [open];
+    const { api, uiState, chatAiSendStream } = setup({ send: async () => answer, models: [model('closed-model', 'text', false), open], conversations: [conv('conv-a', 'closed-model')], listModels: async () => ({ ok: true, data: listed }) });
+    privacyResource.setData(privacy('private'));
+    await api.openConversation('conv-a');
+    await api.privacySwitchLanded('private');
+    api.sendMessage('hello');
+    await tick(20);
+    expect(uiState.chatTeeNotice).not.toBeNull();
+
+    answer = { ok: true };
+    listed = [closed, open];
+    privacyResource.setData(privacy('sealed'));
+    await api.privacySwitchLanded('sealed');
+    expect(uiState.chatSelectedModelId).toBe('closed-model');
+    expect(uiState.chatTeeNotice).not.toBeNull();
+    api.retryAfterPayment();
+    await tick(20);
+    expect(chatAiSendStream.mock.calls[1]?.slice(0, 3)).toEqual(['conv-a', 'hello', 'closed-model']);
+  });
 });
 
 describe('a new chat from Home', () => {

@@ -27,6 +27,8 @@ export type ChatModel = {
   outputLimitUnannounced?: boolean;
   /** Sellers offering it, as the gateway lists them (before routing policy). */
   sellers: number;
+  /** Those sellers (lowercase, no 0x): whether one a chat is pinned to still counts under the TEE level in effect. Absent when there are none. */
+  sellerIds?: string[];
   /** Some seller serves it for $0 to everyone (not only to stakers). */
   free: boolean;
   /** Cheapest price per image for an image model; null otherwise. */

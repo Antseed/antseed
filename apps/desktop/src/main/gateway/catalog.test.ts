@@ -166,3 +166,16 @@ test('an Auto chat speaks its preferred seller\'s protocol, not the majority\'s'
   assert.equal(entryListsSeller(entry, `0x${'C'.repeat(40)}`), true);
   assert.equal(entryListsSeller(entry, 'd'.repeat(40)), false);
 });
+
+test('a model names the sellers that count under the TEE level, so a pin to another one is known not to', () => {
+  const [sealedSeller, privateSeller, openSeller] = ['a'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)];
+  const attested = { advertisedVerifierIds: ['antseed-verifier'] };
+  const entry = { id: 'example-model', peers: [
+    { peerId: `0x${sealedSeller.toUpperCase()}`, teeTier: 'sealed', ...attested },
+    { peerId: privateSeller, teeTier: 'private', ...attested },
+    { peerId: openSeller },
+  ] };
+  assert.deepEqual(toChatModel(entry).sellerIds, [sealedSeller, privateSeller, openSeller]);
+  assert.deepEqual(toChatModel(entry, { teeLevel: 'sealed' }).sellerIds, [sealedSeller, privateSeller]);
+  assert.deepEqual(toChatModel(entry, { teeLevel: 'private' }).sellerIds, [privateSeller]);
+});

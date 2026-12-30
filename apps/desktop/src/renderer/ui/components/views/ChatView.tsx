@@ -50,7 +50,7 @@ import styles from './ChatView.module.scss';
 import bubbleStyles from '../chat/ChatBubble.module.scss';
 import { modelsForPrivacy, useCatalogStale, usePrivacyMode } from '../../hooks/usePrivacyMode';
 import { privacyCovers, privacyOfReply } from '../../../../shared/privacy-mode.js';
-import { sealedWouldAnswer, teeGapFromBlock, teeGapText, type TeeGap } from '../../../modules/chat/tee-guidance';
+import { sealedWouldAnswer, teeGapFromBlock, teeNoticeText, type TeeGap } from '../../../modules/chat/tee-guidance';
 import { browseLabel, SWITCH_TO_SEALED, switchToSealed, TeeGuidance } from '../chat/TeeGuidance';
 
 const MAX_INPUT_HEIGHT = 220;
@@ -1210,8 +1210,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
             {teeNotice && (
               <ChatNote
                 actions={[
-                  // Refused before anything was sent. Once the mode has changed, the same message can go out.
-                  ...(privacyCovers(privacyMode, teeNotice.block.teeLevel)
+                  // Once the mode or the chat's model has changed, the same message can go out.
+                  ...(privacyCovers(privacyMode, teeNotice.block.teeLevel) && !teeNotice.modelChanged
                     ? [
                         ...(sealedWouldAnswer(teeGapFromBlock(teeNotice.block)) && sealedSwitch
                           ? [{ label: SWITCH_TO_SEALED, primary: true, onClick: sealedSwitch }]
@@ -1223,11 +1223,11 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                   { label: 'Dismiss', onClick: () => actions.dismissFundsNotice() },
                 ]}
               >
-                {`Not sent. ${teeGapText(teeGapFromBlock(teeNotice.block), teeNotice.model)}`}
+                {teeNoticeText(teeNotice.block, teeNotice.model)}
               </ChatNote>
             )}
             {/* Said before Send, too: the model picked can't answer in the mode that is on. */}
-            {teeGap && !teeNotice && !snap.chatSending && (
+            {teeGap && (!teeNotice || teeNotice.modelChanged) && !snap.chatSending && (
               <TeeGuidance
                 gap={teeGap}
                 model={pickerModelLabel}

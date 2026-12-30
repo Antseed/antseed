@@ -36,9 +36,16 @@ export function sealedWouldAnswer(gap: TeeGap): boolean {
   return gap.level === 'private' && gap.available === 'sealed';
 }
 
-export function teeGapText(gap: TeeGap, model: string): string {
+/** `sent`: part of the request may have gone out before the gap stopped it. */
+export function teeGapText(gap: TeeGap, model: string, sent = false): string {
   const name = PRIVACY_NAMES[gap.level];
-  if (!sealedWouldAnswer(gap)) return `No seller offers ${model} with ${name} right now, so nothing is sent. Pick another model or mode.`;
+  if (!sealedWouldAnswer(gap)) return `No seller offers ${model} with ${name} right now, so nothing ${sent ? 'more ' : ''}is sent. Pick another model or mode.`;
   const hosts = gap.upstreams.length > 0 ? gap.upstreams.join(' or ') : 'an approved provider';
   return `No seller offers ${model} with ${name} right now. Its verified ${PRIVACY_NAMES.sealed} sellers send prompts to ${hosts}, which receives them in plain text.`;
+}
+
+/** What became of a request its TEE level stopped, and why. */
+export function teeNoticeText(block: TeePolicyBlock, model: string): string {
+  const sent = block.promptSent === true;
+  return `${sent ? 'Stopped partway. Your message may already have been sent in an earlier step.' : 'Not sent.'} ${teeGapText(teeGapFromBlock(block), model, sent)}`;
 }

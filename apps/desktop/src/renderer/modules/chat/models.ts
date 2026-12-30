@@ -37,6 +37,20 @@ export function findChatModel(models: ChatModel[], modelId: string | null | unde
 }
 
 /**
+ * What a chat on `modelId` can go back to among `models`: the same selection, the
+ * model without its pin when the pinned seller isn't one of those listed for it,
+ * or null when the model isn't listed.
+ */
+export function listedSelection(models: ChatModel[], modelId: string): string | null {
+  const listed = findChatModel(models, modelId);
+  if (!listed) return null;
+  const { peerId } = splitPinnedModel(modelId);
+  // A router's own id reads like a pin.
+  if (!peerId || listed.id === modelId || listed.sellerIds?.includes(normalizeSellerId(peerId))) return modelId;
+  return listed.id;
+}
+
+/**
  * Whether the list was read under another privacy mode than the one on screen: its prices, and which
  * models are free, may come from sellers this mode leaves out.
  */
