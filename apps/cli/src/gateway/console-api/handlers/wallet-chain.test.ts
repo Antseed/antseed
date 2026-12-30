@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { test } from 'node:test'
 import { AbiCoder, Interface, ZeroAddress, type AbstractProvider } from 'ethers'
 import type { AntsChainConfig } from '@antseed/ants'
+import { resetSharedChainProviders } from '../../../proxy/chain-rpc.js'
 import { ChannelStateReader } from '../../channel-states.js'
-import { markFinal, readChannelStates } from './wallet-chain.js'
+import { pendingSpend } from '../../key-wallet.js'
+import { createRewardsReader, markFinal, readChannelStates } from './wallet-chain.js'
 import { balanceBeside } from './wallet-mapping.js'
 
 const CANONICAL = `0x${'c1'.repeat(20)}`
@@ -312,4 +316,103 @@ test('retired rows skip seller contract lookups and channels opened after the fi
   assert.ok(latestReads.includes(recentClosedId))
   assert.deepEqual([second.states.get(recentOpenId)?.status, second.states.get(recentOpenId)?.final], [1, undefined])
   assert.deepEqual([second.states.get(recentClosedId)?.status, second.states.get(recentClosedId)?.final], [1, undefined])
+})
+
+/** Channel 1, signed for in full, on a chain with a finalized block. `on` is what each contract has of it, then in the finalized block. */
+function facadeChain(state: { current: string; behindFacade: string; time: number; on: Record<string, number>; finalized?: Record<string, number>; finalizedTime?: number }) {
+  const provider = {
+    getCode: async () => '0x01',
+    call: async ({ data, blockTag }: { data: string; blockTag?: string }) => {
+      if (data === PROBE.encodeFunctionData('registry')) return PROBE.encodeFunctionResult('registry', [PLAIN_SELLER])
+      if (data === PROBE.encodeFunctionData('channels')) return PROBE.encodeFunctionResult('channels', [state.current])
+      const calls = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]] as Array<{ target: string; callData: string }>
+      const then = blockTag === 'finalized'
+      return MULTICALL.encodeFunctionResult('aggregate3', [calls.map(({ target, callData }) => {
+        if (callData === TIME.encodeFunctionData('getCurrentBlockTimestamp')) return [true, TIME.encodeFunctionResult('getCurrentBlockTimestamp', [then ? state.finalizedTime ?? 0 : state.time])]
+        if (callData === PROBE.encodeFunctionData('channelsAddress')) return [true, PROBE.encodeFunctionResult('channelsAddress', [state.behindFacade])]
+        const status = (then ? state.finalized ?? {} : state.on)[target.toLowerCase()] ?? 0
+        return [true, CHANNELS.encodeFunctionResult('channels', [CANONICAL, FACADE, status ? 5_000_000n : 0n, 0n, id(0), 0n, 0n, 0n, status])]
+      })])
+    },
+  } as unknown as AbstractProvider
+  const reader = new ChannelStateReader(async (chain, ids, sellers, onRead) => markFinal(chain, await readChannelStates(chain, ids, sellers, provider, onRead), provider))
+  const body = { channels: [{ channelId: id(1), seller: FACADE, status: 'active', cumulativeSigned: '3000000', deadline: 1_000 }] }
+  return async () => {
+    reader.expire()
+    const { states, confirmed } = await reader.read(body, async () => ({ ...CHAIN, depositsContractAddress: `0x${'d4'.repeat(20)}` }))
+    const found = states.get(id(1))
+    return { status: found?.status, contract: found?.contract && found.contract.toLowerCase(), confirmed, pending: pendingSpend(body, states) }
+  }
+}
+
+test('what is signed on a seller\'s own contract stops counting once no reserve for it can land in the deposits', async () => {
+  const state = { current: CANONICAL, behindFacade: UNDERLYING, time: 1_000, on: { [UNDERLYING]: 2 } }
+  const read = facadeChain(state)
+  // Its deadline has not passed in the block read: the reserve can still land.
+  assert.deepEqual(await read(), { status: 2, contract: null, confirmed: true, pending: 3_000_000n })
+  state.time = 1_001
+  assert.deepEqual(await read(), { status: 2, contract: null, confirmed: true, pending: 0n })
+})
+
+test('a channel is no longer offered on a contract the deposits left, though its seller\'s contract still names that one', async () => {
+  const next = `0x${'c5'.repeat(20)}`
+  const state = { current: CANONICAL, behindFacade: CANONICAL, time: 900, on: { [CANONICAL]: 1 } }
+  const read = facadeChain(state)
+  assert.deepEqual(await read(), { status: 1, contract: CANONICAL, confirmed: true, pending: 3_000_000n })
+  state.current = next
+  assert.deepEqual(await read(), { status: 1, contract: null, confirmed: true, pending: 3_000_000n })
+})
+
+test('a dropped reserve is given up for what the seller\'s own contract has once a finalized block has no record of it either', async () => {
+  const state = { current: CANONICAL, behindFacade: UNDERLYING, time: 1_100, on: { [CANONICAL]: 1 } as Record<string, number>, finalized: { [CANONICAL]: 1 } as Record<string, number>, finalizedTime: 990 }
+  const read = facadeChain(state)
+  await read()
+  state.on = { [UNDERLYING]: 1 }
+  const kept = { status: 1, contract: CANONICAL, confirmed: false, pending: 3_000_000n }
+  // The latest read came from a node that lags; then the finalized block does not have it, but is no later than the deadline.
+  assert.deepEqual(await read(), kept)
+  state.finalized = {}
+  assert.deepEqual(await read(), kept)
+  state.finalizedTime = 1_050
+  assert.deepEqual(await read(), { status: 1, contract: null, confirmed: true, pending: 0n })
+  // The seller's own contract can still end it.
+  state.on = { [UNDERLYING]: 2 }
+  assert.equal((await read()).status, 2)
+})
+
+test('a seller\'s contract that uses up the gas of a lookup hides only its own channel', async () => {
+  const answer = fakeProvider({ [UNDERLYING]: { [id(2)]: { deposit: 7n, status: 1 } } })
+  const provider = {
+    getCode: async () => '0x01',
+    call: async ({ to, data }: { to: string; data: string }) => {
+      if (!data.startsWith(MULTICALL.getFunction('aggregate3')!.selector)) return answer.call({ to, data })
+      const calls = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]] as Array<{ target: string; callData: string }>
+      if (calls.some(({ target, callData }) => target.toLowerCase() === BROKEN_FACADE && callData === PROBE.encodeFunctionData('channelsAddress'))) throw new Error('out of gas')
+      const results = await Promise.all(calls.map(({ target, callData }) => answer.call({ to: target, data: callData })))
+      return MULTICALL.encodeFunctionResult('aggregate3', [results.map((result) => [true, result])])
+    },
+  } as unknown as AbstractProvider
+  const states = await readChannelStates(CHAIN, [id(1), id(2), id(3)], new Map([[id(1), BROKEN_FACADE], [id(2), FACADE], [id(3), PLAIN_SELLER]]), provider)
+  assert.deepEqual([...states].map(([channelId, { status }]) => [channelId, status]).sort(), [[id(2), 1], [id(3), 0]])
+})
+
+test('a wallet\'s rewards do not wait for those on another chain, and share one context with others on their own', { timeout: 10_000 }, async (context) => {
+  const asked: number[] = []
+  const chains = await Promise.all([1, 2].map(async (evmChainId) => {
+    const server = createServer((_req, res) => {
+      asked.push(evmChainId)
+      // The first chain's RPC never answers; the second's refuses.
+      if (evmChainId === 2) res.writeHead(400).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    context.after(() => { server.close(); server.closeAllConnections() })
+    return { ...CHAIN, evmChainId, rpcUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, registryContractAddress: PLAIN_SELLER } as AntsChainConfig
+  }))
+  resetSharedChainProviders()
+  context.after(() => resetSharedChainProviders())
+  const read = createRewardsReader()
+  void read(chains[0]!, PLAIN_SELLER).catch(() => {})
+  while (!asked.includes(1)) await new Promise((resolve) => setTimeout(resolve, 5))
+  await assert.rejects(read(chains[1]!, PLAIN_SELLER))
+  assert.ok(asked.includes(2))
 })

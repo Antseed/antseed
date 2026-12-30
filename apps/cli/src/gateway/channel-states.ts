@@ -5,7 +5,7 @@
  * up on can stay open on chain with its reserve locked.
  */
 import type { AntsChainConfig } from '@antseed/ants'
-import { fourAtOnce, sellersInUse, toParts } from './console-api/handlers/wallet-chain.js'
+import { fourAtOnce, markFinal, readChannelStates, sellersInUse, toParts } from './console-api/handlers/wallet-chain.js'
 import { record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
@@ -14,7 +14,7 @@ const MAX_WAIT_MS = 3_000
 
 type States = Map<string, ChannelChainState>
 /** `onRead` may get some of the states early; `final` and `missingAt` can still be set on those. */
-type ReadStates = (chain: AntsChainConfig, ids: string[], sellers: ReadonlyMap<string, string>, onRead: (found: States) => void, buyer?: string | null) => Promise<States>
+export type ReadStates = (chain: AntsChainConfig, ids: string[], sellers: ReadonlyMap<string, string>, onRead: (found: States) => void, buyer?: string | null) => Promise<States>
 interface Row { channelId: string; seller: string; status: string; deadline: number }
 /** Channels read together. Their answers count from when the last one is in: a scan slower than the interval would never be complete otherwise. */
 interface Pass { round: number; partsLeft: number; endedAt?: number }
@@ -28,12 +28,14 @@ const lastState = (known: Known | undefined, row: Row): ChannelChainState | unde
 /** No reserve can land in a block past the deadline. */
 const isPast = (blockTime: number | undefined, { deadline }: Row): boolean => deadline > 0 && (blockTime ?? 0) > deadline
 
+const readFromChain: ReadStates = async (chain, ids, sellers, onRead, buyer) => markFinal(chain, await readChannelStates(chain, ids, sellers, undefined, onRead, buyer))
+
 export class ChannelStateReader {
   private readonly known = new Map<string, Known>()
   private readonly inFlight = new Map<string, Promise<void>>()
   private round = 0
 
-  constructor(private readonly readStates: ReadStates, private readonly now: () => number = Date.now) {}
+  constructor(private readonly readStates: ReadStates = readFromChain, private readonly now: () => number = Date.now) {}
 
   /** After a transaction: only a read that begins from now on counts, once one still running ends (the provider would share its calls). */
   expire(): void {

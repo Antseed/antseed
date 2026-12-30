@@ -24,7 +24,7 @@ import { ReceiptUnavailableError, verifyDeposit, type DepositChain, type Verifie
 import { buyerJson, defaultBuyerClient, optionalBuyerJson, withIdentity, type BuyerClient } from './network-buyer.js'
 import { antseedPayBaseUrl, buildCardLink, CARD_PROVIDERS, type CardProvider } from './wallet-card-link.js'
 import { chainInfo, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
-import { balanceInChain, createRewardsReader, gatewayChainProvider, markFinal, readChannelStates, REWARDS_TTL_MS } from './wallet-chain.js'
+import { balanceInChain, createRewardsReader, gatewayChainProvider, REWARDS_TTL_MS } from './wallet-chain.js'
 import { registerFreeTierRoutes } from './free-tier.js'
 import { registerOperatorRoutes } from './wallet-operator.js'
 import { registerStatementRoutes, type StatementRouteSeams } from './statements.js'
@@ -109,8 +109,7 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
   const walletAddress = overrides.walletAddress ?? (async (name: string) => (await resolveIdentityAddress(deps.dataDir, addressBook, name)).address)
   const resolveChain = overrides.resolveChain ?? (() => resolveAntsChain(deps.configPath))
   const readRewards = overrides.readRewards ?? sharedRewardsReader
-  const channelStates = new ChannelStateReader(overrides.readChannelStates
-    ?? (async (chain, ids, sellers, onRead, buyerAddress) => markFinal(chain, await readChannelStates(chain, ids, sellers, undefined, onRead, buyerAddress))), deps.now)
+  const channelStates = new ChannelStateReader(overrides.readChannelStates, deps.now)
   const payBaseUrl = overrides.payBaseUrl ?? (() => antseedPayBaseUrl())
   const signInOf = overrides.sessionSignIn ?? ((sessionId: string) => sessionSignIn(deps.store.database, sessionId))
   const memberWallets = overrides.memberWallets ?? ((memberId: string) => memberWalletCredentials(deps.store.database, memberId))
