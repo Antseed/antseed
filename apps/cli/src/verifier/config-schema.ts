@@ -52,7 +52,7 @@ export const VerifierAntseedReferenceRouteSchema = strictObject({
   peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id').optional(),
   /** Accept only answers a TEE attestation ties to this model on a trusted upstream (`tee-reference.ts`). */
   requireTee: z.boolean().optional(),
-  /** What the seller charges; without `peerId`, the most a seller may charge. */
+  /** What the seller charges; with `requireTee`, the most a seller may charge. */
   pricing: VerifierModelPricingSchema,
 }).refine(namesPeerUnlessAttested, PEER_REQUIRED)
 

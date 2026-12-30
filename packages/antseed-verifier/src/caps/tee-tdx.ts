@@ -560,7 +560,9 @@ export function makeTdxCap(
       const result: ClaimResult = { claim, ok: true, detail: `genuine Intel TDX quote (TCB ${p.status}); ${scope}; ${freshness}` }
       if (!build) {
         const notUpstream = opts?.sellerNode ? undefined : unattestedUpstreams(input.round?.sellerNode, p.origin)
-        return notUpstream ? { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` } : result
+        if (notUpstream) return { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` }
+        if (!opts?.sellerNode && binding && input.round?.sellerNode && p.origin) input.round.boundUpstream = p.origin
+        return result
       }
       const origins = recordSellerNode(input, 'dstack', build)
       return [result, { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') }]

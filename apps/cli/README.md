@@ -701,13 +701,13 @@ The cheapest seller that qualifies answers until it fails; the next question the
 another one on the same upstream. A seller that raises its price above `pricing` is asked
 no further question. The sellers the buyer has discovered are checked, so its
 own routing settings and price limits apply too. Set `peerId` next to `requireTee` to
-use only that seller; `pricing` is then what it charges.
+use only that seller; `pricing` is its limit too.
 
 With `requireTee`, question sets, token counts and replies of that model are taken only
 from answers covered by a passing seller-node attestation whose config sends the model,
-under its exact id (no `-latest`, date or other path) and without a fallback, to a trusted upstream: the model makers' APIs,
+under its exact id (no `-latest`, date or other path) and without a fallback, to a trusted upstream: the API of the model's own maker,
 Venice, or an upstream that runs the model in a TEE itself (Phala, RedPill), while the seller's
-attestation carries that upstream's own TEE quote too (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
+attestation carries that upstream's own TEE quote, made for the same check, too (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
 system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
 Its `baseUrl` and `pathRewrite` must lead to a known chat API path without a query, which the attestation then names.
 Otherwise the reference is refused, also when the buyer runs with verifier settings

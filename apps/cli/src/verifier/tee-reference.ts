@@ -1,18 +1,17 @@
 import { readFile, readdir, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { AttestationRound } from '@antseed/node'
+import { buildNetworkServiceOffers, type AttestationRound } from '@antseed/node'
 import {
   isAttestationNonce,
+  isFreshSellerNodeEvidence,
   parseAttestationRound,
   passedSellerNodeClaims,
   TEE_VERIFIER_ID,
   teeControlFileName,
-  teeScope,
   type AttestedSellerConfig,
   type TeeEvidence,
   type TeeSnapshot,
 } from '@antseed/node/tee-status'
-import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { isRequestedServiceMatch } from '../proxy/routing.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import type { VerifierModelPricingConfig } from './config-schema.js'
@@ -25,26 +24,27 @@ import { sleep, untilAborted } from './utils.js'
  */
 
 /**
- * The upstreams a reference may come from: the APIs of the audited models' makers, and Venice.
+ * The upstreams a reference may come from: the APIs of the audited models' makers, each only for its own models (some
+ * also host others'), by the maker in the model's audited id, and Venice for any.
  * Built in and not a setting, so every auditor's reference rests on one list.
  */
-export const TRUSTED_REFERENCE_UPSTREAMS: ReadonlySet<string> = new Set([
-  'https://api.anthropic.com',
-  'https://api.deepseek.com',
-  'https://api.moonshot.ai',
-  'https://api.openai.com',
-  'https://api.venice.ai',
-  'https://api.x.ai',
-  'https://api.xiaomimimo.com',
-  'https://api.z.ai',
-  'https://dashscope-intl.aliyuncs.com',
-  'https://generativelanguage.googleapis.com',
+export const TRUSTED_REFERENCE_UPSTREAMS: ReadonlyMap<string, string | 'any'> = new Map([
+  ['https://api.anthropic.com', 'anthropic'],
+  ['https://api.deepseek.com', 'deepseek'],
+  ['https://api.moonshot.ai', 'moonshotai'],
+  ['https://api.openai.com', 'openai'],
+  ['https://api.venice.ai', 'any'],
+  ['https://api.x.ai', 'x-ai'],
+  ['https://api.xiaomimimo.com', 'xiaomi'],
+  ['https://api.z.ai', 'z-ai'],
+  ['https://dashscope-intl.aliyuncs.com', 'qwen'],
+  ['https://generativelanguage.googleapis.com', 'google'],
 ])
 
 /**
  * Upstreams that run these audited models in a TEE themselves, by the model's audited id: they serve others outside
- * one, or may later. They count only while the seller's attestation also carries the upstream's own TEE quote. The
- * quote alone is not enough: a seller's own gateway has one too, whatever it sends the model to.
+ * one, or may later. They count only while the seller's attestation also carries the upstream's own TEE quote, made for
+ * that round. The quote alone is not enough: a seller's own gateway has one too, whatever it sends the model to.
  */
 export const TEE_REFERENCE_UPSTREAMS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['https://antseed.api.redpill.ai', new Set(['moonshotai/kimi-k3', 'moonshotai/kimi-k3.1-pro', 'z-ai/glm-5.3'])],
@@ -58,6 +58,8 @@ const NODE_EVIDENCE = 'seller-node-tee-genuine'
 const CONTROL_TIMEOUT_MS = 40_000
 /** The most the check before the first question may take, whoever still waits for it. */
 const PREFLIGHT_TIMEOUT_MS = 90_000
+const EVIDENCE_TRIES = 4
+const EVIDENCE_RETRY_MS = 250
 /** The buyer starts at most one check a second. */
 const CHECK_INTERVAL_MS = 1_100
 /** The most the saved rounds may take on disk; the oldest go first. */
@@ -104,6 +106,14 @@ export class TeeReferenceError extends Error {
   }
 }
 
+/** An answer came, and was paid, but its attestation is not proven: it does not count, and asking again would pay twice. */
+export class UnprovenAnswerError extends TeeReferenceError {
+  constructor(message: string) {
+    super(`an answer was received but its attestation is not proven: ${message}`)
+    this.name = 'UnprovenAnswerError'
+  }
+}
+
 export function isAttestedUpstream(value: unknown): value is AttestedUpstream {
   const { protocol, endpoint, model } = (value ?? {}) as Partial<Record<string, unknown>>
   return typeof protocol === 'string' && typeof endpoint === 'string' && typeof model === 'string'
@@ -143,7 +153,7 @@ export function judgeTeeReference(
   if (round.localOverrides.length > 0) return `local verifier settings weaken the check (${round.localOverrides.join(', ')}); unset them on the buyer`
   if (!evidence.sellerConfig) return 'its attestation returned no seller config'
   try {
-    return attestedUpstream(evidence.sellerConfig, wanted, teeScope(evidence) === 'end-to-end')
+    return attestedUpstream(evidence.sellerConfig, wanted, round.boundUpstream)
   } catch {
     return 'its attested config has a shape this version cannot read'
   }
@@ -170,18 +180,19 @@ const sameUpstream = (left: AttestedUpstream, right: AttestedUpstream): boolean 
   left.protocol === right.protocol && left.endpoint === right.endpoint && left.model === right.model
 
 /** Why the upstream at `origin` is no source of genuine answers of the model; null when it is one. */
-function untrustedUpstream(origin: string, upstreamModel: string, upstreamAttested: boolean): string | null {
-  if (TRUSTED_REFERENCE_UPSTREAMS.has(origin)) return null
+function untrustedUpstream(origin: string, upstreamModel: string, boundUpstream: string | undefined): string | null {
+  const maker = TRUSTED_REFERENCE_UPSTREAMS.get(origin)
+  if (maker) return maker === 'any' || upstreamModel.toLowerCase().startsWith(`${maker}/`) ? null : `which is trusted only for models of ${maker}`
   const models = TEE_REFERENCE_UPSTREAMS.get(origin)
   if (!models) return 'which is not a trusted reference upstream'
   if (!models.has(upstreamModel.toLowerCase())) return `which is not known to run ${upstreamModel} in a TEE`
-  return upstreamAttested ? null : 'whose own TEE its attestation does not prove'
+  return boundUpstream === origin ? null : 'whose own TEE its attestation does not prove for this round'
 }
 
 function attestedUpstream(
   config: AttestedSellerConfig,
   { service, upstreamModel, upstream }: TeeReferenceRequirement & { service: string },
-  upstreamAttested: boolean,
+  boundUpstream: string | undefined,
 ): AttestedUpstream | string {
   const { seller } = JSON.parse(config.configJson) as { seller?: { providers?: Record<string, AttestedProvider> } }
   let served: AttestedUpstream | null = null
@@ -189,6 +200,8 @@ function attestedUpstream(
   for (const provider of Object.values(seller?.providers ?? {})) {
     const services = Object.entries(provider.services ?? {})
     if (services.length === 0) return 'its attested config has a provider that lists no services'
+    // A seller hands its services to the provider as one comma-separated list, so such a name offers others than it says.
+    if (services.some(([name]) => name.includes(',') || name !== name.trim() || !name)) return 'its attested config has a service name that the seller may read as another'
     // The services the buyer proxy may choose for this name.
     const offered = services.filter(([name, settings]) => settings.enabled !== false && isRequestedServiceMatch(name, service))
     if (offered.length === 0) continue
@@ -197,7 +210,7 @@ function attestedUpstream(
       return `its attestation does not establish the API endpoint it sends ${service} to (an older TEE verifier, or a base URL or path rewrite that is not a known API path)`
     }
     const { origin } = new URL(endpoint)
-    const untrusted = untrustedUpstream(origin, upstreamModel, upstreamAttested)
+    const untrusted = untrustedUpstream(origin, upstreamModel, boundUpstream)
     if (untrusted) return `it sends ${service} to ${origin}, ${untrusted}`
     if (provider.fallbackUpstreams?.length) return `it may send ${service} to a fallback upstream`
     for (const [name, settings] of offered) {
@@ -269,10 +282,13 @@ export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof 
 export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn: typeof fetch): Promise<AttestedUpstream> {
   const signal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)
   let evidence = await readEvidence(route, fetchFn, signal)
-  // A buyer keeps no raw round until this first read of the seller, so its earlier pass is attested again.
-  if (!evidence?.sellerNodeVerified || !evidence.attestation) {
+  // A buyer keeps no raw round until this first read of the seller, so its earlier pass is attested again, as an expired one is.
+  if (!isFreshSellerNodeEvidence(evidence) || !evidence?.attestation) {
     await checkSeller(route, fetchFn, signal)
     evidence = await readEvidence(route, fetchFn, signal)
+    if (evidence?.sellerNodeVerified && !isFreshSellerNodeEvidence(evidence)) {
+      throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: its attestation has expired`, true)
+    }
   }
   return accept(route, gateOf(route), evidence)
 }
@@ -294,6 +310,23 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, nonce: stri
   }
   await accept(route, gate, evidence)
   return nonce
+}
+
+/**
+ * `assertAttestedAnswer` for an answer that was received, and so paid. Only the local look-up of its round is tried
+ * again, never the question.
+ */
+export async function assertPaidAnswer(route: TeeReferenceRoute, nonce: string | null, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await assertAttestedAnswer(route, nonce, fetchFn, signal)
+    } catch (error) {
+      if (!(error instanceof TeeReferenceError && error.retryable) || attempt === EVIDENCE_TRIES || signal?.aborted) {
+        throw new UnprovenAnswerError(error instanceof Error ? error.message : String(error))
+      }
+      await untilAborted(sleep(EVIDENCE_RETRY_MS * attempt), signal, 'the look-up was cancelled').catch(() => undefined)
+    }
+  }
 }
 
 /** Where the raw rounds of reference sellers are kept, one file per nonce. */
@@ -337,8 +370,10 @@ export async function pruneAttestations(directory: string, maxBytes = TEE_ATTEST
 }
 
 interface Choice {
-  /** The seller in use, or the search for one, shared by its callers. */
-  seller: Promise<TeeReferenceRoute> | null
+  /** The search that found the seller in use, or still looks for one, shared by its callers. */
+  search: Promise<TeeReferenceRoute> | null
+  /** The seller in use, once found. */
+  seller: TeeReferenceRoute | null
   /** Sellers that failed as this reference, the latest last: they are tried again only after the others. */
   failed: string[]
 }
@@ -346,38 +381,45 @@ const choices = new Map<string, Choice>()
 
 function choiceOf({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice }: TeeReferenceSearch): Choice {
   const key = JSON.stringify([baseUrl, service, upstreamModel, upstream ?? null, dataDir, maxPrice])
-  const choice = choices.get(key) ?? { seller: null, failed: [] }
+  const choice = choices.get(key) ?? { search: null, seller: null, failed: [] }
   choices.set(key, choice)
   return choice
 }
 
 /**
  * A seller that qualifies as this reference: which one does not matter, only the upstream it is attested to ask. One
- * seller answers until it fails (`dropTeeSeller`). `signal` ends only this caller's wait.
+ * seller answers until it fails (`dropTeeSeller`), or until `again` asks for a new search: sellers and prices change.
+ * `signal` ends only this caller's wait.
  */
-export async function findTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch, signal?: AbortSignal): Promise<TeeReferenceRoute> {
+export async function findTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch, signal?: AbortSignal, again = false): Promise<TeeReferenceRoute> {
   const choice = choiceOf(search)
-  if (!choice.seller) {
-    const seller = searchTeeSeller(search, choice.failed, fetchFn)
-    choice.seller = seller
-    seller.catch(() => { if (choice.seller === seller) choice.seller = null })
+  if (!choice.search || again) {
+    choice.seller = null
+    const started = searchTeeSeller(search, choice, fetchFn)
+    choice.search = started
+    started.then(
+      (seller) => { if (choice.search === started) choice.seller = seller },
+      () => { if (choice.search === started) choice.search = null },
+    )
   }
-  return untilAborted(choice.seller, signal, 'the search for an attested reference seller was cancelled')
+  return untilAborted(choice.search, signal, 'the search for an attested reference seller was cancelled')
 }
 
-/** The next question looks for another seller than this one, which could not answer. */
-export async function dropTeeSeller(search: TeeReferenceSearch, peerId: string): Promise<void> {
+/** The next question looks for another seller than `seller`, as `findTeeSeller` gave it, which could not answer. */
+export function dropTeeSeller(search: TeeReferenceSearch, seller: TeeReferenceRoute): void {
   const choice = choiceOf(search)
-  const seller = choice.seller
-  // Several questions may fail on one seller: only the first drops it, and none drops its successor.
-  if (!seller || (await seller.catch(() => null))?.peerId !== peerId || choice.seller !== seller) return
+  // Several questions may fail on one seller: only the first drops it, and none drops its successor or its own later choice.
+  if (choice.seller !== seller) return
+  choice.search = null
   choice.seller = null
-  choice.failed = [...choice.failed.filter((failed) => failed !== peerId), peerId]
+  choice.failed = [...choice.failed.filter((failed) => failed !== seller.peerId), seller.peerId]
 }
 
-async function searchTeeSeller(search: TeeReferenceSearch, failed: readonly string[], fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
+async function searchTeeSeller(search: TeeReferenceSearch, choice: Choice, fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
   const { maxPrice, ...wanted } = search
   const sellers = await teeSellers(search, fetchFn)
+  const failed = choice.failed.filter((peerId) => sellers.some((seller) => seller.peerId === peerId))
+  choice.failed = failed
   sellers.sort((left, right) => failed.indexOf(left.peerId) - failed.indexOf(right.peerId) || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
   const refused: string[] = []
   let retryable = sellers.length === 0
@@ -396,37 +438,25 @@ async function searchTeeSeller(search: TeeReferenceSearch, failed: readonly stri
     || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens`}`, retryable)
 }
 
-type ListedPrice = Partial<VerifierModelPricingConfig & { cachedInputUsdPerMillion: number }>
-
-interface ListedPeer {
-  peerId: string
-  capabilities?: string[]
-  providerPricing?: Record<string, { defaults?: ListedPrice; services?: Record<string, ListedPrice> }>
-  providerServiceApiProtocols?: Record<string, { services?: Record<string, unknown> }>
-}
-
 /** The sellers that say they run in a TEE and offer the service within the price; their attestation is still to be judged. */
 async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fetchFn: typeof fetch): Promise<Array<{ peerId: string; price: number }>> {
-  let peers: ListedPeer[]
+  let peers: Parameters<typeof buildNetworkServiceOffers>[0]
   try {
     const response = await fetchFn(`${new URL(baseUrl).origin}/_antseed/peers`, { signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS) })
     if (!response.ok) throw new Error(`it answered ${response.status}`)
-    peers = (await response.json() as { peers: ListedPeer[] }).peers
+    peers = (await response.json() as { peers: typeof peers }).peers
   } catch (error) {
     throw new TeeReferenceError(`the buyer proxy's sellers cannot be read: ${error instanceof Error ? error.message : String(error)}`, true)
   }
-  return peers.flatMap(({ peerId, capabilities, providerPricing = {}, providerServiceApiProtocols = {} }) => {
-    if (!parseVerifierCapabilities(capabilities).supported.includes(TEE_VERIFIER_ID)) return []
-    const prices = [...new Set([...Object.keys(providerPricing), ...Object.keys(providerServiceApiProtocols)])].flatMap((provider) => {
-      const { defaults, services = {} } = providerPricing[provider] ?? {}
-      const names = new Set([...Object.keys(services), ...Object.keys(providerServiceApiProtocols[provider]?.services ?? {})])
-      return [...names].filter((name) => isRequestedServiceMatch(name, service)).map((name) => ({ ...defaults, ...services[name] }))
-    })
+  const prices = new Map<string, number>()
+  for (const offer of buildNetworkServiceOffers(peers, { only: (_provider, name) => isRequestedServiceMatch(name, service) })) {
+    if (!offer.advertisedVerifierIds?.includes(TEE_VERIFIER_ID)) continue
+    const { inputUsdPerMillion: input = Infinity, outputUsdPerMillion: output = Infinity, cachedInputUsdPerMillion: cached = 0 } = offer
+    const fits = Math.max(input, cached) <= maxPrice.inputUsdPerMillion && output <= maxPrice.outputUsdPerMillion
     // Every offer must fit: the buyer proxy picks among them.
-    const fits = prices.length > 0 && prices.every(({ inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: cached = 0 }) =>
-      input !== undefined && output !== undefined && Math.max(input, cached) <= maxPrice.inputUsdPerMillion && output <= maxPrice.outputUsdPerMillion)
-    return fits ? [{ peerId, price: Math.max(...prices.map((price) => price.inputUsdPerMillion! + price.outputUsdPerMillion!)) }] : []
-  })
+    prices.set(offer.peerId, Math.max(prices.get(offer.peerId) ?? 0, fits ? input + output : Infinity))
+  }
+  return [...prices].filter(([, price]) => price < Infinity).map(([peerId, price]) => ({ peerId, price }))
 }
 
 async function control(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal | undefined, path: string, init: RequestInit = {}): Promise<Response> {

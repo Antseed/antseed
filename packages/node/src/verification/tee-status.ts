@@ -167,7 +167,8 @@ export function isAttestationNonce(value: unknown): value is string {
 export function parseAttestationRound(raw: unknown): AttestationRound | undefined {
   try {
     if (!isPlainObject(raw)) return undefined
-    const { nonce, channelBinding, evidence, localOverrides } = raw
+    const { nonce, channelBinding, evidence, boundUpstream, localOverrides } = raw
+    if (boundUpstream !== undefined && typeof boundUpstream !== 'string') return undefined
     if (!isAttestationNonce(nonce)) return undefined
     if (channelBinding !== undefined && (typeof channelBinding !== 'string' || !/^[0-9a-f]{64}$/i.test(channelBinding))) return undefined
     if (!Array.isArray(localOverrides) || !localOverrides.every((name): name is string => typeof name === 'string')) return undefined
@@ -175,7 +176,7 @@ export function parseAttestationRound(raw: unknown): AttestationRound | undefine
     const entries = Object.entries(evidence)
     if (!entries.every((entry): entry is [string, string] => typeof entry[1] === 'string')) return undefined
     if (entries.reduce((size, [id, bytes]) => size + id.length + bytes.length, 0) > MAX_ATTESTATION_EVIDENCE_LENGTH) return undefined
-    return { nonce, ...(channelBinding !== undefined ? { channelBinding } : {}), evidence: Object.fromEntries(entries), localOverrides: [...localOverrides] }
+    return { nonce, ...(channelBinding !== undefined ? { channelBinding } : {}), evidence: Object.fromEntries(entries), ...(boundUpstream !== undefined ? { boundUpstream } : {}), localOverrides: [...localOverrides] }
   } catch {
     return undefined
   }

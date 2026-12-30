@@ -946,7 +946,7 @@ test('an antseed entry in verifier.upstreams routes target requests to that pinn
 test('a question set is built on an attested seller, and every one of its answers names its attestation', async (context) => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-'))
   const value = config({ upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } } })
-  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 } }
+  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   const nonce = '9'.repeat(64)
   const buyer = await startTeeBuyer(context, attestedVerdict('upstream-test', nonce), (prompt) => successfulContent('upstream-test', prompt))
   const fetchFn: typeof fetch = async (url, init) => {
@@ -976,7 +976,7 @@ test('a bank takes no more questions, and a build does not go on, once its attes
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-moved-'))
   context.after(() => rm(directory, { recursive: true, force: true }))
   const value = config({ upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } } })
-  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 } }
+  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   const buyer = await startTeeBuyer(context, attestedVerdict('upstream-test', '1'.repeat(64)), (prompt) => successfulContent('upstream-test', prompt))
   let contrastsAsked = 0
   const logs: string[] = []
@@ -995,12 +995,12 @@ test('a bank takes no more questions, and a build does not go on, once its attes
   const settingsReference = await loadBankEnrollmentReference(join(directory, 'banks'), MODEL, '7')
   await assert.rejects(build('unfinished', { maxNewRequests: 5 }), /request budget exhausted for this run/)
 
-  buyer.restart(attestedVerdict('upstream-test', '2'.repeat(64), { provider: { baseUrl: 'https://api.z.ai' } }))
+  buyer.restart(attestedVerdict('upstream-test', '2'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api' } }))
   logs.length = 0
   // The first build after the restart is on the new upstream, not on the one attested before.
   const moved = await build('unfinished')
   assert.equal(logs.some((line) => /continu\w+ from (the|its) checkpoint/.test(line)), false, 'the answers of the other upstream are not used')
-  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:https://api.z.ai/v1/chat/completions:upstream-test`)
+  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:https://api.venice.ai/api/v1/chat/completions:upstream-test`)
 
   const [asked, contrasts] = [buyer.asked.length, contrastsAsked]
   await assert.rejects(build('more', { settingsReference }), /but this question bank was enrolled on https:\/\/api\.venice\.ai\/v1\/chat\/completions as upstream-test; it needs a new bank/)
@@ -1012,10 +1012,10 @@ test('a bank takes no more questions once its attested seller sends them to anot
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-endpoint-'))
   context.after(() => rm(directory, { recursive: true, force: true }))
   const value = config({ upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } } })
-  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 } }
+  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   // The verifier reports the origin as `baseUrl`, so only `endpoint` tells the two apart.
   const on = (digit: string, path: string) => attestedVerdict('upstream-test', digit.repeat(64), {
-    provider: { baseUrl: 'https://api.z.ai', endpoint: { protocol: 'openai-chat-completions', url: `https://api.z.ai${path}/chat/completions` } },
+    provider: { baseUrl: 'https://api.venice.ai', endpoint: { protocol: 'openai-chat-completions', url: `https://api.venice.ai${path}/chat/completions` } },
   })
   const buyer = await startTeeBuyer(context, on('1', '/api/paas/v4'), (prompt) => successfulContent('upstream-test', prompt))
   const build = (name: string, settingsReference?: KbfReferenceV1) => buildModelReference({
@@ -1031,7 +1031,7 @@ test('a bank takes no more questions once its attested seller sends them to anot
   const settings = await loadBankEnrollmentReference(join(directory, 'banks'), MODEL, '7')
   const asked = buyer.asked.length
   buyer.restart(on('2', '/api/coding/paas/v4'))
-  await assert.rejects(build('more', settings), /but this question bank was enrolled on https:\/\/api\.z\.ai\/api\/paas\/v4\/chat\/completions as upstream-test; it needs a new bank/)
+  await assert.rejects(build('more', settings), /but this question bank was enrolled on https:\/\/api\.venice\.ai\/api\/paas\/v4\/chat\/completions as upstream-test; it needs a new bank/)
   assert.equal(buyer.asked.length, asked, 'the seller got no question')
 })
 

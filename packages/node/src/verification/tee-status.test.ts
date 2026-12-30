@@ -219,12 +219,13 @@ describe('parseAttestationRound', () => {
     expect(parseAttestationRound({ ...round, extra: 1 })).toEqual(round);
     const { channelBinding: _, ...unbound } = round;
     expect(parseAttestationRound(unbound)).toEqual(unbound);
+    expect(parseAttestationRound({ ...round, boundUpstream: 'https://p.example' })).toEqual({ ...round, boundUpstream: 'https://p.example' });
   });
   it('is none when a field is missing, malformed or too large, so unreported overrides never read as no overrides', () => {
     for (const bad of [
       null, [], 'round', { ...round, nonce: '../x' }, { ...round, channelBinding: 'x' }, { ...round, evidence: ['YQ=='] },
       { ...round, evidence: { cap: 1 } }, { ...round, evidence: { cap: 'a'.repeat(MAX_ATTESTATION_EVIDENCE_LENGTH) } },
-      { ...round, localOverrides: undefined }, { ...round, localOverrides: [1] },
+      { ...round, localOverrides: undefined }, { ...round, localOverrides: [1] }, { ...round, boundUpstream: 1 },
     ]) expect(parseAttestationRound(bad)).toBeUndefined();
   });
 });

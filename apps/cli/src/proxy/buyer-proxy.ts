@@ -4935,6 +4935,7 @@ export class BuyerProxy {
     delete headers[EXCLUDE_VIDEO_MODELS_HEADER]
     const teeReferenceHeader = headers[ANTSEED_TEE_REFERENCE_HEADER]
     delete headers[ANTSEED_TEE_REFERENCE_HEADER]
+    delete headers[ANTSEED_TEE_ATTESTATION_HEADER]
     // `/v1/models` is answered locally from the discovered-peer cache: one
     // entry per model across the whole network, with the peers serving it.
     // Routed to a single pinned seller it would only cover that seller's

@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, ANTSEED_TEE_REFERENCE_HEADER } from '@antseed/node'
+import { ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, ANTSEED_TEE_REFERENCE_HEADER } from '@antseed/node'
 import { responseBodyInputUsage } from '@antseed/node/payments'
 import {
   KBF_DEFAULT_SELF_TEST_RUNS,
@@ -55,6 +55,8 @@ import {
 import {
   TeeReferenceError,
   assertAttestedAnswer,
+  assertPaidAnswer,
+  UnprovenAnswerError,
   attestReference,
   currentAttestedUpstream,
   isAttestedUpstream,
@@ -995,8 +997,9 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   if (!tee) return route
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const seller = await teeSellerOf(tee, options.fetchFn)
-      const upstream = await currentAttestedUpstream(seller, options.fetchFn).catch(async (error: unknown) => { throw await afterSellerFailure(tee, seller, error) })
+      // A build or an audit starts here: on the sellers and prices of now, not on an earlier choice of this process.
+      const seller = tee.peerId ? await teeSellerOf(tee, options.fetchFn) : await findTeeSeller(tee.search, options.fetchFn, undefined, true)
+      const upstream = await currentAttestedUpstream(seller, options.fetchFn).catch((error: unknown) => { throw afterSellerFailure(tee, seller, error) })
       return pinnedToAttested(pinned, upstream)
     } catch (error) {
       if (!isRetryableReferenceError(error) || attempt > options.retryCount) throw error
@@ -1024,9 +1027,9 @@ async function teeSellerOf({ search, peerId }: NonNullable<ReturnType<typeof tee
  * The error to go on with after `seller` failed with `error`. When any seller on the upstream may answer, a retry looks
  * for another one, unless the answer itself is at fault.
  */
-async function afterSellerFailure(attested: NonNullable<ReturnType<typeof teeRouteOf>>, seller: TeeReferenceRoute, error: unknown): Promise<unknown> {
+function afterSellerFailure(attested: NonNullable<ReturnType<typeof teeRouteOf>>, seller: TeeReferenceRoute, error: unknown): unknown {
   if (attested.peerId || !isSellerFailure(error)) return error
-  await dropTeeSeller(attested.search, seller.peerId)
+  dropTeeSeller(attested.search, seller)
   // This seller's refusal is final only for it.
   return error instanceof TeeReferenceError || (error instanceof ReferenceEndpointError && !isRetryableReferenceError(error))
     ? new TeeReferenceError(error.message, true)
@@ -1114,7 +1117,7 @@ export async function askReferenceInputTokens(input: {
   signal?: AbortSignal
 }): Promise<{ upstream: ReferenceUpstreamProvenanceV1; oneProvider: boolean; results: ReferenceInputTokensV1[] }> {
   const { endpoint, route, limiter, fetchFn, timeoutMs, retryBaseDelayMs } = referenceAskEnvironment(input, 'the pre-check')
-  const ask = async (content: string): Promise<ReferenceInputTokensV1> => {
+  const ask = async (content: string, paid: () => void): Promise<ReferenceInputTokensV1> => {
     const body = {
       messages: [{ role: 'user', content }],
       max_tokens: Math.max(input.maxTokens, route.minMaxTokens ?? 0),
@@ -1139,15 +1142,18 @@ export async function askReferenceInputTokens(input: {
     } catch (error) {
       // An answer without text still counted its input.
       if (error instanceof EmptyReferenceResponseError && error.exchange) return read(error.exchange)
+      if (error instanceof UnprovenAnswerError) paid()
       return { inputTokens: null, cachedInput: false, provider: null, failure: asError(error).message.slice(0, 300) }
     }
   }
   const results = await Promise.all(input.contents.map(async (content) => {
-    let result = await ask(content)
-    for (let retry = 1; retry < REFERENCE_INPUT_TOKENS_TRIES && result.inputTokens === null && !input.signal?.aborted; retry += 1) {
+    let isPaid = false
+    const paid = () => { isPaid = true }
+    let result = await ask(content, paid)
+    for (let retry = 1; retry < REFERENCE_INPUT_TOKENS_TRIES && result.inputTokens === null && !isPaid && !input.signal?.aborted; retry += 1) {
       await sleep(retryBaseDelayMs * 3 * retry)
       if (input.signal?.aborted) break
-      result = await ask(content)
+      result = await ask(content, paid)
     }
     return result
   }))
@@ -1290,7 +1296,7 @@ export async function askReferenceReplies(input: {
     ? { ...bankRoute, requestOverrides: {}, requestOmissions: [], assistantPrefill: undefined, minMaxTokens: undefined }
     : bankRoute
   const encoder = new TextEncoder()
-  const ask = async (content: string, given?: Record<string, unknown>) => {
+  const ask = async (content: string, given: Record<string, unknown> | undefined, paid: () => void) => {
     const body = given ?? { messages: [{ role: 'user', content }], max_tokens: Math.max(input.maxTokens, route.minMaxTokens ?? 0), stream: false }
     const read = (exchange: ReferenceRawExchange) => ({
       rateLimited: false,
@@ -1310,6 +1316,7 @@ export async function askReferenceReplies(input: {
       // On the plain route (FLIPS) an answer without usage is still an answer: its bytes are read, never its billing.
       // The cap and echo checks need the count, so for them it is a failed request, asked again.
       if (input.plainRoute && error instanceof ReferenceUsageMissingError) return read(error.exchange)
+      if (error instanceof UnprovenAnswerError) paid()
       const asked = encoder.encode(JSON.stringify(applyReferenceRouteToBody(route, body)))
       return {
         rateLimited: error instanceof ReferenceEndpointError && error.status === 429,
@@ -1321,13 +1328,15 @@ export async function askReferenceReplies(input: {
     ? input.bodies.map((body) => ({ content: '', body }))
     : input.contents.map((content) => ({ content }))
   const results = await Promise.all(asks.map(async ({ content, body }) => {
-    let result = await ask(content, body)
+    let isPaid = false
+    const paid = () => { isPaid = true }
+    let result = await ask(content, body, paid)
     let tries = 1
     let rateLimited = result.rateLimited ? 1 : 0
-    for (let retry = 1; retry < REFERENCE_INPUT_TOKENS_TRIES && result.response === null && !input.signal?.aborted; retry += 1) {
+    for (let retry = 1; retry < REFERENCE_INPUT_TOKENS_TRIES && result.response === null && !isPaid && !input.signal?.aborted; retry += 1) {
       await untilAborted(sleep(retryBaseDelayMs * 3 * retry), input.signal, 'aborted').catch(() => undefined)
       if (input.signal?.aborted) break
-      result = await ask(content, body)
+      result = await ask(content, body, paid)
       tries += 1
       if (result.rateLimited) rateLimited += 1
     }
@@ -2176,7 +2185,8 @@ function createReferenceQuery(input: {
     let attempt = 0
     for (;;) {
       attempt += 1
-      await reserve()
+      // An attested seller is found and checked first: a request that was never sent takes nothing from the budget.
+      if (!route.tee) await reserve()
       const purpose = referenceRequestPurpose(__antseedReferenceCacheDomain)
       let requestStartedAt = Date.now()
       try {
@@ -2189,9 +2199,11 @@ function createReferenceQuery(input: {
               ? Math.max(input.timeoutMs, CANDIDATE_GENERATION_TIMEOUT_MS)
               : input.timeoutMs,
             input.fetchFn,
+            undefined,
+            route.tee ? reserve : undefined,
           )
         })
-        const pricing = input.pricingForModel(model)
+        const pricing = response.charged ?? input.pricingForModel(model)
         const cachedResponse: ReferenceCachedSuccessV1 = {
           outcome: 'success',
           content: response.content,
@@ -2816,6 +2828,8 @@ interface ReferenceCompletion {
   provider: string | null
   /** `length` when the reply stopped at the token limit (Anthropic `max_tokens` is mapped to it). */
   finishReason?: string | null
+  /** What an attested seller charged: its configured price is only a limit. */
+  charged?: VerifierModelPricingConfig
   exchange: ReferenceRawExchange
 }
 
@@ -2826,6 +2840,8 @@ async function postChatCompletion(
   fetchFn: typeof fetch,
   /** Stops the request early, besides its own timeout. */
   signal?: AbortSignal,
+  /** Runs once nothing but the request itself is left to do: an attested seller is found and checked. */
+  beforeSend?: () => Promise<void>,
 ): Promise<ReferenceCompletion> {
   const anthropic = route.protocol === 'anthropic-messages'
   const baseUrl = route.baseUrl.replace(/\/+$/, '')
@@ -2848,6 +2864,7 @@ async function postChatCompletion(
       peerId = tee.peerId
       await inTime(attestReference(tee, fetchFn, limit))
     }
+    await beforeSend?.()
     let response: Response
     try {
       response = await fetchFn(url, {
@@ -2863,9 +2880,7 @@ async function postChatCompletion(
           ...(tee ? {
             [ANTSEED_REQUIRE_TEE_HEADER]: '1',
             [ANTSEED_TEE_REFERENCE_HEADER]: JSON.stringify({
-              upstreamModel: tee.upstreamModel, upstream: tee.upstream,
-              // A named seller's price is what it was agreed to charge, not a limit.
-              ...(attested && !attested.peerId ? { maxPrice: attested.search.maxPrice } : {}),
+              upstreamModel: tee.upstreamModel, upstream: tee.upstream, maxPrice: attested!.search.maxPrice,
             } satisfies TeeReferenceRequirement),
           } : {}),
         },
@@ -2890,15 +2905,18 @@ async function postChatCompletion(
     }
     // Also when the proxy refused to send the question on this round: the reason and the evidence are the round's.
     const nonce = response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)
-    const attestation = tee && (response.ok || nonce) ? await inTime(assertAttestedAnswer(tee, nonce, fetchFn, limit)) : undefined
+    const attestation = !tee ? undefined
+      : response.ok ? await assertPaidAnswer(tee, nonce, fetchFn, limit)
+      : nonce ? await inTime(assertAttestedAnswer(tee, nonce, fetchFn, limit)) : undefined
     if (!response.ok) {
-      const detail = responseBody.slice(0, 200)
+      const detail = `${responseBody.slice(0, 200)}${responseBody.includes('"model_not_found"', 200) ? ' … "model_not_found"' : ''}`
       throw new ReferenceEndpointError(
         response.status,
         parseRetryAfterMs(response.headers.get('retry-after')),
         route.type === 'antseed'
           ? `Antseed peer ${peerId} service ${route.model}: ${detail}`
           : detail,
+        response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() === 'buyer',
       )
     }
     const exchange: ReferenceRawExchange = {
@@ -2949,14 +2967,21 @@ async function postChatCompletion(
       reasoningTokens: parsed.reasoningTokens,
       provider: parsed.provider,
       finishReason: parsed.finishReason,
+      ...(tee ? { charged: chargedPrice(response.headers) } : {}),
       exchange,
     }
   } catch (error) {
     // A caller that stopped says nothing about the seller.
-    throw attested && tee && !signal?.aborted ? await afterSellerFailure(attested, tee, error) : error
+    throw attested && tee && !signal?.aborted ? afterSellerFailure(attested, tee, error) : error
   } finally {
     clearTimeout(timeout)
   }
+}
+
+/** The prices the buyer proxy names for its answer's seller. */
+function chargedPrice(headers: Headers): VerifierModelPricingConfig | undefined {
+  const [input, output] = ['input', 'output'].map((kind) => Number.parseFloat(headers.get(`x-antseed-${kind}-usd-per-million`) ?? ''))
+  return Number.isFinite(input) && Number.isFinite(output) ? { inputUsdPerMillion: input!, outputUsdPerMillion: output! } : undefined
 }
 
 function parseCompletion(anthropic: boolean, responseBody: string): {
@@ -3143,6 +3168,8 @@ export class ReferenceEndpointError extends Error {
     readonly status: number,
     readonly retryAfterMs: number | null,
     readonly detail: string,
+    /** The buyer proxy says that it failed itself, not the seller. */
+    readonly buyerFault = false,
   ) {
     super(`reference endpoint ${status}: ${detail}`)
   }
@@ -3497,8 +3524,9 @@ function nonNegativeInteger(value: unknown): number | null {
 
 /** Whether another seller of the same upstream may answer the question that failed with `error`. */
 function isSellerFailure(error: unknown): boolean {
-  if (error instanceof ReferenceEndpointError) return error.status !== 400
-  return !(error instanceof EmptyReferenceResponseError || error instanceof ReferenceUsageMissingError)
+  if (error instanceof ReferenceEndpointError) return !error.buyerFault && (error.status !== 400 || error.detail.includes('model_not_found'))
+  return !(error instanceof EmptyReferenceResponseError || error instanceof ReferenceUsageMissingError
+    || error instanceof UnprovenAnswerError || error instanceof ReferenceRequestBudgetError)
 }
 
 function isRetryableReferenceError(error: unknown): boolean {
@@ -3540,7 +3568,8 @@ function isRecoverableContrastError(error: unknown): boolean {
  * instead of quietly losing questions.
  */
 function isUnansweredBatchError(error: unknown): boolean {
-  return isRetryableReferenceError(error) && !isThrottleError(error)
+  // No seller qualifies now: a build stops and goes on later, as for a rate limit, instead of losing its questions.
+  return isRetryableReferenceError(error) && !isThrottleError(error) && !(error instanceof TeeReferenceError)
 }
 
 function isThrottleError(error: unknown): error is ReferenceEndpointError {

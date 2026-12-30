@@ -27,6 +27,8 @@ export interface AttestationRound {
   channelBinding?: string
   /** Capability id to base64 of the exact evidence bytes the seller returned. */
   evidence: Record<string, string>
+  /** The upstream origin whose own TEE quote passed and is bound to this round's nonce; absent when none is proven fresh. */
+  boundUpstream?: string
   /** Names of this buyer's own settings in force that accept more than the verifier's published rules. */
   localOverrides: string[]
 }

@@ -20,7 +20,7 @@ import {
   type TdMeasurements,
   type VerifyQuoteFn,
 } from './tee-tdx.js'
-import type { Capability } from '../capability.js'
+import type { Capability, VerifyRound } from '../capability.js'
 import type { ClaimResult } from '../antseed-node-types.js'
 import { claimId, computeReportData } from '../shared.js'
 import { noncePubkeySha256V1 } from '../report-data.js'
@@ -333,6 +333,20 @@ describe('seller-provider-tee-genuine for a verified seller node', () => {
     expect(await verifyFor(['https://other.example', 'https://p.example'], 'https://p.example')).toMatchObject({ ok: false })
     // An image whose prover doesn't report the origin may have followed a redirect elsewhere.
     expect(await verifyFor(['https://p.example'])).toMatchObject({ ok: false, detail: expect.stringMatching(/predates verifier 0\.1\.6/) })
+  })
+
+  it('names the upstream as bound to the round only for a quote that commits to its nonce', async () => {
+    const boundOf = async (origin: string, scheme?: string, reportNonce = NONCE) => {
+      const evidence = encodeTeeTdxEvidence(randomBytes(64), undefined, scheme ? { scheme, ingredients: { peerId: PEER } } : undefined, { origin })
+      const parsedQuote = await verifyTdxEvidence(evidence, async () => ({ status: 'UpToDate', td: td({ reportData: new Uint8Array(computeReportData(reportNonce, PEER)) }) }), 0)
+      const round: VerifyRound = { sellerNode: { upstreams: ['https://p.example'] } }
+      const out = await providerTeeCapability.verify({ nonce: NONCE, peerId: PEER, evidence, parsedQuote, round }) as ClaimResult
+      return [out.ok, round.boundUpstream]
+    }
+    expect(await boundOf('https://p.example', 'antseed-rd-v1')).toEqual([true, 'https://p.example'])
+    expect(await boundOf('https://p.example')).toEqual([true, undefined])
+    expect(await boundOf('https://p.example', 'antseed-rd-v1', randomBytes(32))).toEqual([false, undefined])
+    expect(await boundOf('https://q.example', 'antseed-rd-v1')).toEqual([false, undefined])
   })
 
   it('without a verified seller node, judges the quote alone', async () => {

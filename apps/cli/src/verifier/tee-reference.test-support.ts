@@ -26,6 +26,7 @@ export function attestedVerdict(model: string, nonce: string, change: {
   bodyInject?: string | null
   result?: Partial<VerifyResult>
   localOverrides?: string[]
+  boundUpstream?: string
 } = {}): VerifyResult {
   const baseUrl = String(change.provider?.['baseUrl'] ?? 'https://api.venice.ai')
   const bodyInject = change.bodyInject === undefined ? '{"venice_parameters":{"include_venice_system_prompt":false}}' : change.bodyInject
@@ -45,6 +46,7 @@ export function attestedVerdict(model: string, nonce: string, change: {
       nonce,
       channelBinding: CONNECTION,
       evidence: { 'seller-node-tee-genuine': Buffer.from('{"quote":"cXVvdGU=","appCompose":"{}"}').toString('base64'), 'seller-bound': 'c2lnbmF0dXJl' },
+      ...(change.boundUpstream ? { boundUpstream: change.boundUpstream } : {}),
       localOverrides: change.localOverrides ?? [],
     },
     ...change.result,
@@ -70,7 +72,7 @@ export interface TeeBuyer {
   /** The verdict from the next attestation on. */
   next(verdict: VerifyResult): void
   /** The seller charges this from now on. */
-  reprice(pricing: OtherSeller['pricing']): void
+  reprice(defaults: OtherSeller['pricing'] & { cachedInputUsdPerMillion?: number }, service?: OtherSeller['pricing']): void
   /** The seller restarts with this verdict: the buyer has a new connection to it, not attested yet. */
   restart(verdict: VerifyResult): void
 }
@@ -98,7 +100,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
       const body = JSON.parse(Buffer.from(request.body).toString('utf8')) as TeeBuyer['asked'][number]['body']
       asked.push({ peerId, headers: request.headers, body })
       const statusCode = others.find((other) => other.peerId === peerId)?.statusCode
-      if (statusCode) return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"overloaded"}}') }
+      if (statusCode) return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(statusCode === 400 ? '{"error":{"message":"unknown model","code":"model_not_found"}}' : '{"error":{"message":"overloaded"}}') }
       const reply = answer(body.messages.at(-1)!.content, body.max_tokens ?? 0)
       const { content, provider, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2, provider: undefined } : reply
       return {
@@ -143,7 +145,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
   return {
     port, dataDir, asked,
     next: (verdict) => { current = verdict },
-    reprice: (pricing) => { peer.providerPricing = { openai: { defaults: pricing } } },
+    reprice: (defaults, service) => { peer.providerPricing = { openai: { defaults, ...(service ? { services: { [TEE_SERVICE]: service } } : {}) } } },
     restart: (verdict) => {
       current = verdict
       connection = String(restarts += 1).padStart(64, 'd')

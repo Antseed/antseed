@@ -186,6 +186,7 @@ export async function runVerify(
     nonce: Buffer.from(nonce).toString('hex'),
     ...(channelBinding ? { channelBinding } : {}),
     evidence: Object.fromEntries(Object.entries(evidence).map(([id, bytes]) => [id, Buffer.from(bytes).toString('base64')])),
+    ...(round.boundUpstream ? { boundUpstream: round.boundUpstream } : {}),
     localOverrides: localOverrides(),
   }
   return { ok, claims, ...(sellerConfig ? { metadata: { sellerConfig } } : {}), attestation }
