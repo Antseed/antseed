@@ -189,7 +189,8 @@ export function writeEchoText(kind: 'short' | 'long', write: () => string = () =
 export interface EchoReferenceTextV1 {
   kind: 'short' | 'long'
   text: string
-  asks: Array<{ count: number | null; reasoning: number; provider: string | null; unusable: string | null }>
+  /** `attestation`: the nonce of the TEE attestation round that covered the reply, on an attested route. */
+  asks: Array<{ count: number | null; reasoning: number; provider: string | null; attestation?: string; unusable: string | null }>
   /** The text's count at the reference: every ask usable, from one provider, agreeing (exactly in `plain` mode); null otherwise. */
   count: number | null
   failure: string | null
@@ -213,7 +214,7 @@ export type EchoReferenceAsk = (texts: readonly string[], signal?: AbortSignal) 
   upstream: unknown
   /** The route serves one provider (a direct endpoint, a pinned peer or a provider pin); false when it may serve several. */
   oneProvider?: boolean
-  results: ReadonlyArray<{ requestBody: Uint8Array; response: { statusCode: number; body: Uint8Array } | null; provider: string | null; failure: string | null }>
+  results: ReadonlyArray<{ requestBody: Uint8Array; response: { statusCode: number; body: Uint8Array } | null; provider: string | null; attestation?: string; failure: string | null }>
 }>
 
 /** The reference's count of a text from its asks, in a mode (`EchoReferenceTextV1.count`). */
@@ -310,7 +311,7 @@ export async function prepareOutputEchoReference(input: {
     const inMode = (mode: EchoMode): EchoReferenceTextV1 => {
       const asks = asked.results.map((result, index) => {
         const reply = result.failure ? { count: null, reasoning: 0, unusable: result.failure } : readEchoReply(readings[index] ?? null, text, mode)
-        return { count: reply.count, reasoning: reply.reasoning, provider: result.provider, unusable: reply.unusable }
+        return { count: reply.count, reasoning: reply.reasoning, provider: result.provider, ...(result.attestation ? { attestation: result.attestation } : {}), unusable: reply.unusable }
       })
       const judged = referenceEchoCount(asks, mode, rule)
       return { kind, text, asks, count: judged.count, failure: judged.failure }
@@ -428,6 +429,8 @@ export interface OutputEchoV1 {
   referenceReasoning: number[]
   /** The one provider every reference reply came from, when the route names it. */
   referenceProvider: string | null
+  /** Nonces of the TEE attestation rounds that covered the reference's replies, on an attested route. */
+  referenceAttestations?: string[]
   rounds: EchoRoundV1[]
   /** The seller's fixed amount per reply: the median excess, and whether every reply is within the tolerance of it. */
   offset: { median: number | null; fixed: boolean }
@@ -725,6 +728,11 @@ function referenceView(reference: OutputEchoReferenceV1): OutputEchoV1['referenc
   }))
 }
 
+function referenceAttestations(reference: OutputEchoReferenceV1): Pick<OutputEchoV1, 'referenceAttestations'> {
+  const nonces = new Set(reference.rounds.flatMap((round) => [...round.short.asks, ...round.long.asks]).flatMap((ask) => ask.attestation ?? []))
+  return nonces.size > 0 ? { referenceAttestations: [...nonces] } : {}
+}
+
 /** The reason stored when the audit stopped before the check could decide. */
 export const ECHO_STOPPED_REASON = 'the audit stopped before the check decided'
 /** The reason stored when work for the fixed amount alone was stopped so that the questions keep their time. */
@@ -831,7 +839,7 @@ export async function runOutputEcho(input: SignedSellerRequestInput & {
   else if (spare?.aborted) judged = { ...judged, ...stoppedEcho(before, judged, mode, rule, ECHO_SET_ASIDE_REASON) }
   return {
     rule, mode, outcome: judged.outcome, flag: judged.flag, growth: judged.growth, fixedAmount: judged.fixedAmount, reason: judged.reason,
-    reference: view, referenceReasoning, referenceProvider: reference.provider, rounds, offset: judged.offset, precheckMatch: input.precheckMatch, crowd,
+    reference: view, referenceReasoning, referenceProvider: reference.provider, ...referenceAttestations(reference), rounds, offset: judged.offset, precheckMatch: input.precheckMatch, crowd,
   }
 }
 
@@ -1144,7 +1152,7 @@ export function createOutputEchoScreen<Settings>(input: {
         return {
           rule, mode: reference.mode!, outcome: 'inconclusive', flag: null, reason,
           growth: { outcome: 'inconclusive', reason }, fixedAmount: { outcome: 'inconclusive', reason },
-          reference: referenceView(reference), referenceReasoning: reference.rounds.map(roundReasoning), referenceProvider: reference.provider,
+          reference: referenceView(reference), referenceReasoning: reference.rounds.map(roundReasoning), referenceProvider: reference.provider, ...referenceAttestations(reference),
           rounds: [], offset: { median: null, fixed: false }, precheckMatch: options.precheckMatch, crowd: null,
         }
       }

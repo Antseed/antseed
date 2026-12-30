@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import type { VerifyResult } from '@antseed/node'
 import { TEE_REQUIRED_CLAIMS, type TeeEvidence } from '@antseed/node/tee-status'
@@ -8,10 +10,19 @@ import { setAuditedModelsForTesting } from './audited-models.js'
 import { referenceFixture } from './model-audit-fixtures.test-support.js'
 import { createReferenceRequestLimiter } from './model-reference.js'
 import { bankRouteOracle, type ReferenceOracle } from './reference-oracle.js'
-import { teeAttestationPath } from './tee-reference.js'
+import { ConcurrencyLimiter } from './audit-concurrency.js'
+import type { MethodEnv } from './audit-method.js'
+import { FLIPS_RULE, flipsFixedSetting } from './methods/flips/flips-score.js'
+import { drawFlipsPairs, prepareFlipsReference } from './methods/flips/flips.js'
+import { OUTPUT_CAP_CHECK } from './methods/output-cap/method.js'
+import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
+import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
+import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
+import { measureTokenizerReference } from './methods/tokens/tokenizer-precheck.js'
+import { pruneAttestations, teeAttestationPath, teeReferenceProblem } from './tee-reference.js'
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
-const MODEL = 'maker/glm-5.3'
+const MODEL = 'z-ai/glm-5.3'
 setAuditedModelsForTesting({ 'model-a': { upstreamModel: MODEL, contrastModels: [] } })
 
 const config: VerifierCLIConfig = {
@@ -68,7 +79,7 @@ const passing = TEE_REQUIRED_CLAIMS.map((claim) => ({ claim, ok: true }))
 for (const [name, change, reason] of [
   ['its upstream is not trusted', { provider: { baseUrl: 'https://upstream.example' } }, /sends reference-service to https:\/\/upstream\.example, which is not a trusted reference upstream/],
   ['a fallback upstream may answer', { provider: { fallbackUpstreams: [{ baseUrl: 'https://api.venice.ai' }] } }, /fallback upstream/],
-  ['it serves another model', { service: { upstreamModel: 'glm-5.3-flash' } }, /as glm-5\.3-flash, not maker\/glm-5\.3/],
+  ['it serves another model', { service: { upstreamModel: 'glm-5.3-flash' } }, /as glm-5\.3-flash, not z-ai\/glm-5\.3/],
   ['its config does not offer the service', { service: { enabled: false } }, /does not offer reference-service/],
   ['a provider names no services', { provider: { services: {} } }, /lists no services/],
   ['it swaps the model in each request', { bodyInject: '{"model":"glm-5.3-flash"}' }, /OPENAI_BODY_INJECT_JSON changes requests/],
@@ -111,4 +122,112 @@ test('a bank enrolled on the same seller without attestation is not asked as an 
   const limiter = createReferenceRequestLimiter(config)
   await assert.rejects(oracleOn(buyer).inputTokens(enrolledOn(`trusted:antseed:${TEE_PEER}:${TEE_SERVICE}`), ['x'], { maxTokens: 16, limiter }), /but this bank was enrolled on/)
   assert.equal(buyer.asked.length, 0)
+})
+
+/** What a seller's passing evidence that serves the reference as `upstreamModel` is refused for. */
+function problemOf(upstreamModel: string, audited: string, configJson?: string): string | null {
+  const { claims, metadata, attestation } = attestedVerdict(upstreamModel, nonce('8'))
+  const sellerConfig = { ...metadata!['sellerConfig'] as NonNullable<TeeEvidence['sellerConfig']>, ...(configJson === undefined ? {} : { configJson }) }
+  return teeReferenceProblem({
+    peerId: TEE_PEER, verifierId: 'antseed-verifier', fingerprint: '', checkedAt: 0, expiresAt: 0, sellerNodeVerified: true, claims, sellerConfig, attestation: attestation!,
+  }, { service: TEE_SERVICE, upstreamModel: audited })
+}
+
+test('only the audited model\'s exact id is the reference: no other path, alias or snapshot', () => {
+  for (const [attested, audited] of [
+    ['anyone/glm-5.3', 'z-ai/glm-5.3'],
+    ['accounts/mallory/models/glm-5.3', 'z-ai/glm-5.3'],
+    ['tunedModels/glm-5-3', 'z-ai/glm-5.3'],
+    ['glm-5.3-latest', 'z-ai/glm-5.3'],
+    ['glm-5.3-20250101', 'z-ai/glm-5.3'],
+    ['z-ai/anyone/glm-5.3', 'z-ai/glm-5.3'],
+    ['openai/glm-5.3', 'z-ai/glm-5.3'],
+    ['gpt-4o-2024-05-13', 'openai/gpt-4o'],
+    ['tunedModels/gemini-2-5-flash', 'google/gemini-2.5-flash'],
+    ['qwen3-max-2025-09-23', 'qwen/qwen3-max'],
+  ] as const) {
+    assert.equal(problemOf(attested, audited), `it serves ${TEE_SERVICE} as ${attested}, not ${audited}`)
+  }
+  for (const [attested, audited] of [
+    ['glm-5.3', 'z-ai/glm-5.3'], ['GLM-5.3', 'z-ai/glm-5.3'], ['z-ai/glm-5.3', 'z-ai/glm-5.3'], ['zai-org-glm-5-3', 'z-ai/glm-5.3'],
+    ['claude-opus-5-5', 'anthropic/claude-opus-5.5'], ['gpt-4o', 'openai/gpt-4o'], ['qwen3-max', 'qwen/qwen3-max'],
+  ] as const) {
+    assert.equal(problemOf(attested, audited), null, attested)
+  }
+})
+
+test('an attested config of an unexpected shape is a refusal, not an error', () => {
+  for (const configJson of [
+    'not json', 'null', '{"seller":{"providers":{"main":null}}}',
+    `{"seller":{"providers":{"main":{"services":{"${TEE_SERVICE}":null}}}}}`,
+    `{"seller":{"providers":{"main":{"plugin":7,"services":{"${TEE_SERVICE}":{}}}}}}`,
+  ]) {
+    assert.equal(problemOf('glm-5.3', MODEL, configJson), 'its attested config has a shape this version cannot read', configJson)
+  }
+})
+
+test('the stored token, echo, cap and randomness measurements name the attestation round of every reference answer', async (context) => {
+  const words = (text: string): number => text.trim().split(/\s+/).length
+  const [echoAsk] = outputEchoPrompt('\u0000').split('\u0000')
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('9')), (prompt, maxTokens) => {
+    const echoed = prompt.startsWith(echoAsk!)
+    const content = echoed ? prompt.slice(echoAsk!.length) : Array.from({ length: maxTokens }, () => 'one').join(' ')
+    return { content, prompt_tokens: words(prompt), completion_tokens: echoed ? Math.ceil(content.length / 3) : words(content) }
+  })
+  const reference = oracleOn(buyer)
+  const limiter = createReferenceRequestLimiter(config)
+
+  const tokens = await measureTokenizerReference({ ask: (contents, signal) => reference.inputTokens(bank, contents, { maxTokens: 16, signal, limiter }) })
+  assert.ok(tokens.rounds.length > 0)
+  for (const round of tokens.rounds) {
+    assert.equal(round.failure, null)
+    assert.ok(round.asks.length > 0 && round.asks.every((ask) => ask.attestations?.every((round) => round === nonce('9'))))
+  }
+
+  const env: MethodEnv = {
+    model: 'model-a', sellers: [], reference, limiters: { reference: limiter },
+    seller: { proxyBaseUrl: 'http://127.0.0.1:1', responseAuthReader: undefined as never, limiter: new ConcurrencyLimiter(1), requestTimeoutMs: 1_000 },
+    report: { reference: () => undefined, file: async () => undefined, warn: () => undefined, note: () => undefined },
+  }
+  const echo = await (await OUTPUT_ECHO_CHECK.forRun(undefined as never))(env)!.ready(bank) as OutputEchoReferenceV1
+  assert.ok(echo.applies, echo.reason)
+  assert.ok(echo.rounds.flatMap((round) => [...round.short.asks, ...round.long.asks]).every((ask) => ask.attestation === nonce('9')))
+
+  const cap = await (await OUTPUT_CAP_CHECK.forRun(undefined as never))(env)!.ready(bank) as OutputCapReferenceV1
+  assert.ok(cap.applies, cap.reason)
+  assert.deepEqual(cap.attestations, cap.requests.map(() => nonce('9')))
+  assert.ok(cap.measurement!.reference.asks.every((ask) => ask.attestations?.every((round) => round === nonce('9'))))
+
+  const flips = await prepareFlipsReference({
+    model: 'model-a', service: TEE_SERVICE, stage: 'first', thinking: flipsFixedSetting('model-a'),
+    pairs: drawFlipsPairs({ auditor: '0xA1', model: 'model-a', epoch: '32', seed: 'cd'.repeat(32), stage: 'first' }),
+    ask: async (bodies) => {
+      const asked = await reference.replies(bank, { bodies }, { limiter })
+      return { ...asked, oneProvider: asked.provenOneProvider }
+    },
+  })
+  const replies = flips.pairs.flatMap((pair) => pair.replies)
+  assert.equal(replies.length, FLIPS_RULE.pairsPerCheck * FLIPS_RULE.referenceRepliesPerPair)
+  assert.ok(replies.every((reply) => reply.attestation === nonce('9')))
+})
+
+test('a seller the buyer attested before the audit is attested again, so that its raw round can be kept', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  await buyer.reattest(attestedVerdict('glm-5.3', nonce('a')))
+  buyer.next(attestedVerdict('glm-5.3', nonce('b')))
+  assert.deepEqual((await countTokens(oracleOn(buyer))).map((result) => [result.inputTokens, result.attestation]), [[7, nonce('b')]])
+  assert.deepEqual(await readdir(dirname(teeAttestationPath(buyer.dataDir, nonce('b')))), [`${nonce('b')}.json`])
+})
+
+test('the saved rounds stay within their size, the oldest removed first', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-tee-rounds-'))
+  context.after(() => rm(directory, { recursive: true, force: true }))
+  for (const [name, writtenAt] of [['new', 30], ['old', 10], ['middle', 20]] as const) {
+    await writeFile(join(directory, `${name}.json`), 'x'.repeat(100))
+    await utimes(join(directory, `${name}.json`), writtenAt, writtenAt)
+  }
+  await pruneAttestations(directory, 300)
+  assert.equal((await readdir(directory)).length, 3)
+  await pruneAttestations(directory, 250)
+  assert.deepEqual((await readdir(directory)).sort(), ['middle.json', 'new.json'])
 })

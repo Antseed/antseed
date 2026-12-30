@@ -517,7 +517,7 @@ test('x-antseed-require-tee enforces TEE on direct loopback requests, strips the
   }
 })
 
-test('only a direct TEE-only answer names its attestation, and a seller cannot name one itself', async (t) => {
+test('only a direct TEE-only answer of a pinned seller names its attestation, and a seller cannot name one itself', async (t) => {
   const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
   const h = await startHarness(t, [tee], { verifier: { require: false } })
   const nonce = '1'.repeat(64)
@@ -536,8 +536,8 @@ test('only a direct TEE-only answer names its attestation, and a seller cannot n
     return response.headers.get(TEE_ATTESTATION_HEADER)
   }
   const pin = { 'x-antseed-pin-peer': tee.peerId }
-  assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1' }), nonce)
   assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...pin }), nonce)
+  assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1' }), null)
   assert.equal(await named(pin), null)
   assert.equal(await named({ ...withPolicy({ requireTee: true }), ...pin }), null, 'a gateway client is not told')
 })

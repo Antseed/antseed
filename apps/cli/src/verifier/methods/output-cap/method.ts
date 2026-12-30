@@ -64,7 +64,7 @@ export const OUTPUT_CAP_CHECK: RecordCheck<'outputCap'> = {
       const replied = await reference.replies(bank, { contents: [prompt], maxTokens: cap }, { signal, limiter: limiters.reference })
       const first = replied.results[0]
       if (!first?.response) throw new Error(first?.failure ?? 'no answer')
-      return { requestBody: first.requestBody, response: first.response, provider: first.provider, oneProvider: replied.oneProvider }
+      return { requestBody: first.requestBody, response: first.response, provider: first.provider, ...(first.attestation ? { attestation: first.attestation } : {}), oneProvider: replied.oneProvider }
     },
   }),
 }

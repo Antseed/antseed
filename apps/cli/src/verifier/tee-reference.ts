@@ -1,5 +1,5 @@
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile, readdir, rm, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { sameCanonicalModel } from '@antseed/node/model-identity'
 import {
   parseAttestationRound,
@@ -37,10 +37,14 @@ export const TRUSTED_REFERENCE_UPSTREAMS: ReadonlySet<string> = new Set([
 const VENICE = 'https://api.venice.ai'
 /** Upstream of a provider whose config names none, for the text plugins a TEE seller may run. */
 const DEFAULT_ORIGINS: Readonly<Record<string, string>> = { openai: 'https://api.openai.com', anthropic: 'https://api.anthropic.com' }
+/** Other names of a maker in front of its model ids, besides the audited id's own prefix. */
+const MAKER_NAMES: Readonly<Record<string, readonly string[]>> = { 'z-ai': ['zai', 'zai-org'] }
 const NODE_EVIDENCE = 'seller-node-tee-genuine'
 const CONTROL_TIMEOUT_MS = 40_000
 /** The buyer starts at most one check a second. */
 const CHECK_INTERVAL_MS = 1_100
+/** The most the saved rounds may take on disk; the oldest go first. */
+export const TEE_ATTESTATIONS_MAX_BYTES = 512 * 1024 * 1024
 
 export interface TeeReferenceRoute {
   /** The buyer proxy's API, `http://127.0.0.1:<port>/v1`. */
@@ -75,7 +79,22 @@ export function teeReferenceProblem(
   if (!round?.channelBinding || !round.evidence[NODE_EVIDENCE]) return 'the installed TEE verifier returned no raw attestation; update it'
   if (round.localOverrides.length > 0) return `local verifier settings weaken the check (${round.localOverrides.join(', ')}); unset them on the buyer`
   if (!evidence.sellerConfig) return 'its attestation returned no seller config'
-  return upstreamProblem(evidence.sellerConfig, wanted)
+  try {
+    return upstreamProblem(evidence.sellerConfig, wanted)
+  } catch {
+    return 'its attested config has a shape this version cannot read'
+  }
+}
+
+/**
+ * Whether the upstream is asked for exactly the audited model. A path, `latest` or a date may name another snapshot or
+ * a customer's own model, so only case, a version's `.` written as `-`, and the maker's own prefix may differ.
+ */
+function isExactModel(attested: string, audited: string): boolean {
+  const plain = (id: string): string => id.toLowerCase().replaceAll('.', '-')
+  const [, maker, model] = /^(?:([^/]+)\/)?(.+)$/.exec(plain(audited))!
+  const makers = maker ? [maker, ...(MAKER_NAMES[maker] ?? [])] : []
+  return [model, ...makers.flatMap((name) => [`${name}/${model}`, `${name}-${model}`])].includes(plain(attested))
 }
 
 interface AttestedProvider {
@@ -101,7 +120,7 @@ function upstreamProblem(config: AttestedSellerConfig, { service, upstreamModel 
     if (provider.fallbackUpstreams?.length) return `it may send ${service} to a fallback upstream`
     for (const [name, settings] of offered) {
       const model = settings.upstreamModel ?? name
-      if (!sameCanonicalModel(model, upstreamModel)) return `it serves ${service} as ${model}, not ${upstreamModel}`
+      if (!isExactModel(model, upstreamModel)) return `it serves ${service} as ${model}, not ${upstreamModel}`
     }
     const injected = bodyInjectProblem(config, origin)
     if (injected) return injected
@@ -147,7 +166,8 @@ export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof 
   const gate = gateOf(route)
   gate.ready ??= (async () => {
     let evidence = await readEvidence(route, fetchFn)
-    if (!evidence?.sellerNodeVerified) {
+    // A buyer keeps no raw round until this first read of the seller, so its earlier pass is attested again.
+    if (!evidence?.sellerNodeVerified || !evidence.attestation) {
       await checkSeller(route, fetchFn)
       evidence = await readEvidence(route, fetchFn)
     }
@@ -168,7 +188,10 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, nonce: stri
   }
   if (gate.accepted.has(nonce)) return nonce
   const evidence = await readEvidence(route, fetchFn, nonce)
-  if (evidence?.attestation?.nonce !== nonce) throw new TeeReferenceError('the attestation of a reference answer is no longer held by the buyer proxy', true)
+  if (evidence?.attestation?.nonce !== nonce) {
+    gate.ready = null
+    throw new TeeReferenceError('the attestation of a reference answer is no longer held by the buyer proxy', true)
+  }
   await accept(route, gate, evidence)
   return nonce
 }
@@ -181,13 +204,31 @@ export function teeAttestationPath(dataDir: string, nonce: string): string {
 async function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidence | undefined): Promise<void> {
   const nonce = parseAttestationRound(evidence?.attestation)?.nonce
   // Kept before it is judged: a refused round is evidence too.
-  if (nonce) await writeJsonAtomic(teeAttestationPath(route.dataDir, nonce), evidence)
+  if (nonce) {
+    const path = teeAttestationPath(route.dataDir, nonce)
+    await writeJsonAtomic(path, evidence)
+    await pruneAttestations(dirname(path))
+  }
   const problem = teeReferenceProblem(evidence, route)
   if (problem || !nonce) {
     gate.ready = null
     throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: ${problem}`, evidence?.unavailable === true || evidence?.checking === true)
   }
   gate.accepted.add(nonce)
+}
+
+/** Removes the oldest files of `directory` until the rest fit in `maxBytes`. Another audit may be doing the same. */
+export async function pruneAttestations(directory: string, maxBytes = TEE_ATTESTATIONS_MAX_BYTES): Promise<void> {
+  const files = (await Promise.all((await readdir(directory)).map(async (name) => {
+    const path = join(directory, name)
+    const found = await stat(path).catch(() => null)
+    return found?.isFile() ? [{ path, size: found.size, writtenAt: found.mtimeMs }] : []
+  }))).flat().sort((left, right) => right.writtenAt - left.writtenAt)
+  let kept = 0
+  for (const { path, size } of files) {
+    kept += size
+    if (kept > maxBytes) await rm(path, { force: true })
+  }
 }
 
 async function control(route: TeeReferenceRoute, fetchFn: typeof fetch, path: string, init: RequestInit = {}): Promise<Response> {

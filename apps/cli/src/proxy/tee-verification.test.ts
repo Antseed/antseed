@@ -402,17 +402,41 @@ test('a seller counts as proven TEE only once its own attestation passed, while 
   assert.equal(sealed.teeProvenScope(peer), 'end-to-end');
 });
 
-test('a read of one seller returns the raw round, by its nonce also after another identity was attested, and no other read does', async () => {
-  const service = new TeeVerification(strict);
+test('raw rounds are held only for a seller a local audit reads, and for a while after its last read', async () => {
+  let now = 1_000;
+  const service = new TeeVerification(strict, () => now);
   const round = (digit: string) => ({ nonce: digit.repeat(64), channelBinding: 'c'.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] });
-  await service.verify(peer, strict, async () => ({ ...pass, attestation: round('1') }));
-  await service.verify(peer, strict, async () => ({ ...pass, attestation: round('2') }), false, 'member');
+  const attested = (digit: string) => async () => ({ ...pass, attestation: round(digit) });
+  const read = (attestation?: string) => service.snapshot([peer], { peerId: peer.peerId, ...(attestation ? { attestation: attestation.repeat(64) } : {}) }).evidence[0]?.attestation;
+  const held = () => (service as unknown as { rounds: Map<string, unknown> }).rounds.size;
+
+  const outcome = await service.verify(peer, strict, attested('1'));
+  assert.equal(outcome.attestation?.nonce, round('1').nonce);
+  assert.equal('evidence' in outcome.attestation!, false, 'an ordinary buyer keeps no raw evidence');
+  assert.equal(held(), 0);
+  assert.equal(read(), undefined);
+  // That read is an audit's: the check it asks for next does not reuse the pass whose round is gone.
+  await service.verifyForDisplay(peer, attested('2'));
+  assert.deepEqual(read(), round('2'));
+  await service.verifyForDisplay(peer, async () => { throw new Error('its round is held, so the pass is reused'); });
   assert.ok(service.snapshot([peer]).evidence.every((entry) => !('attestation' in entry)));
   assert.ok(service.snapshot([peer], { includeSellerConfigForPeerId: peer.peerId }).evidence.every((entry) => !('attestation' in entry)));
-  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.attestation, round('2'));
-  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId, attestation: '1'.repeat(64) }).evidence[0]?.attestation, round('1'));
-  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId, attestation: '3'.repeat(64) }).evidence, []);
+
+  await service.verify(peer, strict, attested('3'), false, 'member');
+  assert.deepEqual(read(), round('3'));
+  assert.deepEqual(read('2'), round('2'), 'by its nonce also after another identity was attested');
+  assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId, attestation: '9'.repeat(64) }).evidence, []);
+
+  now += 30 * 60_000;
+  service.snapshot([peer]);
+  assert.equal(held(), 0, 'let go once no audit reads the seller');
+  read();
+  for (let index = 0; index < 40; index += 1) {
+    await service.verify(peer, strict, async () => ({ ...pass, attestation: { ...round('0'), nonce: String(index).padStart(64, '0') } }), true);
+  }
+  assert.equal(held(), 32);
   service.close();
+  assert.equal(held(), 0);
 });
 
 test('snapshot omits sellerConfig on bulk reads, returns it on per-peer/checked reads, and hides it on refresh or failure', async () => {

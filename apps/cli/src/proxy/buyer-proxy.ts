@@ -5515,12 +5515,6 @@ export class BuyerProxy {
     let serializedReq = request
     const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey } = context
-    // Only a local caller that asked for TEE itself is told which attestation covered its answer, never a gateway client.
-    const nameAttestation = (outcome: VerifyOutcome): void => {
-      if (gatewayRouted || requestPolicy?.requireTee !== true || res.headersSent) return
-      if (outcome.attestation) res.setHeader(TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
-      else res.removeHeader(TEE_ATTESTATION_HEADER)
-    }
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5828,7 +5822,6 @@ export class BuyerProxy {
             log(`${lastVerificationError} Trying the next model peer.`)
             continue
           }
-          nameAttestation(outcome)
         }
 
         // Why this seller serves the request, for the gateway's request log. A
@@ -6185,7 +6178,10 @@ export class BuyerProxy {
           + 'Pick a different peer, or run without --require-verifier.',
         )
       }
-      nameAttestation(outcome)
+      // Only a local caller that asked for TEE itself is told which attestation covered its answer, never a gateway client.
+      if (outcome.attestation && !gatewayRouted && requestPolicy?.requireTee === true && !res.headersSent) {
+        res.setHeader(TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
+      }
     }
 
     log(`Using pinned peer ${selectedPeer.peerId.slice(0, 12)}...`)

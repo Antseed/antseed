@@ -698,14 +698,15 @@ local buyer proxy. Set `requireTee` and what the seller charges:
 
 With `requireTee`, question sets, token counts and replies of that model are taken only
 from answers covered by a passing seller-node attestation whose config sends the model,
-under its own name and without a fallback, to a trusted upstream: the model makers' APIs or
+under its exact id (no `-latest`, date or other path) and without a fallback, to a trusted upstream: the model makers' APIs or
 Venice (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
 system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
 Otherwise the reference is refused, also when the buyer runs with verifier settings
 that accept more than the published rules (`ANTSEED_VERIFIER_NODE_BUILDS`,
 `ANTSEED_VERIFIER_CS_JWKS_URL`, or `ANTSEED_VERIFIER_REQUIRED_CAPS` without a default
 capability). Every raw attestation is kept in `verifier/tee-attestations/` in the data
-directory, which must be the running buyer's. Contrast models still come from `referenceEndpoint`.
+directory, which must be the running buyer's, up to 512 MB (the oldest go first), and the
+audit's records name the attestation of each reference answer. Contrast models still come from `referenceEndpoint`.
 
 `verifier.models.<model>` is optional and only accepts audited models. It can set
 `upstream`, `referenceProvider`, `contrastModels`, `excludedDomains`,
