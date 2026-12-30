@@ -50,7 +50,7 @@ export function registerVerifierRewardsCommand(verifierCmd: Command): void {
     .option('--claim', 'claim the pending rewards for the listed epochs')
     .option('--yes', 'claim without an interactive confirmation prompt')
     .option('--auditor <address>', 'show rewards for this auditor address instead of verifier.auditor (read-only)')
-    .option('--recipient <address>', 'show or claim rewards directly for this payout address (e.g. after an auditor registry swap)')
+    .option('--recipient <address>', 'show the rewards of this payout address, or claim them with its own key (--keystore)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .action(async (options: RewardsOptions, command: Command) => {
@@ -81,14 +81,13 @@ export async function showRewards(input: { suite: VerificationV2Suite; config: A
   const { suite, options } = input
   if (options.claim && options.auditor) throw new Error('--claim signs as your own auditor; drop --auditor')
   const fixedRecipient = options.recipient ? getAddress(options.recipient) : undefined
+  // A payout wallet signs its own claim, so with --recipient the signer need not be `verifier.auditor`.
   const signer = options.claim ? await resolveAuditorSigner({
-    config: input.config.verifier, dataDir: input.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}),
+    config: fixedRecipient ? { ...input.config.verifier, auditor: undefined } : input.config.verifier,
+    dataDir: input.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}),
   }) : null
-  const auditor = signer?.address ?? (
-    fixedRecipient && !options.auditor
-      ? null
-      : (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: options.auditor })).address
-  )
+  const auditor = fixedRecipient && !options.auditor ? null : signer?.address
+    ?? (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: options.auditor })).address
   const rows = await auditorRewards({
     suite, auditor: auditor ?? fixedRecipient!, epochs: input.epochs,
     ...(fixedRecipient ? { recipient: fixedRecipient } : {}),
@@ -103,7 +102,7 @@ export async function showRewards(input: { suite: VerificationV2Suite; config: A
   else if (fixedRecipient) console.log(`Recipient: ${fixedRecipient}`)
   console.log(`Verification rewards: ${getAddress(suite.addresses.verificationRewards)}`)
   if (options.claim) {
-    const due = rows.filter(isClaimableRewardRow)
+    const due = rows.filter((row) => isClaimableRewardRow(row) && row.recipient === signer!.address)
     if (due.length > 0 && !options.yes) await confirmClaim(due.length, formatUnits(due.reduce((sum, row) => sum + row.reward, 0n), ANTS_DECIMALS))
     for (const result of await claimAuditorRewards({ suite, signer: signer!.wallet, rows })) {
       console.log(result.status === 'sent' ? chalk.green(`${result.reason} (${result.transactionHash})`) : chalk.dim(result.reason))

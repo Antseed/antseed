@@ -510,12 +510,14 @@ Keep `antseed verifier watch` running (see [Keeping a verifier running](#keeping
 
 Auditors share the verification part of ANTS emissions by credits, in one pool per epoch that every verification method credits: one credit per model audit by default, at most once per payout address, model and epoch, or the amount the contract owner set for that model. An audit earns credit only when at least one seller in it has a staked pool. Billing audits earn credits into the same pool by the same rules, so `verifier rewards` shows and claims them together with the model audits' credits.
 
-By default an epoch can be claimed as soon as it ends, so epoch 40 from the start of epoch 41. Each epoch is claimed on its own:
+An epoch can be claimed as soon as it ends, so epoch 40 from the start of epoch 41. Each epoch is claimed on its own:
 
 ```bash
 antseed verifier rewards --epochs 40            # credits and pending ANTS
-antseed verifier rewards --epochs 40 --claim    # claim to your payout address
+antseed verifier rewards --epochs 40 --claim    # claim them
 ```
+
+Only your payout address can claim. If it is another wallet than your auditor key, claim with that wallet: add `--recipient <its address> --keystore <its keystore>`. It needs a little ETH on Base for gas.
 
 One payout address gets at most 20% of the budget per epoch, and the part above goes to the emissions reserve. See [Auditor rewards](/docs/model-verification#auditor-rewards).
 

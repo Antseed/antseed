@@ -508,11 +508,9 @@ describe('V2 client writes', () => {
     const rewardsWrites = recordWrites(rewards);
     await rewards.setAudit(signer, OTHER, false);
     await rewards.claimAuditorReward(signer, 3);
-    await rewards.claimAuditorRewardFor(signer, 4n, GATE);
     expect(rewardsWrites).toEqual([
       { name: 'setAudit', args: [OTHER, false] },
       { name: 'claimAuditorReward', args: [3n] },
-      { name: 'claimAuditorRewardFor', args: [4n, GATE] },
     ]);
     const kbfWrites = recordWrites(kbf);
     await kbf.setAuditorRegistry(signer, OTHER);

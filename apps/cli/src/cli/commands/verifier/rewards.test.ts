@@ -64,10 +64,13 @@ test('--keystore signs the claim and enforces verifier.auditor match', async (t)
   }
 })
 
-test('--recipient reads and claims credits for a prior payout address without consulting auditorRegistry', async () => {
-  const signer = Wallet.createRandom()
-  const oldPayout = getAddress('0x' + '7'.repeat(40))
-  const claimedFor: Array<{ epoch: bigint; recipient: string }> = []
+test('--recipient shows a payout address\'s rewards, and only its own key claims them', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-payout-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const payout = Wallet.createRandom()
+  const auditor = Wallet.createRandom()
+  await writeFile(join(directory, 'identity.key'), `${payout.privateKey.slice(2)}\n`, { mode: 0o600 })
+  const claims: Array<{ epoch: bigint; signer: string }> = []
   const suite = {
     addresses: { kbfAuditsV2: getAddress('0x' + '0a'.repeat(20)), verificationRewards: getAddress('0x' + '0b'.repeat(20)) },
     auditorRegistry: {
@@ -76,34 +79,43 @@ test('--recipient reads and claims credits for a prior payout address without co
     rewards: {
       firstEpoch: async () => 1n,
       isClaimable: async () => true,
-      recipientCredits: async (_epoch: bigint, recipient: string) => (recipient === oldPayout ? 5n : 0n),
+      recipientCredits: async (_epoch: bigint, recipient: string) => (recipient === payout.address ? 5n : 0n),
       epochTotalCredits: async () => 10n,
-      pendingAuditorReward: async (recipient: string) => (recipient === oldPayout ? { reward: 500n, overflowToReserve: 0n } : { reward: 0n, overflowToReserve: 0n }),
+      pendingAuditorReward: async (recipient: string) => (recipient === payout.address ? { reward: 500n, overflowToReserve: 0n } : { reward: 0n, overflowToReserve: 0n }),
       claimed: async () => false,
       simulate: async () => {},
-      claimAuditorRewardFor: async (_signer: unknown, epoch: bigint, recipient: string) => {
-        claimedFor.push({ epoch, recipient })
+      claimAuditorReward: async (signer: { getAddress(): Promise<string> }, epoch: bigint) => {
+        claims.push({ epoch, signer: await signer.getAddress() })
         return { hash: '0x' + 'ab'.repeat(32) }
       },
       errorName: () => null,
     },
   } as unknown as VerificationV2Suite
 
-  const rows = await auditorRewards({ suite, auditor: signer.address, epochs: [3n], recipient: oldPayout })
-  assert.deepEqual(rows.map((r) => [r.epoch, r.recipient, r.credits, r.reward]), [[3n, oldPayout, 5n, 500n]])
-  const outcomes = await claimAuditorRewards({ suite, signer, rows })
-  assert.deepEqual(outcomes.map((o) => o.status), ['sent'])
-  assert.deepEqual(claimedFor, [{ epoch: 3n, recipient: oldPayout }])
+  const rows = await auditorRewards({ suite, auditor: auditor.address, epochs: [3n], recipient: payout.address })
+  assert.deepEqual(rows.map((r) => [r.epoch, r.recipient, r.credits, r.reward]), [[3n, payout.address, 5n, 500n]])
+  const [refused] = await claimAuditorRewards({ suite, signer: auditor, rows })
+  assert.equal(refused!.status, 'refused')
+  assert.match(refused!.reason, new RegExp(`only that wallet can claim it: .*--recipient ${payout.address}`))
+  assert.deepEqual(claims, [])
 
-  // Read-only `showRewards --recipient` succeeds even when the configured keystore does not exist.
-  const config = { verifier: { keystore: '/nonexistent/missing-keystore.json' } } as unknown as AntseedConfig
   const { log } = console
   console.log = () => {}
   try {
-    await showRewards({ suite, config, dataDir: '/nonexistent', epochs: [3n], options: { epochs: '3', recipient: oldPayout } })
+    // Read-only, it needs no signer: the configured keystore does not exist.
+    await showRewards({
+      suite, config: { verifier: { keystore: '/nonexistent/missing-keystore.json' } } as unknown as AntseedConfig,
+      dataDir: '/nonexistent', epochs: [3n], options: { epochs: '3', recipient: payout.address },
+    })
+    // The payout wallet claims, though `verifier.auditor` is the auditor.
+    await showRewards({
+      suite, config: { verifier: { auditor: auditor.address } } as unknown as AntseedConfig,
+      dataDir: directory, epochs: [3n], options: { epochs: '3', recipient: payout.address, claim: true, yes: true },
+    })
   } finally {
     console.log = log
   }
+  assert.deepEqual(claims, [{ epoch: 3n, signer: payout.address }])
 })
 
 test('v2Roster deduplicates and sorts KBF auditors in ascending address order', async () => {

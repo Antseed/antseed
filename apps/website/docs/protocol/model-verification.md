@@ -256,9 +256,8 @@ budget of the epoch by those credits.
   models or for one. A payout address collects at most 100 credits per epoch across all methods.
 - One payout address gets at most 20% of an epoch's budget. The part above goes to the
   emissions reserve in the same claim.
-- By default an epoch is claimable as soon as it ends, so epoch 40 from the start of epoch 41,
-  and each epoch is claimed on its own. The owner can set a delay of up to 8 epochs, in which it
-  can take back credits for misconduct; until an epoch is claimable, the owner can do so.
+- An epoch is claimable as soon as it ends, so epoch 40 from the start of epoch 41, and each
+  epoch is claimed on its own.
 - Budget of an epoch in which nobody earned credits simply stays unminted.
 - Rewards stay off until the owner sets a first epoch for them, which can't be in the past.
 

@@ -40,7 +40,7 @@ contract AntseedVerificationRewardsTest is Test {
     function setUp() public {
         gate = new MockVerificationEmissionsGate();
         gate.setEmissionsReserve(reserve);
-        // Credits land only in the current epoch; with the default delay of 0, e is claimable at e + 1.
+        // Credits land only in the current epoch; an epoch e is claimable at e + 1.
         gate.setCurrentEpoch(EPOCH - 1);
         rewards = new AntseedVerificationRewards(address(gate), MINTER_ID, address(this));
         kbf = new CreditingAudit(rewards);
@@ -60,7 +60,7 @@ contract AntseedVerificationRewardsTest is Test {
         gate.setCurrentEpoch(epoch);
     }
 
-    /// @dev Epoch e is claimable from e + 1 with the default delay of 0.
+    /// @dev Epoch e is claimable from e + 1.
     function _toClaimable() private {
         gate.setCurrentEpoch(EPOCH + 1);
     }
@@ -75,14 +75,10 @@ contract AntseedVerificationRewardsTest is Test {
     function test_defaults() public view {
         assertEq(address(rewards.emissionsGate()), address(gate));
         assertEq(rewards.minterId(), MINTER_ID);
-        assertEq(rewards.MIN_CLAIM_DELAY_EPOCHS(), 0);
-        assertEq(rewards.MAX_CLAIM_DELAY_EPOCHS(), 8);
-        assertEq(rewards.claimDelayEpochs(), 0);
         assertEq(rewards.firstEpoch(), EPOCH);
         assertEq(rewards.rewardsStartEpoch(), EPOCH);
         assertEq(rewards.maxCreditsPerAuditorPerEpoch(), 100);
         assertEq(rewards.maxAuditorShareBpsAt(EPOCH), 2_000, "default share cap");
-        assertEq(rewards.highestClaimableEpochPlusOne(), 0);
         assertEq(rewards.epochBudget(EPOCH), BUDGET);
         assertTrue(rewards.isAudit(address(kbf)));
         assertTrue(rewards.isAudit(address(quorum)));
@@ -121,11 +117,6 @@ contract AntseedVerificationRewardsTest is Test {
         rewards.setMaxAuditorShareBps(10_001);
         vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
         rewards.setMaxCreditsPerAuditorPerEpoch(0);
-        vm.expectRevert(AntseedVerificationRewards.InvalidValue.selector);
-        rewards.setClaimDelayEpochs(9);
-        rewards.setClaimDelayEpochs(8);
-        rewards.setClaimDelayEpochs(0);
-        assertEq(rewards.claimDelayEpochs(), 0, "0 is a valid delay");
 
         vm.startPrank(address(0xBAD));
         vm.expectRevert();
@@ -136,10 +127,6 @@ contract AntseedVerificationRewardsTest is Test {
         rewards.setMaxAuditorShareBps(1);
         vm.expectRevert();
         rewards.setMaxCreditsPerAuditorPerEpoch(1);
-        vm.expectRevert();
-        rewards.setClaimDelayEpochs(2);
-        vm.expectRevert();
-        rewards.forfeitAuditorEpochCredits(EPOCH, alice);
         vm.expectRevert();
         rewards.pause();
         vm.expectRevert();
@@ -158,9 +145,6 @@ contract AntseedVerificationRewardsTest is Test {
         emit IAntseedVerificationRewards.MaxCreditsPerAuditorPerEpochSet(7);
         rewards.setMaxCreditsPerAuditorPerEpoch(7);
         assertEq(rewards.maxCreditsPerAuditorPerEpoch(), 7);
-        vm.expectEmit(false, false, false, true, address(rewards));
-        emit IAntseedVerificationRewards.ClaimDelayEpochsSet(3);
-        rewards.setClaimDelayEpochs(3);
     }
 
     // ── credits ──────────────────────────────────────────────────────
@@ -268,11 +252,11 @@ contract AntseedVerificationRewardsTest is Test {
         assertEq(_claimAs(bob), 5_000e18);
     }
 
-    // ── claim window and holdback ────────────────────────────────────
+    // ── claim window ─────────────────────────────────────────────────
 
     uint256 private constant GENESIS = 1_000_000;
 
-    /// @dev Rewards with the default delay on a clock that warps, deployed in E - 1 with one audit.
+    /// @dev Rewards on a clock that warps, deployed in E - 1 with one audit.
     function _freshRewards() private returns (AntseedVerificationRewards fresh, CreditingAudit audit) {
         gate.setSchedule(GENESIS, 7 days);
         _at(EPOCH - 1, 0);
@@ -290,14 +274,11 @@ contract AntseedVerificationRewardsTest is Test {
         vm.warp(GENESIS + epoch * 7 days + offset);
     }
 
-    /// @dev With the default delay of 0, credits for E arrive during E, the owner may forfeit during E,
-    ///      and E is claimable from the first block of E + 1.
-    function test_window_defaultClaimableNextEpoch() public {
+    /// @dev Credits for E arrive during E, and E is claimable from the first block of E + 1.
+    function test_window_claimableNextEpoch() public {
         (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
         audit.credit(EPOCH, alice, 2);
-        audit.credit(EPOCH, bob, 1);
         assertFalse(fresh.isClaimable(EPOCH));
-        fresh.forfeitAuditorEpochCredits(EPOCH, bob);
         _at(EPOCH, 7 days - 1);
         audit.credit(EPOCH, carol, 2);
         assertFalse(fresh.isClaimable(EPOCH), "not before the epoch ends");
@@ -306,125 +287,21 @@ contract AntseedVerificationRewardsTest is Test {
         vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
         audit.credit(EPOCH, alice, 1);
         assertTrue(fresh.isClaimable(EPOCH), "claimable the second the next epoch starts");
-        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
-        fresh.forfeitAuditorEpochCredits(EPOCH, carol);
         // 10,000 over alice 2 and carol 2: 5,000 gross each, capped at 20% (2,000).
         vm.prank(alice);
         assertEq(fresh.claimAuditorReward(EPOCH), 2_000e18);
         assertEq(gate.minted(reserve), 3_000e18);
     }
 
-    /// @dev A longer delay holds E back for that many whole epochs after it ends: with 2, the owner may
-    ///      forfeit through E + 2, and E is claimable at E + 3.
-    function test_window_longerHoldback() public {
-        (AntseedVerificationRewards fresh, CreditingAudit audit) = _freshRewards();
-        fresh.setClaimDelayEpochs(2);
-        audit.credit(EPOCH, alice, 1);
-        audit.credit(EPOCH, bob, 1);
-        _at(EPOCH + 1, 0);
-        vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
-        audit.credit(EPOCH, carol, 1);
-        _at(EPOCH + 2, 7 days - 1);
-        assertFalse(fresh.isClaimable(EPOCH), "held back");
-        vm.prank(alice);
-        vm.expectRevert(AntseedVerificationRewards.EpochNotClaimable.selector);
-        fresh.claimAuditorReward(EPOCH);
-        fresh.forfeitAuditorEpochCredits(EPOCH, bob);
-        _at(EPOCH + 3, 0);
-        assertTrue(fresh.isClaimable(EPOCH));
-        vm.prank(alice);
-        assertEq(fresh.claimAuditorReward(EPOCH), 2_000e18);
-    }
-
-    function test_isClaimable_byDelay() public {
+    function test_isClaimable() public {
         gate.setCurrentEpoch(0);
         assertFalse(rewards.isClaimable(0), "the current epoch never is");
         gate.setCurrentEpoch(EPOCH);
         assertFalse(rewards.isClaimable(EPOCH));
         assertTrue(rewards.isClaimable(EPOCH - 1));
         gate.setCurrentEpoch(EPOCH + 1);
-        assertTrue(rewards.isClaimable(EPOCH), "e + 1 with the default delay");
+        assertTrue(rewards.isClaimable(EPOCH), "from e + 1");
         assertFalse(rewards.isClaimable(EPOCH + 1));
-
-        gate.setCurrentEpoch(EPOCH);
-        rewards.setClaimDelayEpochs(3);
-        gate.setCurrentEpoch(EPOCH + 3);
-        assertFalse(rewards.isClaimable(EPOCH));
-        gate.setCurrentEpoch(EPOCH + 4);
-        assertTrue(rewards.isClaimable(EPOCH), "e + 1 + claimDelayEpochs");
-    }
-
-    /// @dev Raising the delay never re-locks a claimable epoch, reopens its credits or its forfeit window.
-    function test_claimDelay_raiseNeverRelocks() public {
-        kbf.credit(EPOCH, alice, 1);
-        _toClaimable();
-        assertTrue(rewards.isClaimable(EPOCH));
-        rewards.setClaimDelayEpochs(8);
-        assertEq(rewards.highestClaimableEpochPlusOne(), EPOCH + 1);
-        assertTrue(rewards.isClaimable(EPOCH), "still claimable");
-        assertFalse(rewards.isClaimable(EPOCH + 1), "later epochs follow the new delay");
-        vm.expectRevert(AntseedVerificationRewards.EpochClosed.selector);
-        kbf.credit(EPOCH, bob, 1);
-        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
-        rewards.forfeitAuditorEpochCredits(EPOCH, alice);
-        assertEq(_claimAs(alice), 2_000e18);
-
-        rewards.setClaimDelayEpochs(0);
-        gate.setCurrentEpoch(EPOCH + 2);
-        assertTrue(rewards.isClaimable(EPOCH + 1), "lowering it opens later epochs as usual");
-    }
-
-    // ── forfeit ──────────────────────────────────────────────────────
-
-    function test_forfeit_beforeClaimableOnly() public {
-        kbf.credit(EPOCH, alice, 3);
-        quorum.credit(EPOCH, alice, 1);
-        kbf.credit(EPOCH, bob, 1);
-        vm.expectEmit(true, true, false, true, address(rewards));
-        emit IAntseedVerificationRewards.CreditsForfeited(EPOCH, alice, 4);
-        rewards.forfeitAuditorEpochCredits(EPOCH, alice);
-        assertEq(rewards.recipientCredits(EPOCH, alice), 0, "every audit's credits");
-        assertEq(rewards.epochTotalCredits(EPOCH), 1);
-        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
-        rewards.forfeitAuditorEpochCredits(EPOCH, alice);
-
-        _toClaimable();
-        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
-        rewards.forfeitAuditorEpochCredits(EPOCH, bob);
-        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
-        _claimAs(alice);
-    }
-
-    /// @dev With a 1-epoch delay a credit landed in the last block of e can still be forfeited in e + 1.
-    function test_forfeit_inHoldbackEpoch() public {
-        rewards.setClaimDelayEpochs(1);
-        kbf.credit(EPOCH, alice, 1);
-        kbf.credit(EPOCH, bob, 1);
-        gate.setCurrentEpoch(EPOCH + 1);
-        assertFalse(rewards.isClaimable(EPOCH));
-        (uint256 reward,) = rewards.pendingAuditorReward(alice, EPOCH);
-        assertEq(reward, 0);
-        rewards.forfeitAuditorEpochCredits(EPOCH, alice);
-        gate.setCurrentEpoch(EPOCH + 2);
-        assertTrue(rewards.isClaimable(EPOCH));
-        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
-        rewards.forfeitAuditorEpochCredits(EPOCH, bob);
-        assertEq(_claimAs(bob), 2_000e18);
-    }
-
-    /// @dev Raising the delay after a claim never reopens forfeits: an epoch never stops being claimable.
-    function test_forfeit_closedOnceAnyoneClaimed() public {
-        kbf.credit(EPOCH, alice, 1);
-        kbf.credit(EPOCH, bob, 1);
-        _toClaimable();
-        _claimAs(alice);
-        rewards.setClaimDelayEpochs(3);
-        assertTrue(rewards.isClaimable(EPOCH));
-        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
-        rewards.forfeitAuditorEpochCredits(EPOCH, alice);
-        vm.expectRevert(AntseedVerificationRewards.ForfeitWindowClosed.selector);
-        rewards.forfeitAuditorEpochCredits(EPOCH, bob);
-        assertEq(rewards.epochTotalCredits(EPOCH), 2);
     }
 
     // ── claims ───────────────────────────────────────────────────────
@@ -463,29 +340,24 @@ contract AntseedVerificationRewardsTest is Test {
         _toClaimable();
         vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
         _claimAs(bob);
-        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
-        rewards.claimAuditorRewardFor(EPOCH, bob);
         assertFalse(rewards.claimed(EPOCH, bob));
     }
 
-    /// @dev Anyone may trigger a claim for a recipient (a cold payout wallet); the reward only ever goes
-    ///      to the recipient.
-    function test_claimFor_permissionlessToRecipient() public {
+    /// @dev Only the credited recipient (here a cold payout wallet) can claim, and it is paid once.
+    function test_claim_onlyByTheRecipient() public {
         kbf.credit(EPOCH, cold, 1);
         _capNow(10_000);
         _toClaimable();
         vm.prank(address(0xBAD));
-        assertEq(rewards.claimAuditorRewardFor(EPOCH, cold), BUDGET);
+        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
+        rewards.claimAuditorReward(EPOCH);
+        assertEq(_claimAs(cold), BUDGET);
         assertEq(gate.minted(cold), BUDGET);
         assertEq(gate.minted(address(0xBAD)), 0);
         assertTrue(rewards.claimed(EPOCH, cold));
-        vm.expectRevert(AntseedVerificationRewards.AlreadyClaimed.selector);
-        rewards.claimAuditorRewardFor(EPOCH, cold);
         vm.prank(cold);
         vm.expectRevert(AntseedVerificationRewards.AlreadyClaimed.selector);
         rewards.claimAuditorReward(EPOCH);
-        vm.expectRevert(AntseedVerificationRewards.InvalidAddress.selector);
-        rewards.claimAuditorRewardFor(EPOCH, address(0));
     }
 
     /// @dev Each epoch is claimed on its own.
@@ -534,8 +406,6 @@ contract AntseedVerificationRewardsTest is Test {
         vm.prank(alice);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         rewards.claimAuditorReward(EPOCH);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        rewards.claimAuditorRewardFor(EPOCH, alice);
         rewards.unpause();
         assertEq(_claimAs(alice), 2_000e18);
     }
@@ -551,7 +421,7 @@ contract AntseedVerificationRewardsTest is Test {
         address[3] memory who = [alice, bob, carol];
         for (uint256 i; i < 3; ++i) {
             if (rewards.recipientCredits(EPOCH, who[i]) == 0) continue;
-            rewards.claimAuditorRewardFor(EPOCH, who[i]);
+            _claimAs(who[i]);
         }
         uint256 paid = gate.minted(alice) + gate.minted(bob) + gate.minted(carol) + gate.minted(reserve);
         assertLe(paid, BUDGET);

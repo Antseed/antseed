@@ -91,7 +91,6 @@ function makeSuite(config: {
       }),
     },
     rewards: {
-      claimDelayEpochs: async () => 0,
       firstEpoch: async () => 1n,
       rewardsStartEpoch: async () => 1n,
       isAudit: async () => true,
@@ -170,7 +169,7 @@ test('v2-status shows the billing audits only where they are configured', async 
       }),
     },
     rewards: {
-      claimDelayEpochs: async () => 1, firstEpoch: async () => 10n, rewardsStartEpoch: async () => 10n, isAudit: async (audit: string) => audit === kbf,
+      firstEpoch: async () => 10n, rewardsStartEpoch: async () => 10n, isAudit: async (audit: string) => audit === kbf,
       maxAuditorShareBpsAt: async () => 2_000, maxCreditsPerAuditorPerEpoch: async () => 100,
     },
     kbf: { requiredReports: async () => 1, diffReplacementReports: async () => 2, validityEpochs: async () => 2 },
