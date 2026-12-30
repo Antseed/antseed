@@ -77,7 +77,7 @@ export interface TeeBuyer {
 }
 
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
-export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { statusCode: number }, options: { others?: OtherSeller[]; namesAttestation?: boolean; discovered?: boolean; services?: string[] } = {}): Promise<TeeBuyer> {
+export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { statusCode: number }, options: { others?: OtherSeller[]; namesAttestation?: boolean; services?: string[] } = {}): Promise<TeeBuyer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-tee-reference-'))
   const peer: PeerInfo = {
     peerId: TEE_PEER as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['openai'], capabilities: ['verifier.antseed-verifier'],
@@ -92,7 +92,6 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
   let restarts = 0
   const node = {
     getChannelBinding: () => connection,
-    findPeer: async (peerId: string) => peerId === TEE_PEER ? peer : null,
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [],
     sendRequest: async ({ peerId }: PeerInfo, request: SerializedHttpRequest) => {
@@ -124,7 +123,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
     verifier: { require: false, prefer: ['antseed-verifier'] },
   })
   const inside = proxy as unknown as { _cachedPeers: PeerInfo[]; _server: Server; _teeVerification: TeeVerification; _teeControl: TeeControl }
-  Object.assign(proxy, { _getPeers: async () => inside._cachedPeers, _cachedPeers: options.discovered === false ? [] : peers, _cacheLastUpdatedAtMs: Date.now(), _mergeStateFile: async () => {}, _runVerifier: run })
+  Object.assign(proxy, { _getPeers: async () => inside._cachedPeers, _cachedPeers: peers, _cacheLastUpdatedAtMs: Date.now(), _mergeStateFile: async () => {}, _runVerifier: run })
   const { _server: server, _teeVerification: verification, _teeControl: control } = inside
   if (options.namesAttestation === false) {
     server.prependListener('request', (_req, res) => {
