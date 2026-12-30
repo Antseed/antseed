@@ -7606,6 +7606,7 @@ function makeRestartingSeller() {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.getActiveBuyerChannels = () => [{ peerId: cheap.peerId }, { peerId: pricier.peerId }]
   const attempts: string[] = []
   const state = { down: false, whileFailing: () => {} }
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {

@@ -2407,13 +2407,14 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
 })
 
 /** `usual` answers; `down` was set aside after three quick failures, answers again, and is due for one early request. */
-async function startWithRestartedSeller(t: TestContext, usual: PeerInfo, down: PeerInfo, preferFreePeers = false, unknown: PeerInfo[] = []) {
+async function startWithRestartedSeller(t: TestContext, usual: PeerInfo, down: PeerInfo, { preferFreePeers = false, others = [], explorationRate = 0 }: { preferFreePeers?: boolean; others?: PeerInfo[]; explorationRate?: number } = {}) {
   let now = 1_700_000_000_000
-  const h = await startHarness(t, [usual, down, ...unknown], {
+  const h = await startHarness(t, [usual, down, ...others], {
     now: () => now,
     routingPreferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, preferFreePeers },
-    adaptiveRouting: { spreadTolerance: 0, explorationRate: unknown.length },
+    adaptiveRouting: { explorationRate },
   })
+  ;(h.proxy as any)._node.getActiveBuyerChannels = () => [usual, down, ...others].map(({ peerId }) => ({ peerId, channelKind: 'paid' }))
   const asked: string[] = []
   let failing = false
   ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
@@ -2452,7 +2453,14 @@ async function startWithRestartedSeller(t: TestContext, usual: PeerInfo, down: P
 test('a cooling seller is not tried early ahead of a seller the routing policy puts first, and a new conversation stays there', async (t) => {
   const seller = (seed: string, price: number, trust = 90) => makePeer(seed, { input: price, output: price, trust })
   const route = (...seeds: string[]): RoutingPolicy => ({ modelRoutes: { 'gpt-5': { peerIds: seeds.map((seed) => seed.repeat(40)) } } })
-  const cases: Array<{ name: string; usual: PeerInfo; down: PeerInfo; policy?: RoutingPolicy; preferFreePeers?: boolean; slow?: boolean }> = [
+  type Case = { name: string; usual: PeerInfo; down: PeerInfo; policy?: RoutingPolicy; preferFreePeers?: boolean; before?: (proxy: any, down: PeerInfo) => void }
+  const startsAfter = (firstTokenMs: number) => (proxy: any, down: PeerInfo): void => {
+    for (let i = 0; i < 50; i += 1) proxy._sellerHealth.recordSuccess(down.peerId, proxy._healthServiceKey('gpt-5'), proxy._now(), { firstTokenMs, outputTokens: 10, streamed: false })
+  }
+  const failsVerification = (times: number) => (proxy: any, down: PeerInfo): void => {
+    for (let i = 0; i < times; i += 1) proxy._recordSellerFailure(down.peerId, 'gpt-5', 'response failed verification', 3)
+  }
+  const cases: Case[] = [
     { name: 'outside a route that is not strict', usual: seller('a', 1), down: seller('b', 0.5), policy: route('a') },
     { name: 'a route in which it comes first', usual: seller('a', 1), down: seller('b', 0.5), policy: route('b', 'a') },
     { name: 'a route of sellers that are gone', usual: seller('a', 1), down: seller('b', 0.5), policy: route('c') },
@@ -2463,12 +2471,26 @@ test('a cooling seller is not tried early ahead of a seller the routing policy p
     { name: 'sorted by latency', usual: seller('a', 1), down: seller('b', 0.5), policy: { sort: 'latency' } },
     { name: 'far dearer, in the default order', usual: seller('a', 1), down: seller('b', 24) },
     { name: 'slightly dearer, in the default order', usual: seller('a', 1), down: seller('b', 1.01) },
-    { name: 'cheaper but far slower, in the default order', usual: seller('a', 1), down: seller('b', 0.99), slow: true },
+    { name: 'cheaper but far slower, in the default order', usual: seller('a', 1), down: seller('b', 0.99), before: startsAfter(90_000) },
+    { name: 'as dear but far slower, sorted by price', usual: seller('a', 1), down: seller('b', 1), policy: { sort: 'price' }, before: startsAfter(90_000) },
+    {
+      name: 'as dear by the sum of its prices but dearer for the request, sorted by price',
+      usual: makePeer('a', { input: 9, output: 1, trust: 90 }), down: makePeer('b', { input: 1, output: 9, trust: 90 }), policy: { sort: 'price' },
+    },
+    {
+      name: 'cheaper by the sum of its prices but dearer for the request, sorted by price',
+      usual: makePeer('a', { input: 9, output: 1, trust: 90 }), down: makePeer('b', { input: 1, output: 8, trust: 90 }), policy: { sort: 'price' },
+    },
+    { name: 'with a failed verification besides the outage', usual: seller('a', 1), down: seller('b', 1), before: failsVerification(1) },
+    { name: 'cheaper but failing besides the outage, sorted by price', usual: seller('a', 1), down: seller('b', 0.5), policy: { sort: 'price' }, before: failsVerification(3) },
+    { name: 'cheaper but usually later than the deadline it would get, sorted by price', usual: seller('a', 1), down: seller('b', 0.5), policy: { sort: 'price' }, before: startsAfter(40_000) },
+    { name: 'cheaper but at its concurrency limit, sorted by price', usual: seller('a', 1), down: { ...seller('b', 0.5), maxConcurrency: 1 }, policy: { sort: 'price' }, before: (proxy, down) => { proxy._inFlightBySeller.set(down.peerId, 1) } },
+    { name: 'when the open channels are unknown', usual: seller('a', 1), down: seller('b', 0.5), before: (proxy) => { proxy._node.getActiveBuyerChannels = () => { throw new Error('store closed') } } },
   ]
-  for (const { name, usual, down, policy, preferFreePeers, slow } of cases) {
+  for (const { name, usual, down, policy, preferFreePeers, before } of cases) {
     await t.test(name, async (t) => {
-      const { h, firstTurns } = await startWithRestartedSeller(t, usual, down, preferFreePeers)
-      if (slow) for (let i = 0; i < 50; i += 1) (h.proxy as any)._sellerHealth.recordSuccess(down.peerId, (h.proxy as any)._healthServiceKey('gpt-5'), 1_700_000_025_000, { firstTokenMs: 90_000, outputTokens: 10, streamed: false })
+      const { h, firstTurns } = await startWithRestartedSeller(t, usual, down, { preferFreePeers })
+      before?.(h.proxy, down)
       assert.deepEqual(await firstTurns(policy ? withPolicy(policy) : {}), [usual.peerId, usual.peerId, usual.peerId])
     })
   }
@@ -2493,7 +2515,7 @@ test('a cooling seller that is no dearer is tried early where the routing policy
 test('a request that tries an unknown seller does not try a cooling one as well', async (t) => {
   const seller = (seed: string, price: number) => makePeer(seed, { input: price, output: price, trust: 90 })
   const unknown = seller('c', 24)
-  const { h, asked } = await startWithRestartedSeller(t, seller('a', 1), seller('b', 24), false, [unknown])
+  const { h, asked } = await startWithRestartedSeller(t, seller('a', 1), seller('b', 24), { others: [unknown], explorationRate: 1 })
   // Streamed: only then does the unknown seller have a deadline, without which nothing is tried early.
   ;(h.proxy as any)._node.sendRequestStream = (h.proxy as any)._node.sendRequest
   asked.length = 0
@@ -2504,4 +2526,36 @@ test('a request that tries an unknown seller does not try a cooling one as well'
   })).text()
   assert.equal(asked[0], unknown.peerId)
   assert.ok(!asked.includes('b'.repeat(40)))
+})
+
+test('a cooling seller is compared with the best seller, not with the one the conversation drew', async (t) => {
+  const seller = (seed: string) => makePeer(seed, { input: 1, output: 1, trust: 90 })
+  const [best, down, drawn] = [seller('a'), seller('b'), seller('c')]
+  const { h, asked } = await startWithRestartedSeller(t, best, down, { others: [drawn] })
+  const proxy = h.proxy as any
+  const startsAfter = (peer: PeerInfo, firstTokenMs: number): void => {
+    for (let i = 0; i < 50; i += 1) proxy._sellerHealth.recordSuccess(peer.peerId, proxy._healthServiceKey('gpt-5'), proxy._now(), { firstTokenMs, outputTokens: 10, streamed: false })
+  }
+  // The best costs about 0.0021 a request. `drawn` is 24% dearer and shares its traffic; `down` is 38% dearer and would not.
+  startsAfter(best, 1)
+  startsAfter(drawn, 2_500)
+  startsAfter(down, 4_000)
+  const seen = new Set<string>()
+  for (let i = 0; i < 20; i += 1) {
+    asked.length = 0
+    assert.equal((await chat(h, { 'x-session-id': `conversation-${i}` })).status, 200)
+    seen.add(asked[0]!)
+  }
+  assert.deepEqual([...seen].sort(), [best.peerId, drawn.peerId])
+})
+
+test('failures an evicted record held are not taken back from a later one', async (t) => {
+  const [usual, down] = ['a', 'b'].map((seed) => makePeer(seed, { input: 1, output: 1, trust: 90 })) as [PeerInfo, PeerInfo]
+  const { h } = await startWithRestartedSeller(t, usual, down)
+  const proxy = h.proxy as any
+  const key = proxy._healthServiceKey('gpt-5')
+  for (let i = 0; proxy._sellerHealth.hasRecord(down.peerId, key); i += 1) proxy._sellerHealth.recordSuccess('d'.repeat(40), `model-${i}`, proxy._now())
+  proxy._recordSellerFailure(down.peerId, 'gpt-5', 'response failed verification', 3)
+  assert.equal((await chat(h, { 'x-antseed-pin-peer': down.peerId })).status, 200)
+  assert.ok(proxy._sellerHealth.stats(down.peerId, key, proxy._now()).failures > 2.99)
 })

@@ -62,6 +62,7 @@ import {
   type BuyerSpendEvent,
   type ServiceHealth,
   type ResponseAuthEvent,
+  type AdaptiveRouteInput,
   type AdaptiveRouteScore,
   type SellerSuccessSample,
   type RouteRequestShape,
@@ -2205,6 +2206,7 @@ export class BuyerProxy {
   private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
     const now = this._now()
     const service = this._healthServiceKey(serviceId)
+    if (!this._sellerHealth.hasRecord(peerId, service)) this._outages.dropFailures(peerId, service)
     this._sellerHealth.recordSuccess(peerId, service, now, timing)
     const forgiven = this._outages.answered(peerId, service, now)
     if (forgiven > 0) this._sellerHealth.forgiveFailures(peerId, service, now, forgiven)
@@ -2218,6 +2220,8 @@ export class BuyerProxy {
   private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage = false): void {
     const service = this._healthServiceKey(serviceId)
     const now = this._now()
+    // The health book drops its oldest records: the failures an answer would take back went with this one.
+    if (!this._sellerHealth.hasRecord(peerId, service)) this._outages.dropFailures(peerId, service)
     this._sellerHealth.recordFailure(peerId, service, now, reason, weight)
     if (outage) this._outages.countFailure(peerId, service, weight, now)
     this._schedulePeerStatePersist()
@@ -2415,7 +2419,7 @@ export class BuyerProxy {
     // seen them do: expected cost of a successful answer, spread across the
     // sellers close to the best. An explicit gateway sort or route chain
     // reorders afterwards, but still tries unhealthy sellers late.
-    const adaptive = orderAdaptiveRoutes(candidates, (candidate) => ({
+    const adaptiveInput = (candidate: (typeof ranked)[number]): AdaptiveRouteInput => ({
       peerId: candidate.peerId,
       serviceId: this._healthServiceKey(candidate.serviceId),
       inputUsdPerMillion: candidate.inputUsdPerMillion,
@@ -2428,7 +2432,8 @@ export class BuyerProxy {
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
         && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
       reported: candidate.offer.performance ?? null,
-    }), this._sellerHealth, shape, {
+    })
+    const adaptive = orderAdaptiveRoutes(candidates, adaptiveInput, this._sellerHealth, shape, {
       now,
       affinityKey: input.affinityKey ?? null,
       ...this._adaptiveRouting,
@@ -2568,18 +2573,27 @@ export class BuyerProxy {
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
     // Whether a seller that is set aside may go before `usual` for one request: never under a route for the
-    // model or a sort by trust or latency, never against free sellers first or a sort by price, and otherwise
-    // only if it is no dearer, and not so slow that it would get no traffic if it were up.
+    // model or a sort by trust or latency, never when the policy puts `usual` first or it is the cheaper one for
+    // this request. It is judged as if it were up, on its record without the failures an answer would take back:
+    // it must not be failing, and must share the traffic unless the policy itself puts it first.
     const mayGoEarly = (candidate: (typeof ranked)[number], usual: (typeof ranked)[number]): boolean => {
       if (findModelRoute(effectivePolicy, requestedService) || policySort === 'trust' || policySort === 'latency') return false
-      if (orderingPolicy && orderByPolicy([candidate, usual], orderingPolicy, requestedService, {
-        ...orderingFacts, coolingDown: () => false, unhealthy: () => false,
-      }).ordered[0] !== candidate) return false
-      if (policySort) return true
-      const [own, other] = [healthOf(candidate), healthOf(usual)]
-      if ((own.expectedPriceUsd ?? Infinity) > (other.expectedPriceUsd ?? Infinity)) return false
-      // Its score without the failures that set it aside.
-      return own.score * own.successProbability <= other.score * (1 + (this._adaptiveRouting.spreadTolerance ?? SELLER_SPREAD_TOLERANCE))
+      const policyFirst = (pair: Array<(typeof ranked)[number]>) => orderingPolicy
+        ? orderByPolicy(pair, orderingPolicy, requestedService, { ...orderingFacts, coolingDown: () => false, unhealthy: () => false }).ordered[0]
+        : pair[0]
+      if (policyFirst([candidate, usual]) !== candidate) return false
+      if ((healthOf(candidate).expectedPriceUsd ?? Infinity) > (healthOf(usual).expectedPriceUsd ?? Infinity)) return false
+      const recovered: Pick<SellerHealthBook, 'stats'> = {
+        stats: (peerId, serviceId, at) => {
+          const stats = this._sellerHealth.stats(peerId, serviceId, at)
+          if (!stats || peerId !== candidate.peerId || !this._sellerHealth.hasRecord(peerId, serviceId)) return stats
+          return { ...stats, failures: Math.max(0, stats.failures - this._outages.forgivable(candidate.peer.peerId, serviceId, at)) }
+        },
+      }
+      const up = orderAdaptiveRoutes(candidates, (other) => ({ ...adaptiveInput(other), ...(other === candidate ? { coolingDown: false } : {}) }),
+        recovered, shape, { now, ...this._adaptiveRouting, random: () => 0, explorationRate: 0 })
+      if (up.scores.get(candidate)!.unhealthy) return false
+      return policyFirst([usual, candidate]) === candidate || up.pool.includes(candidate)
     }
     return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, mayGoEarly }
   }
@@ -5821,18 +5835,27 @@ export class BuyerProxy {
       // One request may try a cooling seller early, to notice that it is back. The usual first seller
       // is right behind it. Never against the routing policy or on a dearer seller (`mayGoEarly`): a new
       // conversation stays on the seller that answers it. Never a turn that has a seller's prompt cache
-      // to lose, a request that needs a new channel or has no deadline to move on at, or a video or
+      // to lose, a request that needs a new channel, a seller at its concurrency limit, or a video or
       // image, which is not tried on two sellers.
       const usual = candidates[0]!
       if (usual !== explored && !preferredConversationPeerId && !(affinityKey && !routingConversationKey) && !nativeVideo && requestProtocol !== 'openai-images' && !requireTee && !requireVerified
         && !isCoolingDown(this._peerHealth.get(usual.peer.peerId), this._now())) {
         const now = this._now()
-        const probe = candidates.find((candidate) => isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
-          && this._outages.isProbeDue(candidate.peer.peerId, now)
-          && selections.get(candidate)?.channel !== 'new'
-          && !this._isRateLimited(serializedReq.headers[BUYER_IDENTITY_HEADER], candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
-          && plan.mayGoEarly(candidate, usual))
-        if (probe && this._attemptTimeoutMs(usual, shape, UNKNOWN_FIRST_TOKEN_MS) !== null) {
+        const probe = candidates.find((candidate) => {
+          if (!isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now) || !this._outages.isProbeDue(candidate.peer.peerId, now)) return false
+          const selection = selections.get(candidate)
+          if (selection?.channel !== 'open' && selection?.channel !== 'free') return false
+          if (selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency) return false
+          if (this._isRateLimited(serializedReq.headers[BUYER_IDENTITY_HEADER], candidate.peerId, candidate.offer.provider, candidate.serviceId, now)) return false
+          if (!plan.mayGoEarly(candidate, usual)) return false
+          // It is given the usual seller's deadline: there must be one, and it must not be too short for a seller
+          // that usually takes much longer, or that has no deadline of its own.
+          const typicalMs = typicalFirstTokenMs(candidates.map((other) => (other === candidate ? null : selections.get(other)?.firstTokenMs)))
+          const deadlineMs = this._attemptTimeoutMs(usual, shape, typicalMs)
+          const ownMs = this._attemptTimeoutMs(candidate, shape, typicalMs)
+          return deadlineMs !== null && ownMs !== null && ownMs <= deadlineMs * (1 + SELLER_SPREAD_TOLERANCE)
+        })
+        if (probe) {
           this._outages.stopProbes(probe.peer.peerId)
           candidates.splice(candidates.indexOf(probe), 1)
           candidates.unshift(probe)

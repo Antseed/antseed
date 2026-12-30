@@ -19,6 +19,17 @@ test('a seller that failed quickly is probed after 10 s, and later after each fu
   }
 })
 
+test('what an answer would take back is known beforehand, and goes with the health record', () => {
+  const outages = new OutageRecovery()
+  outages.countFailure(A, 'model-x', 3, T)
+  assert.equal(outages.forgivable(A, 'model-x', T), 0, 'not set aside')
+  outages.setAside(A, PEER_HEALTH_COOLDOWN_STREAK, 50, T)
+  assert.equal(outages.forgivable(A, 'model-x', T + SELLER_HEALTH_HALF_LIFE_MS), 1.5)
+  assert.equal(outages.forgivable(A, 'model-y', T), 0)
+  outages.dropFailures(A, 'model-x')
+  assert.equal(outages.answered(A, 'model-x', T), 0)
+})
+
 test('a seller that hung is not probed', () => {
   const outages = new OutageRecovery()
   outages.setAside(A, 3, 50, T)

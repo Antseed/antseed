@@ -72,17 +72,27 @@ export class OutageRecovery {
     if (outage) outage.probeAt = null
   }
 
-  /** The seller served an answer of a model. Returns how many of that model's failures to take back: none unless it had been set aside. */
+  /** How many of a model's failures an answer would take back now: none unless the seller was set aside. */
+  forgivable(peerId: string, serviceId: string | null, now: number): number {
+    const outage = this._outages.get(peerId)
+    if (!outage?.setAside || (outage.forgivenAt !== null && now - outage.forgivenAt < FORGIVE_INTERVAL_MS)) return 0
+    return fadedCount(outage.failures.get(serviceId), now)
+  }
+
+  /** The seller's health record of a model is gone, and the failures counted here with it. */
+  dropFailures(peerId: string, serviceId: string | null): void {
+    this._outages.get(peerId)?.failures.delete(serviceId)
+  }
+
+  /** The seller served an answer of a model. Returns how many of that model's failures to take back. */
   answered(peerId: string, serviceId: string | null, now: number): number {
     const outage = this._outages.get(peerId)
     if (!outage) return 0
-    const { setAside, failures, forgivenAt } = outage
+    const count = this.forgivable(peerId, serviceId, now)
+    if (count > 0) outage.forgivenAt = now
     outage.probeAt = null
     outage.setAside = false
     outage.failures = new Map()
-    const count = fadedCount(failures.get(serviceId), now)
-    if (!setAside || count === 0 || (forgivenAt !== null && now - forgivenAt < FORGIVE_INTERVAL_MS)) return 0
-    outage.forgivenAt = now
     return count
   }
 

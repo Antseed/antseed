@@ -83,6 +83,17 @@ describe('hanging and dripping sellers', () => {
     expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true, 25_000)).toBe(30_000);
   });
 
+  it('bounds the wait for the first stream of a model when the seller only answered others', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 1, 1);
+    stream(book, a, 500, 6);
+    const stats = book.stats(a.peerId, 'model-y', NOW)!;
+    expect(stats).toMatchObject({ successes: 3, firstTokenMs: null });
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true, 1_000)).toBe(60_000);
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true)).toBeNull();
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false, 1_000)).toBeNull();
+  });
+
   it('ranks a seller that drips a short answer behind one that does not', () => {
     const drips = seller('a', 1, 1);
     const steady = seller('b', 1.1, 1.1);
