@@ -82,7 +82,6 @@ import {
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
-  answerImageSizeMismatch,
   describeImageSizeMismatch,
   type ImageSizeMismatch,
   isChannelReserveInFlight,
@@ -6680,8 +6679,12 @@ export class BuyerProxy {
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    // Set when images of the answer have another size than asked for, which the node read already. They are unpaid
+    // (see `extractImageResponseUsage`), and a stream is with the client by then: the seller's health is what is left.
+    let sizeMismatch = null as ImageSizeMismatch | null
     const nodeRequestOptions = {
       signal: sellerClock.signal,
+      onImageSizeMismatch: (mismatch: ImageSizeMismatch) => { sizeMismatch = mismatch },
       pinned,
       onSellerStart: sellerClock.startAttempt,
       onPaymentWait: sellerClock.stopDeadline,
@@ -6862,8 +6865,6 @@ export class BuyerProxy {
         )
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
-        // Unpaid either way (see `extractImageResponseUsage`): a stream is already with the client, so the seller's health is what is left.
-        const sizeMismatch = answerImageSizeMismatch(requestForPeer, { statusCode: response.statusCode, get body() { return fullBody() } })
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
@@ -6972,7 +6973,6 @@ export class BuyerProxy {
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
-        const sizeMismatch = answerImageSizeMismatch(requestForPeer, response)
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
         // Report result to router for learning
         if (router && responseFault !== 'buyer') {

@@ -1492,6 +1492,13 @@ describe('BuyerPaymentNegotiator', () => {
       );
     });
 
+    /** What the caller read of an answer with one image, of another size than its request asked for. */
+    const checkedWrong = {
+      imageCount: 1,
+      tokenUsage: { inputTokens: 100, freshInputTokens: 100, cachedInputTokens: 0, outputTokens: 200 },
+      sizeMismatch: { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true },
+    };
+
     it('owes nothing, tokens included, for an image of another size than asked for', () => {
       const png = Buffer.alloc(33);
       Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(png);
@@ -1522,9 +1529,7 @@ describe('BuyerPaymentNegotiator', () => {
       negotiator.estimateCostFromResponse(peer, {
         requestId: 'forgotten', statusCode: 200, headers: { 'content-type': 'application/json' },
         body: enc.encode(JSON.stringify({ data: [{ b64_json: png.toString('base64') }], usage: { input_tokens: 100, output_tokens: 200 } })),
-      }, 'image', 'forgotten', undefined, undefined, undefined, {
-        requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true,
-      });
+      }, 'image', 'forgotten', undefined, undefined, undefined, checkedWrong);
       expect(bpm.recordDeliveredResponse).toHaveBeenLastCalledWith(peer.peerId, 'forgotten', expect.objectContaining({ costUsdc: 0n, refused: 'all' }));
       expect(bpm.recordAndPersistTokens).toHaveBeenLastCalledWith(peer.peerId, 0, 0);
     });
@@ -1551,9 +1556,7 @@ describe('BuyerPaymentNegotiator', () => {
       negotiator.estimateCostFromResponse(peer, {
         requestId: 'unpriced', statusCode: 200, headers: { 'content-type': 'application/json' },
         body: enc.encode(JSON.stringify({ data: sizes.map((size) => ({ b64_json: png(size) })), usage: { input_tokens: 100, output_tokens: 200 } })),
-      }, 'image', 'unpriced', undefined, undefined, undefined, trackedSize ? null : {
-        requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true,
-      });
+      }, 'image', 'unpriced', undefined, undefined, undefined, trackedSize ? null : checkedWrong);
       expect(bpm.recordDeliveredResponse).toHaveBeenCalledOnce();
       expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'unpriced', expect.objectContaining(refused));
       expect((bpm.recordAndPersistTokens as ReturnType<typeof vi.fn>).mock.calls).toEqual([[peer.peerId, ...tokens]]);

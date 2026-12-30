@@ -51,7 +51,7 @@ import {
   extractUnitResponseUsage,
   type FinalUnitBillingResult,
 } from './unit-billing.js';
-import { describeImageSizeMismatch, type ImageSizeMismatch } from './image-answer.js';
+import { describeImageSizeMismatch, type CheckedImageAnswer, type ImageSizeMismatch } from './image-answer.js';
 import { AntseedRequestError, buyerFault, faultCodeOf, peerFault } from './errors.js';
 
 const NO_USAGE = { inputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
@@ -1273,10 +1273,10 @@ export class BuyerPaymentNegotiator {
      */
     sentPricing?: ServicePricing | null,
     /**
-     * The answer's images of another size than asked for, as the caller read them from the request itself.
-     * They are refused even when the request's billing entry is gone.
+     * The answer's images, as the caller checked them against the request itself: they are not read again, and
+     * those of another size than asked for are refused even when the request's billing entry is gone.
      */
-    imageSizeMismatch?: ImageSizeMismatch | null,
+    checkedImages?: CheckedImageAnswer | null,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1309,12 +1309,12 @@ export class BuyerPaymentNegotiator {
       return;
     }
     let unitBilling: FinalUnitBillingResult | null = null;
-    let sizeMismatch = imageSizeMismatch ?? undefined;
+    let sizeMismatch = checkedImages?.sizeMismatch ?? undefined;
     if (unitModel && billingEntry && requestFacts) {
       try {
-        unitBilling = computeFinalUnitBilling(unitModel, billingEntry.context, response, requestFacts);
+        unitBilling = computeFinalUnitBilling(unitModel, billingEntry.context, response, requestFacts, checkedImages);
       } catch (err) {
-        const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts);
+        const observed = extractUnitResponseUsage(billingEntry.context.serviceApiProtocol, response, requestFacts, checkedImages);
         if (requestId) {
           this._bpm.recordObservedUnitUsage(requestId, observed.usage);
         }

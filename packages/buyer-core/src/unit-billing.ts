@@ -3,7 +3,7 @@ import type {
   SpeechRequestFacts,
   TokenUsage,
 } from '@antseed/api-adapter';
-import { imageSizeMismatch, readImageAnswer, type ImageSizeMismatch } from './image-answer.js';
+import { checkImageAnswer, type CheckedImageAnswer, type ImageSizeMismatch } from './image-answer.js';
 import { readStreamEvents } from './response-usage.js';
 import {
   extractImageRequestFacts,
@@ -93,9 +93,11 @@ export interface UnitBillingAdapter {
   units: readonly UnitBillingUnitV1[];
   protocols: readonly ServiceApiProtocol[];
   capture(args: CaptureUnitBillingArgs): CapturedUnitBillingContext;
+  /** `checkedImages`: what the caller already read of an image answer, which is then not read again. */
   measure(
     response: SerializedHttpResponse,
     requestFacts: BillingRequestFacts,
+    checkedImages?: CheckedImageAnswer | null,
   ): MeasuredUnitUsage;
 }
 
@@ -279,10 +281,11 @@ export function extractUnitResponseUsage(
   serviceApiProtocol: ServiceApiProtocol,
   response: SerializedHttpResponse,
   requestFacts: BillingRequestFacts,
+  checkedImages?: CheckedImageAnswer | null,
 ): MeasuredUnitUsage {
   const adapter = adapterForProtocol(serviceApiProtocol);
   if (!adapter) throw new Error(`Unit billing is not supported for ${serviceApiProtocol}`);
-  return adapter.measure(response, requestFacts);
+  return adapter.measure(response, requestFacts, checkedImages);
 }
 
 function wrongFacts(adapter: string, facts: BillingRequestFacts): never {
@@ -302,13 +305,13 @@ function extractVideoResponseUsage(
 function extractImageResponseUsage(
   response: SerializedHttpResponse,
   requestFacts: BillingRequestFacts,
+  checkedImages?: CheckedImageAnswer | null,
 ): MeasuredUnitUsage {
   if (requestFacts.kind !== 'image') return wrongFacts('image billing', requestFacts);
-  const { images, tokenUsage } = readImageAnswer(response.body);
+  const { imageCount, tokenUsage, sizeMismatch: mismatch } = checkedImages ?? checkImageAnswer(response.body, requestFacts.image.size);
   // An image of another size than the one priced is not what was bought: it is not billed.
-  const mismatch = imageSizeMismatch(requestFacts.image.size, images ?? []);
   const billableOutputImages = capOutputImagesToRequest(
-    images && images.length - (mismatch?.returned.length ?? 0),
+    imageCount !== undefined ? imageCount - (mismatch?.returned.length ?? 0) : undefined,
     requestFacts.image.requestedImages,
   );
   return {
@@ -363,9 +366,11 @@ export function computeFinalUnitBilling(
   context: UnitBillingContext,
   response: SerializedHttpResponse,
   requestFacts: BillingRequestFacts,
+  /** What the caller already read of an image answer, which is then not read again. */
+  checkedImages?: CheckedImageAnswer | null,
 ): FinalUnitBillingResult {
   const adapter = resolveUnitBillingAdapter(context.serviceApiProtocol, model);
-  const responseUsage = adapter.measure(response, requestFacts);
+  const responseUsage = adapter.measure(response, requestFacts, checkedImages);
   // Bill only units the seller priced, e.g. a per-generation video price
   // ignores the measured seconds.
   const usage = usageForModel(model, responseUsage.usage);

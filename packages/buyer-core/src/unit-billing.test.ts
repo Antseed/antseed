@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { UnitBillingContext, UnitBillingModelV1 } from '@antseed/protocol/billing';
 import { validateUnitBillingUsage } from '@antseed/protocol/billing';
+import { checkImageAnswer, describeImageSizeMismatch } from './image-answer.js';
 import {
   captureUnitBillingContext,
   computeFinalUnitBilling,
@@ -280,7 +281,7 @@ describe('images of another size than the request asked for', () => {
   it.each<[string, number, (text: string) => string]>([
     ['standard decoders skip underscores', 5_383, (text) => `${text.slice(0, 6)}_${text.slice(6)}`],
     ['a data URL decodes an escaped character', 4_855, (text) => `${text.slice(0, 6)}%41${text.slice(7)}`],
-  ])('refuses a base64 image whose size differs when %s', (_name, decoyAt, encode) => {
+  ])('refuses an image that has another size when %s', (_name, decoyAt, encode) => {
     // A 512x512 JPEG behind two comments; the second holds a frame of the requested size, for decoders that misread the first one's length.
     const frame = (width: number, height: number) => [0xff, 0xc0, 0, 11, 8, height >> 8, height & 0xff, width >> 8, width & 0xff, 1, 1, 0x11, 0];
     const comment = (length: number) => [0xff, 0xfe, (length + 2) >> 8, (length + 2) & 0xff, ...Array<number>(length).fill(0)];
@@ -290,8 +291,64 @@ describe('images of another size than the request asked for', () => {
     for (const streamed of [false, true]) {
       expect(bill('1536x1024', [{ b64_json: encoded }], streamed)).toMatchObject({
         cost: 0n, images: 0, tokens: 0,
-        mismatch: { requested: { width: 1536, height: 1024 }, returned: [{ width: 512, height: 512 }], everyImage: true },
+        mismatch: { requested: { width: 1536, height: 1024 }, returned: [null], everyImage: true },
       });
+    }
+  });
+
+  it.each<[string, (text: string) => string]>([
+    ['with an escaped character', (text) => `%u00${text.charCodeAt(0).toString(16)}${text.slice(1)}`],
+    ['with a split escape', (text) => `%${text.charCodeAt(0).toString(16)}${text.slice(1, 11)}%\n${text.slice(11)}`],
+    ['with a character escaped as UTF-8', (text) => encodeURIComponent(String.fromCharCode(text.charCodeAt(0) + 0x100)) + text.slice(1)],
+    ['with a character above the ASCII range', (text) => String.fromCharCode(text.charCodeAt(0) + 0x100) + text.slice(1)],
+    ['with a stray character', (text) => `!${text}`],
+  ])('bills no image %s, whatever its size', (_name, encode) => {
+    for (const image of [asked, smaller]) {
+      for (const streamed of [false, true]) {
+        expect(bill('1536x1024', [{ b64_json: encode(image.b64_json) }], streamed)).toMatchObject({ cost: 0n, images: 0, tokens: 0, mismatch: { returned: [null], everyImage: true } });
+      }
+      expect(bill('auto', [{ b64_json: encode(image.b64_json) }])).toMatchObject({ cost: 40_000n, images: 1, mismatch: undefined });
+    }
+  });
+
+  it('bills no image in the URL-safe alphabet, in any format', () => {
+    const le24 = (value: number) => [value & 0xff, (value >> 8) & 0xff, (value >> 16) & 0xff];
+    const webp = Buffer.from([
+      ...Buffer.from('RIFF'), 22, 0, 0, 0, ...Buffer.from('WEBPVP8X'), 10, 0, 0, 0, 0, 0, 0, 0, ...le24(1536 - 1), ...le24(1024 - 1),
+    ]);
+    const withMetadata = Buffer.concat([Buffer.from(asked.b64_json, 'base64'), Buffer.alloc(30, 0xff)]);
+    for (const file of [webp, withMetadata]) {
+      expect(bill('1536x1024', [{ b64_json: file.toString('base64') }])).toMatchObject({ cost: 40_000n, mismatch: undefined });
+      expect(bill('1536x1024', [{ b64_json: file.toString('base64url') }])).toMatchObject({ cost: 0n, images: 0, mismatch: { returned: [null], everyImage: true } });
+    }
+  });
+
+  it('says why an image was refused', () => {
+    const urlSafe = { b64_json: '_9j_' };
+    const reason = (...images: object[]) => describeImageSizeMismatch(bill('1536x1024', images).mismatch!);
+    const other = 'Upstream returned image size 1280x720, which does not match requested size 1536x1024.';
+    const unread = 'Upstream returned an image that is not standard base64, so its size can\'t be checked against requested size 1536x1024.';
+    expect(reason(smaller, smaller)).toBe(other);
+    expect(reason(urlSafe, urlSafe)).toBe(unread);
+    expect(reason(asked, urlSafe, smaller)).toBe(`${other} ${unread}`);
+  });
+
+  it('bills an answer its caller already read without reading it again', () => {
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      const captured = captureUnitBillingContext({
+        sellerPeerId: 'a'.repeat(40), provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images',
+        request: { requestId: 'r', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"model":"image","prompt":"A tree","n":2,"size":"1536x1024"}') },
+      });
+      const response = { requestId: 'r', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ data: [asked, smaller], usage })) };
+      const checked = checkImageAnswer(response.body, '1536x1024');
+      const again = computeFinalUnitBilling(imageModel, captured.context, response, captured.requestFacts);
+      parse.mockClear();
+      expect(computeFinalUnitBilling(imageModel, captured.context, response, captured.requestFacts, checked)).toEqual(again);
+      expect(again).toMatchObject({ costUsdc: 40_000n, imageSizeMismatch: checked.sizeMismatch });
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
     }
   });
 

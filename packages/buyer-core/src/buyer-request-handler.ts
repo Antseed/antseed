@@ -30,7 +30,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
-import { answerImageSizeMismatch, imageSizeMismatchResponse, requestedImageSize, type ImageSizeMismatch } from './image-answer.js';
+import { checkSizedImageAnswer, imageSizeMismatchResponse, requestedImageSize, type CheckedImageAnswer, type ImageSizeMismatch } from './image-answer.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
@@ -124,6 +124,11 @@ export interface RequestExecutionOptions {
    * throws stops it before anything is negotiated.
    */
   onPaymentWait?: () => void;
+  /**
+   * Called before the request resolves with an answer that holds images of another size than its `WIDTHxHEIGHT`,
+   * so the caller need not read the answer for them again. Not called when an error takes the answer's place.
+   */
+  onImageSizeMismatch?: (mismatch: ImageSizeMismatch) => void;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -474,12 +479,13 @@ export class BuyerRequestHandler {
     let streamedToCaller = false;
     // Images of another size than asked for are not the answer: they are not paid for (see `extractImageResponseUsage`),
     // and when all are, the caller gets an error instead, and can ask another seller. An answer is read once for all that.
-    let checkedAnswer: { body: Uint8Array; mismatch: ImageSizeMismatch | null } | null = null;
-    const imageSizeMismatchOf = (answer: SerializedHttpResponse): ImageSizeMismatch | null => {
+    let checkedAnswer: { body: Uint8Array; images: CheckedImageAnswer | null } | null = null;
+    const checkedImagesOf = (answer: SerializedHttpResponse): CheckedImageAnswer | null => {
       if (options?.controlPlane) return null;
-      if (checkedAnswer?.body !== answer.body) checkedAnswer = { body: answer.body, mismatch: answerImageSizeMismatch(plainReq, answer) };
-      return checkedAnswer.mismatch;
+      if (checkedAnswer?.body !== answer.body) checkedAnswer = { body: answer.body, images: checkSizedImageAnswer(plainReq, answer) };
+      return checkedAnswer.images;
     };
+    const imageSizeMismatchOf = (answer: SerializedHttpResponse): ImageSizeMismatch | null => checkedImagesOf(answer)?.sizeMismatch ?? null;
     const withoutWrongImages = (answer: SerializedHttpResponse): SerializedHttpResponse => {
       const mismatch = imageSizeMismatchOf(answer);
       return mismatch?.everyImage ? imageSizeMismatchResponse(req.requestId, mismatch) : answer;
@@ -1027,7 +1033,7 @@ export class BuyerRequestHandler {
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
             const whole = session ? answer : wireResponse ?? answer;
-            this._estimatePaidCost(negotiator, peer, plainReq, whole, requestedService, Date.now() - startTime, sentPricing, imageSizeMismatchOf(whole));
+            this._estimatePaidCost(negotiator, peer, plainReq, whole, requestedService, Date.now() - startTime, sentPricing, checkedImagesOf(whole));
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -1148,7 +1154,11 @@ export class BuyerRequestHandler {
       verificationMux,
       options?.captureResponseAuthPreimages === true,
     );
-    return withVideoDelivered(adaptPeerResponse(streamedToCaller ? finalResponse : withoutWrongImages(finalResponse)), videoDelivered);
+    // Read whole, as it was priced: a live stream's answer lacks the opening frame, a worker's wire bytes are sealed.
+    const mismatch = imageSizeMismatchOf(sealed ? finalResponse : wireResponse ?? finalResponse);
+    const answer = streamedToCaller ? finalResponse : withoutWrongImages(finalResponse);
+    if (mismatch && answer === finalResponse) options?.onImageSizeMismatch?.(mismatch);
+    return withVideoDelivered(adaptPeerResponse(answer), videoDelivered);
   }
 
   /**
@@ -1195,17 +1205,17 @@ export class BuyerRequestHandler {
     service: string | undefined,
     elapsedMs: number,
     sentPricing: SelectedBillingRoute['tokenPricing'] | null,
-    imageSizeMismatch: ImageSizeMismatch | null,
+    checkedImages: CheckedImageAnswer | null,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
       debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... served ${service ?? 'request'} from its free allowance`);
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       // Nothing is owed for it, but on a paid channel the seller's total may still hold a charge for it.
-      if (imageSizeMismatch) negotiator.bpm.disputeChannel(peer.peerId);
+      if (checkedImages?.sizeMismatch) negotiator.bpm.disputeChannel(peer.peerId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing, imageSizeMismatch);
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing, checkedImages);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {

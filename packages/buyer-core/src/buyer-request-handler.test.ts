@@ -9,6 +9,8 @@ import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { checkImageAnswer } from './image-answer.js';
+import { computeFinalUnitBilling } from './unit-billing.js';
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
@@ -1941,6 +1943,53 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     beforeEnd(() => onChunk({ requestId: 'image-request', data: Buffer.from(': keep-alive\n\n'), done: false }));
     onChunk({ requestId: 'image-request', data: new Uint8Array(0), done: true });
   };
+
+  it('answers a request for a sized image with an error when the image is not standard base64', async () => {
+    const { handler } = makeHandler([response(200, { data: [{ b64_json: `%69${png(1536, 1024).slice(1)}` }] })]);
+    const answer = await handler.sendRequest(imagePeer, imageRequest('1536x1024'));
+    expect(answer.statusCode).toBe(502);
+    const { error } = JSON.parse(new TextDecoder().decode(answer.body)) as { error: { code: string; message: string } };
+    expect(error.code).toBe('image_size_mismatch');
+    expect(error.message).toContain('Upstream returned an image that is not standard base64, so its size can\'t be checked against requested size 1536x1024.');
+  });
+
+  it.each([['whole', null], ['streamed', 0], ['streamed from its opening frame on', 20], ['streamed in its opening frame', Infinity]] as const)('reads the images of an answer once for its price, its health and its caller: %s', async (_name, opening) => {
+    const whole = response(200, { data: [{ b64_json: png(1536, 1024) }, { b64_json: png(1280, 720) }] });
+    const { handler, negotiator, sendProxyRequest } = makeHandler([whole]);
+    if (opening !== null) {
+      sendProxyRequest.mockImplementation(((_request: SerializedHttpRequest, onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) =>
+        answerStream(onResponse, onChunk, imageEvents(1280, 720), opening)) as never);
+    }
+    const context = { sellerPeerId: imagePeer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images' as const, attributes: {} };
+    const priced: bigint[] = [];
+    negotiator.estimateCostFromResponse.mockImplementation(((...args: Parameters<BuyerPaymentNegotiator['estimateCostFromResponse']>) => {
+      priced.push(computeFinalUnitBilling(imageModel, context, args[1], { kind: 'image', image: { size: '1536x1024' } }, args[7]).costUsdc);
+    }) as never);
+    const onImageSizeMismatch = vi.fn();
+    const parse = vi.spyOn(JSON, 'parse');
+    const parsesOfImage = (): number => parse.mock.calls.filter(([text]) => String(text).includes(png(1280, 720))).length;
+    try {
+      checkImageAnswer(opening === null ? whole.body : imageEvents(1280, 720), '1536x1024');
+      const parsesOfOneRead = parsesOfImage();
+      expect(parsesOfOneRead).toBeGreaterThan(0);
+      parse.mockClear();
+      const answer = await handler.sendRequest(imagePeer, imageRequest('1536x1024'), { onResponseStart: vi.fn(), onResponseChunk: vi.fn() }, { onImageSizeMismatch });
+      expect(answer.statusCode).toBe(200);
+      expect(parsesOfImage()).toBe(parsesOfOneRead);
+    } finally {
+      parse.mockRestore();
+    }
+    expect(priced).toEqual([opening === null ? 40_000n : 0n]);
+    expect(onImageSizeMismatch.mock.calls).toEqual([[{ requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: opening !== null }]]);
+  });
+
+  it('tells its caller of no wrong image when there is none, or an error took the place of the answer', async () => {
+    for (const [answer, size] of [[smaller, '1536x1024'], [smaller, '1280x720'], [smaller, 'auto']] as const) {
+      const onImageSizeMismatch = vi.fn();
+      await makeHandler([answer]).handler.sendRequest(imagePeer, imageRequest(size), undefined, { onImageSizeMismatch });
+      expect(onImageSizeMismatch).not.toHaveBeenCalled();
+    }
+  });
 
   it('replaces a wrong answer until the caller got bytes of it', async () => {
     const run = async (callbacks: object | undefined, opening = 0): Promise<number> => {
