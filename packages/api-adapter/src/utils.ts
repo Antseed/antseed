@@ -705,6 +705,11 @@ export function chatReasoningText(message: Record<string, unknown>): string {
   return isEncryptedReasoning(message, field) ? '' : field;
 }
 
+/** Whether a Chat Completions message or stream delta carries reasoning apart from its content, readable or encrypted. */
+export function carriesChatReasoning(message: Record<string, unknown>): boolean {
+  return message.reasoning_encrypted === true || chatReasoningField(message).length > 0;
+}
+
 function chatReasoningField(message: Record<string, unknown>): string {
   if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) return message.reasoning_content;
   return typeof message.reasoning === 'string' ? message.reasoning : '';
@@ -1038,7 +1043,8 @@ export interface ChatStreamFinishInfo {
 }
 
 export interface ChatStreamCallbacks {
-  onText(delta: string): void;
+  /** `reasoned`: the seller has sent reasoning, apart from the text, by now. */
+  onText(delta: string, reasoned: boolean): void;
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
@@ -1051,27 +1057,35 @@ export interface ChatStreamCallbacks {
 const LEAKED_THINK_CLOSERS = ['</mm:think>', '</think>'];
 
 /**
- * Removes a closing think tag that opens a Chat Completions answer: some sellers cut the model's reasoning
- * off but leave the tag that ended it in `content`. A tag nothing follows is the answer itself, so `push`
- * holds it back until more text comes. `flush` gives up what is held: without the tag beside a tool call,
- * else as it came.
+ * Removes a closing think tag that opens a Chat Completions answer: some sellers send the model's reasoning
+ * apart but leave the tag that ended it in `content`. Without reasoning (`reasoned`) the tag is the model's own
+ * text and stays, as does one that a sentence goes on after (`</think> closes a block.`): a leaked tag has the
+ * answer or a line break right behind it. A tag nothing follows is the answer itself, so `push` holds it back
+ * until more text comes. `flush` gives up what is held: without the tag beside a tool call, else as it came.
  */
 export function createLeakedThinkCloserFilter(): {
-  push(delta: string): string;
+  push(delta: string, reasoned: boolean): string;
   flush(toolCalled: boolean): string;
 } {
   let held = '';
   let settled = false;
   const closerOf = (text: string): string | undefined => LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag));
   return {
-    push(delta) {
+    push(delta, reasoned) {
       if (settled) return delta;
       const text = held + delta;
       const closer = closerOf(text);
-      settled = closer ? text.trimEnd() !== closer : !LEAKED_THINK_CLOSERS.some((tag) => tag.startsWith(text));
-      held = settled ? '' : text;
-      if (!settled) return '';
-      return closer ? text.slice(closer.length) : text;
+      const needsMoreText = closer
+        ? text.trimEnd() === closer
+        : LEAKED_THINK_CLOSERS.some((tag) => tag.startsWith(text));
+      if (needsMoreText) {
+        held = text;
+        return '';
+      }
+      settled = true;
+      held = '';
+      const rest = text.slice(closer?.length ?? 0);
+      return reasoned && !/^[ \t]+\S/.test(rest) ? rest : text;
     },
     flush(toolCalled) {
       const text = held;
@@ -1099,6 +1113,7 @@ export function createChatStreamParser(
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   let sawDoneMarker = false;
+  let reasoned = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
@@ -1178,9 +1193,9 @@ export function createChatStreamParser(
           finishReason = firstChoice.finish_reason;
         }
 
-        if (delta) {
-          const reasoningDelta = chatReasoningField(delta);
-          if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
+        if (delta && carriesChatReasoning(delta)) {
+          reasoned = true;
+          onReasoningDelta(delta, chatReasoningField(delta));
         }
 
         // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
@@ -1189,7 +1204,7 @@ export function createChatStreamParser(
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
-          callbacks.onText(textDelta);
+          callbacks.onText(textDelta, reasoned);
         }
 
         for (const tcRaw of deltaToolCalls) {

@@ -1,4 +1,4 @@
-import type { NamespacedTool } from './canonical.js';
+import { responsesToolNameFields, type NamespacedTool } from './canonical.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
@@ -219,8 +219,8 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const parser = createChatStreamParser({
-    onText(delta) {
-      emitText(thinkCloser.push(delta));
+    onText(delta, reasoned) {
+      emitText(thinkCloser.push(delta, reasoned));
     },
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());
@@ -1019,7 +1019,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           type: 'function_call',
           id: openAIResponsesFunctionCallId(toolCall.id),
           call_id: toolCall.id,
-          ...clientTool(toolCall.name),
+          ...responsesToolNameFields(toolCall.name, options.namespacedTools),
           arguments: toolCall.arguments,
           status: openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
         },
@@ -1038,9 +1038,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     output_text: '',
     usage: openAIResponsesUsage(usage),
   });
-
-  // A call to a function from a `namespace` tool goes back under the name and namespace the client gave it.
-  const clientTool = (name: string): { name: string; namespace?: string } => options.namespacedTools?.get(name) ?? { name };
 
   const ensureResponseCreated = (
     emitted: Array<{ event?: string; data: unknown | string }>,
@@ -1177,7 +1174,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               type: 'function_call',
               id: itemId,
               call_id: toolCall.id,
-              ...clientTool(toolCall.name),
+              ...responsesToolNameFields(toolCall.name, options.namespacedTools),
               arguments: '',
               status: 'in_progress',
             },

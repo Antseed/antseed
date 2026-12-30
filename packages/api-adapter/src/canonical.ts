@@ -2,7 +2,9 @@ import {
   adapterThinkingSignature,
   adapterThinkingTextFor,
   anthropicStopReasonToCanonical,
+  carriesChatReasoning,
   chatReasoningText,
+  createLeakedThinkCloserFilter,
   extractReportedUsage,
   hasReasoningText,
   isNonEmptyString as isMarkableText,
@@ -17,7 +19,6 @@ import {
   openAIResponsesUsage,
   parseJsonSafe,
   reasoningUsageFields,
-  createLeakedThinkCloserFilter,
   responsesEndTurn,
   responsesReasoningTextFor,
   textFromResponsesContent,
@@ -982,6 +983,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.instructions === 'string') appendInstructions(request, body.instructions);
   // Before the input: an earlier call to a namespaced function takes the name its tool has here.
   if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
+  const calledToolName = createCalledToolNamer(request.tools);
 
   const instructionMessages: InstructionMessage[] = [];
   const input = body.input;
@@ -1017,7 +1019,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
           type: 'function_call',
           id: typeof msg.call_id === 'string' && msg.call_id.length > 0
             ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
-          name: calledToolName(request.tools, msg),
+          name: calledToolName(msg),
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
           ...reasoning.take(),
         });
@@ -1094,7 +1096,7 @@ export function normalizeOpenAIChatResponseBody(
   const thinkCloser = createLeakedThinkCloserFilter();
   // A refusal is the model's answer: it is carried as text, as a streamed one is.
   const content = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
-  const text = thinkCloser.push(content) + thinkCloser.flush(toolCalls.length > 0);
+  const text = thinkCloser.push(content, carriesChatReasoning(message)) + thinkCloser.flush(toolCalls.length > 0);
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
     output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
@@ -1247,6 +1249,14 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
   };
 }
 
+/** How a Responses client named the tool behind a seller's call: with its `namespace` when it came out of one. */
+export function responsesToolNameFields(
+  name: string,
+  namespacedTools: ReadonlyMap<string, NamespacedTool> | undefined,
+): { name: string; namespace?: string } {
+  return namespacedTools?.get(name) ?? { name };
+}
+
 export function renderCanonicalResponseToOpenAIResponsesBody(
   response: CanonicalLlmResponse,
   namespacedTools?: ReadonlyMap<string, NamespacedTool>,
@@ -1281,7 +1291,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(
       type: 'function_call',
       id: openAIResponsesFunctionCallId(item.id),
       call_id: item.id,
-      ...(namespacedTools?.get(item.name) ?? { name: item.name }),
+      ...responsesToolNameFields(item.name, namespacedTools),
       arguments: stringifyToolArguments(item.arguments),
       status: openAIResponsesItemStatus(ending, item === last, item.arguments),
     });
@@ -1868,10 +1878,31 @@ function freeToolName(taken: ReadonlySet<string>, namespace: unknown, name: stri
   return free;
 }
 
-/** The name an earlier call is sent under: its tool's, or one no active tool has when its tool is gone. */
-function calledToolName(tools: CanonicalFunctionTool[] | undefined, call: Record<string, unknown>): string {
-  const name = typeof call.name === 'string' ? call.name : '';
-  return toolNamed(tools, call)?.name ?? freeToolName(new Set(tools?.map((tool) => tool.name)), call.namespace, name);
+/**
+ * Names the earlier calls of one request: a call goes under its tool's name, or when its tool is gone under one
+ * that no active tool and no other gone tool has, the same for each call to it.
+ */
+function createCalledToolNamer(tools: CanonicalFunctionTool[] | undefined): (call: Record<string, unknown>) => string {
+  const taken = new Set(tools?.map((tool) => tool.name));
+  const goneToolNames = new Map<string, string>();
+  return (call) => {
+    const active = toolNamed(tools, call);
+    if (active) return active.name;
+    const name = typeof call.name === 'string' ? call.name : '';
+    const key = JSON.stringify([call.namespace ?? '', name]);
+    let sent = goneToolNames.get(key);
+    if (sent === undefined) {
+      sent = freeToolName(taken, call.namespace, name);
+      taken.add(sent);
+      goneToolNames.set(key, sent);
+    }
+    return sent;
+  };
+}
+
+function isResponsesFunctionTool(value: unknown): value is Record<string, unknown> & { name: string } {
+  const tool = value as Record<string, unknown> | null;
+  return tool?.type === 'function' && typeof tool.name === 'string' && tool.name.length > 0;
 }
 
 /**
@@ -1882,23 +1913,18 @@ function calledToolName(tools: CanonicalFunctionTool[] | undefined, call: Record
  */
 function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
   const out: CanonicalFunctionTool[] = [];
-  const functions = (values: unknown[]): Array<Record<string, unknown> & { name: string }> =>
-    values.filter((value): value is Record<string, unknown> & { name: string } => {
-      const tool = value as Record<string, unknown> | null;
-      return tool?.type === 'function' && typeof tool.name === 'string' && tool.name.length > 0;
-    });
   const push = (tool: Record<string, unknown>, name: string, origin?: NamespacedTool): void => {
     const entry = normalizeOpenAIFunctionTool(tool, true);
     if (entry) out.push({ ...entry, name, ...(origin ? { origin } : {}) });
   };
-  const taken = new Set(functions(tools).map((tool) => tool.name));
+  const taken = new Set(tools.filter(isResponsesFunctionTool).map((tool) => tool.name));
   for (const raw of tools) {
     const group = raw as Record<string, unknown> | null;
     if (group?.type !== 'namespace' || typeof group.name !== 'string' || !group.name || !Array.isArray(group.tools)) {
-      for (const tool of functions([raw])) push(tool, tool.name);
+      if (isResponsesFunctionTool(raw)) push(raw, raw.name);
       continue;
     }
-    for (const tool of functions(group.tools)) {
+    for (const tool of group.tools.filter(isResponsesFunctionTool)) {
       const origin = { namespace: group.name, name: tool.name };
       if (toolNamed(out, origin)) continue;
       const name = freeToolName(taken, group.name, tool.name);

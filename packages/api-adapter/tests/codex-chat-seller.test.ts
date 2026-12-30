@@ -53,11 +53,13 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
   const itemTypes = (response: Json): string[] => response.output.map((item: Json) => item.type);
 
   for (const tag of ['</mm:think>', '</think>']) {
-    it(`is removed when text follows it, the same buffered and streamed, however the deltas cut it: ${tag}`, () => {
-      const said = 'Now let me rerun the tests.';
-      const text = tag + said;
+    it(`is removed when the seller sent reasoning and text follows it, the same buffered and streamed, however the deltas cut it: ${tag}`, () => {
+      const answer = 'Now let me rerun the tests.';
+      const text = tag + answer;
       const call = { tool_calls: [{ index: 0, ...run }] };
       for (const reasoned of [true, false]) {
+        // Without reasoning nothing says that the tag was leaked: it is the model's own text.
+        const said = reasoned ? answer : text;
         for (const called of [true, false]) {
           const types = called ? ['message', 'function_call'] : ['message'];
           const message = { role: 'assistant', content: text, ...(reasoned ? { reasoning_content: 'Hm.' } : {}), ...(called ? { tool_calls: [run] } : {}) };
@@ -99,6 +101,30 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
       expect(JSON.parse(buffered(RESPONSES, message)).output_text).toBe(text);
       expect(JSON.parse(buffered(MESSAGES, message)).content).toEqual([{ type: 'text', text }]);
     }
+  });
+
+  it.each(['</think> closes a reasoning block.', '</mm:think>\tcloses one too.'])(
+    'stays when a sentence goes on after it, even after reasoning: %j', (text) => {
+      for (const deltas of [[text], [...text]]) {
+        const frames = [thoughts, ...deltas.map((content) => chunk({ content })), chunk({}, 'stop')];
+        expect(streamedText(stream(RESPONSES, frames))).toBe(text);
+        expect(streamedText(stream(MESSAGES, frames))).toBe(text);
+      }
+      const message = { role: 'assistant', content: text, reasoning_content: 'Hm.' };
+      expect(JSON.parse(buffered(RESPONSES, message)).output_text).toBe(text);
+      expect(JSON.parse(buffered(MESSAGES, message)).content).toEqual([{ type: 'text', text }]);
+    });
+
+  it.each([
+    ['a line break', { reasoning_content: 'Hm.' }, '</think>\n\nDone.', '\n\nDone.'],
+    ['a space and a line break', { reasoning: 'Hm.' }, '</think> \nDone.', ' \nDone.'],
+    ['text, after encrypted reasoning', { reasoning_content: 'opaque', reasoning_encrypted: true }, '</think>Done.', 'Done.'],
+  ])('is removed before %s', (_case, reasoning, text, said) => {
+    for (const deltas of [[text], [...text]]) {
+      const frames = [chunk({ role: 'assistant', ...reasoning }), ...deltas.map((content) => chunk({ content })), chunk({}, 'stop')];
+      expect(streamedText(stream(RESPONSES, frames))).toBe(said);
+    }
+    expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', content: text, ...reasoning })).output_text).toBe(said);
   });
 
   it.each(['<', '</thi', '</thinking>Hi', 'Use </think> to close.', '<think>a</think>b', '```\n</think>\n```'])(
@@ -249,6 +275,25 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     expect(blocks.find((block: Json) => block.type === 'tool_use')).toMatchObject({ id: 'call_1', name });
     expect(blocks.find((block: Json) => block.type === 'tool_result')).toMatchObject({ tool_use_id: 'call_1' });
     expect(names(messages)).toEqual(active);
+  });
+
+  it('never share a name between earlier calls to different tools that are all gone', () => {
+    const earlier = [
+      { namespace: 'docs', name: 'search' }, { namespace: 'mail', name: 'search' }, { name: 'search' }, { name: 'mail__search' },
+      // Called again: the name it was given the first time.
+      { namespace: 'mail', name: 'search' }, { namespace: 'docs', name: 'search' },
+    ];
+    const history = earlier.flatMap((called, index) => [
+      { type: 'function_call', call_id: `call_${index}`, arguments: '{}', ...called },
+      { type: 'function_call_output', call_id: `call_${index}`, output: 'ok' },
+    ]);
+    const expected = ['search', 'mail__search', 'search_2', 'mail__search_2', 'mail__search', 'search'];
+    const chat = send([fn('open')], history).body;
+    expect(chat.messages.flatMap((message: Json) => message.tool_calls ?? []).map((call: Json) => call.function.name)).toEqual(expected);
+    const messages = send([fn('open')], history, MESSAGES).body;
+    const blocks = messages.messages.flatMap((message: Json) => message.content);
+    expect(blocks.filter((block: Json) => block.type === 'tool_use').map((block: Json) => block.name)).toEqual(expected);
+    expect(names(chat)).toEqual(['open']);
   });
 
   it('come back with their own name and namespace, streamed and buffered', () => {
