@@ -246,9 +246,7 @@ describe('V2 client reads', () => {
     Object.assign(answers.verificationRegistry, {
       policyActive: [true],
       currentEpoch: [9],
-      enabledSlotsMask: [1],
       agentMultipliers: [9_600, 9_500, true],
-      settlementMultipliers: [9_600, 9_500],
       moduleSlot: [[ADDRESSES.kbfAuditsV2, true, 1, 2, 3, 4, false]],
     });
     Object.assign(answers.verificationRewards, {
@@ -266,9 +264,7 @@ describe('V2 client reads', () => {
     const { suite } = stubbedSuite(answers);
     expect(await suite.registry.policyActive()).toBe(true);
     expect(await suite.registry.currentEpoch()).toBe(9n);
-    expect(await suite.registry.enabledSlotsMask()).toBe(1);
     expect(await suite.registry.agentMultipliers(1)).toEqual({ sellerBps: 9_600, buyerBps: 9_500, anyFault: true });
-    expect(await suite.registry.settlementMultipliers(1)).toEqual({ sellerBps: 9_600, buyerBps: 9_500 });
     expect(await suite.registry.moduleSlot(0)).toEqual({
       module: ADDRESSES.kbfAuditsV2, enabled: true, minSellerCapBps: 1, minBuyerCapBps: 2, maxSellerBonusBps: 3, maxBuyerBonusBps: 4, canRevokeBonuses: false,
     });

@@ -9,27 +9,20 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  * role. Removing a role moves `revocationNonce`, which resets every open report round.
  */
 export const AUDITOR_REGISTRY_ABI = [
-  'function actorsAt(uint256, uint32 roleMask) view returns (address[])',
-  'function auditorAt(uint256 index) view returns (address)',
   'function auditorCount() view returns (uint256)',
   'function auditorProfile(address auditor) view returns ((string name, string iconUri, string url))',
   'function canActAt(address auditor, uint256, uint32 requiredRole) view returns (bool)',
   'function currentEpoch() view returns (uint256)',
   'function emissionsGate() view returns (address)',
-  'function hasRoleAt(address auditor, uint256, uint32 roleMask) view returns (bool)',
-  'function isListed(address auditor) view returns (bool)',
   'function MAX_AUDITORS() view returns (uint256)',
   'function MAX_PROFILE_NAME_BYTES() view returns (uint256)',
   'function MAX_PROFILE_URI_BYTES() view returns (uint256)',
-  'function payoutOf(address auditor) view returns (address)',
   'function payoutOfAt(address auditor, uint256 epoch) view returns (address)',
   'function revocationNonce() view returns (uint256)',
-  'function revocationNonceAt(uint256) view returns (uint256)',
   'function ROLE_BILLING() view returns (uint32)',
   'function ROLE_KBF() view returns (uint32)',
   'function ROLE_TEE_ATTESTATION() view returns (uint32)',
   'function roles(address auditor) view returns (uint32 roleMask)',
-  'function rolesAt(address auditor, uint256) view returns (uint32)',
   'function auditorsAt(uint256, uint32 roleMask) view returns (address[])',
   'function clearAuditorProfile(address auditor)',
   'function setAuditorPayout(address auditor, address newPayout)',
@@ -73,10 +66,6 @@ export class AuditorRegistryClient extends VerificationContractClient {
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   /** `auditor`'s role mask now; 0 when it has none. */
   async roles(auditor: string): Promise<number> { return Number(await this.readOne('roles', auditor)); }
-  async rolesAt(auditor: string, epoch: number | bigint): Promise<number> { return Number(await this.readOne('rolesAt', auditor, big(epoch))); }
-  async hasRoleAt(auditor: string, epoch: number | bigint, roleMask: number): Promise<boolean> {
-    return Boolean(await this.readOne('hasRoleAt', auditor, big(epoch), roleMask));
-  }
   /** Whether `auditor` may act with `requiredRole`, as a module asks it. */
   async canActAt(auditor: string, epoch: number | bigint, requiredRole: number): Promise<boolean> {
     return Boolean(await this.readOne('canActAt', auditor, big(epoch), requiredRole));
@@ -86,8 +75,6 @@ export class AuditorRegistryClient extends VerificationContractClient {
     return (await this.readOne<string[]>('auditorsAt', big(epoch), roleMask)).map((address) => getAddress(address));
   }
   async auditorCount(): Promise<number> { return Number(await this.readOne('auditorCount')); }
-  async auditorAt(index: number): Promise<string> { return getAddress(await this.readOne<string>('auditorAt', index)); }
-  async isListed(auditor: string): Promise<boolean> { return Boolean(await this.readOne('isListed', auditor)); }
   async revocationNonce(): Promise<bigint> { return this.readOne<bigint>('revocationNonce'); }
   /** `revocationNonce()` at a historical block tag, used to seed partial `AuditorRolesSet` log scans. */
   async revocationNonceAtBlock(blockTag: number | string): Promise<bigint> {
@@ -98,8 +85,6 @@ export class AuditorRegistryClient extends VerificationContractClient {
     });
     return this.iface.decodeFunctionResult('revocationNonce', data)[0] as bigint;
   }
-  /** Where `auditor`'s credits go now. */
-  async payoutOf(auditor: string): Promise<string> { return getAddress(await this.readOne<string>('payoutOf', auditor)); }
   /** Where `auditor`'s credits for `epoch` go (a change applies from the next epoch); defaults to `auditor`. */
   async payoutOfAt(auditor: string, epoch: number | bigint): Promise<string> {
     const payout = getAddress(await this.readOne<string>('payoutOfAt', auditor, big(epoch)));
