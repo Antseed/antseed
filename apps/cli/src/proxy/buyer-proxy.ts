@@ -3,12 +3,7 @@ import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
-import {
-  STREAM_ERROR_CODE_TRAILER,
-  STREAM_ERROR_MESSAGE_TRAILER,
-  STREAM_ERROR_TRAILER_HEADER,
-  sanitizeStreamErrorTrailerValue,
-} from '../http/stream-interruption.js'
+import { addStreamErrorTrailer, STREAM_ERROR_TRAILER_HEADER } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
@@ -6715,27 +6710,20 @@ export class BuyerProxy {
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
-    // Asked once the seller's stream has ended, before the adapter ends the client's.
-    const adapterDroppedAnswer = (): boolean => streamResponseAdapter !== null && sellerTracker?.droppedInTranslation() === true
+    // Asked once the seller's stream has ended, before the adapter ends the client's; answered once.
+    let droppedAnswer: boolean | undefined
+    const adapterDroppedAnswer = (): boolean =>
+      droppedAnswer ??= streamResponseAdapter !== null && sellerTracker?.droppedInTranslation() === true
     const failDroppedAnswer = (): SerializedHttpResponseChunk[] => streamResponseAdapter?.failStream(
       requestForPeer.requestId, 'Part of the answer from the seller was lost', 'upstream_stream_interrupted') ?? []
     // Ends a started stream that failed. A client that was `told` in the stream gets a normal end, with a
-    // trailer for the gateway and the system proxy; any other must not take what it got for a whole answer.
+    // trailer, which the gateway and the system proxy pass on; any other must not take what it got for a whole answer.
     const endFailedStream = (told: boolean, code: string, message: string): void => {
       if (!told) {
         breakOffReply(res)
         return
       }
-      if (advertisedStreamErrorTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
-        try {
-          res.addTrailers({
-            [STREAM_ERROR_CODE_TRAILER]: sanitizeStreamErrorTrailerValue(code, 'upstream_stream_interrupted'),
-            [STREAM_ERROR_MESSAGE_TRAILER]: sanitizeStreamErrorTrailerValue(message, 'Upstream stream failed'),
-          })
-        } catch {
-          // Best-effort: only chunked HTTP/1.1 transports support trailing headers.
-        }
-      }
+      if (advertisedStreamErrorTrailer) addStreamErrorTrailer(res, { code, message })
       res.end()
     }
     // For native streams, defer committing HTTP headers until the first non-empty payload byte

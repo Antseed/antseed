@@ -15,7 +15,7 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
-import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
+import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -338,8 +338,7 @@ export class SystemProxyServer {
             return
           }
           const resHeaders = buildResponseHeaders(proxyRes, req, forwardRule)
-          res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
-          onProxyResError = pipeUpstreamResponse(proxyRes, res, `buyer proxy response error (${host})`)
+          onProxyResError = pipeBuyerResponse(proxyRes, res, resHeaders, `buyer proxy response error (${host})`)
         },
       )
 
@@ -479,8 +478,7 @@ export class SystemProxyServer {
     const resHeaders = buildResponseHeaders(proxyRes, originalReq, forwardRule)
     const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
-      res.writeHead(proxyRes.statusCode ?? 200, resHeaders)
-      return pipeUpstreamResponse(proxyRes, res, 'responses non-sse error')
+      return pipeBuyerResponse(proxyRes, res, resHeaders, 'responses non-sse error')
     }
 
     resHeaders['content-type'] = 'text/event-stream; charset=utf-8'
@@ -583,6 +581,22 @@ export class SystemProxyServer {
     else upstreamReq.end()
   }
 
+}
+
+/** Passes on the buyer proxy's reply as it is, with the trailer that says its stream failed. */
+function pipeBuyerResponse(
+  proxyRes: http.IncomingMessage,
+  res: http.ServerResponse,
+  headers: http.OutgoingHttpHeaders,
+  label: string,
+): (reason?: string) => void {
+  res.writeHead(proxyRes.statusCode ?? 200, withStreamErrorTrailer(headers, proxyRes, res))
+  // Listens before the pipe does, which ends `res`.
+  proxyRes.once('end', () => {
+    const streamError = readStreamErrorTrailer(proxyRes)
+    if (streamError) addStreamErrorTrailer(res, streamError)
+  })
+  return pipeUpstreamResponse(proxyRes, res, label)
 }
 
 function pipeUpstreamResponse(
@@ -1006,19 +1020,17 @@ export class ResponsesSseNormalizer {
   private normalizeBlock(block: string): string {
     const frame = parseSseBlock(block)
     const event = frame?.event?.trim()
-    const readable = frame ? parseJsonObject(frame.data) : null
-    const type = readable && (event || readable['type'])
+    const parsed = frame ? parseJsonObject(frame.data) : null
+    const type = parsed && (event || parsed['type'])
     if (type === 'error' || type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') this.ended = true
     if (!frame || !event) {
       return `${block}\n\n`
     }
 
-    const { data } = frame
-    if (data === '[DONE]') {
+    if (frame.data === '[DONE]') {
       return `data: [DONE]\n\n`
     }
 
-    const parsed = parseJsonObject(data)
     if (!parsed) {
       return `${block}\n\n`
     }

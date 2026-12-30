@@ -1399,6 +1399,67 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
   }
 })
 
+test('Proxy: passes on the trailer that says a stream failed, and no other', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+  const failure = { [STREAM_ERROR_CODE_TRAILER]: 'upstream_stream_interrupted', [STREAM_ERROR_MESSAGE_TRAILER]: 'The seller did not finish' }
+  let head: http.OutgoingHttpHeaders = {}
+  let trailers: http.OutgoingHttpHeaders = {}
+  const buyer = await startFakeBuyerProxy((_req, res) => {
+    res.writeHead(200, { connection: 'close', ...head })
+    res.write(partial)
+    res.addTrailers(trailers)
+    res.end()
+    return true
+  })
+  const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+  const chat = { servername: 'api-b.example.test', path: '/v1/chat/completions', body: Buffer.from(JSON.stringify({ model: 'model-default', stream: true, messages: [{ role: 'user', content: 'hi' }] })) }
+  const workflow = { servername: 'workflow.example.test', path: '/profile-api/workflow', body: Buffer.from(JSON.stringify({ input: { messages: [{ role: 'user', content: [{ text: 'hi', type: 'output_text' }] }] } })) }
+  const sse = { 'content-type': 'text/event-stream' }
+  const ours = { trailer: STREAM_ERROR_TRAILER_HEADER }
+  try {
+    for (const [label, request, headers, sent, announced, received] of [
+      ['a stream that failed', chat, { ...sse, ...ours }, failure, STREAM_ERROR_TRAILER_HEADER, failure],
+      ['a stream that finished', chat, { ...sse, ...ours }, {}, STREAM_ERROR_TRAILER_HEADER, {}],
+      ['a failed reply to a Responses route that is no event stream', workflow, { 'content-type': 'application/json', ...ours }, failure, STREAM_ERROR_TRAILER_HEADER, failure],
+      ['another trailer beside it', chat, { ...sse, trailer: `X-Example-Note, ${STREAM_ERROR_TRAILER_HEADER}` }, { ...failure, 'x-example-note': 'not for clients' }, STREAM_ERROR_TRAILER_HEADER, failure],
+      ['only another trailer', chat, { ...sse, trailer: 'x-example-note' }, { 'x-example-note': 'not for clients' }, undefined, {}],
+    ] as const) {
+      head = headers
+      trailers = sent
+      const outcome = await httpsStreamRequest({ port: proxy.innerTlsPort, caCert: caKeys.certPem, ...request })
+      assert.equal(outcome.statusCode, 200, label)
+      assert.equal(outcome.endedCleanly, true, label)
+      assert.equal(outcome.body, partial, label)
+      assert.equal(outcome.headers['trailer'], announced, label)
+      assert.deepEqual({ ...outcome.trailers }, received, label)
+    }
+
+    // An HTTP/1.0 client has no trailers: it gets the answer without them.
+    head = { ...sse, ...ours }
+    trailers = failure
+    const reply = await new Promise<string>((resolve, reject) => {
+      const socket = tls.connect({ host: '127.0.0.1', port: proxy.innerTlsPort, servername: chat.servername, ca: caKeys.certPem }, () => {
+        socket.write(`POST ${chat.path} HTTP/1.0\r\nHost: ${chat.servername}\r\nContent-Type: application/json\r\nContent-Length: ${chat.body.length}\r\n\r\n`)
+        socket.write(chat.body)
+      })
+      let text = ''
+      socket.setEncoding('utf8')
+      socket.setTimeout(3_000, () => socket.destroy(new Error('no whole reply in time')))
+      socket.on('data', (chunk) => { text += chunk })
+      socket.once('error', reject)
+      socket.once('end', () => resolve(text))
+    })
+    assert.match(reply, /^HTTP\/1\.1 200 /)
+    assert.doesNotMatch(reply, /trailer|x-antseed-stream-error/i)
+    assert.ok(reply.endsWith(partial))
+  } finally {
+    await proxy.stop()
+    await buyer.close()
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
 test('ConversationSseAdapter: emits error event and suppresses finished_successfully on translated Chat Completions error frames', () => {
   const ctx = {
     conversationId: 'conv-err-1',
