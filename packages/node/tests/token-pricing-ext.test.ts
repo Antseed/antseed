@@ -79,11 +79,16 @@ function provider(pricing: ServiceTokenPricing, events: string[]): Provider {
   };
 }
 
-async function announce(providers: Provider[]): Promise<PeerAnnouncer> {
-  const announcer = new PeerAnnouncer({
+/** The seller's announcer before it has signed anything. */
+function unsigned(providers: Provider[]): PeerAnnouncer {
+  return new PeerAnnouncer({
     identity: SELLER, dht: { announce: async () => undefined } as never, region: 'us', reannounceIntervalMs: 60_000, signalingPort: 0,
     providers: providers.map((p) => ({ provider: p.name, services: p.services, maxConcurrency: 1 })), pricing: new Map(providers.map((p) => [p.name, p.pricing])),
   });
+}
+
+async function announce(providers: Provider[]): Promise<PeerAnnouncer> {
+  const announcer = unsigned(providers);
   await announcer.refreshMetadata();
   return announcer;
 }
@@ -430,6 +435,10 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     it('owes no more than the request and a prompt of the seller come to', () => {
       expect(owed(PRICED, chat('Hi'), 900_000_000, 900_000_000)).toBe((sizeOf(chat('Hi')) + 32_768) * 2);
       expect(owed(PRICED, chat([image]), 900_000_000)).toBe(sizeOf(chat([{ type: 'image_url' }])) + 5_160 + 32_768);
+      // Beside a stored conversation or what a tool of the upstream added, 200,000 more for the second it took.
+      for (const extra of [{ previous_response_id: 'resp_1' }, { tools: [{ type: 'web_search' }] }]) {
+        expect(owed(PRICED, chat([image], extra), 900_000_000)).toBe((sizeOf(chat([{ type: 'image_url' }], extra)) + 5_160 + 32_768 + 200_000) * 2);
+      }
     });
 
     const usage = { input_tokens: 200_001, input_tokens_details: { cache_write_tokens: 30_000 }, output_tokens: 1_000 };
@@ -467,6 +476,16 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   /** A stream comment of about this many tokens, which shows the client nothing. */
   const padding = (tokens: number) => `: ${'a '.repeat(tokens)}\n\n`;
   const TIER: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 8, outputUsdPerMillion: 10 }] };
+
+  it.each<[string, ServiceTokenPricing, number]>([
+    ['a flat price', FLAT, 1],
+    ['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 2 }, 2],
+    ['context tiers', TIER, 1],
+  ])('counts a cancelled answer at %s by all bytes of its inline image and the output it allows, not by the tokens it reported', async (_name, pricing, input) => {
+    await openChannel(pricing);
+    const body = request([{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(400_000)}` } }], 1_000);
+    expect(cancelled(body, anthropicStream({ input_tokens: 500_000 }, 512_000).join(''))).toBe(BigInt(estimateTokensFromBytesSampled(body) * input + 1_000));
+  });
 
   // The 1,000 output tokens the request allows, or 128,000 without a limit, each four times over.
   it.each([['an output limit', 1_000, 1_000], ['no output limit', undefined, 128_000]] as const)(
@@ -608,6 +627,18 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     // With room for its prices, the same buyer is served.
     const small = provider(four, anthropicStream({ input_tokens: 1 }, 1));
     expect((await serve(small, capable, undefined, {}, await announce([small]))).response.statusCode).toBe(200);
+  });
+
+  it('sells an extended service once its signed metadata carries the prices, in that version or a later one', async () => {
+    const p = provider(WRITES, anthropicStream({ input_tokens: 100 }, 10));
+    const announcer = unsigned([p]);
+    const capable = [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1];
+    const ask = async () => [(await serve(p, capable, undefined, {}, announcer)).response.statusCode, (await getModels(p, `/v1/models/${SERVICE}`, capable, announcer)).statusCode];
+    expect(await ask()).toEqual([400, 404]);
+    await announcer.refreshMetadata();
+    expect(await ask()).toEqual([200, 200]);
+    vi.spyOn(announcer, 'getMetadataForVersion').mockReturnValue({ version: 23 } as PeerMetadata);
+    expect(await ask()).toEqual([200, 200]);
   });
 
   it('serves an older buyer only at a price it reads: not when it names the provider whose prices it can\'t use', async () => {
