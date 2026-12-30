@@ -570,7 +570,7 @@ function conversationKeySource(
 ): ConversationKeySource {
   if (identity.sessionKey.startsWith('synthetic-')) return 'prompt_prefix'
   const sessionHeader = Object.entries(headers).some(([name, value]) => typeof value === 'string' && value.trim() === identity.sessionKey
-    && /^(?:x-.+-session-id|thread-id|session-id|x-session-id|x-session-affinity|session_id)$/i.test(name))
+    && /^(?:x-.+-session-id|thread-id|session-id|x-session-id|x-session-affinity)$/i.test(name))
   const cacheKey = body?.['prompt_cache_key']
   return !sessionHeader && typeof cacheKey === 'string' && cacheKey.trim() === identity.sessionKey ? 'prompt_cache_key' : 'tool_session'
 }
