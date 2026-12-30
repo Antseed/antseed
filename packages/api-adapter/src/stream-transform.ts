@@ -71,6 +71,8 @@ type CanonicalStreamEvent =
     endTurn?: boolean;
     usage: ReportedUsage;
     toolCalls: CanonicalStreamToolCall[];
+    /** What the source wrote last, where its events may have been held back. */
+    lastWritten?: 'text' | number | null;
   }
   // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
   | { type: 'response_error'; message: string; code: string | null };
@@ -253,6 +255,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
         endTurn: responsesEndTurn(info.toolCalls.length),
         usage: info.usage,
         toolCalls: info.toolCalls,
+        lastWritten: info.lastWritten,
       });
     },
     onError(failure) {
@@ -1227,6 +1230,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
             continue;
           }
+          lastWritten = event.lastWritten ?? lastWritten;
           const ending = openAIResponsesEnding(event.finishReason);
           const items = answerItems(ending);
           const msgId = getMessageId();

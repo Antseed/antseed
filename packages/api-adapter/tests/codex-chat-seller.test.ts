@@ -417,6 +417,96 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       expect(added(feed(chunk({ tool_calls: [{ ...first(), ...part('search', '{') }] })))).toHaveLength(1);
     });
 
+    /** The streamed answer to a request with `declared` tools; each frame is a chat delta, or the parts of its calls. */
+    const answer = (frames: Array<Json | Json[]>, { to = RESPONSES, declared = tools, forced, earlier = [], finish = 'tool_calls' }: {
+      to?: ServiceApiProtocol; declared?: Json[]; forced?: Json; earlier?: string[]; finish?: string;
+    } = {}): Json[] => {
+      const history = earlier.flatMap((name, index) => [
+        { type: 'function_call', call_id: `old_${index}`, name, arguments: '{}' }, { type: 'function_call_output', call_id: `old_${index}`, output: 'ok' },
+      ]);
+      const { namespacedTools, toolNames, forcedToolName } = send(declared, [...history, { role: 'user', content: 'hi' }], CHAT, forced && { type: 'function', ...forced });
+      return stream(to, [...frames.map((frame) => chunk(Array.isArray(frame) ? { tool_calls: frame } : frame)), chunk({}, finish)], { namespacedTools, toolNames, forcedToolName });
+    };
+    const named = (items: Json[]): Array<string | undefined>[] => items.map((item) => [item.namespace, item.name]);
+    const read = [fn('read'), fn('read_file'), fn('write')];
+
+    it.each<[string, string, string, Json[], string]>([
+      ['go', 'go', 'go', [namespace('one', [fn('gogo')])], 'gogo'],
+      ['s', 'sh_exec', 'sh_exec', [namespace('remote', [fn('ssh_exec')])], 'ssh_exec'],
+      ['go', 'go', 'go', [fn('gogo')], 'gogo'],
+    ])('never get a call to a function that is gone, which the seller still saw: %s + %s for %s', (one, two, gone, declared, active) => {
+      const deltas = [[{ ...first(), ...part(one, '{') }], [part(two, '}')]];
+      // The gone one was forced: the call is to it, and the client refuses it as it does a whole answer's.
+      for (const earlier of [[], [gone]]) {
+        const out = answer(deltas, { declared, earlier, forced: { name: gone } });
+        for (const items of [added(out), out.at(-1)!.response.output]) expect(named(items)).toEqual([[undefined, gone]]);
+      }
+      // Only an earlier call names it: nothing says which of the two is meant.
+      const unforced = answer(deltas, { declared, earlier: [gone] });
+      expect([added(unforced), unforced.at(-1)!.type]).toEqual([[], 'response.failed']);
+      const messages = answer(deltas, { declared, earlier: [gone], to: MESSAGES });
+      expect([messages.some((event) => event.type === 'content_block_start'), messages.at(-1)!.type]).toEqual([false, 'error']);
+      // The active one, forced or the only one the seller saw.
+      for (const options of [{ earlier: [gone], forced: { ...(declared[0]!.type === 'namespace' ? { namespace: declared[0]!.name } : {}), name: active } }, {}]) {
+        expect(answer(deltas, { declared, ...options }).at(-1)!.response.output).toEqual([expect.objectContaining({ name: active })]);
+      }
+    });
+
+    it.each(['gogo', 'testtest'])('get a call whose name so far is sent again and again, wherever its arguments begin: %s', (name) => {
+      const half = name.slice(0, name.length / 2);
+      const parts = [half, half, ...[...name.slice(half.length)].map((_, index) => name.slice(0, half.length + index + 1))];
+      for (let begin = 0; begin < parts.length; begin++) {
+        const deltas = parts.map((so_far, index) => [{ ...(index === 0 ? first() : {}), ...part(so_far, index === begin ? '{' : '') }]);
+        for (const forced of [undefined, { name }]) {
+          const out = answer([...deltas, [part(undefined, '}')]], { declared: [fn(name)], forced });
+          expect([out.at(-1)!.type, named(added(out)), out.at(-1)!.response.output?.[0]?.arguments]).toEqual(['response.completed', [[undefined, name]], '{}']);
+        }
+      }
+    });
+
+    it('get no finished call when the name turns out to be another than the one sent', () => {
+      for (const [declared, parts] of [
+        [[fn('gogo')], [part('go', '{'), part('go', '}'), part('gog', '')]],
+        [read, [part('read', ''), part(undefined, '{'), part('_file', '}')]],
+        [[fn('go'), fn('gogo')], [part('go', ''), part(undefined, '{'), part('go', '}')]],
+      ] as Array<[Json[], Json[]]>) {
+        const out = answer(parts.map((delta, index) => [{ ...(index === 0 ? first() : {}), ...delta }]), { declared });
+        expect(added(out)).toHaveLength(1);
+        expect(out.some((event) => event.type === 'response.output_item.done')).toBe(false);
+        expect(out.at(-1)!.type).toBe('response.failed');
+      }
+    });
+
+    it('stream a call whose name begins another one from the first arguments that come without a name', () => {
+      for (const to of [RESPONSES, MESSAGES]) {
+        const { namespacedTools, toolNames } = send(read);
+        const { feed } = open({ to, namespacedTools, toolNames });
+        const starts = (toolCall: Json): number =>
+          feed(chunk({ tool_calls: [toolCall] })).filter((event) => event.type === 'response.output_item.added' || event.type === 'content_block_start').length;
+        expect([starts({ ...first(0), ...part('read', '', 0) }), starts(part(undefined, '{"path":', 0)), starts(part(undefined, '"a"}', 0))]).toEqual([0, 1, 0]);
+        expect([starts({ ...first(1), ...part('read', '{"path":', 1) }), starts(part(undefined, '"b"}', 1))]).toEqual([0, 1]);
+        expect(starts({ ...first(2), ...part('write', '{}', 2) })).toBe(1);
+      }
+    });
+
+    it('stay before the text that comes after them, and an answer cut at the limit was cut in what the seller wrote last', () => {
+      const statuses = (out: Json[]): string[][] => out.at(-1)!.response.output.map((item: Json) => [item.name ?? item.type, item.status]);
+      for (const declared of [read, [fn('read'), fn('write')]]) {
+        const text = [[{ ...first(), ...part('read', '{}') }], { content: 'The answer' }, { content: ' is' }];
+        const out = answer(text, { declared, finish: 'length' });
+        expect(statuses(out)).toEqual([['read', 'completed'], ['message', 'incomplete']]);
+        expect(out.at(-1)!.response.output_text).toBe('The answer is');
+        const blocks = answer(text, { declared, finish: 'length', to: MESSAGES }).filter((event) => event.type === 'content_block_start');
+        expect(blocks.map((event) => event.content_block.type)).toEqual(['tool_use', 'text']);
+
+        const parallel = [[{ ...first(0), ...part('read', '{', 0) }], [{ ...first(1), ...part('write', '{}', 1) }], [part(undefined, '}', 0)]];
+        expect(statuses(answer(parallel, { declared, finish: 'length' }))).toEqual([['read', 'incomplete'], ['write', 'completed']]);
+      }
+      // Text between two calls stays between them, reasoning after a call stays out.
+      const between = answer([[{ ...first(0), ...part('read', '{}', 0) }], { content: 'Then' }, { reasoning_content: 'Hm.' }, [{ ...first(1), ...part('write', '{}', 1) }]], { declared: read });
+      expect(statuses(between).map(([name]) => name)).toEqual(['read', 'message', 'write']);
+    });
+
     it('get a split call behind one that is still held', () => {
       const out = calls([[{ ...first(0), ...part('search', '', 0) }], [{ ...first(1), ...part('docs', '{', 1) }], [part('__search', '}', 1)]]);
       expect(out.at(-1)!.response.output.map((item: Json) => [item.call_id, item.namespace, item.name, item.arguments]))

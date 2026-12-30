@@ -17,9 +17,11 @@ import {
   ADAPTER_REASONING_TAG,
   openAIResponsesMessageId,
   parseJsonObject,
+  type SellerToolNames,
 } from './utils.js';
 
-export interface ServiceApiRequestTransformResult {
+/** `toolNames` and `forcedToolName` are for `createStreamingAdapter`, which reads the name of a call by them. */
+export interface ServiceApiRequestTransformResult extends SellerToolNames {
   request: SerializedHttpRequest;
   streamRequested: boolean;
   requestedModel: string | null;
@@ -37,10 +39,6 @@ export interface ServiceApiRequestTransformResult {
    * to `createStreamingAdapter` and `transformResponse`, which then name a call to one as the client defined it.
    */
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
-  /** Every function in the request, by the name the seller sees: `createStreamingAdapter` reads a call's name by them. */
-  toolNames?: ReadonlySet<string>;
-  /** The one of them the request forces with its tool choice. */
-  forcedToolName?: string;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -159,8 +157,10 @@ export function transformRequest(
     transformedHeaders[CLIENT_STREAM_REQUESTED_HEADER] = streamRequested ? 'true' : 'false';
   }
 
-  const { toolChoice } = normalized;
-  const toolNames = new Set(normalized.tools?.map(({ name }) => name));
+  // A tool choice goes out only with tools, but it may name one that is gone, as an earlier call may.
+  const forcedToolName = normalized.tools?.length && typeof normalized.toolChoice === 'object' ? normalized.toolChoice.name : undefined;
+  const calledNames = normalized.input.flatMap((item) => (item.type === 'function_call' ? [item.name] : []));
+  const toolNames = new Set([...(normalized.tools ?? []).map(({ name }) => name), ...calledNames, forcedToolName ?? ''].filter(Boolean));
   return {
     request: {
       ...request,
@@ -173,7 +173,7 @@ export function transformRequest(
     includeReasoning: requestsReasoningState(options.from, body),
     namespacedTools: new Map((normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : []))),
     toolNames,
-    ...(typeof toolChoice === 'object' && toolNames.has(toolChoice.name) ? { forcedToolName: toolChoice.name } : {}),
+    ...(forcedToolName ? { forcedToolName } : {}),
   };
 }
 
