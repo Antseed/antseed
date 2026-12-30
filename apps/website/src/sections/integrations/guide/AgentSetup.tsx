@@ -21,7 +21,7 @@ export function AgentSetup({integration: i}: {integration: Integration}): JSX.El
         {toolSpecific
           ? <> Then it connects {i.name} with its own API key. If it ends without connecting {i.name}, follow the <a href={hasInstall ? '#install' : '#configure'}>steps below</a>.</>
           : hasInstall
-            ? <> Then install {i.name} and point it at the gateway with the <a href="#install">steps below</a> (already installed? skip to <a href="#configure">configuration</a>).</>
+            ? <> Then follow the <a href="#install">steps below</a> to connect {i.name} to the gateway.</>
             : <> Then point {i.name} at it with the <a href="#configure">configuration steps below</a>.</>}
         {' '}No account to create. Prefer to do it all by hand? The steps are below.
       </p>
