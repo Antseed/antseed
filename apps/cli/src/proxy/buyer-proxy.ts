@@ -2235,6 +2235,8 @@ export class BuyerProxy {
     requiredParameters: readonly string[]
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
+    /** Leave out the sellers that would need the request translated. */
+    nativeOnly?: boolean
     /** Route preview: no random spreading or probing, so it shows the expected order. */
     deterministic?: boolean
     /** Stable key of the conversation, so all its turns go to the seller holding its prompt cache. */
@@ -2274,6 +2276,10 @@ export class BuyerProxy {
       if (!offer) continue
       const verdict: ModelRouteVerdict = { peer, serviceId: plan.serviceId, offer, eligible: false, rank: null, reasons: [] }
       verdicts.set(peer.peerId, verdict)
+      if (input.nativeOnly && plan.selection?.requiresTransform) {
+        verdict.reasons.push('its API can not follow the tool choice')
+        continue
+      }
       const missingRequired = findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters)
       if (missingRequired.length > 0) {
         log(
@@ -5178,19 +5184,19 @@ export class BuyerProxy {
     // Both paths return an inference answer; only the router path buys a recommendation first.
     // Set only when the request goes through the router and passed its checks.
     let routerPeers: PeerInfo[] | null = null
-    let refusedTranslation: SerializedHttpResponse | null = null
+    const refusedToolChoice = toolChoiceRejection(serializedReq)
+    // Returned as it is when only a seller of the request's own protocol could follow its tool choice, and there is none.
+    const refusedTranslation = refusedToolChoice?.translatedOnly ? adapterRejection(refusedToolChoice.response) : null
     if (activeSelection && useModelRouter) {
       if (invalidRouting) {
         sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' } })
         return
       }
       // Before a ranking is paid for: no seller the router could name can follow the tool choice either.
-      const refusedToolChoice = toolChoiceRejection(serializedReq)
       if (refusedToolChoice && !refusedToolChoice.translatedOnly) {
         writeDispatchFailure(res, adapterRejection(refusedToolChoice.response))
         return
       }
-      refusedTranslation = refusedToolChoice?.response ?? null
       routerPeers = await this._getPeers()
       const refusal = this._routerRefusal(activeSelection, requestPolicy, routerPeers)
       if (refusal) {
@@ -5201,7 +5207,7 @@ export class BuyerProxy {
     }
     try {
       if (activeSelection && routerPeers) await this._dispatchViaModelRouter(res, context, activeSelection, routerPeers, refusedTranslation)
-      else await this._dispatchDirectModelRequest(res, context)
+      else await this._dispatchDirectModelRequest(res, context, refusedTranslation)
     } finally {
       this._endRequestConversations(context.trackedRequestIds)
     }
@@ -5217,7 +5223,7 @@ export class BuyerProxy {
     context: BuyerDispatchContext,
     selection: RouterSelection,
     peers: PeerInfo[],
-    refusedTranslation: SerializedHttpResponse | null,
+    refusedTranslation: DispatchFailure | null,
   ): Promise<void> {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
     const conversationId = this._trackRouterConversation(context)
@@ -5248,7 +5254,7 @@ export class BuyerProxy {
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly: refusedTranslation !== null }))
       if (refusedTranslation && candidates.length === 0) {
-        writeDispatchFailure(res, adapterRejection(refusedTranslation))
+        writeDispatchFailure(res, refusedTranslation)
         return
       }
       recommendations = await executeRouterSelection({
@@ -5289,8 +5295,10 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', refusedTranslation)
       if (result.done) return
+      // Since the ranking this seller stopped taking the request untranslated. It was sent nothing.
+      if (result === refusedTranslation) continue
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
@@ -5298,7 +5306,7 @@ export class BuyerProxy {
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
-    writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+    writeDispatchFailure(res, lastFailure ?? refusedTranslation ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
     })))
   }
@@ -5513,12 +5521,12 @@ export class BuyerProxy {
   }
 
   /** Send a fixed-model or pinned-seller request without buying a model recommendation. */
-  private async _dispatchDirectModelRequest(res: ServerResponse, context: BuyerDispatchContext): Promise<void> {
+  private async _dispatchDirectModelRequest(res: ServerResponse, context: BuyerDispatchContext, refusedTranslation: DispatchFailure | null): Promise<void> {
     const prepared = this._prepareInferenceRequest(res, context)
     if (!prepared) return
     // No router chose this turn's model.
     if (prepared.conversationId) this._conversations.setLastRouter(prepared.conversationId, null)
-    const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId, 'direct')
+    const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId, 'direct', refusedTranslation)
     if (!result.done) writeDispatchFailure(res, result)
   }
 
@@ -5533,6 +5541,8 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
+    /** Set when the request can't be translated: only sellers of its own protocol are asked, and this is returned when there is none. */
+    refusedTranslation: DispatchFailure | null,
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5674,7 +5684,7 @@ export class BuyerProxy {
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
       const shape = requestShape(serializedReq)
-      const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
+      const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false, nativeOnly = refusedTranslation !== null) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
         request: serializedReq,
@@ -5686,6 +5696,7 @@ export class BuyerProxy {
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
         affinityKey,
+        nativeOnly,
         ...(deterministic ? { deterministic } : {}),
       })
       let plan = planRoutes(selection)
@@ -5704,6 +5715,7 @@ export class BuyerProxy {
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
+        if (refusedTranslation && planRoutes(selection, true, false).candidates.length > 0) return refusedTranslation
         // Every seller of the model was left out only for not offering the voice asked for.
         const voiceVerdicts = verdicts.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
         if (voiceVerdicts.length > 0 && voiceVerdicts.length === verdicts.length) {
@@ -6129,6 +6141,7 @@ export class BuyerProxy {
         preferFreeRoutes: pinnedFreeOnly,
         requiredParameters,
       })
+    if (refusedTranslation && selectedPlan?.selection?.requiresTransform) return refusedTranslation
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)

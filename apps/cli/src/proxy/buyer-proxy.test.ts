@@ -5406,8 +5406,14 @@ test('a request that forces a function it does not have gets a 400, and no selle
 /**
  * Sends one Responses request through the router of `sellers`, over the real routing client with nothing cached: a request
  * it ranks asks for the models, then for the ranking. The router ranks every candidate in the order it got them.
+ * A body with a `model` of its own goes past the router. `onRanked` runs before the ranking is answered, and sellers in
+ * `down` answer 503.
  */
-async function askColdRouter(sellers: PeerInfo[], body: Record<string, unknown>, pinned = false) {
+async function askColdRouter(
+  sellers: PeerInfo[],
+  body: Record<string, unknown>,
+  { pinned = false, onRanked, down = [] }: { pinned?: boolean; onRanked?: (proxy: BuyerProxy) => void; down?: PeerInfo[] } = {},
+) {
   const routingPeer = makeRoutingPeer('d')
   const peers = [...sellers, routingPeer]
   const { events, telemetry } = makeTelemetry()
@@ -5420,6 +5426,8 @@ async function askColdRouter(sellers: PeerInfo[], body: Record<string, unknown>,
     const path = request.path.split('?')[0]!
     const payload = request.body.length > 0 ? JSON.parse(Buffer.from(request.body).toString()) : null
     sent.push({ path, peerId: peer.peerId, body: payload })
+    if (path === '/v1/routing/rank') onRanked?.(proxy)
+    if (down.includes(peer)) return { requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"busy"}}') }
     const answers: Record<string, () => unknown> = {
       '/v1/routing/models': () => ({ object: 'list', data: [{ id: 'model-a', object: 'model' }] }),
       '/v1/routing/rank': () => ({ id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: payload.routing.candidates.map(({ id }: { id: string }) => ({ candidate_id: id })) }),
@@ -5459,7 +5467,7 @@ test('a request that forces a function it does not have gets the 400 before a ro
       [{ type: 'function', namespace: 'docs', name: 'search' }, 'docs.search'], [{ type: 'function', name: 'search' }, 'search'],
       [{ type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', name: 'search' }] }, 'search'],
     ] as const) {
-      const refused = await askColdRouter([chat, native], { tools, tool_choice: choice }, pinned)
+      const refused = await askColdRouter([chat, native], { tools, tool_choice: choice }, { pinned })
       assert.deepEqual([refused.paths, refused.failed, refused.status, refused.routerNamed], [[], [], 400, false])
       assert.deepEqual(refused.error, {
         message: `Tool choice '${asked}' not found in 'tools' parameter.`, type: 'invalid_request_error', param: 'tool_choice', code: null,
@@ -5468,7 +5476,7 @@ test('a request that forces a function it does not have gets the 400 before a ro
       assert.deepEqual(requests.map(({ event, properties }) => [event, properties['outcome'], properties['failure_reason'], properties['sellers_tried']]),
         [['buyer_request_finished', 'failed', 'local_error', '0']])
     }
-    const served = await askColdRouter([chat], { tools, tool_choice: { type: 'function', namespace: 'mail', name: 'search' } }, pinned)
+    const served = await askColdRouter([chat], { tools, tool_choice: { type: 'function', namespace: 'mail', name: 'search' } }, { pinned })
     assert.deepEqual([served.paths, served.status, served.routerNamed], [['/v1/routing/models', '/v1/routing/rank', '/v1/chat/completions'], 200, true])
   }
 })
@@ -5507,6 +5515,68 @@ test('a routed request whose tool choice only its own protocol can follow is ran
 
   const refused = await askColdRouter([chat], request)
   assert.deepEqual([refused.paths, refused.failed, refused.status, refused.error.param], [[], [], 400, 'tool_choice'])
+})
+
+// A forced hosted tool, which only a Responses seller can call, beside a function any seller could call instead.
+const HOSTED_CHOICE_REQUEST = {
+  tools: [{ type: 'namespace', name: 'mail', tools: [{ type: 'function', name: 'search', parameters: { type: 'object', properties: {} } }] }, { type: 'web_search' }],
+  tool_choice: { type: 'web_search' },
+}
+
+test('a request whose tool choice only its own protocol can follow goes past the sellers of another one to a seller that takes it', async () => {
+  const { chat, native } = makeRoutedSellers()
+  chat.reputationScore = 100
+  const direct = { ...HOSTED_CHOICE_REQUEST, model: 'model-a' }
+  const attempts = (events: Array<{ event: string; properties: Record<string, unknown> }>) =>
+    events.filter((event) => event.event === 'buyer_request_finished').map(({ properties }) => [properties['outcome'], properties['failure_reason'], properties['sellers_tried']])
+  // The one tried first, when any seller will do.
+  assert.equal((await askColdRouter([chat, native], { ...direct, tool_choice: 'auto' })).sent[0]!.peerId, chat.peerId)
+
+  const served = await askColdRouter([chat, native], direct)
+  assert.deepEqual([served.sent.map(({ peerId }) => peerId), served.status, served.failed], [[native.peerId], 200, []])
+  assert.deepEqual([served.sent[0]!.body.tools, served.sent[0]!.body.tool_choice], [direct.tools, direct.tool_choice])
+  assert.equal(attempts(served.events)[0]![2], '1')
+
+  // Its failure is the answer, as for any request.
+  const down = await askColdRouter([chat, native], direct, { down: [native] })
+  assert.deepEqual([[...new Set(down.sent.map(({ peerId }) => peerId))], down.status], [[native.peerId], 503])
+
+  for (const headers of [{}, { model: `${chat.peerId}@model-a` }]) {
+    const refused = await askColdRouter([chat], { ...direct, ...headers })
+    assert.deepEqual([refused.sent, refused.failed, refused.status], [[], [], 400])
+    assert.equal(refused.error.message, "Tool choice 'web_search' can't be used with this seller's API.")
+    assert.deepEqual(attempts(refused.events), [['failed', 'local_error', '0']])
+  }
+})
+
+test('a recommended seller that needs a translation by the time it is asked is passed over when the tool choice can not be translated', async () => {
+  const sellers = makeRankedRoutingFixture().peers.slice(0, 2) as [PeerInfo, PeerInfo]
+  const services = (protocol: string) => ({ openai: { services: { 'model-a': [protocol] } } }) as PeerInfo['providerServiceApiProtocols']
+  const ask = (switched: PeerInfo[], down: PeerInfo[] = []) => {
+    for (const seller of sellers) seller.providerServiceApiProtocols = services('openai-responses')
+    return askColdRouter(sellers, HOSTED_CHOICE_REQUEST, {
+      down,
+      onRanked: (proxy) => {
+        for (const seller of switched) seller.providerServiceApiProtocols = services('openai-chat-completions')
+        // The next look at the sellers refreshes them.
+        ;(proxy as any)._cacheLastUpdatedAtMs = 0
+      },
+    })
+  }
+  const inference = ({ sent }: Awaited<ReturnType<typeof askColdRouter>>) => sent.slice(2).map(({ path, peerId }) => [path, peerId])
+  const [first, second] = sellers
+
+  const served = await ask([first])
+  assert.deepEqual([inference(served), served.status, served.failed], [[['/v1/responses', second.peerId]], 200, []])
+  assert.deepEqual(served.sent.at(-1)!.body.tool_choice, HOSTED_CHOICE_REQUEST.tool_choice)
+
+  const refused = await ask(sellers)
+  assert.deepEqual([inference(refused), refused.status, refused.failed], [[], 400, []])
+  assert.equal(refused.error.param, 'tool_choice')
+
+  // A seller that was asked and failed says more than one that was passed over.
+  const down = await ask([second], [first])
+  assert.deepEqual([[...new Set(inference(down).map(([, peerId]) => peerId))], down.status], [[first.peerId], 503])
 })
 
 test('a seller of another protocol gets only the functions `allowed_tools` allows', async () => {

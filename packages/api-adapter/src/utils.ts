@@ -796,7 +796,7 @@ export function openAIResponsesItemStatus(
 }
 
 /** Whether a tool call's arguments end where they should: a structured object, a closed no-arg block, or one whole JSON value. */
-function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
+export function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
   if (typeof args !== 'string') return true;
   if (args.trim() === '') return allowEmpty;
   try {
@@ -1354,9 +1354,12 @@ export function createChatStreamParser(
           if (incomingId) call.id = incomingId;
           const namePart = typeof fn.name === 'string' ? fn.name : '';
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
-          if (namePart.length > 0 || argsDelta.length > 0) lastWritten = lastToolWritten = idx;
+          if (argsDelta.length > 0) lastWritten = lastToolWritten = idx;
           if (namePart.length > 0) {
+            const nameSoFar = call.streamedName.read();
             call.streamedName.add(namePart);
+            // The same name sent again adds nothing to the call.
+            if (call.name === null && call.streamedName.read() !== nameSoFar) lastWritten = lastToolWritten = idx;
             // The call is to another tool than the client was told.
             if (call.name !== null && (!call.streamedName.canBe(call.name) || call.streamedName.read() === null)) return failAmbiguous();
           }

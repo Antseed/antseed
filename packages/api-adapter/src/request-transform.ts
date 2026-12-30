@@ -184,8 +184,8 @@ export function transformRequest(
 }
 
 /**
- * The `rejection` that `transformRequest` gives a request for its tool choice, or null, for a caller that must pay to
- * find a seller. `translatedOnly`: a seller that speaks the request's own protocol may still take it.
+ * The `rejection` that `transformRequest` gives a request for its tool choice, or null, for a caller that has yet to
+ * pick a seller. `translatedOnly`: a seller that speaks the request's own protocol may still take it.
  */
 export function toolChoiceRejection(request: SerializedHttpRequest): { response: SerializedHttpResponse; translatedOnly: boolean } | null {
   if (detectRequestServiceApiProtocol(request) !== 'openai-responses') return null;

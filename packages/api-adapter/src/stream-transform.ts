@@ -1,4 +1,4 @@
-import { responsesToolNameFields, type NamespacedTool } from './canonical.js';
+import { responsesToolNameFields, unnamedToolName, type NamespacedTool } from './canonical.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
@@ -30,6 +30,7 @@ import {
   reasoningUsageFields,
   responsesEndTurn,
   textFromResponsesContent,
+  toolArgumentsWhole,
   type ReportedUsage,
   type SellerToolNames,
 } from './utils.js';
@@ -536,7 +537,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
             const index = toolIndexForOutput(outputIndex);
             const id = responseToolCallId(item.call_id ?? item.id, index);
-            const name = typeof item.name === 'string' ? item.name : 'tool';
+            const name = typeof item.name === 'string' ? item.name : '';
             toolCalls.set(index, { index, id, name, arguments: '' });
             emitted.push({ type: 'tool_call_start', index, id, name });
           }
@@ -548,7 +549,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
           const index = toolIndexForOutput(outputIndex);
           const argumentsDelta = typeof data.delta === 'string' ? data.delta : '';
-          const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
+          const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: '', arguments: '' };
           toolCalls.set(index, { ...existing, arguments: existing.arguments + argumentsDelta });
           if (argumentsDelta.length > 0) emitted.push({ type: 'tool_call_delta', index, argumentsDelta });
           continue;
@@ -659,7 +660,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
               index: event.index,
               id: event.id || `call_${event.index + 1}`,
               type: 'function',
-              function: { name: event.name || 'tool', arguments: '' },
+              function: { name: event.name || unnamedToolName(options.toolNames), arguments: '' },
             }],
           }));
           continue;
@@ -705,8 +706,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   let thinking: 'none' | 'open' | 'closed' = 'none';
   let thinkingIndex = 0;
   let openTextIndex: number | null = null;
-  const toolBlockIndexes = new Map<number, number>();
   let openToolIndex: number | null = null;
+  let openToolBlockIndex = 0;
   // The open tool block's arguments so far, and what came while they were
   // still incomplete: text, and calls with their deltas. Some upstreams
   // interleave parallel calls' argument chunks, or text; an Anthropic block
@@ -715,7 +716,10 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   // streams. What arrives one after another streams as it comes.
   let openToolArguments = '';
   const endedTools = new Set<number>();
-  const held: Array<{ start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] } | { text: string }> = [];
+  type HeldTool = { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] };
+  const held: Array<HeldTool | { text: string }> = [];
+  // The calls in `held`, by their index.
+  const heldTools = new Map<number, HeldTool>();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
 
@@ -766,24 +770,14 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
-  const isWholeJson = (text: string): boolean => {
-    if (text.trim().length === 0) return false;
-    try {
-      JSON.parse(text);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
   const closeOpenTool = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     if (openToolIndex === null) return;
-    emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: toolBlockIndexes.get(openToolIndex) } });
+    emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: openToolBlockIndex } });
     openToolIndex = null;
     openToolArguments = '';
   };
 
-  const canCloseTool = (): boolean => openToolIndex === null || endedTools.has(openToolIndex) || isWholeJson(openToolArguments);
+  const canCloseTool = (): boolean => openToolIndex === null || endedTools.has(openToolIndex) || toolArgumentsWhole(openToolArguments);
 
   const emitText = (emitted: Array<{ event?: string; data: unknown | string }>, text: string): void => {
     closeOpenTool(emitted);
@@ -808,7 +802,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
       event: 'content_block_delta',
       data: {
         type: 'content_block_delta',
-        index: toolBlockIndexes.get(index),
+        index: openToolBlockIndex,
         delta: { type: 'input_json_delta', partial_json: partialJson },
       },
     });
@@ -817,23 +811,22 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   const openTool = (emitted: Array<{ event?: string; data: unknown | string }>, event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>): void => {
     closeText(emitted);
     closeOpenTool(emitted);
-    const blockIndex = nextBlockIndex++;
-    toolBlockIndexes.set(event.index, blockIndex);
+    openToolIndex = event.index;
+    openToolBlockIndex = nextBlockIndex++;
+    openToolArguments = '';
     emitted.push({
       event: 'content_block_start',
       data: {
         type: 'content_block_start',
-        index: blockIndex,
+        index: openToolBlockIndex,
         content_block: {
           type: 'tool_use',
           id: event.id || `toolu_${event.index + 1}`,
-          name: event.name || 'tool',
+          name: event.name || unnamedToolName(options.toolNames),
           input: {},
         },
       },
     });
-    openToolIndex = event.index;
-    openToolArguments = '';
   };
 
   /** Streams what is held, in order, while the open block is done (`all`: everything, at the end of the response). */
@@ -844,14 +837,10 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         emitText(emitted, next.text);
         continue;
       }
+      heldTools.delete(next.start.index);
       openTool(emitted, next.start);
       for (const delta of next.deltas) emitToolDelta(emitted, next.start.index, delta);
     }
-  };
-
-  const heldTool = (index: number) => {
-    for (const entry of held) if ('start' in entry && entry.start.index === index) return entry;
-    return undefined;
   };
 
   return {
@@ -897,15 +886,20 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         if (event.type === 'tool_call_start') {
           startMessage(emitted, null);
           closeThinking(emitted);
-          if (openToolIndex === event.index || heldTool(event.index)) continue;
-          if (held.length > 0 || !canCloseTool()) held.push({ start: event, deltas: [] });
-          else openTool(emitted, event);
+          if (openToolIndex === event.index || heldTools.has(event.index)) continue;
+          if (held.length > 0 || !canCloseTool()) {
+            const tool: HeldTool = { start: event, deltas: [] };
+            held.push(tool);
+            heldTools.set(event.index, tool);
+          } else {
+            openTool(emitted, event);
+          }
           continue;
         }
 
         if (event.type === 'tool_call_delta') {
           startMessage(emitted, null);
-          const waiting = heldTool(event.index);
+          const waiting = heldTools.get(event.index);
           if (waiting) {
             waiting.deltas.push(event.argumentsDelta);
             continue;
@@ -1054,9 +1048,8 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     return items.sort((a, b) => a.index - b.index);
   };
 
-  // A call the seller never named gets a stand-in, which must not be taken for a function of that name.
   const clientTool = (name: string): { name: string; namespace?: string } =>
-    (name ? responsesToolNameFields(name, options.namespacedTools) : { name: 'tool' });
+    (name ? responsesToolNameFields(name, options.namespacedTools) : { name: unnamedToolName(options.toolNames) });
 
   const startedResponse = (usage: ReportedUsage): Record<string, unknown> => ({
     id: getResponseId(),
@@ -1360,7 +1353,7 @@ function emitCompletedResponseOutput(
     const index = existingIndex ?? toolCalls.size;
     const existing = toolCalls.get(index);
     const id = responseToolCallId(rawId, index);
-    const name = typeof item.name === 'string' ? item.name : existing?.name ?? 'tool';
+    const name = typeof item.name === 'string' ? item.name : existing?.name ?? '';
     const args = typeof item.arguments === 'string' ? item.arguments : existing?.arguments ?? '';
     toolCalls.set(index, { index, id, name, arguments: args });
     if (!existing) {

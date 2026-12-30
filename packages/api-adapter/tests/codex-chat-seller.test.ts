@@ -192,6 +192,26 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
   });
 });
 
+describe('an answer cut at the output limit after a chat seller sent the name of a call again', () => {
+  const echo = (name: string): string => chunk({ tool_calls: [{ index: 0, function: { name } }] });
+  const statuses = (names: string[], ...frames: string[]): string[][] =>
+    stream(RESPONSES, [...frames, chunk({}, 'length')], { toolNames: new Set(names) }).at(-1)!.response.output.map((item: Json) => [item.name ?? item.type, item.status]);
+
+  it('was cut in its text, whether the call was shown at once or waits for the rest of its name', () => {
+    for (const names of [['read'], ['read', 'read_file']]) {
+      expect(statuses(names, chunk(toolStart('read', '{}')), chunk({ content: 'Checking' }), echo('read')))
+        .toEqual([['read', 'completed'], ['message', 'incomplete']]);
+    }
+  });
+
+  it('was cut in the call when more of it came after the text', () => {
+    expect(statuses(['read', 'read_file'], chunk(toolStart('read', '{}')), chunk({ content: 'Checking' }), echo('_file')))
+      .toEqual([['read_file', 'incomplete'], ['message', 'completed']]);
+    expect(statuses(['read'], chunk(toolStart('read', '{')), chunk({ content: 'Checking' }), chunk({ tool_calls: [{ index: 0, function: { name: 'read', arguments: '}' } }] })))
+      .toEqual([['read', 'incomplete'], ['message', 'completed']]);
+  });
+});
+
 describe('text a chat seller sends between the parts of a call', () => {
   const args = '{"file":"a"}';
   const part = (index: number, fields: Json, id?: string): Json => ({ tool_calls: [{ index, ...(id ? { id, type: 'function' } : {}), function: fields }] });
@@ -633,19 +653,31 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       expect(argumentsFirst.at(-1)!.response.output).toEqual([expect.objectContaining({ name: 'read_file', arguments: '{}' })]);
     });
 
-    it('never get a call the seller did not name', () => {
-      const out = calls([[first()], [part(undefined, '{}')]]);
-      const items = [out.find((event) => event.type === 'response.output_item.added')!.item, ...out.at(-1)!.response.output];
-      expect(items).toHaveLength(2);
-      for (const item of items) {
-        expect(item).toMatchObject({ name: 'tool' });
-        expect(item).not.toHaveProperty('namespace');
+    it('never get a call the seller did not name, also the one called tool', () => {
+      const declared = [fn('tool'), fn('tool_2'), namespace('other', [fn('tool')])];
+      const unnamed = [[first()], [part(undefined, '{}')]];
+      const out = calls(unnamed, RESPONSES, declared);
+      const items = [...added(out), ...out.at(-1)!.response.output];
+      expect(items.map((item) => [item.namespace, item.name])).toEqual(Array(2).fill([undefined, 'tool_3']));
+      const block = (deltas: Json[][]): Json => calls(deltas, MESSAGES, declared).find((event) => event.type === 'content_block_start')!.content_block;
+      expect(block(unnamed)).toMatchObject({ type: 'tool_use', name: 'tool_3' });
+      // Named so, they get it.
+      const named = (name: string) => [[{ ...first(), ...part(name, '{}') }]];
+      for (const [name, expected] of [['tool', [undefined, 'tool']], ['other__tool', ['other', 'tool']]] as const) {
+        const called = calls(named(name), RESPONSES, declared);
+        expect([...added(called), ...called.at(-1)!.response.output].map((item) => [item.namespace, item.name])).toEqual([expected, expected]);
       }
+      expect(block(named('tool'))).toMatchObject({ name: 'tool' });
+
+      const { toolNames, namespacedTools } = send(declared);
+      const message = { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { arguments: '{}' } }] };
+      expect(JSON.parse(buffered(MESSAGES, message, { toolNames })).content).toEqual([expect.objectContaining({ type: 'tool_use', name: 'tool_3' })]);
+      expect(JSON.parse(buffered(RESPONSES, message, { toolNames, namespacedTools })).output[0]).toMatchObject({ name: '' });
     });
   });
 
   it('are never picked for a call a Messages seller did not name, only for one it named tool', () => {
-    const { namespacedTools, toolNames } = send([namespace('example', [fn('tool')]), fn('run')], 'hi', MESSAGES);
+    const { namespacedTools, toolNames } = send([namespace('example', [fn('tool')]), fn('tool'), fn('run')], 'hi', MESSAGES);
     const sse = (event: Json): string => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
     const answer = (name?: string, started = true): Json[] => {
       const out = stream(RESPONSES, [
@@ -660,9 +692,10 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     };
     for (const items of [answer(), answer(''), answer(undefined, false)]) {
       expect(items.length).toBeGreaterThan(1);
-      for (const item of items) expect([item.namespace, item.name]).toEqual([undefined, 'tool']);
+      for (const item of items) expect([item.namespace, item.name]).toEqual([undefined, 'tool_2']);
     }
-    expect(answer('tool').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill(['example', 'tool']));
+    expect(answer('tool').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill([undefined, 'tool']));
+    expect(answer('example__tool').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill(['example', 'tool']));
     expect(answer('run').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill([undefined, 'run']));
   });
 
@@ -729,10 +762,45 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     }
   });
 
+  const mixedTools = [namespace('mail', [fn('search')]), fn('run'), { type: 'web_search' }];
+  const early = (toolChoice: unknown, fields: Json = {}, path = '/v1/responses') =>
+    toolChoiceRejection({ requestId: 'r', method: 'POST', path, headers: {}, body: encoder.encode(JSON.stringify({ model: 'm', input: 'hi', tools: mixedTools, tool_choice: toolChoice, ...fields })) });
+
+  it('are never offered in place of a hosted tool the client forced, which only a seller of its own protocol can call', () => {
+    for (const choice of [{ type: 'web_search' }, { type: 'mcp', server_label: 'docs' }, { type: 'custom', name: 'run' }]) {
+      for (const to of [CHAT, MESSAGES]) {
+        const { rejection } = send(mixedTools, 'hi', to, choice);
+        expect(rejection?.statusCode).toBe(400);
+        expect(JSON.parse(decoder.decode(rejection!.body))).toEqual({ error: {
+          message: `Tool choice '${choice.type}' can't be used with this seller's API.`, type: 'invalid_request_error', param: 'tool_choice', code: null,
+        } });
+        expect(early(choice)).toEqual({ response: rejection, translatedOnly: true });
+      }
+      const own = send(mixedTools, 'hi', RESPONSES, choice);
+      expect([own.rejection, own.body.tools, own.body.tool_choice]).toEqual([undefined, mixedTools, choice]);
+    }
+  });
+
+  it('are not offered under a malformed tool choice: the client gets a 400, whatever its fields hold', () => {
+    const odd = { toString: null, valueOf: null };
+    const allow = (...allowed: unknown[]): Json => ({ type: 'allowed_tools', mode: 'auto', tools: allowed });
+    for (const choice of [
+      {}, [], { type: odd }, { type: 'function' }, { type: 'function', name: '' }, { type: 'function', name: odd }, { type: 'function', name: 'search', namespace: odd },
+      { type: 'function', name: 'search', namespace: 1 }, { type: 'allowed_tools', mode: 'auto', tools: odd }, { ...allow({ type: 'function', name: 'run' }), mode: odd },
+      allow(null), allow('run'), allow({ type: odd }), allow({ type: 'function', name: odd }), allow({ type: 'function', name: 'search', namespace: odd }),
+      allow({ type: 'namespace', name: odd }), allow({ type: 'namespace', name: 'mail', tools: odd }), allow({ type: 'namespace', name: 'mail', tools: [{ type: 'function', name: odd }] }),
+    ]) {
+      const { rejection } = send(mixedTools, 'hi', CHAT, choice);
+      expect(rejection?.statusCode, JSON.stringify(choice)).toBe(400);
+      expect(JSON.parse(decoder.decode(rejection!.body))).toEqual({ error: {
+        message: "Invalid value for 'tool_choice'.", type: 'invalid_request_error', param: 'tool_choice', code: null,
+      } });
+      expect(early(choice)).toEqual({ response: rejection, translatedOnly: false });
+    }
+  });
+
   it('can be checked for a tool choice no seller can follow before one is known, with the answer a translation gives', () => {
-    const tools = [namespace('mail', [fn('search')]), fn('run'), { type: 'web_search' }];
-    const early = (toolChoice: unknown, fields: Json = {}, path = '/v1/responses') =>
-      toolChoiceRejection({ requestId: 'r', method: 'POST', path, headers: {}, body: encoder.encode(JSON.stringify({ model: 'm', input: 'hi', tools, tool_choice: toolChoice, ...fields })) });
+    const tools = mixedTools;
     const search = { type: 'function', name: 'search' };
     const allowed = { type: 'allowed_tools', mode: 'required', tools: [search] };
     for (const choice of [{ ...search, namespace: 'docs' }, search, allowed]) {

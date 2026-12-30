@@ -35,6 +35,8 @@ export interface ServiceApiResponseTransformOptions {
   includeReasoning?: boolean;
   /** See `namespacedTools` on transformRequest. */
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
+  /** See `toolNames` on transformRequest. */
+  toolNames?: ReadonlySet<string>;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -51,7 +53,7 @@ type ResponseNormalizer = (
   body: Record<string, unknown>,
   fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
-type ResponseRenderer = (response: CanonicalLlmResponse, namespacedTools?: ReadonlyMap<string, NamespacedTool>) => Record<string, unknown>;
+type ResponseRenderer = (response: CanonicalLlmResponse, options: ServiceApiResponseTransformOptions) => Record<string, unknown>;
 
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
@@ -60,9 +62,9 @@ const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalize
 };
 
 const RESPONSE_RENDERERS: Partial<Record<ServiceApiProtocol, ResponseRenderer>> = {
-  'anthropic-messages': renderCanonicalResponseToAnthropicMessagesBody,
-  'openai-chat-completions': renderCanonicalResponseToOpenAIChatBody,
-  'openai-responses': renderCanonicalResponseToOpenAIResponsesBody,
+  'anthropic-messages': (response, { toolNames }) => renderCanonicalResponseToAnthropicMessagesBody(response, toolNames),
+  'openai-chat-completions': (response) => renderCanonicalResponseToOpenAIChatBody(response),
+  'openai-responses': (response, { namespacedTools }) => renderCanonicalResponseToOpenAIResponsesBody(response, namespacedTools),
 };
 
 export function transformResponse(
@@ -105,7 +107,7 @@ export function transformResponseWithOutcome(
     return { response: transformErrorResponse({ ...response, statusCode: 424 }, FAILED_ANSWER_ERROR, options), noAnswer };
   }
 
-  const body = render(canonical, options.namespacedTools);
+  const body = render(canonical, options);
   const rendered = options.streamRequested
     ? {
         headers: streamHeaders(response.headers),
