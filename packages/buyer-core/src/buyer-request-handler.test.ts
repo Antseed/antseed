@@ -1958,6 +1958,20 @@ describe('requestSentPricing', () => {
       .toEqual({ inputUsdPerMillion: 5, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 });
   });
 
+  it('omits cachedInputUsdPerMillion when none of the matching providers announce one', () => {
+    const three = { inputUsdPerMillion: 3, outputUsdPerMillion: 3 };
+    expect(requestSentPricing({ peerId, providerPricing: { a: { defaults: one }, b: { defaults: three } } }, chat()))
+      .toEqual({ inputUsdPerMillion: 3, outputUsdPerMillion: 3 });
+    expect(requestSentPricing({
+      peerId,
+      providers: ['a', 'b'],
+      providerPricing: {
+        a: { defaults: one, services: { 'test-model': three } },
+        b: { defaults: one, services: { 'test-model': three } },
+      },
+    }, chat('other'))).toEqual({ inputUsdPerMillion: 3, outputUsdPerMillion: 3 });
+  });
+
   it('takes a price announced for the service before any provider\'s defaults', () => {
     const pricing = { other: { defaults: one }, venice: { defaults: one, services: { 'test-model': five } } };
     // The named provider does not offer the model, or the view names no providers: venice serves it.

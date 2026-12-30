@@ -1619,14 +1619,16 @@ function sentTokenPricing(
     ?? null;
 }
 
-/** The highest of each kind of price among `prices`; the one price itself when there is one. */
+/** The highest of each kind of price among `prices`; the one price itself when there is one. No cached-input price when none names one. */
 function highestPricing(prices: TokenPricing[]): TokenPricing | undefined {
   if (prices.length <= 1) return prices[0];
   const highest = (field: (price: TokenPricing) => number): number => Math.max(...prices.map(field));
   return {
     inputUsdPerMillion: highest((price) => price.inputUsdPerMillion),
     outputUsdPerMillion: highest((price) => price.outputUsdPerMillion),
-    cachedInputUsdPerMillion: highest((price) => price.cachedInputUsdPerMillion ?? price.inputUsdPerMillion),
+    ...(prices.some((price) => price.cachedInputUsdPerMillion !== undefined)
+      ? { cachedInputUsdPerMillion: highest((price) => price.cachedInputUsdPerMillion ?? price.inputUsdPerMillion) }
+      : {}),
   };
 }
 
