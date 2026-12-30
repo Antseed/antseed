@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "reviewedAt": "2026-08-17",
+  "reviewedAt": "2026-12-29",
   "sources": {
     "openrouter": {
       "label": "OpenRouter model catalog",
@@ -22,7 +22,7 @@
     "Roleplay": "The official model name identifies a roleplay specialization.",
     "Anime": "The official model name identifies an anime image specialization.",
     "Fast": "The official model name or maintained upstream trait identifies a speed-optimized variant.",
-    "Open weights": "A maintained upstream description explicitly identifies the model as open-source or open-weight."
+    "Open weights": "A maintained upstream catalog names the public repository of the model weights, or its description explicitly identifies the model as open-source or open-weight."
   },
   "models": {
     "abliteration-abliterated-model-large-flash": {
@@ -66,7 +66,8 @@
     },
     "ace-step-15": {
       "tags": [
-        "Uncensored"
+        "Uncensored",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -141,10 +142,25 @@
       }
     },
     "aion-rp-llama-3.1-8b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "aion-labs/aion-rp-llama-3.1-8b"
+        ]
+      }
+    },
+    "arlen-1": {
+      "tags": [
+        "Uncensored",
+        "Coding",
+        "Reasoning",
+        "Vision"
+      ],
+      "sources": {
+        "venice": [
+          "arlen-1"
         ]
       }
     },
@@ -169,7 +185,8 @@
     },
     "chroma": {
       "tags": [
-        "Uncensored"
+        "Uncensored",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -590,7 +607,9 @@
       }
     },
     "command-a": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "cohere/command-a"
@@ -600,7 +619,8 @@
     "command-a-plus": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -609,7 +629,9 @@
       }
     },
     "command-r-08-2024": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "cohere/command-r-08-2024"
@@ -617,7 +639,9 @@
       }
     },
     "command-r-plus-08-2024": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "cohere/command-r-plus-08-2024"
@@ -625,7 +649,9 @@
       }
     },
     "command-r7b-12-2024": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "cohere/command-r7b-12-2024"
@@ -633,7 +659,9 @@
       }
     },
     "cydonia-24b-v4.1": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "thedrummer/cydonia-24b-v4.1"
@@ -653,7 +681,9 @@
       }
     },
     "deepseek-chat": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "deepseek/deepseek-chat"
@@ -661,7 +691,9 @@
       }
     },
     "deepseek-chat-v3-0324": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "deepseek/deepseek-chat-v3-0324"
@@ -670,7 +702,8 @@
     },
     "deepseek-chat-v3.1": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -712,7 +745,8 @@
     },
     "deepseek-r1t2-chimera": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -722,7 +756,8 @@
     },
     "deepseek-v3.1-terminus": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -732,7 +767,8 @@
     },
     "deepseek-v3.2": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -745,7 +781,8 @@
     },
     "deepseek-v3.2-exp": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -758,7 +795,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -772,7 +810,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -786,7 +825,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -800,7 +840,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -812,7 +853,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -827,7 +869,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -842,7 +885,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -854,7 +898,8 @@
       "tags": [
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -865,7 +910,8 @@
     "deepseek-v4-pro": {
       "tags": [
         "Coding",
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -879,7 +925,8 @@
     "deepseek-v4-pro-0813": {
       "tags": [
         "Coding",
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -895,7 +942,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -911,7 +959,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -927,7 +976,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -947,7 +997,9 @@
       }
     },
     "dolphin-mistral-24b-venice-edition": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "cognitivecomputations/dolphin-mistral-24b-venice-edition"
@@ -958,7 +1010,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -971,7 +1024,8 @@
         "Uncensored",
         "Coding",
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -1001,7 +1055,8 @@
     },
     "e2ee-gemma-4-26b-a4b-uncensored-p": {
       "tags": [
-        "Uncensored"
+        "Uncensored",
+        "Open weights"
       ],
       "aliases": [
         "gemma-4-26b-uncensored-p"
@@ -1048,7 +1103,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -1059,7 +1115,8 @@
     "e2ee-glm-5-3-p": {
       "tags": [
         "Coding",
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -1093,7 +1150,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -1102,7 +1160,9 @@
       }
     },
     "e2ee-qwen-2-5-7b-p": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "e2ee-qwen-2-5-7b-p"
@@ -1123,7 +1183,8 @@
     "e2ee-qwen3-6-35b-a3b": {
       "tags": [
         "Coding",
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -1148,7 +1209,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -1158,7 +1220,8 @@
     },
     "e2ee-qwen3-vl-30b-a3b-p": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -1293,7 +1356,8 @@
     "ernie-5.5-flash-preview": {
       "tags": [
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -1312,7 +1376,9 @@
       }
     },
     "fal-ai/wizper": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "fal-ai/wizper"
@@ -2034,7 +2100,9 @@
       }
     },
     "gemma-2-27b-it": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "google/gemma-2-27b-it"
@@ -2043,7 +2111,8 @@
     },
     "gemma-3-12b-it": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2067,7 +2136,8 @@
     },
     "gemma-3-4b-it": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2087,7 +2157,8 @@
       "tags": [
         "Reasoning",
         "Vision",
-        "Video input"
+        "Video input",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2102,7 +2173,8 @@
       "tags": [
         "Reasoning",
         "Vision",
-        "Video input"
+        "Video input",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2136,7 +2208,8 @@
     },
     "glm-4.5-air": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2157,7 +2230,8 @@
     },
     "glm-4.6": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2171,7 +2245,8 @@
     "glm-4.6v": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2181,7 +2256,8 @@
     },
     "glm-4.7": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2195,7 +2271,8 @@
     "glm-4.7-flash": {
       "tags": [
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2227,7 +2304,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -2252,7 +2330,8 @@
     },
     "glm-5.1": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2266,7 +2345,8 @@
     "glm-5.2": {
       "tags": [
         "Coding",
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2280,7 +2360,8 @@
     "glm-5.3": {
       "tags": [
         "Coding",
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2297,7 +2378,8 @@
         "Reasoning",
         "Vision",
         "Video input",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -2342,12 +2424,18 @@
     },
     "glm-5.4": {
       "tags": [
+        "Coding",
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Video input",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
           "z-ai/glm-5.4"
+        ],
+        "venice": [
+          "z-ai-glm-5-4"
         ]
       }
     },
@@ -3245,7 +3333,8 @@
     },
     "granite-4.2-8b": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -3661,7 +3750,9 @@
       }
     },
     "hunyuan-image-v3": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "hunyuan-image-v3"
@@ -3669,7 +3760,9 @@
       }
     },
     "hy-mt2-1.8b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "tencent/hy-mt2-1.8b"
@@ -3677,7 +3770,9 @@
       }
     },
     "hy-mt2-30b-a3b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "tencent/hy-mt2-30b-a3b"
@@ -3685,7 +3780,9 @@
       }
     },
     "hy-mt2-7b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "tencent/hy-mt2-7b"
@@ -3716,7 +3813,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -3731,7 +3829,8 @@
       "tags": [
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -3750,6 +3849,19 @@
         ],
         "venice": [
           "hy4-preview"
+        ]
+      }
+    },
+    "hy4.1-flash": {
+      "tags": [
+        "Reasoning",
+        "Vision",
+        "Fast",
+        "Open weights"
+      ],
+      "sources": {
+        "openrouter": [
+          "tencent/hy4.1-flash"
         ]
       }
     },
@@ -3860,7 +3972,8 @@
     },
     "intellect-4": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -3962,7 +4075,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -3993,7 +4107,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4060,6 +4175,23 @@
         ],
         "venice": [
           "kimi-k3-1-pro"
+        ]
+      }
+    },
+    "kimi-k3.2-flash": {
+      "tags": [
+        "Coding",
+        "Reasoning",
+        "Vision",
+        "Video input",
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "moonshotai/kimi-k3.2-flash"
+        ],
+        "venice": [
+          "kimi-k3-2-flash"
         ]
       }
     },
@@ -4283,6 +4415,14 @@
         ]
       }
     },
+    "kling-v4-5-preview-reference-to-video": {
+      "tags": [],
+      "sources": {
+        "venice": [
+          "kling-v4-5-preview-reference-to-video"
+        ]
+      }
+    },
     "kling-v4-5-preview-text-to-video": {
       "tags": [],
       "sources": {
@@ -4382,7 +4522,8 @@
     "krea-2-turbo": {
       "tags": [
         "Uncensored",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4423,7 +4564,9 @@
       }
     },
     "l3-lunaris-8b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "sao10k/l3-lunaris-8b"
@@ -4468,7 +4611,8 @@
     },
     "lfm-2.5-24b-a2b": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4478,7 +4622,8 @@
     },
     "lfm-3-1.7b": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4518,7 +4663,8 @@
     "ling-3.1-flash": {
       "tags": [
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4542,7 +4688,8 @@
       "tags": [
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4553,7 +4700,8 @@
     "lingsante-3.1-air-vl": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4562,7 +4710,9 @@
       }
     },
     "llama-3.1-70b-instruct": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "meta-llama/llama-3.1-70b-instruct"
@@ -4570,7 +4720,9 @@
       }
     },
     "llama-3.1-8b-instruct": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "meta-llama/llama-3.1-8b-instruct"
@@ -4586,7 +4738,9 @@
       }
     },
     "llama-3.2-3b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "llama-3.2-3b"
@@ -4594,7 +4748,9 @@
       }
     },
     "llama-3.2-3b-instruct": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "meta-llama/llama-3.2-3b-instruct"
@@ -4602,7 +4758,9 @@
       }
     },
     "llama-3.3-70b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "llama-3.3-70b"
@@ -4610,7 +4768,9 @@
       }
     },
     "llama-3.3-70b-instruct": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "meta-llama/llama-3.3-70b-instruct"
@@ -4619,7 +4779,8 @@
     },
     "llama-4-maverick": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4629,7 +4790,8 @@
     },
     "llama-4-scout": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4639,7 +4801,8 @@
     },
     "llama-guard-4-12b": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -4659,7 +4822,8 @@
     },
     "longcat-distilled-image-to-video": {
       "tags": [
-        "Uncensored"
+        "Uncensored",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4669,7 +4833,8 @@
     },
     "longcat-distilled-text-to-video": {
       "tags": [
-        "Uncensored"
+        "Uncensored",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4679,7 +4844,8 @@
     },
     "longcat-image-to-video": {
       "tags": [
-        "Uncensored"
+        "Uncensored",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4689,7 +4855,8 @@
     },
     "longcat-text-to-video": {
       "tags": [
-        "Uncensored"
+        "Uncensored",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4699,7 +4866,8 @@
     },
     "ltx-2-5-fast-image-to-video": {
       "tags": [
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4709,7 +4877,8 @@
     },
     "ltx-2-5-fast-text-to-video": {
       "tags": [
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4718,7 +4887,9 @@
       }
     },
     "ltx-2-5-pro-image-to-video": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "ltx-2-5-pro-image-to-video"
@@ -4726,7 +4897,9 @@
       }
     },
     "ltx-2-5-pro-text-to-video": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "ltx-2-5-pro-text-to-video"
@@ -4735,7 +4908,8 @@
     },
     "ltx-2-v2-3-fast-image-to-video": {
       "tags": [
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4745,7 +4919,8 @@
     },
     "ltx-2-v2-3-fast-text-to-video": {
       "tags": [
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -4754,7 +4929,9 @@
       }
     },
     "ltx-2-v2-3-full-image-to-video": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "ltx-2-v2-3-full-image-to-video"
@@ -4762,7 +4939,9 @@
       }
     },
     "ltx-2-v2-3-full-text-to-video": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "ltx-2-v2-3-full-text-to-video"
@@ -5005,7 +5184,8 @@
       "tags": [
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5016,7 +5196,8 @@
     "mimo-v2.6-pro": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5285,7 +5466,8 @@
     "minimax-m2.5": {
       "tags": [
         "Coding",
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5299,7 +5481,8 @@
     "minimax-m2.7": {
       "tags": [
         "Coding",
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5313,7 +5496,8 @@
     "minimax-m3": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5326,7 +5510,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Video input"
+        "Video input",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -5340,7 +5525,8 @@
         "Reasoning",
         "Vision",
         "Video input",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5394,7 +5580,8 @@
     },
     "ministral-14b-2512": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5404,7 +5591,8 @@
     },
     "ministral-3b-2512": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5414,7 +5602,8 @@
     },
     "ministral-8b-2512": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5426,7 +5615,8 @@
       "tags": [
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5440,7 +5630,8 @@
     "mistral-5-nano": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5469,7 +5660,8 @@
     },
     "mistral-large-2512": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5480,7 +5672,8 @@
     "mistral-large-4-0": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5501,7 +5694,8 @@
     "mistral-medium-3-5": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5520,7 +5714,9 @@
       }
     },
     "mistral-nemo": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "mistralai/mistral-nemo"
@@ -5536,7 +5732,9 @@
       }
     },
     "mistral-small-24b-instruct-2501": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "mistralai/mistral-small-24b-instruct-2501"
@@ -5547,7 +5745,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5560,7 +5759,8 @@
     },
     "mistral-small-3.1-24b-instruct": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5570,7 +5770,8 @@
     },
     "mistral-small-3.2-24b-instruct": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5617,7 +5818,8 @@
     },
     "motif-3": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5822,7 +6024,9 @@
       }
     },
     "mythomax-l2-13b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "gryphe/mythomax-l2-13b"
@@ -5905,7 +6109,8 @@
     },
     "nemotron-3-super-120b-a12b": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5915,7 +6120,8 @@
     },
     "nemotron-3-ultra-550b-a55b": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5926,7 +6132,8 @@
     "nemotron-3.5-lightning": {
       "tags": [
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -5939,7 +6146,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Video input"
+        "Video input",
+        "Open weights"
       ],
       "aliases": [
         "nvidia-nemotron-3-5-super-vl-120b-a12b"
@@ -5956,7 +6164,8 @@
     "nex-ic": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6040,7 +6249,8 @@
       "tags": [
         "Coding",
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -6067,7 +6277,9 @@
       }
     },
     "nvidia/parakeet-tdt-0.6b-v3": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "nvidia/parakeet-tdt-0.6b-v3"
@@ -6165,7 +6377,8 @@
         "Uncensored",
         "Coding",
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -6177,7 +6390,8 @@
       "tags": [
         "Uncensored",
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "aliases": [
         "glm-4.7-flash-heretic"
@@ -6210,7 +6424,9 @@
       }
     },
     "openai/whisper-large-v3": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "openai/whisper-large-v3"
@@ -6219,7 +6435,8 @@
     },
     "ovi-image-to-video": {
       "tags": [
-        "Uncensored"
+        "Uncensored",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -6269,7 +6486,9 @@
       }
     },
     "phi-4": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "microsoft/phi-4"
@@ -6367,7 +6586,9 @@
       }
     },
     "qwen-2.5-72b-instruct": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "qwen/qwen-2.5-72b-instruct"
@@ -6384,7 +6605,8 @@
     },
     "qwen-2.5-coder-32b-instruct": {
       "tags": [
-        "Coding"
+        "Coding",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6403,7 +6625,9 @@
       }
     },
     "qwen-image": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "qwen-image"
@@ -6538,7 +6762,8 @@
     },
     "qwen2.5-vl-72b-instruct": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6548,7 +6773,8 @@
     },
     "qwen3-14b": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6567,7 +6793,9 @@
       }
     },
     "qwen3-235b-a22b-2507": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "qwen/qwen3-235b-a22b-2507"
@@ -6575,7 +6803,9 @@
       }
     },
     "qwen3-235b-a22b-instruct-2507": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "qwen3-235b-a22b-instruct-2507"
@@ -6598,7 +6828,8 @@
     },
     "qwen3-30b-a3b": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6607,7 +6838,9 @@
       }
     },
     "qwen3-30b-a3b-instruct-2507": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "qwen/qwen3-30b-a3b-instruct-2507"
@@ -6626,7 +6859,8 @@
     },
     "qwen3-32b": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6646,7 +6880,8 @@
     },
     "qwen3-coder": {
       "tags": [
-        "Coding"
+        "Coding",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6656,7 +6891,8 @@
     },
     "qwen3-coder-30b-a3b-instruct": {
       "tags": [
-        "Coding"
+        "Coding",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6729,7 +6965,9 @@
       }
     },
     "qwen3-next-80b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "qwen3-next-80b"
@@ -6737,7 +6975,9 @@
       }
     },
     "qwen3-next-80b-a3b-instruct": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "qwen/qwen3-next-80b-a3b-instruct"
@@ -6756,7 +6996,8 @@
     },
     "qwen3-vl-235b-a22b": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -6788,7 +7029,8 @@
     },
     "qwen3-vl-30b-a3b-instruct": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6819,7 +7061,8 @@
     },
     "qwen3-vl-8b-instruct": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6841,7 +7084,8 @@
     "qwen3.5-122b-a10b": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6852,7 +7096,8 @@
     "qwen3.5-27b": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6865,7 +7110,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Video input"
+        "Video input",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6881,7 +7127,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Video input"
+        "Video input",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6895,7 +7142,8 @@
     "qwen3.5-9b": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -6945,7 +7193,8 @@
         "Coding",
         "Reasoning",
         "Vision",
-        "Video input"
+        "Video input",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -7075,13 +7324,18 @@
     },
     "qwen3.8-27b": {
       "tags": [
+        "Coding",
         "Reasoning",
         "Vision",
+        "Video input",
         "Open weights"
       ],
       "sources": {
         "openrouter": [
           "qwen/qwen3.8-27b"
+        ],
+        "venice": [
+          "qwen-3-8-27b"
         ]
       }
     },
@@ -7203,7 +7457,8 @@
     "reka-edge": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -7214,7 +7469,8 @@
     "reka-flash-3": {
       "tags": [
         "Reasoning",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -7258,7 +7514,8 @@
     },
     "ripple-65b-preview": {
       "tags": [
-        "Reasoning"
+        "Reasoning",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -7745,7 +8002,9 @@
       }
     },
     "skyfall-36b-v2": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "thedrummer/skyfall-36b-v2"
@@ -7921,7 +8180,8 @@
       "tags": [
         "Reasoning",
         "Vision",
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -7951,7 +8211,8 @@
     "ternary-bonsai-2-27b": {
       "tags": [
         "Reasoning",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -7988,7 +8249,9 @@
       }
     },
     "text-embedding-bge-en-icl": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "text-embedding-bge-en-icl"
@@ -7996,7 +8259,9 @@
       }
     },
     "text-embedding-bge-m3": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "text-embedding-bge-m3"
@@ -8004,7 +8269,9 @@
       }
     },
     "text-embedding-multilingual-e5-large-instruct": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "text-embedding-multilingual-e5-large-instruct"
@@ -8012,7 +8279,9 @@
       }
     },
     "text-embedding-nemotron-embed-vl-1b-v2": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "text-embedding-nemotron-embed-vl-1b-v2"
@@ -8020,7 +8289,9 @@
       }
     },
     "text-embedding-qwen3-0-6b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "text-embedding-qwen3-0-6b"
@@ -8028,10 +8299,22 @@
       }
     },
     "text-embedding-qwen3-8b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "text-embedding-qwen3-8b"
+        ]
+      }
+    },
+    "toolcall-fast": {
+      "tags": [
+        "Fast"
+      ],
+      "sources": {
+        "openrouter": [
+          "scaledown/toolcall-fast"
         ]
       }
     },
@@ -8129,7 +8412,9 @@
       }
     },
     "tts-chatterbox-hd": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "tts-chatterbox-hd"
@@ -8199,7 +8484,9 @@
       }
     },
     "tts-kokoro": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "tts-kokoro"
@@ -8223,7 +8510,9 @@
       }
     },
     "tts-orpheus": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "tts-orpheus"
@@ -8241,7 +8530,9 @@
       }
     },
     "tts-qwen3-0-6b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "tts-qwen3-0-6b"
@@ -8249,7 +8540,9 @@
       }
     },
     "tts-qwen3-1-7b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "tts-qwen3-1-7b"
@@ -8274,7 +8567,8 @@
     },
     "ui-tars-1.5-7b": {
       "tags": [
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "openrouter": [
@@ -8283,7 +8577,9 @@
       }
     },
     "unslopnemo-12b": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "thedrummer/unslopnemo-12b"
@@ -8299,7 +8595,9 @@
       }
     },
     "venice-sd35": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "venice": [
           "venice-sd35"
@@ -8309,7 +8607,8 @@
     "venice-uncensored-1-2": {
       "tags": [
         "Uncensored",
-        "Vision"
+        "Vision",
+        "Open weights"
       ],
       "sources": {
         "venice": [
@@ -8429,7 +8728,9 @@
       }
     },
     "voxtral-small-24b-2507": {
-      "tags": [],
+      "tags": [
+        "Open weights"
+      ],
       "sources": {
         "openrouter": [
           "mistralai/voxtral-small-24b-2507"
@@ -8764,7 +9065,8 @@
     },
     "z-image-turbo": {
       "tags": [
-        "Fast"
+        "Fast",
+        "Open weights"
       ],
       "sources": {
         "venice": [

@@ -553,4 +553,8 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX topup_payments_pending ON topup_payments(checked_at, created_at) WHERE status = 'pending';
   `,
+  // Reminders of verifier alerts have their own setting, which workspace admins cannot change.
+  `
+  ALTER TABLE alert_settings ADD COLUMN verifier_repeat_minutes INTEGER;
+  `,
 ]
