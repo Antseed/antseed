@@ -1168,8 +1168,9 @@ using the key. Prompts are still in unencrypted memory, as above.
 
 ## Sealed DGX Spark workers
 
-A buyer can check, from TPM evidence, that a Linux worker's service key was
-recorded at boot on a machine that booted and ran only what the buyer allows.
+A buyer can check, from TPM evidence, that a Linux worker booted and logged
+only what the buyer allows, and that its TPM held the worker's service key when
+quoted.
 `@antseed/node/worker-e2e` has the verifier (`makeCredential`,
 `verifyPlatformEvidence`). It is a library only: the pool protocol does not
 carry this evidence yet, and no routing depends on it.
@@ -1203,13 +1204,30 @@ The buyer accepts only if all of these hold:
   all zeros.
 - Replaying the log reproduces PCR 10 (files read) and PCR 12 (programs
   executed); each entry's hash matches its digest and path. PCR 12 is not
-  empty. Entries logged after the quote are held to the same rules.
+  empty. The log may run past the quote: nothing signs those later entries, so
+  they are not counted as verified, and can only cause a refusal.
 - Every entry is an allowed (path, digest) pair of the reference, except reads
   (never executions) of paths matching its data patterns (`*`, `?`). Nothing
   under `/run/sealed-code/`, where the sealed service's code is unpacked, is
   excused by a pattern.
 - No entry is a measurement violation.
-- PCR 15 records the service key.
+- PCR 15 holds exactly the service key's one measurement.
+
+A log over 8 MiB or 50,000 entries, or an oversized field, is refused unread.
+
+**When the key was recorded is not proven.** A quote shows what PCR 15 held,
+not who extended it or when. "Generated and recorded at boot by the sealed
+service" holds only if the image behind the reference guarantees all of:
+
+- the sealed service starts from the initrd, which PCR 9 measures, so the
+  reference pins its code;
+- it generates the key and extends PCR 15, finding it empty, before anything
+  else on the machine could, including before any login;
+- if it does not come up, the machine reboots, so nothing can run in its place
+  and extend PCR 15 first. That setting has to be part of the initrd too.
+
+The verifier checks none of this. A buyer who accepts a reference accepts it
+for that image.
 
 The **reference** (boot PCR values, allowed entries, data patterns) is the
 buyer's own choice, and is never taken from the pool or the worker.

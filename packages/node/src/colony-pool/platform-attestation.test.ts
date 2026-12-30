@@ -9,6 +9,8 @@ import {
   type TestQuoteOptions,
 } from './platform-attestation-testing.js';
 import {
+  MAX_PLATFORM_LOG_BYTES,
+  MAX_PLATFORM_LOG_ENTRIES,
   NUVOTON_TPM_ROOT_CA,
   PLATFORM_BOOT_PCRS,
   PLATFORM_QUOTE_PCRS,
@@ -54,16 +56,17 @@ describe('sealed platform attestation', () => {
     const { evidence, options } = session();
     expect(verifyPlatformEvidence(evidence, options)).toMatchObject({
       valid: true,
-      report: { serviceKey: machine.serviceKey, logEntries: TEST_PLATFORM_FILES.length },
+      report: { quotedServiceKey: machine.serviceKey, verifiedLogEntries: TEST_PLATFORM_FILES.length },
     });
   });
 
-  it('accepts log entries recorded after the quote when the reference allows them', () => {
+  it('does not count entries after the quote, and refuses unknown ones', () => {
     const later = { path: '/usr/bin/example-later', executed: true };
     const { evidence, options } = session();
     const reference = { ...machine.reference, files: [...machine.reference.files, testReferenceEntry(later)] };
     const imaLog = testImaLog([...TEST_PLATFORM_FILES, later]).log;
-    expect(reason({ ...evidence, imaLog }, { ...options, reference })).toBe('valid');
+    expect(verifyPlatformEvidence({ ...evidence, imaLog }, { ...options, reference }))
+      .toMatchObject({ valid: true, report: { verifiedLogEntries: TEST_PLATFORM_FILES.length } });
     expect(reason({ ...evidence, imaLog }, options)).toMatch(/unexpected programs or files.*example-later/);
   });
 
@@ -126,6 +129,20 @@ describe('sealed platform attestation', () => {
     rejects(/malformed log entry/, (e) => ({ imaLog: e.imaLog.slice(0, -100) }));
   });
 
+  it('refuses a log over the size or entry limit before replaying it', () => {
+    rejects(/missing or too large/, () => ({ imaLog: 'x'.repeat(MAX_PLATFORM_LOG_BYTES + 1) }));
+    rejects(/too many entries/, () => ({ imaLog: 'x\n'.repeat(MAX_PLATFORM_LOG_ENTRIES + 1) }));
+  });
+
+  it('refuses oversized evidence fields and identities', () => {
+    const huge = 'A'.repeat(100_000);
+    for (const field of ['intermediateCertificate', 'secret', 'quote', 'signature', 'serviceKey'] as const) {
+      rejects(new RegExp(`${field} is missing or too large`), () => ({ [field]: huge }));
+    }
+    expect(() => makeCredential({ ...machine.identity, akPublic: huge })).toThrow(/akPublic is missing or too large/);
+    expect(() => makeCredential({ ...machine.identity, ekCertificate: huge })).toThrow(/ekCertificate is missing or too large/);
+  });
+
   it('rejects an unknown or changed file, and excuses data paths only when read', () => {
     expect(withFiles([{ path: '/usr/bin/example-unknown', executed: true }])).toMatch(/unexpected programs or files/);
     expect(withFiles([{ path: '/etc/example.conf', content: 'changed' }])).toMatch(/unexpected programs or files/);
@@ -170,7 +187,7 @@ describe('sealed platform attestation', () => {
 
   it('rejects a PCR 15 that records something else, and a swapped service key', () => {
     const { evidence, options } = session({ pcrs: { 15: 'ab'.repeat(32) } });
-    expect(reason(evidence, options)).toMatch(/key recorded at boot/);
-    rejects(/key recorded at boot/, () => ({ serviceKey: otherKey() }));
+    expect(reason(evidence, options)).toMatch(/PCR 15 does not record exactly this service key/);
+    rejects(/PCR 15 does not record exactly this service key/, () => ({ serviceKey: otherKey() }));
   });
 });

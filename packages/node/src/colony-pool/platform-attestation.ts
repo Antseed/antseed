@@ -12,9 +12,10 @@ import {
 import { publicKeyObject } from './p256.js';
 
 /**
- * Buyer-side check that a sealed DGX Spark worker's service key was recorded
- * in its TPM at boot, on a machine that booted and ran only what the buyer's
- * reference allows. Spec: docs/protocol/colony-pool.md, "Sealed DGX Spark workers".
+ * Buyer-side check of a sealed DGX Spark worker's TPM evidence: the machine
+ * booted and logged only what the buyer's reference allows, and PCR 15 held the
+ * worker's service key when quoted. The evidence does not show who put the key
+ * there, or when: that rests on the image the reference describes. Spec: docs/protocol/colony-pool.md, "Sealed DGX Spark workers".
  *
  * Two steps: makeCredential() turns the TPM's identity into a challenge the
  * buyer keeps, then verifyPlatformEvidence() checks the answer against it.
@@ -100,10 +101,14 @@ export interface PlatformEvidence {
 }
 
 export interface PlatformReport {
-  /** The attested service key, lowercase hex: what buyers may seal requests to. */
-  serviceKey: string;
+  /**
+   * The service key PCR 15 held when quoted, lowercase hex. It was generated and
+   * recorded at boot only if the reference's image guarantees that.
+   */
+  quotedServiceKey: string;
   pcrs: Record<string, string>;
-  logEntries: number;
+  /** Log entries the quoted PCRs 10 and 12 cover. Later ones are unsigned and not counted. */
+  verifiedLogEntries: number;
 }
 
 export type PlatformVerification =
@@ -117,6 +122,26 @@ export interface PlatformVerifyOptions {
   now?: number;
   /** Trust anchor; Nuvoton's root unless a test overrides it. */
   rootCertificate?: string;
+}
+
+/** Largest IMA log read. A sealed boot logs a few thousand entries, about 1 to 2 MB. */
+export const MAX_PLATFORM_LOG_BYTES = 8 * 1024 * 1024;
+export const MAX_PLATFORM_LOG_ENTRIES = 50_000;
+/** Longest accepted encoding of each other worker-supplied field, in characters. */
+const MAX_FIELD_LENGTH = {
+  ekCertificate: 16_384,
+  akPublic: 1024,
+  intermediateCertificate: 16_384,
+  secret: 128,
+  quote: 1024,
+  signature: 256,
+  serviceKey: 130,
+} as const;
+
+/** Refuses a worker-supplied field that is not a string of bounded length, before it is decoded. */
+function bounded(name: keyof typeof MAX_FIELD_LENGTH, value: unknown): string {
+  if (typeof value !== 'string' || value.length > MAX_FIELD_LENGTH[name]) throw new Error(`${name} is missing or too large`);
+  return value;
 }
 
 const sha256 = (...parts: Uint8Array[]) => {
@@ -158,6 +183,12 @@ class Reader {
   }
 }
 
+const TPM_ALG_SHA256 = 0x0b;
+const TPM_ALG_NULL = 0x10;
+const TPM_ALG_ECDSA = 0x18;
+const TPM_ALG_ECC = 0x23;
+const TPM_ECC_NIST_P256 = 0x03;
+
 /** TPMA_OBJECT: fixedTPM, fixedParent, sensitiveDataOrigin, restricted, sign. */
 const AK_REQUIRED_ATTRIBUTES = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 18);
 const AK_DECRYPT_ATTRIBUTE = 1 << 17;
@@ -167,7 +198,7 @@ const AK_DECRYPT_ATTRIBUTE = 1 << 17;
  * fixed to its TPM, so it only signs what the TPM itself produced.
  */
 function attestationKey(akPublic: string): { key: KeyObject; name: Buffer } {
-  const outer = new Reader(Buffer.from(akPublic, 'base64'));
+  const outer = new Reader(Buffer.from(bounded('akPublic', akPublic), 'base64'));
   const area = outer.sized();
   outer.end();
   const r = new Reader(area);
@@ -175,23 +206,27 @@ function attestationKey(akPublic: string): { key: KeyObject; name: Buffer } {
   const nameAlg = r.num(2);
   const attributes = r.num(4);
   r.sized(); // authPolicy
-  // symmetric = NULL, scheme = ECDSA, hash = SHA-256, curve = NIST P-256, kdf = NULL
-  const parameters = [r.num(2), r.num(2), r.num(2), r.num(2), r.num(2)];
+  const symmetric = r.num(2);
+  const scheme = r.num(2);
+  const schemeHash = r.num(2);
+  const curve = r.num(2);
+  const kdf = r.num(2);
   const x = r.sized();
   const y = r.sized();
   r.end();
   if (
-    type !== 0x23 || nameAlg !== 0x0b || parameters.join() !== [0x10, 0x18, 0x0b, 0x03, 0x10].join()
+    type !== TPM_ALG_ECC || nameAlg !== TPM_ALG_SHA256 || symmetric !== TPM_ALG_NULL || scheme !== TPM_ALG_ECDSA
+    || schemeHash !== TPM_ALG_SHA256 || curve !== TPM_ECC_NIST_P256 || kdf !== TPM_ALG_NULL
     || (attributes & AK_REQUIRED_ATTRIBUTES) !== AK_REQUIRED_ATTRIBUTES || (attributes & AK_DECRYPT_ATTRIBUTE) !== 0
   ) {
     throw new Error('the attestation key is not a restricted signing key of the TPM');
   }
-  return { key: publicKeyObject(Buffer.concat([Buffer.from([4]), x, y])), name: Buffer.concat([uint(0x0b, 2), sha256(area)]) };
+  return { key: publicKeyObject(Buffer.concat([Buffer.from([4]), x, y])), name: Buffer.concat([uint(TPM_ALG_SHA256, 2), sha256(area)]) };
 }
 
 /** The endorsement certificate without the padding TPM NV storage may add after it. */
 function endorsementCertificate(base64: string): X509Certificate {
-  const der = Buffer.from(base64, 'base64');
+  const der = Buffer.from(bounded('ekCertificate', base64), 'base64');
   const length = der[0] === 0x30 && der[1] === 0x82 ? der.readUInt16BE(2) + 4 : der.length;
   return new X509Certificate(der.subarray(0, length));
 }
@@ -236,7 +271,7 @@ export function makeCredential(identity: PlatformIdentity): PlatformChallenge {
 
 function checkCertificates(ekCertificate: string, intermediateCertificate: string, rootPem: string, now: number): void {
   const ek = endorsementCertificate(ekCertificate);
-  const intermediate = new X509Certificate(Buffer.from(intermediateCertificate, 'base64'));
+  const intermediate = new X509Certificate(Buffer.from(bounded('intermediateCertificate', intermediateCertificate), 'base64'));
   const root = new X509Certificate(rootPem);
   for (const cert of [ek, intermediate, root]) {
     if (!(Date.parse(cert.validFrom) / 1000 <= now + 60 && now <= Date.parse(cert.validTo) / 1000)) {
@@ -252,14 +287,15 @@ function checkCertificates(ekCertificate: string, intermediateCertificate: strin
 
 /** Checks the quote's signature, nonce and PCR selection, and that `pcrs` are the values it covers. */
 function checkQuote(akKey: KeyObject, evidence: PlatformEvidence, nonce: Buffer): Record<string, string> {
-  const quote = Buffer.from(evidence.quote, 'base64');
-  if (!verify('sha256', quote, akKey, Buffer.from(evidence.signature, 'base64'))) throw new Error('bad TPM signature');
+  const quote = Buffer.from(bounded('quote', evidence.quote), 'base64');
+  const signature = Buffer.from(bounded('signature', evidence.signature), 'base64');
+  if (!verify('sha256', quote, akKey, signature)) throw new Error('bad TPM signature');
   const r = new Reader(quote);
   if (r.num(4) !== 0xff544347 || r.num(2) !== 0x8018) throw new Error('not a TPM quote');
   r.sized(); // qualifiedSigner
   if (!r.sized().equals(nonce)) throw new Error('the quote answers another nonce');
   r.raw(17 + 8); // clockInfo, firmwareVersion
-  if (r.num(4) !== 1 || r.num(2) !== 0x0b) throw new Error('unexpected PCR bank');
+  if (r.num(4) !== 1 || r.num(2) !== TPM_ALG_SHA256) throw new Error('unexpected PCR bank');
   const select = r.raw(r.num(1));
   const selected = [...select].flatMap((byte, i) => [0, 1, 2, 3, 4, 5, 6, 7].filter((bit) => byte & (1 << bit)).map((bit) => i * 8 + bit));
   if (selected.join() !== PLATFORM_QUOTE_PCRS.join()) throw new Error('unexpected PCR selection');
@@ -267,12 +303,14 @@ function checkQuote(akKey: KeyObject, evidence: PlatformEvidence, nonce: Buffer)
   r.end();
 
   const pcrs: Record<string, string> = {};
+  const values: Buffer[] = [];
   for (const index of PLATFORM_QUOTE_PCRS) {
     const value = evidence.pcrs[String(index)];
     if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) throw new Error(`PCR ${index} is missing or malformed`);
     pcrs[String(index)] = value;
+    values.push(Buffer.from(value, 'hex'));
   }
-  if (!digest.equals(sha256(...PLATFORM_QUOTE_PCRS.map((i) => Buffer.from(pcrs[String(i)]!, 'hex'))))) {
+  if (!digest.equals(sha256(...values))) {
     throw new Error('the PCR values do not match the signed quote');
   }
   return pcrs;
@@ -293,19 +331,25 @@ const READ_PCR = 10;
 /**
  * Replays the IMA log into PCRs 10 (read) and 12 (executed), recomputing each
  * entry from its file digest and path, and checks every entry against the
- * reference. The log may run past the quote; later entries are held to the
- * same reference. Returns the number of entries.
+ * reference. The log may run past the quote, as the kernel keeps measuring.
+ * Nothing signs those later entries, so they can only cause a refusal. Returns
+ * the number of entries the quoted PCRs cover.
  */
 function checkLog(log: string, pcrs: Record<string, string>, reference: PlatformReference): number {
   // A sealed boot executes something, so an empty PCR 12 means executions were not recorded there.
   if (pcrs[String(EXECUTED_PCR)] === '0'.repeat(64)) throw new Error('no executed program was recorded in PCR 12');
+  if (typeof log !== 'string' || Buffer.byteLength(log) > MAX_PLATFORM_LOG_BYTES) throw new Error('the program log is missing or too large');
+  const lines = log.split('\n', MAX_PLATFORM_LOG_ENTRIES + 2);
+  if (lines.at(-1) === '') lines.pop();
+  if (lines.length > MAX_PLATFORM_LOG_ENTRIES) throw new Error('the program log has too many entries');
   const allowed = new Set(reference.files.map(([path, digest]) => `${digest} ${path}`));
   const excused = reference.dataPaths.map(globPattern);
   const running = new Map<number, Buffer>([[READ_PCR, Buffer.alloc(32)], [EXECUTED_PCR, Buffer.alloc(32)]]);
-  const matched = new Set<number>();
-  const unknown: string[] = [];
-  const lines = log.split('\n');
-  if (lines.at(-1) === '') lines.pop();
+  const seen = new Map<number, number>();
+  // PCR → how many of its entries the quoted value covers.
+  const covered = new Map<number, number>();
+  let unknownCount = 0;
+  const unknownSample: string[] = [];
 
   for (const line of lines) {
     const match = LOG_LINE.exec(line);
@@ -323,25 +367,29 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
     if (computed.toString('hex') !== template) throw new Error(`log entry edited: ${path}`);
     const next = sha256(previous, computed);
     running.set(index, next);
-    if (next.toString('hex') === pcrs[pcr]) matched.add(index);
+    const count = (seen.get(index) ?? 0) + 1;
+    seen.set(index, count);
+    if (next.toString('hex') === pcrs[pcr]) covered.set(index, count);
 
     if (allowed.has(`${algorithm}:${fileDigest} ${path}`)) continue;
     if (index === READ_PCR && !path.startsWith(SEALED_CODE_PATH) && excused.some((pattern) => pattern.test(path))) continue;
-    unknown.push(path);
+    unknownCount += 1;
+    if (unknownSample.length < 6) unknownSample.push(path);
   }
 
-  if (!matched.has(READ_PCR) || !matched.has(EXECUTED_PCR)) throw new Error('the program log does not match the TPM');
-  if (unknown.length > 0) {
-    throw new Error(`${unknown.length} unexpected programs or files, e.g. ${unknown.slice(0, 6).join(', ')}`);
-  }
-  return lines.length;
+  const read = covered.get(READ_PCR);
+  const executed = covered.get(EXECUTED_PCR);
+  if (read === undefined || executed === undefined) throw new Error('the program log does not match the TPM');
+  if (unknownCount > 0) throw new Error(`${unknownCount} unexpected programs or files, e.g. ${unknownSample.join(', ')}`);
+  return read + executed;
 }
 
 /**
  * Verifies a worker's answer to the buyer's challenge. Valid means: the
  * attestation key is inside a TPM the chip maker certified, that TPM quoted
  * this nonce, the boot matches the reference, everything executed or read is
- * allowed by it, and `serviceKey` is the key recorded in PCR 15.
+ * allowed by it, and PCR 15 held exactly the service key's measurement when
+ * quoted. It does not show when, or by what, PCR 15 was extended.
  */
 export function verifyPlatformEvidence(evidence: PlatformEvidence, options: PlatformVerifyOptions): PlatformVerification {
   const { challenge, reference } = options;
@@ -349,7 +397,7 @@ export function verifyPlatformEvidence(evidence: PlatformEvidence, options: Plat
   try {
     checkCertificates(challenge.ekCertificate, evidence.intermediateCertificate, options.rootCertificate ?? NUVOTON_TPM_ROOT_CA, now);
     const ak = attestationKey(challenge.akPublic);
-    if (!Buffer.from(evidence.secret, 'base64').equals(Buffer.from(challenge.secret, 'hex'))) {
+    if (!Buffer.from(bounded('secret', evidence.secret), 'base64').equals(Buffer.from(challenge.secret, 'hex'))) {
       throw new Error('the attestation key is not inside the certified TPM');
     }
     const pcrs = checkQuote(ak.key, evidence, Buffer.from(challenge.nonce, 'hex'));
@@ -359,13 +407,13 @@ export function verifyPlatformEvidence(evidence: PlatformEvidence, options: Plat
       if (index === INITRD_PCR && /^0+$/.test(expected)) throw new Error('the reference measured no initrd (PCR 9)');
       if (pcrs[String(index)] !== expected) throw new Error(`firmware, kernel or boot settings differ (PCR ${index})`);
     }
-    const logEntries = checkLog(evidence.imaLog, pcrs, reference);
-    const serviceKey = Buffer.from(evidence.serviceKey, 'hex');
+    const verifiedLogEntries = checkLog(evidence.imaLog, pcrs, reference);
+    const serviceKey = Buffer.from(bounded('serviceKey', evidence.serviceKey), 'hex');
     publicKeyObject(serviceKey); // a point on P-256
     if (pcrs['15'] !== sha256(Buffer.alloc(32), sha256(serviceKey)).toString('hex')) {
-      throw new Error('this is not the key recorded at boot');
+      throw new Error('PCR 15 does not record exactly this service key');
     }
-    return { valid: true, report: { serviceKey: serviceKey.toString('hex'), pcrs, logEntries } };
+    return { valid: true, report: { quotedServiceKey: serviceKey.toString('hex'), pcrs, verifiedLogEntries } };
   } catch (error) {
     return { valid: false, reason: error instanceof Error ? error.message : 'malformed platform evidence' };
   }

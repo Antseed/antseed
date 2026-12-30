@@ -18,6 +18,8 @@ export {
   type DeviceAttestationSubject,
 } from './apple-attestation.js';
 export {
+  MAX_PLATFORM_LOG_BYTES,
+  MAX_PLATFORM_LOG_ENTRIES,
   NUVOTON_TPM_ROOT_CA,
   PLATFORM_BOOT_PCRS,
   PLATFORM_QUOTE_PCRS,
