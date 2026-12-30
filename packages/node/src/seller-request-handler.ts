@@ -52,6 +52,7 @@ import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   DEFAULT_FIRST_SIGN_CAP,
+  CHANNEL_RESERVE_IN_FLIGHT_CODE,
   DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS,
   computeOneOffChannelPlan,
   PAYMENT_CODE_CHANNEL_EXHAUSTED,
@@ -354,6 +355,8 @@ interface BuyerUsageHold {
   reservation: BuyerUsageReservation | null;
   estimate: number;
   tokens: number;
+  /** Releases the request's estimated cost held against its channel's reserve; safe to call more than once. */
+  releaseChannelEstimate: (() => void) | null;
 }
 
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
@@ -378,6 +381,14 @@ export class SellerRequestHandler {
   private readonly _requestedServices = new WeakMap<SerializedHttpRequest, RequestedService>();
   /** Per channel: the highest spend a catch-up NeedAuth was already sent for, so parked requests ask once. */
   private readonly _catchUpPrompted = new Map<string, bigint>();
+  /**
+   * Per channel: the estimated cost of the paid requests admitted on it, before the buyer's first
+   * SpendingAuth, whose spend is not recorded yet. Admission checks it with the recorded spend against
+   * the reserve, so a buyer that signs nothing cannot start far more work at once than the reserve covers.
+   */
+  private readonly _inFlightEstimates = new Map<string, bigint>();
+  /** Per channel: requests waiting for one of its in-flight estimates to be released. */
+  private readonly _inFlightReleaseWaiters = new Map<string, Set<() => void>>();
   private readonly _attestLimiter = new FreeRouteLimiter({ maxPerPeer: ATTEST_RATE_MAX_PER_WINDOW });
   private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
@@ -670,11 +681,30 @@ export class SellerRequestHandler {
         return;
       }
       const estimatedRequestCost = requestCostEstimate?.cost ?? 0n;
+      // The prompt size counted from the body, estimated at most once for the buyer limits and the channel hold.
+      let promptTokens: number | undefined;
+      const estimatedPromptTokens = (): number => (promptTokens ??= this._estimatedPromptTokens(request));
+      // Held against an unpaid channel's reserve while the request runs, computed only when a
+      // channel admission check needs it. One that names no output limit, or whose body names
+      // none the seller can read (a multipart form), is held at the default output reservation,
+      // as the buyer limits hold it, with its input counted by size.
+      let inFlightHoldCost: bigint | undefined;
+      const getInFlightHoldCost = (): bigint => {
+        if (inFlightHoldCost !== undefined) return inFlightHoldCost;
+        // The estimate already counts the output it names.
+        if (isZeroTokenPricing(requestPricing) || requestCostEstimate?.maxOutputTokens) {
+          inFlightHoldCost = estimatedRequestCost;
+          return inFlightHoldCost;
+        }
+        const unpricedInputTokens = requestCostEstimate?.inputTokens ? 0 : estimatedPromptTokens();
+        inFlightHoldCost = estimatedRequestCost + computeCostUsdc(unpricedInputTokens, DEFAULT_OUTPUT_RESERVATION_TOKENS, requestPricing);
+        return inFlightHoldCost;
+      };
       const requestedService = this._extractRequestedService(request);
       // Buyer limits: a request is admitted, with its estimated size held against them until it ends, before any payment step.
       // They count tokens, so requests billed by other units (video, speech, images) are outside them.
       if (this._deps.sellerBuyerLimiter && !videoRoute && !unitBillingModel) {
-        const estimatedUsage = this._estimateUsageTokens(request, requestCostEstimate);
+        const estimatedUsage = this._estimateUsageTokens(request, requestCostEstimate, estimatedPromptTokens);
         const admission = this._deps.sellerBuyerLimiter.admit(buyerPeerId, provider.name, estimatedUsage, requestedService ?? undefined);
         if (!admission.admitted) {
           this._sendBuyerUsageLimited(mux, request.requestId, buyerPeerId, provider.name, admission.retryAfterSeconds);
@@ -907,6 +937,18 @@ export class SellerRequestHandler {
           // that has queued later auths behind its per-buyer mutex) so we don't
           // 402 against a stale accepted cumulative.
           await spm.waitForPendingAuths(buyerPeerId);
+          // A request the buyer cancelled during an admission wait gets no
+          // answer and closes nothing: this is checked after each wait, before
+          // any payment answer or close. The room wait and the catch-up wait
+          // also end early on the cancel; the pending-auth, top-up and
+          // reserve-refresh waits run to their end first.
+          const cancelSignal = mux.requestSignal(request.requestId);
+          const cancelledDuring = (during: string): boolean => {
+            if (!cancelSignal?.aborted) return false;
+            debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled during ${during} — not served`);
+            return true;
+          };
+          if (cancelledDuring('waitForPendingAuths')) return;
           // Re-read after the await — the session may have been evicted (timeout
           // checker, disconnect) while the on-chain top-up was confirming.
           const sendSessionExpired = (during: string): void => {
@@ -934,6 +976,65 @@ export class SellerRequestHandler {
           // funds are actually locked.
           let reserveMax = spm.getEffectiveReserveMax(session.sessionId);
           let isBlocked = spm.isChannelBlocked(session.sessionId);
+          const reserveEstimateOverdraft = this._deps.reserveEstimateOverdraftUsdc;
+          // A request is paid for only after it is served, and until the buyer's
+          // first SpendingAuth on a channel nothing on it is paid. While it has
+          // signed nothing (and no spend is recorded), requests still running
+          // count against the reserve with their estimates, so a buyer that never
+          // signs cannot start far more work at once than the reserve covers.
+          // Estimates bound that burst; the costs recorded later can differ from
+          // them. With nothing in flight a request is admitted as before. A
+          // request takes its hold in the same synchronous step as the check that
+          // it fits, so two requests never both pass on the same total, and keeps
+          // it through the payment checks below (released when it ends, however
+          // it ends).
+          const holdIfFits = (reserveNow: bigint): boolean => {
+            const inFlightEstimate = this._inFlightEstimates.get(session.sessionId) ?? 0n;
+            const fits = reserveNow <= 0n || inFlightEstimate === 0n
+              || inFlightEstimate + getInFlightHoldCost() <= reserveNow + (reserveEstimateOverdraft ?? 0n);
+            if (fits) this._holdChannelEstimate(usageHold, session.sessionId, getInFlightHoldCost());
+            return fits;
+          };
+          if (accepted === 0n && spent === 0n && reserveMax > 0n && !holdIfFits(reserveMax)) {
+            // A request that does not fit waits only the short catch-up wait, for
+            // a first payment already on its way or a share an earlier request
+            // frees (taken by the first waiting request that fits it, in one
+            // step). Otherwise it gets a short retry at once, never a closing
+            // answer: the buyer retries it on this seller after `retry-after`,
+            // with a fresh deadline each time, so a slow first answer never eats
+            // a later request's own deadline. When an earlier request ends with
+            // spend or the payment lands, the checks below run on fresh counters,
+            // from the catch-up wait on, so that payment never admits work past
+            // newer unpaid spend or past the reserve.
+            const outcome = await this._awaitChannelRoom(spm, session.sessionId, requestSignal(request.requestId), {
+              stillWaiting: () => spm.getChannelByPeer(buyerPeerId)?.sessionId === session.sessionId
+                && spm.getAcceptedCumulative(session.sessionId) === 0n
+                && spm.getCumulativeSpend(session.sessionId) === 0n,
+              holdIfFits: () => holdIfFits(spm.getEffectiveReserveMax(session.sessionId)),
+            });
+            // The buyer cancelled the request or its connection ended: nothing
+            // can reach it, so stop here, before any payment step or provider call.
+            if (outcome === 'cancelled') {
+              debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled while waiting for room on ${session.sessionId.slice(0, 18)}...`);
+              return;
+            }
+            if (spm.getChannelByPeer(buyerPeerId)?.sessionId !== session.sessionId) {
+              sendSessionExpired('the wait for room on the reserve');
+              return;
+            }
+            if (outcome === 'timed-out') {
+              debugLog(`[SellerHandler] Unpaid requests in flight hold the reserve for ${buyerPeerId.slice(0, 12)}... (inFlight=${this._inFlightEstimates.get(session.sessionId)} estimate=${getInFlightHoldCost()} reserveMax=${reserveMax}) — returning 429`);
+              this._sendJsonError(
+                mux, request.requestId, 429, CHANNEL_RESERVE_IN_FLIGHT_CODE,
+                'Unpaid requests in flight already use this payment channel\'s reserve; retry shortly', { 'retry-after': '1' },
+              );
+              return;
+            }
+            accepted = spm.getAcceptedCumulative(session.sessionId);
+            spent = spm.getCumulativeSpend(session.sessionId);
+            reserveMax = spm.getEffectiveReserveMax(session.sessionId);
+            isBlocked = spm.isChannelBlocked(session.sessionId);
+          }
           if (spent > 0n && spent > accepted) {
             // Race cover: the buyer's SpendingAuth for the *previous* response's
             // NeedAuth may still be on the wire when this request arrives. The
@@ -970,7 +1071,8 @@ export class SellerRequestHandler {
             let ceiling = reserveMax;
             let caughtUp = true;
             while (caughtUp && spent > accepted) {
-              caughtUp = await spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()));
+              caughtUp = await spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()), cancelSignal);
+              if (cancelledDuring('the catch-up wait')) return;
               accepted = spm.getAcceptedCumulative(session.sessionId);
               spent = spm.getCumulativeSpend(session.sessionId);
               // Auths above the ceiling are parked until a top-up lands, and on
@@ -980,6 +1082,7 @@ export class SellerRequestHandler {
               if (!caughtUp && spent > accepted && spent > ceiling && Date.now() < topUpDeadline) {
                 if (spm.isTopUpRunning(session.sessionId)) {
                   await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()));
+                  if (cancelledDuring('the catch-up wait')) return;
                 }
                 const raised = spm.getEffectiveReserveMax(session.sessionId);
                 if (raised > ceiling) {
@@ -1005,7 +1108,6 @@ export class SellerRequestHandler {
           }
           // A stored ceiling can lag the chain (a top-up that confirmed while
           // the seller was down): check it before treating the channel as full.
-          const reserveEstimateOverdraft = this._deps.reserveEstimateOverdraftUsdc;
           const estimateExceedsReserve = (): boolean => reserveEstimateOverdraft != null
             && reserveMax > 0n
             && estimatedRequestCost > 0n
@@ -1025,6 +1127,7 @@ export class SellerRequestHandler {
                 topUpLanded = await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()), spent);
               }
               reserveMax = await spm.refreshReserveMaxFromChain(session.sessionId);
+              if (cancelledDuring('the reserve ceiling check')) return;
               // The channel may have closed during the read: never admit work
               // on a channel that is gone, and judge the others on fresh counters.
               if (spm.getChannelByPeer(buyerPeerId)?.sessionId !== session.sessionId) {
@@ -1154,11 +1257,22 @@ export class SellerRequestHandler {
             return;
           }
 
+          // Once the buyer has paid on the channel nothing is held: a hold taken
+          // before a payment that landed during the checks above gives way.
+          if (accepted > 0n) usageHold.releaseChannelEstimate?.();
+
           // The connection ended or the session was dropped while this request
           // waited: don't start work that cannot reach the buyer or be billed.
           const connectionEnded = conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
           if (spmAuthorized && (connectionEnded || !spm.hasSession(buyerPeerId))) {
             sendSessionExpired('the admission checks');
+            return;
+          }
+          // The buyer cancelled it during the waits above: it never starts. Once
+          // the provider call runs, a cancel changes nothing for an ordinary one.
+          // (A connection that ended is handled just above.)
+          if (mux.requestSignal(request.requestId)?.aborted) {
+            debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled before it started — not served`);
             return;
           }
         }
@@ -1531,6 +1645,8 @@ export class SellerRequestHandler {
             // response never reached the buyer, so it is not billed.
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
+            // The estimate held at admission gives way to the recorded spend.
+            usageHold.releaseChannelEstimate?.();
             spm.recordSpend(session.sessionId, costUsdc, signableUsage(usage, billingUsageReport, requestBilling?.requestFacts));
             try {
               provider.onRequestCharged?.({
@@ -1625,10 +1741,11 @@ export class SellerRequestHandler {
         );
         return;
       }
-      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0 };
+      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, releaseChannelEstimate: null };
       try {
         await handleProxyRequest(request, usageHold);
       } finally {
+        usageHold.releaseChannelEstimate?.();
         usageHold.reservation?.finish(usageHold.tokens);
         this._inFlightRequestBytes.release(bodyBytes);
       }
@@ -2207,6 +2324,72 @@ export class SellerRequestHandler {
     return computeOneOffChannelPlan(requestCost, firstSignCap, thresholdBps);
   }
 
+  /** Holds a request's estimated cost against its channel until `usageHold.releaseChannelEstimate()`, which is safe to call again. */
+  private _holdChannelEstimate(usageHold: BuyerUsageHold, channelId: string, cost: bigint): void {
+    if (cost <= 0n) return;
+    this._inFlightEstimates.set(channelId, (this._inFlightEstimates.get(channelId) ?? 0n) + cost);
+    usageHold.releaseChannelEstimate = () => {
+      usageHold.releaseChannelEstimate = null;
+      const left = (this._inFlightEstimates.get(channelId) ?? 0n) - cost;
+      if (left > 0n) this._inFlightEstimates.set(channelId, left);
+      else this._inFlightEstimates.delete(channelId);
+      const waiters = this._inFlightReleaseWaiters.get(channelId);
+      this._inFlightReleaseWaiters.delete(channelId);
+      for (const wake of waiters ?? []) wake();
+    };
+  }
+
+  /**
+   * Waits, at most the catch-up wait, for room on a channel the buyer has not paid on.
+   * It is judged again each time an estimate held on the channel is released. It ends with
+   * `'continue'` once `stillWaiting()` no longer holds (the buyer paid, spend was recorded or
+   * the channel changed) or `holdIfFits()` took the request's hold: that check and the hold are
+   * one synchronous step, so of several requests woken by one release only those that still
+   * fit take a share, and the others keep waiting. It ends with `'cancelled'` as soon as
+   * `signal` aborts (the buyer cancelled or its connection ended), and with `'timed-out'` at the
+   * deadline. It removes every registration it made.
+   */
+  private async _awaitChannelRoom(
+    spm: SellerPaymentManager,
+    channelId: string,
+    signal: AbortSignal | undefined,
+    checks: { stillWaiting: () => boolean; holdIfFits: () => boolean },
+  ): Promise<'continue' | 'cancelled' | 'timed-out'> {
+    let paymentWaitEnded = false;
+    const stopPaymentWait = new AbortController();
+    // One wait for the first payment, for the whole of this wait.
+    const payment = spm.awaitAcceptedAtLeast(channelId, 1n, DEFAULT_CATCH_UP_WAIT_MS, stopPaymentWait.signal)
+      .finally(() => { paymentWaitEnded = true; });
+    // Wakes the current wait; replaced with the resolver of each new one.
+    let wake: () => void = () => {};
+    const wakeOnAbort = (): void => wake();
+    signal?.addEventListener('abort', wakeOnAbort, { once: true });
+    try {
+      while (true) {
+        if (signal?.aborted) return 'cancelled';
+        // In this order: a channel that moved on takes no hold.
+        if (!checks.stillWaiting() || checks.holdIfFits()) return 'continue';
+        if (paymentWaitEnded) return 'timed-out';
+        const released = new Promise<void>((resolve) => { wake = resolve; });
+        const onRelease = (): void => wake();
+        const waiters = this._inFlightReleaseWaiters.get(channelId) ?? new Set<() => void>();
+        waiters.add(onRelease);
+        this._inFlightReleaseWaiters.set(channelId, waiters);
+        try {
+          await Promise.race([payment, released]);
+        } finally {
+          waiters.delete(onRelease);
+          if (waiters.size === 0 && this._inFlightReleaseWaiters.get(channelId) === waiters) {
+            this._inFlightReleaseWaiters.delete(channelId);
+          }
+        }
+      }
+    } finally {
+      signal?.removeEventListener('abort', wakeOnAbort);
+      stopPaymentWait.abort();
+    }
+  }
+
   private _estimateRequestCostUsdc(
     request: SerializedHttpRequest,
     requestBilling: SellerBillingContext,
@@ -2257,11 +2440,12 @@ export class SellerRequestHandler {
   private _estimateUsageTokens(
     request: SerializedHttpRequest,
     costEstimate: { inputTokens: number; maxOutputTokens: number } | null,
+    promptTokens: () => number,
   ): number {
     if (costEstimate && costEstimate.inputTokens > 0) {
       return costEstimate.inputTokens + (costEstimate.maxOutputTokens || DEFAULT_OUTPUT_RESERVATION_TOKENS);
     }
-    return this._estimatedPromptTokens(request) + (this._requestedMaxOutputTokens(request) || DEFAULT_OUTPUT_RESERVATION_TOKENS);
+    return promptTokens() + (this._requestedMaxOutputTokens(request) || DEFAULT_OUTPUT_RESERVATION_TOKENS);
   }
 
   /**
