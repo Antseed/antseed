@@ -20,6 +20,7 @@ import { hasLapsed } from '../../../verifier/channel/reports.js'
 import { channelEnabled, channelNetworkOptions } from '../../../verifier/channel/settings.js'
 import { channelStorePath, loadChannelStore, replaceDamagedStore } from '../../../verifier/channel/store.js'
 import { channelView } from '../../../verifier/channel/view.js'
+import { verifierEvidenceDir, verifierRunLockPath } from '../../../verifier/health.js'
 import { configuredVerifierModels } from '../../../verifier/model-config.js'
 import { requireCurrentVerifier } from '../../../verifier/release-check.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
@@ -27,10 +28,11 @@ import { asError } from '../../../verifier/utils.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 import { resolveAuditorSigner, type AuditorSigner } from './auditor-identity.js'
-import { type ExchangeContext, type ExchangeModule } from './exchange-context.js'
+import { stageErrorsOf, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { kbfExchange } from './exchange-kbf.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
 import { verifierTestTiming } from './run.js'
+import { recordSendHealth, reportSigner, shouldRecordSubmitHealth, type SendHealth } from './submit-health.js'
 import { pendingTransactionCount, waitForSubmitLock } from './submit-workflow.js'
 
 /**
@@ -89,8 +91,23 @@ export class Exchanger {
 
   /** One exchange. Returns whether all of it worked, and throws when it could not start. */
   async round(): Promise<boolean> {
-    const { options, globals: { dataDir }, mode: { signal } } = this
+    const { signal, listen } = this.mode
     const config = await loadConfig(this.globals.config)
+    const health: SendHealth = { report: { errors: [], exchange: { workingModels: new Set() }, skipped: !shouldRecordSubmitHealth({ ...(this.options.keystore ? { keystore: this.options.keystore } : {}), fromWatch: listen }) } }
+    const { report } = health
+    try {
+      return await this.exchangeOnce(config, health)
+    } catch (error) {
+      if (!signal?.aborted) report.errors.push(...stageErrorsOf(error))
+      throw error
+    } finally {
+      // Stopped halfway, it proves nothing.
+      if (!report.skipped && (!signal?.aborted || report.sent)) await recordSendHealth(verifierEvidenceDir(config.verifier, this.globals.dataDir), health)
+    }
+  }
+
+  private async exchangeOnce(config: AntseedConfig, health: SendHealth): Promise<boolean> {
+    const { options, globals: { dataDir }, mode: { signal } } = this
     await requireCurrentVerifier({
       // A running watch keeps this version until it is started again; its other steps are new processes.
       command: this.mode.listen ? 'watch' : 'exchange',
@@ -101,7 +118,7 @@ export class Exchanger {
     })
     const testTiming = verifierTestTiming(config, options.rpcUrl)
     const overrides = options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}
-    const evidenceDir = config.verifier?.evidenceDir ?? join(dataDir, 'verifier', 'evidence')
+    const evidenceDir = verifierEvidenceDir(config.verifier, dataDir)
     this.signer ??= await resolveAuditorSigner({ config: config.verifier, dataDir, keystoreFlag: options.keystore })
     const testPublication = config.verifier?.testPublication
       ? testPublicationFor(config.verifier.testPublication, requireCryptoConfig(config, overrides).rpcUrl)
@@ -111,13 +128,16 @@ export class Exchanger {
     const lock = await waitForSubmitLock(evidenceDir, signal)
     if (!lock) {
       console.warn(chalk.yellow('A `verifier submit` or `exchange` is still running on this data dir; the next exchange tries again.'))
+      health.report.skipped = true
       return false
     }
     try {
+      const suite = requireVerificationSuite(config, overrides)
+      reportSigner(health, suite, this.signer)
       const failed = await exchange({
-        config, network, signer: this.signer.wallet, auditor: getAddress(this.signer.address), dataDir, evidenceDir, testTiming,
+        config, health, network, signer: this.signer.wallet, auditor: getAddress(this.signer.address), dataDir, evidenceDir, testTiming,
         banksDir: config.verifier?.banksDir ?? join(dataDir, 'verifier', 'banks'),
-        suite: requireVerificationSuite(config, overrides),
+        suite,
         target: options.publishIpfs === false ? null
           : testPublication ? { kind: 'local-test', directory: testPublication.directory } : { kind: 'pinata', jwt: process.env['PINATA_JWT']?.trim() ?? '' },
         ipfsGateway: testPublication?.gatewayUrl ?? options.ipfsGateway,
@@ -152,7 +172,7 @@ export class Exchanger {
 }
 
 type ExchangeInput = Pick<ExchangeContext,
-  'config' | 'suite' | 'signer' | 'auditor' | 'dataDir' | 'evidenceDir' | 'banksDir' | 'target' | 'ipfsGateway' | 'rpcUrl' | 'testTiming' | 'signal'
+  'config' | 'suite' | 'signer' | 'auditor' | 'dataDir' | 'evidenceDir' | 'banksDir' | 'target' | 'ipfsGateway' | 'rpcUrl' | 'testTiming' | 'signal' | 'health'
 > & { network: ChannelNetwork }
 
 /** One exchange. Returns whether a part of it failed; every part is tried, and the next exchange tries again. */
@@ -166,6 +186,8 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   }
   if (!(signer instanceof BaseWallet)) throw new Error('the auditor channel needs the signer\'s own key')
   const [startedAt, endsAt] = (await Promise.all([suite.registry.epochStartTime(epoch), suite.registry.epochStartTime(epoch + 1n)])).map(Number) as [number, number]
+  const { report } = input.health
+  report.epoch = { epoch: epoch.toString(), endsAt }
   const now = () => chainNow(suite.provider)
   const chainId = Number((await suite.provider.getNetwork()).chainId)
   const registry = suite.auditorRegistry.contractAddress
@@ -215,6 +237,7 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
       await step()
     } catch (error) {
       failed = true
+      if (!input.signal?.aborted) report.errors.push(...stageErrorsOf(error))
       console.warn(chalk.yellow(`Exchange: could not ${what} (${asError(error).message}); the next exchange tries again.`))
     }
   }
@@ -238,6 +261,8 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   for (const { packagePath } of unshared) {
     if (packagePath && !own.audits.some((held) => held.packagePath === packagePath)) await rm(packagePath, { force: true })
   }
+  // What is sent by now is no longer held.
+  report.unsubmittedModels &&= [...report.unsubmittedModels, ...own.audits.map(({ model }) => model)]
   const { progress } = await context.view()
   console.log(chalk.dim(`Auditor channel: ${progress.size} of ${channel.auditors.length} auditor(s) posted this epoch; ${own.audits.length} of this auditor's audits wait there.`))
   return failed
@@ -323,7 +348,7 @@ async function currentState(own: OwnState, evidenceDir: string, now: number): Pr
 
 /** `ExchangeContext.workingModels`; without `confirmations`, those the run audits as a whole. */
 async function workingModels(evidenceDir: string, { confirmations = true } = {}): Promise<Set<string> | null> {
-  if (!await isPidFileLocked(join(evidenceDir, '.run.lock'))) return new Set()
+  if (!await isPidFileLocked(verifierRunLockPath(evidenceDir))) return new Set()
   const status = await readVerifierStatus(evidenceDir).catch(() => null)
   // A run that is still planning has not named its models yet.
   if (status?.state !== 'running' || !status.models) return null

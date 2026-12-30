@@ -1,16 +1,18 @@
 /**
- * What needs the viewer's attention about money, for markers outside the
- * Wallet page: workspaces without an authorized wallet (nobody can withdraw
- * or claim rewards) and channels whose reserve is ready to withdraw.
- * Workspace admins and org admins only: plain members cannot act on either.
+ * What needs the viewer's attention, for markers outside its page:
+ * workspaces without an authorized wallet (nobody can withdraw or claim
+ * rewards), channels whose reserve is ready to withdraw, and the issues of
+ * the verifier on the gateway's host.
+ * Workspace admins and org admins only: plain members cannot act on any.
  */
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../api'
 import { useConsole } from '../app/context'
+import { verifierAttention } from './alerts'
 import { withdrawableSummary } from './channels'
-import { isWorkspaceAdmin } from './nav'
+import { canManageVerifierAlerts, isWorkspaceAdmin } from './nav'
 import { lacksOperator, useWorkspaceOperators } from './operator'
-import { qk } from './queries'
+import { qk, useAlertsConfig } from './queries'
 
 /** The open channels of a workspace (shared by the balance figures, the banners and the table). */
 export function useOpenChannels(workspaceId: string, enabled = true) {
@@ -47,4 +49,12 @@ export function useWalletAttention(): WalletAttention {
     withdrawable,
     wallet: currentMissingOperator || withdrawable.count > 0,
   }
+}
+
+/** Why the Alerts nav item gets a dot, or null. */
+export function useVerifierAttention(): string | null {
+  const { workspace, viewer } = useConsole()
+  const canManage = canManageVerifierAlerts(viewer, workspace)
+  const config = useAlertsConfig(workspace.id, canManage, canManage)
+  return canManage ? verifierAttention(config.data, config.error) : null
 }

@@ -75,7 +75,7 @@ test('a confirmation waiting for its re-audit holds its model\'s submit, though 
     assert.deepEqual([first.decision, first.reasonCode], ['held', 'confirmation-waiting'])
     assert.match(prepared.excluded.find((entry) => entry.agentId === '1')!.reason,
       /^held: 1 confirmation\(s\) of this model wait to be audited again \([0-9a-f]{12} after attempt 1 of 2\)/)
-    assert.ok(prepared.heldBack.some((line) => line.startsWith(`${MODEL} 1: held for the model's confirmations`)))
+    assert.ok(prepared.heldBack.some(({ detail }) => detail.startsWith(`${MODEL} 1: held for the model's confirmations`)))
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

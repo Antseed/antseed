@@ -155,7 +155,7 @@ export async function sendKbfV2(input: {
   try {
     await suite.kbf.simulateSubmit(auditor, audits)
   } catch (error) {
-    throw new Error(`KBF V2 submitModelAudits would revert: ${revertReason(error, (e) => suite.kbf.errorName(e))}`)
+    throw new Error(`KBF V2 submitModelAudits would revert: ${revertReason(error, (e) => suite.kbf.errorName(e))}`, { cause: error })
   }
   const sent = await suite.kbf.submitModelAudits(input.signer, audits)
   return { transactionHash: sent.hash, blockNumber: sent.blockNumber }

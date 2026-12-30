@@ -1527,11 +1527,11 @@ function rotationOf(world: World): [Auditor, Auditor, Auditor] {
 
 /** The sellers of `MODEL` that `verifier run` of this auditor would audit as confirmations now. */
 async function askedToConfirm(world: World, auditor: Auditor): Promise<string[]> {
-  const confirmations = await loadRunConfirmations({
+  const { targets } = await loadRunConfirmations({
     config: await loadConfig(auditor.configPath), dataDir: auditor.dataDir, models: [MODEL], now: await chainTime(world.provider),
     epochWindow: { source: 'onchain', epoch: String(EPOCH), startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
   })
-  return [...confirmations.get(MODEL)?.keys() ?? []]
+  return [...targets.get(MODEL)?.keys() ?? []]
 }
 
 function storeOf(world: World, auditor: Auditor): Promise<ChannelStore> {
@@ -1561,7 +1561,7 @@ function localChannel(world: World): LocalChannel {
       config: await loadConfig(auditor.configPath), suite: world.suite, signer: auditor.wallet, auditor: auditor.wallet.address, now,
       window: { epoch: EPOCH, startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
       dataDir: auditor.dataDir, evidenceDir: auditor.evidenceDir, banksDir: auditor.banksDir,
-      target: { kind: 'pinata', jwt: 'test-pinata-jwt' }, testTiming: null, own: own(auditor), ownDirectory, save: async () => {},
+      target: { kind: 'pinata', jwt: 'test-pinata-jwt' }, testTiming: null, health: { report: { errors: [] } }, own: own(auditor), ownDirectory, save: async () => {},
       share: async () => {
         const at = await now()
         for (const held of own(auditor).audits) if (!held.shared) Object.assign(held, { shared: true, audit: { ...held.audit, finishedAt: at } })

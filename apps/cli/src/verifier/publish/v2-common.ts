@@ -207,7 +207,7 @@ type SentRow = { agentId: bigint; serviceHash: string; verdict: VerifierVerdict;
  * Prepares the audit again on what the chain says now, and says why one of its rows may no longer go out as it was
  * prepared, or null. Between the two come the evidence, the upload and the sends before it, minutes on a slow RPC,
  * and meanwhile another auditor can report on the same seller, or this auditor's confirmation turn can end. A read that
- * fails is a reason too, so the check never fails open.
+ * fails throws, and the send loop holds the audit then too, so the check never fails open.
  */
 export async function recheckRows(
   audit: PreparedModelAudit, rows: readonly SentRow[],
@@ -233,6 +233,6 @@ export async function recheckRows(
     if (changed.length === 0) return null
     return `${changed.length} of its ${rows.length} result(s) changed since it was prepared (${changed[0]}${changed.length > 1 ? ', …' : ''})`
   } catch (error) {
-    return `could not re-read this epoch's reports right before sending (${asError(error).message})`
+    throw new Error(`could not re-read this epoch's reports right before sending (${asError(error).message})`, { cause: error })
   }
 }

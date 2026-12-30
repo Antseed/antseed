@@ -25,6 +25,10 @@ export class DepositGate {
     /** The sellers (lower case) the buyer has an open payment channel with. */
     openChannels: () => Promise<ReadonlySet<string>>
     say: (line: string) => void
+    /** Told what is missing when a pause starts, and null once the deposit is read to cover it again. */
+    onPause?: (missing: string | null) => Promise<void>
+    /** Called at every look at the deposit during a pause. */
+    whilePaused?: () => void
     /** Whether the run starts no further audit, so nothing is waited for. */
     isOver: () => Promise<boolean>
     sleepFn?: (delayMs: number) => Promise<void>
@@ -45,13 +49,18 @@ export class DepositGate {
   private async admit(seller: string): Promise<boolean> {
     for (let isPaused = false; ; isPaused = true) {
       // A chain that can't be read stops nothing here: the buyer itself then goes on without this check too.
-      const missing = await this.missing().catch(() => null)
+      const missing = await this.missing().catch(() => undefined)
       if (!missing) {
+        if (isPaused && missing === null) await this.input.onPause?.(null)
         if (isPaused) this.input.say('The buyer deposit has enough free money again: the audits go on.')
         this.started.add(seller)
         return true
       }
-      if (!isPaused) this.input.say(missing)
+      if (!isPaused) {
+        this.input.say(missing)
+        await this.input.onPause?.(missing)
+      }
+      this.input.whilePaused?.()
       if (await this.input.isOver()) return false
       await (this.input.sleepFn ?? sleep)(RECHECK_MS)
     }

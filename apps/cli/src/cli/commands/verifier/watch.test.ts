@@ -46,6 +46,21 @@ test('watch --once runs one tick without sleeping', async () => {
   assert.deepEqual(failed, [])
 })
 
+test('watch reports each tick before its steps and after them', async () => {
+  const controller = new AbortController()
+  const seen: string[] = []
+  await runWatchLoop({
+    intervalMs: 60_000,
+    once: false,
+    signal: controller.signal,
+    log: () => {},
+    step: async (step) => { seen.push(step); return 1 },
+    onTick: async (phase, tick) => { seen.push(`${phase} ${tick}`) },
+    sleep: async () => { if (seen.length === 8) controller.abort() },
+  })
+  assert.deepEqual(seen, ['started 1', 'run', 'submit', 'finished 1', 'started 2', 'run', 'submit', 'finished 2'])
+})
+
 test('watch --once reports a failed submit, so the command exits non-zero', async () => {
   const logs: string[] = []
   const { failed } = await runWatchLoop({
