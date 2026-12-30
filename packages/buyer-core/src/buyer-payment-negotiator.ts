@@ -51,7 +51,7 @@ import {
   extractUnitResponseUsage,
   type FinalUnitBillingResult,
 } from './unit-billing.js';
-import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
+import { AntseedRequestError, buyerFault, faultCodeOf, peerFault } from './errors.js';
 
 export interface BuyerNegotiatorConfig {
   /**
@@ -659,14 +659,14 @@ export class BuyerPaymentNegotiator {
     await this.sendPostResponseAuthTo(peer.peerId, conn);
   }
 
-  /** peerId-only variant of sendPostResponseAuth. `topUp: false` when the channel is about to close: it needs no more reserve. */
-  async sendPostResponseAuthTo(peerId: PeerId, conn: BuyerConnection, { topUp = true }: { topUp?: boolean } = {}): Promise<void> {
+  /** peerId-only variant of sendPostResponseAuth. With `closing`, deposits too low for a top-up are no error. */
+  async sendPostResponseAuthTo(peerId: PeerId, conn: BuyerConnection, { closing = false }: { closing?: boolean } = {}): Promise<void> {
     if (!this._lockedPeers.has(peerId)) return;
     if (!this._lastResponseCost.has(peerId)) return;
-    await this._withPaymentWork(peerId, () => this._sendPerRequestAuth(peerId, conn, topUp));
+    await this._withPaymentWork(peerId, () => this._sendPerRequestAuth(peerId, conn, closing));
   }
 
-  private async _sendPerRequestAuth(peerId: PeerId, conn: BuyerConnection, topUp = true): Promise<void> {
+  private async _sendPerRequestAuth(peerId: PeerId, conn: BuyerConnection, closing = false): Promise<void> {
     const peer = { peerId };
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
 
@@ -690,9 +690,15 @@ export class BuyerPaymentNegotiator {
       this._lastResponseCost.delete(peer.peerId);
       debugLog(`[BuyerNegotiator] Per-request SpendingAuth sent to ${peer.peerId.slice(0, 12)}... cumulative=${payload.cumulativeAmount}`);
 
-      if (topUp && topUpNeeded && this._isLiveChannel(peer.peerId, payload.channelId)) {
+      if (topUpNeeded && this._isLiveChannel(peer.peerId, payload.channelId)) {
         debugLog(`[BuyerNegotiator] Reserve top-up needed for ${peer.peerId.slice(0, 12)}...`);
-        await this._bpm.topUpReserve(peer.peerId, pmux);
+        try {
+          await this._bpm.topUpReserve(peer.peerId, pmux);
+        } catch (err) {
+          // The reserve may already cover what is owed: a close goes on without the top-up.
+          if (!closing || faultCodeOf(err) !== 'buyer-deposits-insufficient') throw err;
+          debugLog(`[BuyerNegotiator] Closing without a reserve top-up: ${err instanceof Error ? err.message : err}`);
+        }
       }
     } catch (err) {
       debugWarn(`[BuyerNegotiator] Failed to send per-request SpendingAuth: ${err instanceof Error ? err.message : err}`);
@@ -774,9 +780,10 @@ export class BuyerPaymentNegotiator {
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
-    // No top-up: spend above the reserve is still asked for by the seller's
-    // catch-up prompt, which tops up when the deposits allow it.
-    await this.sendPostResponseAuthTo(peerId, conn, { topUp: false });
+    // It still tops up when the deposits allow it: if more is owed than the
+    // reserve holds and this close does not go through, the rest would
+    // otherwise stay unpaid once the channel is replaced.
+    await this.sendPostResponseAuthTo(peerId, conn, { closing: true });
     if (!this._isLiveChannel(peerId, session.sessionId)) {
       throw buyerFault(
         `Payment channel ${session.sessionId.slice(0, 18)}... with seller ${peerId.slice(0, 12)}... was retired before it could be closed`,

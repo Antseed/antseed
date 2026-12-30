@@ -16,7 +16,7 @@ afterEach(() => {
   for (const stack of stacks.splice(0)) stack.cleanup();
 });
 
-function setup(depositUsdc: bigint): BuyerSellerStack {
+function setup(depositUsdc: bigint, options: { olderSeller?: boolean } = {}): BuyerSellerStack {
   const stack = setupBuyerSellerStack({
     sellerPricing: { defaults: PRICE },
     announced: { providerPricing: { venice: { defaults: PRICE, services: { 'chat-model': PRICE } } } },
@@ -24,6 +24,7 @@ function setup(depositUsdc: bigint): BuyerSellerStack {
     maxPerRequestUsdc: 300_000n,
     maxReserveAmountUsdc: RESERVE,
     depositUsdc,
+    ...options,
   });
   stacks.push(stack);
   return stack;
@@ -44,6 +45,8 @@ describe('closing a channel', () => {
 
     expect(await stack.close()).toMatchObject({ status: 'closed', finalAmount: (6n * COST).toString() });
     expect([...stack.chain.values()]).toEqual([{ deposit: RESERVE, settled: 6n * COST, status: 2 }]);
+    // The only reserve signature is the one that opened the channel.
+    expect(stack.sentAuths.filter((auth) => auth.reserveMaxAmount !== undefined)).toHaveLength(1);
     expect(stack.topUp).not.toHaveBeenCalled();
   }, 60_000);
 
@@ -55,12 +58,64 @@ describe('closing a channel', () => {
       for (let i = 0; i < 4; i += 1) {
         expect((await stack.send(stack.chat(`late-${i}`))).statusCode).toBe(200);
       }
+      await stack.settle();
       lost.mockRestore();
       expect(stack.sellerBilled()).toBe(8n * COST);
       expect(stack.topUp).not.toHaveBeenCalled();
     }
 
-    it('tops up once for the seller\'s catch-up prompt and closes in full', async () => {
+    /** Paid out over every channel the buyer had, once all of them are closed. */
+    async function settledOnceClosed(stack: BuyerSellerStack): Promise<bigint> {
+      await vi.waitFor(() => expect([...stack.chain.values()].every((channel) => channel.status === 2)).toBe(true), { timeout: 10_000 });
+      return [...stack.chain.values()].reduce((sum, channel) => sum + channel.settled, 0n);
+    }
+
+    it.each([
+      ['the seller was busy', async (stack: BuyerSellerStack) => {
+        stack.seller.beginBillableRequest(stack.buyerPeerId);
+        expect(await stack.close()).toMatchObject({ status: 'rejected', code: 'busy' });
+        stack.seller.endBillableRequest(stack.buyerPeerId);
+      }],
+      ['the close request was lost', async (stack: BuyerSellerStack) => {
+        vi.spyOn(stack.seller, 'handleCloseChannelRequest').mockReturnValueOnce(new Promise(() => {}));
+        await expect(stack.close({ timeoutMs: 100 })).rejects.toThrow(/did not answer/);
+      }],
+      ['the catch-up prompts were lost', async (stack: BuyerSellerStack) => {
+        const lost = vi.spyOn(stack.buyer, 'handleNeedAuth').mockResolvedValue(undefined);
+        expect(await stack.close()).toMatchObject({ status: 'rejected', code: 'pending_auth' });
+        lost.mockRestore();
+      }],
+    ])('pays every response after a close where %s and another request', async (_case, interrupt) => {
+      const stack = setup(5_000_000n);
+      await serveAboveReserve(stack);
+      await interrupt(stack);
+
+      expect((await stack.send(stack.chat('resumed'))).statusCode).toBe(200);
+      await stack.settle();
+      expect(await stack.close()).toMatchObject({ status: 'closed' });
+      expect(await settledOnceClosed(stack)).toBe(9n * COST);
+    }, 60_000);
+
+    it('closes at the first try with a seller that never asks again after a top-up', async () => {
+      const stack = setup(5_000_000n, { olderSeller: true });
+      await serveAboveReserve(stack);
+
+      expect(await stack.close()).toMatchObject({ status: 'closed', finalAmount: (8n * COST).toString() });
+    }, 60_000);
+
+    it('closes at the first try when the catch-up prompt and the top-up are slow', async () => {
+      const stack = setup(5_000_000n);
+      await serveAboveReserve(stack);
+      const after = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      const answer = stack.buyer.handleNeedAuth.bind(stack.buyer);
+      vi.spyOn(stack.buyer, 'handleNeedAuth').mockImplementationOnce(async (...args) => { await after(3_000); await answer(...args); });
+      const land = stack.topUp.getMockImplementation()!;
+      stack.topUp.mockImplementationOnce(async (...args: unknown[]) => { await after(3_500); return land(...args); });
+
+      expect(await stack.close()).toMatchObject({ status: 'closed', finalAmount: (8n * COST).toString() });
+    }, 60_000);
+
+    it('tops up once and closes in full', async () => {
       const stack = setup(5_000_000n);
       await serveAboveReserve(stack);
 
