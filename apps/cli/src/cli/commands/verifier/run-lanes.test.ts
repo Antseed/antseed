@@ -20,7 +20,7 @@ import type { RunOptions, VerifierRoundOutcome } from './run.js'
  */
 type Fakes = Record<string, (...args: never[]) => unknown>
 const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
-  'cli/payment-utils.js': ['createDepositsClient', 'createVerificationSuite', 'loadCryptoContext', 'openChannelStore', 'requireCryptoConfig'],
+  'cli/payment-utils.js': ['createDepositsClient', 'createVerificationSuite', 'loadCryptoContext', 'openChannelStore', 'requireCryptoConfig', 'requireVerificationSuite'],
   'cli/commands/verifier/submit-v2.js': ['prepareV2Submission', 'submitV2'],
   'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress'],
   'verifier/pending-confirmations.js': ['confirmationTargetsByModel', 'loadEpochAuditEvents', 'pendingConfirmations'],
@@ -409,6 +409,7 @@ async function ipfsReads(scenario: Scenario, flags: string[]): Promise<{ reader:
   const submits: Array<{ ipfsGateway?: string }> = []
   scenario.clientAvailable = true
   fakeHolder.laneFakes['attachFirstFlags'] = (_targets: unknown, input: { reader: PublishedFlagReader }) => { readers.push(input.reader) }
+  fakeHolder.laneFakes['requireVerificationSuite'] = () => ({ assertWiring: async () => undefined })
   fakeHolder.laneFakes['prepareV2Submission'] = async () => ({ window: { epoch: BigInt(EPOCH) }, submission: {} })
   fakeHolder.laneFakes['submitV2'] = async (input: { ipfsGateway?: string }) => {
     submits.push(input)
