@@ -18,13 +18,13 @@ of its contracts or settings: it lists one more audit on the shared rewards pool
 
 | Bit | Check | Cut |
 |---|---|---|
-| 0 | input overbilling | 10% |
-| 1 | output overbilling | 50% |
-| 2 | impossible cache counts | 50% |
+| 0 | input overbilling | none, observe only |
+| 1 | output overbilling | none, observe only |
+| 2 | impossible cache counts | none, observe only |
 | 3 | claim overcharge | none, observe only |
 | 4 | tokenizer mismatch | 50% |
 
-Bits 5 to 15 are free: the owner configures one with `setCheck`, without a new contract.
+The owner gives an observe-only check a cut with `setCheck`. Bits 5 to 15 are free: the owner configures one with `setCheck`, without a new contract.
 
 N is `BILLING_DEPLOYMENT_NONCE`: the deployer's next nonce when M008 first runs, and the same N on every
 later run, never the nonce the deployer has by then. Both are deployed from `VERIFICATION_OWNER`, which
