@@ -68,9 +68,9 @@ export interface AuditBundle<A extends SignedServiceAudit = SignedServiceAudit> 
 /**
  * The signed audits to send now, of those that may go out (`withoutUnsentDiffs`), one bundle per model: all of a model's
  * once each of their DIFFs is answered by the reports of its contract (the chain's and the channel's together) or has
- * nobody left who could answer it; otherwise, once one is overdue, that one with every audit that waits for nothing. An audit also waits for its auditor's audit of the same
- * seller on the other contract, until that one is overdue: its evidence shows both.
- * An UNDETERMINED never goes out before the DIFF it answers.
+ * nobody left who could answer it; otherwise, once one is overdue, that one with every audit that waits for nothing. An
+ * audit also waits for its auditor's audit of the same seller on the other contract, until that one is overdue: its
+ * evidence shows both. An UNDETERMINED never goes out before the DIFF it answers.
  */
 export function auditsToSend(
   audits: readonly SignedServiceAudit[], reports: Readonly<Partial<Record<ServiceAuditKind, Pick<ModuleReports, 'reports' | 'pending'>>>>,
