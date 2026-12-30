@@ -82,13 +82,19 @@ export function satisfiesRange(version: string, range: string): boolean {
   return differs === -1 || (differs >= fixed && have[differs]! > want[differs]!)
 }
 
-/** Whether the package's binding loads under this Node. better-sqlite3 loads it only on opening a database. */
-function loads(name: string, packageDir: string): boolean {
+/**
+ * Whether the package has a binding this Node can use. node-datachannel is
+ * Node-API, and a broken build of it can crash the process, so its file is only
+ * looked for: `@antseed/node` probes it in a child process before loading it.
+ * better-sqlite3 loads its binding only on opening a database.
+ */
+function usable(name: string, packageDir: string): boolean {
+  if (name === 'node-datachannel') return existsSync(join(packageDir, 'build', 'Release', 'node_datachannel.node'))
   let result = loadResults.get(packageDir)
   if (result === undefined) {
     try {
-      const loaded = nodeModule.createRequire(join(packageDir, 'package.json'))(name)
-      if (name === 'better-sqlite3') new loaded(':memory:').close()
+      const Database = nodeModule.createRequire(join(packageDir, 'package.json'))(name)
+      new Database(':memory:').close()
       result = true
     } catch {
       result = false
@@ -103,7 +109,7 @@ function reusableCopy(name: string, importerDir: string): string | null {
   const range = declaredRange(importerDir, name)
   const dir = range === undefined ? null : cliCopyDir(name)
   const version = dir === null ? undefined : readManifest(dir)?.version
-  return dir && version && satisfiesRange(version, range!) && loads(name, dir) ? dir : null
+  return dir && version && satisfiesRange(version, range!) && usable(name, dir) ? dir : null
 }
 
 function redirectImports(pluginsDir: string, registerHooks: RegisterHooks): void {
@@ -113,10 +119,11 @@ function redirectImports(pluginsDir: string, registerHooks: RegisterHooks): void
   registerHooks({
     resolve(specifier, context, nextResolve) {
       const parent = context.parentURL
-      if (NATIVE_MODULES.has(specifier) && parent?.startsWith('file:')) {
+      const name = specifier.split('/')[0]! // also a subpath, as `node-datachannel/polyfill`
+      if (NATIVE_MODULES.has(name) && parent?.startsWith('file:')) {
         const file = fileURLToPath(parent)
         const importerDir = file.startsWith(prefix) ? packageDirOf(file) : null
-        const copy = importerDir && reusableCopy(specifier, importerDir)
+        const copy = importerDir && reusableCopy(name, importerDir)
         if (copy) return nextResolve(specifier, { ...context, parentURL: pathToFileURL(join(copy, 'package.json')).href })
       }
       return nextResolve(specifier, context)
@@ -142,7 +149,7 @@ export function useCliNativeModules(
     if (declaredRange(pluginDir, name) === undefined) continue
     if (registerHooks && reusableCopy(name, pluginDir)) continue
     const own = findPackageDir(name, pluginDir)
-    if ((own && loads(name, own)) || warned.has(`${pluginsDir} ${name}`)) continue
+    if ((own && usable(name, own)) || warned.has(`${pluginsDir} ${name}`)) continue
     warned.add(`${pluginsDir} ${name}`)
     console.warn(
       `${pluginName} needs ${name}, which has no working build for Node ${process.versions.node}. `

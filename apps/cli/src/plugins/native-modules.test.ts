@@ -38,6 +38,35 @@ function warnings(t: TestContext): string[] {
   return lines
 }
 
+/** A plugin importing the polyfill entry, beside a node-datachannel copy with no binding. */
+function webRtcPluginsDir(t: TestContext): string {
+  const root = pluginsDir(t, '^12.6.2')
+  write(join(root, 'node_modules', PLUGIN), {
+    'package.json': JSON.stringify({ name: PLUGIN, type: 'module', dependencies: { 'node-datachannel': '^0.7.0' } }),
+    'index.js': "export { RTCPeerConnection } from 'node-datachannel/polyfill'\n",
+  })
+  write(join(root, 'node_modules', 'node-datachannel'), {
+    'package.json': JSON.stringify({ name: 'node-datachannel', version: '0.7.0', type: 'module', exports: { './polyfill': './polyfill.js' } }),
+    'polyfill.js': "throw new Error('Cannot find module node_datachannel.node')\n",
+  })
+  return root
+}
+
+const webRtcLoaded = () => (process.report.getReport() as unknown as { sharedObjects: string[] })
+  .sharedObjects.some((file) => file.endsWith('node_datachannel.node'))
+
+// First in the file: nothing may have loaded the binding in this process yet.
+test("choosing the CLI's node-datachannel does not load it, so the child-process probe still runs first", (t) => {
+  useCliNativeModules(PLUGIN, webRtcPluginsDir(t))
+  assert.equal(webRtcLoaded(), false)
+})
+
+test("a plugin importing node-datachannel/polyfill gets the CLI's copy", async (t) => {
+  const root = webRtcPluginsDir(t)
+  useCliNativeModules(PLUGIN, root)
+  assert.equal(typeof (await importPlugin(root)).RTCPeerConnection, 'function')
+})
+
 test("a plugin opens a database through the CLI's better-sqlite3 when its own copy does not load", async (t) => {
   const lines = warnings(t)
   const root = pluginsDir(t, '^12.6.2')
