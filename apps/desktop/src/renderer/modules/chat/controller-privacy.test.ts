@@ -619,6 +619,109 @@ describe('Sealed and Private', () => {
     expect(uiState.chatSelectedModelId).toBe('open-model');
   });
 
+  it('a chat waits for this switch\'s own Sealed list when an earlier one is all there is', async () => {
+    for (const stayOpen of [false, true]) {
+      const pinned = `${PIN}@closed-model`;
+      const failed = { ok: false, error: 'unreachable' };
+      const sealedList = deferred<unknown>();
+      let answer: Promise<unknown> = Promise.resolve({ ok: true, privacy: 'private', data: [open] });
+      const { api, uiState, chatAiSetModel } = setup({ models: [model('closed-model', 'text', false), open], conversations: [conv('conv-a', pinned), conv('conv-b', 'open-model')], listModels: () => answer });
+      privacyResource.setData(privacy('private'));
+      await api.openConversation('conv-a');
+      await api.privacySwitchLanded('private');
+      if (!stayOpen) await api.openConversation('conv-b');
+      chatAiSetModel.mockClear();
+
+      // Sealed's list lands once Private is on again, and Private's own read fails.
+      answer = sealedList.promise;
+      privacyResource.setData(privacy('sealed'));
+      const sealedLanding = api.privacySwitchLanded('sealed');
+      privacyResource.setData(privacy('private'));
+      const privateLanding = api.privacySwitchLanded('private');
+      answer = Promise.resolve(failed);
+      sealedList.resolve({ ok: true, privacy: 'sealed', data: [{ ...closed, sellerIds: [PIN] }, open] });
+      await Promise.all([sealedLanding, privateLanding]);
+
+      privacyResource.setData(privacy('sealed'));
+      await api.privacySwitchLanded('sealed');
+      expect(uiState.chatModelsError).toBe('unreachable');
+      expect(chatAiSetModel).not.toHaveBeenCalled();
+
+      answer = Promise.resolve({ ok: true, privacy: 'sealed', data: [{ ...closed, sellerIds: ['b'.repeat(40)] }, open] });
+      await api.refreshChatModels({ force: true });
+      expect(chatAiSetModel.mock.calls).toEqual([['conv-a', 'closed-model']]);
+      expect(uiState.chatSelectedModelId).toBe(stayOpen ? 'closed-model' : 'open-model');
+    }
+  });
+
+  it('a chat started from Home on the model shown there takes no other chat\'s model later', async () => {
+    let listed: unknown[] = [open];
+    const { api, uiState, chatAiCreateConversation, chatAiSetModel } = setup({ models: [model('closed-model', 'text', false), open], conversations: [conv('conv-x', `${PIN}@closed-model`), conv('conv-y', 'open-model')], listModels: async () => ({ ok: true, data: listed }) });
+    privacyResource.setData(privacy('private'));
+    await api.openConversation('conv-x');
+    await api.privacySwitchLanded('private');
+    await api.openConversation('conv-y');
+    api.startNewChatOnModel('open-model');
+    api.sendMessage('hello');
+    await tick(20);
+    expect(chatAiCreateConversation).toHaveBeenCalledWith('open-model');
+    expect(uiState.chatActiveConversation).toBe('conv-3');
+
+    listed = [{ ...closed, sellerIds: [PIN] }, open];
+    privacyResource.setData(privacy('sealed'));
+    await api.privacySwitchLanded('sealed');
+    expect(uiState.chatSelectedModelId).toBe('open-model');
+    expect(chatAiSetModel.mock.calls.filter((call) => (call as unknown[])[0] === 'conv-3')).toEqual([]);
+  });
+
+  /** Sealed is on and Private is asked for: the write is held until the returned function lets it through. */
+  function holdSwitchToPrivate(): () => void {
+    privacyResource.setData(privacy('sealed'));
+    const write = deferred<unknown>();
+    (window as unknown as { antseedDesktop: unknown }).antseedDesktop = { gatewaySetPrivacy: () => write.promise };
+    void requestPrivacyMode('private');
+    return () => write.resolve({ ok: true, privacy: privacy('private') });
+  }
+
+  it('a held Try again that was stopped comes back, on the model picked since, but not after a newer message', async () => {
+    for (const kind of ['chat', 'image'] as const) {
+      for (const newer of [true, false]) {
+        let answer: unknown = blocked;
+        const { api, uiState, chatAiSendStream, chatGenerateImage } = setup({ send: async () => answer, image: async () => answer });
+        privacyResource.setData(privacy('private'));
+        await api.openConversation('conv-1');
+        uiState.chatImageModelId = 'image-model';
+        if (kind === 'chat') api.sendMessage('describe');
+        else api.generateImage('a cat');
+        await tick(20);
+        expect(uiState.chatTeeNotice).not.toBeNull();
+        answer = { ok: true, user: { role: 'user', content: 'a cat' }, assistant: { role: 'assistant', content: 'done' } };
+
+        const settle = holdSwitchToPrivate();
+        api.retryAfterPayment();
+        await tick();
+        await api.abortChat();
+        if (newer) api.sendMessage('new turn');
+        else if (kind === 'chat') api.selectChatModel('model-a');
+        await tick();
+        settle();
+        await tick(20);
+        const calls = () => chatAiSendStream.mock.calls.length + chatGenerateImage.mock.calls.length;
+        expect(calls()).toBe(newer ? 2 : 1);
+
+        await api.openConversation('conv-1');
+        if (!newer) {
+          expect(uiState.chatTeeNotice).toMatchObject(kind === 'chat' ? { block, modelChanged: true } : { block });
+          continue;
+        }
+        expect(uiState.chatTeeNotice).toBeNull();
+        api.retryAfterPayment();
+        await tick(20);
+        expect(calls()).toBe(2);
+      }
+    }
+  });
+
   it('Try again pressed while switching to Private is not sent in Sealed when the switch fails', async () => {
     for (const kind of ['chat', 'image'] as const) {
       let answer: unknown = blocked;
@@ -687,6 +790,71 @@ describe('Sealed and Private', () => {
       api.retryAfterPayment();
       await tick(20);
       expect(chatAiSendStream.mock.calls[1]?.slice(0, 4)).toEqual(['conv-1', 'describe', 'model-c', [picture]]);
+    });
+
+    it('is held back when the replacement stops taking images, or can\'t be looked up, while a switch holds it', async () => {
+      const both = [seeing('model-b'), seeing('model-c')];
+      for (const [later, reason] of [
+        [[seeing('model-b'), model('model-c')], /model-c doesn.t accept images/],
+        [[seeing('model-b')], /whether model-c accepts images/],
+      ] as const) {
+        const { api, uiState, chatAiSendStream } = await refusedWithImage(both, blocked);
+        api.selectChatModel('model-c');
+        const settle = holdSwitchToPrivate();
+        api.retryAfterPayment();
+        await tick();
+        uiState.chatModels = [...later] as never;
+        settle();
+        await tick(20);
+        expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+        expect(uiState.chatError).toMatch(reason);
+        expect(uiState.chatTeeNotice).toMatchObject({ modelChanged: true });
+        // It never left, so the chat's history isn't Private's.
+        expect(uiState.chatPrivacyByConversation).toEqual({});
+        // Pressed again on the same list, it is still held back.
+        api.retryAfterPayment();
+        await tick(20);
+        expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+
+        uiState.chatModels = both as never;
+        api.retryAfterPayment();
+        await tick(20);
+        expect(chatAiSendStream.mock.calls[1]?.slice(0, 4)).toEqual(['conv-1', 'describe', 'model-c', [picture]]);
+      }
+    });
+
+    it('goes by the list of the mode it goes out in, not the one before the switch', async () => {
+      for (const [list, sends] of [
+        [{ ok: true, privacy: 'private', data: [seeing('model-b'), seeing('model-c')] }, 2],
+        [{ ok: true, privacy: 'private', data: [seeing('model-b'), model('model-c')] }, 1],
+        [{ ok: false, error: 'unreachable' }, 1],
+      ] as const) {
+        const { api, uiState, bridge, chatAiSendStream } = await refusedWithImage([seeing('model-b'), seeing('model-c')], blocked);
+        api.selectChatModel('model-c');
+        uiState.chatModelsPrivacyMode = 'sealed';
+        (bridge as { chatListModels?: unknown }).chatListModels = async () => list;
+        const settle = holdSwitchToPrivate();
+        api.retryAfterPayment();
+        await tick();
+        settle();
+        await tick(20);
+        expect(chatAiSendStream).toHaveBeenCalledTimes(sends);
+        expect(uiState.chatTeeNotice === null).toBe(sends === 2);
+      }
+    });
+
+    it('on the model it was written for, is held back only when that one stopped taking images since', async () => {
+      for (const [later, sends] of [[[model('model-b')], 1], [[model('model-a')], 2]] as const) {
+        const { api, uiState, chatAiSendStream } = await refusedWithImage([seeing('model-b')], blocked);
+        const settle = holdSwitchToPrivate();
+        api.retryAfterPayment();
+        await tick();
+        uiState.chatModels = [...later] as never;
+        settle();
+        await tick(20);
+        expect(chatAiSendStream).toHaveBeenCalledTimes(sends);
+        expect(uiState.chatTeeNotice === null).toBe(sends === 2);
+      }
     });
 
     it('goes out on the model it was written for, with the same warning as the first time', async () => {

@@ -248,6 +248,13 @@ export function initChatModule({
     imageRetryByConversation.delete(convId);
   }
 
+  /** `notice` as it reads with the chat on model `id`. */
+  function stopNoticeOn(notice: StopNotice, id: string): StopNotice {
+    if (!('tee' in notice)) return notice;
+    const { modelChanged: _changed, ...tee } = notice.tee;
+    return { ...notice, tee: sameSelection(id, notice.refusedId) ? tee : { ...tee, modelChanged: true } };
+  }
+
   /**
    * The chat moves to model `id`. A text prompt refused for its TEE level stays
    * one to try again, on that model; any other stop is over. Back on the
@@ -256,10 +263,7 @@ export function initChatModule({
   function carryStopNotice(convId: string, id: string): void {
     const notice = stopNoticeByConversation.get(convId);
     if (!notice || !('tee' in notice) || imageRetryByConversation.has(convId)) forgetStopNotice(convId);
-    else {
-      const { modelChanged: _changed, ...tee } = notice.tee;
-      stopNoticeByConversation.set(convId, { ...notice, tee: sameSelection(id, notice.refusedId) ? tee : { ...tee, modelChanged: true } });
-    }
+    else stopNoticeByConversation.set(convId, stopNoticeOn(notice, id));
     if (convId === uiState.chatActiveConversation) displayStopNotice(stopNoticeByConversation.get(convId));
   }
 
@@ -314,10 +318,13 @@ export function initChatModule({
    * Stop takes ownership away, which also cancels a request still waiting.
    */
   const sendOwners = new Map<string, number>();
+  /** The last send each conversation started, kept once it is over. */
+  const latestSends = new Map<string, number>();
   let sendSeq = 0;
   function beginSend(convId: string): number {
     const token = ++sendSeq;
     sendOwners.set(convId, token);
+    latestSends.set(convId, token);
     setConversationSending(convId, true);
     return token;
   }
@@ -359,9 +366,9 @@ export function initChatModule({
     return catalogIsStale(uiState.chatModelsPrivacyMode, privacyResource.getSnapshot().data?.mode);
   }
 
-  /** `mode` is the one on screen, and the list was read under it. */
+  /** `mode` is the one on screen, and the last read of the list worked and was under it. */
   function listReadFor(mode: GatewayPrivacyMode): boolean {
-    return privacyResource.getSnapshot().data?.mode === mode && !catalogStale();
+    return uiState.chatModelsError === null && privacyResource.getSnapshot().data?.mode === mode && !catalogStale();
   }
 
   function applyDefaultModel(): void {
@@ -585,8 +592,8 @@ export function initChatModule({
     await refreshChatModels({ force: true });
     const movedOn = uiState.chatActiveConversation !== chatAtStart
       || (chatAtStart ? modelChoices.get(chatAtStart)?.revision : draftSelectionRevision) !== revisionAtStart;
-    // A read that failed leaves the old mode's list, and a newer switch may have brought its own:
-    // neither's sellers and prices say anything about this mode.
+    // A read that failed leaves an older list, and a newer switch may have brought its own:
+    // neither's sellers and prices say anything about this mode now.
     if (!listReadFor(mode)) {
       sealedRestorePending = mode === 'sealed';
       return;
@@ -1172,6 +1179,8 @@ export function initChatModule({
   function startNewChatOnModel(modelId: string): void {
     startNewChat();
     if (!modelId) return;
+    // The user goes with the model on screen: it isn't one a TEE mode moved this chat to, which would go back later.
+    privateMoves.delete(DRAFT);
     draftModel = modelId;
     draftSelectionRevision += 1;
     if (uiState.chatSelectedModelId === modelId) return;
@@ -1559,9 +1568,11 @@ export function initChatModule({
     })();
   }
 
+  const hasReadyImage = (attachments: PreparedChatAttachment[]): boolean => attachments.some((attachment) => attachment.kind === 'image' && attachment.status === 'ready');
+
   /** The model the chat's next message goes out on when it would lose an image among `attachments`; null when it loses none. */
   function modelWithoutImages(convId: string, attachments: PreparedChatAttachment[]): ChatModel | null {
-    if (!attachments.some((attachment) => attachment.kind === 'image' && attachment.status === 'ready')) return null;
+    if (!hasReadyImage(attachments)) return null;
     const modelId = chatModelId(convId);
     const model = findChatModel(uiState.chatModels, modelId);
     return model && !modelAcceptsImages(model, modelId) ? model : null;
@@ -1599,8 +1610,11 @@ export function initChatModule({
     return stopReason?.teeBlock !== undefined || stopReason?.errorCode === TEE_POLICY_BLOCKED_CODE || stopReason?.retryable === false;
   }
 
+  /** Try again on a text prompt: `imageRefusal` says why it can't go out on a model, `keep` leaves it one to try again. */
+  type TextRetry = { hasImages: boolean; imageRefusal: (modelId: string) => string | null; keep: () => void };
+
   /** `token`: the request's ownership of the conversation (see `beginSend`); losing it cancels the request. */
-  async function dispatchChatRequest(convId: string, token: number, content: string, attachments?: PreparedChatAttachment[], privacyAtSubmit?: GatewayPrivacyMode, onRefused?: () => void): Promise<void> {
+  async function dispatchChatRequest(convId: string, token: number, content: string, attachments?: PreparedChatAttachment[], privacyAtSubmit?: GatewayPrivacyMode, retry?: TextRetry): Promise<void> {
     if (!bridge?.chatAiSendStream) {
       endSend(convId, token);
       return;
@@ -1609,13 +1623,19 @@ export function initChatModule({
     const modelUpdate = pendingModelUpdates.get(convId);
     if (modelUpdate) await modelUpdate.done;
     if (!ownsSend(convId, token)) return;
-    const privacy = await clearForPrivacy(convId, token, privacyAtSubmit);
+    const modelNow = (): string => modelUpdate?.modelId || chatModelId(convId);
+    if (retry?.hasImages) {
+      // After a switch, the list on screen may still be the old mode's.
+      await holdForPrivacySwitch();
+      if (ownsSend(convId, token) && catalogStale()) await refreshChatModels({ force: true });
+    }
+    const privacy = await clearForPrivacy(convId, token, privacyAtSubmit, retry && (() => retry.imageRefusal(modelNow())));
     if (!privacy) {
       endSend(convId, token);
-      onRefused?.();
+      retry?.keep();
       return;
     }
-    const modelId = modelUpdate?.modelId || findConversationSummary(convId)?.service || uiState.chatSelectedModelId;
+    const modelId = modelNow();
     if (!modelId) {
       reportChatError('Choose a model for this chat.', 'Request failed');
       endSend(convId, token);
@@ -1682,8 +1702,9 @@ export function initChatModule({
    * checks after its own wait. The chat is marked before the request leaves, so
    * a crash can't lose the mark; `unmarkRefused` takes it back once the answer
    * says the prompt was refused under its TEE level and never went out.
+   * `otherRefusal`: one more reason not to send, asked for after the wait.
    */
-  async function clearForPrivacy(convId: string, token: number, privacyAtSubmit: GatewayPrivacyMode = 'anonymous'): Promise<{ outgoing: { requirePrivacy: GatewayPrivacyMode; historyAllowedIn?: GatewayPrivacyMode }; unmarkRefused: (stopReason: RequestStop | undefined) => void } | null> {
+  async function clearForPrivacy(convId: string, token: number, privacyAtSubmit: GatewayPrivacyMode = 'anonymous', otherRefusal?: () => string | null): Promise<{ outgoing: { requirePrivacy: GatewayPrivacyMode; historyAllowedIn?: GatewayPrivacyMode }; unmarkRefused: (stopReason: RequestStop | undefined) => void } | null> {
     await holdForPrivacySwitch();
     if (!ownsSend(convId, token)) return null;
     const mode = privacyResource.getSnapshot().data?.mode;
@@ -1692,7 +1713,7 @@ export function initChatModule({
       showChatError(privacyNotConfirmed(privacyAtSubmit, mode));
       return null;
     }
-    const refusal = historyRefusalNow(convId);
+    const refusal = historyRefusalNow(convId) ?? otherRefusal?.();
     if (refusal) {
       showChatError(refusal);
       return null;
@@ -1758,14 +1779,16 @@ export function initChatModule({
     // As for Send: what the screen showed at the click, so a switch that then fails can't loosen it.
     const privacyAtSubmit = privacyResource.getSnapshot().data?.mode;
     const imageRequest = imageRetryByConversation.get(convId);
-    // Refused by the privacy check (or stopped before it), the request stays
-    // one to try again: its notice comes back, next to the refusal.
-    const keepRetry = () => {
-      if (stopNoticeByConversation.has(convId)) return;
+    // Refused before it left (or stopped before that), the request stays one to
+    // try again: its notice comes back, next to the refusal. Not once the chat
+    // has a newer message, which Try again would send a second time.
+    const keepRetry = (token: number) => {
+      if (stopNoticeByConversation.has(convId) || latestSends.get(convId) !== token) return;
       if (imageRequest) imageRetryByConversation.set(convId, imageRequest);
-      stopNoticeByConversation.set(convId, notice);
+      const kept = imageRequest ? notice : stopNoticeOn(notice, chatModelId(convId));
+      stopNoticeByConversation.set(convId, kept);
       if (convId === uiState.chatActiveConversation) {
-        displayStopNotice(notice);
+        displayStopNotice(kept);
         notifyUiStateChanged();
       }
     };
@@ -1773,22 +1796,37 @@ export function initChatModule({
       imageRetryByConversation.delete(convId);
       stopNoticeByConversation.delete(convId);
       clearChatNotices();
-      void runImageRequest(convId, imageRequest, privacyAtSubmit, undefined, keepRetry);
+      const token = beginSend(convId);
+      void runImageRequest(convId, imageRequest, privacyAtSubmit, token, () => keepRetry(token));
       return;
     }
     const last = lastUserMessage(convId);
     if (!last) return;
-    const textOnly = modelWithoutImages(convId, last.attachments);
-    // The model picked since would answer without the image: the user picks another, or writes anew.
-    if (textOnly && 'tee' in notice && notice.tee.modelChanged) {
-      showChatError(`${textOnly.label} doesn't accept images, so this message wasn't sent. Pick a model that does, then try again.`);
+    const hasImages = hasReadyImage(last.attachments);
+    const writtenFor = 'refusedId' in notice ? notice.refusedId : chatModelId(convId);
+    const textOnly = sameSelection(chatModelId(convId), writtenFor) ? modelWithoutImages(convId, last.attachments) : null;
+    // A model picked since, or one that stopped taking images, would answer without them: the user picks another,
+    // or writes anew. The model it was written for goes ahead as Send does: with the warning when it takes none,
+    // and also when it isn't listed, as one refused for its TEE level often isn't.
+    const imageRefusal = (modelId: string): string | null => {
+      const model = catalogStale() ? null : findChatModel(uiState.chatModels, modelId);
+      if (!hasImages || (model && modelAcceptsImages(model, modelId))) return null;
+      if (sameSelection(modelId, writtenFor) && (!model || textOnly)) return null;
+      return model
+        ? `${model.label} doesn't accept images, so this message wasn't sent. Pick a model that does, then try again.`
+        : `Can't tell right now whether ${modelLabel(modelId)} accepts images, so this message wasn't sent. Try again in a moment, or pick another model.`;
+    };
+    // While a switch is on its way the list isn't the new mode's yet: the check before it leaves decides.
+    const refusal = catalogStale() ? null : imageRefusal(chatModelId(convId));
+    if (refusal) {
+      showChatError(refusal);
       return;
     }
     stopNoticeByConversation.delete(convId);
     clearChatNotices();
     if (textOnly) showChatError(sendingWithoutImages(textOnly));
     const token = beginSend(convId);
-    void dispatchChatRequest(convId, token, last.content, last.attachments.length > 0 ? last.attachments : undefined, privacyAtSubmit, keepRetry);
+    void dispatchChatRequest(convId, token, last.content, last.attachments.length > 0 ? last.attachments : undefined, privacyAtSubmit, { hasImages, imageRefusal, keep: () => keepRetry(token) });
   }
 
   function dismissFundsNotice(): void {

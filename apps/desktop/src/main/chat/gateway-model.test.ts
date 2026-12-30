@@ -308,6 +308,22 @@ test('free offers and prices count only sellers that meet the TEE level in effec
   assert.deepEqual([sealedOnly.free, sealedOnly.freeSellerId, sealedOnly.inputUsdPerMillion, sealedOnly.teeHasSealed, sealedOnly.teeHasPrivate], [false, null, null, true, undefined]);
 });
 
+test('every seller free to anyone at the TEE level in effect is listed as free', () => {
+  const entry = {
+    id: 'm',
+    peers: [
+      { peerId: 'open-free', inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+      teePeer('0xBB', 'sealed', 0, { cachedInputUsdPerMillion: 0 }),
+      teePeer('aa', 'sealed', 0, { cachedInputUsdPerMillion: 0 }),
+      teePeer('cached-paid', 'sealed', 0, { cachedInputUsdPerMillion: 0.1 }),
+      teePeer('stakers', 'sealed', 0, { freeTier: { base: { stakersOnly: true } } }),
+    ],
+  };
+  const sealed = toChatModel(entry, { teeLevel: 'sealed' });
+  assert.deepEqual([sealed.freeSellerId, sealed.freeSellerIds], ['0xBB', ['bb', 'aa']]);
+  assert.equal(toChatModel(entry, { teeLevel: 'private' }).freeSellerIds, undefined);
+});
+
 test('image prices and what a model can do count only sellers that meet the level too', () => {
   const entry = {
     id: 'img', type: 'image',

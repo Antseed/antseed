@@ -183,6 +183,17 @@ test('a pin to a paid seller of a model with a free seller is not Free', () => {
   assert.equal(selectionIsFree({ free: false, freeSellerId: null }, 'model-a'), false);
 });
 
+test('a pin to any of the free sellers is Free, and stays without funds', () => {
+  const [first, second, paid] = ['a', 'b', 'c'].map((digit) => digit.repeat(40)) as [string, string, string];
+  const glm = { ...model('glm-5.2'), free: true, freeSellerId: first, freeSellerIds: [first, second], sellerIds: [first, second, paid] };
+  for (const pinned of [`${second}@glm-5.2`, `0x${second.toUpperCase()}@glm-5.2`]) {
+    assert.equal(selectionIsFree(glm, pinned), true);
+    assert.equal(chooseModelForTeeMode([glm], pinned, false), null);
+  }
+  assert.equal(selectionIsFree(glm, `${paid}@glm-5.2`), false);
+  assert.equal(chooseModelForTeeMode([glm], `${paid}@glm-5.2`, false), 'glm-5.2');
+});
+
 test('an offer charging for cached input is not free', () => {
   assert.equal(isFreeOffer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.1 }), false);
   assert.equal(isFreeOffer({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 }), true);
@@ -307,11 +318,12 @@ test('a list is stale only when it was read under another mode than the one show
 
 test('without prices a model keeps its name and tags and says nothing about cost', () => {
   const priced = {
-    ...model('glm'), free: true, freeSellerId: '<peerId>', freeForStakers: true, tee: true, teeTier: 'sealed',
+    ...model('glm'), free: true, freeSellerId: '<peerId>', freeSellerIds: ['<peerId>'], freeForStakers: true, tee: true, teeTier: 'sealed',
     minImageUsd: 0.02, inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.2, videoPrice: { perSecondUsd: 0.1, perVideoUsd: 0 },
     router: { sellerName: 'Example Seller', priceUsdPerRequest: 0, models: 3 },
   } as unknown as ChatModel;
   const bare = withoutPrices(priced);
+  assert.equal(bare.freeSellerIds, undefined);
   assert.deepEqual([bare.free, bare.freeSellerId, bare.freeForStakers, bare.minImageUsd, bare.inputUsdPerMillion, bare.outputUsdPerMillion, bare.videoPrice, bare.router?.priceUsdPerRequest], [false, null, false, null, null, null, undefined, null]);
   assert.deepEqual([bare.id, bare.teeTier, bare.router?.models], ['glm', 'sealed', 3]);
 });

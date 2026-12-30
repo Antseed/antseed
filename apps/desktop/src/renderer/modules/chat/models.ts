@@ -71,7 +71,7 @@ export function catalogIsStale(catalogMode: GatewayPrivacyMode | null, shownMode
 
 /** The model without what only its sellers say about cost, for a stale list (see `catalogIsStale`). */
 export function withoutPrices(model: ChatModel): ChatModel {
-  const { videoPrice: _video, referencePrice: _reference, imageUsdBySeller: _images, stakersOnlyFreeSellerIds: _stakers, ...rest } = model;
+  const { videoPrice: _video, referencePrice: _reference, imageUsdBySeller: _images, stakersOnlyFreeSellerIds: _stakers, freeSellerIds: _free, ...rest } = model;
   return {
     ...rest,
     free: false, freeSellerId: null, freeForStakers: false, minImageUsd: null, inputUsdPerMillion: null, outputUsdPerMillion: null,
@@ -126,13 +126,14 @@ export function shouldWaitForFreeModel(
 /**
  * Whether the selection's next turn is free. A model's Free badge means some
  * seller serves it free; a pin to one seller is free only when that seller is
- * the free one we know of (any other pin's price isn't known here, so no badge).
+ * among the free ones (any other pin's price isn't known here, so no badge).
  */
-export function selectionIsFree(model: Pick<ChatModel, 'free' | 'freeSellerId'> | null | undefined, selectedId: string | null | undefined): boolean {
+export function selectionIsFree(model: Pick<ChatModel, 'free' | 'freeSellerId' | 'freeSellerIds'> | null | undefined, selectedId: string | null | undefined): boolean {
   if (!model?.free) return false;
   const { peerId } = splitPinnedModel(selectedId);
   if (!peerId) return true;
-  return model.freeSellerId !== null && normalizeSellerId(model.freeSellerId) === normalizeSellerId(peerId);
+  const free = model.freeSellerIds ?? (model.freeSellerId ? [normalizeSellerId(model.freeSellerId)] : []);
+  return free.includes(normalizeSellerId(peerId));
 }
 
 /**

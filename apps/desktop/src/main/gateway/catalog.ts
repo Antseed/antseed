@@ -247,7 +247,7 @@ function entryTee(peers: Array<Record<string, unknown>>): Pick<ChatModel, 'tee' 
 }
 
 /** The offer summary the picker shows, worked out like the gateway console's chat. */
-function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
+function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeSellerIds' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
   const declared = record(entry['capabilities']);
   // Coverage only counts sellers that reported at all, including those reporting false.
   const anyPeerDeclares = (capability: 'toolUse'): boolean => peers.some((peer) => record(peer['capabilities'])[capability] === true);
@@ -269,7 +269,9 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
   };
   // An image model's token prices are $0 too: it charges per image.
   const chargesPerImage = (peer: Record<string, unknown>): boolean => (finiteNumber(peer['minImageUsdPerImage']) ?? 0) > 0;
-  const freeSeller = peers.find((peer) => zeroPriced(peer) && !stakersOnly(peer) && !chargesPerImage(peer));
+  const isFree = (peer: Record<string, unknown>): boolean => zeroPriced(peer) && !stakersOnly(peer) && !chargesPerImage(peer);
+  const freeSeller = peers.find(isFree);
+  const freeSellerIds = sellerIds(peers, isFree);
   const stakersOnlyFreeSellerIds = stakersOnlyFree.flatMap((peer) => typeof peer['peerId'] === 'string'
     ? [normalizeSellerId(peer['peerId'])]
     : []);
@@ -278,6 +280,7 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
     free: freeSeller !== undefined,
     minImageUsd: cheapest('minImageUsdPerImage'),
     freeSellerId: typeof freeSeller?.['peerId'] === 'string' ? freeSeller['peerId'] : null,
+    ...(freeSellerIds.length > 0 ? { freeSellerIds } : {}),
     freeForStakers: peers.some(stakersOnly),
     ...(stakersOnlyFreeSellerIds.length > 0 ? { stakersOnlyFreeSellerIds } : {}),
     toolUse: declared['tool_use'] === true || anyPeerDeclares('toolUse'),

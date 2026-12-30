@@ -42,6 +42,8 @@ export type ChatModel = {
   videoPrice?: { perSecondUsd: number; perVideoUsd: number };
   /** A seller serving it for $0 to everyone, for a user who can't pay any other. */
   freeSellerId: string | null;
+  /** Every such seller (lowercase, no 0x), so a pin to any of them reads as free. Absent when there are none. */
+  freeSellerIds?: string[];
   /** Some seller's free tier is for its stakers only. */
   freeForStakers: boolean;
   /** Sellers (lowercase, no 0x) whose $0 offer is for their stakers only: not free to anyone else. */
