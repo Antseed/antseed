@@ -43,8 +43,11 @@ export {
 export {
   extractImageRequestFacts,
   extractProviderResponseFacts,
+  extractReportedUsage,
   extractUsage,
   extractUsageBeforeDetailsSubset,
+  reasoningUsageFields,
+  type ReasoningUsageProtocol,
   type ImageRequestFacts,
   type ProviderResponseFacts,
   type TokenUsage,

@@ -535,13 +535,17 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
-  it('a stream whose reports a buyer counts in full is passed through byte for byte', async () => {
+  it('a stream whose reports a buyer counts in full is passed through byte for byte, also at the same price with an early report', async () => {
     for (const format of ['chat', 'messages', 'responses'] as const) {
-      const [, answer] = withEarly(format, 30_000);
-      const { text, returned } = await run(scripted([{ body: answer! }]), PATHS[format]);
       // Only the agent's prompt, which this upstream repeats, is taken out.
-      expect(text).toBe(answer!.replaceAll('"SECRET"', 'null'));
+      const plain = await run(scripted([{ body: CALLS_OF[format][1]! }]), PATHS[format]);
+      expect(plain.text).toBe(CALLS_OF[format][1]!.replaceAll('"SECRET"', 'null'));
+      expect(decoder.decode(plain.returned.body)).toBe(plain.text);
+      const early = withEarly(format, 30_000)[1]!;
+      const { req, received, text, returned } = await run(scripted([{ body: early }]), PATHS[format]);
+      expect(cost(req.body, received)).toBe(cost(req.body, encoder.encode(early)));
       expect(decoder.decode(returned.body)).toBe(text);
+      expect(text).toContain('It is 42.');
     }
   });
 

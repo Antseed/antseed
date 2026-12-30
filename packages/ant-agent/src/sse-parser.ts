@@ -22,38 +22,49 @@ export const parseObject = (body: Uint8Array | string): Item | undefined => pars
  */
 export const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
 
-/** The values of an SSE event's `data:` or `event:` lines. */
-export const fields = (event: string, name: 'data' | 'event'): string[] =>
-  [...event.matchAll(/^(data|event):([^\r\n]*)/gm)].filter((line) => line[1] === name).map((line) => line[2]!.trim());
+/** An SSE event as the loop reads it. */
+export interface SseEvent {
+  /** The values of its `event:` lines. */
+  names: string[];
+  /** The values of its `data:` lines. */
+  data: string[];
+  /** What its data lines say together, without a `[DONE]` next to them. A payload that names no type has the type its event is named. */
+  payload?: Item;
+  /** Its payloads as the metering reads them: `payload`, or if there is none, each data line that parses alone. */
+  payloads: Item[];
+}
 
-/** An SSE event's payload, without a `[DONE]` next to it. One that names no type has the type its event is named. */
-export const payloadOf = (event: string, data = fields(event, 'data').filter((line) => line !== '[DONE]').join('\n')): Item | undefined => {
-  const payload = parseObject(data);
-  return payload && { ...payload, type: typeof payload.type === 'string' ? payload.type : fields(event, 'event').pop() };
-};
+export function readEvent(event: string): SseEvent {
+  const names: string[] = [];
+  const data: string[] = [];
+  for (const [, field, value] of event.matchAll(/^(data|event):([^\r\n]*)/gm)) (field === 'data' ? data : names).push(value!.trim());
+  const typed = (text: string): Item | undefined => {
+    const json = parseObject(text);
+    return json && { ...json, type: typeof json.type === 'string' ? json.type : names.at(-1) };
+  };
+  const payload = typed(data.filter((line) => line !== '[DONE]').join('\n'));
+  return { names, data, payload, payloads: payload ? [payload] : data.map(typed).filter(isItem) };
+}
+
+/** The Responses result an event carries: some upstreams send its fields without a `response` around them. */
+export const resultOf = (payload: Item): Item => (isItem(payload.response) ? payload.response : payload);
 
 /** The events in a text without a blank line: more than one if the upstream left out the blank lines between them, so that each data line is a payload of its own. A payload after a `[DONE]` stays with it: the stream would end before it. */
 export function separateEvents(event: string): string[] {
-  const data = fields(event, 'data');
-  if (data.length < 2 || (payloadOf(event) && data.at(-1) !== '[DONE]') || !data.every((line) => line === '[DONE]' || parseObject(line))) return [event];
+  const { data, payload } = readEvent(event);
+  if (data.length < 2 || (payload && data.at(-1) !== '[DONE]') || !data.every((line) => line === '[DONE]' || parseObject(line))) return [event];
   const eol = /\r\n?|\n/.exec(event)![0];
   const events = event.split(/(?<=^data:[^\r\n]*(?:\r\n?|\n))(?=.)/m);
   return events.map((each, index) => (index < events.length - 1 ? each + eol : each));
 }
 
-/** The payloads of an event, read as the metering reads them: its data lines are one payload, or one each if they only parse alone. */
-export function payloadsIn(event: string): Item[] {
-  const payload = payloadOf(event);
-  return payload ? [payload] : fields(event, 'data').map((line) => payloadOf(event, line)).filter(isItem);
-}
+const payloadsOf = (text: string): Item[] => text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).flatMap((event) => readEvent(event).payloads);
 
-const payloadsOf = (text: string): Item[] => text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).flatMap(payloadsIn);
-
-/** What `payloadsIn` leaves out of an event: data that is not JSON, or a text that is no event at all. */
-export const unreadableIn = (event: string): string => (payloadOf(event) ? '' : event.replace(/^data:([^\r\n]*)/gm, (line, data: string) => (parseObject(data) ? '' : line)));
+/** What `payloads` leaves out of an event: data that is not JSON, or a text that is no event at all. */
+export const unreadableIn = (event: string): string => (readEvent(event).payload ? '' : event.replace(/^data:([^\r\n]*)/gm, (line, data: string) => (parseObject(data) ? '' : line)));
 
 /** Whether a body is an event stream, not JSON or plain text. */
-export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && fields(decoder.decode(body), 'data').length > 0;
+export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && /^data:/m.test(decoder.decode(body));
 
 /**
  * Parse OpenAI SSE format into a non-streaming response object.
@@ -220,7 +231,7 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
   for (const data of payloadsOf(sseText)) {
     const event = data.type;
     if (event === 'response.created' || event === 'response.completed' || event === 'response.incomplete') {
-      const response = isItem(data.response) ? data.response : data;
+      const response = resultOf(data);
       if (response.id) id = response.id as string;
       if (response.model) model = response.model as string;
       if (response.status) status = response.status as string;
@@ -317,7 +328,9 @@ export function failureEvent(format: RequestFormat): string {
   return format === 'anthropic' ? eventText('error', { error }) : eventText('response.failed', { response: { object: 'response', status: 'failed', error, output: [] } });
 }
 
-function chatAnswerEvents({ id, created, model, service_tier, system_fingerprint, choices: answers, usage }: Item): string {
+type AnswerEvent = [type: string | null, data: Item];
+
+function chatAnswerEvents({ id, created, model, service_tier, system_fingerprint, choices: answers, usage }: Item): AnswerEvent[] {
   const chunk = { id, object: 'chat.completion.chunk', created, model, service_tier, system_fingerprint };
   const choices = listOf(answers);
   const deltas = choices.map(({ message, ...choice }) => {
@@ -328,57 +341,62 @@ function chatAnswerEvents({ id, created, model, service_tier, system_fingerprint
     return { ...choice, delta: { ...delta, ...(calls.length > 0 ? { tool_calls: calls } : {}) }, finish_reason: null };
   });
   return [
-    eventText(null, { ...chunk, choices: deltas }),
-    eventText(null, { ...chunk, choices: choices.map(({ index, finish_reason }) => ({ index, delta: {}, finish_reason })) }),
-    usage ? eventText(null, { ...chunk, choices: [], usage }) : '',
-    'data: [DONE]\n\n',
-  ].join('');
+    [null, { ...chunk, choices: deltas }],
+    [null, { ...chunk, choices: choices.map(({ index, finish_reason }) => ({ index, delta: {}, finish_reason })) }],
+    ...(usage ? [[null, { ...chunk, choices: [], usage }] satisfies AnswerEvent] : []),
+  ];
 }
 
-function responsesAnswerEvents({ id, created_at, model, status = 'completed', incomplete_details, service_tier, output: items, usage }: Item, opens: boolean): string {
-  let events = '';
-  let sequence_number = 0;
-  const add = (type: string, data: Item): void => { events += eventText(type, { sequence_number: sequence_number++, ...data }); };
-  if (opens) add('response.created', { response: { id, object: 'response', created_at, model, status: 'in_progress', output: [] } });
+function responsesAnswerEvents({ id, created_at, model, status = 'completed', incomplete_details, service_tier, output: items, usage }: Item, opens: boolean): AnswerEvent[] {
   const output = listOf(items);
-  output.forEach((item, output_index) => {
+  const events = output.flatMap((item, output_index): AnswerEvent[] => {
     const at = { item_id: item.id, output_index };
     const isCall = item.type === 'function_call';
     const isMessage = item.type === 'message';
-    add('response.output_item.added', { output_index, item: { ...item, ...(isCall ? { status: 'in_progress', arguments: '' } : isMessage ? { status: 'in_progress', content: [] } : {}) } });
-    if (isCall) {
-      add('response.function_call_arguments.delta', { ...at, delta: item.arguments });
-      add('response.function_call_arguments.done', { ...at, name: item.name, arguments: item.arguments });
-    }
-    (isMessage ? listOf(item.content) : []).forEach((part, content_index) => {
-      const [name, field] = part.type === 'refusal' ? ['refusal', 'refusal'] : ['output_text', 'text'];
-      add('response.content_part.added', { ...at, content_index, part: { ...part, [field]: '' } });
-      add(`response.${name}.delta`, { ...at, content_index, delta: part[field] });
-      add(`response.${name}.done`, { ...at, content_index, [field]: part[field] });
-      add('response.content_part.done', { ...at, content_index, part });
-    });
-    add('response.output_item.done', { output_index, item });
+    return [
+      ['response.output_item.added', { output_index, item: { ...item, ...(isCall ? { status: 'in_progress', arguments: '' } : isMessage ? { status: 'in_progress', content: [] } : {}) } }],
+      ...(isCall ? [
+        ['response.function_call_arguments.delta', { ...at, delta: item.arguments }],
+        ['response.function_call_arguments.done', { ...at, name: item.name, arguments: item.arguments }],
+      ] satisfies AnswerEvent[] : []),
+      ...(isMessage ? listOf(item.content) : []).flatMap((part, content_index): AnswerEvent[] => {
+        const [name, field] = part.type === 'refusal' ? ['refusal', 'refusal'] : ['output_text', 'text'];
+        return [
+          ['response.content_part.added', { ...at, content_index, part: { ...part, [field]: '' } }],
+          [`response.${name}.delta`, { ...at, content_index, delta: part[field] }],
+          [`response.${name}.done`, { ...at, content_index, [field]: part[field] }],
+          ['response.content_part.done', { ...at, content_index, part }],
+        ];
+      }),
+      ['response.output_item.done', { output_index, item }],
+    ];
   });
-  add(`response.${String(status)}`, { response: { id, object: 'response', created_at, model, status, incomplete_details, service_tier, output, usage } });
-  return events;
+  const response = { id, object: 'response', created_at, model };
+  return [
+    ...(opens ? [['response.created', { response: { ...response, status: 'in_progress', output: [] } }] satisfies AnswerEvent] : []),
+    ...events,
+    [`response.${String(status)}`, { response: { ...response, status, incomplete_details, service_tier, output, usage } }],
+  ];
 }
 
-function messagesAnswerEvents({ id, model, content, stop_reason, stop_sequence, usage }: Item, opens: boolean): string {
-  let events = '';
-  const add = (type: string, data: Item): void => { events += eventText(type, data); };
-  if (opens) add('message_start', { message: { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, ...(isItem(usage) ? usage : {}), output_tokens: 0 } } });
-  listOf(content).forEach((block, index) => {
+function messagesAnswerEvents({ id, model, content, stop_reason, stop_sequence, usage }: Item, opens: boolean): AnswerEvent[] {
+  const start = { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, ...(isItem(usage) ? usage : {}), output_tokens: 0 } };
+  const events = listOf(content).flatMap((block, index): AnswerEvent[] => {
     const empty: Item = block.type === 'tool_use' ? { input: {} } : block.type === 'text' ? { text: '' } : block.type === 'thinking' ? { thinking: '', signature: '' } : {};
-    add('content_block_start', { index, content_block: { ...block, ...empty } });
-    if (empty.input) add('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) } });
-    for (const field of ['text', 'thinking', 'signature']) {
-      if (field in empty && typeof block[field] === 'string') add('content_block_delta', { index, delta: { type: `${field}_delta`, [field]: block[field] } });
-    }
-    add('content_block_stop', { index });
+    const deltas = ['text', 'thinking', 'signature'].filter((field) => field in empty && typeof block[field] === 'string').map((field) => ({ type: `${field}_delta`, [field]: block[field] }));
+    if (empty.input) deltas.push({ type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) });
+    return [
+      ['content_block_start', { index, content_block: { ...block, ...empty } }],
+      ...deltas.map((delta): AnswerEvent => ['content_block_delta', { index, delta }]),
+      ['content_block_stop', { index }],
+    ];
   });
-  add('message_delta', { delta: { stop_reason: stop_reason ?? 'end_turn', stop_sequence: stop_sequence ?? null }, usage: usage ?? { output_tokens: 0 } });
-  add('message_stop', {});
-  return events;
+  return [
+    ...(opens ? [['message_start', { message: start }] satisfies AnswerEvent] : []),
+    ...events,
+    ['message_delta', { delta: { stop_reason: stop_reason ?? 'end_turn', stop_sequence: stop_sequence ?? null }, usage: usage ?? { output_tokens: 0 } }],
+    ['message_stop', {}],
+  ];
 }
 
 /**
@@ -387,6 +405,7 @@ function messagesAnswerEvents({ id, model, content, stop_reason, stop_sequence, 
  * repeat the request.
  */
 export function answerEvents(answer: Item, format: RequestFormat, opens: boolean): string {
-  if (format === 'openai') return chatAnswerEvents(answer);
-  return format === 'openai-responses' ? responsesAnswerEvents(answer, opens) : messagesAnswerEvents(answer, opens);
+  if (format === 'openai') return `${chatAnswerEvents(answer).map(([type, data]) => eventText(type, data)).join('')}data: [DONE]\n\n`;
+  if (format === 'anthropic') return messagesAnswerEvents(answer, opens).map(([type, data]) => eventText(type, data)).join('');
+  return responsesAnswerEvents(answer, opens).map(([type, data], sequence_number) => eventText(type, { sequence_number, ...data })).join('');
 }

@@ -125,7 +125,7 @@ export function inspectResponse(
   format: RequestFormat,
 ): LoopAction {
   const allCalls = extractToolCalls(responseBody, format);
-  const internalCalls = allCalls.filter(c => c.name.startsWith(TOOL_PREFIX));
+  const internalCalls = allCalls.filter(isInternal);
   const hasBuyerCalls = allCalls.length > internalCalls.length;
 
   if (internalCalls.length === 0) return { type: 'done' };
@@ -133,64 +133,37 @@ export function inspectResponse(
   return { type: 'continue', internalCalls };
 }
 
-function extractToolCalls(
-  body: Record<string, unknown>,
-  format: RequestFormat,
-): InternalToolCall[] {
-  const calls: InternalToolCall[] = [];
+/** Whether a response calls the agent's tools and nothing else. Their arguments don't matter: they can be cut off. */
+export function callsOnlyAgentTools(responseBody: Record<string, unknown>, format: RequestFormat): boolean {
+  const calls = listToolCalls(responseBody, format);
+  return calls.length > 0 && calls.every(isInternal);
+}
 
+function extractToolCalls(body: Record<string, unknown>, format: RequestFormat): InternalToolCall[] {
+  return listToolCalls(body, format).flatMap(({ id, name, input }) => {
+    if (format === 'anthropic') return [{ id, name, arguments: (input ?? {}) as Record<string, unknown> }];
+    try {
+      return [{ id, name, arguments: JSON.parse(input as string) as Record<string, unknown> }];
+    } catch {
+      // Invalid JSON: a chat call is skipped, a Responses call runs without arguments.
+      return format === 'openai' ? [] : [{ id, name, arguments: {} }];
+    }
+  });
+}
+
+/** The tool calls of a response, with their arguments as the format sends them. */
+function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { id: string; name: string; input: unknown }[] {
   if (format === 'openai') {
     const choices = body.choices as { message: { tool_calls?: unknown[] } }[] | undefined;
-    const toolCalls = choices?.[0]?.message?.tool_calls as {
-      id: string;
-      function: { name: string; arguments: string };
-    }[] | undefined;
-    if (toolCalls) {
-      for (const tc of toolCalls) {
-        try {
-          const args = JSON.parse(tc.function.arguments) as Record<string, unknown>;
-          calls.push({ id: tc.id, name: tc.function.name, arguments: args });
-        } catch {
-          // Invalid JSON — skip
-        }
-      }
-    }
-  } else if (format === 'openai-responses') {
-    const output = body.output as {
-      type: string;
-      call_id?: string;
-      name?: string;
-      arguments?: string;
-    }[] | undefined;
-    if (output) {
-      for (const item of output) {
-        if (item.type === 'function_call' && item.call_id && item.name) {
-          try {
-            const args = JSON.parse(item.arguments ?? '{}') as Record<string, unknown>;
-            calls.push({ id: item.call_id, name: item.name, arguments: args });
-          } catch {
-            calls.push({ id: item.call_id, name: item.name, arguments: {} });
-          }
-        }
-      }
-    }
-  } else {
-    const content = body.content as {
-      type: string;
-      id?: string;
-      name?: string;
-      input?: Record<string, unknown>;
-    }[] | undefined;
-    if (content) {
-      for (const block of content) {
-        if (block.type === 'tool_use' && block.id && block.name) {
-          calls.push({ id: block.id, name: block.name, arguments: block.input ?? {} });
-        }
-      }
-    }
+    const toolCalls = choices?.[0]?.message?.tool_calls as ({ id: string; function?: { name: string; arguments: string } } | null)[] | undefined;
+    return (toolCalls ?? []).flatMap((tc) => (typeof tc?.function?.name === 'string' ? [{ id: tc.id, name: tc.function.name, input: tc.function.arguments }] : []));
   }
-
-  return calls;
+  if (format === 'openai-responses') {
+    const output = body.output as { type: string; call_id?: string; name?: string; arguments?: string }[] | undefined;
+    return (output ?? []).flatMap((item) => (item.type === 'function_call' && item.call_id && item.name ? [{ id: item.call_id, name: item.name, input: item.arguments ?? '{}' }] : []));
+  }
+  const content = body.content as { type: string; id?: string; name?: string; input?: Record<string, unknown> }[] | undefined;
+  return (content ?? []).flatMap((block) => (block.type === 'tool_use' && block.id && block.name ? [{ id: block.id, name: block.name, input: block.input }] : []));
 }
 
 // ─── Tool execution ─────────────────────────────────────────────

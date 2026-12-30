@@ -417,6 +417,77 @@ describe('agent loop billing and framing regressions', () => {
     expect(h.responseAuths).toEqual(Array(2).fill({ verified: true, verificationError: null }));
   }, 20_000);
 
+  /** Runs `requests` paid agent requests, $3 input and $15 output, whose upstream calls answer with `bodies` in turn: JSON is returned, a stream is sent. */
+  async function paidLoop(protocol: keyof typeof OPENING, bodies: string[], requests = 2) {
+    let calls = 0;
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      protocol,
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        const text = bodies[calls++ % bodies.length]!;
+        const isJson = text.startsWith('{');
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': isJson ? 'application/json' : 'text/event-stream', ...(isJson ? {} : { 'x-antseed-streaming': '1' }) }, body: encoder.encode(text) };
+        if (isJson) return res;
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: res.body, done: true });
+        return res;
+      },
+    });
+    const question = [{ role: 'user', content: 'hi' }];
+    const body = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }) }));
+    const answers: SerializedHttpResponse[] = [];
+    for (let i = 1; i <= requests; i++) {
+      answers.push(await h.buyerHandler.sendRequest(
+        h.peer,
+        { requestId: `req-${i}`, method: 'POST', path: OPENING[protocol].path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' }, body },
+        { onResponseStart() {}, onResponseChunk() {} },
+      ));
+      await h.settle();
+    }
+    const spent = h.seller.getCumulativeSpend(h.channelId());
+    const signed = h.buyer.getCumulativeAmount(h.peer.peerId);
+    await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn);
+    await h.settle();
+    return { answers, spent, signed, settled: [...h.chain.values()].reduce((sum, { settled }) => sum + settled, 0n), responseAuths: h.responseAuths };
+  }
+
+  const small = (protocol: keyof typeof OPENING, isLast: boolean) => OPENING[protocol].call(isLast).replaceAll(String(LARGE), '1000');
+  const VERIFIED = { verified: true, verificationError: null };
+
+  it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an agent request (%s) whose last call returns JSON that is no answer costs nothing', async (protocol) => {
+    const { answers, spent, signed, settled, responseAuths } = await paidLoop(protocol, [small(protocol, false), '{"error":{"message":"rejected"}}']);
+    for (const res of answers) {
+      expect(res.statusCode).toBe(200);
+      expect(decoder.decode(res.body)).toContain('The model call failed');
+    }
+    expect(responseAuths).toEqual([VERIFIED, VERIFIED]);
+    expect({ spent, settled }).toEqual({ spent: 0n, settled: 0n });
+    // The seller asked for nothing beyond what opened the channel.
+    expect(signed).toBe(0n);
+  });
+
+  it('usage of a failed chat tool round that the buyer saw is not charged', async () => {
+    const chat = 'openai-chat-completions';
+    const broken = sse([
+      [null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me look.' }, finish_reason: null }], usage: { prompt_tokens: 9000, completion_tokens: 100 } }],
+      [null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: TOOL, arguments: '{"name":"facts"}' } }] }, finish_reason: null }] }],
+      [null, { error: { message: 'overloaded' } }],
+    ]);
+    const { answers, spent, signed, settled, responseAuths } = await paidLoop(chat, [small(chat, false), broken, small(chat, true)]);
+    for (const res of answers) expect(decoder.decode(res.body)).toMatch(/Let me look\.[^]*It is 42\./);
+    expect(responseAuths).toEqual([VERIFIED, VERIFIED]);
+    expect({ spent, signed, settled }).toEqual({ spent: 13_200n, signed: 13_200n, settled: 13_200n });
+  });
+
+  it('a completed chat tool round without usage is charged by estimate, and the buyer signs it', async () => {
+    const chat = 'openai-chat-completions';
+    const { spent, signed, settled } = await paidLoop(chat, [small(chat, false).replace(/,"usage":\{[^}]*\}/g, ''), small(chat, true)], 1);
+    expect(spent).toBeGreaterThan(3300n);
+    expect(signed).toBe(spent);
+    expect(settled).toBe(spent);
+  });
+
   it('a Messages request whose stream breaks after its headers gets one whole stream from the retry, at the price of one call', async () => {
     const h = setupStack({
       pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },

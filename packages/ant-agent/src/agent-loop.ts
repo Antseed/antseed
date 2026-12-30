@@ -20,7 +20,7 @@ import {
   TOOL_PREFIX,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { isEventStream, parseSSEResponse, payloadsIn, separateEvents, SSE_EVENT_DELIMITER, unreadableIn, type Item } from './sse-parser.js';
+import { isEventStream, parseSSEResponse, readEvent, separateEvents, SSE_EVENT_DELIMITER, unreadableIn, type Item } from './sse-parser.js';
 import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
@@ -150,7 +150,7 @@ function forwardChunkAsEvents(
 function eventHasInternalToolCall(event: string, format: RequestFormat): boolean {
   const unreadable = unreadableIn(event);
   if (unreadable.includes(`"name":"${TOOL_PREFIX}`) || unreadable.includes(`"name": "${TOOL_PREFIX}`)) return true;
-  return payloadsIn(event).some((payload: Item) => {
+  return readEvent(event).payloads.some((payload: Item) => {
     if (format === 'openai-responses') return hasInternalCall(payload);
     if (format === 'anthropic') return isInternal(payload.content_block as { name?: unknown } | undefined);
     const choices = payload.choices as ({ delta?: { tool_calls?: ({ function?: { name?: unknown } } | null)[] } } | null)[] | undefined;
@@ -229,7 +229,7 @@ export async function runAgentLoop(
     if (action.type === 'done') {
       return usage.finish(response);
     }
-    usage.add(response);
+    usage.add(response, augReq.body);
 
     debugLog(`${reqTag}: executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
     const results = await executeTools(action.internalCalls, agent.tools);
@@ -317,7 +317,7 @@ export async function runAgentLoopStream(
       if (isHidden) callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       return result;
     }
-    return usage.finish({ ...response, headers: streamHeaders, body: end.deliver(response, !messageStartSent) }, end, !isAnswer(response.body, format));
+    return usage.finish({ ...end.deliver(response, !messageStartSent), headers: streamHeaders }, end, !isAnswer(response.body, format));
   };
   /** What of a call's event the buyer may see. */
   const visible = (event: string): string => (format === 'openai-responses' ? withoutAgentRequest(event, buyerInstructions) : event);
@@ -337,7 +337,7 @@ export async function runAgentLoopStream(
     // For all formats: suppress antseed_* tool call events.
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
-    let end = new AnswerEnd(req.requestId, callbacks, format, usage, usage.calls > 0, sent);
+    let end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
       if (eventHasInternalToolCall(event, format)) {
@@ -362,7 +362,7 @@ export async function runAgentLoopStream(
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
       };
       const failed = end.hasContent ? { requestId: req.requestId, statusCode: 502, headers: {}, body: new Uint8Array(0) } : undefined;
-      end = new AnswerEnd(req.requestId, callbacks, format, usage, true, sent);
+      end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
       suppressingChunks = false;
       const response = failed ?? await streamCall(() => inner.handleRequest(augReqNonStream), end, forwardEvent, () => suppressingChunks);
       if (!streamHeaders) end.jsonStart = response;
@@ -385,8 +385,8 @@ export async function runAgentLoopStream(
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
       return response;
     }
-    end.release();
-    usage.add(streamResponse);
+    end.goOn();
+    usage.add(streamResponse, augReq.body);
 
     // Internal tool calls found — execute them
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -406,7 +406,7 @@ export async function runAgentLoopStream(
     ...req,
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
-  const end = new AnswerEnd(req.requestId, callbacks, format, usage, usage.calls > 0, sent);
+  const end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
   const forwardFinalEvent = (event: string): void => {
     if (messageStartSent && isStart(event)) return;
     end.event(visible(event));

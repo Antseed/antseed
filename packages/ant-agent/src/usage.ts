@@ -1,19 +1,12 @@
-import { extractUsage, saysItFailed, type ServiceApiProtocol } from '@antseed/api-adapter';
+import { extractReportedUsage, extractUsage, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol } from '@antseed/api-adapter';
 import { boundedUsage, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { answerEvents, eventText, failureEvent, fields, isEventStream, isItem, parseObject, parseSSEResponse, payloadOf, payloadsIn, separateEvents, SSE_EVENT_DELIMITER, type Item as Json } from './sse-parser.js';
-import { inspectResponse, isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
+import { answerEvents, eventText, failureEvent, isEventStream, isItem, parseObject, parseSSEResponse, readEvent, resultOf, separateEvents, SSE_EVENT_DELIMITER, type Item as Json } from './sse-parser.js';
+import { callsOnlyAgentTools, isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 /** Tokens the way a request is priced: fresh input, cached input and output, counted apart. `written` is the part of `fresh` written to a cache, `reasoning` the part of `output` spent on it: NaN if a call did not say. */
 interface Tokens { fresh: number; written: number; cached: number; output: number; reasoning: number }
 
-/** Where each format itemises reasoning in its usage. */
-const REASONING: Record<RequestFormat, [details: string, count: string]> = {
-  anthropic: ['output_tokens_details', 'thinking_tokens'],
-  openai: ['completion_tokens_details', 'reasoning_tokens'],
-  'openai-responses': ['output_tokens_details', 'reasoning_tokens'],
-};
-
-const PROTOCOLS: Record<RequestFormat, ServiceApiProtocol> = { anthropic: 'anthropic-messages', openai: 'openai-chat-completions', 'openai-responses': 'openai-responses' };
+const PROTOCOLS: Record<RequestFormat, ReasoningUsageProtocol> = { anthropic: 'anthropic-messages', openai: 'openai-chat-completions', 'openai-responses': 'openai-responses' };
 
 /** Where each format lists what the model answered. */
 const ANSWER_LIST: Record<RequestFormat, string> = { anthropic: 'content', openai: 'choices', 'openai-responses': 'output' };
@@ -40,12 +33,12 @@ function withPayload(event: string, payload: Json): string {
     return first;
   });
   const eol = /\r\n?|\n/.exec(event)?.[0] ?? '\n';
-  return fields(event, 'data').includes('[DONE]') ? `${text}data: [DONE]${eol}${eol}` : text;
+  return readEvent(event).data.includes('[DONE]') ? `${text}data: [DONE]${eol}${eol}` : text;
 }
 
 /** `event` with every payload changed by `change`, or as it is if that changes none. Data lines that don't form one payload are read one by one, as buyer and seller read them to bill. */
 function changePayloads(event: string, change: (payload: Json) => Json): string {
-  const payload = payloadOf(event);
+  const { payload } = readEvent(event);
   if (payload) {
     const changed = change(payload);
     return changed === payload ? event : withPayload(event, changed);
@@ -59,14 +52,14 @@ function changePayloads(event: string, change: (payload: Json) => Json): string 
 
 /** Whether a payload of a Responses stream has a call of one of the agent's tools. The tool's name alone is none: an upstream can repeat the request's tools in its events. */
 export function hasInternalCall(payload: Json): boolean {
-  const { output } = isItem(payload.response) ? payload.response : payload;
+  const { output } = resultOf(payload);
   // Any event of a call can be the first that names the tool.
   return [payload, payload.item, ...(Array.isArray(output) ? output : [])].some((item) => isItem(item) && isInternal(item));
 }
 
 /** An event of a Responses stream that repeats the request, with the buyer's own `instructions` and without the agent's tools. Any other stays as it is. */
 export const withoutAgentRequest = (event: string, instructions: unknown): string => changePayloads(event, (payload) => {
-  const response = isItem(payload.response) ? payload.response : payload;
+  const response = resultOf(payload);
   const tools = Array.isArray(response.tools) ? response.tools.filter((tool) => !(isItem(tool) && isInternal(tool))) : undefined;
   const repeatsTools = tools !== undefined && tools.length < (response.tools as unknown[]).length;
   const repeatsPrompt = Boolean(response.instructions) && response.instructions !== instructions;
@@ -78,14 +71,14 @@ export const withoutAgentRequest = (event: string, instructions: unknown): strin
 /** Whether an SSE event opens an answer, by its own name or type: its text can quote either. */
 export function isStart(event: string): boolean {
   const isOpening = (type: unknown): boolean => type === 'message_start' || type === 'response.created';
-  const payloads = payloadsIn(event);
-  return isOpening(fields(event, 'event').pop()) || (payloads.length > 0 && payloads.every(({ type }) => isOpening(type)));
+  const { names, payloads } = readEvent(event);
+  return isOpening(names.at(-1)) || (payloads.length > 0 && payloads.every(({ type }) => isOpening(type)));
 }
 
 /** Whether an event that was sent is more than the opening of an answer, so that no other answer can follow it. */
 export function hasContent(event: string): boolean {
-  if (fields(event, 'data').every((line) => line === '')) return false;
-  const payload = payloadOf(event);
+  const { data, payload } = readEvent(event);
+  if (data.every((line) => line === '')) return false;
   if (!payload || payload.error) return true;
   // A chat stream opens with a chunk that has only a role.
   if (Array.isArray(payload.choices)) return payload.choices.some((choice) => isItem(choice) && (isReason(choice.finish_reason) || Object.entries(choice.delta ?? {}).some(([name, value]) => name !== 'role' && value !== null && value !== '')));
@@ -109,7 +102,7 @@ const isReason = (reason: unknown): boolean => typeof reason === 'string' && rea
 /** Whether an event's payload says that the answer reached its end. */
 function isEnd(payload: Json | undefined, format: RequestFormat): boolean {
   if (format === 'anthropic') return payload?.type === 'message_stop';
-  if (format === 'openai-responses') return (payload?.type === 'response.completed' || payload?.type === 'response.incomplete') && isItem(payload.response) && isFinal(payload.response);
+  if (format === 'openai-responses') return (payload?.type === 'response.completed' || payload?.type === 'response.incomplete') && isFinal(resultOf(payload));
   return Array.isArray(payload?.choices) && payload.choices.some((choice) => isItem(choice) && isReason(choice.finish_reason));
 }
 
@@ -124,15 +117,16 @@ function withUsage(payload: Json, usage: Json): Json {
   return { ...payload, [holder === payload.response ? 'response' : 'message']: { ...holder, usage } };
 }
 
+/** `payload` with its token counts marked as an estimate: buyer and seller bill one only if no other report follows. The opening of a Messages answer keeps its own: only it has the input, which every later call reads again. */
+function asEstimate(payload: Json): Json {
+  return reportsTokens(payload) && payload.type !== 'message_start' ? withUsage(payload, { ...usageHolder(payload)?.usage, estimated: true }) : payload;
+}
+
 /** The cache writes a usage report itemises. Messages reports them, billed as fresh input. */
 const writtenIn = (usage: Json | undefined, fresh: number): number => Math.min(fresh, Math.max(0, Number.parseInt(String(usage?.cache_creation_input_tokens), 10) || 0));
 
 /** The reasoning a usage report itemises, or NaN. */
-function reasoningIn(usage: Json, format: RequestFormat): number {
-  const [details, count] = REASONING[format];
-  const reasoning = (usage[details] as Json | undefined)?.[count];
-  return typeof reasoning === 'number' && reasoning >= 0 ? Math.floor(reasoning) : NaN;
-}
+const reasoningIn = (usage: Json, format: RequestFormat): number => extractReportedUsage({ usage }, PROTOCOLS[format]).reasoningTokens ?? NaN;
 
 /** Whether a payload reports tokens, not just the upstream's own estimate of them. */
 function reportsTokens(payload: Json | undefined): boolean {
@@ -148,37 +142,27 @@ const saysFailure = (json: Json, format: RequestFormat): boolean => isFailureTyp
 /** Whether a JSON body is the result of a call that did not fail: it reports tokens or has the list its format answers in. */
 const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(json, format) && (reportsTokens(json) || Array.isArray(json[ANSWER_LIST[format]]));
 
-/** The payloads of a call that completed, and whether it reports tokens: it says no failure, and a stream has an end signal and no data after its last blank line. A bare CR line ending is not enough: the reader buyer and seller bill by ends a line at LF only. */
-function completedCall(statusCode: number, text: string, format: RequestFormat): { payloads: Json[]; isMetered: boolean } | undefined {
+/** The payloads of a call that completed: it says no failure, and a stream has an end signal and no data after its last blank line. A bare CR line ending is not enough: the reader buyer and seller bill by ends a line at LF only. */
+function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
   const json = parseObject(text);
   if (statusCode >= 400 || /\r(?!\n)/.test(text)) return undefined;
-  if (json) return isResult(json, format) && !hasFailedChoice(json) ? { payloads: [json], isMetered: reportsTokens(json) } : undefined;
-  const events = text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents);
-  const payloads: Json[] = [];
-  let isDone = false;
-  let isMetered = false;
-  for (const event of events) {
-    const lines = fields(event, 'data');
-    const payload = payloadOf(event);
-    // A failure or a usage report also counts in a single line, as the shared usage reader reads them.
-    const parts = payload ? [payload] : lines.map(parseObject);
-    if (parts.some(isFailure) || fields(event, 'event').some(isFailureType)) return undefined;
-    if (payload) payloads.push(payload);
-    isMetered ||= parts.some(reportsTokens);
-    isDone ||= format === 'openai' && lines.includes('[DONE]') && (Boolean(payload) || lines.every((line) => line === '[DONE]'));
-  }
+  if (json) return isResult(json, format) && !hasFailedChoice(json) ? [json] : undefined;
+  const events = text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).map(readEvent);
+  // A failure also counts in a single line, as the shared usage reader reads it.
+  if (events.some(({ names, payloads }) => names.some(isFailureType) || payloads.some(isFailure))) return undefined;
+  const payloads = events.map(({ payload }) => payload).filter(isItem);
+  const isDone = format === 'openai' && events.some(({ data, payload }) => data.includes('[DONE]') && (payload || data.every((line) => line === '[DONE]')));
   // Without a `[DONE]`, every chat choice has to finish.
   const choices = payloads.flatMap((payload) => (Array.isArray(payload.choices) ? payload.choices.filter(isItem) : []));
   const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => choice.index));
   const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && choices.every((choice) => finished.has(choice.index)));
-  return ended && payloads.length > 0 && fields(events.at(-1)!, 'data').length === 0 ? { payloads, isMetered } : undefined;
+  return ended && payloads.length > 0 && events.at(-1)!.data.length === 0 ? payloads : undefined;
 }
 
-/** Whether a call's answer ends the loop: it doesn't only call the agent's tools, also with arguments that are cut off. One that can't be read does not. */
+/** Whether a call's answer ends the loop: it doesn't only call the agent's tools. One that can't be read does not. */
 export function isAnswer(body: Uint8Array, format: RequestFormat): boolean {
   try {
-    const parsed = JSON.stringify(parseSSEResponse(body, format), (key, value: unknown) => (key === 'arguments' ? '{}' : value));
-    return inspectResponse(JSON.parse(parsed) as Json, format).type === 'done';
+    return !callsOnlyAgentTools(parseSSEResponse(body, format), format);
   } catch {
     return false;
   }
@@ -187,24 +171,25 @@ export function isAnswer(body: Uint8Array, format: RequestFormat): boolean {
 /** `total` as the format's own usage. What else `reported` said stays, except token counts at any depth, which cover one call only. */
 function usageOf(tokens: Tokens, format: RequestFormat, reported?: unknown): Json {
   const kept = JSON.parse(JSON.stringify({ ...(reported as Json | undefined), estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
-  const [details, count] = REASONING[format];
-  const itemised = Number.isNaN(tokens.reasoning) ? {} : { [details]: { ...kept[details], [count]: tokens.reasoning } };
-  return { ...kept, ...itemised, ...WRITTEN[format](tokens, kept) };
+  const reasoningTokens = Number.isNaN(tokens.reasoning) ? undefined : tokens.reasoning;
+  const itemised = Object.entries(reasoningUsageFields({ ...extractUsage({}), reasoningTokens }, PROTOCOLS[format]));
+  return { ...kept, ...Object.fromEntries(itemised.map(([details, count]) => [details, { ...kept[details], ...(count as Json) }])), ...WRITTEN[format](tokens, kept) };
 }
 
 /**
  * Token usage of a whole agent loop. A request is priced from its answer alone, so the answer reports the sum of
- * the calls, each read with the function buyer and seller bill by. A tool round that did not complete or reported no
- * usage adds nothing. A complete answer that reported none adds what that function counts for it alone: an upstream's
- * own estimate, or for a chat answer one made of the buyer's request and its text. If the answer did not complete, or if
- * the loop hides it, there is no sum and its bytes stay as the upstream sent them. No report is more than the buyer
- * counts for one request, not even one that is sent before the sum: the buyer takes the largest, and what it does not
- * count would leave the seller unpaid and the next requests refused.
+ * the calls that completed, each read with the function buyer and seller bill by. That function also counts a chat call
+ * that reported nothing: by an upstream's own estimate, or by one made of a request and the call's text. A tool round is
+ * estimated from the request the upstream got, the answer from the buyer's, like that of a seller without an agent.
+ * If the answer did not complete, or if the loop hides it, there is no sum and its bytes stay as the upstream sent them.
+ * No report is more than the buyer counts for one request, not even one that is sent before the sum: the buyer takes the
+ * largest, and what it does not count would leave the seller unpaid and the next requests refused. For the same reason
+ * a report that is sent while its call goes on is marked as an estimate: the call can still fail.
  */
 export class LoopUsage {
   private _sum: Tokens = { fresh: 0, written: 0, cached: 0, output: 0, reasoning: 0 };
-  /** How many calls the sum holds. */
-  private _counted = 0;
+  /** Whether a report was sent with other tokens than its call's, or as an estimate, so that the last one has to say what the request costs. */
+  private _needsSum = false;
   calls = 0;
   /** The buyer's clock starts earlier and stops later, so its bound is never the lower one. */
   private readonly _startedAt = Date.now();
@@ -215,20 +200,17 @@ export class LoopUsage {
     this._outputLimit = requestedMaxOutputTokens(_buyerRequestBody);
   }
 
-  /** Count a call, the loop's last one also without a usage report. Returns the payload with its last report, or its last payload. */
-  add(response: SerializedHttpResponse, isLast = false): Json | undefined {
+  /** Count a call if it completed. `requestBody` is what a call without a usage report is estimated from. Returns the payload with its last report, or its last payload. */
+  add(response: SerializedHttpResponse, requestBody: Uint8Array): Json | undefined {
     this.calls += 1;
     const sum = this._sum;
-    const call = completedCall(response.statusCode, decoder.decode(response.body), this._format);
-    if (!call || !(call.isMetered || isLast)) return undefined;
-    const { payloads } = call;
-    const { usage } = usageForBilling(this._buyerRequestBody, response);
+    const payloads = completedCall(response.statusCode, decoder.decode(response.body), this._format);
+    if (!payloads) return undefined;
+    const { usage } = usageForBilling(requestBody, response);
     // The parts of a billed count are in the report it comes from.
-    const reportsOf = (count: 'inputTokens' | 'outputTokens'): Json[] => payloads.map((payload) => usageHolder(payload)?.usage).filter(isItem)
-      .filter((each) => each.estimated !== true && extractUsage({ usage: each })[count] === usage[count]);
-    const written = writtenIn(reportsOf('inputTokens').pop(), usage.freshInputTokens);
-    const reasoning = reportsOf('outputTokens').map((each) => reasoningIn(each, this._format)).filter((each) => !Number.isNaN(each)).pop() ?? NaN;
-    this._counted += 1;
+    const reports = payloads.map((payload) => usageHolder(payload)?.usage).filter(isItem).filter((report) => report.estimated !== true).map((report) => ({ report, counts: extractUsage({ usage: report }) }));
+    const written = writtenIn(reports.filter(({ counts }) => counts.inputTokens === usage.inputTokens).pop()?.report, usage.freshInputTokens);
+    const reasoning = reports.filter(({ counts }) => counts.outputTokens === usage.outputTokens).map(({ report }) => reasoningIn(report, this._format)).filter((count) => !Number.isNaN(count)).pop() ?? NaN;
     this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens, reasoning: sum.reasoning + reasoning };
     return payloads.filter(usageHolder).pop() ?? payloads.at(-1);
   }
@@ -252,24 +234,36 @@ export class LoopUsage {
     return withUsage(payload, { ...usageOf(counted, this._format, usage), ...(usage.estimated === true ? { estimated: true } : {}) });
   }
 
+  /** `event` with its usage changed by `change`. The last report then has to say what the request costs. */
+  private _withReports(event: string, change: (payload: Json) => Json): string {
+    const changed = changePayloads(event, change);
+    this._needsSum ||= changed !== event;
+    return changed;
+  }
+
   /** `event` with no more usage than the buyer counts at this moment. */
   boundedEvent(event: string): string {
-    return changePayloads(event, (payload) => this._boundedPayload(payload));
+    return this._withReports(event, (payload) => this._boundedPayload(payload));
+  }
+
+  /** `event` of a call that goes on, with its usage as an estimate. */
+  provisionalEvent(event: string): string {
+    return this._withReports(event, asEstimate);
   }
 
   /** The end of a stream that a provider returned whole, without sending it: read like one that was sent, so that its last report can take the sum. */
   private _returnedStream({ requestId, body }: SerializedHttpResponse): AnswerEnd {
-    const end = new AnswerEnd(requestId, { onResponseStart: () => {}, onResponseChunk: () => {} }, this._format, this, true, []);
+    const end = new AnswerEnd(requestId, { onResponseStart: () => {}, onResponseChunk: () => {} }, this._format, this, []);
     end.isUsed = true;
     for (const event of decoder.decode(body).split(AFTER_EVENT).flatMap(separateEvents)) end.event(event);
     return end;
   }
 
-  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, which loses its calls of the agent's tools. There is no sum if the answer `isHidden` or only calls those, or if no other call counted and no report of its stream was cut. A stream returns what was forwarded, or itself with the sum if the provider did not send it. */
+  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, which loses its calls of the agent's tools. There is no sum if the answer `isHidden` or only calls those, or if no other call counted and every report of its stream was sent as it came. A stream returns what was forwarded, or itself with the sum if the provider did not send it. */
   finish(response: SerializedHttpResponse, sentEnd?: AnswerEnd, isHidden = false): SerializedHttpResponse {
     const end = !sentEnd?.isUsed && response.statusCode < 400 && isEventStream(response.body) ? this._returnedStream(response) : sentEnd;
-    const isSum = this._counted > 0 || Boolean(end?.isCut);
-    const report = isSum && !isHidden && isAnswer(response.body, this._format) ? this.add(response, true) : undefined;
+    const isSum = this._needsSum || this._sum.fresh + this._sum.cached + this._sum.output > 0;
+    const report = isSum && !isHidden && isAnswer(response.body, this._format) ? this.add(response, this._buyerRequestBody) : undefined;
     const total = report && this._bounded(this._sum);
     const answer = parseObject(response.body);
     const json = answer && stripInternalToolCalls(answer, this._format);
@@ -282,8 +276,9 @@ export class LoopUsage {
 }
 
 /**
- * Forwards one call's events to the buyer. With `hold`, what may be the last usage report or the end of the stream
- * waits for the outcome of the call, or for more of the answer: a sent report can't be taken back.
+ * Forwards one call's events to the buyer. What may be the last usage report or the end of the stream waits for the
+ * outcome of the call, or for more of the answer: a sent report can't be taken back. Once more of the answer follows, a
+ * report is sent as an estimate.
  */
 export class AnswerEnd {
   private readonly _held: { chunk: SerializedHttpResponseChunk; payload?: Json; isReadable: boolean }[] = [];
@@ -291,8 +286,6 @@ export class AnswerEnd {
   isUsed = false;
   /** Whether the buyer got more of this call than the opening of an answer. */
   hasContent = false;
-  /** Whether a usage report was cut to what the buyer counts at that moment. The end is held from then on, for the final count. */
-  isCut = false;
   /** The start of a call that answers in JSON. It waits with its body for the outcome: the body can call the agent's tools, and a stream may have begun. */
   jsonStart?: SerializedHttpResponse;
 
@@ -301,7 +294,6 @@ export class AnswerEnd {
     private readonly _callbacks: ProviderStreamCallbacks,
     private readonly _format: RequestFormat,
     private readonly _usage: LoopUsage,
-    private _hold: boolean,
     /** Everything forwarded so far by every call of the loop, the start's body first. Empty if no stream started. */
     readonly sent: Uint8Array[],
   ) {}
@@ -312,25 +304,24 @@ export class AnswerEnd {
     this._callbacks.onResponseChunk(chunk);
   }
 
-  /** Send a call's JSON body to a buyer whose stream has begun: as the events it stands for, or as a failure if it is no answer. `opens` if the buyer has the headers only. Returns what was sent. */
-  deliver({ statusCode, body }: SerializedHttpResponse, opens: boolean): Uint8Array {
-    const json = statusCode < 400 ? parseObject(body) : undefined;
-    const text = json && isResult(json, this._format) ? answerEvents(stripInternalToolCalls(json, this._format), this._format, opens) : failureEvent(this._format);
+  /** Send a call's JSON body to a buyer whose stream has begun: as the events it stands for, or as a failure if it is no answer. `opens` if the buyer has the headers only. Returns the response with what was sent, and with a failure's status if it is one: the seller charges nothing for that. */
+  deliver(response: SerializedHttpResponse, opens: boolean): SerializedHttpResponse {
+    const isFailed = response.statusCode >= 400;
+    const json = isFailed ? undefined : parseObject(response.body);
+    const answer = json && isResult(json, this._format) ? json : undefined;
+    const text = answer ? answerEvents(stripInternalToolCalls(answer, this._format), this._format, opens) : failureEvent(this._format);
     this.isUsed = true;
     // A blank line first, in case the round before did not end in one.
     for (const event of `\n\n${text}`.split(/(?<=\n\n)/)) this.event(event);
     this.marker({ requestId: this._requestId, data: new Uint8Array(0), done: true });
-    return encoder.encode(text);
+    return { ...response, statusCode: answer || isFailed ? response.statusCode : 502, body: encoder.encode(text) };
   }
 
   event(received: string): void {
     const event = this._usage.boundedEvent(received);
-    if (event !== received) this.isCut = this._hold = true;
     const chunk = { requestId: this._requestId, data: encoder.encode(event), done: false };
-    if (!this._hold) return this._send(chunk);
-    const lines = fields(event, 'data');
+    const { data: lines, payload } = readEvent(event);
     const isDone = lines.includes('[DONE]');
-    const payload = payloadOf(event);
     // A Messages stop reason comes with the last usage report, before the end.
     const hasStopReason = (each?: Json): boolean => isItem(each?.delta) && isReason(each.delta.stop_reason);
     const isLast = isEnd(payload, this._format) || hasStopReason(payload);
@@ -341,13 +332,18 @@ export class AnswerEnd {
     this._held.push({ chunk, payload, isReadable: Boolean(payload) || lines.every((line) => line === '' || line === '[DONE]') });
     // A choice that finishes is not the end: other choices may go on.
     const holds = isDone || (hasChoices ? isLast && reports : !goesOn && (isLast || reports || this._held.length > 1));
-    if (!holds) this.release();
+    if (!holds) this.goOn();
   }
 
   /** A chunk to send as it is. The end of the stream waits for the outcome of the call. */
   marker(chunk: SerializedHttpResponseChunk): void {
-    if (this._hold && chunk.done) this._held.push({ chunk, isReadable: true });
+    if (chunk.done) this._held.push({ chunk, isReadable: true });
     else this._send(chunk);
+  }
+
+  /** Send what is held while the call goes on, or once it turned out to be a tool round. */
+  goOn(): void {
+    for (const { chunk } of this._held.splice(0)) this._send({ ...chunk, data: encoder.encode(this._usage.provisionalEvent(decoder.decode(chunk.data))) });
   }
 
   /** Send what is held, with `total` in its last usage report, else in the event that ends a Responses answer or has the stop reason of a Messages one, else in an event of its own before the end, unless held data can't be read. */
@@ -363,7 +359,7 @@ export class AnswerEnd {
     }
     for (const each of held) {
       if (total && each === last && each.payload) {
-        const holder: Json = usageHolder(each.payload) ?? (isItem(each.payload.response) ? each.payload.response : each.payload);
+        const holder: Json = usageHolder(each.payload) ?? resultOf(each.payload);
         holder.usage = usageOf(total, this._format, holder.usage);
         this._send({ ...each.chunk, data: encoder.encode(withPayload(decoder.decode(each.chunk.data), each.payload)) });
       } else this._send(each.chunk);

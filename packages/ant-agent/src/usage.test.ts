@@ -248,7 +248,7 @@ describe('agent loop usage of a complete answer', () => {
     expectPaid(received, 'chat', CHAT_COST);
   });
 
-  it.each([['real', CHAT, CHAT_COST], ['only estimated', { ...CHAT, estimated: true }, CHAT_COST / 2]])('usage next to another event, without a blank line between them, counts if it is real (%s)', async (_name, usage, expected) => {
+  it.each([['real', CHAT, CHAT_COST], ['only estimated', { ...CHAT, estimated: true }, CHAT_COST]])('usage next to another event, without a blank line between them, counts (%s)', async (_name, usage, expected) => {
     const round = chatSse(false, usage).replace(/\n\n(data: [^\n]*"choices":\[\],)/, '\n$1');
     const { received } = await stream(scriptedProvider([round, chatSse(true, CHAT)]), 'chat');
     expect(cost(received, 'chat')).toBe(expected);
@@ -906,16 +906,16 @@ describe('agent loop usage of an irregular loop', () => {
   });
 
   // A round reports 2,000/100 to the buyer, breaks off after its tool call, and the loop goes on. The other calls count
-  // 4,000/40. A buyer takes the largest count it sees, also the output of the round that failed.
+  // 4,000/40.
   it.each([
-    ['', { prompt_tokens: 2000, completion_tokens: 100 }, 4000 * 3 + 100 * 15],
-    [' as an estimate', { prompt_tokens: 2000, completion_tokens: 100, estimated: true }, 4000 * 3 + 40 * 15],
-  ])('a failed tool round that reported usage%s leaves the other calls counted', async (_name, early, expected) => {
+    ['', { prompt_tokens: 2000, completion_tokens: 100 }],
+    [' as an estimate', { prompt_tokens: 2000, completion_tokens: 100, estimated: true }],
+  ])('a failed tool round that reported usage%s leaves the other calls counted', async (_name, early) => {
     const broken = chatSse(false, null, early).split('\n\n').slice(0, 2).join('\n\n') + `\n\n${ERROR}`;
     const answer = chatSse(true, { prompt_tokens: 3000, completion_tokens: 20 });
     for (const maxIterations of [5, 2]) {
-      const { received, text } = await stream(scriptedProvider([chatSse(false, chatUsage), broken, answer]), 'chat', maxIterations);
-      expect(cost(received, 'chat')).toBe(expected);
+      const { received, returned, text } = await stream(scriptedProvider([chatSse(false, chatUsage), broken, answer]), 'chat', maxIterations);
+      for (const body of [received, returned]) expect(cost(body, 'chat')).toBe(4000 * 3 + 40 * 15);
       expect(text).toContain(ANSWER);
     }
   });
@@ -935,8 +935,6 @@ describe('agent loop usage of an irregular loop', () => {
   it.each<[name: string, format: Format, bodies: string[], price: number]>([
     ['one of two chat choices is cut off', 'chat', [chatCall, sse([[null, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: chatUsage }], [null, { choices: [{ index: 1, delta: { content: 'cut' }, finish_reason: null }], usage: null }]])], 3300],
     ['an event after the last readable usage report is not valid JSON', 'chat', [chatCall, chatAnswer.replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`).replace('"choices":[],"usage":{', '"choices":[],"usage":\ndata: garbage{')], 3300],
-    ['the answer ends in a flat event, without a response object', 'responses', [responsesCall, responsesSse(true, usage).replace(/(event: response\.completed\ndata: \{"type":"response\.completed"),"response":\{(.*)\}\}/, '$1,$2}')], 3300],
-    ['a tool round only estimates', 'chat', [chatSse(false, estimate), chatAnswer], 3300],
     ['the answer is cut inside its usage event', 'chat', [chatCall, chatEnd.replace(/\n$/, '')], 3300],
     ['a tool round is cut inside its usage event', 'chat', [chatCall.replace(/\n\ndata: \[DONE\]\n\n$/, '\n'), chatAnswer], 3300],
     ['the finish reason is a number', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":1')], 3300],
@@ -947,9 +945,15 @@ describe('agent loop usage of an irregular loop', () => {
   ])('%s: the bytes and the price stay', async (_name, format, bodies, price) => {
     for (const maxIterations of [5, bodies.length - 1]) {
       const { received, text } = await stream(scriptedProvider(bodies), format, maxIterations);
-      expect(text).toBe(untotalled(bodies));
+      // A report that more of the answer follows is an estimate until the call is over.
+      expect(text.replace(',"estimated":true', '')).toBe(untotalled(bodies));
       expect(cost(received, format)).toBe(price);
     }
+  });
+
+  it('a chat tool round with an estimate of the upstream alone costs that estimate', async () => {
+    const { received } = await stream(scriptedProvider([chatSse(false, estimate), chatAnswer]), 'chat');
+    expectPaid(received, 'chat', 30_000 * 3 + 20 * 15 + 3300);
   });
 
   // What buyer and seller bill a chat answer without usage: an estimate from the buyer's request and the answer's text.
@@ -994,7 +998,6 @@ describe('agent loop usage of an irregular loop', () => {
   });
 
   it.each<[format: Format, bodies: string[]]>([
-    ['chat', [chatCall, chatSse(false, null), chatAnswer]],
     ['responses', [responsesCall, responsesSse(false, {}), responsesSse(true, usage)]],
     ['anthropic', [messagesCall, anthropicSse(false, {}, {}), messagesAnswer]],
   ])('a tool round (%s) that reports no usage leaves the two calls that do counted', async (format, bodies) => {
@@ -1011,6 +1014,105 @@ describe('agent loop usage of an irregular loop', () => {
     const bodies = [responsesJson('completed', [toolItem], usage), responsesJson('completed', [toolItem], null), responsesJson('completed', [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] }], usage)];
     const buffered = await new AntAgentProvider(scriptedProvider(bodies), agent).handleRequest(makeReq('responses'));
     for (const body of [buffered.body, (await stream(scriptedProvider(bodies), 'responses')).returned]) expectPaid(body, 'responses', 6600);
+  });
+
+  // A round that breaks off after its tool call leaks nothing it reported before: the buyer takes the largest real count.
+  const textChunk = (reported: Usage, content = 'Let me look.') => sse([[null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: null }], usage: reported }]]);
+  const LARGE = { prompt_tokens: 9000, completion_tokens: 100 };
+  const messagesText = (reported: Usage) => sse([
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'Let me look.' } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: reported }],
+  ]);
+  const toolOf = (body: string) => body.split(/(?<=\n\n)/).filter((event) => /antseed_|content_block_/.test(event)).join('') + ERROR;
+  it.each<[name: string, format: Format, broken: string]>([
+    ['on a choice', 'chat', textChunk(LARGE) + toolOf(chatSse(false, null))],
+    ['on a choice that finishes', 'chat', textChunk(LARGE).replace('"finish_reason":null', '"finish_reason":"stop"') + toolOf(chatSse(false, null))],
+    ['in a chunk of its own', 'chat', textChunk(LARGE).replace(/"choices":\[.*\],"usage"/, '"choices":[],"usage"') + toolOf(chatSse(false, null))],
+    ['next to a line that is not JSON', 'chat', textChunk(LARGE).replace('\n\n', '\ndata: garbage\n\n') + toolOf(chatSse(false, null))],
+    ['in response.in_progress', 'responses', sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [], usage: { input_tokens: 9000, output_tokens: 100 } } }]]) + toolOf(responsesSse(false, {}))],
+    ['in the middle of a Messages answer', 'anthropic', messagesText({ output_tokens: 100 }) + toolOf(anthropicSse(false, {}, {}))],
+  ])('usage that a failed tool round reported %s (%s) is not charged', async (_name, format, broken) => {
+    const answer = { chat: chatSse(true, chatUsage), responses: responsesSse(true, usage), anthropic: anthropicSse(true, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }) }[format];
+    const round = { chat: chatSse(false, chatUsage), responses: responsesSse(false, usage), anthropic: anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }) }[format];
+    for (const [bodies, price] of [[[round, broken, answer], 6600], [[broken, round, answer], 6600], [[broken, answer], 3300]] as const) {
+      for (const maxIterations of [5, bodies.length - 1]) {
+        const { received, returned } = await stream(scriptedProvider([...bodies]), format, maxIterations);
+        expect(cost(received, format)).toBe(price);
+        expect(decoder.decode(received)).toContain(ANSWER);
+        expect(decoder.decode(returned)).toBe(decoder.decode(received));
+      }
+    }
+  });
+
+  it('text that comes with a usage report is not held back, and the report does not count before the round is over', async () => {
+    const chunks: string[] = [];
+    let beforeEnd = '';
+    const inner = scriptedProvider([chatSse(false, chatUsage), textChunk(LARGE) + chatSse(true, chatUsage)]);
+    const streamed = inner.handleRequestStream!;
+    inner.handleRequestStream = async (req, callbacks) => {
+      const response = await streamed(req, callbacks);
+      beforeEnd = chunks.join('');
+      return response;
+    };
+    await new AntAgentProvider(inner, agent).handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: ({ data }) => { chunks.push(decoder.decode(data)); } });
+    expect(beforeEnd).toContain('Let me look.');
+    expect(beforeEnd).toContain(ANSWER);
+    // The call's own largest report counts, as it does for a request answered in one call.
+    expect(cost(encoder.encode(chunks.join('')), 'chat')).toBe(3300 + 9000 * 3 + 100 * 15);
+  });
+
+  it('an answer that is cut off after a usage report keeps the price of that report', async () => {
+    const { received } = await stream(scriptedProvider([textChunk(LARGE)]), 'chat');
+    expect(cost(received, 'chat')).toBe(9000 * 3 + 100 * 15);
+  });
+
+  it('a completed chat tool round without usage costs what the shared reader makes of its own request', async () => {
+    for (const isStream of [true, false]) {
+      const requests: Uint8Array[] = [];
+      const jsonOf = (message: Usage, reported?: Usage) => JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', ...message }, finish_reason: 'stop' }], ...(reported ? { usage: reported } : {}) });
+      const call = { content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
+      const bodies = isStream ? [chatSse(false, null), chatSse(false, null), chatSse(true, chatUsage)] : [jsonOf(call), jsonOf(call), jsonOf({ content: ANSWER }, chatUsage)];
+      const inner = scriptedProvider([...bodies]);
+      const { handleRequestStream, handleRequest } = inner;
+      inner.handleRequestStream = (req, callbacks) => { requests.push(req.body); return handleRequestStream!(req, callbacks); };
+      inner.handleRequest = (req) => { requests.push(req.body); return handleRequest(req); };
+      const { received, returned } = await stream(inner, 'chat');
+      const rounds = [0, 1].map((round) => {
+        const { usage: counted, estimated: isEstimate } = usageForBilling(requests[round]!, { statusCode: 200, body: encoder.encode(bodies[round]) });
+        expect(isEstimate).toBe(true);
+        return counted.freshInputTokens * 3 + counted.outputTokens * 15;
+      });
+      // The second request holds the first round and the tool's answer.
+      expect(rounds[1]).toBeGreaterThan(rounds[0]!);
+      expectPaid(isStream ? received : returned, 'chat', 3300 + rounds[0]! + rounds[1]!);
+    }
+  });
+
+  it.each([['breaks off', (round: string) => round.replace(/data: [^\n]*"finish_reason":"tool_calls"[^]*/, '')], ['fails', (round: string) => round.replace('data: [DONE]\n\n', ERROR)]])('a chat tool round without usage that %s is not estimated', async (_name, broken) => {
+    const { received } = await stream(scriptedProvider([broken(chatSse(false, null)), chatSse(true, chatUsage)]), 'chat');
+    expectPaid(received, 'chat', 3300);
+  });
+
+  it.each(['nested', 'flat'])('a %s response.completed ends an answer, with or without usage of its own', async (kind) => {
+    const shaped = (body: string) => (kind === 'nested' ? body : body.replace(/(event: response\.completed\ndata: \{"type":"response\.completed"),"response":\{(.*)\}\}/, '$1,$2}'));
+    for (const maxIterations of [5, 1]) {
+      const { received, returned } = await stream(scriptedProvider([responsesSse(false, usage), responsesSse(true, usage)].map(shaped)), 'responses', maxIterations);
+      expect(cost(received, 'responses')).toBe(6600);
+      expect(decoder.decode(received)).toContain(ANSWER);
+      expect(decoder.decode(returned)).toBe(decoder.decode(received));
+      const bare = await stream(scriptedProvider([responsesSse(false, usage), responsesSse(true, {}).replace(',"usage":{}', '')].map(shaped)), 'responses', maxIterations);
+      expect(cost(bare.received, 'responses')).toBe(3300);
+    }
+  });
+
+  it.each(['chat', 'responses', 'anthropic'] as const)('a late JSON body with status 200 that is no answer (%s) returns a failure status, one that is keeps its own', async (format) => {
+    const round = { chat: chatSse(false, chatUsage), responses: responsesSse(false, usage), anthropic: anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }) }[format];
+    const answer = { chat: '{"choices":[{"index":0,"message":{"role":"assistant","content":"42"},"finish_reason":"stop"}]}', responses: '{"status":"completed","output":[]}', anthropic: anthropicJson(true, usage) }[format];
+    for (const maxIterations of [5, 1]) {
+      expect((await stream(scriptedProvider([round, '{"detail":"not an answer"}']), format, maxIterations)).statusCode).toBeGreaterThanOrEqual(400);
+      expect((await stream(scriptedProvider([round, answer]), format, maxIterations)).statusCode).toBe(200);
+    }
   });
 
   // The reader buyer and seller bill by ends a line at LF only.
