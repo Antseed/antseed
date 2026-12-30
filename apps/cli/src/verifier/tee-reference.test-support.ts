@@ -100,7 +100,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
       const body = JSON.parse(Buffer.from(request.body).toString('utf8')) as TeeBuyer['asked'][number]['body']
       asked.push({ peerId, headers: request.headers, body })
       const statusCode = others.find((other) => other.peerId === peerId)?.statusCode
-      if (statusCode) return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(statusCode === 400 ? '{"error":{"message":"unknown model","code":"model_not_found"}}' : '{"error":{"message":"overloaded"}}') }
+      if (statusCode) return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(statusCode === 400 ? `{"error":{"message":"${'unknown model '.repeat(12)}","code":"model_not_found"}}` : '{"error":{"message":"overloaded"}}') }
       const reply = answer(body.messages.at(-1)!.content, body.max_tokens ?? 0)
       const { content, provider, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2, provider: undefined } : reply
       return {

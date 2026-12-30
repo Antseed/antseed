@@ -582,6 +582,55 @@ test('a late failure of an earlier choice does not drop the seller chosen since,
   assert.equal(await findTeeSeller(search, fetch), third)
 })
 
+test('a seller that fails while a new search runs is not chosen by it, and no failure is forgotten', async (context) => {
+  const backup = 'f'.repeat(40)
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
+    { peerId: backup, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+  ] })
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  const first = await findTeeSeller(search, fetch)
+  assert.equal(first.peerId, TEE_PEER)
+  const again = findTeeSeller(search, fetch, undefined, true)
+  dropTeeSeller(search, first)
+  assert.equal((await again).peerId, backup)
+
+  // A search that a newer one displaced gives a seller that can still be dropped, also when the newer one finds none.
+  dropTeeSeller(search, await again)
+  const displaced = findTeeSeller(search, fetch)
+  const none = findTeeSeller(search, fetchBut((path) => path === '/_antseed/peers' ? Response.json({ peers: [] }) : null), undefined, true)
+  await assert.rejects(none, /none offers/)
+  const old = await displaced
+  assert.equal(old.peerId, TEE_PEER)
+  dropTeeSeller(search, old)
+  assert.equal((await findTeeSeller(search, fetch)).peerId, backup)
+})
+
+for (const status of [503, 504]) {
+  test(`a calibration stops, and goes on later, when the buyer itself fails with ${status}`, async (context) => {
+    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+    const failing = fetchBut((path) => path.endsWith('/chat/completions')
+      ? new Response('{"error":{"code":"buyer-local"}}', { status, headers: { 'x-antseed-fault-attribution': 'buyer' } }) : null)
+    await assert.rejects(calibrateOn(buyer, failing), /buyer-local/)
+    await calibrateOn(buyer)
+    assert.ok(buyer.asked.length > 0)
+  })
+}
+
+test('a calibration stops when the buyer proxy cannot verify the named seller, and checks it again', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  await countTokens(oracleOn(buyer))
+  let reads = 0
+  const busy = fetchBut((path) => {
+    if (path.startsWith('/_antseed/verification')) reads += 1
+    return path.endsWith('/chat/completions') ? new Response('failed required verification (Verification busy; retry shortly)', { status: 502 }) : null
+  })
+  await assert.rejects(calibrateReferenceSets({
+    model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn: busy,
+    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+  }), /Verification busy/)
+  assert.ok(reads > 0)
+})
+
 test('an expired attestation is checked again before an audit rests on it', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   let checks = 0

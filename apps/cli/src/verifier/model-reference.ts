@@ -56,6 +56,7 @@ import {
   TeeReferenceError,
   assertAttestedAnswer,
   assertPaidAnswer,
+  recheckReference,
   UnprovenAnswerError,
   attestReference,
   currentAttestedUpstream,
@@ -1935,7 +1936,7 @@ async function generateCandidates(
           log?.(`skipping empty candidate batch for ${definition.key}: ${error.message}`)
           continue
         }
-        if (!isRetryableReferenceError(error)) throw error
+        if (!isRetryableReferenceError(error) || isUnaskedReferenceError(error)) throw error
         log?.(`skipping failed candidate batch for ${definition.key} after retries: ${asError(error).message}`)
         continue
       }
@@ -2909,15 +2910,20 @@ async function postChatCompletion(
       : response.ok ? await assertPaidAnswer(tee, nonce, fetchFn, limit)
       : nonce ? await inTime(assertAttestedAnswer(tee, nonce, fetchFn, limit)) : undefined
     if (!response.ok) {
-      const detail = `${responseBody.slice(0, 200)}${responseBody.includes('"model_not_found"', 200) ? ' … "model_not_found"' : ''}`
-      throw new ReferenceEndpointError(
+      const head = responseBody.slice(0, 200)
+      const detail = !head.includes('"model_not_found"') && responseBody.includes('"model_not_found"') ? `${head} … "model_not_found"` : head
+      const failure = new ReferenceEndpointError(
         response.status,
         parseRetryAfterMs(response.headers.get('retry-after')),
         route.type === 'antseed'
           ? `Antseed peer ${peerId} service ${route.model}: ${detail}`
           : detail,
-        response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() === 'buyer',
+        tee !== null && response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() === 'buyer',
       )
+      if (!tee || nonce || failure.buyerFault || failure.status === 429) throw failure
+      // Without a round's nonce the buyer proxy refused before it sent the question: the seller does not qualify now.
+      recheckReference(tee)
+      throw new TeeReferenceError(failure.message, isRetryableReferenceError(failure))
     }
     const exchange: ReferenceRawExchange = {
       url,
@@ -3168,7 +3174,7 @@ export class ReferenceEndpointError extends Error {
     readonly status: number,
     readonly retryAfterMs: number | null,
     readonly detail: string,
-    /** The buyer proxy says that it failed itself, not the seller. */
+    /** Of an attested seller's request: the buyer proxy says that it failed itself, not the seller. */
     readonly buyerFault = false,
   ) {
     super(`reference endpoint ${status}: ${detail}`)
@@ -3568,8 +3574,15 @@ function isRecoverableContrastError(error: unknown): boolean {
  * instead of quietly losing questions.
  */
 function isUnansweredBatchError(error: unknown): boolean {
-  // No seller qualifies now: a build stops and goes on later, as for a rate limit, instead of losing its questions.
-  return isRetryableReferenceError(error) && !isThrottleError(error) && !(error instanceof TeeReferenceError)
+  return isRetryableReferenceError(error) && !isThrottleError(error) && !isUnaskedReferenceError(error)
+}
+
+/**
+ * No attested seller could be asked: none qualifies now, or the buyer failed itself. That says nothing about a question,
+ * so a build stops and goes on later from its checkpoint, as for a rate limit, instead of losing questions.
+ */
+function isUnaskedReferenceError(error: unknown): boolean {
+  return error instanceof TeeReferenceError || (error instanceof ReferenceEndpointError && error.buyerFault)
 }
 
 function isThrottleError(error: unknown): error is ReferenceEndpointError {

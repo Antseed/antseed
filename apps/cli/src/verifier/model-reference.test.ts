@@ -972,6 +972,38 @@ test('a question set is built on an attested seller, and every one of its answer
   }
 })
 
+test('a build stops and keeps its paid answers when no attested seller qualifies any more', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-gone-'))
+  context.after(() => rm(directory, { recursive: true, force: true }))
+  const value = config({ upstreams: { attested: { type: 'antseed', requireTee: true } } })
+  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  const buyer = await startTeeBuyer(context, attestedVerdict('upstream-test', '3'.repeat(64)), (prompt) => {
+    if (buyer.asked.length === 3) buyer.reprice({ inputUsdPerMillion: 50, outputUsdPerMillion: 50 })
+    return successfulContent('upstream-test', prompt)
+  })
+  const logs: string[] = []
+  let raiseFirst = true
+  const build = () => buildModelReference({
+    model: MODEL, referencesDir: directory, config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, log: (line) => logs.push(line),
+    fetchFn: async (url, init) => {
+      if (raiseFirst && String(url).endsWith('/chat/completions')) buyer.reprice({ inputUsdPerMillion: 50, outputUsdPerMillion: 50 })
+      if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+      const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+      return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
+    },
+  })
+  // Already while the questions are written: that is no list the model failed to give.
+  await assert.rejects(build(), /no TEE seller can be the reference/)
+  assert.equal(buyer.asked.length, 0)
+  raiseFirst = false
+  buyer.reprice({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
+  await assert.rejects(build(), /no TEE seller can be the reference/)
+  buyer.reprice({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
+  logs.length = 0
+  await build()
+  assert.ok(logs.some((line) => /continu\w+ from (the|its) checkpoint/.test(line)), logs.join('\n'))
+})
+
 test('a bank takes no more questions, and a build does not go on, once its attested seller uses another trusted upstream', async (context) => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-moved-'))
   context.after(() => rm(directory, { recursive: true, force: true }))

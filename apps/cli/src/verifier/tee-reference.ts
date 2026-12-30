@@ -329,6 +329,11 @@ export async function assertPaidAnswer(route: TeeReferenceRoute, nonce: string |
   }
 }
 
+/** The next question checks the seller's attestation again first: the buyer proxy did not send this one. */
+export function recheckReference(route: TeeReferenceRoute): void {
+  gateOf(route).ready = null
+}
+
 /** Where the raw rounds of reference sellers are kept, one file per nonce. */
 export function teeAttestationPath(dataDir: string, nonce: string): string {
   return join(dataDir, 'verifier', 'tee-attestations', `${nonce}.json`)
@@ -374,14 +379,16 @@ interface Choice {
   search: Promise<TeeReferenceRoute> | null
   /** The seller in use, once found. */
   seller: TeeReferenceRoute | null
-  /** Sellers that failed as this reference, the latest last: they are tried again only after the others. */
-  failed: string[]
+  /** The route last given out for each seller: a failure of an earlier one says nothing about it. */
+  given: Map<string, TeeReferenceRoute>
+  /** Sellers that failed as this reference, the latest last: they are tried again only after the others. Replaced, never changed. */
+  failed: readonly string[]
 }
 const choices = new Map<string, Choice>()
 
 function choiceOf({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice }: TeeReferenceSearch): Choice {
   const key = JSON.stringify([baseUrl, service, upstreamModel, upstream ?? null, dataDir, maxPrice])
-  const choice = choices.get(key) ?? { search: null, seller: null, failed: [] }
+  const choice = choices.get(key) ?? { search: null, seller: null, given: new Map(), failed: [] }
   choices.set(key, choice)
   return choice
 }
@@ -409,17 +416,30 @@ export async function findTeeSeller(search: TeeReferenceSearch, fetchFn: typeof 
 export function dropTeeSeller(search: TeeReferenceSearch, seller: TeeReferenceRoute): void {
   const choice = choiceOf(search)
   // Several questions may fail on one seller: only the first drops it, and none drops its successor or its own later choice.
-  if (choice.seller !== seller) return
-  choice.search = null
-  choice.seller = null
+  if (choice.given.get(seller.peerId) !== seller) return
+  choice.given.delete(seller.peerId)
+  if (choice.seller === seller) {
+    choice.search = null
+    choice.seller = null
+  }
+  // Also while a new search runs: it takes the failure into account.
   choice.failed = [...choice.failed.filter((failed) => failed !== seller.peerId), seller.peerId]
 }
 
 async function searchTeeSeller(search: TeeReferenceSearch, choice: Choice, fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
+  for (;;) {
+    const { failed } = choice
+    const seller = await qualifyingSeller(search, failed, fetchFn)
+    // A seller that failed meanwhile goes after the others.
+    if (choice.failed !== failed) continue
+    choice.given.set(seller.peerId, seller)
+    return seller
+  }
+}
+
+async function qualifyingSeller(search: TeeReferenceSearch, failed: readonly string[], fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
   const { maxPrice, ...wanted } = search
   const sellers = await teeSellers(search, fetchFn)
-  const failed = choice.failed.filter((peerId) => sellers.some((seller) => seller.peerId === peerId))
-  choice.failed = failed
   sellers.sort((left, right) => failed.indexOf(left.peerId) - failed.indexOf(right.peerId) || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
   const refused: string[] = []
   let retryable = sellers.length === 0
