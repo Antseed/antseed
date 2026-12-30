@@ -18,6 +18,7 @@ import {
   type PaymentRequiredPayload,
   type CloseChannelResultPayload,
   type OneOffChannelPlan,
+  type SpendingAuthPayload,
 } from '@antseed/protocol/messages';
 import { decodeOneOffChannelPlan } from '@antseed/protocol/payment-codec';
 import type { BuyerPaymentManager } from './buyer-payment-manager.js';
@@ -152,6 +153,40 @@ function requestedMaxOutputTokens(body: Uint8Array): number {
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
   return tryParseJsonObject(body);
+}
+
+/**
+ * What an external SpendingAuth header costs a total budget: the highest amount
+ * signed anywhere in it, its reserve batch included. `stored` keeps the batch's
+ * higher amounts, each with its own signature, so they count after a restart too.
+ */
+function externalBudget({ cumulativeAmount, reserveMaxAmount, reserveBatch }: SpendingAuthPayload): { amount: bigint; stored: Partial<StoredChannel> } {
+  try {
+    const spend = BigInt(cumulativeAmount);
+    const reserve = BigInt(reserveMaxAmount ?? '0');
+    const batchSpend = BigInt(reserveBatch?.cumulativeAmount ?? '0');
+    const batchReserve = BigInt(reserveBatch?.maxAmount ?? '0');
+    return {
+      amount: [spend, reserve, batchSpend, batchReserve].reduce((most, value) => (value > most ? value : most)),
+      stored: {
+        ...(reserveBatch && batchSpend > spend ? {
+          authMax: batchSpend.toString(),
+          latestBuyerSig: reserveBatch.spendingAuthSig,
+          latestSpendingAuthSig: reserveBatch.spendingAuthSig,
+          latestMetadata: reserveBatch.metadata,
+        } : {}),
+        ...(reserveBatch && batchReserve > reserve ? {
+          reserveMaxAmount: batchReserve.toString(),
+          latestReserveAuthSig: reserveBatch.reserveAuthSig,
+          latestReserveDeadline: reserveBatch.deadline,
+          reserveAuthPending: true,
+          confirmedReserveAmount: '0',
+        } : {}),
+      },
+    };
+  } catch {
+    throw buyerFault('Invalid x-antseed-spending-auth header: an amount is not a number', 'invalid-spending-auth-header');
+  }
 }
 
 function safeBigInt(value: string): bigint | null {
@@ -899,7 +934,7 @@ export class BuyerPaymentNegotiator {
       : null;
     const paymentRequirements = buffered ?? bodyRequirements;
 
-    const requestedReserveAmount = (() => {
+    let requestedReserveAmount = (() => {
       if (!paymentRequirements) return null;
       const suggested = safeBigInt(paymentRequirements.suggestedAmount);
       if (suggested == null || suggested <= 0n) return null;
@@ -1173,6 +1208,10 @@ export class BuyerPaymentNegotiator {
         if (balance.available <= 0n) {
           return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
         }
+        if (requestedReserveAmount != null && paymentRequirements) {
+          // What the negotiation below opens with, not what the seller suggests.
+          requestedReserveAmount = await this._withinTotalBudget(requestedReserveAmount, safeBigInt(paymentRequirements.minBudgetPerRequest) ?? 0n);
+        }
         if (requestedReserveAmount != null && balance.available < requestedReserveAmount) {
           return returnPaymentRequired(
             'insufficient_deposits',
@@ -1412,6 +1451,16 @@ export class BuyerPaymentNegotiator {
     }
   }
 
+  /**
+   * The opening reserve: `amount`, or what the total budget has left. When that
+   * cannot even hold one request, authorizeSpending refuses the full amount.
+   */
+  private async _withinTotalBudget(amount: bigint, minBudgetPerRequest: bigint): Promise<bigint> {
+    if (!this._bpm.hasTotalBudget) return amount;
+    const left = await this._bpm.reserveBudgetLeft();
+    return left != null && left < amount && left > 0n && left >= minBudgetPerRequest ? left : amount;
+  }
+
   applyExternalSpendingAuth(
     peer: BuyerPeerView,
     conn: BuyerConnection,
@@ -1427,20 +1476,11 @@ export class BuyerPaymentNegotiator {
   ): Promise<void> {
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
 
-    let payload: {
-      channelId: string;
-      cumulativeAmount: string;
-      metadataHash: string;
-      metadata: string;
-      spendingAuthSig: string;
-      reserveSalt?: string;
-      reserveMaxAmount?: string;
-      reserveDeadline?: number;
-    };
+    let payload: SpendingAuthPayload;
     try {
       const decodedBytes = Uint8Array.from(atob(headerValue), (character) => character.charCodeAt(0));
       const decoded = new TextDecoder().decode(decodedBytes);
-      payload = parseJsonObject(decoded) as typeof payload;
+      payload = parseJsonObject(decoded) as unknown as SpendingAuthPayload;
     } catch {
       throw buyerFault(
         'Invalid x-antseed-spending-auth header: failed to decode',
@@ -1459,11 +1499,43 @@ export class BuyerPaymentNegotiator {
 
     const sellerEvmAddrExternal = await this._resolveSellerAddr(peer);
 
-    if (this._bpm.hasTotalBudget) {
-      const [reserve, cumulative] = [BigInt(payload.reserveMaxAmount ?? '0'), BigInt(payload.cumulativeAmount)];
-      await this._bpm.claimReserveBudget(payload.channelId, reserve > cumulative ? reserve : cumulative);
+    const budget = this._bpm.hasTotalBudget ? externalBudget(payload) : null;
+    const unclaim = budget ? await this._bpm.claimReserveBudget(payload.channelId, budget.amount) : () => {};
+    try {
+      await this._storeAndSendExternal(peer, pmux, payload, sellerEvmAddrExternal, budget?.stored);
+    } catch (err) {
+      unclaim();
+      throw err;
     }
+    debugLog(`[BuyerNegotiator] External SpendingAuth sent to seller ${peer.peerId.slice(0, 12)}..., waiting for AuthAck...`);
 
+    let reserveCtxAmount: bigint | undefined;
+    try {
+      reserveCtxAmount = payload.reserveMaxAmount != null
+        ? BigInt(payload.reserveMaxAmount)
+        : BigInt(payload.cumulativeAmount);
+    } catch {
+      reserveCtxAmount = undefined;
+    }
+    await this._waitForLockConfirmation(peer.peerId, { requestedReserve: reserveCtxAmount });
+    debugLog(`[BuyerNegotiator] AuthAck received from seller ${peer.peerId.slice(0, 12)}...`);
+    this._lockedPeers.add(peer.peerId);
+
+    this._emit.emit('payment:signed', {
+      peerId: peer.peerId,
+      sellerEvmAddr: sellerEvmAddrExternal,
+      amount: payload.cumulativeAmount,
+    });
+  }
+
+  /** `stored` replaces fields of the stored channel (see `externalBudget`). */
+  private async _storeAndSendExternal(
+    peer: BuyerPeerView,
+    pmux: PaymentMux,
+    payload: SpendingAuthPayload,
+    sellerEvmAddrExternal: string,
+    stored: Partial<StoredChannel> = {},
+  ): Promise<void> {
     // Store session so handleAuthAck can find it
     if (this._channelStore) {
       // A header signed as this buyer's ReserveAuth over its deadline sets the
@@ -1514,6 +1586,7 @@ export class BuyerPaymentNegotiator {
               confirmedReserveAmount: '0',
             }
           : {}),
+        ...stored,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
@@ -1527,25 +1600,6 @@ export class BuyerPaymentNegotiator {
     }
 
     pmux.sendSpendingAuth(payload);
-    debugLog(`[BuyerNegotiator] External SpendingAuth sent to seller ${peer.peerId.slice(0, 12)}..., waiting for AuthAck...`);
-
-    let reserveCtxAmount: bigint | undefined;
-    try {
-      reserveCtxAmount = payload.reserveMaxAmount != null
-        ? BigInt(payload.reserveMaxAmount)
-        : BigInt(payload.cumulativeAmount);
-    } catch {
-      reserveCtxAmount = undefined;
-    }
-    await this._waitForLockConfirmation(peer.peerId, { requestedReserve: reserveCtxAmount });
-    debugLog(`[BuyerNegotiator] AuthAck received from seller ${peer.peerId.slice(0, 12)}...`);
-    this._lockedPeers.add(peer.peerId);
-
-    this._emit.emit('payment:signed', {
-      peerId: peer.peerId,
-      sellerEvmAddr: sellerEvmAddrExternal,
-      amount: payload.cumulativeAmount,
-    });
   }
 
   onPeerDisconnect(peerId: PeerId): void {
@@ -1774,12 +1828,7 @@ export class BuyerPaymentNegotiator {
     if (amount > this._bpm.maxReserveAmountUsdc) {
       amount = this._bpm.maxReserveAmountUsdc;
     }
-    if (this._bpm.hasTotalBudget) {
-      // Open with what the total budget has left. When that cannot even hold
-      // one request, authorizeSpending refuses the full amount.
-      const left = await this._bpm.reserveBudgetLeft();
-      if (left != null && left < amount && left > 0n && left >= minBudgetPerRequest) amount = left;
-    }
+    amount = await this._withinTotalBudget(amount, minBudgetPerRequest);
     if (amount <= 0n) {
       throw buyerFault(
         `Invalid reserve amount for payment to ${peer.peerId.slice(0, 12)}...`,
