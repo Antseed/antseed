@@ -463,7 +463,8 @@ export class SellerPaymentManager {
    * 402ing immediately. `resolve(true)` means the target was reached;
    * `resolve(false)` means the channel was evicted before that could happen.
    */
-  private readonly _acceptedWaiters = new Map<string, Array<{ target: bigint; resolve: (reached: boolean) => void }>>();
+  /** Per channel: requests waiting for its accepted amount to reach a target. Each waiter removes itself when it ends. */
+  private readonly _acceptedWaiters = new Map<string, Set<{ target: bigint; finish: (reached: boolean) => void }>>();
 
   /** channelId -> number of failed close() attempts. In-memory only; resets on node restart. */
   private readonly _closeRetryCount = new Map<string, number>();
@@ -938,48 +939,38 @@ export class SellerPaymentManager {
    * elapses. Returns true if the target was reached, false on timeout. Used by
    * the request handler to wait out the buyer's NeedAuth → SpendingAuth round
    * trip when a follow-up request arrives before the catch-up auth has landed.
+   * Aborting `signal` ends the wait at once with false and unregisters it.
    */
-  awaitAcceptedAtLeast(channelId: string, target: bigint, timeoutMs: number): Promise<boolean> {
+  awaitAcceptedAtLeast(channelId: string, target: bigint, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
     const accepted = this._acceptedCumulative.get(channelId) ?? 0n;
     if (accepted >= target) return Promise.resolve(true);
+    if (signal?.aborted) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
-      let done = false;
-      const waiter = {
-        target,
-        resolve: (reached: boolean) => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          resolve(reached);
-        },
-      };
-      const waiters = this._acceptedWaiters.get(channelId) ?? [];
-      waiters.push(waiter);
+      const waiters = this._acceptedWaiters.get(channelId) ?? new Set();
       this._acceptedWaiters.set(channelId, waiters);
-      const timer = setTimeout(() => {
-        if (done) return;
-        done = true;
-        const list = this._acceptedWaiters.get(channelId);
-        if (list) {
-          const filtered = list.filter((w) => w !== waiter);
-          if (filtered.length > 0) this._acceptedWaiters.set(channelId, filtered);
-          else this._acceptedWaiters.delete(channelId);
-        }
-        resolve(false);
-      }, timeoutMs);
+      // The one exit, however the wait ends: it unregisters the waiter and cleans up after it.
+      const finish = (reached: boolean): void => {
+        if (!waiters.delete(waiter)) return;
+        if (waiters.size === 0 && this._acceptedWaiters.get(channelId) === waiters) this._acceptedWaiters.delete(channelId);
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', giveUp);
+        resolve(reached);
+      };
+      const waiter = { target, finish };
+      const giveUp = (): void => finish(false);
+      waiters.add(waiter);
+      const timer = setTimeout(giveUp, timeoutMs);
+      signal?.addEventListener('abort', giveUp, { once: true });
     });
   }
 
   private _notifyAcceptedUpdate(channelId: string, newAccepted: bigint): void {
     const waiters = this._acceptedWaiters.get(channelId);
-    if (!waiters || waiters.length === 0) return;
-    const remaining: typeof waiters = [];
-    for (const w of waiters) {
-      if (newAccepted >= w.target) w.resolve(true);
-      else remaining.push(w);
+    if (!waiters) return;
+    // A finished waiter removes itself; deleting from a Set while iterating it is safe.
+    for (const waiter of waiters) {
+      if (newAccepted >= waiter.target) waiter.finish(true);
     }
-    if (remaining.length > 0) this._acceptedWaiters.set(channelId, remaining);
-    else this._acceptedWaiters.delete(channelId);
   }
 
   /**
@@ -991,8 +982,7 @@ export class SellerPaymentManager {
   private _releaseAcceptedWaiters(channelId: string): void {
     const waiters = this._acceptedWaiters.get(channelId);
     if (!waiters) return;
-    for (const w of waiters) w.resolve(false);
-    this._acceptedWaiters.delete(channelId);
+    for (const waiter of waiters) waiter.finish(false);
   }
 
   get channelsClient(): ChannelsClient {
