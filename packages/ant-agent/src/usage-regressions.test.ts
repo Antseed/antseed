@@ -382,15 +382,16 @@ describe('ant-agent usage and framing regressions', () => {
     else expect(cost(req.body, received)).toBeLessThan(6600);
   });
 
-  /** Every call comes whole with the start of its stream, or all but its last `rest` bytes. */
-  function inStarts(bodies: string[], { rest = 0, isDone = true } = {}): Provider {
+  /** Every call, or with `onlyLast` the last one, comes whole with the start of its stream, or all but its last `rest` bytes. */
+  function inStarts(bodies: string[], { rest = 0, isDone = true, onlyLast = false } = {}): Provider {
     return {
       ...scripted([]),
       handleRequestStream: async (req, callbacks) => {
         const body = encoder.encode(bodies.shift()!);
         const start = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': SSE }, body: new Uint8Array(0) };
-        callbacks.onResponseStart({ ...start, body: body.slice(0, body.length - rest) });
-        if (isDone) callbacks.onResponseChunk({ requestId: req.requestId, data: body.slice(body.length - rest), done: true });
+        const split = onlyLast && bodies.length > 0 ? 0 : body.length - rest;
+        callbacks.onResponseStart({ ...start, body: body.slice(0, split) });
+        if (isDone) callbacks.onResponseChunk({ requestId: req.requestId, data: body.slice(split), done: true });
         return { ...start, body };
       },
     };
@@ -404,6 +405,7 @@ describe('ant-agent usage and framing regressions', () => {
   };
 
   it.each([
+    ['chat', { onlyLast: true }], ['messages', { onlyLast: true }], ['responses', { onlyLast: true }],
     ['chat', {}], ['messages', {}], ['responses', {}],
     ['chat', { rest: 30 }], ['messages', { rest: 30 }], ['responses', { rest: 30 }],
     ['responses', { isDone: false }],
