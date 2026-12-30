@@ -109,25 +109,6 @@
     },
     {
       "type": "function",
-      "name": "confirmed",
-      "inputs": [
-        {
-          "name": "reportKey",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "confirmed",
-          "type": "bool",
-          "internalType": "bool"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "creditedAudits",
       "inputs": [
         {
@@ -522,19 +503,6 @@
     },
     {
       "type": "function",
-      "name": "quorumRound",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint48",
-          "internalType": "uint48"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "renounceOwnership",
       "inputs": [],
       "outputs": [],
@@ -612,25 +580,6 @@
           "name": "",
           "type": "uint32",
           "internalType": "uint32"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
-      "name": "revocationRound",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "round",
-          "type": "uint256",
-          "internalType": "uint256"
         }
       ],
       "stateMutability": "view"
@@ -847,43 +796,6 @@
     },
     {
       "type": "event",
-      "name": "AuditCredited",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "recipient",
-          "type": "address",
-          "indexed": true,
-          "internalType": "address"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "requested",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        },
-        {
-          "name": "credited",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
       "name": "AuditorRegistrySet",
       "inputs": [
         {
@@ -1011,25 +923,6 @@
           "type": "uint8",
           "indexed": false,
           "internalType": "uint8"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "SelfAuditSkipped",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
         }
       ],
       "anonymous": false
@@ -1197,25 +1090,6 @@
           "type": "uint256",
           "indexed": false,
           "internalType": "uint256"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "UnknownAgentSkipped",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
         }
       ],
       "anonymous": false

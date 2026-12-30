@@ -20,25 +20,16 @@ interface IAntseedAuditorRegistry {
     function ROLE_BILLING() external view returns (uint32);
 
     function currentEpoch() external view returns (uint256);
-    /// @notice `revocationNonceAt` the current epoch.
+    /// @notice Moves whenever an auditor loses a role, so audits can drop reports waiting on it; it never moves
+    ///         backwards.
     function revocationNonce() external view returns (uint256);
-    /// @notice Moves whenever an auditor of `epoch`'s auditor registry loses a role, so audits can drop reports
-    ///         waiting on it; it never moves backwards from one epoch to a later one.
-    function revocationNonceAt(uint256 epoch) external view returns (uint256);
 
-    /// @notice Where `auditor`'s rewards go now.
-    function payoutOf(address auditor) external view returns (address);
     /// @notice Where `auditor`'s rewards go in `epoch`. Modules count reports and credits by this
     ///         address, so auditors that share a payout count once.
     function payoutOfAt(address auditor, uint256 epoch) external view returns (address);
-    function rolesAt(address auditor, uint256 epoch) external view returns (uint32);
-    /// @notice Whether every bit of `roleMask` is set for `auditor` in `epoch`; false for an empty mask.
-    function hasRoleAt(address auditor, uint256 epoch, uint32 roleMask) external view returns (bool);
-    /// @notice Whether `auditor` may act with `requiredRole` in `epoch`.
+    /// @notice Whether `auditor` may act with every bit of `requiredRole` in `epoch`; false for an empty mask.
     function canActAt(address auditor, uint256 epoch, uint32 requiredRole) external view returns (bool);
     /// @notice Every listed auditor holding `roleMask` in `epoch`, for off-chain assignment.
     function auditorsAt(uint256 epoch, uint32 roleMask) external view returns (address[] memory);
-    /// @notice The part of `auditorsAt` that `canActAt`.
-    function actorsAt(uint256 epoch, uint32 roleMask) external view returns (address[] memory);
     function auditorProfile(address auditor) external view returns (AuditorProfile memory);
 }

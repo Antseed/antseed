@@ -22,6 +22,7 @@ function run(command, args, options = {}) {
 // deliberately with `pnpm contracts:snapshot`.
 run('forge', ['test', '--gas-snapshot-check', 'true'], {
   cwd: path.join(repositoryRoot, 'packages/contracts'),
+  env: { FOUNDRY_OUT: 'out' }, // the folder the checks below read
 });
 // The committed V2 verification ABI fixtures must match the build.
 run('node', ['scripts/export-verification-abis.mjs', '--check']);
