@@ -148,9 +148,8 @@ function mockV2Suite(input: {
       observeChecks: async () => penalties.reduce((mask, penalty, bit) => (penalty === 0 ? mask | (1 << bit) : mask), 0),
       checkConfigs: async () => {
         if (billing.checksUnreadable) throw new Error('billing rpc down')
-        return penalties.map((penaltyBps) => ({ enabled: true, penaltyBps }))
+        return penalties.map((penaltyBps, bit) => ({ enabled: true, penaltyBps, requiredReports: bit === BILLING_CHECK.TOKENIZER ? 1 : 2 }))
       },
-      requiredFaultReports: async () => 2,
       reportRound: async () => 0n,
       serviceStatus: async () => ({
         modelHash: '0x' + '00'.repeat(32), verdict: BILLING_VERDICT.NONE, penaltyBps: 0, faultFlags: 0, observedFlags: 0, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n,

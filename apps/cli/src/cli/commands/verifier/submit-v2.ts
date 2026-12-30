@@ -262,6 +262,8 @@ interface ReadyItem<Label extends V2ReportSource['label'], Row> {
   results: readonly Row[]
   /** The rows as `printPrepared` lists them. */
   rows: string
+  /** Of a billing audit: the FAULTs (`resultTimeKey`) that need no second auditor, so nothing waits for them. */
+  provenAlone?: ReadonlySet<string>
   /** Of a billing audit for `exchange`: the results (`resultTimeKey`) with a DIFF in its evidence that is still to be shared. */
   unsharedDiffs?: ReadonlySet<string>
   recheck: (audit: PreparedModelAudit) => Promise<string | null>
@@ -442,7 +444,7 @@ async function waitingForOther<Item extends PreparedItem>(
       continue
     }
     const unshared = prepared.filter((entry) => normalized(entry.audit.modelHash) === normalized(audit.modelHash))
-      .flatMap((entry) => entry.audit.evidence.results)
+      .flatMap(rowsToAnswer)
       .filter((row) => row.verdict === 'DIFF' && needsChannel([row], now, epochEndsAt))
       .map((row) => resultTimeKey(BigInt(row.agentId), row.serviceHash)).filter((key) => findings.has(key))
     if (unshared.length === 0) continue
@@ -460,7 +462,7 @@ async function findingsForOther(suite: VerificationV2Suite, { label, audit, resu
   const { billing } = suite
   if (!billing) return new Set()
   // Any finding may have a penalty while that can't be read.
-  const checks = label === 'billing' ? [] : await billing.checkConfigs().catch(() => BILLING_CHECK_BITS.map(() => ({ enabled: true, penaltyBps: 1 })))
+  const checks = label === 'billing' ? [] : await billing.checkConfigs().catch(() => BILLING_CHECK_BITS.map(() => ({ enabled: true, penaltyBps: 1, requiredReports: 2 })))
   return new Set(results.map((row) => resultTimeKey(row.agentId, row.serviceHash)).filter((key) => {
     const readings = audit.readings?.[key]
     if (!readings) return false
@@ -632,7 +634,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
         // No billing test ran for the result: there is nothing to judge it by, and it never takes a seller's row.
         return projection.verdict === null ? null : {
           verdict: projection.verdict, flaggedBy: projection.flaggedBy, passedBy: projection.passedBy,
-          faultFlags: projection.fault, unjudgedFlags: projection.unjudged,
+          faultFlags: projection.fault, unjudgedFlags: projection.unjudged, provenAlone: projection.provenAlone,
         }
       },
       checkFlags: source.checkFlags,
@@ -770,11 +772,11 @@ async function billingItems(
   input: SubmitV2Input, original: PreparedModelAudit, guards: ModuleGuards, freshGuards: () => Promise<ModuleGuards>, allowFault: boolean,
 ): Promise<ReadyItems> {
   const { suite, address: self } = input
-  const { audit, results, dropped, reason, closed } = await prepareBilling({ suite, self, audit: original, allowFault, ...guards })
+  const { audit, results, provenAlone, dropped, reason, closed } = await prepareBilling({ suite, self, audit: original, allowFault, ...guards })
   return {
     dropped, reason, ...(closed ? { closed } : {}),
     items: !audit ? [] : [{
-      label: 'billing', audit, results,
+      label: 'billing', audit, results, provenAlone,
       rows: results.map((row) => `${row.agentId}=${row.verdict}/${row.faultFlags}`).join(' '),
       recheck: (sending) => recheckBilling(suite, self, sending, { original, results, allowFault, guards: freshGuards }),
       send: (sending, evidenceUri) => sendBilling({ suite, signer: input.signer!, audit: sending, results, evidenceUri }),
@@ -867,18 +869,23 @@ export function heldModels(channel: ChannelView | null | undefined, now: number,
  * with a signed audit of any auditor that waits there, since the evidence of an answer shows what it answers. A model is
  * never split, between the contracts neither.
  */
-export async function splitForChannel<T extends Pick<PreparedItem, 'audit'>>(
+export async function splitForChannel<T extends Pick<PreparedItem, 'audit' | 'provenAlone'>>(
   items: readonly T[], channel: ChannelView | null | undefined, epochEndsAt: number, suite: Pick<VerificationV2Suite, 'provider'>,
 ): Promise<{ items: T[]; shared: T[] }> {
   if (!channel?.usable) return { items: [...items], shared: [] }
   const now = await chainNow(suite.provider)
   const models = new Set([
-    ...items.filter(({ audit }) => needsChannel(audit.evidence.results, now, epochEndsAt)).map(({ audit }) => normalized(audit.modelHash)),
+    ...items.filter((item) => needsChannel(rowsToAnswer(item), now, epochEndsAt)).map(({ audit }) => normalized(audit.modelHash)),
     ...channel.own.audits.flatMap(({ audit }) => (audit.kind === 'tee' ? [] : [audit.modelHash])),
     ...channel.reports.audits.filter((audit) => !hasLapsed(audit, now, epochEndsAt)).map(({ modelHash }) => modelHash),
   ])
   const isShared = ({ audit }: T) => models.has(normalized(audit.modelHash))
   return { items: items.filter((item) => !isShared(item)), shared: items.filter(isShared) }
+}
+
+/** The rows of an audit that another auditor may have to answer: all but the FAULTs that one auditor confirms. */
+function rowsToAnswer({ audit, provenAlone }: Pick<PreparedItem, 'audit' | 'provenAlone'>): PreparedModelAudit['evidence']['results'] {
+  return audit.evidence.results.filter((row) => !provenAlone?.has(resultTimeKey(BigInt(row.agentId), row.serviceHash)))
 }
 
 /** Why nothing may be sent now, or null: an earlier transaction of `sender` is pending, or that cannot be read. */

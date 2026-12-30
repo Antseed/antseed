@@ -26,6 +26,7 @@ import type { TestTimingConfig } from './test-timing.js'
  *   another (`ownLatestReports`), but nobody is asked to confirm them.
  * - `reportedAt`: Unix seconds when the auditor channel showed the report, which was before its block. It counts as
  *   reported from then on.
+ * - `requiredByCheck`: the reports each check bit needs, where the contract sets them per check; else each needs `required`.
  * - `raised`: each test that flagged with the check bits it raised, on a report only the auditor channel has.
  */
 export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'checks'> & {
@@ -33,6 +34,7 @@ export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'chec
   reporter?: string
   checkFlags?: number
   observedFlags?: number
+  requiredByCheck?: readonly number[]
   reportedAt?: number
   raised?: Readonly<Record<string, number>>
 }
@@ -64,6 +66,8 @@ export interface EpochReport {
   byAuditor: Map<string, VerifierVerdict>
   /** Reports each verdict needed at its latest report (the contract raises SAME and UNDETERMINED while a DIFF is live). */
   required: Map<VerifierVerdict, number>
+  /** Reports each check bit of a DIFF needs, where the contract sets them per check (`ReportEvent.requiredByCheck`). */
+  requiredByCheck?: readonly number[]
   /** Block of each verdict's first report in this round: a confirmer's turn counts from there. */
   firstReportBlock: Map<VerifierVerdict, number>
   /** Voter to its latest SAME or DIFF this epoch, in any round. UNDETERMINED is no opinion. */
@@ -225,6 +229,7 @@ export function epochReports(
       for (const bit of report.firstCheckBlock.keys()) if (!checkCounts(report).has(bit)) report.firstCheckBlock.delete(bit)
     }
     report.required.set(event.verdict, event.required)
+    if (event.requiredByCheck) report.requiredByCheck = event.requiredByCheck
     if (!report.firstReportBlock.has(event.verdict)) report.firstReportBlock.set(event.verdict, event.blockNumber)
   }
   return reports
@@ -247,18 +252,26 @@ function checkCounts(report: EpochReport): Map<number, number> {
   return counts
 }
 
+/** How many reports a check bit of a DIFF needs. */
+function requiredFor(report: EpochReport, bit: number): number {
+  return report.requiredByCheck?.[bit] ?? report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
+}
+
 /** Each verdict reported on the service this epoch: distinct voters reporting it now, and reports it needs. */
 export function verdictTallies(report: EpochReport): VerdictTally[] {
   const tallies: VerdictTally[] = []
-  for (const [verdict, required] of report.required) {
+  for (const [verdict, requiredReports] of report.required) {
+    let required = requiredReports
     const name = VERDICT_NAMES[verdict]
     if (!name) continue
     let reports: number
     if (report.perCheck && verdict === VERIFIER_VERDICT.DIFF) {
-      // The contract counts each check bit of a DIFF by itself against `required`.
-      const counts = [...checkCounts(report).values()]
-      const awaiting = counts.filter((count) => count < required)
-      reports = awaiting.length > 0 ? Math.max(...awaiting) : counts.length > 0 ? Math.max(...counts) : 0
+      // The contract counts each check bit of a DIFF by itself, against its own number. A bit that waits comes first.
+      const counts = [...checkCounts(report)].map(([bit, count]) => ({ count, needed: requiredFor(report, bit) }))
+      const awaiting = counts.filter(({ count, needed }) => count < needed)
+      const shown = (awaiting.length > 0 ? awaiting : counts).sort((left, right) => right.count - left.count)[0]
+      reports = shown?.count ?? 0
+      required = shown?.needed ?? required
     } else {
       reports = [...report.byAuditor.values()].filter((entry) => entry === verdict).length
     }
@@ -273,9 +286,8 @@ function waitingTallies(report: EpochReport): VerdictTally[] {
 
 /** The check bits of a DIFF with at least one voter and fewer than they need; 0 without per-check masks. */
 export function waitingCheckFlags(report: EpochReport): number {
-  const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
   let waiting = 0
-  for (const [bit, count] of checkCounts(report)) if (count < required) waiting |= 1 << bit
+  for (const [bit, count] of checkCounts(report)) if (count < requiredFor(report, bit)) waiting |= 1 << bit
   return waiting
 }
 
@@ -283,10 +295,14 @@ function isWaiting(report: EpochReport): boolean {
   return waitingTallies(report).length > 0
 }
 
+/** Whether a DIFF that names `checks` is recorded with one report: one of them needs no more. */
+export function isProvenAlone(report: EpochReport, checks: number): boolean {
+  return bitsOf(checks).some((bit) => requiredFor(report, bit) === 1)
+}
+
 /** Whether another auditor answered a DIFF that names `checks`: one of them has its reports, or a SAME disagrees. */
 export function isDiffAnswered(report: EpochReport, checks: number): boolean {
-  const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
-  return isDisputed(report) || [...checkCounts(report)].some(([bit, count]) => (checks & (1 << bit)) !== 0 && count >= required)
+  return isDisputed(report) || [...checkCounts(report)].some(([bit, count]) => (checks & (1 << bit)) !== 0 && count >= requiredFor(report, bit))
 }
 
 /** Whether two auditors' opinions end the asking: they contradict each other, or their DIFFs confirm every check. */

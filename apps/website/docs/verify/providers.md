@@ -70,7 +70,7 @@ Once it's fixed, run `antseed verifier check` against your endpoint to confirm. 
 
 ## If you get a billing FAULT
 
-A FAULT means two auditors found the same billing problem, and the evidence names the check:
+A FAULT means two auditors found the same billing problem, or one auditor a tokenizer mismatch. The evidence names the check:
 
 - **Input overbilling:** check that nothing on your side adds a prompt or other input of its own to the buyer's request and bills it.
 - **Output overbilling:** check that the output you bill is what the model wrote, and that you don't count a reply twice or add tokens to it.

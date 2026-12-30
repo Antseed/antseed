@@ -183,7 +183,8 @@ const billingAudit = (
 }
 /** The billing audits without any report, and the check bits the owner has switched on and made observe-only. */
 const billingChain = (checks = { enabled: INPUT | CACHE | TOKENIZER, observe: INPUT }): V2ReportSource => ({
-  ...chain(), label: 'billing', checkFlags: billingCheckFlags, raisedFlags: raisedBillingFlags, checkMasks: async () => checks,
+  ...chain(), label: 'billing', checkFlags: billingCheckFlags, raisedFlags: raisedBillingFlags,
+  checkMasks: async () => ({ ...checks, requiredByCheck: [2, 2, 2, 2, 1] }),
 })
 
 test('a billing FAULT in the channel is a report on the billing audits alone, and only its own check answers it', async () => {
@@ -216,6 +217,27 @@ test('a billing FAULT in the channel is a report on the billing audits alone, an
   assert.deepEqual(await ready([first, billingAudit(B, NOW - 60, TOKENIZER | INPUT)]), [], 'an observe-only bit in common confirms nothing')
   for (const second of [billingAudit(B, NOW - 60, CACHE | TOKENIZER), billingAudit(B, NOW - 60, INPUT, BILLING_VERDICT.CLEAN)]) {
     assert.deepEqual(await ready([first, second]), [[first, second]])
+  }
+})
+
+test('nobody is asked to confirm a tokenizer FAULT, and it waits only for what its evidence shows', async () => {
+  const [alone, beside] = [billingAudit(A, NOW - 60, TOKENIZER, undefined, { tokens: TOKENIZER }), billingAudit(A, NOW - 60, TOKENIZER | CACHE)]
+  const { events, pending, reports } = await read(withChannel(billingChain(), channel({ audits: [alone] })))
+  assert.deepEqual(events.map((event) => [event.reports, event.required]), [[1, 1]])
+  assert.deepEqual(pending, [])
+  const diff = audit(A, NOW - 60)
+  const kbf = await read(withChannel(chain(), channel({ audits: [diff] })))
+  assert.deepEqual(auditsToSend([alone], { billing: { reports, pending } }, NOW, END).map((bundle) => bundle.audits), [[alone]])
+  assert.deepEqual(auditsToSend([alone, diff], { kbf, billing: { reports, pending } }, NOW, END), [], 'the same audit found a DIFF, which waits')
+
+  // The other check of a report still waits by itself, against its own number.
+  const both = await read(withChannel(billingChain(), channel({ audits: [beside] })))
+  assert.deepEqual([both.pending[0]?.waitingChecks, both.pending[0]?.waiting], [CACHE, [{ verdict: 'DIFF', reports: 1, required: 2 }]])
+
+  // Two others had settled the seller: a third opinion is dropped, but never a tokenizer FAULT.
+  const settled = [billingAudit(A, NOW - 9_000, CACHE), billingAudit(B, NOW - 5_000, CACHE)]
+  for (const [late, isThird] of [[billingAudit(C, NOW - 60, CACHE), true], [billingAudit(C, NOW - 60, TOKENIZER), false]] as const) {
+    assert.equal(isThirdOpinion(late, await read(withChannel(billingChain(), channel({ audits: [...settled, late] })))), isThird)
   }
 })
 

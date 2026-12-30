@@ -136,7 +136,14 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     }
 
     function _check(bool enabled, uint16 penaltyBps) private pure returns (AntseedBillingAudits.CheckConfig memory) {
-        return AntseedBillingAudits.CheckConfig(enabled, penaltyBps);
+        return AntseedBillingAudits.CheckConfig(enabled, penaltyBps, enabled ? 2 : 0);
+    }
+
+    /// @dev Every check keeps its penalty and needs `reports` reporters.
+    function _requireFaultReports(uint8 reports) private {
+        for (uint8 bit; bit <= BillingCodes.CHECK_TOKENIZER; ++bit) {
+            billing.setCheck(bit, AntseedBillingAudits.CheckConfig(true, _penalty(bit), reports));
+        }
     }
 
     function _penalty(uint8 checkBit) private view returns (uint16) {
@@ -153,13 +160,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
             address(otherRegistry), address(rewards), address(pools), address(identity), address(this)
         );
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        new AntseedBillingAudits(
-            address(registry), address(0x1234), address(pools), address(identity), address(this)
-        );
+        new AntseedBillingAudits(address(registry), address(0x1234), address(pools), address(identity), address(this));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidAddress.selector);
-        new AntseedBillingAudits(
-            address(registry), address(0), address(pools), address(identity), address(this)
-        );
+        new AntseedBillingAudits(address(registry), address(0), address(pools), address(identity), address(this));
 
         billing = new AntseedBillingAudits(
             address(registry), address(rewards), address(pools), address(identity), address(this)
@@ -167,7 +170,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.requiredRole(), roleBilling);
         assertEq(billing.requiredCleanReports(), 1);
         assertEq(billing.requiredUndeterminedReports(), 1);
-        assertEq(billing.requiredFaultReports(), 2);
         assertEq(billing.faultReplacementReports(), 2);
         assertEq(billing.validityEpochs(), 2);
         assertEq(billing.configRound(), 0);
@@ -179,6 +181,10 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(_penalty(BillingCodes.CHECK_CLAIM_OVERCHARGE), 0);
         assertEq(_penalty(BillingCodes.CHECK_TOKENIZER), 5_000);
         assertTrue(billing.checkConfig(BillingCodes.CHECK_CLAIM_OVERCHARGE).enabled);
+        for (uint8 bit; bit < BillingCodes.CHECK_TOKENIZER; ++bit) {
+            assertEq(billing.checkConfig(bit).requiredReports, 2);
+        }
+        assertEq(billing.checkConfig(BillingCodes.CHECK_TOKENIZER).requiredReports, 1, "exact counts need one reporter");
         assertEq(BillingCodes.CHECK_TOKENIZER, 4, "the checks take bits 0 to 4");
         for (uint8 bit = 5; bit < billing.MAX_CHECKS(); ++bit) {
             AntseedBillingAudits.CheckConfig memory unused = billing.checkConfig(bit);
@@ -203,7 +209,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.liveEffect(agentId).flags, 0);
 
         _fault(auditorA, SERVICE_B, TOKENIZER);
-        _fault(auditorB, SERVICE_B, TOKENIZER);
         assertTrue(_status(SERVICE_B).verdict == FAULT);
         assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
         assertEq(billing.liveEffect(agentId).buyerCapBps, 5_000);
@@ -211,25 +216,24 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function test_adminParamsValidation() public {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(0, 1, 2, 2, 2);
+        billing.setReportParams(0, 1, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(1, 6, 2, 2, 2);
+        billing.setReportParams(1, 6, 2, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(1, 1, 0, 2, 2);
+        billing.setReportParams(1, 1, 0, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(1, 1, 6, 2, 2);
+        billing.setReportParams(1, 1, 6, 2);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(1, 1, 2, 2, 0);
+        billing.setReportParams(1, 1, 2, 0);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setReportParams(1, 1, 2, 2, 5);
+        billing.setReportParams(1, 1, 2, 5);
         vm.prank(address(0xBAD));
         vm.expectRevert();
-        billing.setReportParams(1, 1, 2, 2, 2);
+        billing.setReportParams(1, 1, 2, 2);
         vm.expectEmit(false, false, false, true, address(billing));
-        emit AntseedBillingAudits.ReportParamsSet(2, 1, 3, 4, 4);
-        billing.setReportParams(2, 1, 3, 4, 4);
+        emit AntseedBillingAudits.ReportParamsSet(2, 1, 4, 4);
+        billing.setReportParams(2, 1, 4, 4);
         assertEq(billing.requiredCleanReports(), 2);
-        assertEq(billing.requiredFaultReports(), 3);
         assertEq(billing.faultReplacementReports(), 4);
         assertEq(billing.validityEpochs(), 4);
 
@@ -239,7 +243,13 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.setCheck(6, _check(true, 10_001));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.setCheck(6, _check(false, 1_000));
+        billing.setCheck(6, AntseedBillingAudits.CheckConfig(false, 1_000, 0));
+        for (uint8 reports; reports < 7; reports += 6) {
+            vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+            billing.setCheck(6, AntseedBillingAudits.CheckConfig(true, 1_000, reports));
+        }
+        vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
+        billing.setCheck(6, AntseedBillingAudits.CheckConfig(false, 0, 1));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
         billing.checkConfig(16);
         vm.prank(address(0xBAD));
@@ -261,6 +271,11 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.configRound(), beforeRound + 2, "a penalty change alone restarts the votes");
         assertEq(_penalty(6), 2_500);
         assertTrue(billing.observeChecks() & (uint16(1) << 6) == 0);
+
+        billing.setCheck(6, AntseedBillingAudits.CheckConfig(true, 2_500, 3));
+        assertEq(billing.configRound(), beforeRound + 3, "so does a change of the required reporters alone");
+        assertEq(billing.checkConfig(6).requiredReports, 3);
+        ++beforeRound;
 
         billing.setCheck(6, _check(false, 0));
         assertEq(billing.configRound(), beforeRound + 3);
@@ -544,14 +559,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
     }
 
-    function test_tokenizer_halvesRewardsAndNeedsTwoReports() public {
-        // A single auditor alone confirms nothing.
+    function test_tokenizer_halvesRewardsWithOneReport() public {
+        // One auditor confirms FAULT_TOKENIZER -> 50% live cut + FLAG_FAULT.
         _fault(auditorA, SERVICE_A, TOKENIZER);
-        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
-        assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
-
-        // A second distinct auditor confirms FAULT_TOKENIZER -> 50% live cut + FLAG_FAULT.
-        _fault(auditorB, SERVICE_A, TOKENIZER);
         AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
         assertEq(uint8(s.verdict), uint8(FAULT));
         assertEq(s.penaltyBps, 5_000);
@@ -786,8 +796,47 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(penalty, 0);
     }
 
-    function test_requiredFaultReports_appliesToEveryCheck() public {
-        billing.setReportParams(1, 1, 3, 2, 2);
+    /// @dev A tokenizer mismatch counts at once; what the same report says about another check still needs a second one.
+    function test_tokenizerFaultNeedsOneReporter_otherChecksTwo() public {
+        uint256 round = billing.reportRound(agentId, SERVICE_A);
+        vm.expectEmit(true, true, true, true, address(billing));
+        emit AntseedBillingAudits.ServiceBillingAudited(
+            agentId, SERVICE_A, auditorA, auditorA, MODEL_A, FAULT, INPUT | TOKENIZER, round, 1, 1
+        );
+        _fault(auditorA, SERVICE_A, INPUT | TOKENIZER);
+        AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
+        assertEq(s.faultFlags, TOKENIZER, "one report never confirms input overbilling");
+        assertEq(s.penaltyBps, 5_000);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+
+        _fault(auditorA, SERVICE_B, INPUT);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_B)), uint8(NONE));
+        _fault(auditorB, SERVICE_B, INPUT);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_B)), uint8(FAULT));
+
+        // Two CLEANs take the tokenizer fault back, one does not.
+        _clean(auditorB, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
+        _clean(auditorC, SERVICE_A);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(CLEAN));
+    }
+
+    /// @dev The event tells how far the check nearest to its confirmation is, against that check's own number.
+    function test_faultEvent_countsAgainstTheNearestCheck() public {
+        billing.setCheck(BillingCodes.CHECK_OUTPUT_OVERBILL, AntseedBillingAudits.CheckConfig(true, 5_000, 4));
+        uint256 round = billing.reportRound(agentId, SERVICE_A);
+        _fault(auditorA, SERVICE_A, OUTPUT);
+        _fault(auditorB, SERVICE_A, OUTPUT);
+        vm.expectEmit(true, true, true, true, address(billing));
+        emit AntseedBillingAudits.ServiceBillingAudited(
+            agentId, SERVICE_A, auditorC, auditorC, MODEL_A, FAULT, INPUT | OUTPUT, round, 3, 4
+        );
+        _fault(auditorC, SERVICE_A, INPUT | OUTPUT);
+        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
+    }
+
+    function test_requiredReports_countForPenalizingAndObserveOnlyChecks() public {
+        _requireFaultReports(3);
         _fault(auditorA, SERVICE_A, TOKENIZER);
         _fault(auditorB, SERVICE_A, TOKENIZER);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "2 of 3");
@@ -827,7 +876,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         uint256 round = billing.reportRound(agentId, SERVICE_A);
 
         // Same epoch, flags and penalty: only the expiry moves.
-        billing.setReportParams(1, 1, 2, 2, 3);
+        billing.setReportParams(1, 1, 2, 3);
         _fault(auditorA, SERVICE_A, INPUT);
         assertEq(billing.reportRound(agentId, SERVICE_A), round, "one report extends nothing");
         _fault(auditorB, SERVICE_A, INPUT);
@@ -858,9 +907,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
     }
 
-    function test_loweredQuorumConfirmsOnRepeatOnce() public {
+    function test_loweredRequiredReportsConfirmOnRepeat() public {
         _fault(auditorA, SERVICE_A, INPUT);
-        billing.setReportParams(1, 1, 1, 2, 2);
+        _requireFaultReports(1);
         _fault(auditorA, SERVICE_A, INPUT);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT));
     }
@@ -890,7 +939,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(_status(SERVICE_A).penaltyBps, 5_000, "nor does a fault on another model");
 
         // A shorter validity never pulls the live expiry in.
-        billing.setReportParams(1, 1, 2, 2, 1);
+        billing.setReportParams(1, 1, 2, 1);
         _fault(auditorA, SERVICE_A, IMPOSSIBLE);
         _fault(auditorB, SERVICE_A, IMPOSSIBLE);
         s = _status(SERVICE_A);
@@ -941,7 +990,11 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
         _submitAt(auditorA, EPOCH, MODEL_B, _list(_res(agentId, SERVICE_A, UNDETERMINED, 0)));
         _submitAt(auditorB, EPOCH, MODEL_B, _list(_res(agentId, SERVICE_A, UNDETERMINED, 0)));
-        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "cross-model UNDETERMINED cannot clear FAULT");
+        assertEq(
+            uint8(billing.liveBillingVerdict(agentId, SERVICE_A)),
+            uint8(FAULT),
+            "cross-model UNDETERMINED cannot clear FAULT"
+        );
         assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
 
         // Next epoch (while FAULT is still live): UNDETERMINED still cannot clear FAULT.
@@ -960,7 +1013,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function test_clearBillingServiceStatuses_bumpsRoundOnce() public {
         _fault(auditorA, SERVICE_A, TOKENIZER);
-        _fault(auditorB, SERVICE_A, TOKENIZER);
         uint256 roundBefore = billing.reportRound(agentId, SERVICE_A);
 
         bytes32[] memory services = new bytes32[](1);
@@ -983,7 +1035,6 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
     function test_expiresAfterValidity() public {
         _fault(auditorA, SERVICE_A, TOKENIZER);
-        _fault(auditorB, SERVICE_A, TOKENIZER);
         _enterEpoch(EPOCH + 2, 0);
         assertEq(billing.liveEffect(agentId).sellerCapBps, BPS);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
@@ -999,8 +1050,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         address operator = address(0xC01D);
         _payoutNow(auditorA, operator);
         _payoutNow(auditorB, operator);
-        bytes32 key =
-            billing.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, billing.reportRound(agentId, SERVICE_A));
+        bytes32 key = billing.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, billing.reportRound(agentId, SERVICE_A));
         _fault(auditorA, SERVICE_A, INPUT);
         _fault(auditorB, SERVICE_A, INPUT);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
@@ -1024,8 +1074,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         address operator = address(0xC01D);
         _payoutNow(auditorA, operator);
         _payoutNow(auditorB, operator);
-        bytes32 key =
-            billing.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, billing.reportRound(agentId, SERVICE_A));
+        bytes32 key = billing.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, billing.reportRound(agentId, SERVICE_A));
         _fault(auditorA, SERVICE_A, INPUT);
         _fault(auditorB, SERVICE_A, OUTPUT);
         (AntseedBillingAudits.BillingVerdict verdict, uint16 flags) = billing.reportOf(key, operator);
@@ -1073,7 +1122,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "the revoked key's vote is gone");
 
         _fault(auditorB, SERVICE_A, INPUT);
-        assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "the other key votes as the payout");
+        assertEq(
+            uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(FAULT), "the other key votes as the payout"
+        );
         assertEq(_credits(operator), 1, "and shares its credit cap");
     }
 
@@ -1220,7 +1271,8 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     ///      costliest rows are first FAULTs on staked sellers that one report records. Run with `--isolate` for the cost of
     ///      a transaction of its own; without it the storage is warm and the measure is lower.
     function test_gas_fortyFirstFaultsFitOneBaseTransaction() public {
-        billing.setReportParams(1, 1, 1, 1, 2);
+        billing.setReportParams(1, 1, 1, 2);
+        _requireFaultReports(1);
         uint256 rows = 40;
         AntseedBillingAudits.ServiceBillingResult[] memory list = new AntseedBillingAudits.ServiceBillingResult[](rows);
         for (uint256 i; i < rows; ++i) {
@@ -1258,7 +1310,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     function test_liveEffect_coldSettlement() public {
         // Worst-case active fault path: max validity (4 expiry buckets), cold accounts & storage,
         // checked directly and through the verification registry.
-        billing.setReportParams(1, 1, 2, 2, billing.MAX_VALIDITY_EPOCHS());
+        billing.setReportParams(1, 1, 2, billing.MAX_VALIDITY_EPOCHS());
         for (uint256 i; i < 40; ++i) {
             _submit(auditorA, _res(agentId, bytes32(100 + i), CLEAN, 0));
         }
@@ -1284,7 +1336,8 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     /// @dev Expiry counters and penalty sums never drift across arbitrary verdicts, penalty changes,
     ///      clears, model changes and epoch advances.
     function testFuzz_expiryCountsMatchServices(uint256 seed) public {
-        billing.setReportParams(1, 1, 1, 1, 2);
+        billing.setReportParams(1, 1, 1, 2);
+        _requireFaultReports(1);
 
         address[3] memory auditors = [auditorA, auditorB, auditorC];
         for (uint256 step; step < 16; ++step) {

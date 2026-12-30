@@ -265,6 +265,8 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await billingScenario('a billing FAULT among more than 40 sellers goes out in one transaction with its confirmation', faultPartsScenario)
     await billingScenario('a billing FAULT the second auditor neither confirms nor clears goes out alone when nobody else is in reach', (channel) => faultUndecidedScenario(channel, false))
     await billingScenario('a billing FAULT that two auditors neither confirm nor clear goes out alone after the second of them', (channel) => faultUndecidedScenario(channel, true))
+    await billingScenario('a tokenizer mismatch counts with one auditor and is not shared first', tokenizerAloneScenario)
+    await billingScenario('a tokenizer mismatch that only the second auditor finds is sent with its confirmation of a DIFF', tokenizerSecondScenario)
     await billingScenario('a billing FAULT signed before the owner changed its check is not sent, and prepared again', checkChangedScenario)
     await scenario('auditor channel: a billing FAULT holds the model on both contracts, and a second auditor that agrees sends both', modules(connected(faultConfirmedScenario)))
     await scenario('auditor channel: a damaged state is rebuilt with the audits of both contracts', modules(connected(faultDamagedScenario)))
@@ -385,7 +387,7 @@ async function withModules(core: World, { penalties: withPenalties = true } = {}
   await owned(core, 'registry', 'setModule', BILLING_SLOT, billing.target, await guardrails({ enabled: true, canRevokeBonuses: true }))
   for (const wallet of core.auditorWallets) await owned(core, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.BILLING)
   const penalties = [[BILLING_CHECK.INPUT_OVERBILL, 1_000], [BILLING_CHECK.OUTPUT_OVERBILL, 5_000], [BILLING_CHECK.IMPOSSIBLE_CACHE, 5_000]] as const
-  if (withPenalties) await send(billing.getFunction('setChecks')(penalties.map(([bit]) => bit), penalties.map(([, penaltyBps]) => ({ enabled: true, penaltyBps }))), provider)
+  if (withPenalties) await send(billing.getFunction('setChecks')(penalties.map(([bit]) => bit), penalties.map(([, penaltyBps]) => ({ enabled: true, penaltyBps, requiredReports: 2 }))), provider)
   const modules = { epochBoundaries: String(boundaries.target), billingAudits: String(billing.target) }
   const suite = new VerificationV2Suite({
     rpcUrl: core.rpcUrl, evmChainId: 31337, addresses: { ...core.suite.addresses, ...modules }, deploymentBlock: core.deployBlock,
@@ -2064,11 +2066,42 @@ async function faultUndecidedScenario({ world, step, own }: LocalChannel, thirdI
   assert.notEqual(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
 }
 
+async function tokenizerAloneScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
+  const [first] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [{ ...await billedAudit(first, seller), verdict: 'DIFF', questionsVerdict: 'SAME', tokenizerMismatch: true }])
+  await step(first, 'hold')
+  assert.deepEqual(own(first).audits, [], 'it waits for nobody')
+  submit(world, first)
+  const { verdict, faultFlags, penaltyBps } = await world.suite.billing!.serviceStatus(seller.agentId, serviceHash(MODEL))
+  assert.deepEqual([Number(verdict), Number(faultFlags), Number(penaltyBps)], [BILLING_VERDICT.FAULT, 1 << BILLING_CHECK.TOKENIZER, 5_000])
+  assert.deepEqual(await multipliersOf(world, seller.agentId), [5_000, 5_000, true])
+}
+
+async function tokenizerSecondScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [{ ...await billedAudit(first, seller), verdict: 'DIFF' }])
+  await step(first, 'hold')
+  const { finishedAt: reportedAt } = own(first).audits.find(({ audit }) => audit.kind === 'kbf')!.audit
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [{
+    ...await billedAudit(second, seller, false, { checks: ['kbf'], reportedAt }), verdict: 'DIFF', questionsVerdict: 'DIFF', tokenizerMismatch: true,
+  }])
+  await step(second, 'hold')
+  await step(second, 'send')
+  assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
+  const reports = await world.suite.billing!.queryServiceBillingAudits({ agentId: seller.agentId }, world.deployBlock)
+  assert.deepEqual(reports.map(({ auditor, verdict }) => [auditor, verdict]), [
+    [first.wallet.address, BILLING_VERDICT.CLEAN], [second.wallet.address, BILLING_VERDICT.FAULT],
+  ])
+}
+
 async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
   const [first, second] = rotationOf(world)
   const seller = world.sellers[1]!
   const setPenalty = (penaltyBps: number) => (
-    send(world.contracts.billing.getFunction('setCheck')(BILLING_CHECK.INPUT_OVERBILL, { enabled: true, penaltyBps }), world.provider)
+    send(world.contracts.billing.getFunction('setCheck')(BILLING_CHECK.INPUT_OVERBILL, { enabled: true, penaltyBps, requiredReports: 2 }), world.provider)
   )
   const faults = (auditor: Auditor) => own(auditor).audits.filter(({ audit }) => audit.kind === 'billing')
   await writeAudits(world, first, 'first', [await billedAudit(first, seller, true)])

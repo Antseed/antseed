@@ -41,11 +41,12 @@ export function asServiceBillingAudited(event: ServiceBillingAuditedEvent): Repo
 
 /**
  * That event as the report readers take it. A FAULT (2) is a DIFF (2) that names the bits with a penalty; observe-only
- * bits (`observeMask`) ride on any verdict and ask for no confirmation, so they are kept apart.
+ * bits (`observeMask`) ride on any verdict and ask for no confirmation, so they are kept apart. `requiredByCheck` is how many
+ * reports each bit needs.
  */
-export function billingReportEvent(event: ReportEvent, observeMask: number): ReportEvent {
+export function billingReportEvent(event: ReportEvent, observeMask: number, requiredByCheck: readonly number[]): ReportEvent {
   const flags = event.checkFlags ?? 0
-  return { ...event, checkFlags: event.verdict === BILLING_VERDICT.FAULT ? flags & ~observeMask : 0, observedFlags: flags & observeMask }
+  return { ...event, checkFlags: event.verdict === BILLING_VERDICT.FAULT ? flags & ~observeMask : 0, observedFlags: flags & observeMask, requiredByCheck }
 }
 
 /**

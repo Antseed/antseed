@@ -1,7 +1,7 @@
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import type { ModelAuditSellerResultV1 } from '../model-audit.js'
 import type { ModuleReports } from '../module-reports.js'
-import { epochReports, isDiffAnswered, isSettled, reportKey, voterOf } from '../pending-confirmations.js'
+import { epochReports, isDiffAnswered, isProvenAlone, isSettled, reportKey, voterOf } from '../pending-confirmations.js'
 import { normalized } from '../utils.js'
 import { ANSWER_SECONDS, flagsOf, overdueAt, type ServiceAuditKind, type SignedServiceAudit } from './reports.js'
 
@@ -31,7 +31,8 @@ export function needsChannel(rows: readonly Row[], now: number, epochEndsAt: num
 
 /**
  * Whether two other auditors had settled one of the audit's sellers before this audit was shared, or on-chain. Such a third
- * opinion is never sent, however early it was decided: a late SAME would clear the DIFF that the two confirmed.
+ * opinion is never sent, however early it was decided: a late SAME would clear the DIFF that the two confirmed. Only a DIFF
+ * that needs no second auditor is (`isProvenAlone`).
  */
 export function isThirdOpinion(
   audit: SignedServiceAudit,
@@ -43,7 +44,7 @@ export function isThirdOpinion(
   const reports = epochReports((shared < 0 ? events : events.slice(0, shared)).filter((event) => voterOf(event) !== voter), { revoked })
   return audit.serviceResults.some((row) => {
     const report = reports.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
-    return report !== undefined && isSettled(report)
+    return report !== undefined && isSettled(report) && !(row.verdict === VERIFIER_VERDICT.DIFF && isProvenAlone(report, flagsOf(row)))
   })
 }
 

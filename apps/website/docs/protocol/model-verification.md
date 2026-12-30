@@ -138,7 +138,7 @@ its approval.
 
 ```
 seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2   ◄── second auditor's audit (for a DIFF)
-                                      AntseedBillingAudits ◄── second auditor's audit (for a FAULT)
+                                      AntseedBillingAudits ◄── second auditor's audit (for most FAULTs)
                                          │            │
                           live verdicts  │            │  credits
                                          ▼            ▼
@@ -208,16 +208,17 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
 `AntseedBillingAudits` judges how a service bills, whatever model it serves. The results are
 `CLEAN`, `FAULT` and `UNDETERMINED`. They can only lower points, never raise them:
 
-| Check | Cut while a fault is live |
-|---|---|
-| Input overbilling: more input tokens than the buyer sent | none, observed only |
-| Output overbilling: more output tokens than the model wrote | none, observed only |
-| Impossible cache use: cache reads no cache can produce | none, observed only |
-| Charged above the signed usage | none, observed only |
-| Tokenizer mismatch: input counted with another tokenizer | 50% |
+| Check | Cut while a fault is live | Auditors needed |
+|---|---|---|
+| Input overbilling: more input tokens than the buyer sent | none, observed only | 2 |
+| Output overbilling: more output tokens than the model wrote | none, observed only | 2 |
+| Impossible cache use: cache reads no cache can produce | none, observed only | 2 |
+| Charged above the signed usage | none, observed only | 2 |
+| Tokenizer mismatch: input counted with another tokenizer | 50% | 1 |
 
-- **Reports.** A CLEAN and an UNDETERMINED need one report each. A FAULT needs two that flag the
-  **same check**. Replacing a live FAULT takes CLEAN reports from two auditors, and an UNDETERMINED
+- **Reports.** A CLEAN and an UNDETERMINED need one report each. A FAULT needs as many
+  auditors that flag the **same check** as the table says: a tokenizer mismatch compares exact
+  counts, so one is enough. Replacing a live FAULT takes CLEAN reports from two auditors, and an UNDETERMINED
   never clears it.
 - **One vote per payout address,** as for model audits: auditors that share a payout address can't
   confirm each other's FAULT.

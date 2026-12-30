@@ -23,6 +23,8 @@ export interface BillingPrepared {
   /** The audit with billing verdicts, or null when nothing of it can go out. */
   audit: PreparedModelAudit | null
   results: BillingServiceResult[]
+  /** The sent FAULTs (`resultTimeKey`) that need no second auditor (`BillingProjection.provenAlone`). */
+  provenAlone: ReadonlySet<string>
   /** Why each sent row has its verdict, by `resultTimeKey`. */
   reasons: Record<string, string>
   dropped: DroppedRow[]
@@ -45,7 +47,7 @@ export async function prepareBilling(input: {
   allowFault?: boolean
 } & Partial<ModuleGuards>): Promise<BillingPrepared> {
   const { suite, self, audit } = input
-  const none = (reason: string): BillingPrepared => ({ audit: null, results: [], reasons: {}, dropped: [], reason })
+  const none = (reason: string): BillingPrepared => ({ audit: null, results: [], provenAlone: new Set(), reasons: {}, dropped: [], reason })
   if (!suite.billing) return none('the billing audits are not configured')
   const { billing, auditorRegistry } = suite
   const epoch = await suite.registry.currentEpoch()
@@ -92,7 +94,7 @@ export async function prepareBilling(input: {
       agentId, serviceHash: row.serviceHash, verdict: projection.verdict, flags: projection.flags, auditedAt: rowAuditedAt(audit, row),
       candidate: {
         ...sameCheckCandidate(row, projection.verdict, projection, billingCheckFlags),
-        faultFlags: projection.fault, unjudgedFlags: projection.unjudged,
+        faultFlags: projection.fault, unjudgedFlags: projection.unjudged, provenAlone: projection.provenAlone,
       },
       // Without a same-check to decide it again, the row keeps the confirmation its preparation stored.
       ...(!input.sameCheck && row.confirmation ? { confirmation: row.confirmation } : {}),
@@ -113,10 +115,11 @@ export async function prepareBilling(input: {
   const results = sortRows(kept.map(({ agentId, serviceHash, verdict, flags }): BillingServiceResult => ({
     agentId, serviceHash, verdict: verdict as BillingServiceResult['verdict'], faultFlags: flags,
   })))
-  if (results.length === 0) return { audit: null, results, reasons, dropped, reason: 'no billing result left to send' }
+  const provenAlone = new Set(kept.filter(({ candidate }) => candidate.provenAlone).map((row) => resultTimeKey(row.agentId, row.serviceHash)))
+  if (results.length === 0) return { audit: null, results, provenAlone, reasons, dropped, reason: 'no billing result left to send' }
   return {
     audit: { ...pruneAuditToKept(audit, kept, 'billing'), results: verdictsOf(results) },
-    results, reasons, dropped, reason: null,
+    results, provenAlone, reasons, dropped, reason: null,
   }
 }
 
@@ -172,8 +175,8 @@ export async function recheckBilling(
   })
 }
 
-/** One line per check bit of the contract: its penalty, observe-only or disabled, and what raises it, for `verifier v2-status`. */
+/** One line per check bit of the contract: its penalty, observe-only or disabled, the auditors it needs, and what raises it, for `verifier v2-status`. */
 export async function describeChecks(suite: VerificationV2Suite): Promise<string[]> {
   const checks = await billingOf(suite).checkConfigs()
-  return BILLING_CHECK_BITS.map((bit) => `bit ${bit} ${describeBits(1 << bit)}: ${billingCheckLabel(checks[bit])} (${BILLING_BIT_SOURCES[bit]})`)
+  return BILLING_CHECK_BITS.map((bit) => `bit ${bit} ${describeBits(1 << bit)}: ${billingCheckLabel(checks[bit])}${checks[bit]?.enabled ? `, ${checks[bit].requiredReports} auditor(s)` : ''} (${BILLING_BIT_SOURCES[bit]})`)
 }

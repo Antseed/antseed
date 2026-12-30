@@ -17,7 +17,7 @@ export interface SignedBillingReadingV1 {
   totalInput: number
   /** Input tokens billed at the input price: `totalInput - cachedRead`, never below zero (`extractUsage`'s fresh input). */
   freshInput: number
-  /** Cached input tokens, billed at the cached input price. */
+  /** Cached input tokens as the seller reports them. The buyer pays the cached input price for them, up to `totalInput`. */
   cachedRead: number
   /** Cache creation tokens (billed at the input price, inside `freshInput`). */
   cacheWrite: number
@@ -98,7 +98,7 @@ export function readBillingExchange(exchange: SignedBillingExchange): SignedBill
   const billed = usageForBilling(exchange.requestBody, exchange.response)
   if (billed.estimated
     || billed.usage.inputTokens !== counts.totalInput
-    || billed.usage.cachedInputTokens !== counts.cachedRead
+    || billed.usage.cachedInputTokens !== Math.min(counts.cachedRead, counts.totalInput)
     || billed.usage.freshInputTokens !== counts.freshInput
     || billed.usage.outputTokens !== counts.outputTokens) return null
   return {
@@ -177,13 +177,19 @@ export function readSignedUsageCounts(body: Uint8Array): SignedUsageCountsV1 | n
   const cacheWrite = subset
     ? (validatedCount(promptDetails['cache_write_tokens']) ?? validatedCount(inputDetails['cache_write_tokens']) ?? 0)
     : (validatedCount(usage['cache_creation_input_tokens']) ?? 0)
+  // `extractUsage` caps the read at the whole input. A larger one is a finding (`CACHED_ABOVE_INPUT`), so it is kept here.
+  const cachedRead = Math.max(
+    validatedCount(promptDetails['cached_tokens']) ?? validatedCount(inputDetails['cached_tokens']) ?? 0,
+    validatedCount(usage['cache_read_input_tokens']) ?? validatedCount(usage['prompt_cache_hit_tokens']) ?? 0,
+  )
+  if (extracted.cachedInputTokens !== Math.min(cachedRead, extracted.inputTokens)) return null
   const cacheFields = 'cached_tokens' in promptDetails || 'cached_tokens' in inputDetails
     || 'cache_write_tokens' in promptDetails || 'cache_write_tokens' in inputDetails
     || 'cache_read_input_tokens' in usage || 'prompt_cache_hit_tokens' in usage || 'cache_creation_input_tokens' in usage
   return {
     totalInput: extracted.inputTokens,
     freshInput: extracted.freshInputTokens,
-    cachedRead: extracted.cachedInputTokens,
+    cachedRead,
     cacheWrite,
     outputTokens: extracted.outputTokens,
     subset,

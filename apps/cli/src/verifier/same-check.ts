@@ -184,7 +184,7 @@ export interface FirstFlag {
 
 /**
  * The filter `prepareModelAudits` takes (`sameCheck`): one decision or null per candidate. Null for a result
- * that answers no waiting DIFF and was not made as a confirmation (a first look); third opinions are left out before
+ * that answers no waiting DIFF and was not made as a confirmation (a first look), or that needs none (`provenAlone`); third opinions are left out before
  * this runs (`third-opinion.ts`).
  */
 export function sameCheckFilter(input: {
@@ -203,6 +203,7 @@ export function sameCheckFilter(input: {
     if (candidate.verdict === VERIFIER_VERDICT.DIFF && candidate.flaggedBy.length === 0) {
       return { kind: 'exclude', code: 'diff-names-no-check', reason: 'a DIFF that names no check that flagged it is not valid evidence, so it is not sent' }
     }
+    if (candidate.provenAlone) return null
     const reports = waiting.get(opinionKey(candidate.agentId, candidate.serviceHash, modelHash)) ?? []
     if (reports.length === 0) return notWaiting(candidate)
     let round: number

@@ -49,10 +49,11 @@ library BillingCodes {
 ///         auditor, by its payout address or by another address with the same payout address in that epoch.
 ///         A `CLEAN` or `UNDETERMINED`
 ///         verdict records once `requiredCleanReports` or `requiredUndeterminedReports` reporters
-///         report it (default 1). A check bit, observe-only or not, confirms once
-///         `requiredFaultReports` distinct reporters (default 2) back that same bit in the same
-///         `(epoch, agent, service, model, round)`: two reporters flagging different checks confirm
-///         neither. Replacing a live `FAULT` requires `faultReplacementReports` (default 2) `CLEAN`
+///         report it (default 1). A check bit, observe-only or not, confirms once its own
+///         `requiredReports` distinct reporters back that same bit in the same
+///         `(epoch, agent, service, model, round)`: reports of different checks never add up. The
+///         tokenizer check compares exact counts and needs 1 by default, every other check 2.
+///         Replacing a live `FAULT` requires `faultReplacementReports` (default 2) `CLEAN`
 ///         reports: an inconclusive `UNDETERMINED` never clears a live `FAULT`. A live `FAULT` never
 ///         downgrades its penalty or expiry on subsequent faults, and newly confirmed checks join its
 ///         flags. A round moves whenever a service enters, escalates, extends or leaves a fault, when
@@ -96,9 +97,11 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     /// @param enabled Whether auditors may submit the check bit.
     /// @param penaltyBps Cut one confirmed fault of this check costs while live (0..10,000). 0 makes the
     ///        check observe-only; a disabled check always has 0.
+    /// @param requiredReports Distinct reporters that confirm the check (1..`MAX_REQUIRED_REPORTS`); 0 when disabled.
     struct CheckConfig {
         bool enabled;
         uint16 penaltyBps;
+        uint8 requiredReports;
     }
 
     /// @param faultFlags For `FAULT`: non-zero mask of enabled check bits. For `CLEAN` /
@@ -168,13 +171,12 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint16 penaltyBps;
         uint16 confirmedObserved;
         uint256 bestReports;
+        uint256 bestRequired;
     }
 
     // ── report & check configuration (packed into one slot) ──
     uint8 public requiredCleanReports = 1;
     uint8 public requiredUndeterminedReports = 1;
-    /// @notice Distinct reporters needed behind the same check bit, for every check.
-    uint8 public requiredFaultReports = 2;
     uint8 public faultReplacementReports = 2;
     uint8 public validityEpochs = 2;
     /// @notice Bitmask of enabled check bits.
@@ -185,6 +187,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     uint64 public configRound;
 
     uint16[16] private _checkPenaltyBps;
+    uint8[16] private _checkRequiredReports;
 
     // ── rounds & verdicts ──
     mapping(bytes32 reportKey => Round round) private _rounds;
@@ -197,7 +200,6 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     event ReportParamsSet(
         uint8 requiredCleanReports,
         uint8 requiredUndeterminedReports,
-        uint8 requiredFaultReports,
         uint8 faultReplacementReports,
         uint8 validityEpochs
     );
@@ -211,9 +213,9 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 resultCount
     );
     /// @param reporter The auditor's payout address in the epoch, which the quorum counts.
-    /// @param reports Distinct reporters behind `verdict` (for `FAULT`: behind the highest-progress
-    ///        check bit in `faultFlags`) this epoch and round.
-    /// @param required Reports needed to confirm.
+    /// @param reports Distinct reporters behind `verdict` (for `FAULT`: behind the check bit in `faultFlags`
+    ///        nearest to its confirmation) this epoch and round.
+    /// @param required Reports needed to confirm (for `FAULT`: that check bit).
     event ServiceBillingAudited(
         uint256 indexed agentId,
         bytes32 indexed serviceHash,
@@ -259,11 +261,21 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     ) AntseedVerificationModuleBase(auditorRegistry_, identityRegistry_, rewards_, sellerPools_, initialOwner) {
         if (rewards_ == address(0)) revert InvalidAddress();
 
-        _setCheckBit(BillingCodes.CHECK_INPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0 }));
-        _setCheckBit(BillingCodes.CHECK_OUTPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0 }));
-        _setCheckBit(BillingCodes.CHECK_IMPOSSIBLE_CACHE, CheckConfig({ enabled: true, penaltyBps: 0 }));
-        _setCheckBit(BillingCodes.CHECK_CLAIM_OVERCHARGE, CheckConfig({ enabled: true, penaltyBps: 0 }));
-        _setCheckBit(BillingCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 5_000 }));
+        _setCheckBit(
+            BillingCodes.CHECK_INPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+        );
+        _setCheckBit(
+            BillingCodes.CHECK_OUTPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+        );
+        _setCheckBit(
+            BillingCodes.CHECK_IMPOSSIBLE_CACHE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+        );
+        _setCheckBit(
+            BillingCodes.CHECK_CLAIM_OVERCHARGE, CheckConfig({ enabled: true, penaltyBps: 0, requiredReports: 2 })
+        );
+        _setCheckBit(
+            BillingCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 5_000, requiredReports: 1 })
+        );
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -273,26 +285,20 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     function setReportParams(
         uint8 requiredCleanReports_,
         uint8 requiredUndeterminedReports_,
-        uint8 requiredFaultReports_,
         uint8 faultReplacementReports_,
         uint8 validityEpochs_
     ) external onlyOwner {
         if (
             !_reportsOk(requiredCleanReports_) || !_reportsOk(requiredUndeterminedReports_)
-                || !_reportsOk(requiredFaultReports_) || !_reportsOk(faultReplacementReports_)
-                || validityEpochs_ == 0 || validityEpochs_ > MAX_VALIDITY_EPOCHS
+                || !_reportsOk(faultReplacementReports_) || validityEpochs_ == 0
+                || validityEpochs_ > MAX_VALIDITY_EPOCHS
         ) revert InvalidValue();
         requiredCleanReports = requiredCleanReports_;
         requiredUndeterminedReports = requiredUndeterminedReports_;
-        requiredFaultReports = requiredFaultReports_;
         faultReplacementReports = faultReplacementReports_;
         validityEpochs = validityEpochs_;
         emit ReportParamsSet(
-            requiredCleanReports_,
-            requiredUndeterminedReports_,
-            requiredFaultReports_,
-            faultReplacementReports_,
-            validityEpochs_
+            requiredCleanReports_, requiredUndeterminedReports_, faultReplacementReports_, validityEpochs_
         );
     }
 
@@ -457,7 +463,11 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     function checkConfig(uint8 checkBit) external view returns (CheckConfig memory) {
         if (checkBit >= MAX_CHECKS) revert InvalidValue();
         uint16 mask = uint16(1) << checkBit;
-        return CheckConfig({ enabled: enabledChecks & mask != 0, penaltyBps: _checkPenaltyBps[checkBit] });
+        return CheckConfig({
+            enabled: enabledChecks & mask != 0,
+            penaltyBps: _checkPenaltyBps[checkBit],
+            requiredReports: _checkRequiredReports[checkBit]
+        });
     }
 
     function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round)
@@ -570,7 +580,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
                 flags,
                 roundNo,
                 ev.bestReports,
-                requiredFaultReports
+                ev.bestRequired
             );
             if (ev.confirmedPenalizing == 0) return;
             uint16 newPenalizing = ev.confirmedPenalizing & ~r.recordedFlags;
@@ -621,23 +631,28 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         }
     }
 
-    /// @dev `bestReports`: distinct reporters behind the highest-progress penalizing bit in `flags`, or behind
-    ///      the highest-progress observe-only bit when `flags` holds no penalizing bit.
+    /// @dev `bestReports` of `bestRequired`: the reporters behind the penalizing bit in `flags` that is nearest to its
+    ///      confirmation, or behind the nearest observe-only bit when `flags` holds no penalizing bit.
     function _evaluateFlags(uint256 counters, uint16 flags) private view returns (FlagEvaluation memory ev) {
-        uint256 required = requiredFaultReports;
         bool sawPenalizing;
+        uint256 bestMissing = type(uint256).max;
         for (uint256 b; b < MAX_CHECKS; ++b) {
             uint16 mask = uint16(1 << b);
             if (flags & mask == 0) continue;
             uint16 penalty = _checkPenaltyBps[b];
+            uint256 required = _checkRequiredReports[b];
             uint256 bitReports = (counters >> (16 * b)) & 0xffff;
-            if (penalty != 0) {
-                if (!sawPenalizing || bitReports > ev.bestReports) ev.bestReports = bitReports;
-                sawPenalizing = true;
-            } else if (!sawPenalizing && bitReports > ev.bestReports) {
-                ev.bestReports = bitReports;
+            uint256 missing = bitReports < required ? required - bitReports : 0;
+            bool firstPenalizing = penalty != 0 && !sawPenalizing;
+            if (
+                firstPenalizing
+                    || ((penalty != 0 || !sawPenalizing)
+                        && (missing < bestMissing || (missing == bestMissing && bitReports > ev.bestReports)))
+            ) {
+                (bestMissing, ev.bestReports, ev.bestRequired) = (missing, bitReports, required);
             }
-            if (bitReports < required) continue;
+            if (penalty != 0) sawPenalizing = true;
+            if (missing != 0) continue;
             if (penalty == 0) {
                 ev.confirmedObserved |= mask;
             } else {
@@ -841,11 +856,17 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
 
     /// @dev Validates `config` and applies it to `checkBit`; returns whether anything changed.
     function _applyCheck(uint8 checkBit, CheckConfig calldata config) private returns (bool) {
-        if (checkBit >= MAX_CHECKS || config.penaltyBps > BPS || (!config.enabled && config.penaltyBps != 0)) {
+        if (
+            checkBit >= MAX_CHECKS || config.penaltyBps > BPS || (!config.enabled && config.penaltyBps != 0)
+                || (config.enabled ? !_reportsOk(config.requiredReports) : config.requiredReports != 0)
+        ) {
             revert InvalidValue();
         }
         uint16 mask = uint16(1) << checkBit;
-        if ((enabledChecks & mask != 0) == config.enabled && _checkPenaltyBps[checkBit] == config.penaltyBps) {
+        if (
+            (enabledChecks & mask != 0) == config.enabled && _checkPenaltyBps[checkBit] == config.penaltyBps
+                && _checkRequiredReports[checkBit] == config.requiredReports
+        ) {
             return false;
         }
         _setCheckBit(checkBit, config);
@@ -854,6 +875,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
 
     function _setCheckBit(uint8 checkBit, CheckConfig memory config) private {
         _checkPenaltyBps[checkBit] = config.penaltyBps;
+        _checkRequiredReports[checkBit] = config.requiredReports;
         uint16 mask = uint16(1) << checkBit;
         if (config.enabled) enabledChecks |= mask;
         else enabledChecks &= ~mask;

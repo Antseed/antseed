@@ -41,6 +41,8 @@ export interface SubmissionCandidate {
   auditedAt: number
   /** Set by `verifier run` on a result that answers a DIFF waiting for this auditor's confirmation. */
   confirmsDiff?: boolean
+  /** A DIFF that its contract records with this report alone (a tokenizer FAULT): no other auditor's report holds it back. */
+  provenAlone?: boolean
 }
 
 /** A candidate with the check bits its row names on chain (KBF V2 `checks`, billing `faultFlags`). */
