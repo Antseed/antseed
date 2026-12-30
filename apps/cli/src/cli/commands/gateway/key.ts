@@ -111,7 +111,7 @@ export function registerGatewayKeyCommands(gateway: Command): void {
       .option('--workspace <id|name>', 'create the key in this workspace; it pays from the workspace\'s wallet')
       .option('--owner <member>', 'member (id or email) who owns the key and can manage it in the console')
       .option('--expires-in-days <days>', 'expire the key after this many days', parsePositiveInteger)
-      .option('--allow-topup', 'let the key holder fund the key\'s wallet with x402 (needs its own identity)', false)
+      .option('--allow-topup', 'let the key holder fund the key\'s wallet with x402', false)
       .option('--json', 'print machine-readable JSON', false),
     false,
   ).action(async (options: Record<string, unknown>, cmd: Command) => withGateway(cmd, async ({ store, dataDir, ctx, actor }) => {
@@ -133,9 +133,6 @@ export function registerGatewayKeyCommands(gateway: Command): void {
       throw new Error(`Unknown buyer identity "${identityName}". Create it with \`antseed buyer identity create ${identityName}\` or use --new-identity.`)
     }
     const topupEnabled = options['allowTopup'] === true
-    if (topupEnabled && identityName === DEFAULT_BUYER_IDENTITY) {
-      throw new Error('--allow-topup needs a key with its own wallet; add --new-identity, --identity <name> or --workspace <non-default workspace>.')
-    }
     const limits: BudgetLimits = { ...NO_BUDGET_LIMITS, ...parseLimitOptions(options) }
     const days = options['expiresInDays'] as number | undefined
     const owner = typeof options['owner'] === 'string' ? requireMember(store, options['owner']) : null

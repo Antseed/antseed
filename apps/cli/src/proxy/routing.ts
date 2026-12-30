@@ -27,6 +27,8 @@ export type PeerProtocolRoutePlan = {
   provider: string
   selection: TargetProtocolSelection | null
   serviceId: string | null
+  /** The input types announced for exactly this service: another provider's or service's name may differ only by case. */
+  inputs?: string[]
 }
 
 export type CandidatePeerRouteSelection = {
@@ -458,7 +460,7 @@ function selectAdvertisedServiceByProtocol(
       if (!selection) continue
       compatible.push({
         offer,
-        plan: { provider, selection, serviceId: offer.serviceId },
+        plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
       })
     }
   }

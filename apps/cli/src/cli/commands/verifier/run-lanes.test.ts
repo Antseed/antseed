@@ -6,8 +6,10 @@ import { basename, join } from 'node:path'
 import test from 'node:test'
 import { Command } from 'commander'
 import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
+import { DEFAULT_IPFS_GATEWAYS } from '@antseed/model-verifier'
 import type { PeerInfo } from '@antseed/node'
 import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
+import type { PublishedFlagReader } from '../../../verifier/same-check.js'
 import type { RunOptions, VerifierRoundOutcome } from './run.js'
 
 /**
@@ -16,11 +18,11 @@ import type { RunOptions, VerifierRoundOutcome } from './run.js'
  */
 type Fakes = Record<string, (...args: never[]) => unknown>
 const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
-  'cli/payment-utils.js': ['createDepositsClient', 'createVerifierClient', 'loadCryptoContext', 'openChannelStore'],
+  'cli/payment-utils.js': ['createDepositsClient', 'createVerifierClient', 'loadCryptoContext', 'openChannelStore', 'requireCryptoConfig'],
   'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress', 'resolveAuditorSigner'],
   'verifier/auditor-set.js': ['loadAuditorSetEvents'],
   'verifier/pending-confirmations.js': ['confirmationTargetsByModel', 'loadEpochAuditEvents', 'pendingConfirmations'],
-  'verifier/same-check.js': ['attachFirstFlags'],
+  'verifier/same-check.js': ['attachFirstFlags', 'sameCheckFilter'],
   'config/loader.js': ['loadConfig'],
   'config/effective.js': ['resolveEffectiveBuyerConfig'],
   'verifier/audit-epoch.js': ['resolveAuditEpochWindow'],
@@ -146,6 +148,7 @@ interface Scenario {
   assigned: boolean
   /** A KBF audits contract is configured even without confirmations. */
   clientAvailable: boolean
+  testPublication?: { directory: string; gatewayUrl: string }
   /** Seller agents whose service has a recorded DIFF, with the epoch it was recorded in (`serviceStatusByHash`). */
   recordedDiffs: Map<number, bigint>
   /** `approvedAuditor` on the contract; counted in `approvalReads`. */
@@ -193,6 +196,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
   let reservationsMade = 0
   const realNow = Date.now
   fakeHolder.laneFakes = {
+    requireCryptoConfig: () => ({ rpcUrl: 'http://localhost:8545' }),
     createVerifierClient: () => {
       if (scenario.confirmations.length === 0 && !scenario.assigned && !scenario.clientAvailable) throw new Error('no KBF audits contract configured')
       return {
@@ -239,6 +243,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       verifier: {
         evidenceDir, banksDir: join(dir, 'banks'), referencesDir: join(dir, 'references'),
         auditMaxConcurrentModels: scenario.maxConcurrentModels,
+        testPublication: scenario.testPublication,
       },
     }),
     resolveEffectiveBuyerConfig: () => ({ minPeerReputation: 0, maxPricing: { defaults: {} } }),
@@ -350,6 +355,90 @@ const status = async (scenario: Scenario) => {
 const runManifests = async (scenario: Scenario) => (await loadEpochState(scenario.evidenceDir, EPOCH)).manifests
 
 const LANE_TIMEOUT = { timeout: 15_000 }
+
+async function confirmationReaders(scenario: Scenario, flags: string[]): Promise<PublishedFlagReader[]> {
+  const { registerVerifierRunCommand } = await import('./run.js')
+  const { registerVerifierSubmitCommand } = await import('./submit.js')
+  // Exercise the readers the two commands give to confirmation planning and submission validation.
+  const readers: PublishedFlagReader[] = []
+  fakeHolder.laneFakes['attachFirstFlags'] = (_targets: unknown, input: { reader: PublishedFlagReader }) => { readers.push(input.reader) }
+  fakeHolder.laneFakes['sameCheckFilter'] = (input: { reader: PublishedFlagReader }) => {
+    readers.push(input.reader)
+    return async () => []
+  }
+  fakeHolder.laneFakes['loadAuditorSetEvents'] = async () => []
+  fakeHolder.laneFakes['createVerifierClient'] = () => ({
+    provider: { getBlock: async () => null, getNetwork: async () => ({ chainId: 1n }) },
+    contractAddress: AUDITOR, currentEpochWindow: async () => ({ ...scenario.window, epoch: BigInt(EPOCH) }),
+    approvedAuditor: async () => true, requiredReports: async () => ({ DIFF: 2 }),
+    creditLimits: async () => ({ perModel: 0n, perAuditor: 0n }), auditCredits: async () => ({ auditor: 0n }),
+    firstBlockAtOrAfter: async () => 0, queryModelAudits: async () => [],
+  })
+  const globals = ['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json')]
+  const invoke = async (args: string[]) => {
+    const verifier = new Command('verifier').option('--data-dir <path>').option('--config <path>').exitOverride()
+    registerVerifierRunCommand(verifier)
+    registerVerifierSubmitCommand(verifier)
+    await verifier.parseAsync([...globals, ...args, '--skip-version-check', ...flags], { from: 'user' })
+  }
+  await invoke(['run', 'model-a', '--max-rounds', '1'])
+  assert.equal(readers.length, 1)
+  const [manifest] = await runManifests(scenario)
+  assert.ok(manifest)
+  await invoke(['submit', '--dry-run', '--run-id', manifest.runId, '--auditor', AUDITOR])
+  assert.equal(readers.length, 2)
+  return readers
+}
+
+test('run and submit use only --ipfs-gateway and reject altered evidence and rate limits', LANE_TIMEOUT, (t) => withScenario(async (scenario) => {
+  const { firstFlagReader } = await import('../../../verifier/same-check.js')
+  const gateway = 'https://gateway.example.com/ipfs'
+  const requests: string[] = []
+  let limited = false
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requests.push(url)
+    if (limited) return new Response(null, { status: 429 })
+    return Response.json(url.endsWith('/publication.json')
+      ? { kind: 'antseed-verifier-ipfs-publication', evidencePath: 'audit.json' }
+      : { kind: 'antseed-verifier-model-audit-evidence', results: [] })
+  })
+  const report = {
+    auditor: AUDITOR, modelHash: 'model', blockNumber: 10, logIndex: 0, transactionHash: 'tx',
+    agentId: 1n, serviceHash: 'service', verdict: 2 as const, round: 0, reports: 1, required: 2,
+  }
+  const readers = await confirmationReaders(scenario, ['--ipfs-gateway', gateway + '/'])
+  for (const reader of readers) {
+    reader.modelAudits = async () => [{ ...report, epoch: 7n, evidenceUri: 'ipfs://bafytest', evidenceHash: '0x00', resultCount: 1 }]
+    await assert.rejects(firstFlagReader(reader)(report, report.agentId, report.serviceHash), /does not hash to what it submitted/)
+    assert.deepEqual(requests.splice(0), [`${gateway}/bafytest/publication.json`, `${gateway}/bafytest/audit.json`])
+  }
+  limited = true
+  for (const reader of readers) {
+    await assert.rejects(reader.fetchText('bafytest/publication.json'), /HTTP 429/)
+    assert.deepEqual(requests.splice(0), [`${gateway}/bafytest/publication.json`])
+  }
+}))
+
+test('run and submit try the public gateways in order when --ipfs-gateway is omitted', LANE_TIMEOUT, (t) => withScenario(async (scenario) => {
+  const requests: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requests.push(url)
+    return new Response(null, { status: 429 })
+  })
+  for (const reader of await confirmationReaders(scenario, [])) {
+    await assert.rejects(reader.fetchText('bafytest/publication.json'), /HTTP 429/)
+    assert.deepEqual(requests.splice(0), DEFAULT_IPFS_GATEWAYS.map((gateway) => `${gateway}/bafytest/publication.json`))
+  }
+}))
+
+test('run and submit keep test publications on the local gateway despite --ipfs-gateway', LANE_TIMEOUT, (t) => withScenario(async (scenario) => {
+  const gatewayUrl = 'http://127.0.0.1:8099'
+  scenario.testPublication = { directory: scenario.dir, gatewayUrl }
+  t.mock.method(globalThis, 'fetch', async (url: string) => new Response(url))
+  for (const reader of await confirmationReaders(scenario, ['--ipfs-gateway', 'https://gateway.example.com/ipfs'])) {
+    assert.equal(await reader.fetchText('bafytest/publication.json'), `${gatewayUrl}/bafytest/publication.json`)
+  }
+}))
 
 test('one slow build does not delay another model\'s audit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   const otherAudited = deferred()
