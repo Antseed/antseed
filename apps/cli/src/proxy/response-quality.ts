@@ -507,8 +507,10 @@ export class SseStreamTracker {
   private outputAfterLastFrame = false
   /** It had a `[DONE]`, also one before its protocol was known: the OpenAI SDKs read nothing after it. */
   private sawDone = false
-  /** Its `[DONE]` came before anything told its protocol. */
-  private doneFirst = false
+  /** It had a `[DONE]` before anything told its protocol, or before the last frame of a Responses stream. */
+  private doneEarly = false
+  /** Some of the answer came before that, in events that do not tell its protocol. */
+  private answeredBeforeDone = false
   /** A complete event was too large to read, and its name does not say what it was. */
   private unread = false
   /** It had a blank line, a comment or a field that brings no data (`event`, `id`, `retry`, an empty `data`). */
@@ -565,7 +567,7 @@ export class SseStreamTracker {
 
   /** The same while the stream still goes on, from the events that are complete: once true, it stays true. */
   droppedSoFar(): boolean {
-    return this.endedOnce && (this.continued || this.lostAnswer)
+    return (this.endedOnce && (this.continued || this.lostAnswer)) || this.answerAfterEarlyDone
   }
 
   /** Clients cannot read all of the answer. One sent wholly in lines read on their own is for clients that read those. */
@@ -573,12 +575,14 @@ export class SseStreamTracker {
     return this.lostEvent || (this.protocol === null ? this.linesOpen : this.loose.output)
   }
 
-  /** All of a chat answer came after the `[DONE]` at which its client stopped. */
-  private get answerAfterFirstDone(): boolean {
-    if (!this.doneFirst) return false
-    // A stream too large to read, or sent in lines, does not say that it is one.
-    return this.protocol === 'chat'
-      || (this.protocol === null && this.client === 'openai-chat-completions' && (this.content.output || this.loose.output))
+  /** The answer, or its end, came after a `[DONE]` at which its client stopped: an adapter does in a chat stream, the OpenAI SDKs in any. */
+  private get answerAfterEarlyDone(): boolean {
+    if (!this.doneEarly) return false
+    if (this.protocol === 'chat') return true
+    if (this.protocol === 'responses') return this.client === 'openai-responses'
+    // A stream too large to read, or sent in lines, does not say what it is.
+    return this.protocol === null && (this.client === 'openai-chat-completions' || this.client === 'openai-responses')
+      && !this.answeredBeforeDone && (this.content.output || this.loose.output)
   }
 
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
@@ -619,7 +623,7 @@ export class SseStreamTracker {
   }
 
   private streamState(): StreamAnswerState {
-    if (this.lostAnswer || this.outputAfterLastFrame || this.answerAfterFirstDone) return 'unfinished'
+    if (this.lostAnswer || this.outputAfterLastFrame || this.answerAfterEarlyDone) return 'unfinished'
     if (!this.sawEvent && this.protocol === null) return this.sawMetadata && !this.sawOther ? 'unfinished' : 'no_events'
     if (this.protocol === null) return 'answered'
     if (!this.ended && !(this.protocol === 'chat' && this.choices.ended) && !this.unread) return 'unfinished'
@@ -825,7 +829,11 @@ export class SseStreamTracker {
       this.sawDone = true
       // Only a chat stream ends with it.
       if (this.protocol === 'chat') this.noteEnd(true)
-      else if (this.protocol === null) this.doneFirst = true
+      // An event too large to read may have been the last frame.
+      else if (!this.doneEarly && (this.protocol === null || (this.protocol === 'responses' && !this.sawLastFrame && !this.unread))) {
+        this.doneEarly = true
+        this.answeredBeforeDone = this.content.output || this.loose.output
+      }
       return
     }
     if (this.linesStandAlone(pending, name)) {

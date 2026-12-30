@@ -276,15 +276,28 @@ describe('Desktop chat: how a streamed answer ended', () => {
   }
 
   const USAGE = 'data: {"id":"c1","object":"chat.completion.chunk","model":"example-model","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n';
-  for (const [label, first] of [['[DONE]', ''], ['a usage chunk and [DONE]', USAGE]] as const) {
-    it(`openai-chat-completions: ${label} before the answer: one request, and an error`, async () => {
-      const { text, end } = ANSWERS['openai-chat-completions'];
-      const { reply, sellerCalls } = await chat('openai-chat-completions', `${first}data: [DONE]\n\n${text}${end}`);
+  const CREATED = 'data: {"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}\n\n';
+  for (const [client, seller, label, first] of [
+    ...([['openai-chat-completions', 'openai-chat-completions'], ['anthropic-messages', 'openai-chat-completions'],
+      ['openai-responses', 'openai-chat-completions'], ['openai-responses', 'openai-responses']] as const)
+      .flatMap(([client, seller]) => ([['[DONE]', ''], ['a usage chunk and [DONE]', USAGE]] as const).map(([label, first]) => [client, seller, label, first] as const)),
+    ['openai-responses', 'openai-responses', 'its first event and [DONE]', CREATED],
+  ] as const) {
+    it(`${client} from ${seller}: ${label} before the answer: one request, and an error`, async () => {
+      const { text, end } = ANSWERS[seller];
+      const { reply, sellerCalls } = await chat(client, `${first}data: [DONE]\n\n${text}${end}`, undefined, { seller });
       expect(sellerCalls).toBe(1);
       expect(reply.stopReason).toBe('error');
       expect(reply.errorMessage).toContain('The seller did not finish the answer');
     });
   }
+
+  it('openai-responses: a [DONE] after the end is part of a whole answer', async () => {
+    const { text, end } = ANSWERS['openai-responses'];
+    const { reply, sellerCalls } = await chat('openai-responses', `${text}${end}data: [DONE]\n\n`);
+    expect(sellerCalls).toBe(1);
+    expect(reply.stopReason).toBe('stop');
+  });
 
   it('anthropic-messages: an error whose name has a space after it: one request, and an error', async () => {
     const { reply, sellerCalls } = await chat('anthropic-messages', `${ANSWERS['anthropic-messages'].text}event: error \ndata: {"type":"error","error":{"message":"refused"}}\n\n`);

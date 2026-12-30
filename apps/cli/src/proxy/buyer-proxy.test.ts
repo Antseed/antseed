@@ -11189,6 +11189,79 @@ test('a native stream that finished ends normally, also when the connection is l
   }
 })
 
+test('an answer after a [DONE] fails for a client that stops reading there, and only for that one', async (t) => {
+  type Options = Parameters<typeof streamOverHttp>[0]
+  const created = namedEvent('response.created', { response: { id: 'r1', status: 'in_progress', output: [] } })
+  const completed = namedEvent('response.completed', { response: { id: 'r1', status: 'completed', output: [] } })
+  const chat = CHAT_HALF + CHAT_STOP + DONE
+  const messages = MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop')
+  const responses = created + RESPONSES_HALF + completed
+  const toMessages = { path: '/v1/messages' } as const
+  const toResponses = { path: '/v1/responses' } as const
+  const held = { clientHeaders: { 'x-antseed-hold-stream-end': '1' } }
+
+  const failures: Array<[label: string, options: Partial<Options>, first: string, rest: string]> = [
+    ...([['Messages from Chat', toMessages, chat], ['Responses from Chat', toResponses, chat], ['Responses', NATIVE_RESPONSES, responses]] as const)
+      .flatMap(([label, options, answer]): typeof failures => [
+        [`${label}: [DONE] first`, options, DONE, answer],
+        [`${label}: a usage chunk and [DONE] first`, options, CHAT_USAGE + DONE, answer],
+      ]),
+    ['Responses: [DONE] after its first event', NATIVE_RESPONSES, created + DONE, RESPONSES_HALF + completed],
+    ['Responses: [DONE] before its last frame', NATIVE_RESPONSES, created + RESPONSES_HALF + DONE, completed],
+    ['Responses: [DONE] first, then an event too large to read', NATIVE_RESPONSES, DONE, `data: {"type":"response.output_text.delta","delta":"${'x'.repeat(TOO_LARGE)}"}\n\n`],
+  ]
+  for (const [label, options, first, rest] of failures) {
+    for (const hold of [false, true]) {
+      for (const [how, sent] of [
+        ['in one chunk', { frames: first + rest }],
+        ['in two', { frames: first, then: [rest, ''] }],
+        ['connection lost', { frames: first, then: [rest], end: LOST }],
+      ] as Array<[string, Options]>) {
+        await t.test(`${label}, ${how}${hold ? ', held' : ''}`, async () => {
+          const run = await streamOverHttp({ ...options, ...sent, ...(hold ? held : {}) })
+          assert.notEqual(run.ended, 'whole')
+          assert.equal(run.telemetry, 'failed')
+          assert.ok(run.routerResults.length <= 1 && !run.routerResults.includes(true), 'no success for the seller')
+          assert.equal(run.failureReason, 'seller_dropped_mid_answer')
+          if (!hold) return
+          assert.equal(run.ended, 'told')
+          assert.match(run.outcome.body, /The seller did not finish the answer/)
+          assert.equal(run.outcome.body.split(/data: \{(?:"type":"(?:error|response\.failed)"|"error")/).length - 1, 1, 'one error')
+          assert.doesNotMatch(run.outcome.body, /\[DONE\]|message_stop|response\.completed/, 'never both an error and an end')
+        })
+      }
+    }
+  }
+
+  const wholes: Array<[label: string, options: Options, held?: false]> = [
+    ['Responses: [DONE] after its last frame', { ...NATIVE_RESPONSES, frames: responses + DONE }],
+    ['Responses incomplete: [DONE] after its last frame', { ...NATIVE_RESPONSES, frames: responses.replaceAll('completed', 'incomplete') + DONE }],
+    ['Responses: [DONE] after a last frame too large to read', { ...NATIVE_RESPONSES, frames: created + RESPONSES_HALF + `data: {"type":"response.completed","note":"${'x'.repeat(TOO_LARGE)}"}\n\n` + DONE }],
+    ['Chat: [DONE] after an answer too large to read', { frames: chatEvent({ content: 'x'.repeat(TOO_LARGE) }, 'stop') + DONE }],
+    // The hold fails what the SDKs cannot parse.
+    ['Chat: [DONE] after an answer sent in lines', { frames: CHAT_HALF.trimEnd() + '\n' + CHAT_STOP + DONE }, false],
+    ['Messages: [DONE] first', { ...NATIVE_MESSAGES, frames: DONE + messages }],
+    ['Messages: [DONE] in the middle', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + DONE + messagesStop('end_turn') + namedEvent('message_stop') }],
+    ...([['Chat from Responses', '/v1/chat/completions', 'openai-responses', responses], ['Messages from Responses', '/v1/messages', 'openai-responses', responses],
+      ['Chat from Messages', '/v1/chat/completions', 'anthropic-messages', messages]] as const).flatMap(([label, path, seller, answer]): typeof wholes => [
+      [`${label}: [DONE] first`, { path, seller, frames: DONE + answer }],
+      [`${label}: [DONE] after its first event`, { path, seller, frames: answer.replace('\n\n', `\n\n${DONE}`) }],
+    ]),
+  ]
+  for (const [label, options, canHold = true] of wholes) {
+    for (const hold of canHold ? [false, true] : [false]) {
+      await t.test(`${label}, whole${hold ? ', held' : ''}`, async () => {
+        const run = await streamOverHttp({ ...options, ...(hold ? held : {}) })
+        assert.equal(run.ended, 'whole')
+        assert.equal(run.telemetry, 'success')
+        assert.ok(!run.routerResults.includes(false), 'no failure for the seller')
+        assert.match(run.outcome.body, /half|x{100}/)
+        if (!label.includes(' from ')) assert.equal(run.outcome.body, options.frames)
+      })
+    }
+  }
+})
+
 test('a reply with no bytes ends normally where it is no completion stream', async (t) => {
   for (const [label, options] of [
     ['another content type', { sellerHeaders: { 'content-type': 'application/json' } }],
