@@ -45,15 +45,17 @@ async function serveAndCountLargeDecodes(
     freeTier?: SellerFreeTierLimiter;
     limiter?: SellerBuyerLimiter;
     price?: { inputUsdPerMillion: number; outputUsdPerMillion: number };
-    /** The buyer has an open channel it has paid nothing on yet. */
-    unpaidChannel?: boolean;
+    /** The buyer has an open channel, on which it has paid nothing yet or for one answer. */
+    channel?: 'unpaid' | 'paid';
     contentType?: string;
   } = {},
 ): Promise<{ statusCode: number; largeDecodes: number }> {
+  const channel = paymentManager(true).manager;
+  if (options.channel === 'paid') channel.recordSpend('', 1n);
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
     providers: [provider(options.price)],
-    sellerPaymentManager: (options.unpaidChannel ? paymentManager(true).manager : {
+    sellerPaymentManager: (options.channel ? channel : {
       hasSession: () => false,
       getChannelByPeer: () => null,
       getPaymentRequirements: () => ({ minBudgetPerRequest: '0', suggestedAmount: '0' }),
@@ -137,23 +139,48 @@ describe('how often a seller reads and counts a request', () => {
     expect(counts()).toBe(0);
   });
 
+  const limits = () => new SellerBuyerLimiter({ maxTokensPerBuyer: 10_000_000, windowMinutes: 60 }, () => null);
+  const withOutputLimit = (max_tokens: number | string) => encoder.encode(JSON.stringify({
+    model: 'test-model', max_tokens, messages: [{ role: 'user', content: 'seed '.repeat(400_000) }],
+  }));
+
+  it.each<[string, Parameters<typeof serveAndCountLargeDecodes>[1]]>([
+    ['without a payment session', {}],
+    ['on an unpaid channel', { channel: 'unpaid' }],
+    ['on a paid channel', { channel: 'paid' }],
+    ['under buyer limits without a payment session', { limiter: limits() }],
+  ])('answers 503 to an output limit too large to price %s, and does not count it', async (_state, options) => {
+    for (const limit of [1e308, '1e308']) {
+      const { statusCode, largeDecodes } = await serveAndCountLargeDecodes(withOutputLimit(limit), { price: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }, ...options });
+      expect(statusCode).toBe(503);
+      expect(largeDecodes).toBeLessThanOrEqual(2);
+    }
+    expect(counts()).toBe(0);
+  });
+
+  it('does not count a paid request without a payment session for a large output limit it can price', async () => {
+    expect((await serveAndCountLargeDecodes(withOutputLimit(1e17), { price: PAID })).statusCode).toBe(402);
+    expect(counts()).toBe(0);
+  });
+
   it('counts a request once for the buyer limits and its hold on an unpaid channel', async () => {
     const body = encoder.encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'seed '.repeat(400_000) }] }));
     const limiter = new SellerBuyerLimiter({ maxTokensPerBuyer: 10_000_000, windowMinutes: 60 }, () => null);
-    const { statusCode, largeDecodes } = await serveAndCountLargeDecodes(body, { price: PAID, limiter, unpaidChannel: true });
+    const { statusCode, largeDecodes } = await serveAndCountLargeDecodes(body, { price: PAID, limiter, channel: 'unpaid' });
     expect(statusCode).toBe(200);
     // The two JSON parses, and the count.
     expect(largeDecodes).toBeLessThanOrEqual(3);
     expect(counts()).toBe(1);
   });
 
-  it('counts a multipart form once for the buyer limits and its hold on an unpaid channel', async () => {
+  it('counts a multipart form once for the buyer limits, a free allowance and its hold on an unpaid channel', async () => {
     const part = (name: string, value: string) => `--b0undary\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
     const file = `--b0undary\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\n${'seed '.repeat(400_000)}\r\n`;
     const body = encoder.encode(`${part('model', 'test-model')}${file}--b0undary--\r\n`);
     const limiter = new SellerBuyerLimiter({ maxTokensPerBuyer: 10_000_000, windowMinutes: 60 }, () => null);
+    const freeTier = new SellerFreeTierLimiter({ services: { 'test-model': { maxRequestsPerAddress: 10, newBuyerMaxInputTokens: 50_000 } } });
     const { statusCode, largeDecodes } = await serveAndCountLargeDecodes(body, {
-      price: PAID, limiter, unpaidChannel: true, contentType: 'multipart/form-data; boundary=b0undary',
+      price: PAID, limiter, freeTier, channel: 'unpaid', contentType: 'multipart/form-data; boundary=b0undary',
     });
     expect(statusCode).toBe(200);
     // The form's fields are read once, and its size is counted once.

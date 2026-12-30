@@ -680,15 +680,17 @@ export class SellerRequestHandler {
         return costEstimate;
       };
       try {
-        // Only a unit price can fail to match the request.
+        // A unit price can fail to match the request, and a token price only an output limit too large
+        // to price, which is checked without counting the prompt.
         if (unitBillingModel) requestCostEstimate();
+        else if (requestBilling && !isVideoRetrieve) computeCostUsdc(0, this._requestedMaxOutputTokens(request) ?? 0, requestPricing);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         debugWarn(`[SellerHandler] Rejecting unbillable request: ${message}`);
         this._sendJsonError(mux, request.requestId, 503, 'billing_tier_unmatched', `Seller billing configuration cannot price this request: ${message}`);
         return;
       }
-      // The prompt size counted from the body, estimated at most once for the buyer limits and the channel hold.
+      // The prompt size, counted from the body at most once for the buyer limits, the free tier and the channel hold.
       let promptTokens: number | undefined;
       const estimatedPromptTokens = (): number => (promptTokens ??= this._estimatedPromptTokens(request));
       // Held against an unpaid channel's reserve while the request runs, computed only when a
@@ -736,7 +738,7 @@ export class SellerRequestHandler {
       if (!isFreeService && !videoRoute && !colonyPoolRoute && freeTierLimiter?.appliesTo(freeTierService, { paid: true })) {
         try {
           const outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
-            buyerPeerId, service: freeTierService, delegationsHeader, request, remoteAddress: conn.remoteAddress, paid: true,
+            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, inputTokens: estimatedPromptTokens, remoteAddress: conn.remoteAddress, paid: true,
           });
           if (outcome.kind === 'refused') {
             // A request screening refuses is paid as usual and leaves the allowance untouched.
@@ -759,7 +761,7 @@ export class SellerRequestHandler {
         let outcome: FreeTierOutcome;
         try {
           outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
-            buyerPeerId, service: freeTierService, delegationsHeader, request, remoteAddress: conn.remoteAddress, paid: false,
+            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, inputTokens: estimatedPromptTokens, remoteAddress: conn.remoteAddress, paid: false,
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -2003,7 +2005,8 @@ export class SellerRequestHandler {
       buyerPeerId: string;
       service: string;
       delegationsHeader: string | undefined;
-      request: SerializedHttpRequest;
+      body: Uint8Array;
+      inputTokens: () => number;
       remoteAddress: string | null | undefined;
       paid: boolean;
     },
@@ -2017,8 +2020,8 @@ export class SellerRequestHandler {
       service,
       standing,
       paid: input.paid,
-      inputTokens: () => this._estimatedPromptTokens(input.request),
-      body: () => tryParseJsonObject(input.request.body),
+      inputTokens: input.inputTokens,
+      body: () => tryParseJsonObject(input.body),
     });
     const ip = input.remoteAddress ?? 'unknown';
     if (screen.refusal) {
