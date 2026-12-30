@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
+import { gunzipSync } from 'node:zlib'
 import type { JWTPayload, JWTVerifyGetKey } from 'jose'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
 import { isTcbAcceptable } from './tcb-policy.js'
-import { RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, parseJson, type SellerUpstream } from './seller-config-rules.js'
+import { BODY_INJECT_ENV, RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, parseJson, type CheckedSellerConfig } from './seller-config-rules.js'
 
 /**
  * Google Confidential Space runs one container on a TDX VM under a Google-built OS with no
@@ -13,7 +14,8 @@ import { RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvNa
  *
  * A conforming workload runs an approved Antseed TEE seller image on a production (non-debug)
  * Confidential Space image on Intel TDX. Its only overrides are the settings isLiteralEnvName allows,
- * the seller config (ANTSEED_SELLER_CONFIG_JSON, checked by the seller config rules), where
+ * the seller config (ANTSEED_SELLER_CONFIG_JSON, or gzipped and base64 encoded in
+ * ANTSEED_SELLER_CONFIG_JSON_GZ, checked by the seller config rules), where
  * its secrets come from (ANTSEED_GCP_SECRETS) and where it keeps its state across restarts
  * (ANTSEED_GCP_STATE). Secrets themselves are fetched from Secret Manager inside the attested
  * container, since the token would show any env value to every buyer. The state the image keeps
@@ -27,6 +29,13 @@ export const CS_AUDIENCE = 'antseed-verifier'
 export const CS_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/metadata/jwk/signer@confidentialspace-sign.iam.gserviceaccount.com'
 /** The seller config, as JSON, in an env override (the image writes it to its config file). */
 export const CS_SELLER_CONFIG_ENV = 'ANTSEED_SELLER_CONFIG_JSON'
+/**
+ * The same config gzipped and base64 encoded, for a config past the 128 KiB a single env variable
+ * may hold. Set this one or CS_SELLER_CONFIG_ENV, never both.
+ */
+export const CS_SELLER_CONFIG_GZ_ENV = 'ANTSEED_SELLER_CONFIG_JSON_GZ'
+/** The most a gzipped seller config may expand to, so a small override can't make a buyer inflate a huge one. */
+export const MAX_SELLER_CONFIG_BYTES = 4 * 1024 * 1024
 /** `{ "audience": <workload identity provider>, "secrets": { NAME: <Secret Manager version> } }` */
 export const CS_SECRETS_ENV = 'ANTSEED_GCP_SECRETS'
 /** `gs://<bucket>/<prefix>`: where in Cloud Storage the seller keeps its encrypted state snapshots. */
@@ -51,6 +60,32 @@ export const defaultVerifyConfidentialSpaceToken: VerifyConfidentialSpaceTokenFn
   return (await jose.jwtVerify(token, googleKeys, { issuer: CS_ISSUER, audience: CS_AUDIENCE })).payload
 }
 
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+
+/**
+ * The seller config text from env overrides: CS_SELLER_CONFIG_ENV as is, or CS_SELLER_CONFIG_GZ_ENV
+ * decoded and gunzipped (to at most MAX_SELLER_CONFIG_BYTES). Throws a RuleError when neither or
+ * both are set, or the gzipped one doesn't decode. The image's launcher reads its config with this too.
+ */
+export function sellerConfigText(env: Record<string, unknown>): string {
+  const plain = env[CS_SELLER_CONFIG_ENV]
+  const gz = env[CS_SELLER_CONFIG_GZ_ENV]
+  check(plain === undefined || gz === undefined, `set the seller config in ${CS_SELLER_CONFIG_ENV} or ${CS_SELLER_CONFIG_GZ_ENV}, not both`)
+  if (gz === undefined) {
+    check(typeof plain === 'string' && plain !== '', `the seller config must be set in ${CS_SELLER_CONFIG_ENV} or ${CS_SELLER_CONFIG_GZ_ENV}`)
+    return plain
+  }
+  check(typeof gz === 'string' && gz !== '' && BASE64.test(gz), `${CS_SELLER_CONFIG_GZ_ENV} must be base64`)
+  let bytes: Buffer
+  try {
+    bytes = gunzipSync(Buffer.from(gz, 'base64'), { maxOutputLength: MAX_SELLER_CONFIG_BYTES })
+  } catch (err) {
+    const tooBig = (err as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE'
+    throw new RuleError(tooBig ? `${CS_SELLER_CONFIG_GZ_ENV} expands past ${MAX_SELLER_CONFIG_BYTES} bytes` : `${CS_SELLER_CONFIG_GZ_ENV} is not gzipped JSON`)
+  }
+  return bytes.toString('utf8')
+}
+
 const SECRET_VERSION = /^projects\/[^/]+\/secrets\/[^/]+\/versions\/[^/]+$/
 
 /** The nonce a seller requests: SHA-256 (hex) of its antseed-rd-v1 report data for this round. */
@@ -58,9 +93,8 @@ export function confidentialSpaceNonce(reportData: Uint8Array): string {
   return createHash('sha256').update(reportData).digest('hex')
 }
 
-export interface CheckedConfidentialSpace {
+export interface CheckedConfidentialSpace extends CheckedSellerConfig {
   image: ApprovedSellerImage
-  upstreams: SellerUpstream[]
 }
 
 /** Check a verified token's claims for this round's nonce. Returns the image and upstreams, or why it fails. */
@@ -91,15 +125,16 @@ export function checkConfidentialSpaceClaims(
 
     const env = container['env_override'] ?? {}
     check(isObj(env), 'container env_override must be a map')
+    let bodyInject: string | undefined
     for (const [key, value] of Object.entries(env)) {
       check(typeof value === 'string', `environment ${key} must be a string`)
-      check(isLiteralEnvName(key) || key === CS_SELLER_CONFIG_ENV || key === CS_SECRETS_ENV || key === CS_STATE_ENV, `environment ${key} is not allowed`)
+      check(isLiteralEnvName(key) || key === CS_SELLER_CONFIG_ENV || key === CS_SELLER_CONFIG_GZ_ENV || key === CS_SECRETS_ENV || key === CS_STATE_ENV, `environment ${key} is not allowed`)
+      if (key === BODY_INJECT_ENV && value.length > 0) bodyInject = value
     }
     const state = env[CS_STATE_ENV]
     check(state === undefined || parseStateLocation(state as string), `${CS_STATE_ENV} must be a gs://<bucket>/<prefix> URL`)
-    const config = env[CS_SELLER_CONFIG_ENV]
-    check(typeof config === 'string', `the seller config must be set in ${CS_SELLER_CONFIG_ENV}`)
-    const { upstreams, apiKeyEnvs } = checkSellerConfig(parseJson(config, 'seller config'))
+    const configJson = sellerConfigText(env)
+    const { upstreams, apiKeyEnvs } = checkSellerConfig(parseJson(configJson, 'seller config'))
 
     const secrets = env[CS_SECRETS_ENV] === undefined ? { secrets: {} } : parseJson(env[CS_SECRETS_ENV] as string, CS_SECRETS_ENV)
     check(isObj(secrets) && isObj(secrets['secrets']), `${CS_SECRETS_ENV} must name its secrets`)
@@ -107,7 +142,12 @@ export function checkConfidentialSpaceClaims(
       check(typeof version === 'string' && SECRET_VERSION.test(version), `${CS_SECRETS_ENV} ${name} must be a Secret Manager version`)
     }
     checkHiddenSecrets(Object.keys(secrets['secrets']), apiKeyEnvs)
-    return { image, upstreams }
+    return {
+      image,
+      upstreams,
+      configJson,
+      ...(bodyInject !== undefined ? { bodyInject } : {}),
+    }
   } catch (err) {
     if (err instanceof RuleError) return { error: err.message }
     throw err

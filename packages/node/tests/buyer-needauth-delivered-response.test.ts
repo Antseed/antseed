@@ -90,6 +90,10 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
   }
 
   const signed = (): bigint => manager.getCumulativeAmount(sellerPeerId);
+  /** The request and token totals the buyer signs with its amount. */
+  const signedUsage = () => (manager as unknown as {
+    _metadata: Map<string, { cumulativeRequestCount: bigint; cumulativeInputTokens: bigint }>;
+  })._metadata.get(sellerPeerId)!;
 
   // ── What the request handler tells the payment manager ──────────────────
   /** The request handler sends a paid request. */
@@ -124,6 +128,8 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     requestId, lastRequestCost: cost.toString(), inputTokens: cost.toString(), outputTokens: '0',
     requiredCumulativeAmount: required.toString(),
   });
+  /** The seller's post-response frame for a response it bills nothing for. */
+  const zeroBilled = (requestId: string): Partial<NeedAuthPayload> => claim(requestId, 0n, 0n);
   /** The seller's catch-up prompt: no cost, just "sign up to `required`". */
   const prompt = (required: bigint): Partial<NeedAuthPayload> => ({ requiredCumulativeAmount: required.toString() });
   /** The buyer's own signing before a cooperative close, for the last response it received. */
@@ -184,7 +190,10 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     expect(signed(), 'the remainder of r2 was paid twice').toBe(1_200_000n);
   });
 
-  it('gap 3: a cost counted while a top-up was pending is signed by the buyer at close, without a seller prompt', async () => {
+  it.each([
+    { when: 'without a seller prompt', zeroFrameFirst: false },
+    { when: 'though a zero-cost frame came before its claim', zeroFrameFirst: true },
+  ])('gap 3: a cost counted while a top-up was pending is signed by the buyer at close, $when', async ({ zeroFrameFirst }) => {
     const topUp = holdNextTopUp();
     // r1 uses the whole reserve; the buyer signs it and starts a top-up.
     send('r1');
@@ -194,6 +203,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     // r2's cost arrives before the top-up is signed: nothing more fits under the ceiling.
     send('r2');
     deliver('r2', 300_000n);
+    if (zeroFrameFirst) await sellerSends(zeroBilled('r2'));
     const second = sellerSends(claim('r2', 300_000n, 1_300_000n));
     await vi.waitFor(() => expect(topUp.asked).toHaveBeenCalledTimes(2));
     expect(signed()).toBe(RESERVE);
@@ -204,9 +214,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     await signAtClose('r2', 300_000n);
     expect(signed(), 'the close would be refused as pending').toBe(1_300_000n);
     // r2 is in the usage the close signs, though its cost was counted before.
-    const meta = (manager as unknown as { _metadata: Map<string, { cumulativeRequestCount: bigint; cumulativeInputTokens: bigint }> })._metadata.get(sellerPeerId)!;
-    expect(meta.cumulativeRequestCount, 'r2 is missing from the signed usage').toBe(2n);
-    expect(meta.cumulativeInputTokens).toBe(RESERVE + 300_000n);
+    expect(signedUsage(), 'r2 is missing from the signed usage').toMatchObject({ cumulativeRequestCount: 2n, cumulativeInputTokens: RESERVE + 300_000n });
   });
 
   it('gap 4: a long-running request stays chargeable however many other requests the buyer sends meanwhile', async () => {
@@ -346,7 +354,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     const body = Buffer.from('data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\nevent: error\ndata: upstream failed\n\n');
     for (const [failed, retry, kept] of [['own-1', 'own-2', true], ['shared', 'shared', false]] as const) {
       send(failed);
-      negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: failed, statusCode: 200, headers: {}, body }, 'm', failed, Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'), body);
+      negotiator.estimateCostFromResponse({ peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: failed, statusCode: 200, headers: {}, body }, 'm', failed, Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'));
       manager.endPaidRequest(sellerPeerId, failed, true);
       expect(recorded).not.toHaveBeenCalled();
       manager.trackRequestBilling(retry, { context: { sellerPeerId: next, provider: 'p', service: 'm', serviceApiProtocol: 'openai-chat-completions' } });
@@ -363,23 +371,23 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     const text = 'data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n\n';
     const failed = 'event: error\ndata: upstream failed\n\n';
     const usage = 'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":0}}\n\n';
-    // The body the buyer resolves (a live stream's first frame comes apart), and all the seller sent; null when sealed to a worker.
-    const cases: Array<[string, number, string, string | null, boolean]> = [
-      ['an error status', 500, 'upstream failed', 'upstream failed', false],
-      ['a stream that failed before any content', 200, opening + failed, opening + failed, false],
-      ['a stream that failed after content', 200, text + failed, text + failed, false],
-      ['an error in the first frame', 200, opening, failed + opening, false],
-      ['a stream that failed after it reported usage', 200, opening + usage + failed, opening + usage + failed, true],
-      ['usage in the first frame', 200, failed, usage + failed, true],
-      ['a stream that ended without an answer', 200, opening, opening, true],
-      ['an error in a body that is no stream', 200, '{"error":{"message":"x"}}', '{"error":{"message":"x"}}', true],
-      ['a worker\'s sealed stream, judged by its own usage', 200, opening + failed, null, true],
+    // All the seller sent, and whether a colony-pool worker sealed it.
+    const cases: Array<[string, number, string, boolean, boolean]> = [
+      ['an error status', 500, 'upstream failed', false, false],
+      ['a stream that failed before any content', 200, opening + failed, false, false],
+      ['a stream that failed after content', 200, text + failed, false, false],
+      ['an error in the first frame', 200, failed + opening, false, false],
+      ['a stream that failed after it reported usage', 200, opening + usage + failed, false, true],
+      ['usage in the first frame', 200, usage + failed, false, true],
+      ['a stream that ended without an answer', 200, opening, false, true],
+      ['an error in a body that is no stream', 200, '{"error":{"message":"x"}}', false, true],
+      ['a worker\'s sealed stream, judged by its own usage', 200, opening + failed, true, true],
     ];
-    for (const [name, statusCode, body, sent, signs] of cases) {
+    for (const [name, statusCode, body, sealed, signs] of cases) {
       send(name);
       negotiator.estimateCostFromResponse(
         { peerId: toPeerId(sellerPeerId), providers: [] }, { requestId: name, statusCode, headers: {}, body: Buffer.from(body) }, 'm', name,
-        Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'), sent === null ? undefined : Buffer.from(sent),
+        Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'), undefined, undefined, sealed,
       );
       manager.endPaidRequest(sellerPeerId, name, true, true);
       await sellerSends(claim(name, 100_000n, 100_000n));
@@ -400,8 +408,8 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     const deliverLive = (requestId: string, firstFrame: string): void => {
       send(requestId);
       negotiator.estimateCostFromResponse(
-        { peerId: toPeerId(sellerPeerId), providers: [] }, { requestId, statusCode: 200, headers: {}, body: Buffer.from(text) }, 'm', requestId,
-        Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'), Buffer.from(firstFrame + text),
+        { peerId: toPeerId(sellerPeerId), providers: [] }, { requestId, statusCode: 200, headers: {}, body: Buffer.from(firstFrame + text) }, 'm', requestId,
+        Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'),
       );
       manager.endPaidRequest(sellerPeerId, requestId, true, true);
     };
@@ -429,8 +437,8 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     ] as const) {
       send(requestId);
       negotiator.estimateCostFromResponse(
-        { peerId: toPeerId(sellerPeerId), providers: [] }, { requestId, statusCode: 200, headers: {}, body: Buffer.from(chunks) }, 'm', requestId,
-        Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'), Buffer.from(usage + chunks),
+        { peerId: toPeerId(sellerPeerId), providers: [] }, { requestId, statusCode: 200, headers: {}, body: Buffer.from(usage + chunks) }, 'm', requestId,
+        Buffer.from('{"messages":[{"role":"user","content":"hi"}]}'),
       );
       manager.endPaidRequest(sellerPeerId, requestId, true, true);
       // A seller whose provider threw reports no cost for the failed stream.
@@ -477,10 +485,9 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
   });
 
   it('owes nothing for a response both sides price at zero, and a zero-cost frame does not use up a priced response', async () => {
-    const zero = (requestId: string): Partial<NeedAuthPayload> => ({ ...claim(requestId, 0n, 0n), lastRequestCost: '0', inputTokens: '0' });
     send('free-answer');
     deliver('free-answer', 0n);
-    await sellerSends(zero('free-answer'));
+    await sellerSends(zeroBilled('free-answer'));
     await sellerSends(claim('free-answer', 100_000n, 100_000n));
     expect(manager.getVerifiedCost(sellerPeerId), 'verified a cost for a free answer').toBe(0n);
     expect(signed()).toBe(0n);
@@ -489,10 +496,41 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     // attempt's frame, after a retry kept the ID) leaves that response chargeable.
     send('priced');
     deliver('priced', 100_000n);
-    await sellerSends(zero('priced'));
+    await sellerSends(zeroBilled('priced'));
     await sellerSends(claim('priced', 100_000n, 100_000n));
     expect(signed()).toBe(100_000n);
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+  });
+
+  it('does not pay a response the seller billed at zero on its own signing: not at close, not on a 402 retry', async () => {
+    send('failed-late');
+    deliver('failed-late', 100_000n);
+    await sellerSends(zeroBilled('failed-late'));
+    await signAtClose('failed-late', 100_000n);
+    expect(signed(), 'paid at close').toBe(0n);
+
+    // An over-claim uses up the window: verified 14k, signed 14k + the window.
+    send('served');
+    deliver('served', 10_000n);
+    await sellerSends(claim('served', 900_000n, 900_000n));
+    expect(signed()).toBe(14_000n + WINDOW);
+    // The 402 names more than was served: only priced responses the seller bills reopen the window.
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 14_000n + WINDOW + 50_000n);
+    expect(signed(), 'paid on a 402 retry').toBe(14_000n + WINDOW);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(14_000n);
+  });
+
+  it('pays a retry in full after its first attempt was billed at zero, and signs its usage at close', async () => {
+    send('r1');
+    deliver('r1', 100_000n);
+    await sellerSends(zeroBilled('r1'));
+    // The retry keeps the request ID and is delivered; its cost frame never arrives.
+    send('r1');
+    deliver('r1', 100_000n);
+    await signAtClose('r1', 100_000n);
+    expect(signed()).toBe(100_000n);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+    expect(signedUsage()).toMatchObject({ cumulativeRequestCount: 1n, cumulativeInputTokens: 100_000n });
   });
 
   it('a 402 retry that reopens the window takes the responses before it as paid, at close too', async () => {
@@ -574,5 +612,25 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     ]);
     expect(signed()).toBe(100_000n);
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+  });
+
+  it('signs no more tokens for a response both sides put no cost on than the buyer counted for it', async () => {
+    send('empty');
+    manager.recordDeliveredResponse(sellerPeerId, 'empty', {
+      costUsdc: 0n,
+      sentPricing: PRICING,
+      usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n },
+    });
+    manager.endPaidRequest(sellerPeerId, 'empty');
+    // The session holds a price of nothing for it: at that price any count would cost nothing.
+    (manager as unknown as { _sessionPricing: Map<string, unknown> })._sessionPricing.set(sellerPeerId, {
+      defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: {},
+    });
+    await sellerSends({
+      requestId: 'empty', lastRequestCost: '0', inputTokens: '100000000', outputTokens: '50000000',
+      requiredCumulativeAmount: '1000',
+    });
+    expect(signed()).toBe(1_000n);
+    expect(signedUsage().cumulativeInputTokens).toBe(0n);
   });
 });

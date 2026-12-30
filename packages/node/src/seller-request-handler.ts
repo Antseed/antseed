@@ -52,6 +52,7 @@ import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   DEFAULT_FIRST_SIGN_CAP,
+  CHANNEL_RESERVE_IN_FLIGHT_CODE,
   DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS,
   computeOneOffChannelPlan,
   PAYMENT_CODE_CHANNEL_EXHAUSTED,
@@ -77,17 +78,20 @@ import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestS
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
-import { announcedProviderId } from './discovery/provider-id.js';
-import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
+import { announcedProviderId, serviceProtocolsOf } from './discovery/provider-id.js';
+import { isNativeVideoProtocol, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
+  isResponsesCompactPath,
   selectTargetProtocolForRequest,
+  serviceApiEndpointProtocol,
 } from '@antseed/api-adapter';
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
+import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { FreeRouteLimiter } from './free-route-limiter.js';
@@ -197,8 +201,46 @@ function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
  * Set a header the seller controls. Header names are case-insensitive, so any
  * buyer-sent copy (in any letter case) is removed first and only ours remains.
  */
+/** A held answer goes out in chunks of this size once it is larger than one. */
+const HELD_ANSWER_CHUNK_BYTES = 64 * 1024;
+
+/** The refusals `_executeRequest` returns in place of a held answer that grew past its bound. */
+const HELD_ANSWER_TOO_LARGE = new WeakSet<SerializedHttpResponse>();
+
+/**
+ * Sends a whole answer as a stream: a start with no body, its body in chunks the connection takes
+ * as it drains, and an end. False when the connection had closed.
+ */
+async function sendInChunks(mux: ProxyMux, response: SerializedHttpResponse): Promise<boolean> {
+  const { requestId, body } = response;
+  if (!mux.sendProxyResponse({ ...response, headers: { ...response.headers, [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' }, body: new Uint8Array(0) })) return false;
+  for (let offset = 0; offset < body.length; offset += HELD_ANSWER_CHUNK_BYTES) {
+    if (!mux.sendProxyChunk({ requestId, data: body.subarray(offset, offset + HELD_ANSWER_CHUNK_BYTES), done: false })) return false;
+    await mux.whenWritable();
+  }
+  return mux.sendProxyChunk({ requestId, data: new Uint8Array(0), done: true });
+}
+
+/** The operator notices about an upstream that sends no usage figure (see `_reportUsageWarning`). */
+type UsageWarningEvent = 'provider:usage-missing' | 'provider:compaction-withheld';
+
 /** What a buyer is told when the provider throws; the exception itself stays in the seller's log. */
 const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
+
+function jsonErrorResponse(
+  requestId: string,
+  statusCode: number,
+  code: string,
+  message: string,
+  extraHeaders: Record<string, string> = {},
+): SerializedHttpResponse {
+  return {
+    requestId,
+    statusCode,
+    headers: { 'content-type': 'application/json', ...extraHeaders },
+    body: new TextEncoder().encode(JSON.stringify({ error: { code, message } })),
+  };
+}
 
 /**
  * The service a request is priced and billed as, or why it names none: as read from the body, with
@@ -262,6 +304,30 @@ export interface SellerRequestHandlerDeps {
   emit: (event: string, ...args: unknown[]) => boolean;
 }
 
+/**
+ * The token counts a buyer signs for an answer, which the payment manager
+ * checks its SpendingAuths against; undefined when they cannot be known. As the buyer counts them, each output
+ * image adds OUTPUT_IMAGE_TOKEN_EQUIVALENT output tokens, and an image answer
+ * with no input count counts its prompt's estimated tokens.
+ */
+function signableUsage(
+  usage: { inputTokens: number; outputTokens: number },
+  report: UnitBillingUsageReportV1 | null,
+  facts: BillingRequestFacts | undefined,
+): { inputTokens: number; outputTokens: number } | undefined {
+  const images = Math.max(0, Math.floor(Number(report?.units.output_images ?? 0)));
+  // A unit-billed answer with no tokens of its own (speech, a completed
+  // request): a buyer without its billing context counts it by byte estimate,
+  // so it leaves the channel's counts unmetered rather than metered at zero.
+  if (report && images === 0 && usage.inputTokens === 0 && usage.outputTokens === 0) return undefined;
+  if (images === 0) return { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
+  const promptTokens = facts?.kind === 'image' ? facts.image.promptTokens ?? 0 : 0;
+  return {
+    inputTokens: usage.inputTokens > 0 ? usage.inputTokens : promptTokens,
+    outputTokens: usage.outputTokens + images * Number(OUTPUT_IMAGE_TOKEN_EQUIVALENT),
+  };
+}
+
 interface SellerBillingContext {
   context: UnitBillingContext;
   requestUsage: UnitBillingUsage;
@@ -289,6 +355,8 @@ interface BuyerUsageHold {
   reservation: BuyerUsageReservation | null;
   estimate: number;
   tokens: number;
+  /** Releases the request's estimated cost held against its channel's reserve; safe to call more than once. */
+  releaseChannelEstimate: (() => void) | null;
 }
 
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
@@ -313,10 +381,21 @@ export class SellerRequestHandler {
   private readonly _requestedServices = new WeakMap<SerializedHttpRequest, RequestedService>();
   /** Per channel: the highest spend a catch-up NeedAuth was already sent for, so parked requests ask once. */
   private readonly _catchUpPrompted = new Map<string, bigint>();
+  /**
+   * Per channel: the estimated cost of the paid requests admitted on it, before the buyer's first
+   * SpendingAuth, whose spend is not recorded yet. Admission checks it with the recorded spend against
+   * the reserve, so a buyer that signs nothing cannot start far more work at once than the reserve covers.
+   */
+  private readonly _inFlightEstimates = new Map<string, bigint>();
+  /** Per channel: requests waiting for one of its in-flight estimates to be released. */
+  private readonly _inFlightReleaseWaiters = new Map<string, Set<() => void>>();
   private readonly _attestLimiter = new FreeRouteLimiter({ maxPerPeer: ATTEST_RATE_MAX_PER_WINDOW });
   private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
-  private readonly _usageMissingReported = new Set<string>();
+  private readonly _reportedUsageWarnings: Record<UsageWarningEvent, Set<string>> = {
+    'provider:usage-missing': new Set(),
+    'provider:compaction-withheld': new Set(),
+  };
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
@@ -566,6 +645,13 @@ export class SellerRequestHandler {
         this._sendJsonError(mux, request.requestId, 400, 'invalid_billing_request', error instanceof Error ? error.message : String(error));
         return;
       }
+      // The provider forwards to its upstream with the seller's credentials: only the endpoints of
+      // the protocols the service is billed as reach it, never the rest of the upstream account's API.
+      if (requestBilling && !this._isServiceEndpoint(provider, requestBilling.context.service, request)) {
+        debugWarn(`[SellerHandler] Rejecting ${request.method} on a path that is not an endpoint of "${requestBilling.context.service}"`);
+        this._sendJsonError(mux, request.requestId, 404, 'endpoint_not_served', `Service "${requestBilling.context.service}" is not served on this endpoint.`);
+        return;
+      }
       const speechFacts = requestBilling?.requestFacts.kind === 'speech' ? requestBilling.requestFacts.speech : null;
       if (requestBilling && speechFacts) {
         // A buyer that asked for a voice gets that voice or an error, never another voice.
@@ -595,11 +681,30 @@ export class SellerRequestHandler {
         return;
       }
       const estimatedRequestCost = requestCostEstimate?.cost ?? 0n;
+      // The prompt size counted from the body, estimated at most once for the buyer limits and the channel hold.
+      let promptTokens: number | undefined;
+      const estimatedPromptTokens = (): number => (promptTokens ??= this._estimatedPromptTokens(request));
+      // Held against an unpaid channel's reserve while the request runs, computed only when a
+      // channel admission check needs it. One that names no output limit, or whose body names
+      // none the seller can read (a multipart form), is held at the default output reservation,
+      // as the buyer limits hold it, with its input counted by size.
+      let inFlightHoldCost: bigint | undefined;
+      const getInFlightHoldCost = (): bigint => {
+        if (inFlightHoldCost !== undefined) return inFlightHoldCost;
+        // The estimate already counts the output it names.
+        if (isZeroTokenPricing(requestPricing) || requestCostEstimate?.maxOutputTokens) {
+          inFlightHoldCost = estimatedRequestCost;
+          return inFlightHoldCost;
+        }
+        const unpricedInputTokens = requestCostEstimate?.inputTokens ? 0 : estimatedPromptTokens();
+        inFlightHoldCost = estimatedRequestCost + computeCostUsdc(unpricedInputTokens, DEFAULT_OUTPUT_RESERVATION_TOKENS, requestPricing);
+        return inFlightHoldCost;
+      };
       const requestedService = this._extractRequestedService(request);
       // Buyer limits: a request is admitted, with its estimated size held against them until it ends, before any payment step.
       // They count tokens, so requests billed by other units (video, speech, images) are outside them.
       if (this._deps.sellerBuyerLimiter && !videoRoute && !unitBillingModel) {
-        const estimatedUsage = this._estimateUsageTokens(request, requestCostEstimate);
+        const estimatedUsage = this._estimateUsageTokens(request, requestCostEstimate, estimatedPromptTokens);
         const admission = this._deps.sellerBuyerLimiter.admit(buyerPeerId, provider.name, estimatedUsage, requestedService ?? undefined);
         if (!admission.admitted) {
           this._sendBuyerUsageLimited(mux, request.requestId, buyerPeerId, provider.name, admission.retryAfterSeconds);
@@ -832,6 +937,18 @@ export class SellerRequestHandler {
           // that has queued later auths behind its per-buyer mutex) so we don't
           // 402 against a stale accepted cumulative.
           await spm.waitForPendingAuths(buyerPeerId);
+          // A request the buyer cancelled during an admission wait gets no
+          // answer and closes nothing: this is checked after each wait, before
+          // any payment answer or close. The room wait and the catch-up wait
+          // also end early on the cancel; the pending-auth, top-up and
+          // reserve-refresh waits run to their end first.
+          const cancelSignal = mux.requestSignal(request.requestId);
+          const cancelledDuring = (during: string): boolean => {
+            if (!cancelSignal?.aborted) return false;
+            debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled during ${during} — not served`);
+            return true;
+          };
+          if (cancelledDuring('waitForPendingAuths')) return;
           // Re-read after the await — the session may have been evicted (timeout
           // checker, disconnect) while the on-chain top-up was confirming.
           const sendSessionExpired = (during: string): void => {
@@ -859,6 +976,65 @@ export class SellerRequestHandler {
           // funds are actually locked.
           let reserveMax = spm.getEffectiveReserveMax(session.sessionId);
           let isBlocked = spm.isChannelBlocked(session.sessionId);
+          const reserveEstimateOverdraft = this._deps.reserveEstimateOverdraftUsdc;
+          // A request is paid for only after it is served, and until the buyer's
+          // first SpendingAuth on a channel nothing on it is paid. While it has
+          // signed nothing (and no spend is recorded), requests still running
+          // count against the reserve with their estimates, so a buyer that never
+          // signs cannot start far more work at once than the reserve covers.
+          // Estimates bound that burst; the costs recorded later can differ from
+          // them. With nothing in flight a request is admitted as before. A
+          // request takes its hold in the same synchronous step as the check that
+          // it fits, so two requests never both pass on the same total, and keeps
+          // it through the payment checks below (released when it ends, however
+          // it ends).
+          const holdIfFits = (reserveNow: bigint): boolean => {
+            const inFlightEstimate = this._inFlightEstimates.get(session.sessionId) ?? 0n;
+            const fits = reserveNow <= 0n || inFlightEstimate === 0n
+              || inFlightEstimate + getInFlightHoldCost() <= reserveNow + (reserveEstimateOverdraft ?? 0n);
+            if (fits) this._holdChannelEstimate(usageHold, session.sessionId, getInFlightHoldCost());
+            return fits;
+          };
+          if (accepted === 0n && spent === 0n && reserveMax > 0n && !holdIfFits(reserveMax)) {
+            // A request that does not fit waits only the short catch-up wait, for
+            // a first payment already on its way or a share an earlier request
+            // frees (taken by the first waiting request that fits it, in one
+            // step). Otherwise it gets a short retry at once, never a closing
+            // answer: the buyer retries it on this seller after `retry-after`,
+            // with a fresh deadline each time, so a slow first answer never eats
+            // a later request's own deadline. When an earlier request ends with
+            // spend or the payment lands, the checks below run on fresh counters,
+            // from the catch-up wait on, so that payment never admits work past
+            // newer unpaid spend or past the reserve.
+            const outcome = await this._awaitChannelRoom(spm, session.sessionId, requestSignal(request.requestId), {
+              stillWaiting: () => spm.getChannelByPeer(buyerPeerId)?.sessionId === session.sessionId
+                && spm.getAcceptedCumulative(session.sessionId) === 0n
+                && spm.getCumulativeSpend(session.sessionId) === 0n,
+              holdIfFits: () => holdIfFits(spm.getEffectiveReserveMax(session.sessionId)),
+            });
+            // The buyer cancelled the request or its connection ended: nothing
+            // can reach it, so stop here, before any payment step or provider call.
+            if (outcome === 'cancelled') {
+              debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled while waiting for room on ${session.sessionId.slice(0, 18)}...`);
+              return;
+            }
+            if (spm.getChannelByPeer(buyerPeerId)?.sessionId !== session.sessionId) {
+              sendSessionExpired('the wait for room on the reserve');
+              return;
+            }
+            if (outcome === 'timed-out') {
+              debugLog(`[SellerHandler] Unpaid requests in flight hold the reserve for ${buyerPeerId.slice(0, 12)}... (inFlight=${this._inFlightEstimates.get(session.sessionId)} estimate=${getInFlightHoldCost()} reserveMax=${reserveMax}) — returning 429`);
+              this._sendJsonError(
+                mux, request.requestId, 429, CHANNEL_RESERVE_IN_FLIGHT_CODE,
+                'Unpaid requests in flight already use this payment channel\'s reserve; retry shortly', { 'retry-after': '1' },
+              );
+              return;
+            }
+            accepted = spm.getAcceptedCumulative(session.sessionId);
+            spent = spm.getCumulativeSpend(session.sessionId);
+            reserveMax = spm.getEffectiveReserveMax(session.sessionId);
+            isBlocked = spm.isChannelBlocked(session.sessionId);
+          }
           if (spent > 0n && spent > accepted) {
             // Race cover: the buyer's SpendingAuth for the *previous* response's
             // NeedAuth may still be on the wire when this request arrives. The
@@ -884,7 +1060,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: spent.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
               }, buyerPeerId, 'catch-up-before-wait');
             }
             // Other requests can finish while this one is parked: re-read the
@@ -895,7 +1071,8 @@ export class SellerRequestHandler {
             let ceiling = reserveMax;
             let caughtUp = true;
             while (caughtUp && spent > accepted) {
-              caughtUp = await spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()));
+              caughtUp = await spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()), cancelSignal);
+              if (cancelledDuring('the catch-up wait')) return;
               accepted = spm.getAcceptedCumulative(session.sessionId);
               spent = spm.getCumulativeSpend(session.sessionId);
               // Auths above the ceiling are parked until a top-up lands, and on
@@ -905,6 +1082,7 @@ export class SellerRequestHandler {
               if (!caughtUp && spent > accepted && spent > ceiling && Date.now() < topUpDeadline) {
                 if (spm.isTopUpRunning(session.sessionId)) {
                   await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()));
+                  if (cancelledDuring('the catch-up wait')) return;
                 }
                 const raised = spm.getEffectiveReserveMax(session.sessionId);
                 if (raised > ceiling) {
@@ -930,7 +1108,6 @@ export class SellerRequestHandler {
           }
           // A stored ceiling can lag the chain (a top-up that confirmed while
           // the seller was down): check it before treating the channel as full.
-          const reserveEstimateOverdraft = this._deps.reserveEstimateOverdraftUsdc;
           const estimateExceedsReserve = (): boolean => reserveEstimateOverdraft != null
             && reserveMax > 0n
             && estimatedRequestCost > 0n
@@ -950,6 +1127,7 @@ export class SellerRequestHandler {
                 topUpLanded = await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()), spent);
               }
               reserveMax = await spm.refreshReserveMaxFromChain(session.sessionId);
+              if (cancelledDuring('the reserve ceiling check')) return;
               // The channel may have closed during the read: never admit work
               // on a channel that is gone, and judge the others on fresh counters.
               if (spm.getChannelByPeer(buyerPeerId)?.sessionId !== session.sessionId) {
@@ -1006,9 +1184,12 @@ export class SellerRequestHandler {
             // for work the seller has not delivered. The preflight reserve
             // check also returns target=spent: it is a hard stop before routing
             // work that cannot fit inside the currently locked reserve.
-            const target = spent;
-            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || target > reserveMax);
-            const isFullyExhausted = isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted;
+            // A restarted seller asks before it closes (askAfterRestart). The target is capped at the
+            // deposit: the buyer treats a higher one as exhausted even without the code.
+            const askAgain = !isBlocked && spm.askAfterRestart(session.sessionId);
+            const target = askAgain ? reserveMax : spent;
+            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || spent > reserveMax);
+            const isFullyExhausted = !askAgain && (isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted);
             const requirements = {
               ...baseRequirements,
               requiredCumulativeAmount: target.toString(),
@@ -1026,14 +1207,12 @@ export class SellerRequestHandler {
                 reason = 'insufficient locked reserve for estimated request';
               }
               debugLog(`[SellerHandler] Session ${reason} for ${buyerPeerId.slice(0, 12)}... (spent=${spent} accepted=${accepted} target=${target} reserveMax=${reserveMax} remainingLockedReserve=${remainingLockedReserve} reserveEstimateOverdraft=${reserveEstimateOverdraft ?? 'disabled'} effectiveEstimateLimit=${effectiveEstimateLimit ?? 'disabled'} estimatedRequestCost=${estimatedRequestCost} estimatedInputTokens=${requestCostEstimate?.inputTokens ?? 0} estimatedMaxOutputTokens=${requestCostEstimate?.maxOutputTokens ?? 0}) — returning 402`);
-              if (isBlocked || isAlreadyExhausted || estimatedCostExceedsLockedReserve) {
-                // Default settleSession() performs final close(); do not use
-                // settleOnly here because exhausted channels must release the
-                // buyer's unused reserve before the buyer opens a replacement.
-                void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
-                  debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
-                });
-              }
+              // Default settleSession() performs final close(); do not use
+              // settleOnly here because exhausted channels must release the
+              // buyer's unused reserve before the buyer opens a replacement.
+              void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
+                debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
+              });
             } else {
               const comparator = spent > accepted ? '>' : '==';
               debugLog(`[SellerHandler] Budget exhausted for ${buyerPeerId.slice(0, 12)}... (spent=${spent} ${comparator} accepted=${accepted}) — returning 402 with requiredCumulativeAmount=${target}, awaiting higher SpendingAuth`);
@@ -1071,18 +1250,29 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: target.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
                 requestId: request.requestId,
               }, buyerPeerId, 'budget-catch-up');
             }
             return;
           }
 
+          // Once the buyer has paid on the channel nothing is held: a hold taken
+          // before a payment that landed during the checks above gives way.
+          if (accepted > 0n) usageHold.releaseChannelEstimate?.();
+
           // The connection ended or the session was dropped while this request
           // waited: don't start work that cannot reach the buyer or be billed.
           const connectionEnded = conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
           if (spmAuthorized && (connectionEnded || !spm.hasSession(buyerPeerId))) {
             sendSessionExpired('the admission checks');
+            return;
+          }
+          // The buyer cancelled it during the waits above: it never starts. Once
+          // the provider call runs, a cancel changes nothing for an ordinary one.
+          // (A connection that ended is handled just above.)
+          if (mux.requestSignal(request.requestId)?.aborted) {
+            debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled before it started — not served`);
             return;
           }
         }
@@ -1193,9 +1383,14 @@ export class SellerRequestHandler {
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
-          let response = await this._executeRequest(provider, request, sellerCost, {
-            // A worker's slot is held only while its buyer can still take the answer.
-            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
+          // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
+          const isCompaction = isResponsesCompactPath(request.path);
+          // A worker's slot is held only while its buyer can still take the answer.
+          const signal = isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined;
+          // A compaction's answer is held up to the largest request this seller takes: one past that is refused, never buffered on.
+          const maxHeldBytes = this._deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES;
+          let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {
+            signal,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
@@ -1226,6 +1421,11 @@ export class SellerRequestHandler {
             },
           }, isDownload);
           providerAnswered = true;
+          if (isCompaction && HELD_ANSWER_TOO_LARGE.has(response)) {
+            // Its answer was dropped unread, so it never reaches the buyer and nothing is charged for it.
+            debugWarn(`[SellerHandler] Compaction answer from provider="${provider.name}" model="${requestedModel}" is over ${maxHeldBytes} bytes: refusing it`);
+            reportDelivery(false);
+          }
           // Before the answer's end reaches the buyer, which may then credit its worker.
           if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
             const worker = sealedResponseWorker(response.body);
@@ -1287,18 +1487,32 @@ export class SellerRequestHandler {
             billingUsageReport = unitBilling.billingUsage;
             unitCostUsdc = unitBilling.costUsdc;
           } else {
-            // An answer delivered without a usage figure is still paid for: it is billed by
-            // estimate, the same one the buyer makes from the same bytes.
+            // An eligible answer delivered without a usage figure is still paid for: it is billed by
+            // estimate, the same one the buyer makes from the same bytes. A paid compaction has no
+            // estimate, so one without a usage figure is withheld.
             const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response);
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);
-              this._reportUsageMissing(provider.name, requestedModel);
+              this._reportUsageWarning('provider:usage-missing', provider.name, requestedModel);
+            } else if (!isServedFree && statusCode < 400 && isCompaction && responseUsage.inputTokens + responseUsage.outputTokens === 0) {
+              // No estimate reads a compaction's encrypted output: without a usage figure it is withheld, never served free.
+              debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}" for a compaction: refusing it`);
+              this._reportUsageWarning('provider:compaction-withheld', provider.name, requestedModel);
+              // The provider's answer never reaches the buyer: the seller's 502 goes out in its place.
+              reportDelivery(false);
+              response = jsonErrorResponse(request.requestId, 502, 'usage_missing', 'The upstream reported no usage for this compaction, so it cannot be billed.');
+              statusCode = response.statusCode;
+              responseBody = response.body;
+              responseForAuth = response;
             }
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
-            reportDelivery(mux.sendProxyResponse(response));
+            // A held compaction can be larger than one frame: it goes out in chunks, as a stream does.
+            reportDelivery(isCompaction && response.body.length > HELD_ANSWER_CHUNK_BYTES
+              ? await sendInChunks(mux, response)
+              : mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
             // A download's end never overtakes chunks the buyer has not acknowledged yet.
             if (isDownload) await mux.drainDownload(request.requestId);
@@ -1431,7 +1645,9 @@ export class SellerRequestHandler {
             // response never reached the buyer, so it is not billed.
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
-            spm.recordSpend(session.sessionId, costUsdc);
+            // The estimate held at admission gives way to the recorded spend.
+            usageHold.releaseChannelEstimate?.();
+            spm.recordSpend(session.sessionId, costUsdc, signableUsage(usage, billingUsageReport, requestBilling?.requestFacts));
             try {
               provider.onRequestCharged?.({
                 requestId: request.requestId,
@@ -1456,7 +1672,7 @@ export class SellerRequestHandler {
               channelId: session.sessionId,
               requiredCumulativeAmount: requiredAmount.toString(),
               currentAcceptedCumulative: accepted.toString(),
-              deposit: session.authMax ?? '0',
+              deposit: spm.getReserveMax(session.sessionId).toString(),
               requestId: request.requestId,
               lastRequestCost: costUsdc.toString(),
               inputTokens: String(usage.inputTokens),
@@ -1473,6 +1689,13 @@ export class SellerRequestHandler {
             inputTokens: responseUsage.inputTokens,
             outputTokens: responseUsage.outputTokens,
             service: this._extractRequestedService(request) ?? undefined,
+            // A stream keeps its 200 when it errors later; one that errored before any output and
+            // reported no tokens served nothing worth a channel on-chain until a later request does.
+            failed: statusCode >= 400 || (
+              (failureMessage !== null || streamOutcome.failed)
+              && streamOutcome.firstTokenAt === null
+              && responseUsage.inputTokens === 0 && responseUsage.outputTokens === 0
+            ),
           });
         }
 
@@ -1518,10 +1741,11 @@ export class SellerRequestHandler {
         );
         return;
       }
-      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0 };
+      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, releaseChannelEstimate: null };
       try {
         await handleProxyRequest(request, usageHold);
       } finally {
+        usageHold.releaseChannelEstimate?.();
         usageHold.reservation?.finish(usageHold.tokens);
         this._inFlightRequestBytes.release(bodyBytes);
       }
@@ -1745,14 +1969,16 @@ export class SellerRequestHandler {
   }
 
   /**
-   * Tell the operator, once per provider and service, that the upstream sends
-   * no usage figure: its answers are billed by estimate from then on.
+   * Tell the operator, once per provider and service, about an upstream that sends no usage figure:
+   * `provider:usage-missing` when its answers are billed by estimate from then on,
+   * `provider:compaction-withheld` when a compaction without one is withheld and not charged.
    */
-  private _reportUsageMissing(provider: string, service: string): void {
+  private _reportUsageWarning(event: UsageWarningEvent, provider: string, service: string): void {
+    const reported = this._reportedUsageWarnings[event];
     const key = `${provider}\u0000${service}`;
-    if (this._usageMissingReported.has(key)) return;
-    this._usageMissingReported.add(key);
-    this._deps.emit('provider:usage-missing', { provider, service });
+    if (reported.has(key)) return;
+    reported.add(key);
+    this._deps.emit(event, { provider, service });
   }
 
   /**
@@ -1809,12 +2035,7 @@ export class SellerRequestHandler {
     message: string,
     extraHeaders: Record<string, string> = {},
   ): void {
-    mux.sendProxyResponse({
-      requestId,
-      statusCode,
-      headers: { 'content-type': 'application/json', ...extraHeaders },
-      body: new TextEncoder().encode(JSON.stringify({ error: { code, message } })),
-    });
+    mux.sendProxyResponse(jsonErrorResponse(requestId, statusCode, code, message, extraHeaders));
   }
 
   // -- Local /v1/models handler --
@@ -2023,6 +2244,20 @@ export class SellerRequestHandler {
     return providers[0] ?? null;
   }
 
+  /**
+   * Whether the request's method and path are an endpoint of a protocol the service is offered
+   * through. The seller never translates: the buyer rewrites a request to the seller's protocol
+   * before sending it, so a request on another protocol's endpoint would reach the upstream as
+   * sent. The service's protocols are the ones the seller announces (`serviceProtocolsOf`); one
+   * it can say nothing about takes any protocol Antseed carries, so still only their endpoints.
+   */
+  private _isServiceEndpoint(provider: Provider, service: string, request: SerializedHttpRequest): boolean {
+    const endpointProtocol = serviceApiEndpointProtocol(request.method, request.path);
+    if (!endpointProtocol) return false;
+    const protocols = serviceProtocolsOf(provider, service);
+    return (protocols.length > 0 ? protocols : WELL_KNOWN_SERVICE_API_PROTOCOLS).includes(endpointProtocol);
+  }
+
   private _captureSellerBillingContext(provider: Provider, request: SerializedHttpRequest): SellerBillingContext | null {
     const service = this._extractRequestedService(request);
     if (!service) return null;
@@ -2089,6 +2324,72 @@ export class SellerRequestHandler {
     return computeOneOffChannelPlan(requestCost, firstSignCap, thresholdBps);
   }
 
+  /** Holds a request's estimated cost against its channel until `usageHold.releaseChannelEstimate()`, which is safe to call again. */
+  private _holdChannelEstimate(usageHold: BuyerUsageHold, channelId: string, cost: bigint): void {
+    if (cost <= 0n) return;
+    this._inFlightEstimates.set(channelId, (this._inFlightEstimates.get(channelId) ?? 0n) + cost);
+    usageHold.releaseChannelEstimate = () => {
+      usageHold.releaseChannelEstimate = null;
+      const left = (this._inFlightEstimates.get(channelId) ?? 0n) - cost;
+      if (left > 0n) this._inFlightEstimates.set(channelId, left);
+      else this._inFlightEstimates.delete(channelId);
+      const waiters = this._inFlightReleaseWaiters.get(channelId);
+      this._inFlightReleaseWaiters.delete(channelId);
+      for (const wake of waiters ?? []) wake();
+    };
+  }
+
+  /**
+   * Waits, at most the catch-up wait, for room on a channel the buyer has not paid on.
+   * It is judged again each time an estimate held on the channel is released. It ends with
+   * `'continue'` once `stillWaiting()` no longer holds (the buyer paid, spend was recorded or
+   * the channel changed) or `holdIfFits()` took the request's hold: that check and the hold are
+   * one synchronous step, so of several requests woken by one release only those that still
+   * fit take a share, and the others keep waiting. It ends with `'cancelled'` as soon as
+   * `signal` aborts (the buyer cancelled or its connection ended), and with `'timed-out'` at the
+   * deadline. It removes every registration it made.
+   */
+  private async _awaitChannelRoom(
+    spm: SellerPaymentManager,
+    channelId: string,
+    signal: AbortSignal | undefined,
+    checks: { stillWaiting: () => boolean; holdIfFits: () => boolean },
+  ): Promise<'continue' | 'cancelled' | 'timed-out'> {
+    let paymentWaitEnded = false;
+    const stopPaymentWait = new AbortController();
+    // One wait for the first payment, for the whole of this wait.
+    const payment = spm.awaitAcceptedAtLeast(channelId, 1n, DEFAULT_CATCH_UP_WAIT_MS, stopPaymentWait.signal)
+      .finally(() => { paymentWaitEnded = true; });
+    // Wakes the current wait; replaced with the resolver of each new one.
+    let wake: () => void = () => {};
+    const wakeOnAbort = (): void => wake();
+    signal?.addEventListener('abort', wakeOnAbort, { once: true });
+    try {
+      while (true) {
+        if (signal?.aborted) return 'cancelled';
+        // In this order: a channel that moved on takes no hold.
+        if (!checks.stillWaiting() || checks.holdIfFits()) return 'continue';
+        if (paymentWaitEnded) return 'timed-out';
+        const released = new Promise<void>((resolve) => { wake = resolve; });
+        const onRelease = (): void => wake();
+        const waiters = this._inFlightReleaseWaiters.get(channelId) ?? new Set<() => void>();
+        waiters.add(onRelease);
+        this._inFlightReleaseWaiters.set(channelId, waiters);
+        try {
+          await Promise.race([payment, released]);
+        } finally {
+          waiters.delete(onRelease);
+          if (waiters.size === 0 && this._inFlightReleaseWaiters.get(channelId) === waiters) {
+            this._inFlightReleaseWaiters.delete(channelId);
+          }
+        }
+      }
+    } finally {
+      signal?.removeEventListener('abort', wakeOnAbort);
+      stopPaymentWait.abort();
+    }
+  }
+
   private _estimateRequestCostUsdc(
     request: SerializedHttpRequest,
     requestBilling: SellerBillingContext,
@@ -2139,11 +2440,12 @@ export class SellerRequestHandler {
   private _estimateUsageTokens(
     request: SerializedHttpRequest,
     costEstimate: { inputTokens: number; maxOutputTokens: number } | null,
+    promptTokens: () => number,
   ): number {
     if (costEstimate && costEstimate.inputTokens > 0) {
       return costEstimate.inputTokens + (costEstimate.maxOutputTokens || DEFAULT_OUTPUT_RESERVATION_TOKENS);
     }
-    return this._estimatedPromptTokens(request) + (this._requestedMaxOutputTokens(request) || DEFAULT_OUTPUT_RESERVATION_TOKENS);
+    return promptTokens() + (this._requestedMaxOutputTokens(request) || DEFAULT_OUTPUT_RESERVATION_TOKENS);
   }
 
   /**
@@ -2170,17 +2472,47 @@ export class SellerRequestHandler {
     return body ? requestedMaxOutputTokens(body) : null;
   }
 
+  /**
+   * Runs `request` on `provider` and returns its answer as the buyer may see it. With stream
+   * callbacks, a streaming provider's answer is forwarded as it comes. With `holdWhole`, nothing is
+   * forwarded: the provider still streams and hears the buyer's `signal` (a colony pool drops a
+   * cancelled request), but its answer is returned whole for the seller to check before sending.
+   */
   private async _executeRequest(
     provider: Provider,
     request: SerializedHttpRequest,
     sellerCost?: SellerCost,
-    streamCallbacks?: ProviderStreamCallbacks,
+    streamCallbacks?: ProviderStreamCallbacks | { signal: AbortSignal | undefined; holdWhole: true; maxBytes: number },
     isDownload = false,
   ): Promise<SerializedHttpResponse> {
     // Every provider's response goes through here, so no plugin can expose its
     // upstream's own headers or costs: the body's cost is the seller's price.
     const withHeaders = (response: SerializedHttpResponse): SerializedHttpResponse =>
       ({ ...response, headers: exposedResponseHeaders(response.headers) });
+    if (streamCallbacks && 'holdWhole' in streamCallbacks) {
+      const { maxBytes } = streamCallbacks;
+      // Past `maxBytes` the provider is told to stop (it hears this as the buyer leaving) and its answer is dropped.
+      const tooLarge = new AbortController();
+      let heldBytes = 0;
+      const count = (bytes: number): void => {
+        heldBytes += bytes;
+        if (heldBytes > maxBytes) tooLarge.abort();
+      };
+      const signal = streamCallbacks.signal ? AbortSignal.any([streamCallbacks.signal, tooLarge.signal]) : tooLarge.signal;
+      const held = provider.handleRequestStream
+        ? await provider.handleRequestStream(request, {
+          signal,
+          onResponseStart: (start) => count(start.body?.length ?? 0),
+          onResponseChunk: (chunk) => count(chunk.data.length),
+        })
+        : await provider.handleRequest(request);
+      if (tooLarge.signal.aborted || held.body.length > maxBytes) {
+        const refused = jsonErrorResponse(request.requestId, 502, 'answer_too_large', `The upstream's answer is over ${maxBytes} bytes, more than this seller holds.`);
+        HELD_ANSWER_TOO_LARGE.add(refused);
+        return refused;
+      }
+      return withExposedBody(request, withHeaders(withoutStreamingMarker(held)), sellerCost);
+    }
     // A video download (a retrieval the router recognized, not just the buyer's header)
     // is the provider's own bytes, hashed as they pass; it carries no usage.
     if (streamCallbacks && provider.handleRequestStream) {
