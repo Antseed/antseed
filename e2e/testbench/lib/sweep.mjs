@@ -7,16 +7,19 @@ const REFUSED = ['--seed', '--keep', '--live', '--real-funds'];
 
 /** Seeds from `1-5`, `3,7,11` or a mix (`1-3,9`), in order, without repeats. */
 export function parseSeeds(text) {
-  const seeds = [];
+  const seeds = new Set();
   for (const part of String(text ?? '').split(',')) {
     const match = part.trim().match(/^(\d+)(?:-(\d+))?$/);
     if (!match) throw new Error(`--seeds takes numbers and ranges such as 1-5 or 3,7,11 (got "${part}")`);
     const [from, to] = [Number(match[1]), Number(match[2] ?? match[1])];
     if (to < from || to >= 2 ** 32) throw new Error(`--seeds range ${part} must run upwards, below 4294967296`);
-    if (seeds.length + to - from + 1 > MAX_SWEEP_SEEDS) throw new Error(`A sweep runs at most ${MAX_SWEEP_SEEDS} seeds`);
-    for (let seed = from; seed <= to; seed += 1) if (!seeds.includes(seed)) seeds.push(seed);
+    for (let seed = from; seed <= to; seed += 1) {
+      seeds.add(seed);
+      // Counted without repeats, and checked here so a huge range ends at the limit.
+      if (seeds.size > MAX_SWEEP_SEEDS) throw new Error(`A sweep runs at most ${MAX_SWEEP_SEEDS} seeds`);
+    }
   }
-  return seeds;
+  return [...seeds];
 }
 
 /** `{ scenario, seeds, runArgs }` from the sweep's arguments: the scenario, --seeds, and flags passed on to every run. */

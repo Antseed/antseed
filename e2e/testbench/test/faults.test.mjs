@@ -309,6 +309,10 @@ describe('seed sweep', () => {
     assert.throws(() => parseSeeds('5-1'), /upwards/);
     assert.throws(() => parseSeeds('a'), /numbers and ranges/);
     assert.throws(() => parseSeeds('1-500'), /at most 200/);
+    // The limit is on the seeds a sweep runs: a repeated one runs once.
+    assert.equal(parseSeeds('1-150,100-200,1-200').length, 200);
+    assert.throws(() => parseSeeds('1-200,201'), /at most 200/);
+    assert.throws(() => parseSeeds('0-4294967295'), /at most 200/);
     assert.deepEqual(parseSweepArgs(['stress-chaos', '--chain', 'local', '--seeds', '1-2', '--seller-tree', '/x']), { scenario: 'stress-chaos', seeds: [1, 2], runArgs: ['--chain', 'local', '--seller-tree', '/x'] });
     assert.throws(() => parseSweepArgs(['stress-chaos']), /Usage/);
     assert.throws(() => parseSweepArgs(['--seeds', '1']), /scenario name/);
