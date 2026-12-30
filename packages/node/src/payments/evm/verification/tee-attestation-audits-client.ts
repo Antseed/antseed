@@ -12,7 +12,6 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  */
 export const TEE_ATTESTATION_AUDITS_ABI = [
   'function auditorRegistry() view returns (address)',
-  'function confirmed(bytes32 reportKey) view returns (bool confirmed)',
   'function creditsFor(bytes32 modelHash) view returns (uint256)',
   'function currentEpoch() view returns (uint256)',
   'function currentRound(uint256 agentId) view returns (uint256)',
@@ -28,11 +27,9 @@ export const TEE_ATTESTATION_AUDITS_ABI = [
   'function MAX_VALIDITY_EPOCHS() view returns (uint8)',
   'function nodeSellerBonusBps() view returns (uint16)',
   'function quorum() view returns (uint8)',
-  'function quorumRound() view returns (uint48)',
   'function reportCount(bytes32 reportKey) view returns (uint256 reports)',
   'function reportKey(uint256 epoch, uint256 agentId, address owner, uint8 level, bytes32 imageDigest, uint256 round) pure returns (bytes32)',
   'function requiredRole() view returns (uint32)',
-  'function revocationRound(uint256 agentId) view returns (uint256 round)',
   'function rewards() view returns (address)',
   'function sellerPools() view returns (address)',
   'function setAuditorRegistry(address newRegistry)',
@@ -95,7 +92,6 @@ export class TeeAttestationAuditsClient extends VerificationContractClient {
     return this.readOne<string>('reportKey', epoch, agentId, owner, level, imageDigest, round);
   }
   async reportCount(key: string): Promise<number> { return Number(await this.readOne('reportCount', key)); }
-  async confirmed(key: string): Promise<boolean> { return Boolean(await this.readOne('confirmed', key)); }
   /** The stored attestation, live or not: `isTeeVerified` says whether it counts now. */
   async latestAttestation(agentId: number | bigint): Promise<TeeLatestAttestation> {
     const [a] = await this.read('latestAttestation', big(agentId));

@@ -551,7 +551,7 @@ describe('TeeAttestationAuditsClient', () => {
     const answers = wiredWithTee();
     const reported = vi.fn(() => [true]);
     Object.assign(answers.teeAttestationAudits, {
-      currentEpoch: [7], currentRound: [3], hasReported: reported, reportKey: [hash('0f')], reportCount: [1], confirmed: [false],
+      currentEpoch: [7], currentRound: [3], hasReported: reported, reportKey: [hash('0f')], reportCount: [1],
       latestAttestation: [[OTHER, 2, 6, 8]], isTeeVerified: [true], quorum: [2], validityEpochs: [2],
       nodeSellerBonusBps: [0], fullStackSellerBonusBps: [2_500],
     });
@@ -563,7 +563,6 @@ describe('TeeAttestationAuditsClient', () => {
     const key = await tee.reportKey(7n, 5n, OTHER, TEE_LEVEL.NODE, hash('ab'), 3n);
     expect(key).toBe(hash('0f'));
     expect(await tee.reportCount(key)).toBe(1);
-    expect(await tee.confirmed(key)).toBe(false);
     expect(await tee.latestAttestation(5n)).toEqual({ owner: OTHER, level: TEE_LEVEL.FULL_STACK, auditedEpoch: 6n, validUntilEpoch: 8n });
     expect(await tee.isTeeVerified(5n)).toBe(true);
     expect([await tee.quorum(), await tee.validityEpochs(), await tee.nodeSellerBonusBps(), await tee.fullStackSellerBonusBps()])
