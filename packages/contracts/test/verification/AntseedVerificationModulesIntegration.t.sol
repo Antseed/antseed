@@ -256,7 +256,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
     /// @dev A confirmed billing fault cuts the seller and the buyer alike and cancels KBF's SAME bonus,
     ///      because billing's slot may revoke bonuses; one report alone changes nothing.
     function test_billingFaultCutsBothSidesAndRevokesTheKbfBonus() public {
-        _setKbfSlot(false); // as M006 wires KBF
+        _setKbfSlot(false); // as M007 wires KBF
         _deployBilling();
         bytes32 service = bytes32(uint256(1));
         _kbfAudit(service, SAME);

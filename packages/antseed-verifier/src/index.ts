@@ -118,6 +118,12 @@ export type { NvidiaGpuEvidence, NrasEvidenceItem, NrasRequest, NrasSubmitFn, Ea
 export { TEE_LEVEL, teeLevelFromVerify, imageDigestBytes32, isInconclusiveNodeDetail } from './tee-level.js'
 export type { TeeLevel, TeeLevelVerdict } from './tee-level.js'
 
+export {
+  MAX_ATTESTED_CONFIG_JSON_LENGTH,
+  MAX_ATTESTED_BODY_INJECT_LENGTH,
+} from './seller-config-rules.js'
+export type { AttestedSellerConfig } from './seller-config-rules.js'
+
 // Shared constants and helpers.
 export {
   VERIFIER_ID,

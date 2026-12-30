@@ -6,11 +6,13 @@ import { basename, join } from 'node:path'
 import test from 'node:test'
 import { Command } from 'commander'
 import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
+import { DEFAULT_IPFS_GATEWAYS } from '@antseed/model-verifier'
 import type { PeerInfo } from '@antseed/node'
 import { modelHash } from '@antseed/node/payments'
 import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import { NODE_ERROR, UNKNOWN_AGENT } from '../../../verifier/own-agents.test-support.js'
 import type { V2ReportSource } from '../../../verifier/run-chain.js'
+import type { PublishedFlagReader } from '../../../verifier/same-check.js'
 import type { RunOptions, VerifierRoundOutcome } from './run.js'
 
 /**
@@ -19,7 +21,8 @@ import type { RunOptions, VerifierRoundOutcome } from './run.js'
  */
 type Fakes = Record<string, (...args: never[]) => unknown>
 const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
-  'cli/payment-utils.js': ['createDepositsClient', 'createVerificationSuite', 'loadCryptoContext', 'openChannelStore'],
+  'cli/payment-utils.js': ['createDepositsClient', 'createVerificationSuite', 'loadCryptoContext', 'openChannelStore', 'requireCryptoConfig'],
+  'cli/commands/verifier/submit-v2.js': ['prepareV2Submission', 'submitV2'],
   'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress'],
   'verifier/pending-confirmations.js': ['confirmationTargetsByModel', 'loadEpochAuditEvents', 'pendingConfirmations'],
   'verifier/same-check.js': ['attachFirstFlags'],
@@ -158,6 +161,7 @@ interface Scenario {
   clientAvailable: boolean
   /** Simulate KBF detached from the verification registry (`moduleSlotPlusOne === 0`, `assertWiring` throws). */
   kbfDetached?: boolean
+  testPublication?: { directory: string; gatewayUrl: string }
   /** Seller agents whose service has a recorded DIFF, with the epoch it was recorded in (`serviceStatusByHash`). */
   recordedDiffs: Map<number, bigint>
   /** Owner of each seller agent, or why its read failed; any other agent is unknown. */
@@ -221,6 +225,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
   let reservationsMade = 0
   const realNow = Date.now
   fakeHolder.laneFakes = {
+    requireCryptoConfig: () => ({ rpcUrl: 'http://localhost:8545' }),
     // The deposit check before a run: no open channels and a deposit that covers new ones.
     loadCryptoContext: async () => ({ address: AUDITOR }),
     openChannelStore: () => ({ getActiveChannelsByBuyer: () => [], close: () => undefined }),
@@ -319,6 +324,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       verifier: {
         evidenceDir, banksDir: join(dir, 'banks'), referencesDir: join(dir, 'references'),
         auditMaxConcurrentModels: scenario.maxConcurrentModels,
+        testPublication: scenario.testPublication,
       },
     }),
     resolveEffectiveBuyerConfig: () => ({ minPeerReputation: 0, maxPricing: { defaults: {} } }),
@@ -449,6 +455,80 @@ const status = async (scenario: Scenario) => {
 const runManifests = async (scenario: Scenario) => (await loadEpochState(scenario.evidenceDir, EPOCH)).manifests
 
 const LANE_TIMEOUT = { timeout: 15_000 }
+
+/** The reader `verifier run` gives to confirmation planning, and the gateway `verifier submit` hands on, under `flags`. */
+async function ipfsReads(scenario: Scenario, flags: string[]): Promise<{ reader: PublishedFlagReader; submitGateway: string | undefined }> {
+  const { registerVerifierRunCommand } = await import('./run.js')
+  const { registerVerifierSubmitCommand } = await import('./submit.js')
+  const readers: PublishedFlagReader[] = []
+  const submits: Array<{ ipfsGateway?: string }> = []
+  scenario.clientAvailable = true
+  fakeHolder.laneFakes['attachFirstFlags'] = (_targets: unknown, input: { reader: PublishedFlagReader }) => { readers.push(input.reader) }
+  fakeHolder.laneFakes['prepareV2Submission'] = async () => ({ window: { epoch: BigInt(EPOCH) }, submission: {} })
+  fakeHolder.laneFakes['submitV2'] = async (input: { ipfsGateway?: string }) => {
+    submits.push(input)
+    return { tally: null, dropped: [] }
+  }
+  const globals = ['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json')]
+  const invoke = async (args: string[]) => {
+    const verifier = new Command('verifier').option('--data-dir <path>').option('--config <path>').exitOverride()
+    registerVerifierRunCommand(verifier)
+    registerVerifierSubmitCommand(verifier)
+    await verifier.parseAsync([...globals, ...args, '--skip-version-check', ...flags], { from: 'user' })
+  }
+  await invoke(['run', 'model-a', '--max-rounds', '1'])
+  assert.equal(readers.length, 1)
+  await invoke(['submit', '--dry-run', '--run-id', 'run-1', '--auditor', AUDITOR])
+  assert.equal(submits.length, 1)
+  return { reader: readers[0]!, submitGateway: submits[0]!.ipfsGateway }
+}
+
+test('run and submit use only --ipfs-gateway and reject altered evidence and rate limits', LANE_TIMEOUT, (t) => withScenario(async (scenario) => {
+  const { firstFlagReader } = await import('../../../verifier/same-check.js')
+  const gateway = 'https://gateway.example.com/ipfs'
+  const requests: string[] = []
+  let limited = false
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requests.push(url)
+    if (limited) return new Response(null, { status: 429 })
+    return Response.json(url.endsWith('/publication.json')
+      ? { kind: 'antseed-verifier-ipfs-publication', evidencePath: 'audit.json' }
+      : { kind: 'antseed-verifier-model-audit-evidence', results: [] })
+  })
+  const report = {
+    auditor: AUDITOR, modelHash: 'model', blockNumber: 10, logIndex: 0, transactionHash: 'tx',
+    agentId: 1n, serviceHash: 'service', verdict: 2 as const, round: 0, reports: 1, required: 2,
+  }
+  const { reader, submitGateway } = await ipfsReads(scenario, ['--ipfs-gateway', gateway + '/'])
+  assert.equal(submitGateway, gateway)
+  reader.modelAudits = async () => [{ ...report, epoch: 7n, evidenceUri: 'ipfs://bafytest', evidenceHash: '0x00', resultCount: 1 }]
+  await assert.rejects(firstFlagReader(reader)(report, report.agentId, report.serviceHash), /does not hash to what it submitted/)
+  assert.deepEqual(requests.splice(0), [`${gateway}/bafytest/publication.json`, `${gateway}/bafytest/audit.json`])
+  limited = true
+  await assert.rejects(reader.fetchText('bafytest/publication.json'), /HTTP 429/)
+  assert.deepEqual(requests.splice(0), [`${gateway}/bafytest/publication.json`])
+}))
+
+test('run and submit try the public gateways in order when --ipfs-gateway is omitted', LANE_TIMEOUT, (t) => withScenario(async (scenario) => {
+  const requests: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requests.push(url)
+    return new Response(null, { status: 429 })
+  })
+  const { reader, submitGateway } = await ipfsReads(scenario, [])
+  assert.equal(submitGateway, undefined)
+  await assert.rejects(reader.fetchText('bafytest/publication.json'), /HTTP 429/)
+  assert.deepEqual(requests.splice(0), DEFAULT_IPFS_GATEWAYS.map((gateway) => `${gateway}/bafytest/publication.json`))
+}))
+
+test('run and submit keep test publications on the local gateway despite --ipfs-gateway', LANE_TIMEOUT, (t) => withScenario(async (scenario) => {
+  const gatewayUrl = 'http://127.0.0.1:8099'
+  scenario.testPublication = { directory: scenario.dir, gatewayUrl }
+  t.mock.method(globalThis, 'fetch', async (url: string) => new Response(url))
+  const { reader, submitGateway } = await ipfsReads(scenario, ['--ipfs-gateway', 'https://gateway.example.com/ipfs'])
+  assert.equal(submitGateway, gatewayUrl)
+  assert.equal(await reader.fetchText('bafytest/publication.json'), `${gatewayUrl}/bafytest/publication.json`)
+}))
 
 test('one slow build does not delay another model\'s audit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   const otherAudited = deferred()

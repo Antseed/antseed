@@ -219,7 +219,7 @@ test('v2-status shows the billing audits and the epoch boundaries only where the
 const TEE = addr('99')
 const OWNER = addr('aa')
 
-/** `makeSuite` with the TEE module (M007) in slot 1, or without it when `tee` is null, in epoch 9. */
+/** `makeSuite` with the TEE module in slot 1, or without it when `tee` is null, in epoch 9. */
 function statusSuite(tee: Record<string, unknown> | null = {}): VerificationV2Suite {
   const core = makeSuite({ policyActive: true, livePolicy: POLICY_REGISTRY, registeredOn: new Set([POLICY_REGISTRY]) })
   return {

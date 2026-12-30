@@ -757,7 +757,7 @@ test('a confirmation of a waiting DIFF goes out while another alias of the selle
   })
   const published = join(root, 'published')
   const fixture = { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
-  await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
+  await submitFixture(fixture, mock.suite, { runId: 'run-1', ipfsGateway: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
   assert.deepEqual(
     mock.calls.map((call) => call.serviceResults.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict])),
     [[[2n, lowerHash, VERIFIER_VERDICT.SAME], [2n, confirmHash, VERIFIER_VERDICT.SAME]]],
@@ -819,7 +819,7 @@ test('a confirmation offered beside the seller\'s latest result is sent for the 
     const mock = mockV2Suite({
       epoch: 7n, roster: [first.auditor.address, auditor.address], serviceEvents: () => events, modelEvents: [first.modelEvent], blockTime: first.blockTime,
     })
-    const outcome = await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
+    const outcome = await submitFixture(fixture, mock.suite, { runId: 'run-1', ipfsGateway: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
     return { ...outcome, calls: mock.calls }
   }
   const sent = await submit([first.event])
@@ -862,7 +862,7 @@ test('two submits that send different sellers of one model are two audits, each 
       epoch: 7n, roster: [first.auditor.address, auditor.address], serviceEvents: () => chain.services, modelEvents: chain.models, blockTime: first.blockTime,
       kbfSubmit: async () => ({ hash: transactionHash, blockNumber: 20, logs: [] }),
     })
-    const outcome = await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
+    const outcome = await submitFixture(fixture, mock.suite, { runId: 'run-1', ipfsGateway: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
     const added = (await readdir(published)).filter((name) => !before.has(name))
     const files = (await Promise.all(added.map((name) => readdir(join(published, name), { recursive: true, withFileTypes: true })))).flat().filter((entry) => entry.isFile())
     const text = (await Promise.all(files.map((entry) => readFile(join(entry.parentPath, entry.name), 'utf8')))).join('\n')
@@ -1104,7 +1104,7 @@ test('another auditor\'s reports count on their own contract and for their own e
   })
   const fixture = await billingRuns(t, [{ epoch: '7', overbills: true }])
   const target = { kind: 'local-test' as const, directory: join(fixture.evidenceDir, '..', 'published') }
-  const submit = (billing: MockBilling) => submitFixture(fixture, mockV2Suite({ epoch: 7n, billing }).suite, { dryRun: true, target, testGatewayUrl: 'http://127.0.0.1:1' })
+  const submit = (billing: MockBilling) => submitFixture(fixture, mockV2Suite({ epoch: 7n, billing }).suite, { dryRun: true, target, ipfsGateway: 'http://127.0.0.1:1' })
   assert.deepEqual((await submit(about(6n))).dropped, [])
   // About this epoch it waits for its confirmer, which keeps back the billing FAULT alone.
   assert.deepEqual((await submit(about(7n))).dropped.map((row) => row.audit), ['billing'])
@@ -1151,7 +1151,7 @@ async function waitingBillingFault(t: test.TestContext, options: { kbfToo?: bool
   })
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
   t.after(() => new Promise((done) => server.close(done)))
-  const testGatewayUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const ipfsGateway = `http://127.0.0.1:${(server.address() as { port: number }).port}`
 
   // With `kbfToo` the same evidence made a DIFF of its questions, waiting on KBF V2.
   const kbfReport = options.kbfToo ? reported.calls[0]! : null
@@ -1188,7 +1188,7 @@ async function waitingBillingFault(t: test.TestContext, options: { kbfToo?: bool
         } as ModelAuditedEvent],
       },
     })
-    const { dropped, billing } = await submitFixture({ ...dirs('second'), auditor, seller, config }, mock.suite, { ...(run.merged ? {} : { runId: run.runId }), target, testGatewayUrl })
+    const { dropped, billing } = await submitFixture({ ...dirs('second'), auditor, seller, config }, mock.suite, { ...(run.merged ? {} : { runId: run.runId }), target, ipfsGateway })
     return { mock, dropped, unsent: billing.flatMap((tally) => tally.unsent) }
   }
   const confirming = { confirmsDiff: true as const, confirming: { checks: ['billing' as const], reportedAt: atEpochTime('00:10:00') } }

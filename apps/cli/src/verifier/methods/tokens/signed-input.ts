@@ -1,5 +1,5 @@
 import { canonicalJsonStringify } from '@antseed/fingerprints'
-import { signedResponseInputUsage } from '@antseed/node/payments'
+import { signedResponseInputTokensBeforeDetailsSubset, signedResponseInputUsage } from '@antseed/node/payments'
 import { sendSignedRequest, signedExchange, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
 import type { TokenizerSellerRequestV1 } from './tokenizer-precheck.js'
 import { requestAsksOnly } from './tokenizer-request.js'
@@ -15,6 +15,15 @@ export function signedUsage(request: TokenizerSellerRequestV1): { inputTokens: n
   return preimages ? signedResponseInputUsage(Buffer.from(preimages.responseBase64, 'base64')) : { inputTokens: null, cachedInput: false, cache: {} }
 }
 
+/** How a stored count is read from its signed response: as this CLI reads it, or as a CLI from before the details subset did. */
+export type SignedCountReading = 'current' | 'beforeDetailsSubset'
+
+/** A stored request's signed input tokens as a CLI from before the details subset read them; null with no verified response. */
+function olderSignedInputTokens(request: TokenizerSellerRequestV1): number | null {
+  const preimages = request.responseAuth?.status === 'verified' ? request.responseAuth.signedPreimages : null
+  return preimages ? signedResponseInputTokensBeforeDetailsSubset(Buffer.from(preimages.responseBase64, 'base64')) : null
+}
+
 const EMPTY_SIGNED_USAGE: ReturnType<typeof signedUsage> = { inputTokens: null, cachedInput: false, cache: {} }
 
 /** Whether a request's verified signed bytes carry only `content` (`requestAsksOnly`). */
@@ -28,10 +37,14 @@ export function signedRequestMatches(request: TokenizerSellerRequestV1, content:
  * usage was taken from a signed request that does not match `content`, `'usage'` when the stored count/cache does not
  * match the signed response, or `null` when it holds. A verified exchange whose signed request does not match `content`
  * (for example, an encrypted or rewritten request) carries no usable count and is valid only when stored unmeasured.
+ * The count is read by `reading`; a tokenizer record is checked as a whole under one reading.
  */
-export function checkSignedInput(request: TokenizerSellerRequestV1, content: string): 'usage' | 'mismatch' | null {
+export function checkSignedInput(
+  request: TokenizerSellerRequestV1, content: string, reading: SignedCountReading = 'current',
+): 'usage' | 'mismatch' | null {
   const matches = signedRequestMatches(request, content)
-  const usage = matches ? signedUsage(request) : EMPTY_SIGNED_USAGE
+  const usage = !matches ? EMPTY_SIGNED_USAGE
+    : reading === 'current' ? signedUsage(request) : { ...signedUsage(request), inputTokens: olderSignedInputTokens(request) }
   if (signedAsStored(request, usage)) return null
   const hasVerifiedPreimages = request.responseAuth?.status === 'verified' && request.responseAuth.signedPreimages != null
   if (!matches && hasVerifiedPreimages && (request.signedInputTokens !== null || request.cachedInput || request.cache !== undefined)) {

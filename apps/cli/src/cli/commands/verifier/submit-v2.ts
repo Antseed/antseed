@@ -66,7 +66,8 @@ export interface SubmitV2Input {
   testTiming: TestTimingConfig | null
   /** IPFS publication; null when off (a DIFF or a billing FAULT is then held). */
   target: PublicationTarget | null
-  testGatewayUrl?: string
+  /** The only gateway other auditors' evidence is read from; the public ones when unset. */
+  ipfsGateway?: string | undefined
   dryRun: boolean
   runId?: string
   /** Pre-resolved epoch window and submission source (when `submit.ts` checked for completed runs before unlocking credentials). */
@@ -603,7 +604,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
     const reports = await reportsOnce(source)
     const guardsOver = (over: ModuleReports, queryModelAudits = source.queryModelAudits): Promise<ModuleGuards> => moduleGuards({
       source, reports: over, auditor: address, epoch, evidenceDir,
-      reader: createPublishedFlagReader({ ...source, queryModelAudits }, (cidPath) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})),
+      reader: createPublishedFlagReader({ ...source, queryModelAudits }, (cidPath) => fetchIpfsText(cidPath, { ipfsGateway: input.ipfsGateway })),
       diffHoldEpochs: input.config.verifier?.diffHoldEpochs ?? DIFF_HOLD_EPOCHS,
       timing: input.testTiming,
     })

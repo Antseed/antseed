@@ -31,6 +31,7 @@ import { billingExchange } from './exchange-billing.js'
 import { removePackages, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { kbfExchange } from './exchange-kbf.js'
 import { teeExchange } from './exchange-tee.js'
+import { parseIpfsGateway } from './ipfs-gateway.js'
 import { verifierTestTiming } from './run.js'
 import { pendingTransactionCount, waitForSubmitLock } from './submit-workflow.js'
 
@@ -43,6 +44,7 @@ const MODULES: readonly ExchangeModule[] = [kbfExchange, billingExchange, teeExc
 
 export interface ExchangeOptions {
   publishIpfs?: boolean
+  ipfsGateway?: string
   rpcUrl?: string
   keystore?: string
   skipVersionCheck?: boolean
@@ -53,6 +55,7 @@ export function registerVerifierExchangeCommand(verifier: Command): void {
     .command('exchange')
     .description('Exchange findings with the other auditors once: share finished audits with a DIFF or a billing FAULT and sellers that failed the TEE check, read theirs, and submit the ones that are answered (`verifier watch` does this by itself)')
     .option('--no-publish-ipfs', 'do not publish audit evidence to IPFS; audits with a DIFF or a FAULT are then not shared either (by default it is pinned to Pinata; needs PINATA_JWT)')
+    .option('--ipfs-gateway <url>', 'read other auditors\' evidence only through this HTTP(S) IPFS gateway (default: try ipfs.io, then other public gateways)', parseIpfsGateway)
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore instead of verifier.keystore or the data-dir identity')
     .option('--skip-version-check', 'exchange even if the latest release audits differently from this CLI, or the check cannot be made')
@@ -119,7 +122,7 @@ export class Exchanger {
         suite: requireVerificationSuite(config, overrides),
         target: options.publishIpfs === false ? null
           : testPublication ? { kind: 'local-test', directory: testPublication.directory } : { kind: 'pinata', jwt: process.env['PINATA_JWT']?.trim() ?? '' },
-        ...(testPublication ? { testGatewayUrl: testPublication.gatewayUrl } : {}),
+        ipfsGateway: testPublication?.gatewayUrl ?? options.ipfsGateway,
         ...(options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}),
         ...(signal ? { signal } : {}),
       })
@@ -151,7 +154,7 @@ export class Exchanger {
 }
 
 type ExchangeInput = Pick<ExchangeContext,
-  'config' | 'suite' | 'signer' | 'auditor' | 'dataDir' | 'evidenceDir' | 'banksDir' | 'target' | 'testGatewayUrl' | 'rpcUrl' | 'testTiming' | 'signal'
+  'config' | 'suite' | 'signer' | 'auditor' | 'dataDir' | 'evidenceDir' | 'banksDir' | 'target' | 'ipfsGateway' | 'rpcUrl' | 'testTiming' | 'signal'
 > & { network: ChannelNetwork }
 
 /** One exchange. Returns whether a part of it failed; every part is tried, and the next exchange tries again. */

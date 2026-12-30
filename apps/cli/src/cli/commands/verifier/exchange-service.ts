@@ -513,7 +513,7 @@ async function fetchEvidence(context: ExchangeContext, evidence: EvidenceFile): 
   }
   try {
     const bytes = await fetchIpfsBytes(uri.slice('ipfs://'.length), {
-      timeoutMs: 5 * 60_000, ...(context.testGatewayUrl ? { ipfsGateway: context.testGatewayUrl } : {}),
+      timeoutMs: 5 * 60_000, ipfsGateway: context.ipfsGateway,
     })
     const packed = decryptEvidence(Buffer.from(bytes), evidence)
     delete own.unfetched[uri]

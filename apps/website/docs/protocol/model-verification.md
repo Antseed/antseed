@@ -266,7 +266,7 @@ own buyer and reports the level it proves:
   by their payout address or by another address with the same payout address in that epoch, and TEE
   reports earn no auditor credits.
 
-The contract has its own migration, `M007`, and needs the four core contracts. A deployment without it works
+The migration `M007` deploys the contract together with the core contracts. A deployment without it works
 the same, without this bonus.
 
 ### Epochs

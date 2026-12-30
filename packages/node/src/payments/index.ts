@@ -44,8 +44,8 @@ export type { UsdcEthSwapClientConfig } from './evm/usdc-eth-swap-client.js';
 export * from './evm/verification/index.js';
 // The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
 export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';
-export { promptTokensOfBody } from './evm/tokenizer-usage.js';
-export { responseBodyInputUsage, signedResponseInputUsage } from './evm/tokenizer-signed-usage.js';
+export { promptTokensOfBody, promptTokensOfBodyBeforeDetailsSubset } from './evm/tokenizer-usage.js';
+export { responseBodyInputUsage, signedResponseInputTokensBeforeDetailsSubset, signedResponseInputUsage } from './evm/tokenizer-signed-usage.js';
 export type { SignedInputUsage } from './evm/tokenizer-signed-usage.js';
 export {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,

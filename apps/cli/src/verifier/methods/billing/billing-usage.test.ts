@@ -52,6 +52,7 @@ const PARITY: ReadonlyArray<{ name: string; answer: Record<string, unknown>; exp
   { name: 'Responses: input_tokens_details.cached_tokens is a part of input_tokens (never added, never lost)', answer: responsesAnswer({ input_tokens: 8000, input_tokens_details: { cached_tokens: 7200 }, output_tokens: 20, output_tokens_details: { reasoning_tokens: 0 } }), expect: { totalInput: 8000, cachedRead: 7200, cacheWrite: 0, outputTokens: 20, cacheFields: true } },
   { name: 'Responses: cached_tokens 0', answer: responsesAnswer({ input_tokens: 8000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 20 }), expect: { totalInput: 8000, cachedRead: 0, cacheWrite: 0, outputTokens: 20, cacheFields: true } },
   { name: 'Responses: cached_tokens null still makes input_tokens the whole input', answer: responsesAnswer({ input_tokens: 8000, input_tokens_details: { cached_tokens: null }, output_tokens: 20 }), expect: { totalInput: 8000, cachedRead: 0, cacheWrite: 0, outputTokens: 20, cacheFields: true } },
+  { name: 'prompt_tokens_details.cached_tokens beside input_tokens is a part of it (never added)', answer: responsesAnswer({ input_tokens: 8000, prompt_tokens_details: { cached_tokens: 7200 }, output_tokens: 20 }), expect: { totalInput: 8000, cachedRead: 7200, cacheWrite: 0, outputTokens: 20, cacheFields: true } },
   { name: 'Responses: input_tokens_details omitted', answer: responsesAnswer({ input_tokens: 8000, output_tokens: 20, total_tokens: 8020 }), expect: { totalInput: 8000, cachedRead: 0, cacheWrite: 0, outputTokens: 20, cacheFields: false } },
 ]
 

@@ -72,7 +72,7 @@ const IFACES = {
 /** The answer of each view, or a function of its arguments. */
 type Answers = { [K in keyof typeof IFACES]: Record<string, unknown[] | ((...args: unknown[]) => unknown[])> };
 
-/** One deployment, wired as M006 leaves it. */
+/** One deployment, wired with the core contracts only. */
 const wired = (): Answers => ({
   auditorRegistry: { emissionsGate: [GATE] },
   verificationRegistry: { emissionsGate: [GATE], moduleSlotPlusOne: [1] },
@@ -98,7 +98,7 @@ const wired = (): Answers => ({
   teeAttestationAudits: {},
 });
 
-/** The same deployment after M007: the TEE module in slot 1. */
+/** The same deployment with the TEE module in slot 1. */
 const wiredWithTee = (): Answers => {
   const answers = wired();
   answers.verificationRegistry.moduleSlotPlusOne = (module) => [module === TEE ? 2 : 1];
