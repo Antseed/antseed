@@ -314,6 +314,14 @@ export const VIDEO_JOB_HOLD_CODES = {
 export type VideoJobHoldCode = typeof VIDEO_JOB_HOLD_CODES[keyof typeof VIDEO_JOB_HOLD_CODES];
 
 /**
+ * Error code of a seller's retryable 429 (`{ error: { code } }`, with `retry-after`): before the
+ * buyer's first payment on a session channel, the paid requests still running on it already use
+ * its reserve. It lifts once the buyer pays for the first answer, so buyers retry the request on
+ * the same seller.
+ */
+export const CHANNEL_RESERVE_IN_FLIGHT_CODE = 'channel_reserve_in_flight';
+
+/**
  * Seller tells buyer that the current cumulative authorization is insufficient.
  * After every served request the seller includes the cost of that request so
  * the buyer can validate before signing a new SpendingAuth.

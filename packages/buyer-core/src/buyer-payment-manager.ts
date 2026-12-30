@@ -152,7 +152,21 @@ function workerDeliveryProblem(
   }
   if (delivery.state === 'pending') return 'the worker\'s answer was not verified in time';
   if (delivery.state === 'failed' || !delivery.usage) return 'the worker\'s answer did not verify';
-  const usage = delivery.usage;
+  const problem = billedPastWorkerUsage(delivery.usage, payload, pricing, unitBilled);
+  // A pool seller on an older release bills one usage shape by its older reading: its claim holds when it fits
+  // the worker's authenticated usage read that way (never the pool's clear copy).
+  const older = delivery.usage.beforeDetailsSubset;
+  if (problem && older && billedPastWorkerUsage(older, payload, pricing, unitBilled) === null) return null;
+  return problem;
+}
+
+/** Why a claim bills past the worker's authenticated `usage` (in one reading of it), or null when it fits. */
+function billedPastWorkerUsage(
+  usage: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint },
+  payload: NeedAuthPayload,
+  pricing: ServicePricing | null | undefined,
+  unitBilled: boolean,
+): string | null {
   const input = BigInt(payload.inputTokens ?? '0');
   const cached = BigInt(payload.cachedInputTokens ?? '0');
   const output = BigInt(payload.outputTokens ?? '0');
@@ -228,6 +242,12 @@ export interface DeliveredResponse {
    * out, its connection closed, or the buyer cannot price it.
    */
   costUsdc: bigint;
+  /**
+   * Above `costUsdc`, the cost of the same answer as an older seller reads its usage
+   * (`extractUsageBeforeDetailsSubset`): the most its NeedAuth claim for the response counts as
+   * verified. Set only when that reading costs more. The buyer's own signing still pays `costUsdc`.
+   */
+  olderSellerCostUsdc?: bigint;
   /** The attempt ended after it was sent, with no answer. */
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
@@ -441,10 +461,13 @@ export class BuyerPaymentManager {
   /** Colony-pool requests and their worker deliveries, for the node's lifetime (see WorkerDeliveryTracker). */
   // A verified worker request is kept while it is still owed: recorded at a
   // cost not counted yet, or counted with credit its worker has not been
-  // signed yet. An answer priced at zero owes nothing.
-  private readonly _workerDeliveries: WorkerDeliveryTracker = new WorkerDeliveryTracker((sellerPeerId: string, requestId: string): boolean =>
-    (this._requestLedgers.get(sellerPeerId)?.get(requestId)?.costUsdc ?? 0n) > 0n
-    || this._workerCreditDue.get(sellerPeerId)?.has(requestId) === true);
+  // signed yet. An answer priced at zero owes nothing, unless an older pool
+  // seller's reading of it (`olderSellerCostUsdc`) prices it above zero.
+  private readonly _workerDeliveries: WorkerDeliveryTracker = new WorkerDeliveryTracker((sellerPeerId: string, requestId: string): boolean => {
+    const record = this._requestLedgers.get(sellerPeerId)?.get(requestId);
+    return (record?.costUsdc ?? 0n) > 0n || (record?.olderSellerCostUsdc ?? 0n) > 0n
+      || this._workerCreditDue.get(sellerPeerId)?.has(requestId) === true;
+  });
   /**
    * requestId -> trusted buyer-owned billing identity, request facts, and mode.
    *
@@ -998,6 +1021,11 @@ export class BuyerPaymentManager {
       ? computeUsageCostUsdc(usage, pricing)
       : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
     record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
+    // What is owed comes from the worker's authenticated usage alone: an older pool seller's reading of it (never
+    // the response the buyer parsed, which the pool's clear usage could have shaped) is the most its claim counts.
+    const older = pricing && usage.beforeDetailsSubset ? computeUsageCostUsdc(usage.beforeDetailsSubset, pricing) : 0n;
+    if (older > record.costUsdc) record.olderSellerCostUsdc = older;
+    else delete record.olderSellerCostUsdc;
     record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
   }
 
@@ -2242,7 +2270,7 @@ export class BuyerPaymentManager {
       }
     }
     // A worker request evicted unpaid is never paid: its late answer owes nothing.
-    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n } : { ...delivered });
+    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n, olderSellerCostUsdc: undefined } : { ...delivered });
     this._priceFromWorkerUsage(sellerPeerId, requestId);
   }
 
@@ -2745,7 +2773,11 @@ export class BuyerPaymentManager {
       );
       return false;
     }
-    if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
+    // A positive claim also meets a record whose own cost is zero but whose older reading is not
+    // (`olderSellerCostUsdc`: all cached input at a zero cached price, say): an older seller bills that one.
+    const claimsCost = hasPositiveCost(payload.lastRequestCost);
+    const recordPriced = (rec: DeliveredResponse): boolean => rec.costUsdc > 0n || (claimsCost && (rec.olderSellerCostUsdc ?? 0n) > 0n);
+    if (record && claimsCost !== recordPriced(record)) {
       // One side puts a cost on the request and the other none: the buyer cut
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as
@@ -2758,7 +2790,7 @@ export class BuyerPaymentManager {
       if (!hasPositiveCost(payload.lastRequestCost) && !workerDelivery) record.sellerBilledNothing = true;
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
       record = undefined;
-    } else if (record?.costUsdc === 0n) {
+    } else if (record && !recordPriced(record)) {
       // Both sides put no cost on it: nothing is owed for it, and a worker
       // answer priced at zero is done (it holds no worker slot). Its price and
       // usage still bound the counts signed for it.
@@ -2928,8 +2960,11 @@ export class BuyerPaymentManager {
     // claim more than the response shows (an agent's internal tool turns, a
     // different usage report), so the frame is not refused: the rest is signed
     // only while it fits the overdraft window, like any prompt.
+    // An older seller reads one usage shape higher than this buyer does
+    // (`olderSellerCostUsdc`); its claim is judged against that reading, so the
+    // difference does not use up the overdraft window and stall it.
     const verifiableCost = record
-      ? this._costCeilingWithTolerance(record.costUsdc, requestBilling)
+      ? this._costCeilingWithTolerance(record.olderSellerCostUsdc ?? record.costUsdc, requestBilling)
       : 0n;
     if (verifiedCostDelta > verifiableCost) {
       debugWarn(

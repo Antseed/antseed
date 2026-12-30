@@ -22,6 +22,7 @@ import {
   makeChannelsDomain,
   readReceiptRoot,
 } from '@antseed/protocol/signatures';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
 import { DepositsClient } from '../src/payments/evm/deposits-client.js';
 import type { ReceiptRequest } from '../src/payments/seller-receipt-ledger.js';
@@ -29,8 +30,9 @@ import { setupBuyerSellerStack, type BuyerSellerStack, type BuyerSellerStackOpti
 
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
 const WORKERS = '0x' + 'ab'.repeat(20);
-const CHAIN_ID = 31337;
-const CHANNELS = '0x' + 'cc'.repeat(20);
+const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
+const CHAIN_ID = LOCAL_CHAIN.evmChainId;
+const CHANNELS = LOCAL_CHAIN.channelsContractAddress;
 /** 1,000 input and 100 output tokens at PRICE. */
 const REQUEST_COST = 1_200n;
 

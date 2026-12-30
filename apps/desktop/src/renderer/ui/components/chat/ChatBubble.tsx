@@ -3,8 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { BrowserIcon } from '@hugeicons/core-free-icons';
 import type { ReactNode } from 'react';
-import { MarkdownContent } from './chat-utils.js';
-import { findSensitiveChatArtifacts } from './chat-safety';
+import { MarkdownContent, collectMarkdownCopyPieces } from './chat-utils.js';
+import { stripZeroWidthChars } from './chat-safety';
+import { HIDDEN_ADDRESS_LABEL, RevealedAddressesContext, addressesIn, addressesInCopy, createRevealedAddresses, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
+import type { CopyPiece } from './revealed-addresses';
 import styles from './ChatBubble.module.scss';
 import { AttachmentViewer, type ViewerAttachment } from './AttachmentViewer';
 import { ChatCopyButton } from './ChatCopyButton';
@@ -234,6 +236,50 @@ function StreamingMarkdown({ text, highlightQuery, activeHighlight, blockUnsafeP
   );
 }
 
+const THINKING_PREVIEW_LENGTH = 120;
+
+/** `text` on one line. Zero-width characters go first, because `\s` matches one of them. */
+function collapseWhitespace(text: string): string {
+  return stripZeroWidthChars(text).replace(/\s+/g, ' ').trim();
+}
+
+/** What a closed thinking block shows of its text. */
+function getThinkingPreview(text: string): string {
+  const line = collapseWhitespace(text);
+  return line.length > THINKING_PREVIEW_LENGTH ? `${line.slice(0, THINKING_PREVIEW_LENGTH).trimEnd()}...` : line;
+}
+
+/** What looks like an address only because the preview cuts off the rest of a longer value, such as a hash. */
+function findCutValue(text: string): string | undefined {
+  const line = collapseWhitespace(text);
+  const start = line.slice(0, THINKING_PREVIEW_LENGTH);
+  const cut = addressesIn([start]).find((address) => start.endsWith(address));
+  // A link can start right after an address.
+  return /^(?!http|ftp|www\.)\w/i.test(line.slice(THINKING_PREVIEW_LENGTH)) ? cut : undefined;
+}
+
+/**
+ * The addresses that the preview of a thinking block hides in a place where the open block shows them. The
+ * preview is one line, so its markdown can split an address from its neighbours when the block does not, such as in indented code.
+ */
+function findHiddenByPreview(text: string, pieces: CopyPiece[]): string[] {
+  const preview = getThinkingPreview(text);
+  const previewPieces = collectMarkdownCopyPieces(preview);
+  const cutValue = findCutValue(text);
+  return addressesIn(previewPieces.filter((piece) => piece.shown).map((piece) => piece.source)).filter((address) => {
+    const place = new RegExp(`${address}|${HIDDEN_ADDRESS_LABEL.replace(/[[\]]/g, '\\$&')}`, 'g');
+    // For each place that has the address, in order: is it hidden there?
+    const hiddenPlaces = (source: string, sourcePieces: CopyPiece[]): boolean[] => {
+      const copied = collapseWhitespace(withHiddenAddresses(source, (other) => other !== address, sourcePieces));
+      return (copied.match(place) ?? []).map((match) => match !== address);
+    };
+    const inPreview = hiddenPlaces(preview, previewPieces);
+    if (address === cutValue) inPreview.pop();
+    const inBlock = hiddenPlaces(text, pieces);
+    return inPreview.some((hidden, index) => hidden && !inBlock[index]);
+  });
+}
+
 function ThinkingBlockView({ block, highlightQuery, activeHighlight, blockUnsafePaymentInstructions = false }: { block: ContentBlock; highlightQuery?: string; activeHighlight?: boolean; blockUnsafePaymentInstructions?: boolean }) {
   const [manualToggle, setManualToggle] = useState<boolean | null>(null);
   const isOpen = manualToggle ?? false;
@@ -246,13 +292,7 @@ function ThinkingBlockView({ block, highlightQuery, activeHighlight, blockUnsafe
   // the model is actively thinking instead of an apparently stuck/blank turn.
   if (!hasThinkingText && !block.streaming) return null;
 
-  const previewLength = 120;
-  const normalizedThinkingPreview = thinkingText.replace(/\s+/g, ' ').trim();
-  const preview = hasThinkingText
-    ? (normalizedThinkingPreview.length > previewLength
-        ? `${normalizedThinkingPreview.slice(0, previewLength).trimEnd()}...`
-        : normalizedThinkingPreview)
-    : 'Thinking...';
+  const preview = hasThinkingText ? getThinkingPreview(thinkingText) : 'Thinking...';
 
   return (
     <div className={`thinking-block${block.streaming ? ' streaming' : ''}${isOpen ? ' open' : ''}`}>
@@ -588,16 +628,34 @@ function isRenderableThinkingBlock(block: ContentBlock): boolean {
   return Boolean(block.streaming) || String(block.thinking || '').trim().length > 0;
 }
 
+type BlockRun = { kind: 'block'; block: ContentBlock; index: number } | { kind: 'thinking'; blocks: ContentBlock[]; index: number };
+
+/** `blocks` in order, with thinking blocks in a row as one run. */
+function groupThinkingRuns(blocks: ContentBlock[]): BlockRun[] {
+  const runs: BlockRun[] = [];
+  blocks.forEach((block, index) => {
+    const last = runs.at(-1);
+    if (block.type !== 'thinking') runs.push({ kind: 'block', block, index });
+    else if (last?.kind === 'thinking') last.blocks.push(block);
+    else runs.push({ kind: 'thinking', blocks: [block], index });
+  });
+  return runs;
+}
+
+function mergeThinkingText(blocks: ContentBlock[]): string {
+  return blocks
+    .map((block) => String(block.thinking || '').trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 function mergeThinkingBlocks(blocks: ContentBlock[], fallbackIndex = 0): ContentBlock {
   const first = blocks[0] ?? { type: 'thinking' };
   return {
     ...first,
     type: 'thinking',
     renderKey: String(first.renderKey || first.id || first.tool_use_id || `thinking-group-${fallbackIndex}`),
-    thinking: blocks
-      .map((block) => String(block.thinking || '').trim())
-      .filter(Boolean)
-      .join('\n\n'),
+    thinking: mergeThinkingText(blocks),
     streaming: blocks.some((block) => block.streaming),
   };
 }
@@ -636,29 +694,6 @@ function renderAssistantBlocks(blocks: ContentBlock[], options: AssistantBlockOp
   } = options;
   const nodes: ReactNode[] = [];
   let toolGroup: ContentBlock[] = [];
-  let thinkingGroup: ContentBlock[] = [];
-
-  const flushThinkingGroup = (): void => {
-    if (thinkingGroup.length === 0) return;
-    // A quiet chat keeps the agent's reasoning to itself: it names ids and files the user never needs.
-    if (quietWork) {
-      thinkingGroup = [];
-      return;
-    }
-    const first = thinkingGroup[0];
-    const index = blocks.indexOf(first);
-    nodes.push(renderBlock(
-      mergeThinkingBlocks(thinkingGroup, index >= 0 ? index : nodes.length),
-      index >= 0 ? index : nodes.length,
-      streaming,
-      messagePrefix,
-      conversationId,
-      highlightQuery,
-      activeHighlight,
-      blockUnsafePaymentInstructions,
-    ));
-    thinkingGroup = [];
-  };
 
   const flushToolGroup = (): void => {
     if (toolGroup.length === 0) return;
@@ -682,30 +717,30 @@ function renderAssistantBlocks(blocks: ContentBlock[], options: AssistantBlockOp
     toolGroup = [];
   };
 
-  const flushGroups = (): void => {
-    flushToolGroup();
-    flushThinkingGroup();
-  };
-
-  blocks.forEach((block, index) => {
-    if (block.type === 'tool_use') {
-      flushThinkingGroup();
-      toolGroup.push(block);
-      return;
+  for (const run of groupThinkingRuns(blocks)) {
+    if (run.kind === 'block' && run.block.type === 'tool_use') {
+      toolGroup.push(run.block);
+      continue;
     }
 
-    if (block.type === 'thinking') {
-      if (!isRenderableThinkingBlock(block)) return;
+    let { index } = run;
+    let block: ContentBlock;
+    if (run.kind === 'thinking') {
+      const thinking = run.blocks.filter(isRenderableThinkingBlock);
+      if (thinking.length === 0) continue;
       flushToolGroup();
-      thinkingGroup.push(block);
-      return;
+      // A quiet chat keeps the agent's reasoning to itself: it names ids and files the user never needs.
+      if (quietWork) continue;
+      index = run.index + run.blocks.indexOf(thinking[0]!);
+      block = mergeThinkingBlocks(thinking, index);
+    } else {
+      flushToolGroup();
+      block = run.block;
     }
-
-    flushGroups();
     nodes.push(renderBlock(block, index, streaming, messagePrefix, conversationId, highlightQuery, activeHighlight, blockUnsafePaymentInstructions));
-  });
+  }
 
-  flushGroups();
+  flushToolGroup();
   return nodes;
 }
 
@@ -924,32 +959,44 @@ function formatFileSize(bytes: number): string {
   return `${(mb / 1024).toFixed(1)} GB`;
 }
 
-function extractPlainText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return (content as ContentBlock[])
-      .filter((block) => block.type === 'text' || block.type === 'thinking')
-      .map((block) => (block.type === 'thinking' ? String(block.thinking || '') : String(block.text || '')))
-      .filter(Boolean)
-      .join('\n\n');
+type CopyContent = {
+  /** The text of a reply as Copy response copies it. */
+  raw: string;
+  /** `raw` as the bubble shows it: thinking blocks in a row are trimmed and shown as one, or not shown at all in a quiet chat. */
+  pieces: CopyPiece[];
+};
+
+function extractCopyContent(content: unknown, quietWork: boolean): CopyContent {
+  if (typeof content === 'string') return { raw: content, pieces: collectMarkdownCopyPieces(content) };
+  const raw: string[] = [];
+  const pieces: CopyPiece[] = [];
+  for (const run of groupThinkingRuns(Array.isArray(content) ? content as ContentBlock[] : [])) {
+    if (run.kind === 'block') {
+      if (run.block.type !== 'text') continue;
+      const text = String(run.block.text || '');
+      raw.push(text);
+      pieces.push(...collectMarkdownCopyPieces(text));
+      continue;
+    }
+    raw.push(...run.blocks.map((block) => String(block.thinking || '')));
+    const thinking = mergeThinkingText(run.blocks);
+    const thinkingPieces = collectMarkdownCopyPieces(thinking);
+    const hidden = quietWork ? [] : findHiddenByPreview(thinking, thinkingPieces);
+    pieces.push(...thinkingPieces.map((piece) => ({ ...piece, shown: piece.shown && !quietWork, hidden })));
   }
-  return '';
+  return { raw: raw.filter(Boolean).join('\n\n'), pieces };
 }
 
-function CopyResponseButton({ content }: { content: unknown }) {
-  const getText = useCallback(() => extractPlainText(content), [content]);
-  const confirmCopy = useCallback((text: string) => {
-    const artifacts = findSensitiveChatArtifacts(text);
-    if (artifacts.length === 0) return true;
-    return window.confirm(
-      'This response contains hidden addresses or gated links. Antseed will never ask you to send funds, deposit, top up, connect a wallet, or approve transactions from chat. Copy the original response anyway?',
-    );
-  }, []);
+function CopyResponseButton({ content, quietWork }: { content: unknown; quietWork: boolean }) {
+  const revealed = useRevealedAddresses();
+  const getText = useCallback(() => {
+    const { raw, pieces } = extractCopyContent(content, quietWork);
+    return withHiddenAddresses(raw, revealed.has, pieces);
+  }, [content, quietWork, revealed]);
 
   return (
     <ChatCopyButton
       getText={getText}
-      onBeforeCopy={confirmCopy}
       className={styles.copyResponseBtn}
       copiedClassName={styles.copyResponseBtnCopied}
       iconSize={16}
@@ -991,6 +1038,14 @@ type ChatBubbleProps = {
 
 export function ChatBubble({ message, streaming = false, onOpenPreview, conversationId, searchQuery, searchActive, quietWork = false }: ChatBubbleProps) {
   const metaParts = useMemo(() => buildChatMetaParts(message), [message]);
+  const [revealed] = useState(createRevealedAddresses);
+  const revealedAddresses = useMemo(() => ({
+    ...revealed,
+    inReply: () => {
+      const { raw, pieces } = extractCopyContent(message.content, quietWork);
+      return addressesInCopy(raw, pieces);
+    },
+  }), [revealed, message.content, quietWork]);
   const hasStreamingBlocks = useMemo(
     () =>
       Array.isArray(message.content) &&
@@ -1048,15 +1103,17 @@ export function ChatBubble({ message, streaming = false, onOpenPreview, conversa
     ) : null;
 
   return (
-    <div className={`${styles.chatBubble} ${message.role === 'user' ? styles.own : styles.other}`}>
-      {bubbleMeta}
-      <div>{content}</div>
-      {message.role !== 'user' && !isStreamingBubble ? (
-        <div className={styles.messageActions}>
-          <CopyResponseButton content={message.content} />
-          <RoutedModelIndicator message={message} />
-        </div>
-      ) : null}
-    </div>
+    <RevealedAddressesContext.Provider value={revealedAddresses}>
+      <div className={`${styles.chatBubble} ${message.role === 'user' ? styles.own : styles.other}`}>
+        {bubbleMeta}
+        <div>{content}</div>
+        {message.role !== 'user' && !isStreamingBubble ? (
+          <div className={styles.messageActions}>
+            <CopyResponseButton content={message.content} quietWork={quietWork} />
+            <RoutedModelIndicator message={message} />
+          </div>
+        ) : null}
+      </div>
+    </RevealedAddressesContext.Provider>
   );
 }

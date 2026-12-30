@@ -2630,7 +2630,7 @@ export class AntseedNode extends EventEmitter {
         providers: this._providers.map((p) => {
           // With provider IDs, buyers get the protocols they used to infer from the provider's name.
           const serviceApiProtocols = this._config.announceProviderIds
-            ? withDefaultServiceApiProtocols(p.name, p.services, p.serviceApiProtocols)
+            ? withDefaultServiceApiProtocols(p)
             : p.serviceApiProtocols;
           const isColonyPool = p.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
           return {

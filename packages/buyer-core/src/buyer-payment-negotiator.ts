@@ -41,7 +41,7 @@ import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usag
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
+import { extractUsageBeforeDetailsSubset, nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -51,7 +51,7 @@ import {
   extractUnitResponseUsage,
   type FinalUnitBillingResult,
 } from './unit-billing.js';
-import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
+import { AntseedRequestError, buyerFault, faultCodeOf, peerFault } from './errors.js';
 
 export interface BuyerNegotiatorConfig {
   /**
@@ -659,14 +659,14 @@ export class BuyerPaymentNegotiator {
     await this.sendPostResponseAuthTo(peer.peerId, conn);
   }
 
-  /** peerId-only variant of sendPostResponseAuth. */
-  async sendPostResponseAuthTo(peerId: PeerId, conn: BuyerConnection): Promise<void> {
+  /** peerId-only variant of sendPostResponseAuth. With `closing`, deposits too low for a top-up are no error. */
+  async sendPostResponseAuthTo(peerId: PeerId, conn: BuyerConnection, { closing = false }: { closing?: boolean } = {}): Promise<void> {
     if (!this._lockedPeers.has(peerId)) return;
     if (!this._lastResponseCost.has(peerId)) return;
-    await this._withPaymentWork(peerId, () => this._sendPerRequestAuth(peerId, conn));
+    await this._withPaymentWork(peerId, () => this._sendPerRequestAuth(peerId, conn, closing));
   }
 
-  private async _sendPerRequestAuth(peerId: PeerId, conn: BuyerConnection): Promise<void> {
+  private async _sendPerRequestAuth(peerId: PeerId, conn: BuyerConnection, closing = false): Promise<void> {
     const peer = { peerId };
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
 
@@ -692,7 +692,13 @@ export class BuyerPaymentNegotiator {
 
       if (topUpNeeded && this._isLiveChannel(peer.peerId, payload.channelId)) {
         debugLog(`[BuyerNegotiator] Reserve top-up needed for ${peer.peerId.slice(0, 12)}...`);
-        await this._bpm.topUpReserve(peer.peerId, pmux);
+        try {
+          await this._bpm.topUpReserve(peer.peerId, pmux);
+        } catch (err) {
+          // The reserve may already cover what is owed: a close goes on without the top-up.
+          if (!closing || faultCodeOf(err) !== 'buyer-deposits-insufficient') throw err;
+          debugLog(`[BuyerNegotiator] Closing without a reserve top-up: ${err instanceof Error ? err.message : err}`);
+        }
       }
     } catch (err) {
       debugWarn(`[BuyerNegotiator] Failed to send per-request SpendingAuth: ${err instanceof Error ? err.message : err}`);
@@ -774,7 +780,10 @@ export class BuyerPaymentNegotiator {
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
-    await this.sendPostResponseAuthTo(peerId, conn);
+    // It still tops up when the deposits allow it: if more is owed than the
+    // reserve holds and this close does not go through, the rest would
+    // otherwise stay unpaid once the channel is replaced.
+    await this.sendPostResponseAuthTo(peerId, conn, { closing: true });
     if (!this._isLiveChannel(peerId, session.sessionId)) {
       throw buyerFault(
         `Payment channel ${session.sessionId.slice(0, 18)}... with seller ${peerId.slice(0, 12)}... was retired before it could be closed`,
@@ -1305,8 +1314,9 @@ export class BuyerPaymentNegotiator {
     }
     const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+    const maxOutputTokens = requestBody ? requestedMaxOutputTokens(requestBody) : 0;
     const usage = requestBody
-      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(requestBody))
+      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, maxOutputTokens)
       : reportedUsage;
     if (usage !== reportedUsage) {
       debugWarn(
@@ -1329,6 +1339,20 @@ export class BuyerPaymentNegotiator {
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
+    // A seller on an older release adds `prompt_tokens_details.cached_tokens` beside `input_tokens`
+    // on top of the input. Its charge for such an answer is judged by its own reading, the higher
+    // one, so mixed versions keep working; a current seller bills the lower one.
+    let olderSellerCostUsdc: bigint | undefined;
+    if (pricing && !unitBilling && requestBody) {
+      const olderUsage = boundedUsage(
+        usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage,
+        requestBody.length,
+        elapsedMs,
+        maxOutputTokens,
+      );
+      const olderCost = computeCostUsdc(olderUsage.freshInputTokens, olderUsage.outputTokens, pricing, olderUsage.cachedInputTokens);
+      if (olderCost > costUsdc) olderSellerCostUsdc = olderCost;
+    }
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
 
     // What the seller may charge for this response, with its NeedAuth or
@@ -1336,6 +1360,7 @@ export class BuyerPaymentNegotiator {
     // delivered response: nothing is owed for it, either way.
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
+      ...(olderSellerCostUsdc !== undefined ? { olderSellerCostUsdc } : {}),
       service,
       ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
