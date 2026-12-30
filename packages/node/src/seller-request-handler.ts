@@ -2407,10 +2407,7 @@ export class SellerRequestHandler {
     prices: readonly ProviderTokenPricing[],
     unitModel: UnitBillingModelV1 | undefined,
   ): { cost: bigint; unitCost: bigint; inputTokens: number; maxOutputTokens: number } | null {
-    // The cheapest valid price, as the request is billed.
-    const tokenEstimate = prices
-      .map((pricing) => this._estimateMaxTokenRequestCostUsdc(request, pricing))
-      .reduce((cheapest, estimate) => (estimate && cheapest && estimate.cost < cheapest.cost ? estimate : cheapest));
+    const tokenEstimate = this._estimateMaxTokenRequestCostUsdc(request, prices);
     const unitEstimate = unitModel
       ? this._estimateUnitRequestCostUsdc(requestBilling, unitModel)
       : null;
@@ -2424,13 +2421,14 @@ export class SellerRequestHandler {
     };
   }
 
+  /** At the cheapest of the valid `prices`, as the request is billed. */
   private _estimateMaxTokenRequestCostUsdc(
     request: SerializedHttpRequest,
-    pricing: ProviderTokenPricing,
+    prices: readonly ProviderTokenPricing[],
   ): { cost: bigint; inputTokens: number; maxOutputTokens: number } | null {
     // A free model costs nothing whatever the size: skip parsing and token
     // estimation, which on multi-MB bodies were a large share of the seller's CPU.
-    if (isZeroTokenPricing(pricing)) {
+    if (prices.some(isZeroTokenPricing)) {
       return { cost: 0n, inputTokens: 0, maxOutputTokens: 0 };
     }
     const maxOutputTokens = this._requestedMaxOutputTokens(request);
@@ -2440,7 +2438,8 @@ export class SellerRequestHandler {
 
     const inputTokens = this._estimatedPromptTokens(request);
     return {
-      cost: computeCostUsdc(inputTokens, maxOutputTokens, pricing),
+      cost: prices.map((pricing) => computeCostUsdc(inputTokens, maxOutputTokens, pricing))
+        .reduce((cheapest, cost) => (cost < cheapest ? cost : cheapest)),
       inputTokens,
       maxOutputTokens,
     };

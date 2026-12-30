@@ -1,10 +1,15 @@
 import type { ServicePricing } from '@antseed/buyer-core/pricing';
-import type { Provider } from '../interfaces/seller-provider.js';
+import type { Provider, ProviderPricing, ProviderTokenPricingUsdPerMillion } from '../interfaces/seller-provider.js';
 import { isFreeUnitBillingModel } from './unit.js';
 
 /** A token price that charges something: a positive input, output or cached-input rate. */
 export function isChargeablePrice(price: ServicePricing | undefined): price is ServicePricing {
   return Boolean(price && (price.inputUsdPerMillion > 0 || price.outputUsdPerMillion > 0 || (price.cachedInputUsdPerMillion ?? 0) > 0));
+}
+
+/** A provider's token price for a service: the service's own, else the provider's default. */
+export function servicePriceOf(pricing: ProviderPricing, service: string | null): ProviderTokenPricingUsdPerMillion {
+  return (service ? pricing.services?.[service] : undefined) ?? pricing.defaults;
 }
 
 /**
@@ -16,7 +21,7 @@ export function isPricedProviderService(
   provider: Pick<Provider, 'pricing' | 'serviceUnitBillingModels'>,
   serviceId: string,
 ): boolean {
-  if (isChargeablePrice(provider.pricing.services?.[serviceId] ?? provider.pricing.defaults)) return true;
+  if (isChargeablePrice(servicePriceOf(provider.pricing, serviceId))) return true;
   return Object.values(provider.serviceUnitBillingModels?.[serviceId] ?? {})
     .some((model) => model !== undefined && !isFreeUnitBillingModel(model));
 }

@@ -1,12 +1,8 @@
 import type { ProviderPricing, ProviderTokenPricingUsdPerMillion } from '../interfaces/seller-provider.js';
+import { servicePriceOf } from './priced-service.js';
 
 /** Buyers refresh seller prices every 5 minutes: within this time after a change they can still act on the old one. */
 const REPLACED_PRICE_VALID_MS = 10 * 60_000;
-
-/** A provider's price for a service: its own, else the provider's default. */
-function servicePriceOf(pricing: ProviderPricing, service: string | null): ProviderTokenPricingUsdPerMillion {
-  return (service ? pricing.services?.[service] : undefined) ?? pricing.defaults;
-}
 
 function setPricing(target: ProviderPricing, { defaults, services }: ProviderPricing): void {
   target.defaults = defaults;

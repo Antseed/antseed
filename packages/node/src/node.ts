@@ -12,7 +12,7 @@ import { loadOrCreateIdentity } from "./p2p/identity.js";
 import type { PeerId } from "./types/peer.js";
 import type { PeerInfo, PeerVerificationResults } from "./types/peer.js";
 import { peerIdToAddress } from "./types/peer.js";
-import { isChargeablePrice, isPricedProviderService } from "./billing/priced-service.js";
+import { isChargeablePrice, isPricedProviderService, servicePriceOf } from "./billing/priced-service.js";
 import type {
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -869,7 +869,7 @@ export class AntseedNode extends EventEmitter {
       }
     }
     // Decided at start: whether the seller needs payments, and which services its free tier covers.
-    const charges = ({ defaults, services }: ProviderPricing, service: string) => isChargeablePrice(services?.[service] ?? defaults);
+    const charges = (prices: ProviderPricing, service: string) => isChargeablePrice(servicePriceOf(prices, service));
     for (const service of provider.services) {
       if (charges(pricing, service) !== charges(provider.pricing, service)) {
         throw new Error(`"${service}" changes between free and paid, which needs a seller restart`);
