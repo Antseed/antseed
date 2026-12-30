@@ -5817,6 +5817,10 @@ export class BuyerProxy {
       const queue = new SellerQueue(candidates, (candidate) => !unfunded || servesUnfunded(candidate))
       const isRateLimited = ({ selected }: QueuedSeller<(typeof candidates)[number]>): boolean => this._isRateLimited(
         buyerIdentity, selected.peerId, selected.offer.provider, selected.serviceId, this._now())
+      const isHealthy = (seller: QueuedSeller<(typeof candidates)[number]>): boolean => {
+        const health = selections.get(seller.selected)
+        return !health?.failing && !health?.coolingDown && !isRateLimited(seller)
+      }
       /**
        * Whether the next seller not asked yet goes before the retries: not one
        * that is failing or limited, nor any once the comparison is used, as its
@@ -5824,9 +5828,7 @@ export class BuyerProxy {
        */
       const untriedFirst = (): boolean => {
         const next = comparisonUsed ? undefined : queue.nextUntried()
-        if (!next) return false
-        const health = selections.get(next.selected)
-        return !health?.failing && !health?.coolingDown && !isRateLimited(next)
+        return next !== undefined && isHealthy(next)
       }
       const takeNext = () => queue.take(untriedFirst(), ({ peerId }) => {
         if (trace && peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
@@ -5880,9 +5882,9 @@ export class BuyerProxy {
         dispatchedTo.add(selected.peerId)
         if (queued.tries === 0) heldReply = null
         const fallbacks = queue.remaining()
-        // Sellers that asked this buyer to retry later are ordered last and
-        // are no fallback to time this one against: it keeps the full timeout.
-        const unmarkedLeft = fallbacks.some((fallback) => !isRateLimited(fallback))
+        // A busy seller is no alternative to this one, whether it waits for its
+        // retry or asked this buyer to come back later.
+        const alternatives = fallbacks.filter((fallback) => fallback.tries === 0 && !isRateLimited(fallback))
         for (let peerAttempt = queued.tries; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -5914,14 +5916,16 @@ export class BuyerProxy {
               routingConversationKey,
               extraAttempt: !comparisonUsed && fallbacks.length > 0,
               failedReply,
+              // Without a healthy seller to go to on a 429, this one's own retries cover more time than the buyer's.
+              handlesRateLimit: alternatives.some(isHealthy),
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would. Video and image generations keep
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
-              attemptTimeoutMs: unmarkedLeft && !nativeVideo && requestProtocol !== 'openai-images'
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1] ?? selected : selected, shape)
+              attemptTimeoutMs: alternatives.length > 0 && !nativeVideo && requestProtocol !== 'openai-images'
+                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
                 : null,
               teeBinding,
             },
@@ -6429,6 +6433,7 @@ export class BuyerProxy {
       routingConversationKey = null,
       extraAttempt = false,
       failedReply = null,
+      handlesRateLimit = false,
       attemptTimeoutMs = null,
       teeBinding = null,
     }: {
@@ -6438,6 +6443,8 @@ export class BuyerProxy {
       extraAttempt?: boolean
       /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
       failedReply?: DispatchFailure | null
+      /** Tell the seller to return an upstream 429 at once: the buyer then asks another one. */
+      handlesRateLimit?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
@@ -6490,8 +6497,7 @@ export class BuyerProxy {
         ...headersForPeer,
         'x-antseed-provider': selectedRoutePlan.provider,
         ...(latencyServiceId ? { 'x-antseed-service': latencyServiceId } : {}),
-        // Automatic routing acts on a 429 itself; a pinned request is sent once, so its seller goes on retrying.
-        ...(pinned ? {} : { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }),
+        ...(handlesRateLimit ? { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER } : {}),
       },
     }
     if (selectedRoutePlan.serviceId) {

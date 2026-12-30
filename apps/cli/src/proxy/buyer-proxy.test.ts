@@ -9291,15 +9291,15 @@ function proxyWithSeller(t: TestContext, usualMs = 1_000) {
 }
 
 /**
- * Sends a model request, moving the mocked clock a second at a time until it is answered. Fails
+ * Sends a model request, moving the mocked clock `stepMs` at a time until it is answered. Fails
  * after a minute of that clock: nothing moves the clock after that, so it would never be answered.
  */
-async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy) {
+async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy, stepMs = 1_000) {
   let done = false
   const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
-  for (let tick = 0; tick < 60 && !done; tick += 1) {
+  for (let elapsed = 0; elapsed < 60_000 && !done; elapsed += stepMs) {
     for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
-    t.mock.timers.tick(1_000)
+    t.mock.timers.tick(stepMs)
   }
   for (let i = 0; i < 10 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve))
   assert.ok(done, 'the request was not answered within a minute of the test clock')
@@ -9784,26 +9784,52 @@ for (const [name, withFailing, expected] of [
   ['the only other seller', false, ['cheap', 'extra', 'cheap']],
   ['the last seller not asked yet', true, ['cheap', 'pricier', 'extra', 'cheap']],
 ] as const) {
-  test(`${name} hangs while a rate-limited one waits for its retry: it is given up at its deadline`, async (t) => {
+  test(`${name} hangs while a rate-limited one waits for its retry: that one is asked again after the full request timeout`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
     const clock = makeTestClock()
     const { cheap, pricier, extra } = makeModelSellers()
     const peers = withFailing ? [cheap, pricier, extra] : [cheap, extra]
     const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
     recordUsualSpeed(proxy, peers)
+    let servedAt = 0
     const attempts: string[] = []
     ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: DeadlineSendOptions) => {
       attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
       options.onSellerStart?.(Date.now())
       if (attempts.length === 1) return tooManyRequests(request.requestId, '0', 'rate_limited')
       if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
-      if (peer.peerId === extra.peerId) await abortableSleep(3_600_000, options.signal)
+      if (peer.peerId === extra.peerId) {
+        // The node's own limit on a request, past the 30 s deadline of a seller with an alternative.
+        await abortableSleep(45_000, options.signal)
+        throw new Error(`Request ${request.requestId} timed out`)
+      }
+      servedAt = Date.now()
       return jsonResponse(request.requestId, 200, answer())
     }
     const res = await invokeOnSellerDeadlineClock(t, proxy)
     assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: [...expected] })
+    assert.ok(servedAt - 1_000_000 >= 45_000, `asked again after ${servedAt - 1_000_000} ms`)
   })
 }
+
+test('the last healthy seller keeps its full timeout while only a rate-limited one waits for its retry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  recordUsualSpeed(proxy, [cheap, extra])
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: DeadlineSendOptions) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    options.onSellerStart?.(Date.now())
+    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '0', 'rate_limited')
+    // Past the 30 s it would get with an alternative left.
+    await abortableSleep(35_000, options.signal)
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const res = await invokeOnSellerDeadlineClock(t, proxy)
+  assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['cheap', 'extra'] })
+})
 
 for (const [name, status, body] of [
   ['400', 400, { error: { message: 'this seller does not take the parameter' } }],
@@ -9921,6 +9947,41 @@ for (const [name, pinned, expected] of [
       body: { model: 'gpt-5', messages: [] },
     }))
     assert.deepEqual({ status: res.statusCode, attempts, upstreamCalls }, expected)
+  })
+}
+
+for (const [name, others] of [
+  ['the only seller of a model', 'none'],
+  ['a seller whose only alternative is failing', 'failing'],
+  ['the last healthy seller, after a busy one,', 'busy'],
+] as const) {
+  test(`${name} serves after 2 seconds of upstream 429s without a retry-after`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    const { cheap, extra } = makeModelSellers()
+    const [target, other] = others === 'busy' ? [extra, cheap] : [cheap, extra]
+    const peers = others === 'none' ? [target] : [cheap, extra]
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    if (others === 'failing') for (let i = 0; i < 10; i += 1) (proxy as any)._recordSellerFailure(other.peerId, 'gpt-5', 'HTTP 503')
+    t.mock.method(globalThis, 'fetch', async () => Date.now() - 1_000_000 < 2_000
+      ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'content-type': 'application/json' } })
+      : new Response(JSON.stringify(answer('served')), { status: 200, headers: { 'content-type': 'application/json' } }))
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      if (peer.peerId !== target.peerId) {
+        return others === 'busy' ? tooManyRequests(request.requestId, '0', 'rate_limited') : jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+      }
+      // The retries of `provider-openai-responses`.
+      return new Promise<SerializedHttpResponse>((resolve, reject) => {
+        const relay = new HttpRelay({
+          baseUrl: 'https://upstream.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
+          retryOn5xx: 3, retryBaseDelayMs: 1_000, retryStatusCodes: [429],
+        }, { onResponse: resolve })
+        relay.handleRequest(request).catch(reject)
+      })
+    }
+    // Steps as short as the buyer's own pauses (250 and 750 ms).
+    const res = await invokeOnSellerDeadlineClock(t, proxy, 250)
+    assert.equal(res.statusCode, 200, res.body)
+    assert.match(res.body, /served/)
   })
 }
 
