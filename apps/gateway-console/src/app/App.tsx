@@ -5,7 +5,7 @@ import { api, isApiError } from '../api'
 import type { Me } from '../api/types'
 import { Shell } from '../components/Shell'
 import { SellerShell } from '../components/SellerShell'
-import { ErrorAlert, LoadingRows } from '../components/ui'
+import { EmptyState, ErrorAlert, LoadingRows } from '../components/ui'
 import { canOpen, isSellerPage, movedPagePath, viewerFor, type PageId, NAV_ITEMS } from '../lib/nav'
 import { useBranding, useMe } from '../lib/queries'
 import { loginPath, rememberedReturnPath, rememberReturnPath } from '../lib/return-path'
@@ -127,9 +127,9 @@ function MemberConsole({ me, page }: { me: Me; page: string }) {
   }
   if (unavailable) {
     return (
-      <div className="gc-centered gc-stack">
-        <Alert tone="warning" title="Workspace not available">This link opens a workspace you do not have access to, or that no longer exists. Ask an admin to add you.</Alert>
-        <Button variant="ghost" onClick={() => navigate(pathWithoutParam(location, 'workspace'), { replace: true })}>Open {value.workspace.name} instead</Button>
+      <div className="gc-centered">
+        <EmptyState title="Workspace not available" body="This link is for a workspace that no longer exists or that you cannot open. An admin can add you to it."
+          action={<Button onClick={() => navigate(pathWithoutParam(location, 'workspace'), { replace: true })}>Open {value.workspace.name}</Button>} />
       </div>
     )
   }

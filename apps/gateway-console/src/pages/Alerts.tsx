@@ -186,7 +186,7 @@ function Destinations({ workspaceId, config, canManageVerifier }: { workspaceId:
     setDialog(null)
     setRotating(null)
     setDeleting(null)
-    toast(`${shut.label} was removed or can no longer be changed by you`, 'danger')
+    toast(`${shut.label} was removed or can no longer be changed by you`)
   }, [shut, toast])
   const invalidate = [qk.alertsScope(workspaceId)]
   const onWriteError = (error: Error) => {
