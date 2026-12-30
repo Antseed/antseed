@@ -105,8 +105,12 @@ vi.mock('@phala/dcap-qvl', () => {
     await hold
     return answer
   }
+  const certificates = (chain: string) => chain.split('-----BEGIN CERTIFICATE-----').length - 1
   const verify = (bytes: Uint8Array, collateral: FakeCollateral, nowSecs: number) => {
     const quote = parse(bytes)
+    // It wants the signer's issuer in the chain too, even when that is the root.
+    if (certificates(collateral.tcb_info_issuer_chain) < 2) throw new Error('Certificate chain is too short for TCB Info')
+    if (certificates(collateral.qe_identity_issuer_chain) < 2) throw new Error('Certificate chain is too short for QE Identity')
     const tcb = JSON.parse(collateral.tcb_info) as { fmspc: string; nextUpdate: string; levels: Record<number, string> }
     if (nowSecs > Date.parse(tcb.nextUpdate) / 1000) throw new Error('TCBInfo expired')
     if (tcb.fmspc !== quote.fmspc) throw new Error('Fmspc mismatch')
@@ -633,6 +637,16 @@ describe('TDX collateral from the seller', () => {
     await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
     Object.assign(service, { down: false, revoked: [], crlIssued: START - DAY })
     await expect(check(quote('00', 'machine-c'))).rejects.toThrow('Certificate is revoked')
+  })
+
+  it.each(['tcb_info_issuer_chain', 'qe_identity_issuer_chain'] as const)('keeps verifying when the %s in it leaves out the root', async (field) => {
+    await check()
+    const [signer] = PKI.tcbSigner.chain.split(/(?<=-----END CERTIFICATE-----\n)/)
+    const collateral = { ...await answerNow(), [field]: signer }
+    service.down = true
+    await expect(verifyQuote(quote(), collateral, now())).resolves.toMatchObject({ status: 'UpToDate' })
+    await expect(check(quote('00', 'machine-b'))).resolves.toMatchObject({ status: 'UpToDate' })
+    expect(service.fetches).toBe(1)
   })
 
   it('does not take it for a fetch', async () => {

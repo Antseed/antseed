@@ -243,6 +243,7 @@ async function loadDcap(): Promise<Dcap> {
 
 function toRawVerification({ verified, ...verifiedWith }: { verified: VerifiedReport } & TdxVerificationRecord): RawTdxVerification {
   const td = verified.report.asTd10()
+  const firstAttributes = td?.tdAttributes[0]
   return {
     status: verified.status,
     verifiedWith,
@@ -253,7 +254,7 @@ function toRawVerification({ verified, ...verifiedWith }: { verified: VerifiedRe
       rtMr2: td.rtMr2,
       rtMr3: td.rtMr3,
       reportData: td.reportData,
-      debug: td.tdAttributes.length > 0 ? (td.tdAttributes[0]! & 0x01) === 1 : null,
+      debug: firstAttributes === undefined ? null : (firstAttributes & 0x01) === 1,
     },
   }
 }
@@ -300,20 +301,13 @@ export async function verifyTdxEvidence(
       return { quoteEvidence: evidence, status: '', td: null, error: `Confidential Space token verification failed: ${msg(err)}` }
     }
   }
-  let quote: Uint8Array
-  let collateral: unknown
-  let binding: ReportDataBinding | undefined
-  let eventLog: DstackEvent[] | undefined
-  let appCompose: string | undefined
-  let rawEventLog: string | undefined
-  let vmConfig: string | undefined
-  let imageBuild: unknown
-  let origin: string | undefined
+  let decoded: ReturnType<typeof decodeTeeTdxEnvelope>
   try {
-    ;({ quote, collateral, binding, eventLog, appCompose, rawEventLog, vmConfig, imageBuild, origin } = decodeTeeTdxEnvelope(envelope))
+    decoded = decodeTeeTdxEnvelope(envelope)
   } catch (err) {
     return { quoteEvidence: evidence, status: '', td: null, error: `malformed tee-tdx evidence: ${msg(err)}` }
   }
+  const { quote, collateral, binding, eventLog, appCompose, rawEventLog, vmConfig, imageBuild, origin } = decoded
   try {
     const raw = await verifyQuote(quote, collateral, nowSecs)
     return {

@@ -26,13 +26,16 @@ export const COLLATERAL_PARTS = ['tcbInfo', ...SHARED_PARTS] as const
 export type SharedPartName = (typeof SHARED_PARTS)[number]
 export type CollateralPartName = (typeof COLLATERAL_PARTS)[number]
 
-/** A part that Intel signed and that is in date. */
-export interface CollateralPart {
-  /** The collateral fields it consists of. */
-  fields: Partial<QuoteCollateral>
-  /** In seconds. */
+/** In seconds. */
+interface PartDates {
   issuedAt: number
   nextUpdate: number
+}
+
+/** A part that Intel signed and that is in date. */
+export interface CollateralPart extends PartDates {
+  /** The collateral fields it consists of. */
+  fields: Partial<QuoteCollateral>
 }
 
 interface DerElement {
@@ -84,9 +87,11 @@ function toBytes(value: number[] | string): Buffer {
 
 /**
  * The first certificate of a PEM chain, once the chain leads to Intel's root and the certificate
- * has this common name: every TDX machine has a certificate under that root too.
+ * has this common name: every TDX machine has a certificate under that root too. `issuerChain` is
+ * that chain in one form, always with the root and only once. A chain needs neither to be genuine,
+ * but the DCAP library can refuse it, and then a cached part would fail every quote.
  */
-function trustedSigner(chain: string, commonName: string, root: X509Certificate, now: number): X509Certificate {
+function trustedSigner(chain: string, commonName: string, root: X509Certificate, now: number): { signer: X509Certificate; issuerChain: string } {
   const pems = chain.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g) ?? []
   const certificates = pems.map((pem) => new X509Certificate(pem))
   certificates.forEach((certificate, i) => {
@@ -101,18 +106,20 @@ function trustedSigner(chain: string, commonName: string, root: X509Certificate,
   })
   const [signer] = certificates
   if (!signer?.subject.split('\n').includes(`CN=${commonName}`)) throw new Error('signed by another certificate')
-  return signer
+  const belowRoot = certificates.filter(({ raw }) => !raw.equals(root.raw))
+  return { signer, issuerChain: [...belowRoot, root].join('') }
 }
 
 /** A TCB info or QE identity, once Intel's signer for these signed it. */
 function signedJson(json: string, signature: number[] | string, chain: string, root: X509Certificate, now: number) {
-  const signer = trustedSigner(chain, 'Intel SGX TCB Signing', root, now)
+  const { signer, issuerChain } = trustedSigner(chain, 'Intel SGX TCB Signing', root, now)
   if (signer.ca) throw new Error('signed by an authority')
   // Its signature is the two raw numbers, not DER.
   const key = { key: signer.publicKey, dsaEncoding: 'ieee-p1363' as const }
   if (!verifySignature('sha256', Buffer.from(json), key, toBytes(signature))) throw new Error('signature is invalid')
   const { id, fmspc, issueDate, nextUpdate } = JSON.parse(json) as { id: string; fmspc?: string; issueDate: string; nextUpdate: string }
-  return { id, fmspc, issuedAt: Date.parse(issueDate) / 1000, nextUpdate: Date.parse(nextUpdate) / 1000 }
+  const dates: PartDates = { issuedAt: Date.parse(issueDate) / 1000, nextUpdate: Date.parse(nextUpdate) / 1000 }
+  return { id, fmspc, issuerChain, dates }
 }
 
 /** The only elements in `der`, which must have these tags. */
@@ -127,7 +134,7 @@ function exactElements<Tags extends number[]>(der: Buffer, ...tags: Tags): { [i 
  * bytes around the signed part, and the DCAP library before 0.5.6 ignores a CRL it can't read, so
  * those bytes must be exactly what the RFC says.
  */
-function signedCrl(crl: number[] | string, issuer: X509Certificate) {
+function signedCrl(crl: number[] | string, issuer: X509Certificate): PartDates {
   const [certificateList] = exactElements(toBytes(crl), DER_SEQUENCE)
   const [tbsCertList, algorithm, signature] = exactElements(certificateList.content, DER_SEQUENCE, DER_SEQUENCE, DER_BIT_STRING)
   // The first byte of a BIT STRING counts its unused bits.
@@ -157,18 +164,18 @@ export function authenticParts(
   const { pck_crl, pck_crl_issuer_chain, root_ca_crl } = collateral
   const readers: Record<CollateralPartName, () => CollateralPart> = {
     tcbInfo: () => {
-      const { id, fmspc, ...dates } = signedJson(tcb_info, tcb_info_signature, tcb_info_issuer_chain, root, now)
+      const { id, fmspc, issuerChain, dates } = signedJson(tcb_info, tcb_info_signature, tcb_info_issuer_chain, root, now)
       if (id.toLowerCase() !== platform.tee || fmspc?.toLowerCase() !== platform.fmspc) throw new Error('TCB info of another platform')
-      return { fields: { tcb_info, tcb_info_signature, tcb_info_issuer_chain }, ...dates }
+      return { fields: { tcb_info, tcb_info_signature, tcb_info_issuer_chain: issuerChain }, ...dates }
     },
     qeIdentity: () => {
-      const { id, issuedAt, nextUpdate } = signedJson(qe_identity, qe_identity_signature, qe_identity_issuer_chain, root, now)
+      const { id, issuerChain, dates } = signedJson(qe_identity, qe_identity_signature, qe_identity_issuer_chain, root, now)
       if (id !== (platform.tee === 'tdx' ? 'TD_QE' : 'QE')) throw new Error('identity of another enclave')
-      return { fields: { qe_identity, qe_identity_signature, qe_identity_issuer_chain }, issuedAt, nextUpdate }
+      return { fields: { qe_identity, qe_identity_signature, qe_identity_issuer_chain: issuerChain }, ...dates }
     },
     pckCrl: () => {
-      const issuer = trustedSigner(pck_crl_issuer_chain, `Intel SGX PCK ${platform.ca === 'platform' ? 'Platform' : 'Processor'} CA`, root, now)
-      return { fields: { pck_crl, pck_crl_issuer_chain }, ...signedCrl(pck_crl, issuer) }
+      const { signer, issuerChain } = trustedSigner(pck_crl_issuer_chain, `Intel SGX PCK ${platform.ca === 'platform' ? 'Platform' : 'Processor'} CA`, root, now)
+      return { fields: { pck_crl, pck_crl_issuer_chain: issuerChain }, ...signedCrl(pck_crl, signer) }
     },
     rootCrl: () => ({ fields: { root_ca_crl }, ...signedCrl(root_ca_crl, root) }),
   }

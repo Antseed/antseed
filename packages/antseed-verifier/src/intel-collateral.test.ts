@@ -16,20 +16,24 @@ const [SIGNED, ALGORITHM, SIGNATURE] = (() => {
 })()
 
 type Signer = typeof PKI.root
+/** A certificate's own PEM, without the rest of its chain. */
+const pemOf = ({ chain }: Signer) => chain.slice(0, chain.indexOf('-----BEGIN', 1))
 const signedBy = (signer: Signer, name: 'tcb_info' | 'qe_identity', id: string) => {
   const json = JSON.stringify({ id, fmspc: '00', issueDate: new Date((NOW - DAY) * 1000).toISOString(), nextUpdate: new Date((NOW + DAY) * 1000).toISOString() })
   return { [name]: json, [`${name}_signature`]: signJson(signer, json), [`${name}_issuer_chain`]: signer.chain }
 }
 
-/** The names of the parts that pass, with some parts of genuine collateral replaced. */
-const passing = (replaced: Partial<QuoteCollateral> = {}) => Object.keys(authenticParts({
+/** The parts that pass, with some parts of genuine collateral replaced. */
+const partsWith = (replaced: Partial<QuoteCollateral> = {}) => authenticParts({
   ...signedBy(PKI.tcbSigner, 'tcb_info', 'TDX'),
   ...signedBy(PKI.tcbSigner, 'qe_identity', 'TD_QE'),
   pck_crl: [...PCK_CRL],
   pck_crl_issuer_chain: PKI.platformCa.chain,
   root_ca_crl: crl(PKI.root, NOW - DAY, utcTime(NOW + 30 * DAY)),
   ...replaced,
-} as QuoteCollateral, { tee: 'tdx', fmspc: '00', ca: 'platform' }, PKI.root.der, NOW))
+} as QuoteCollateral, { tee: 'tdx', fmspc: '00', ca: 'platform' }, PKI.root.der, NOW)
+/** Their names. */
+const passing = (replaced?: Partial<QuoteCollateral>) => Object.keys(partsWith(replaced))
 // Without the other parts, whose signatures take most of the time.
 const crlPasses = (bytes: Buffer) => passing({ pck_crl: [...bytes], tcb_info_issuer_chain: '', qe_identity_issuer_chain: '' }).includes('pckCrl')
 
@@ -37,6 +41,22 @@ describe('authentic parts of Intel collateral', () => {
   it('passes every genuine part', () => {
     expect(der(0x30, SIGNED, ALGORITHM, SIGNATURE)).toEqual(PCK_CRL)
     expect(passing()).toEqual(['tcbInfo', 'qeIdentity', 'pckCrl', 'rootCrl'])
+  })
+
+  it.each<[string, (signer: string, root: string) => string]>([
+    ['without the root', (signer) => signer],
+    ['with the root twice', (signer, root) => signer + root + root],
+    ['in another layout', (signer, root) => `Signer\n${signer.replaceAll('\n', '\r\n')}Root\n${root}`],
+  ])('gives a signing chain %s the one form that the DCAP library reads', (_case, chainOf) => {
+    const { tcbInfo, qeIdentity, pckCrl } = partsWith()
+    expect(utils.extractCerts(Buffer.from(tcbInfo!.fields.tcb_info_issuer_chain!))).toEqual([PKI.tcbSigner.der, PKI.root.der])
+    const signing = chainOf(pemOf(PKI.tcbSigner), PKI.root.chain)
+    const { tcb_info, tcb_info_signature, qe_identity, qe_identity_signature } = { ...tcbInfo!.fields, ...qeIdentity!.fields }
+    expect(partsWith({
+      tcb_info, tcb_info_signature, tcb_info_issuer_chain: signing,
+      qe_identity, qe_identity_signature, qe_identity_issuer_chain: signing,
+      pck_crl_issuer_chain: chainOf(pemOf(PKI.platformCa), PKI.root.chain),
+    })).toMatchObject({ tcbInfo, qeIdentity, pckCrl })
   })
 
   it('passes no CRL with a changed bit, so none that the DCAP library cannot read', () => {
