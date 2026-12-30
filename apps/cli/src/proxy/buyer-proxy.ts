@@ -6194,7 +6194,11 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    // The buyer's limits judge the offer the request goes through, which here need not be the seller's first or cheapest.
+    const pinnedPolicyRequest = refusedTranslation && selectedPlan
+      ? withProviderHeader(pinnedRequest, selectedPlan.provider)
+      : pinnedRequest
+    if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

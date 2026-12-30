@@ -5412,17 +5412,19 @@ test('a request that forces a function it does not have gets a 400, and no selle
  * Sends one Responses request through the router of `sellers`, over the real routing client with nothing cached: a request
  * it ranks asks for the models, then for the ranking. The router ranks every candidate in the order it got them.
  * A body with a `model` of its own goes past the router. `onRanked` runs before the ranking is answered, and sellers in
- * `down` answer 503.
+ * `down` answer 503. `policyRouter` holds the buyer's own limits.
  */
 async function askColdRouter(
   sellers: PeerInfo[],
   body: Record<string, unknown>,
-  { pinned = false, onRanked, down = [] }: { pinned?: boolean; onRanked?: (proxy: BuyerProxy) => void; down?: PeerInfo[] } = {},
+  { pinned = false, onRanked, down = [], policyRouter = permissiveRouter(), headers = {} }: {
+    pinned?: boolean; onRanked?: (proxy: BuyerProxy) => void; down?: PeerInfo[]; policyRouter?: unknown; headers?: Record<string, string>
+  } = {},
 ) {
   const routingPeer = makeRoutingPeer('d')
   const peers = [...sellers, routingPeer]
   const { events, telemetry } = makeTelemetry()
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, undefined, undefined, { telemetry })
+  const proxy = makeBuyerProxyWithPeers(peers, peers, policyRouter, undefined, undefined, undefined, { telemetry })
   setRouter(proxy, { kind: 'router', service: { peerId: routingPeer.peerId, provider: 'alpha', serviceId: 'alpha-route' } })
   const sent: Array<{ path: string; peerId: string; body: any }> = []
   const failed: string[] = []
@@ -5445,10 +5447,11 @@ async function askColdRouter(
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
     const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/responses`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify({ model: pinned ? `${routingPeer.peerId}@alpha-route` : 'antseed', input: 'hi', ...body }),
     })
-    const { error } = await res.json() as { error?: any }
+    const text = await res.text()
+    const { error } = (res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : { error: text }) as { error?: any }
     return { status: res.status, routerNamed: res.headers.has('x-antseed-router-peer-id'), error, sent, paths: sent.map(({ path }) => path), failed, events }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -5566,15 +5569,22 @@ test('a request whose tool choice only its own protocol can follow goes past the
   }
 })
 
-test('a seller with a cheaper offer for another API still gets a request whose tool choice only its own protocol can follow', async () => {
-  const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
-  // Two providers with the model, and one provider with it under two names.
+const flatPrice = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+
+/** Sellers with `model-a` at `chatUsd` over Chat Completions and at 2 over Responses: through two providers, or as two names of one. */
+function makeTwoOfferSellers(chatUsd: number): { twoProviders: PeerInfo; twoNames: PeerInfo } {
+  const price = flatPrice
   const twoProviders = makePeer('a', ['cheap', 'openai'])
   twoProviders.providerServiceApiProtocols = { cheap: { services: { 'model-a': ['openai-chat-completions'] } }, openai: { services: { 'model-a': ['openai-responses'] } } }
-  twoProviders.providerPricing = { cheap: { defaults: price(1), services: { 'model-a': price(1) } }, openai: { defaults: price(2), services: { 'model-a': price(2) } } }
+  twoProviders.providerPricing = { cheap: { defaults: price(chatUsd), services: { 'model-a': price(chatUsd) } }, openai: { defaults: price(2), services: { 'model-a': price(2) } } }
   const twoNames = makePeer('b', ['openai'])
   twoNames.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'], 'vendor/model-a': ['openai-responses'] } } }
-  twoNames.providerPricing = { openai: { defaults: price(1), services: { 'model-a': price(1), 'vendor/model-a': price(2) } } }
+  twoNames.providerPricing = { openai: { defaults: price(chatUsd), services: { 'model-a': price(chatUsd), 'vendor/model-a': price(2) } } }
+  return { twoProviders, twoNames }
+}
+
+test('a seller with a cheaper offer for another API still gets a request whose tool choice only its own protocol can follow', async () => {
+  const { twoProviders, twoNames } = makeTwoOfferSellers(1)
   for (const [peer, service] of [[twoProviders, 'model-a'], [twoNames, 'vendor/model-a']] as const) {
     peer.reputationScore = 90
     for (const model of ['model-a', `${peer.peerId}@model-a`, undefined]) {
@@ -5593,6 +5603,25 @@ test('a seller with a cheaper offer for another API still gets a request whose t
     resolvePeerRoutePlan(twoProviders, 'openai-responses', 'model-a', null, { serviceFilterMode, nativeOnly })?.provider
   twoProviders.providerServiceHealth = { openai: { services: { 'model-a': { status: 'failing', checkedAt: Date.now() } } } } as PeerInfo['providerServiceHealth']
   assert.deepEqual([plan(false), plan(true), plan(true, 'strict')], ['cheap', 'openai', 'cheap'])
+})
+
+test('a pinned seller is not sent a request through the only offer that can take it when that costs more than the buyer allows', async () => {
+  for (const [limit, chatUsd, allowed] of [[1.5, 1, false], [0, 0, false], [2, 1, true]] as const) {
+    const { twoProviders, twoNames } = makeTwoOfferSellers(chatUsd)
+    for (const peer of [twoProviders, twoNames]) {
+      peer.reputationScore = 90
+      for (const [model, headers] of [[`${peer.peerId}@model-a`, {}], ['model-a', { 'x-antseed-pin-peer': peer.peerId }]] as Array<[string, Record<string, string>]>) {
+        const policyRouter = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: flatPrice(limit) }) })
+        const pinned = await askColdRouter([peer], { ...HOSTED_CHOICE_REQUEST, model }, { policyRouter, headers })
+        const label = `limit ${limit}, ${peer.providers.length} provider(s), asked as ${model}`
+        assert.deepEqual([pinned.status, pinned.paths, pinned.failed], allowed ? [200, ['/v1/responses'], []] : [502, [], []], label)
+        if (!allowed) assert.match(pinned.error, /outside your buyer routing policy/)
+        // The cheaper offer is still there for a request that it can take.
+        const other = await askColdRouter([peer], { ...HOSTED_CHOICE_REQUEST, tool_choice: 'auto', model }, { policyRouter, headers })
+        assert.deepEqual([other.status, other.paths], [200, ['/v1/chat/completions']], label)
+      }
+    }
+  }
 })
 
 test('a recommended seller that needs a translation by the time it is asked is passed over when the tool choice can not be translated', async () => {
