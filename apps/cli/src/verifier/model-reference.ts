@@ -425,12 +425,12 @@ interface ModelReferenceBuild {
   finalize: () => Promise<void>
 }
 
-/** A new bank's model is to be asked on an attested seller, and none can answer. */
+/** A new bank's model is to be asked on an attested seller, and none qualifies. */
 class NoAttestedReferenceError extends Error {}
 
 /**
- * Builds a question set. When no attested seller qualifies for a model that is to be asked on one, or none answers, a new
- * bank is built at `referenceEndpoint`. When its seller fails later, `referenceEndpoint` answers for the rest of the call (`EndpointTakeover`).
+ * Builds a question set. When no attested seller qualifies for a model that is to be asked on one, a new bank is built at
+ * `referenceEndpoint`. When its seller fails, `referenceEndpoint` answers for the rest of the build (`EndpointTakeover`).
  */
 export async function buildModelReference(input: ModelReferenceBuildInput): Promise<ModelReferenceBuild> {
   const { config, settingsReference: settings } = input
@@ -830,13 +830,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   /** Moves a model whose attested seller failed to `referenceEndpoint`, for the rest of this call. */
   const leaveAttestedRoute = async (model: string, error: unknown): Promise<boolean> => {
     const key = normalized(model)
-    if (key === targetKey) {
-      // A new bank belongs to the source it starts on, so one whose seller never answered starts at `referenceEndpoint`.
-      if (discover && !startedOn && checkpoint.answers.length === 0 && !isContentFilterRefusal(error)) {
-        throw new NoAttestedReferenceError(`no attested seller answers (${asError(error).message})`)
-      }
-      return takeover!.after(error)
-    }
+    if (key === targetKey) return takeover!.after(error)
     const backup = endpointContrasts.get(key)
     if (!backup) return false
     if (!routesByModel.get(key)!.tee) return true

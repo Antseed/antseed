@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -1174,17 +1174,43 @@ test('a question set goes on at referenceEndpoint when its attested seller fails
   assert.ok(upstream.unattested.answers > 0)
 })
 
-test('a new question set whose attested seller never answers is built at referenceEndpoint, and stays there', async (context) => {
+test('a new question set whose attested seller never answers is asked at referenceEndpoint, within one request limit and paying nothing twice', async (context) => {
   let failing = true
-  const h = await contrastBuild(context, { answer: () => failing ? { statusCode: 402 } : undefined })
-  await assert.rejects(h.build({ maxNewRequests: 100 }), /request budget exhausted for this run/)
-  assert.match(h.logs.join('\n'), /no attested seller answers.*building the gpt-test question set at referenceEndpoint instead/)
+  const h = await contrastBuild(context, { answer: (_prompt, model) => failing && model === TEE_SERVICE ? { statusCode: 402 } : undefined })
+  const maxNewRequests = 100
+  await assert.rejects(h.build({ maxNewRequests }), /request budget exhausted for this run/)
+  assert.match(h.logs.join('\n'), /gpt-test is asked at referenceEndpoint from now on/)
+  assert.ok(h.buyer.asked.length + h.endpointAsked.length <= maxNewRequests, 'both sources share the limit of a run')
   failing = false
-  const asked = h.buyer.asked.length
+  const asked = h.askedOnSeller(TEE_SERVICE)
   const built = await h.build()
-  assert.deepEqual([h.buyer.asked.length, ...sourceOf(built)], [asked, 'test-source', false])
-  await built.finalize()
-  assert.deepEqual((await readdir(join(h.directory, '.checkpoints'))).filter((name) => name.endsWith('.json')), [])
+  assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
+  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
+  const { exchanges, upstream } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; attestation?: string }>; upstream: { unattested: { answers: number } } }
+  assert.ok(upstream.unattested.answers > 0)
+  assert.ok(exchanges.filter(({ model }) => model === 'upstream-test').every(({ attestation }) => !attestation), 'no answer claims an attestation')
+})
+
+test('repeated short runs of a build whose attested seller never answers stop at the build\'s request limit', async (context) => {
+  const h = await contrastBuild(context, {
+    answer: (_prompt, model) => model === TEE_SERVICE ? { statusCode: 402 } : undefined,
+    config: { referenceMaxRequestsPerBuild: 60 },
+  })
+  for (let run = 0; run < 5; run += 1) await assert.rejects(h.build({ maxNewRequests: 22 }), /request budget exhausted/)
+  assert.ok(h.buyer.asked.length + h.endpointAsked.length <= 60)
+})
+
+test('a seller that comes back while a new question set is started costs no paid answer', async (context) => {
+  let left = 50
+  const h = await contrastBuild(context, { answer: (_prompt, model) => model === TEE_SERVICE && left-- > 0 ? { statusCode: 503 } : undefined })
+  const built = await h.build()
+  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
+  const paid = (JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string }> }).exchanges
+  const answeredBySeller = h.askedOnSeller(TEE_SERVICE) - 50
+  const answeredByEndpoint = h.endpointAsked.filter(({ model }) => model === 'upstream-test').length
+  assert.ok(answeredBySeller > 0)
+  // The check of referenceEndpoint's thinking setting is kept with the answers too.
+  assert.equal(paid.filter(({ model }) => model === 'upstream-test').length, answeredBySeller + answeredByEndpoint)
 })
 
 test('a build that went on at referenceEndpoint stays there when it is resumed, also when its seller is back', async (context) => {
