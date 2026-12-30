@@ -120,7 +120,10 @@ export class OutageRecovery {
     const outage = this._outages.get(peerId)
     if (!outage) return
     if (!(keepSellerOnly && outage.probeBlocked === 'seller')) outage.probeBlocked = null
-    for (const { serviceId, weight } of recent(outage.doubtful, now)) this.countFailure(peerId, serviceId, weight, now)
+    // Faded since each was counted, as in the health record: no more is taken back than is left there.
+    for (const { serviceId, weight, at } of recent(outage.doubtful, now)) {
+      this.countFailure(peerId, serviceId, fadedCount({ count: weight, at }, now), now)
+    }
     outage.doubtful = []
   }
 

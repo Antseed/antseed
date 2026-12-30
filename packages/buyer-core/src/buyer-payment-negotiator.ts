@@ -690,7 +690,8 @@ export class BuyerPaymentNegotiator {
       this._lastResponseCost.delete(peer.peerId);
       debugLog(`[BuyerNegotiator] Per-request SpendingAuth sent to ${peer.peerId.slice(0, 12)}... cumulative=${payload.cumulativeAmount}`);
 
-      if (topUpNeeded && this._isLiveChannel(peer.peerId, payload.channelId)) {
+      // A close is its own reason to top up, whatever request was answered last.
+      if (topUpNeeded && (closing || !this._bpm.refusesTopUp(peer.peerId, requestId)) && this._isLiveChannel(peer.peerId, payload.channelId)) {
         debugLog(`[BuyerNegotiator] Reserve top-up needed for ${peer.peerId.slice(0, 12)}...`);
         try {
           await this._bpm.topUpReserve(peer.peerId, pmux);

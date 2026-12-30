@@ -465,11 +465,11 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
  */
 function nextShortStreamSpeed(previous: number | null, outputTokens: number, streamMs: number | null): number | null {
   if (streamMs === null || outputTokens < MIN_SLOW_DRIP_TOKENS) return previous
-  const measured = throughputSample(outputTokens, streamMs)
+  const measurable = outputTokens >= MIN_THROUGHPUT_TOKENS && streamMs > 0
   const speed = streamMs > 0 ? Math.min(DEFAULT_TOKENS_PER_SECOND, outputTokens / (streamMs / 1000)) : DEFAULT_TOKENS_PER_SECOND
   const recovered = SHORT_STREAM_RECOVERED_SHARE * DEFAULT_TOKENS_PER_SECOND
-  if (previous === null) return measured === null && streamMs >= MIN_SLOW_DRIP_MS ? speed : null
-  if (measured !== null && speed >= recovered) return null
+  if (previous === null) return !measurable && streamMs >= MIN_SLOW_DRIP_MS ? speed : null
+  if (measurable && speed >= recovered) return null
   const next = ema(previous, speed)
   return next < recovered ? next : null
 }

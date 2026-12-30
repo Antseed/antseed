@@ -42,6 +42,7 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     handleNeedAuth: vi.fn(),
     authorizeSpending: vi.fn().mockResolvedValue(undefined),
     topUpReserve: vi.fn().mockResolvedValue(undefined),
+    refusesTopUp: vi.fn().mockReturnValue(false),
     cleanupSession: vi.fn(),
     clearLockConfirmation: vi.fn(),
     getActiveSession: vi.fn().mockReturnValue(null),
@@ -258,6 +259,23 @@ describe('BuyerPaymentNegotiator', () => {
         await expect(close()).rejects.toThrow(/did not answer/);
         expect(bpm.topUpReserve).toHaveBeenCalledOnce();
         expect(closeSent()).toBe(true);
+      });
+
+      it('a request that may lock nothing more gets none, but a close after it does', async () => {
+        const refusesTopUp = (bpm.refusesTopUp as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        const answered = () => negotiator.estimateCostFromResponse(peer, {
+          requestId: 'early', statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 50 } })),
+        }, undefined, 'early');
+        answered();
+        await negotiator.sendPostResponseAuth(peer, conn);
+        expect(bpm.signPerRequestAuth).toHaveBeenCalledOnce();
+        expect(refusesTopUp).toHaveBeenCalledWith(peer.peerId, 'early');
+        expect(bpm.topUpReserve).not.toHaveBeenCalled();
+        answered();
+        await expect(close()).rejects.toThrow(/did not answer/);
+        expect(bpm.topUpReserve).toHaveBeenCalledOnce();
       });
 
       it('a close stops on any other top-up failure', async () => {

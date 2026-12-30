@@ -72,6 +72,16 @@ const REQUEST_BILLING_TTL_MS = 5 * 60_000;
 const COVERED_REQUEST_TTL_MS = 60 * 60_000;
 const MAX_COVERED_REQUESTS = 10_000;
 const coveredRequestKey = (sellerPeerId: string, requestId: string): string => `${sellerPeerId.toLowerCase()}\n${requestId}`;
+/** Note `key`, oldest first, for as long as a covered request is remembered. */
+function rememberRequest(marks: Map<string, number>, key: string): void {
+  const now = Date.now();
+  for (const [id, markedAt] of marks) {
+    if (marks.size < MAX_COVERED_REQUESTS && now - markedAt < COVERED_REQUEST_TTL_MS) break;
+    marks.delete(id);
+  }
+  marks.delete(key);
+  marks.set(key, now);
+}
 /** Accepted video jobs awaiting delivery are remembered this long (matches job routes). */
 const VIDEO_JOB_TTL_MS = 30 * 24 * 60 * 60_000;
 const MAX_VIDEO_JOBS = 1_000;
@@ -469,6 +479,8 @@ export class BuyerPaymentManager {
    * they were marked. Nothing is owed for them, so a NeedAuth naming one is refused.
    */
   private readonly _coveredRequests = new Map<string, number>();
+  /** Requests whose payment must not top up the reserve (`refuseTopUp`), kept like the covered ones. */
+  private readonly _topUpRefusals = new Map<string, number>();
   /**
    * sellerPeerId -> requestId -> what the seller can still be paid for on the
    * active channel: a response the buyer received and priced, or an attempt it
@@ -2053,7 +2065,7 @@ export class BuyerPaymentManager {
     return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
   }
 
-  /** Answer this seller's NeedAuths without a reserve top-up until the returned function is first called. */
+  /** Answer this seller's NeedAuths that name no request without a reserve top-up until the returned function is first called. */
   holdTopUps(sellerPeerId: string): () => void {
     this._topUpHolds.set(sellerPeerId, (this._topUpHolds.get(sellerPeerId) ?? 0) + 1);
     let released = false;
@@ -2512,11 +2524,14 @@ export class BuyerPaymentManager {
       await this._handleOneOffNeedAuth(sellerPeerId, payload, paymentMux);
       return;
     }
-    // Also read on arrival: signing can wait until the answer is delivered, when the request is over.
-    const held = this._topUpHolds.has(sellerPeerId);
+    // A NeedAuth that names no request may be for any: also read on arrival, as signing can outlast the hold.
+    const held = !payload.requestId && this._topUpHolds.has(sellerPeerId);
     const topUp = await this._withSellerLock(sellerPeerId, () => this._signForNeedAuth(sellerPeerId, payload, paymentMux));
     // Delivered work is paid either way; without the top-up, a later NeedAuth or 402 asks for it again.
-    if (topUp && !held && !this._topUpHolds.has(sellerPeerId)) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'handleNeedAuth');
+    const refused = payload.requestId
+      ? this.refusesTopUp(sellerPeerId, payload.requestId)
+      : held || this._topUpHolds.has(sellerPeerId);
+    if (topUp && !refused) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'handleNeedAuth');
   }
 
   /**
@@ -3804,23 +3819,26 @@ export class BuyerPaymentManager {
     this._workerDeliveries.markFree(sellerPeerId, requestId);
     // Nothing is owed for it, even once the covered record below expires.
     this._requestLedgers.get(sellerPeerId)?.delete(requestId);
-    const key = coveredRequestKey(sellerPeerId, requestId);
-    const now = Date.now();
-    for (const [id, markedAt] of this._coveredRequests) {
-      if (this._coveredRequests.size < MAX_COVERED_REQUESTS && now - markedAt < COVERED_REQUEST_TTL_MS) break;
-      this._coveredRequests.delete(id);
-    }
-    this._coveredRequests.delete(key);
-    this._coveredRequests.set(key, now);
+    rememberRequest(this._coveredRequests, coveredRequestKey(sellerPeerId, requestId));
   }
 
   /**
    * A new attempt of `requestId` is going to `sellerPeerId`: a retry keeps the
    * request ID, and if this attempt is paid its NeedAuth is legitimate even when
-   * an earlier attempt was covered.
+   * an earlier attempt was covered, and may top up even when that one refused to (`refuseTopUp`).
    */
   releaseRequestCoverage(sellerPeerId: string, requestId: string): void {
     this._coveredRequests.delete(coveredRequestKey(sellerPeerId, requestId));
+    this._topUpRefusals.delete(coveredRequestKey(sellerPeerId, requestId));
+  }
+
+  /** Paying for this attempt of `requestId` never tops up the reserve, also once it was answered or given up. */
+  refuseTopUp(sellerPeerId: string, requestId: string): void {
+    rememberRequest(this._topUpRefusals, coveredRequestKey(sellerPeerId, requestId));
+  }
+
+  refusesTopUp(sellerPeerId: string, requestId: string | undefined): boolean {
+    return requestId !== undefined && this._topUpRefusals.has(coveredRequestKey(sellerPeerId, requestId));
   }
 
   /** Whether `sellerPeerId` served the current attempt of `requestId` from a free allowance. */

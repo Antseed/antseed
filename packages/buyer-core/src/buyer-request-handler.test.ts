@@ -73,7 +73,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false), holdTopUps: vi.fn(() => () => {}) },
+    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false), holdTopUps: vi.fn(() => () => {}), refuseTopUp: vi.fn() },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -800,6 +800,16 @@ describe('BuyerRequestHandler seller timing', () => {
       expect(await sent).toBe(fails ? 'failed' : 'ok');
       expect(steps).toEqual(noNewReserve ? [`hold ${chatPeer().peerId}`, 'pay', 'release'] : ['pay']);
     }
+  });
+
+  it('refuses a request that may not open a reserve but brings its own payment, before anything is stored or sent', async () => {
+    const { handler, negotiator, sendProxyRequest } = makeHandler([ok]);
+    const request = chatRequest();
+    for (const name of ['x-antseed-spending-auth', 'X-Antseed-Spending-Auth']) {
+      await expect(handler.sendRequest(chatPeer(), { ...request, headers: { ...request.headers, [name]: 'signed' } }, undefined, { noNewReserve: true }))
+        .rejects.toMatchObject({ code: 'invalid-request' });
+    }
+    for (const touched of [negotiator.applyExternalSpendingAuth, negotiator.bpm.holdTopUps, sendProxyRequest]) expect(touched).not.toHaveBeenCalled();
   });
 
   it('ends the payment wait of a request that may not open a reserve when it is aborted', async () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { SELLER_HEALTH_HALF_LIFE_MS } from '@antseed/node'
+import { SELLER_HEALTH_HALF_LIFE_MS, SellerHealthBook } from '@antseed/node'
 import { FORGIVE_INTERVAL_MS, OutageRecovery } from './outage-recovery.js'
 import { computeCooldownMs, PEER_HEALTH_COOLDOWN_STREAK } from './peer-health.js'
 
@@ -95,11 +95,25 @@ test('a doubtful failure is taken back only when the buyer side turns out to be 
     outages.countDoubtful(A, 'model-y', 1, T)
     if (rollBackAfter !== null) outages.rollBack(A, true, T + rollBackAfter)
     outages.setAside(A, 3, 50, T)
-    return outages.answered(A, 'model-x', T)
+    return outages.answered(A, 'model-x', T + (rollBackAfter ?? 0))
   }
   assert.equal(takenBack(null), 0)
-  assert.equal(takenBack(55_000), 0.5, 'the older hang stays')
+  assert.equal(takenBack(55_000), 0.5 * 0.5 ** (55_000 / SELLER_HEALTH_HALF_LIFE_MS), 'the older hang stays')
   assert.equal(takenBack(10 * 60_000), 0)
+})
+
+test('a late rollback takes back no more than is left of the doubtful failure: another one stays whole', () => {
+  const outages = new OutageRecovery()
+  const [mixed, unrelated] = [new SellerHealthBook(), new SellerHealthBook()]
+  for (const book of [mixed, unrelated]) book.recordFailure(A, 'model-x', T, 'response failed verification')
+  mixed.recordFailure(A, 'model-x', T, 'no answer within 60s')
+  outages.countDoubtful(A, 'model-x', 1, T)
+  outages.setAside(A, 3, 50, T)
+  const now = T + 60_000
+  outages.rollBack(A, true, now)
+  mixed.forgiveFailures(A, 'model-x', now, outages.answered(A, 'model-x', now))
+  const left = (book: SellerHealthBook): number => book.stats(A, 'model-x', now)!.failures
+  assert.ok(Math.abs(left(mixed) - left(unrelated)) < 1e-9, `${left(mixed)} instead of ${left(unrelated)}`)
 })
 
 test('an answer takes back the failures of its model in an outage, not those of another or of a seller never set aside', () => {

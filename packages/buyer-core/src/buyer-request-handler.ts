@@ -127,9 +127,10 @@ export interface RequestExecutionOptions {
    * Pay on the seller's open channel only, with what is locked in it now. When the request can only be paid with a
    * new or larger reserve (there is no channel, or it is exhausted, was never opened on-chain, cannot catch up or can
    * credit no more workers), it is rejected with a buyer fault. No reserve or top-up is signed or sent again, and an
-   * open channel is neither closed nor dropped. Until the seller's answer starts, its NeedAuths get no
-   * top-up either. It does not
-   * outwait the seller: `signal` also ends its payment wait, and a reserve 429 is returned instead of retried.
+   * open channel is neither closed nor dropped. Its own NeedAuths never get a top-up, also after it ended, nor do
+   * those that name no request until the seller's answer starts. It cannot bring its own payment
+   * (`x-antseed-spending-auth`). It does not outwait the seller: `signal` also ends its payment wait, and a reserve
+   * 429 is returned instead of retried.
    */
   noNewReserve?: boolean;
 }
@@ -236,6 +237,10 @@ export class BuyerRequestHandler {
     callbacks?: RequestStreamCallbacks,
     options?: RequestExecutionOptions,
   ): Promise<SerializedHttpResponse> {
+    // That header names a channel to pay on and is passed to the seller: refused before anything is stored or sent.
+    if (options?.noNewReserve && bringsSpendingAuth(req)) {
+      throw buyerFault(`noNewReserve cannot be combined with an ${ANTSEED_SPENDING_AUTH_HEADER} header`, 'invalid-request');
+    }
     const releaseTopUps = options?.noNewReserve ? this._deps.negotiator?.bpm?.holdTopUps(peer.peerId) : undefined;
     try {
       return await this._sendRequest(peer, req, callbacks, options, releaseTopUps);
@@ -277,6 +282,7 @@ export class BuyerRequestHandler {
       this._deps.registerPaymentMux(peer.peerId, negotiator.getOrCreatePaymentMux(peer.peerId, conn));
       // A retry reuses the request ID: an earlier covered attempt must not refuse this one's charge.
       negotiator.bpm?.releaseRequestCoverage(peer.peerId, req.requestId);
+      if (options?.noNewReserve) negotiator.bpm?.refuseTopUp(peer.peerId, req.requestId);
     }
 
     // Extract and strip x-antseed-spending-auth header if present (external auth compatibility)
@@ -1685,6 +1691,10 @@ function resolveRequestBilling(
   return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
 }
 
+function bringsSpendingAuth(request: SerializedHttpRequest): boolean {
+  return Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER);
+}
+
 /**
  * Free/paid gate for a final serialized request to `peer`, mirroring the exact
  * service extraction, billing-route resolution, and free predicate used in
@@ -1694,9 +1704,7 @@ export function isRequestFreeByPrice(
   peer: BuyerPeerView,
   request: SerializedHttpRequest,
 ): boolean {
-  if (Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER)) {
-    return false;
-  }
+  if (bringsSpendingAuth(request)) return false;
   const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
   if (videoRoute && !billingRoute?.unitModel) return false;
   return freeByPrice;

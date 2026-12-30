@@ -104,8 +104,9 @@ describe('BuyerPaymentManager top-up hold', () => {
     const { manager, mux, sent } = await sessionSignedUpTo(1_000n);
     const channelId = manager.getActiveSession(SELLER)!.sessionId;
     let signed = 1_000n;
-    const deliver = async (cost: bigint, requestId: string): Promise<void> => {
-      manager.recordDeliveredResponse(SELLER, requestId, { costUsdc: cost });
+    /** Without a `requestId` the seller asks for headroom and names no request. */
+    const deliver = async (cost: bigint, requestId?: string): Promise<void> => {
+      if (requestId) manager.recordDeliveredResponse(SELLER, requestId, { costUsdc: cost });
       const accepted = signed;
       signed += cost;
       await manager.handleNeedAuth(SELLER, {
@@ -113,67 +114,112 @@ describe('BuyerPaymentManager top-up hold', () => {
         requiredCumulativeAmount: signed.toString(),
         currentAcceptedCumulative: accepted.toString(),
         deposit: '10000000',
-        requestId,
-        lastRequestCost: cost.toString(),
+        ...(requestId ? { requestId, lastRequestCost: cost.toString() } : {}),
       }, mux);
       expect(manager.getCumulativeAmount(SELLER)).toBe(signed);
     };
     const topUps = () => sent.filter((auth) => auth.reserveMaxAmount != null).length;
-    return { manager, deliver, topUps };
-  };
 
-  it('tops up for other requests again once a request that may lock nothing more is being answered', async () => {
-    const { manager, deliver, topUps } = await payingSession();
     type Send = [unknown, (response: unknown, metadata: { streamingStart: boolean }) => void, (chunk: unknown) => Promise<void>];
-    let sent: Send | undefined;
+    let wire: Send | undefined;
     const handler = new BuyerRequestHandler({}, {
       localPeerId: toPeerId('4'.repeat(40)),
-      negotiator: { bpm: manager, getOrCreatePaymentMux: () => ({}), trackRequestBillingContext: () => {}, estimateCostFromResponse: () => {} } as never,
+      negotiator: {
+        bpm: manager, getOrCreatePaymentMux: () => ({}), trackRequestBillingContext: () => {},
+        estimateCostFromResponse: () => {}, estimateCostFromPartialResponse: () => {},
+      } as never,
       verificationStorage: null,
       verificationSampler: null,
       getConnection: async () => ({ state: ConnectionState.Connected, send: () => {}, on: () => {}, off: () => {} }) as never,
-      getMux: () => ({ sendProxyRequest: (...args: Send) => { sent = args; }, cancelProxyRequest: () => {}, activeRequestCount: () => 1 }) as never,
+      getMux: () => ({ sendProxyRequest: (...args: Send) => { wire = args; }, cancelProxyRequest: () => {}, activeRequestCount: () => 1 }) as never,
       getVerificationMux: () => ({ waitForResponseAuth: () => new Promise(() => {}) }) as never,
       registerPaymentMux: () => {},
     });
-    const request = { requestId: 'early', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"model":"k3","stream":true}') };
-    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
-    const early = handler.sendRequest(
-      { peerId: SELLER, providers: ['openai'], providerPricing: { openai: { defaults: pricing } } } as never,
-      request, { onResponseStart: () => {}, onResponseChunk: () => {} }, { noNewReserve: true },
-    );
-    while (!sent) await new Promise((resolve) => setTimeout(resolve, 0));
+    /** Sends a streamed request with the id `early` and returns once it is on the wire. */
+    const send = async (options: { noNewReserve?: boolean; signal?: AbortSignal }) => {
+      wire = undefined;
+      const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+      const answer = handler.sendRequest(
+        { peerId: SELLER, providers: ['openai'], providerPricing: { openai: { defaults: pricing } } } as never,
+        { requestId: 'early', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"model":"k3","stream":true}') },
+        { onResponseStart: () => {}, onResponseChunk: () => {} }, options,
+      ).then(({ statusCode }) => statusCode, (error: Error) => error.message);
+      while (!wire) await new Promise((resolve) => setTimeout(resolve, 0));
+      const [, respond, chunk] = wire;
+      return {
+        answer,
+        start: () => respond({ requestId: 'early', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) }, { streamingStart: true }),
+        end: () => chunk({ requestId: 'early', data: new TextEncoder().encode('data: [DONE]\n\n'), done: true }),
+      };
+    };
+    return { manager, deliver, topUps, send };
+  };
 
-    await deliver(9_500_000n, 'before the answer');
-    expect(topUps()).toBe(0);
-    sent[1]({ requestId: 'early', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) }, { streamingStart: true });
-    await deliver(1_000n, 'while it streams');
-    expect(topUps()).toBe(1);
+  it('never tops up for a request that may lock nothing more, also after it was answered or given up', async () => {
+    for (const ending of ['streaming', 'answered', 'aborted'] as const) {
+      const { deliver, topUps, send } = await payingSession();
+      const controller = new AbortController();
+      const early = await send({ noNewReserve: true, signal: controller.signal });
+      if (ending === 'aborted') controller.abort();
+      else early.start();
+      if (ending === 'answered') await early.end();
+      if (ending !== 'streaming') expect(await early.answer).toBe(ending === 'answered' ? 200 : 'Request early aborted');
+      await deliver(9_500_000n, 'early');
+      expect(topUps(), ending).toBe(0);
+      if (ending === 'streaming') await early.end();
 
-    await sent[2]({ requestId: 'early', data: new TextEncoder().encode('data: [DONE]\n\n'), done: true });
-    expect((await early).statusCode).toBe(200);
+      // Sent again as a normal request, it may.
+      const again = await send({});
+      again.start();
+      await again.end();
+      expect(await again.answer).toBe(200);
+      await deliver(1_000n, 'early');
+      expect(topUps(), ending).toBe(1);
+    }
   });
 
-  it('pays a NeedAuth without a top-up while a request that may lock nothing more waits, and tops up after it', async () => {
+  it('tops up for other requests while one that may lock nothing more waits', async () => {
+    const { deliver, topUps, send } = await payingSession();
+    const early = await send({ noNewReserve: true });
+    await deliver(9_500_000n, 'normal');
+    expect(topUps()).toBe(1);
+    early.start();
+    await early.end();
+    expect(await early.answer).toBe(200);
+  });
+
+  it('answers a NeedAuth that names no request without a top-up until the answer starts', async () => {
+    const { deliver, topUps, send } = await payingSession();
+    await deliver(6_000_000n, 'before');
+    const early = await send({ noNewReserve: true });
+    await deliver(900_000n);
+    expect(topUps()).toBe(0);
+    early.start();
+    await deliver(1_000n);
+    expect(topUps()).toBe(1);
+    await early.end();
+    expect(await early.answer).toBe(200);
+  });
+
+  it('holds top-ups until the last hold ends, also when one starts or ends while a NeedAuth is being signed', async () => {
     const { manager, deliver, topUps } = await payingSession();
+    await deliver(6_000_000n, 'before');
 
     const releases = [manager.holdTopUps(SELLER), manager.holdTopUps(SELLER)];
-    await deliver(9_500_000n, 'held');
+    await deliver(900_000n);
     releases[0]!();
     releases[0]!();
-    await deliver(1_000n, 'one still runs');
-    // It ends while the NeedAuth is being signed.
-    const late = deliver(1_000n, 'ends meanwhile');
+    await deliver(1_000n);
+    const late = deliver(1_000n);
     releases[1]!();
     await late;
-    // It starts while the NeedAuth is being signed.
-    const early = deliver(1_000n, 'starts meanwhile');
+    const early = deliver(1_000n);
     const release = manager.holdTopUps(SELLER);
     await early;
     release();
     expect(topUps()).toBe(0);
 
-    await deliver(1_000n, 'after');
+    await deliver(1_000n);
     expect(topUps()).toBe(1);
   });
 });

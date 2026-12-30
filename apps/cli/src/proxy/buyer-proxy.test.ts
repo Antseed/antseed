@@ -7602,9 +7602,9 @@ function recordedFirstTokenMs(proxy: BuyerProxy): Array<SellerSuccessSample['fir
   return times
 }
 /** `cheap` leads until it goes down; `pricier` always answers. `take` returns the sellers asked since the last call. */
-function makeRestartingSeller() {
+function makeRestartingSeller(protocol?: Parameters<typeof makeModelSellers>[0]) {
   const clock = makeTestClock()
-  const { cheap, pricier } = makeModelSellers()
+  const { cheap, pricier } = makeModelSellers(protocol)
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
   ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', cumulativeSigned: '0' }))
   const attempts: string[] = []
@@ -7661,6 +7661,74 @@ test('a restarted seller is noticed by one early request and gets its place back
   const next: string[] = []
   for (let i = 0; i < 40; i += 1) next.push(...await send(makeProxyRequest({ body: { model: 'gpt-5', messages: [{ role: 'user', content: `question ${i}` }] } })))
   assert.ok(next.includes(cheap.peerId), 'it shares the traffic again')
+})
+
+test('no error of a seller tried early reaches the client', async () => {
+  const failed = { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'partial' }] }] }
+  const cases: Array<[string, number, unknown, boolean]> = [
+    ['501', 501, { error: { message: 'not implemented' } }, false],
+    ['505', 505, { error: { message: 'no' } }, false],
+    ['a 200 that says it failed', 200, failed, true],
+  ]
+  for (const [name, status, body, mayBeCharged] of cases) {
+    for (const usualStatus of [200, 409]) {
+      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller(mayBeCharged ? 'openai-responses' : undefined)
+      ;(proxy as any)._node.sendRequestStream = undefined
+      const replies = (proxy as any)._node.sendRequest
+      if (mayBeCharged) {
+        const whole = { id: 'resp_0', status: 'completed', error: null, output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }] }
+        ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+          await replies(peer, request)
+          return jsonResponse(request.requestId, 200, whole)
+        }
+      }
+      await goDown()
+      clock.advance(10_000)
+      const answers = (proxy as any)._node.sendRequest
+      attempts.length = 0
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+        if (peer.peerId === cheap.peerId) {
+          attempts.push(peer.peerId)
+          return jsonResponse(request.requestId, status, body)
+        }
+        const answered = await answers(peer, request)
+        return usualStatus === 200 ? answered : jsonResponse(request.requestId, usualStatus, { error: { message: 'busy' } })
+      }
+      const res = await invokeProxy(proxy, modelRequest())
+      assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], name)
+      assert.equal(res.statusCode, usualStatus, name)
+      assert.equal(res.headers['x-should-retry'], mayBeCharged && usualStatus !== 200 ? 'false' : undefined, name)
+    }
+  }
+})
+
+test('an error stream of a seller tried early does not reach the client', async () => {
+  const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
+  await goDown()
+  clock.advance(10_000)
+  attempts.length = 0
+  const event = Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    attempts.push(peer.peerId)
+    const early = peer.peerId === cheap.peerId
+    const start = { requestId: request.requestId, statusCode: early ? 501 : 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+    const data = early ? Buffer.from('data: {"error":{"message":"not implemented"}}\n\n') : event
+    callbacks.onResponseStart?.(start, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data, done: false })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.alloc(0), done: true })
+    return { ...start, body: data }
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [] } }))
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  assert.equal(res.statusCode, 200)
+  assert.equal(res.body, event.toString())
+})
+
+test('a request that brings its own payment does not try a cooling seller early', async () => {
+  const { clock, pricier, send, goDown } = makeRestartingSeller()
+  await goDown()
+  clock.advance(10_000)
+  assert.deepEqual(await send(makeProxyRequest({ headers: { 'x-antseed-spending-auth': 'signed' }, body: { model: 'gpt-5', messages: [] } })), [pricier.peerId])
 })
 
 test('a seller that hung before failing waits out its cooldown', async (t) => {

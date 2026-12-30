@@ -2216,14 +2216,14 @@ export class BuyerProxy {
     }
   }
 
-  /** Whether the buyer can pay the seller on the channel it is using with it now: a stored row alone may be an old one, or used up. */
-  private _hasUsableChannel(buyerIdentity: string | undefined, peerId: string): boolean {
-    return this._sessionChannels(buyerIdentity)?.some((channel) => {
-      if (!channel.live || channel.peerId.toLowerCase() !== peerId.toLowerCase()) return false
+  /** Sellers the buyer can pay on the channel it is using with them now: a stored row alone may be an old one, or used up. */
+  private _usableChannelPeers(buyerIdentity: string | undefined): Set<string> {
+    const usable = (this._sessionChannels(buyerIdentity) ?? []).filter((channel) => {
       // A top-up still on its way does not count: what is locked now must do.
       const reserve = channel.confirmedReserve ?? channel.reserveCeiling
-      return reserve === null || BigInt(channel.cumulativeSigned) < BigInt(reserve)
-    }) ?? false
+      return channel.live && (reserve === null || BigInt(channel.cumulativeSigned) < BigInt(reserve))
+    })
+    return new Set(usable.map((channel) => channel.peerId.toLowerCase()))
   }
 
   private _attemptTimeoutMs(
@@ -5893,21 +5893,28 @@ export class BuyerProxy {
       // One request may try a cooling seller early, to notice that it is back. The usual first seller
       // is right behind it. Never against the routing policy or on a dearer seller (`mayGoEarly`): a new
       // conversation stays on the seller that answers it. Never a turn that has a seller's prompt cache
-      // to lose, a request that needs a new channel, a seller at its concurrency limit, or a video or
-      // image, which is not tried on two sellers.
+      // to lose, a request that needs a new channel or brings its own payment, a seller at its concurrency
+      // limit, or a video or image, which is not tried on two sellers.
       const usual = candidates[0]!
       let probe: typeof usual | undefined
+      const othersMs = new Map<typeof usual, number>()
       /** What the sellers other than `except` usually take to start answering. */
-      const othersFirstTokenMs = (except: typeof usual): number =>
-        typicalFirstTokenMs(candidates.map((other) => (other === except ? null : selections.get(other)?.firstTokenMs)))
+      const othersFirstTokenMs = (except: typeof usual): number => {
+        const ms = othersMs.get(except)
+          ?? typicalFirstTokenMs(candidates.map((other) => (other === except ? null : selections.get(other)?.firstTokenMs)))
+        othersMs.set(except, ms)
+        return ms
+      }
       if (usual !== explored && !preferredConversationPeerId && !(affinityKey && !routingConversationKey) && !nativeVideo && requestProtocol !== 'openai-images' && !requireTee && !requireVerified
-        && !isCoolingDown(this._peerHealth.get(usual.peer.peerId), this._now())) {
+        && !(ANTSEED_SPENDING_AUTH_HEADER in serializedReq.headers) && !isCoolingDown(this._peerHealth.get(usual.peer.peerId), this._now())) {
         const now = this._now()
         const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
+        let usableChannels: Set<string> | null = null
         probe = candidates.find((candidate) => {
           if (!isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now) || !this._outages.isProbeDue(candidate.peer.peerId, now)) return false
           const selection = selections.get(candidate)
-          if (!selection || (selection.channel !== 'free' && !this._hasUsableChannel(buyerIdentity, candidate.peerId))) return false
+          if (!selection) return false
+          if (selection.channel !== 'free' && !(usableChannels ??= this._usableChannelPeers(buyerIdentity)).has(candidate.peerId.toLowerCase())) return false
           if (selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency) return false
           if (this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)) return false
           if (!plan.mayGoEarly(candidate, usual)) return false
@@ -6056,7 +6063,7 @@ export class BuyerProxy {
                 )
                 : null,
               teeBinding,
-              noNewReserve: selected === probe,
+              probe: selected === probe,
             },
           )
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
@@ -6101,7 +6108,7 @@ export class BuyerProxy {
             countFailures(null)
             return result
           }
-          if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
+          if ((result.emptyAnswer || result.mayBeCharged) && result.statusCode >= 400) failedReply = result
           else if (failedReply) result.mayBeCharged = true
           lastRetry = result
           // A reserve 429 to an early retry is about the buyer's own unpaid work, and nothing was retried: no failure.
@@ -6555,7 +6562,7 @@ export class BuyerProxy {
       failedReply = null,
       attemptTimeoutMs = null,
       teeBinding = null,
-      noNewReserve = false,
+      probe = false,
     }: {
       gatewayRouted?: boolean
       freeOnly?: boolean
@@ -6567,8 +6574,11 @@ export class BuyerProxy {
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
       teeBinding?: string | null
-      /** Pay on the seller's open channel only, payment included in `attemptTimeoutMs`, and return any 402 instead of sending it to the client. */
-      noNewReserve?: boolean
+      /**
+       * The seller is tried early, before the one that would have gone first: pay on its open channel only, payment
+       * included in `attemptTimeoutMs`, and return any error it answers with instead of sending it to the client.
+       */
+      probe?: boolean
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
@@ -6657,18 +6667,20 @@ export class BuyerProxy {
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
-      // The seller may have charged for a 2xx that said it failed: only an empty one is asked of another seller, once.
-      if (retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
+      // The seller may have charged for a 2xx that said it failed: only an empty one is asked of another seller, once,
+      // and any of a seller tried early, whose error is not the client's to get.
+      if (probe && response.statusCode >= 400 || retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,
         gatewayAutoRoute,
         extraAttempt: extraAttempt && responseFault !== 'buyer',
-        buyerFault: responseFault === 'buyer' || noNewReserve,
+        buyerFault: responseFault === 'buyer',
       })) {
         return {
           ...dispatchFailure(response.statusCode, responseHeaders, response.body, { slow: latencyMs > PROBE_MAX_FAILURE_MS }),
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
+          ...(failedAnswer ? { mayBeCharged: true } : {}),
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
         }
       }
@@ -6859,7 +6871,7 @@ export class BuyerProxy {
       return { response: prepared, freeTierRefusal, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, modelNotFound, reserveInFlight }
     }
     const startTime = Date.now()
-    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs, noNewReserve)
+    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs, probe)
     const nodeRequestOptions = {
       signal: sellerClock.signal,
       pinned,
@@ -6868,7 +6880,7 @@ export class BuyerProxy {
       captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
       ...(buyerIdentity ? { buyerIdentity } : {}),
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
-      ...(noNewReserve ? { noNewReserve } : {}),
+      ...(probe ? { noNewReserve: true } : {}),
     }
     let streamedStatusCode = 0
     let streamStarted = false
@@ -6903,7 +6915,8 @@ export class BuyerProxy {
         const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
-            if (!metadata.streaming) return
+            // Nor is an error stream of a seller tried early passed on: it ends as a failed attempt below.
+            if (!metadata.streaming || probe && startResponse.statusCode >= 400) return
             streamStarted = true
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
