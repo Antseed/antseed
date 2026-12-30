@@ -109,6 +109,7 @@ See: [08-fingerprint-swarm.md](./08-fingerprint-swarm.md)
 | [06-security-overview.md](./06-security-overview.md) | Security | Cross-layer security model, controls, and hardening priorities |
 | [07-model-verification.md](./07-model-verification.md) | Verification | Verifying that the served model matches the advertised model (proposed) |
 | [08-fingerprint-swarm.md](./08-fingerprint-swarm.md) | Fingerprint Swarm | Torrent-style public distribution of signed fingerprint packs (proposed) |
+| [08-tee-wasm-attestation.md](./08-tee-wasm-attestation.md) | Verification | Attested Wasm workloads, per-request enclave receipts and end-to-end encryption to the enclave (`packages/tee-wasm`) |
 
 ## Version History
 

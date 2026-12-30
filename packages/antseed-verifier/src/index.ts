@@ -67,8 +67,10 @@ export { readMeasuredImagePolicy, readRequiredCaps } from './verifier.js'
 // Report_data binding schemes — the frozen registry the buyer verifies provider quotes against.
 // antseedRdV1 is the canonical compositional scheme (the node cap is its {peerId} instance);
 // noncePubkeySha256V1 is the foreign Chutes construction, replicated only to verify their quotes.
+// antseedRdV2 is the TEE + Wasm runtime's scheme (@antseed/tee-wasm).
 export {
   antseedRdV1,
+  antseedRdV2,
   noncePubkeySha256V1,
   aciKeysetV1,
   getReportDataScheme,
@@ -89,12 +91,19 @@ export { runVerify } from './verifier.js'
 export {
   makeTdxCap,
   defaultVerifyQuote,
+  createDcapVerifyQuoteFn,
   verifyTdxEvidence,
   isTcbAcceptable,
   NODE_TEE_CAP_ID,
   PROVIDER_TEE_CAP_ID,
 } from './caps/tee-tdx.js'
 export type { VerifyQuoteFn, RawTdxVerification, ParsedTdxQuote, TdMeasurements } from './caps/tee-tdx.js'
+export type {
+  TeeWasmTcbStatus,
+  TeeWasmTdMeasurements,
+  TeeWasmRawTdxVerification,
+  TeeWasmVerifyQuoteFn,
+} from './caps/tee-tdx.js'
 export type { ApprovedMeasurement, MeasuredImagePolicy } from './caps/measured-image.js'
 
 // GPU-CC capability and its injectable buyer-side seam (NRAS or offline local).

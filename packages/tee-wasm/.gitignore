@@ -1,0 +1,3 @@
+# The repository root ignores every dist/; the compiled guests are deliberate
+# fixtures, so tests run without a Zig toolchain (SPEC section 1).
+!guests/dist/

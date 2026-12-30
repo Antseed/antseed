@@ -1,6 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import { encodeFrame, decodeFrame, FrameDecoder } from './framing.js';
-import { MessageType, FRAME_HEADER_SIZE, MAX_PAYLOAD_SIZE } from './messages.js';
+import {
+  CONNECTION_CAPABILITY_ENCLAVE_E2E_V1,
+  CONNECTION_CAPABILITY_TEE_RECEIPT_V1,
+  FRAME_HEADER_SIZE,
+  MAX_PAYLOAD_SIZE,
+  MessageType,
+  TRANSPORT_ENCLAVE_E2E_CAP,
+  VERIFICATION_TEE_RECEIPT_CAP,
+} from './messages.js';
 
 const payload = new TextEncoder().encode('hello frames');
 
@@ -44,5 +52,22 @@ describe('frame codec', () => {
     const decoder = new FrameDecoder();
     expect(() => decoder.feed(bogus)).toThrow(/exceeds maximum/);
     expect(decoder.bufferedBytes).toBe(0);
+  });
+
+  it('round-trips a TEE receipt frame under its pinned code', () => {
+    expect(MessageType.VerificationTeeReceipt).toBe(0x81);
+    const receipt = new TextEncoder().encode('{"version":1,"requestId":"req-1"}');
+    const encoded = encodeFrame({ type: MessageType.VerificationTeeReceipt, messageId: 9, payload: receipt });
+    expect(encoded[0]).toBe(0x81);
+    const [frame] = new FrameDecoder().feed(encoded);
+    expect(frame).toMatchObject({ type: MessageType.VerificationTeeReceipt, messageId: 9 });
+    expect([...frame!.payload]).toEqual([...receipt]);
+  });
+
+  it('pins the enclave capability strings', () => {
+    expect(VERIFICATION_TEE_RECEIPT_CAP).toBe('verification.tee-receipt.v1');
+    expect(TRANSPORT_ENCLAVE_E2E_CAP).toBe('transport.enclave-e2e.v1');
+    expect(CONNECTION_CAPABILITY_TEE_RECEIPT_V1).toBe(VERIFICATION_TEE_RECEIPT_CAP);
+    expect(CONNECTION_CAPABILITY_ENCLAVE_E2E_V1).toBe(TRANSPORT_ENCLAVE_E2E_CAP);
   });
 });
