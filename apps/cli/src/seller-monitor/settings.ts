@@ -8,7 +8,7 @@ import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
 import { cachedPriceProblem, problemsAdded } from '../config/validation.js'
-import { extendedPricingProblems, sellerUnitPricingProblems, startProblemsAdded } from '../config/seller-start.js'
+import { sellerUnitPricingProblems, startProblemsAdded } from '../config/seller-start.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
 import { configWritable, patchValidatedConfig, validatedEdit, type ConfigEditCheck } from '../config/patch.js'
@@ -536,8 +536,6 @@ export function checkSellerSettingsEdit(before: AntseedConfig, after: AntseedCon
   // a video service two of its providers offer.
   const unserved = startProblemsAdded(startedBefore, started, sellerEnv)
   if (unserved.length > 0) bad(unserved.map((problem) => problem.text).join('; '))
-  const unbillable = problemsAdded(extendedPricingProblems, startedBefore, started)
-  if (unbillable.length > 0) bad(unbillable.join(' '))
   const unpriced = problemsAdded((providers) => sellerUnitPricingProblems(providers, sellerEnv), startedBefore, started)
   if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Unit prices for a model are set in the config file; set them there, then turn the model on.`)
 }

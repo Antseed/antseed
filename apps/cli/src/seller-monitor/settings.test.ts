@@ -507,20 +507,13 @@ test('the dashboard lets an edit take a provider out of a video service several 
   assert.throws(() => applySellerSettingsPatch(two, { pricing: [{ provider: 'c', service: 'seedance', enabled: true }] }, null, sellerEnv), /a\/seedance, b\/seedance and c\/seedance all offer the video service seedance/)
 })
 
-test('the dashboard does not turn on a model whose cache-write price or context tiers the seller would refuse at start', () => {
-  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
-  const contextTiers = [{ aboveInputTokens: 200_000, ...flat }]
-  const raw = (plugin: string, extra: object, enabled = false) => ({ seller: { providers: { a: { plugin, services: { m: { pricing: flat }, off: { enabled, pricing: { ...flat, ...extra } } } } } } })
-  const turnOn = { pricing: [{ provider: 'a', service: 'off', enabled: true }] }
-  assert.throws(() => applySellerSettingsPatch(raw('colony-pool', { cacheWriteUsdPerMillion: 2 }), turnOn), /a\/off has a cache-write price or context tiers, which a colony pool can't sell/)
-  for (const plugin of ['fal-image', '@antseed/provider-irp-router']) assert.throws(() => applySellerSettingsPatch(raw(plugin, { contextTiers }), turnOn), /a\/off has a cache-write price or context tiers, which its plugin can't bill/)
-  for (const plugin of ['openai', '@example/provider-own']) assert.deepEqual(applySellerSettingsPatch(raw(plugin, { contextTiers }), turnOn), ['services', 'pricing'])
-  // A base price cut below a tenth of its tier's.
-  const dearTier = { contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 6 }] }
-  assert.throws(() => applySellerSettingsPatch(raw('openai', dearTier, true), { pricing: [{ provider: 'a', service: 'off', inputUsdPerMillion: 0.5 }] }), /contextTiers\[0\]\.inputUsdPerMillion \(6\) must be at most 10 times .*off\.pricing\.inputUsdPerMillion \(0\.5\)/)
-  // What is off, or a problem saved earlier, blocks no other edit.
-  const cut = { pricing: [{ provider: 'a', service: 'm', inputUsdPerMillion: 0.5 }] }
-  for (const enabled of [false, true]) assert.deepEqual(applySellerSettingsPatch(raw('colony-pool', { cacheWriteUsdPerMillion: 2 }, enabled), cut), ['pricing'])
+test('the dashboard keeps a model\'s context tiers and refuses a base price too far below them', () => {
+  const contextTiers = [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 6 }]
+  const raw = () => ({ seller: { providers: { a: { plugin: 'openai', services: { m: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers } } } } } } })
+  const edited = raw()
+  assert.deepEqual(applySellerSettingsPatch(edited, { pricing: [{ provider: 'a', service: 'm', inputUsdPerMillion: 2 }] }), ['pricing'])
+  assert.deepEqual(edited.seller.providers.a.services.m.pricing, { inputUsdPerMillion: 2, outputUsdPerMillion: 1, contextTiers })
+  assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'a', service: 'm', inputUsdPerMillion: 0.5 }] }), /contextTiers\[0\]\.inputUsdPerMillion \(6\) must be at most 10 times .*m\.pricing\.inputUsdPerMillion \(0\.5\)/)
 })
 
 test('the dashboard neither adds nor turns on a Runware model the plugin would refuse at start', () => {

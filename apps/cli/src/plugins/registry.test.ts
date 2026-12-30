@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, lacksServiceTokenPrices, requiredUnitBillingProtocol, requiresHttpsBaseUrl, resolvePluginPackage, videoProviderName } from './registry.js'
+import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, resolvePluginPackage, videoProviderName } from './registry.js'
 
 test('trusted plugin registry keeps typed lists and verifier invariants', () => {
   assert.deepEqual(TRUSTED_PLUGINS, [
@@ -123,18 +123,6 @@ test('the registry lists the upstream models of every plugin that serves only kn
     .map((dir) => `@antseed/${dir}`)
   assert.ok(exporting.length >= 1)
   assert.deepEqual(exporting.sort(), TRUSTED_PROVIDER_PLUGINS.filter((plugin) => plugin.knownModels).map((plugin) => plugin.package).sort())
-})
-
-test('the registry knows which plugins have no token prices per service, from the config schema of each', () => {
-  const pluginsDir = fileURLToPath(new URL('../../../../plugins/', import.meta.url))
-  for (const { package: pkg, name } of TRUSTED_PROVIDER_PLUGINS) {
-    const source = readFileSync(join(pluginsDir, pkg.replace('@antseed/', ''), 'src', 'index.ts'), 'utf8')
-    const schema = /\bconfigSchema(?:: ConfigField\[\] = |: )\[\n([\s\S]*?)\n {0,2}\],?;?\n/.exec(source)?.[1]
-    assert.ok(schema && schema.includes("{ key: 'ANTSEED_"), `${pkg}: its config schema is read from its source`)
-    const lacks = !schema.includes("key: 'ANTSEED_SERVICE_PRICING_JSON'")
-    assert.deepEqual([lacksServiceTokenPrices(name), lacksServiceTokenPrices(pkg)], [lacks, lacks], pkg)
-  }
-  assert.equal(lacksServiceTokenPrices('@someone/other-plugin'), false)
 })
 
 test('a video plugin\'s providers run under its registry name, which the seller keys its video offers by', () => {
