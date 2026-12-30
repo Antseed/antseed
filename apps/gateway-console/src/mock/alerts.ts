@@ -32,7 +32,7 @@ function seed(workspaceId: string): void {
 
 export function mockAlerts(workspaceId: string): AlertsConfig {
   seed(workspaceId)
-  return { settings: settings.get(workspaceId)!, destinations: destinations.get(workspaceId)!, emailAvailable: true }
+  return { settings: settings.get(workspaceId)!, destinations: destinations.get(workspaceId)!, emailAvailable: true, verifierAvailable: false, verifier: null }
 }
 
 export function mockSaveAlertSettings(workspaceId: string, body: Record<string, unknown>): AlertSettings {
@@ -43,6 +43,7 @@ export function mockSaveAlertSettings(workspaceId: string, body: Record<string, 
     topupTarget: usd(body['topupTargetUsd']),
     limitWarnPercent: typeof body['limitWarnPercent'] === 'number' ? body['limitWarnPercent'] : null,
     repeatMinutes: typeof body['repeatMinutes'] === 'number' ? body['repeatMinutes'] : null,
+    ...(body['verifierRepeatMinutes'] === undefined ? {} : { verifierRepeatMinutes: body['verifierRepeatMinutes'] as number | null }),
   }
   settings.set(workspaceId, next)
   return next
