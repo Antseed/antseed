@@ -194,7 +194,8 @@ export class TrustSignalsClient {
     const totalPower = round2.value(totalPowerCall);
     const totalPoints = round2.value(totalPointsCall);
     for (const call of round2Calls) {
-      const signals = out.get(call.seller)!;
+      const signals = out.get(call.seller);
+      if (!signals) continue;
       const stats = round2.values(call.stats);
       const power = round2.value(call.power);
       const stake = round2.value(call.stake);

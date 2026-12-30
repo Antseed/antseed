@@ -1690,15 +1690,17 @@ export class AntseedNode extends EventEmitter {
     if (!client || peers.length === 0) return;
     const nowMs = Date.now();
     const targets: Array<{ peer: PeerInfo; agentId: number; services: string[] }> = [];
+    const servicesByAgent = new Map<number, Set<string>>();
     for (const peer of peers) {
       const agentId = peer.onChainAgentId;
       if (typeof agentId !== 'number' || !Number.isSafeInteger(agentId) || agentId <= 0) continue;
       const services = advertisedVerificationKeys(peer);
       if (services.length === 0) continue;
       targets.push({ peer, agentId, services });
+      servicesByAgent.set(agentId, new Set([...servicesByAgent.get(agentId) ?? [], ...services]));
     }
     if (targets.length === 0) return;
-    const stale = new Map<number, string[]>();
+    const staleAgents = new Set<number>();
     for (const target of targets) {
       const cached = this._verificationStatusCache.get(target.agentId);
       // Peers sharing an agent id can advertise different services; recent checks of all of this
@@ -1708,22 +1710,16 @@ export class AntseedNode extends EventEmitter {
         applyVerdicts(target.peer, target.services, cached);
         continue;
       }
-      const services = stale.get(target.agentId) ?? [];
-      for (const service of target.services) if (!services.includes(service)) services.push(service);
-      stale.set(target.agentId, services);
+      staleAgents.add(target.agentId);
     }
-    if (stale.size === 0) return;
+    if (staleAgents.size === 0) return;
     // One refresh covers every service any peer of that agent needs, including peers just
     // answered from the cache.
-    for (const target of targets) {
-      const services = stale.get(target.agentId);
-      if (!services) continue;
-      for (const service of target.services) if (!services.includes(service)) services.push(service);
-    }
+    const queries = [...staleAgents].map((agentId) => ({ agentId, services: [...servicesByAgent.get(agentId) ?? []] }));
     const fetchedAt = this._verdictReadClock.start();
     let read: Map<number, ServiceVerdicts> = new Map();
     try {
-      read = await client.readServiceVerdicts([...stale].map(([agentId, services]) => ({ agentId, services })));
+      read = await client.readServiceVerdicts(queries);
     } catch (err) {
       debugWarn(`[Node] On-chain verification read failed: ${err instanceof Error ? err.message : err}`);
     }
@@ -1733,7 +1729,7 @@ export class AntseedNode extends EventEmitter {
         if (!liveVerdicts(entry, now)) this._verificationStatusCache.delete(agentId);
       }
     }
-    for (const [agentId, services] of stale) {
+    for (const { agentId, services } of queries) {
       const verdicts = read.get(agentId);
       if (!verdicts || !this._verdictReadClock.orders(fetchedAt)) continue;
       const cached = this._verificationStatusCache.get(agentId);
@@ -1745,7 +1741,8 @@ export class AntseedNode extends EventEmitter {
     // stale window. It may not cover all of a peer's services, but what it says about the others,
     // and the agent's own multiplier, still count.
     for (const target of targets) {
-      if (!stale.has(target.agentId)) continue;
+      // An identity check can have moved the peer to another agent id during the read, whose verdicts these are not.
+      if (!staleAgents.has(target.agentId) || target.peer.onChainAgentId !== target.agentId) continue;
       const cached = this._verificationStatusCache.get(target.agentId);
       const known = cached && liveVerdicts(cached, now);
       if (!known) {

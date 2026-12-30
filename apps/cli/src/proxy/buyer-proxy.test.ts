@@ -1333,18 +1333,50 @@ test('sellers that discovery missed are tried in the order of the recommendation
 })
 
 for (const failure of ['transport failure', 'timeout'] as const) test(`a recommended seller that discovery missed is not tried after a ${failure} that later refusals followed`, async () => {
-  const { proxy, peers: [missed], request } = rankedRoutingWithOfflineSeller([{ serviceId: 'model-a', peerId: 'a'.repeat(40) }, { serviceId: 'model-b' }])
+  const { proxy, peers: [missed], state } = rankedRoutingWithOfflineSeller([{ serviceId: 'model-a', peerId: 'a'.repeat(40) }, { serviceId: 'model-b' }])
   const sent: SerializedHttpRequest[] = []
   proxy._node.sendRequest = async (_peer: PeerInfo, sentRequest: SerializedHttpRequest) => {
     sent.push(sentRequest)
     if (sent.length === 1 && failure === 'transport failure') throw new Error('Connection closed after dispatch')
     return { requestId: sentRequest.requestId, statusCode: sent.length === 1 ? 504 : 503, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"unavailable"}}') }
   }
-  const { statusCode, lookups } = await request()
-  assert.equal(statusCode, 503)
-  assert.deepEqual(lookups, [missed.peerId])
+  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))
+  assert.equal(response.statusCode, 503)
+  // A client that repeats the request could pay for it twice.
+  assert.equal(response.headers['x-should-retry'], 'false')
+  assert.deepEqual(state.lookups, [missed.peerId])
   assert.deepEqual(sent.map((entry) => JSON.parse(Buffer.from(entry.body).toString()).model), ['model-b', 'model-b', 'model-b'])
   assert.equal(new Set(sent.map((entry) => entry.requestId)).size, 1)
+})
+
+test('the client may repeat a routed request only when every seller clearly refused it', async () => {
+  for (const [first, last, expected] of [[503, 503, undefined], [504, 409, 'false'], [409, 409, undefined], ['transport failure', 409, 'false'], ['transport failure', 503, 'false']] as const) {
+    const { proxy } = makeRankedRoutingFixture([], [{ serviceId: 'model-b' }])
+    let sent = 0
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      const status = (sent += 1) === 1 ? first : last
+      if (status === 'transport failure') throw new Error('Connection closed after dispatch')
+      return jsonResponse(request.requestId, status, { error: { message: 'unavailable' } })
+    }
+    const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))
+    assert.deepEqual([response.statusCode, response.headers['x-should-retry']], [last, expected], `${first}, then ${last}`)
+    assert.ok(sent > 1)
+  }
+})
+
+test('a missed seller is forgotten when it ages out of the known sellers while scans find others', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { proxy, peers: [gone, live], state, request } = rankedRoutingWithOfflineSeller()
+  state.scan = [live]
+  await request()
+  assert.equal(proxy._missedSellers.has(gone.peerId), true)
+  // Still known: the miss stays.
+  await proxy._refreshPeersNow()
+  assert.equal(proxy._missedSellers.has(gone.peerId), true)
+  t.mock.timers.setTime(Date.now() + 2 * 60 * 60_000 + 1)
+  await proxy._refreshPeersNow()
+  assert.deepEqual(proxy._cachedPeers.map((peer: PeerInfo) => peer.peerId), [live.peerId])
+  assert.deepEqual([...proxy._missedSellers.keys()], [])
 })
 
 test('a recommended seller that discovery missed is not asked again for a model that an entry without a seller already asked it for', async () => {
@@ -8073,6 +8105,50 @@ test('a domain proof counts only while the seller accepts the method it was foun
     discovered(chainScored(announcedSeller(2_000, domainClaim('dns-txt'), domainChecked(NOW, { 'dns-txt': found }))))
     counts(true)
     assert.equal(seller().verificationResults?.domains[0]?.method, 'https-well-known')
+  }
+})
+
+test('a failed check of one method ends the proof found with it, also when the seller accepts another one by then and after a restart', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const [dns, both] = [domainClaim('dns-txt'), domainClaim()]
+  const report = (announced: number, claim: typeof dns, at: number, found: Parameters<typeof domainChecked>[1]) => chainScored(announcedSeller(announced, claim, domainChecked(NOW + at, found)))
+  const first = discoveringProxy()
+  first.discovered(report(1_000, dns, -5_000, { 'dns-txt': true }))
+  first.discovered(chainScored(announcedSeller(2_000, both)))
+  assert.equal(first.seller().trust?.identity?.kind, 'domain')
+  first.discovered(report(1_000, dns, -3_000, { 'dns-txt': false }))
+  for (const { discovered, seller } of [discoveringProxy(reloaded(first.seller())), first]) {
+    const state = () => [seller().trust?.identity?.kind === 'domain', seller().verificationResults?.verified, seller().verificationResults?.domains[0]?.method, seller().verificationResults?.domains[0]?.checkedAtMs]
+    assert.deepEqual(state(), [false, false, undefined, NOW - 3_000])
+    // An older check that ends late does not bring it back.
+    discovered(report(1_000, dns, -4_000, { 'dns-txt': true }))
+    assert.deepEqual(state(), [false, false, undefined, NOW - 3_000])
+    // The other method proves it, for as long as that proof itself counts.
+    discovered(report(2_000, both, -2_000, { 'dns-txt': false, 'https-well-known': true }))
+    assert.deepEqual(state(), [true, true, 'https-well-known', NOW - 2_000])
+    discovered(report(1_000, dns, -1_000, { 'dns-txt': false }))
+    assert.deepEqual(state(), [true, true, 'https-well-known', NOW - 2_000])
+    discovered(report(2_000, both, 0, { 'dns-txt': false, 'https-well-known': false }))
+    assert.deepEqual(state(), [false, false, undefined, NOW])
+  }
+})
+
+test('the checks of a domain give the same result in any order, also of a method the seller did not accept when they ended', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const reports = [
+    chainScored(announcedSeller(1_000, domainClaim(), domainChecked(NOW - 3_000, { 'dns-txt': true, 'https-well-known': false }))),
+    chainScored(announcedSeller(2_000, domainClaim('https-well-known'), domainChecked(NOW - 2_000, { 'https-well-known': false }))),
+    chainScored(announcedSeller(1_000, domainClaim('dns-txt'), domainChecked(NOW - 1_000, { 'dns-txt': false }))),
+  ]
+  for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+    const { discovered, seller } = discoveringProxy()
+    // Known from the start with this claim, so that every report is merged.
+    discovered(chainScored(announcedSeller(2_000, domainClaim('https-well-known'))))
+    for (const index of order) discovered(reports[index]!)
+    discovered(chainScored(announcedSeller(3_000, domainClaim())))
+    assert.equal(seller().trust?.identity ?? null, null, order.join())
+    assert.deepEqual(seller().verificationResults?.domains, [{ domain: 'one.example', peerId: 'a'.repeat(40), verified: false, checkedAtMs: NOW - 1_000,
+      attempts: [{ method: 'dns-txt', verified: false }, { method: 'https-well-known', verified: false, checkedAtMs: NOW - 2_000 }] }], order.join())
   }
 })
 

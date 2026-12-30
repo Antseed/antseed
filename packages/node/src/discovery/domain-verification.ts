@@ -21,6 +21,8 @@ export interface DomainVerificationAttemptResult {
   method: DomainVerificationMethod;
   verified: boolean;
   error?: string;
+  /** When this method was tried, if not at the `checkedAtMs` of the result: a result can join the attempts of several checks. */
+  checkedAtMs?: number;
 }
 
 export interface DomainVerificationResult {

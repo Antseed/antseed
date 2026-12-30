@@ -874,6 +874,7 @@ const EVIDENCE_FIELDS = [...CHAIN_READ_FIELDS, ...VERDICT_FIELDS, 'verificationR
 
 type VerificationResults = NonNullable<PeerInfo['verificationResults']>
 type DomainCheck = VerificationResults['domains'][number]
+type DomainAttempt = DomainCheck['attempts'][number]
 type IdentityHistory = NonNullable<VerificationResults['identityHistory']>['identities'][number]
 
 function pickFields(peer: PeerInfo, fields: readonly (keyof PeerInfo)[]): Partial<PeerInfo> {
@@ -916,17 +917,38 @@ function sameClaims(a: IdentityClaims, b: IdentityClaims): boolean {
   return a.size === b.size && [...a].every(([claim, methods]) => b.get(claim)?.join() === methods.join())
 }
 
+/** What `check` found with each method, and when. */
+function domainAttempts(check: DomainCheck): Array<DomainAttempt & { checkedAtMs: number }> {
+  const attempts: DomainAttempt[] = check.attempts ?? (check.method ? [{ method: check.method, verified: check.verified }] : [])
+  return attempts.map((attempt) => ({ ...attempt, checkedAtMs: attempt.checkedAtMs ?? check.checkedAtMs }))
+}
+
 /**
- * What `check` says about a claim of its domain that accepts `methods`, or null when it says nothing: a proof found
- * another way is not one, and a failure counts only when all of these methods were tried.
+ * Two checks of one domain as one, for a claim that accepts `methods`: the latest attempt of each method counts, whichever
+ * check made it. The domain is proven while the latest attempt of an accepted method is a success, and the result has the
+ * time of that proof. Attempts of other methods are kept, so that an older one cannot come back once the claim accepts them.
  */
-function domainCheckFor(check: DomainCheck, methods: readonly DomainVerificationMethod[]): DomainCheck | null {
-  if (check.verified && check.method && methods.includes(check.method)) return check
-  const attempts = (check.attempts ?? []).filter((attempt) => methods.includes(attempt.method))
-  const success = attempts.find((attempt) => attempt.verified)
-  if (success) return { ...check, verified: true, method: success.method, attempts }
-  if (attempts.length < methods.length) return null
-  return check.verified ? { ...check, verified: false, method: undefined, attempts } : check
+function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck, methods: readonly DomainVerificationMethod[], now: number): DomainCheck | undefined {
+  const latest = new Map<DomainVerificationMethod, DomainAttempt & { checkedAtMs: number }>()
+  for (const attempt of [known, reported].flatMap((check) => check ? domainAttempts(check) : [])) {
+    if (replacesKnown(attempt.checkedAtMs, latest.get(attempt.method)?.checkedAtMs, now)) latest.set(attempt.method, attempt)
+  }
+  // In the order of the node's own checks, whichever attempt came first.
+  const attempts = domainVerificationMethods({ domain: reported.domain }).flatMap((method) => latest.get(method) ?? [])
+  if (attempts.length === 0) return undefined
+  const accepted = attempts.filter((attempt) => methods.includes(attempt.method))
+  const newest = (from: typeof attempts) => from.reduce((a, b) => b.checkedAtMs > a.checkedAtMs ? b : a)
+  const proofs = accepted.filter((attempt) => attempt.verified)
+  const proof = proofs.length > 0 ? newest(proofs) : undefined
+  const checkedAtMs = (proof ?? newest(accepted.length > 0 ? accepted : attempts)).checkedAtMs
+  return {
+    domain: reported.domain,
+    peerId: reported.peerId,
+    verified: proof !== undefined,
+    ...(proof ? { method: proof.method } : {}),
+    checkedAtMs,
+    attempts: attempts.map(({ checkedAtMs: at, ...attempt }) => at === checkedAtMs ? attempt : { ...attempt, checkedAtMs: at }),
+  }
 }
 
 /**
@@ -934,32 +956,37 @@ function domainCheckFor(check: DomainCheck, methods: readonly DomainVerification
  * Claim by claim: a check started for other claims still says something about those it has in common with them.
  */
 function mergeResults(known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: IdentityClaims, now: number): VerificationResults | undefined {
-  const sources = [known, reported].filter((results) => results !== undefined).map((results) => ({ ...results,
-    domains: (results.domains ?? []).flatMap((check) => domainCheckFor(check, claims.get(domainClaimKey(check)) ?? []) ?? []) }))
-  const latest = <T extends { checkedAtMs: number }>(checksOf: (results: VerificationResults) => T[], keyOf: (check: T) => string): T[] => {
-    const kept = new Map<string, T>()
-    // Results saved by an older version can lack one of the lists.
-    for (const check of sources.flatMap((results) => checksOf(results) ?? [])) {
-      const key = keyOf(check)
-      if (claims.has(key) && replacesKnown(check.checkedAtMs, kept.get(key)?.checkedAtMs, now)) kept.set(key, check)
-    }
-    return [...kept.values()]
+  const sources = [known, reported].filter((results) => results !== undefined)
+  // Results saved by an older version can lack one of the lists.
+  const githubByClaim = new Map<string, VerificationResults['github'][number]>()
+  for (const check of sources.flatMap((results) => results.github ?? [])) {
+    const key = githubClaimKey(check)
+    if (claims.has(key) && replacesKnown(check.checkedAtMs, githubByClaim.get(key)?.checkedAtMs, now)) githubByClaim.set(key, check)
   }
-  const github = latest<VerificationResults['github'][number]>((results) => results.github, githubClaimKey)
-  const domains = latest<DomainCheck>((results) => results.domains, domainClaimKey)
+  const domainByClaim = new Map<string, DomainCheck>()
+  for (const check of sources.flatMap((results) => results.domains ?? [])) {
+    const key = domainClaimKey(check)
+    const methods = claims.get(key)
+    const merged = methods && mergeDomainChecks(domainByClaim.get(key), check, methods, now)
+    if (merged) domainByClaim.set(key, merged)
+  }
+  const github = [...githubByClaim.values()]
+  const domains = [...domainByClaim.values()]
   const checks = [...github, ...domains]
   if (checks.length === 0) return undefined
 
-  // The public history of an identity comes from the report that brought its check.
+  // The public history of an account comes from the report that brought its check. That of a domain is the same whichever
+  // method proved it: the one found last counts.
   const histories = new Map<string, IdentityHistory>()
   let version: NonNullable<VerificationResults['identityHistory']>['version'] | undefined
   for (const results of sources) {
     version = results.identityHistory?.version ?? version
     for (const history of results.identityHistory?.identities ?? []) {
-      const checked = history.kind === 'github'
+      const key = `${history.kind}:${history.claim}`
+      const counts = history.kind === 'github'
         ? github.some((check) => check.username.toLowerCase() === history.claim && results.github?.includes(check))
-        : domains.some((check) => check.domain.toLowerCase() === history.claim && results.domains?.includes(check))
-      if (checked) histories.set(`${history.kind}:${history.claim}`, history)
+        : domainByClaim.has(key) && replacesKnown(history.fetchedAtMs, histories.get(key)?.fetchedAtMs, now)
+      if (counts) histories.set(key, history)
     }
   }
   return {
@@ -3734,6 +3761,8 @@ export class BuyerProxy {
     }
 
     this._cachedPeers = merged
+    const knownIds = new Set<string>(merged.map((peer) => peer.peerId))
+    for (const peerId of this._missedSellers.keys()) if (!knownIds.has(peerId)) this._missedSellers.delete(peerId)
     this._teeVerification.observePeers(merged)
     this._checkTeeSellers(merged)
     this._cacheLastUpdatedAtMs = Date.now()
@@ -4122,9 +4151,7 @@ export class BuyerProxy {
         // Preserve stale cache as fallback when discovery transiently fails.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
         const known = this._replacePeers(fallbackPeers)
-        const knownIds = new Set<string>(known.map((peer) => peer.peerId))
-        for (const peerId of this._missedSellers.keys()) if (!knownIds.has(peerId)) this._missedSellers.delete(peerId)
-        for (const peerId of knownIds) if (!this._missedSellers.has(peerId)) this._missedSellers.set(peerId, { at: Date.now(), lookedUp: false })
+        for (const { peerId } of known) if (!this._missedSellers.has(peerId)) this._missedSellers.set(peerId, { at: Date.now(), lookedUp: false })
         return known
       }
       return peers
@@ -5649,6 +5676,8 @@ export class BuyerProxy {
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
+    // The last answer must not hide that a seller asked before it may have done the work.
+    if (lastFailure && ranked.mayBeCharged) lastFailure.mayBeCharged = true
     writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
     })))
@@ -6254,6 +6283,8 @@ export class BuyerProxy {
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               failedReply,
+              // An SDK that repeats a routed request also buys another recommendation.
+              mayBeCharged: source === 'recommendation' && ranked.mayBeCharged,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -6767,6 +6798,7 @@ export class BuyerProxy {
       routingConversationKey = null,
       extraAttempt = false,
       failedReply = null,
+      mayBeCharged = false,
       attemptTimeoutMs = null,
       teeBinding = null,
     }: {
@@ -6776,6 +6808,8 @@ export class BuyerProxy {
       extraAttempt?: boolean
       /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
       failedReply?: DispatchFailure | null
+      /** A seller asked before this one may have done the work: the client must not repeat the request when this one refuses it. */
+      mayBeCharged?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
@@ -6895,7 +6929,7 @@ export class BuyerProxy {
         if (trace) trace.firstByteAtMs = null
         return failedReply
       }
-      if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
+      if ((failedReply || mayBeCharged) && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
@@ -7135,7 +7169,7 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
-            if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
+            if ((failedReply || mayBeCharged) && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
             if (streamResponseAdapter) {
               if (
                 adaptedStartResponse.statusCode >= 200
@@ -7561,7 +7595,7 @@ export class BuyerProxy {
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
-        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null })
+        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null || mayBeCharged })
         return fault === 'buyer'
           ? { done: true, outcome: 'buyer-interrupted' }
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }

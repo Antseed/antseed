@@ -824,6 +824,52 @@ describe('AntseedNode incremental discovery enrichment', () => {
     });
 
     it.each([
+      { read: 'finds a DIFF verdict', known: true },
+      { read: 'finds a DIFF verdict', known: false },
+      { read: 'fails', known: true },
+    ])('a verdict read of the old agent id that $read after an identity check installed the new one leaves the peer alone (new verdicts known: $known)', async ({ read, known }) => {
+      const { node, chain, readChain, verifyIdentity } = setup();
+      const offering = (): PeerInfo => ({ ...claimingPeer(), providerPricing: { openai: {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } } as PeerInfo['providerPricing'] });
+      const status = { sameCount: 1, diffCount: 0, pointsMultiplierBps: 12_000 };
+      let release!: () => void;
+      const paused = new Promise<void>((resolve) => { release = resolve; });
+      const reading = vi.fn();
+      node._verificationSignalsClient = { readServiceVerdicts: async ([{ agentId }]: Array<{ agentId: number }>) => {
+        reading(agentId);
+        if (agentId === 8) {
+          if (!known) throw new Error('RPC down');
+          return new Map([[8, { diff: [], same: ['gpt-4o'], agent: status }]]);
+        }
+        await paused;
+        if (read === 'fails') throw new Error('RPC down');
+        return new Map([[7, { diff: ['gpt-4o'], same: [], agent: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 0 } }]]);
+      } };
+      chain(async () => new Map([['seller', signals({ agentId: 7 })]]));
+      const slow = offering();
+      const pending = readChain(slow);
+      await vi.waitFor(() => expect(reading).toHaveBeenCalledWith(7));
+
+      // Another scan finds the new agent id, and the identity check of the first one takes it over.
+      node._onChainStatsCache.clear();
+      slow.onChainStatsFetchedAt! -= ON_CHAIN_STATS_TTL_MS;
+      chain(async () => new Map([['seller', signals({ agentId: 8 })]]));
+      await readChain(offering());
+      await verifyIdentity(slow);
+      expect(slow.onChainAgentId).toBe(8);
+      const before = structuredClone(slow);
+      release();
+      await pending;
+
+      expect(slow).toEqual(before);
+      expect(slow.onChainDiffServices ?? []).toEqual([]);
+      expect(slow.onChainVerificationStatus).toEqual(known ? status : undefined);
+      expect(slow.onChainReputationScore).toBeGreaterThan(0);
+      // The read still answers for the agent it was made for.
+      expect(node._verificationStatusCache.get(7)?.services[0]?.verdict).toBe(read === 'fails' ? undefined : 'diff');
+    });
+
+    it.each([
       { seller: 'without an agent id', next: null, diff: [] },
       { seller: 'flagged for wash trading, without an agent id', next: { agentId: 0, washFlagged: true }, diff: [] },
       { seller: 'without an agent id but with a DIFF verdict', next: null, diff: ['model-a'] },
@@ -969,7 +1015,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       await (node as any)._enrichPeersWithOnChainStats([first, second]);
 
       expect(readServiceVerdicts).toHaveBeenCalledTimes(2);
-      expect(readServiceVerdicts.mock.calls[1]![0]).toEqual([{ agentId: 7, services: ['c', 'a'] }]);
+      expect(readServiceVerdicts.mock.calls[1]![0]).toEqual([{ agentId: 7, services: ['a', 'c'] }]);
       expect(first.onChainDiffServices).toEqual(['a']);
       expect(second.onChainDiffServices).toEqual([]);
     });
