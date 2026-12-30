@@ -1,4 +1,4 @@
-import { isEncryptedReasoning, isStreamError, parseJsonObject, type ImageRequestFacts } from '@antseed/api-adapter';
+import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled, PROMPT_ESTIMATE_TIER_MARGIN } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage, type UsageReader } from './response-usage.js';
@@ -206,13 +206,6 @@ export function requestInputLimit(body: Uint8Array, request = parseJsonObject(bo
     || [request.tools].flat().some((tool) => isRecord(tool) && isString(tool.type) && UPSTREAM_TOOLS.test(tool.type))
     || [request.mcp_servers].flat().some(isRecord));
   return { size, ...(isUnknown ? {} : { counted: size + ADDED_INPUT_TOKEN_ALLOWANCE }) };
-}
-
-/** `requestInputLimit` of an image request, by what the buyer read of it: the pictures of an edit are in its body, a form or JSON. */
-export function imageInputLimit(facts: ImageRequestFacts, request: Record<string, unknown> | null): RequestInputLimit {
-  const pictures = facts.inputImages || [request?.image, request?.images, request?.mask].flat().filter(Boolean).length;
-  const size = (facts.promptTokens ?? 0) * PROMPT_ESTIMATE_TIER_MARGIN + pictures * MAX_IMAGE_TOKENS;
-  return { size, counted: size + ADDED_INPUT_TOKEN_ALLOWANCE };
 }
 
 const positive = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);

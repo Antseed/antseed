@@ -101,8 +101,6 @@ export interface PolicyPeerFacts {
   cachedInputUsdPerMillion: number | null
   /** Null or absent when cache writes bill at the input price. */
   cacheWriteUsdPerMillion?: number | null
-  /** Whether the offer has a cache-write price or context tiers: token caps judge it then, an image offer too. */
-  extendedTokenPricing?: boolean
   /** Highest per-image price the offer can charge (null for non-image offers). */
   imageUsdPerImage: number | null
   /**
@@ -157,7 +155,7 @@ function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts):
   if (isImageOffer) {
     reasons.push(...priceCapReasons('image', facts.imageUsdPerImage, policy.maxImageUsdPerImage, true))
   }
-  if (!isImageOffer || freeOnly || facts.extendedTokenPricing) {
+  if (!isImageOffer || freeOnly) {
     const requireKnownTokenPrices = !isImageOffer
     reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, requireKnownTokenPrices))
     reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, requireKnownTokenPrices))

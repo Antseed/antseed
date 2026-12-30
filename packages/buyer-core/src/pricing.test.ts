@@ -87,16 +87,13 @@ describe('cache-write prices and context tiers', () => {
       .toEqual({ ...tiered, cacheWriteUsdPerMillion: 0.3, contextTiers: [{ ...tiered.contextTiers[0]!, inputUsdPerMillion: 0.7 }] });
   });
 
-  it('bounds a cost by the dearest input price, at the levels the prompt can reach', () => {
+  it('bounds a cost by the dearest input price, at the level the prompt can reach', () => {
     expect(computeMaxCostUsdc(1_000, 10, writes)).toBe(2_010n);
     // A cached price above the input price (sellers may announce one) bounds it too.
     expect(computeMaxCostUsdc(1_000, 0, { inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 3 })).toBe(3_000n);
     expect(computeMaxCostUsdc(1_000, 10, tiered)).toBe(2_010n);
     // The estimate may be half the upstream's count, so 100,001 tokens can reach the tier.
     expect(computeMaxCostUsdc(100_001, 10, tiered)).toBe(400_044n);
-    const cheaperWhenLong = { inputUsdPerMillion: 10, outputUsdPerMillion: 0, contextTiers: [{ aboveInputTokens: 150_000, inputUsdPerMillion: 1, outputUsdPerMillion: 1 }] };
-    // 150,000 tokens still pay the base price.
-    expect(computeMaxCostUsdc(110_000, 0, cheaperWhenLong)).toBe(1_500_000n);
   });
 
   it('bounds a tiered cost by the prompt it allows for, and never rounds below the bill', () => {

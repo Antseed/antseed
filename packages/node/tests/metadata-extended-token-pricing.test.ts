@@ -12,7 +12,7 @@ import { toPeerId } from '../src/types/peer.js';
 
 const FLAT = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
 const EXTENDED: ServiceTokenPricing = {
-  inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 3.75,
+  inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0, cacheWriteUsdPerMillion: 3.75,
   contextTiers: [
     { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5, cachedInputUsdPerMillion: 0, cacheWriteUsdPerMillion: 7.5 },
     { aboveInputTokens: 1_000_000, inputUsdPerMillion: 12, outputUsdPerMillion: 45 },
@@ -72,7 +72,7 @@ describe('metadata v22: cache-write prices and context tiers', () => {
 
   it('refuses them on an older document, whose signature does not cover them', () => {
     expect(Buffer.from(encodeMetadataForSigning(seller(20))).equals(Buffer.from(encodeMetadataForSigning({
-      ...seller(20), providers: [{ ...seller().providers[0]!, servicePricing: { flat: FLAT, long: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3 } } }],
+      ...seller(20), providers: [{ ...seller().providers[0]!, servicePricing: { flat: FLAT, long: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0 } } }],
     })))).toBe(true);
     expect(fieldsOf(seller(20))).toEqual(['providers[0].servicePricing.long']);
   });
@@ -86,8 +86,22 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     const beside = (provider: string) => ({ ...seller(), providers: [...seller().providers, { ...seller().providers[0]!, provider, servicePricing: { flat: FLAT, long: FLAT } }] });
     expect(fieldsOf(beside('OpenAI'))).toEqual(['providers[0].servicePricing.long']);
     expect(fieldsOf(beside('openai'))).toEqual([]);
+    expect(fieldsOf(with_({ servicePricing: { long: { ...EXTENDED, contextTiers: [{ ...EXTENDED.contextTiers![0]!, inputUsdPerMillion: 2.9 }] } } }))).toContain('providers[0].servicePricing.long');
     // Signed like a service without a cached-input price, which bills cache hits at its input price.
     expect(fieldsOf(with_({ servicePricing: { long: { ...EXTENDED, cachedInputUsdPerMillion: 1e-46 } } }))).toContain('providers[0].servicePricing.long');
+  });
+
+  const image = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
+  const perUnit: Array<[string, Partial<PeerMetadata['providers'][number]>]> = [
+    ['images', { serviceApiProtocols: { long: ['openai-images'] } }],
+    ['images, with their price', { serviceApiProtocols: { long: ['openai-images'] }, serviceUnitBillingModels: { long: { 'openai-images': image } } }],
+    ['speech and chat', { serviceApiProtocols: { long: ['openai-audio-speech', 'openai-chat-completions'] } }],
+    ['video', { serviceApiProtocols: { long: ['fal-video'] } }],
+  ];
+  it.each(perUnit)('refuses them on a service that sells %s, and a flat price there not', (_name, change) => {
+    const listing = (long: ServiceTokenPricing): PeerMetadata => ({ ...seller(), providers: [{ ...seller().providers[0]!, ...change, servicePricing: { flat: FLAT, long } }] });
+    const messages = (long: ServiceTokenPricing) => validateMetadata(listing(long)).map(({ message }) => message).filter((message) => message.includes('billed per unit'));
+    expect([messages(EXTENDED).length, messages(FLAT).length]).toEqual([1, 0]);
   });
 
   it.each([20, 21])('leaves such a service out of a v%i document, with every entry for it, and drops a provider left with none', (version) => {
@@ -157,7 +171,7 @@ describe('metadata v22: cache-write prices and context tiers', () => {
 
   // [the limit, its bytes, a document's bytes, how many services have four tiers, how many providers only flat prices]
   it.each([
-    ['JSON', MAX_METADATA_HTTP_RESPONSE_SIZE, (document: PeerMetadata) => Buffer.byteLength(JSON.stringify(document)), 330, 1],
+    ['JSON', MAX_METADATA_HTTP_RESPONSE_SIZE, (document: PeerMetadata) => Buffer.byteLength(JSON.stringify(document)), 335, 1],
     ['signed document', MAX_METADATA_SIZE, (document: PeerMetadata) => encodeMetadata(document).length, 40, 5],
   ])('serves the newest version up to the last byte of the %s limit, and the older one from the next', async (_name, limit, sizeOf, tiered, flatProviders) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

@@ -1635,21 +1635,6 @@ function draw(h: Harness, headers: Record<string, string> = {}, model = 'img-mod
   })
 }
 
-test('a gateway token cap also judges an image offer with cache-write or long-context prices, and still no flat one', async (t) => {
-  const policy = withPolicy({ maxInputUsdPerMillion: 5, maxImageUsdPerImage: 0.05 })
-  const flat = makeImagePeer('b', 0.04, 10)
-  for (const prices of [
-    { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 10, outputUsdPerMillion: 10 }] },
-    { inputUsdPerMillion: 10, outputUsdPerMillion: 10, cacheWriteUsdPerMillion: 10 },
-  ]) {
-    const seller: PeerInfo = { ...makeImagePeer('a', 0.04, 1), providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'img-model': prices } } } }
-    const h = await startHarness(t, [seller, flat])
-    assert.equal((await draw(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })).status, 403)
-    assert.equal((await draw(h, { ...policy, 'x-antseed-pin-peer': flat.peerId })).status, 200)
-    assert.equal((await draw(h, { ...withPolicy({ maxInputUsdPerMillion: 10, maxImageUsdPerImage: 0.05 }), 'x-antseed-pin-peer': seller.peerId })).status, 200)
-  }
-})
-
 test('under free-only price caps paid sellers are refused on every path and free ones serve', async (t) => {
   const freeText = makePeer('e', { input: 0, output: 0, trust: 60 })
   const paidText = makePeer('a', { input: 1, output: 1, trust: 95 })
@@ -2358,23 +2343,6 @@ function speak(h: Harness, headers: Record<string, string> = {}): Promise<Respon
 const dearSpeech = makeSpeechPeer('a', 0.00003, 95)
 const cheapSpeech = makeSpeechPeer('b', 0.00001, 70)
 const freeSpeech = makeSpeechPeer('e', 0, 60)
-
-test('token caps judge a chat request to a service listed as speech by the prices it is billed at', async (t) => {
-  const prices = { inputUsdPerMillion: 5, outputUsdPerMillion: 5, cachedInputUsdPerMillion: 5 }
-  const both: PeerInfo = {
-    ...makeSpeechPeer('a', 0.00003, 95),
-    providerPricing: { openai: { defaults: prices } },
-    providerServiceApiProtocols: { openai: { services: { 'tts-model': ['openai-audio-speech', 'openai-chat-completions'] } } },
-  }
-  const h = await startHarness(t, [both])
-  const pin = { 'x-antseed-pin-peer': both.peerId }
-  const under = withPolicy({ maxCachedInputUsdPerMillion: 1 })
-  assert.deepEqual([(await chat(h, under, 'tts-model')).status, (await chat(h, { ...under, ...pin }, 'tts-model')).status, h.dispatched.length], [502, 403, 0])
-  const over = withPolicy({ maxInputUsdPerMillion: 5, maxCachedInputUsdPerMillion: 5 })
-  assert.deepEqual([(await chat(h, over, 'tts-model')).status, (await chat(h, { ...over, ...pin }, 'tts-model')).status], [200, 200])
-  // Speech itself is billed by the character.
-  assert.equal((await speak(h, under)).status, 200)
-})
 
 test('a price sort ranks speech sellers by their price per character', async (t) => {
   const h = await startHarness(t, [dearSpeech, cheapSpeech])

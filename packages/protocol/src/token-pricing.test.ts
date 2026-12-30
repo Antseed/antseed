@@ -55,6 +55,31 @@ describe('extendedTokenPricingProblems', () => {
     expect(extendedTokenPricingProblems({ inputUsdPerMillion: 1.23456789, outputUsdPerMillion: 1, cacheWriteUsdPerMillion: 2.46914 }, 'p')).toEqual([]);
   });
 
+  // [the price, its field, its price, what shorter requests pay]
+  const below = [
+    ['input price below the base', { ...BASE, contextTiers: [{ ...TIER, inputUsdPerMillion: 2.9 }] }, 'contextTiers[0].inputUsdPerMillion', 2.9, 3],
+    ['output price below the base', { ...BASE, contextTiers: [{ ...TIER, outputUsdPerMillion: 14.9 }] }, 'contextTiers[0].outputUsdPerMillion', 14.9, 15],
+    ['input price below the tier before', { ...BASE, contextTiers: [TIER, { ...TIER, aboveInputTokens: 300_000, inputUsdPerMillion: 5.9 }] }, 'contextTiers[1].inputUsdPerMillion', 5.9, 6],
+    ['cached price below the base', { ...BASE, cachedInputUsdPerMillion: 0.3, contextTiers: [{ ...TIER, cachedInputUsdPerMillion: 0.2 }] }, 'contextTiers[0].cachedInputUsdPerMillion', 0.2, 0.3],
+    ['cached price where shorter requests pay the input price', { ...BASE, contextTiers: [{ ...TIER, cachedInputUsdPerMillion: 2.9 }] }, 'contextTiers[0].cachedInputUsdPerMillion', 2.9, 3],
+    ['cache-write price below the base', { ...BASE, cacheWriteUsdPerMillion: 5, contextTiers: [{ ...TIER, cacheWriteUsdPerMillion: 4 }] }, 'contextTiers[0].cacheWriteUsdPerMillion', 4, 5],
+    ['input price, for cache writes, below the cache-write price before', { ...BASE, cacheWriteUsdPerMillion: 6, contextTiers: [{ ...TIER, inputUsdPerMillion: 5 }] }, 'contextTiers[0].cacheWriteUsdPerMillion', 5, 6],
+  ] as const;
+  it.each(below)("refuses a tier's %s, and names both", (_name, pricing, field, price, least) => {
+    expect(extendedTokenPricingProblems(pricing as unknown as ServiceTokenPricing, 'p')).toEqual([`p.${field} (${price}) must not be below what shorter requests pay (${least})`]);
+  });
+
+  it('accepts a tier as dear as what comes before it, in every price', () => {
+    const all = { ...BASE, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 3.75 };
+    expect(extendedTokenPricingProblems({ ...all, contextTiers: [{ aboveInputTokens: 16_000, ...all }, { aboveInputTokens: 32_000, ...all }] }, 'p')).toEqual([]);
+  });
+
+  it('refuses them on a service billed per unit, and leaves a flat price there alone', () => {
+    const problem = "p can't have a cache-write price or context tiers: the service is billed per unit, such as an image or a video";
+    for (const price of [{ ...BASE, cacheWriteUsdPerMillion: 3 }, { ...BASE, contextTiers: [TIER] }]) expect(extendedTokenPricingProblems(price, 'p', true)).toEqual([problem]);
+    expect(extendedTokenPricingProblems(BASE, 'p', true)).toEqual([]);
+  });
+
   // The hole of a sparse array is skipped by forEach, so it is a case of its own.
   const sparse = [TIER, { ...TIER, aboveInputTokens: 300_000 }];
   delete sparse[0];

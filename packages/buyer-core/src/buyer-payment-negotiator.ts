@@ -36,12 +36,12 @@ import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
-import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
-import { boundedUsage, chatOutputLimit, imageInputLimit, promptForChecks, requestInputLimit, usageForBilling } from './estimated-usage.js';
+import { parseResponseUsage } from './response-usage.js';
+import { boundedUsage, chatOutputLimit, promptForChecks, requestInputLimit, usageForBilling } from './estimated-usage.js';
 import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/token-pricing';
+import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 import { extractUsageBeforeDetailsSubset, nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -152,18 +152,6 @@ function requestedMaxOutputTokens(parsed: Record<string, unknown> | null): numbe
     return Math.floor(responsesLimit);
   }
   return chatOutputLimit(parsed);
-}
-
-/**
- * What `usage`, the `reported` usage held to its bound, costs. A cut never raises the cost: input cut back under the
- * threshold of a cheaper tier still counts at that tier's prices.
- */
-function boundedUsageCostUsdc(usage: ResponseUsage, reported: ResponseUsage, pricing: ServicePricing): bigint {
-  const cost = computeUsageCostUsdc(usage, pricing);
-  if (!pricing.contextTiers) return cost;
-  const reportedLevel = selectPricingLevel(pricing, reported.freshInputTokens + reported.cachedInputTokens);
-  const atReportedLevel = computeUsageCostUsdc(usage, { ...reportedLevel, contextTiers: [] });
-  return atReportedLevel < cost ? atReportedLevel : cost;
 }
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
@@ -1345,9 +1333,7 @@ export class BuyerPaymentNegotiator {
     const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response, pricing).usage : parseResponseUsage(response.body, pricing));
     const parsedRequest = requestBody ? tryParseJsonObject(requestBody) : null;
-    // A chat request has image facts too: only one with a price per image is an image request.
-    const inputLimit = !requestBody || !hasExtendedTokenPricing(pricing) ? null
-      : unitBilling && requestFacts?.kind === 'image' ? imageInputLimit(requestFacts.image, parsedRequest) : requestInputLimit(requestBody, parsedRequest);
+    const inputLimit = requestBody && hasExtendedTokenPricing(pricing) ? requestInputLimit(requestBody, parsedRequest) : null;
     const maxOutputTokens = requestedMaxOutputTokens(parsedRequest);
     const usage = requestBody
       ? boundedUsage(reportedUsage, inputLimit?.size ?? requestBody.length, elapsedMs, maxOutputTokens, inputLimit?.counted)
@@ -1366,7 +1352,7 @@ export class BuyerPaymentNegotiator {
       }
     }
     const tokenCostUsdc = pricing
-      ? boundedUsageCostUsdc(usage, reportedUsage, pricing)
+      ? computeUsageCostUsdc(usage, pricing)
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;

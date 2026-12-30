@@ -1058,6 +1058,8 @@ test('configured cache-write prices and context tiers reach the provider, whose 
   assert.deepEqual(provider.pricing.services, { extended: { ...flat, cacheWriteUsdPerMillion: 3.75, contextTiers }, flat });
   // A plugin with no price of its own for the service would bill it flat, so the seller doesn't start.
   assert.throws(() => applyExtendedPricing({ pricing: { defaults: flat } }, config), /does not price "extended"/);
+  // No buyer takes such prices on a service sold per image, whatever else it sells.
+  assert.throws(() => applyExtendedPricing({ ...provider, serviceApiProtocols: { extended: ['openai-chat-completions', 'openai-images'] } }, config), /"extended" is billed per unit/);
 });
 
 /** A seller whose config file names no display name; `readOnly` makes it unwritable, as when it is mounted read-only. */

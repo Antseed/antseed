@@ -2,7 +2,6 @@ import {
   CACHE_WRITE_CAP_INPUT_MULTIPLE,
   estimateRequestPromptTokens,
   hasExtendedTokenPricing,
-  pricingLevels,
   selectPricingLevel,
   type PricingLevel,
   type SerializedHttpRequest,
@@ -12,21 +11,13 @@ import {
 import { formatUsd } from '../format-usd.js'
 
 /**
- * The most an offer can charge for each kind of token, over its base prices and every context tier:
- * what a price cap must judge. A level that names no cached price bills cache hits at its input price,
- * so that counts, but not for flat prices: their input cap alone judges it.
+ * The most an offer can charge for each kind of token: its last context tier, since none is cheaper than what
+ * comes before it. That is what a price cap must judge. A level that names no cached price bills cache hits at
+ * its input price, so that counts, but not for flat prices: their input cap alone judges it.
  */
 export function highestTokenPrices(pricing: ServiceTokenPricing): PricingLevel {
-  const levels = pricingLevels(pricing)
-  const writes = levels.map((level) => level.cacheWriteUsdPerMillion).filter((price) => price !== undefined)
-  return {
-    inputUsdPerMillion: Math.max(...levels.map((level) => level.inputUsdPerMillion)),
-    outputUsdPerMillion: Math.max(...levels.map((level) => level.outputUsdPerMillion)),
-    ...(pricing.cachedInputUsdPerMillion !== undefined || hasExtendedTokenPricing(pricing)
-      ? { cachedInputUsdPerMillion: Math.max(...levels.map((level) => level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion)) }
-      : {}),
-    ...(writes.length > 0 ? { cacheWriteUsdPerMillion: Math.max(...writes) } : {}),
-  }
+  const highest = pricing.contextTiers?.at(-1) ?? pricing
+  return hasExtendedTokenPricing(pricing) ? { ...highest, cachedInputUsdPerMillion: highest.cachedInputUsdPerMillion ?? highest.inputUsdPerMillion } : highest
 }
 
 /**

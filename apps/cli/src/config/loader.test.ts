@@ -1796,6 +1796,10 @@ test('loadConfig keeps a service\'s cache-write price and context tiers, and ref
   await assert.rejects(load({ buyer: { maxPricing: { defaults: extended } } }), /buyer\.maxPricing\.defaults can't have cacheWriteUsdPerMillion or contextTiers/);
   await assert.rejects(load(seller({ services: { 'example-model': { pricing: { ...extended, contextTiers: 'none' } } } })), /contextTiers must be a list of 1 to 4 tiers/);
   await assert.rejects(load(seller({ services: { 'example-model': { pricing: { ...extended, cacheWriteUsdPerMillion: 7 } } } })), /example-model\.pricing\.cacheWriteUsdPerMillion \(7\) must be at most 2 times seller\.providers\.openai\.services\.example-model\.pricing\.inputUsdPerMillion \(3\)/);
+  const cheaperTier = [{ ...extended.contextTiers[0]!, inputUsdPerMillion: 2 }];
+  await assert.rejects(load(seller({ services: { 'example-model': { pricing: { ...extended, contextTiers: cheaperTier } } } })), /contextTiers\[0\]\.inputUsdPerMillion \(2\) must not be below what shorter requests pay \(3\)/);
+  const unitBillingModels = { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } };
+  await assert.rejects(load(seller({ services: { 'example-model': { pricing: extended, unitBillingModels } } })), /example-model\.pricing can't have a cache-write price or context tiers/);
 });
 
 test('buyer.maxPricing is one cap for every seller: a provider or service entry in it reaches neither the proxy nor the router plugin', async () => {

@@ -76,7 +76,7 @@ const fixture = (version: number): PeerMetadata => {
       ...metadata.providers[0].servicePricing.m2,
       cacheWriteUsdPerMillion: 3.75,
       contextTiers: [
-        { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 8, cachedInputUsdPerMillion: 0 },
+        { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 8, cachedInputUsdPerMillion: 1 },
         { aboveInputTokens: 1_000_000, inputUsdPerMillion: 12, outputUsdPerMillion: 16, cacheWriteUsdPerMillion: 15 },
       ],
     };
@@ -109,7 +109,7 @@ const GOLDEN_SHA256: Record<number, string> = {
   19: '6f878eb25c152a3a8cf16e618334f8e250310caf01c3c5f7114ce932fc47916b',
   20: '29c315a9f3f2e6dacd245c0b33a6f07effb6a9bd9defcbf054e74b1a1a39e980',
   21: '45e67a618e2a3e37cde3194e4d63ce7c7373b60a5a3882ac5c6c0cac0aeab35c',
-  22: 'fee4ca9665272f1550ef609abfacfef0afeecb38167c4a5cb92075de561e0950',
+  22: '296f01e195d538899f7d7889ecf2f4ebf7987fa766c4decda408eb30ef23665e',
 };
 
 describe('metadata signing bytes', () => {

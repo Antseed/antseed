@@ -266,7 +266,7 @@ function validateSellerProviders(
       }
       if (serviceCfg.pricing) {
         validatePricingLeaf(`${servicePath}.pricing`, serviceCfg.pricing, errors);
-        errors.push(...extendedTokenPricingProblems(serviceCfg.pricing, `${servicePath}.pricing`));
+        errors.push(...extendedTokenPricingProblems(serviceCfg.pricing, `${servicePath}.pricing`, serviceCfg.unitBillingModels !== undefined));
       }
       validateCategoryList(`${servicePath}.categories`, serviceCfg.categories, errors);
       errors.push(...validateServiceMetadata(servicePath, serviceCfg));

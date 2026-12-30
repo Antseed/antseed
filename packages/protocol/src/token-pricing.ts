@@ -36,19 +36,17 @@ export function selectPricingLevel(pricing: ServiceTokenPricing, inputTokens: nu
   return level;
 }
 
-/** Every level a request can be billed at, the base first. For caps that must hold whatever the input. */
-export function pricingLevels(pricing: ServiceTokenPricing): PricingLevel[] {
-  return [pricing, ...(pricing.contextTiers ?? [])];
-}
-
 /**
  * Problems with a price's extended part (`path` names it in messages); none
  * for a price without one. Beside it the base prices are held to the same range. The values
- * may come from a config file or a peer, so nothing about their types is assumed.
+ * may come from a config file or a peer, so nothing about their types is assumed. A service `billedPerUnit`
+ * (such as an image or a video) can't have one. No tier is cheaper than what comes before it, so more input
+ * never costs less, and the last tier has the highest prices.
  */
-export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path: string): string[] {
+export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path: string, billedPerUnit = false): string[] {
   if (!hasExtendedTokenPricing(pricing)) return [];
   const problems: string[] = [];
+  if (billedPerUnit) problems.push(`${path} can't have a cache-write price or context tiers: the service is billed per unit, such as an image or a video`);
   // At most `times` the price `base`, which is at `baseField`. A base of 0 allows only 0.
   const checkPrice = (value: unknown, field: string, base?: unknown, baseField?: string, times = MAX_CONTEXT_TIER_PRICE_MULTIPLE): void => {
     if (typeof value !== 'number' || !(value >= 0 && value <= MAX_EXTENDED_USD_PER_MILLION)) {
@@ -61,8 +59,9 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
       problems.push(`${path}.${field} (${value}) must be at most ${times} times ${path}.${baseField} (${base})`);
     }
   };
-  /** The prices of one level; those of a tier (`prefix` names it) against the `base` prices. */
-  const checkLevel = (level: Partial<PricingLevel>, prefix = '', base?: PricingLevel): void => {
+  /** The prices of one level; those of a tier (`prefix` names it) against the base prices and the level `before` it. */
+  const checkLevel = (level: Partial<PricingLevel>, prefix = '', before?: Partial<PricingLevel>): void => {
+    const base = before && pricing;
     const { inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: cached, cacheWriteUsdPerMillion: cacheWrite } = level;
     checkPrice(input, `${prefix}inputUsdPerMillion`, base?.inputUsdPerMillion, 'inputUsdPerMillion');
     checkPrice(output, `${prefix}outputUsdPerMillion`, base?.outputUsdPerMillion, 'outputUsdPerMillion');
@@ -71,10 +70,18 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
       problems.push(`${path}.${prefix}cachedInputUsdPerMillion must not be above its input price`);
     }
     // As float32, which is how prices are signed and billed: a price too small for it is free. One of another type has its own message.
-    if ([input, output].every((price) => typeof price === 'number' && !(Math.fround(price) > 0))) {
-      problems.push(base ? `${path}.${prefix.slice(0, -1)} must have an input or output price above 0` : `${path} has a cache-write price or context tiers on a free base price`);
+    if (!base && [input, output].every((price) => typeof price === 'number' && !(Math.fround(price) > 0))) {
+      problems.push(`${path} has a cache-write price or context tiers on a free base price`);
     }
     if (cacheWrite !== undefined) checkPrice(cacheWrite, `${prefix}cacheWriteUsdPerMillion`, input, `${prefix}inputUsdPerMillion`, CACHE_WRITE_CAP_INPUT_MULTIPLE);
+    for (const field of ['inputUsdPerMillion', 'outputUsdPerMillion', 'cachedInputUsdPerMillion', 'cacheWriteUsdPerMillion'] as const) {
+      if (!before || (level[field] ?? before[field]) === undefined) continue;
+      // One that is not set is the input price.
+      const [price, least] = [level[field] ?? input, before[field] ?? before.inputUsdPerMillion];
+      if (typeof price === 'number' && typeof least === 'number' && Math.fround(price) < Math.fround(least)) {
+        problems.push(`${path}.${prefix}${field} (${price}) must not be below what shorter requests pay (${least})`);
+      }
+    }
   };
   checkLevel(pricing);
   if (pricing.contextTiers === undefined) return problems;
@@ -83,6 +90,7 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
     return [...problems, `${path}.contextTiers must be a list of 1 to ${MAX_CONTEXT_PRICING_TIERS} tiers`];
   }
   let least = MIN_CONTEXT_TIER_THRESHOLD;
+  let before: Partial<PricingLevel> = pricing;
   // By index: forEach skips the holes of a sparse array.
   for (let i = 0; i < tiers.length; i += 1) {
     const field = `contextTiers[${i}]`;
@@ -97,7 +105,8 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
     } else {
       least = above + 1;
     }
-    checkLevel(tier, `${field}.`, pricing);
+    checkLevel(tier, `${field}.`, before);
+    before = tier;
   }
   return problems;
 }

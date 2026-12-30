@@ -165,6 +165,7 @@ export {
 } from './p2p/identity-envelope.js';
 export { DHTNode, DEFAULT_DHT_CONFIG } from './discovery/dht-node.js';
 export { MAX_SERVICES_PER_PROVIDER, MAX_SERVICE_NAME_LENGTH } from './discovery/metadata-validator.js';
+export { isBilledPerUnit } from './discovery/provider-id.js';
 export { OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, mergeBootstrapNodes, toBootstrapConfig } from './discovery/bootstrap.js';
 export {
   WELL_KNOWN_SERVICE_CATEGORIES,
@@ -307,7 +308,6 @@ export {
   CACHE_WRITE_CAP_INPUT_MULTIPLE,
   extendedTokenPricingProblems,
   hasExtendedTokenPricing,
-  pricingLevels,
   selectPricingLevel,
 } from '@antseed/protocol/token-pricing';
 export { DepositsClient, type DepositsClientConfig, type BuyerBalanceInfo } from './payments/evm/deposits-client.js';

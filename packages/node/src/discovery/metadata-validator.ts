@@ -1,6 +1,7 @@
 import type { DomainVerificationMethod, PeerMetadata } from "./peer-metadata.js";
 import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, EXTENDED_TOKEN_PRICING_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
+import { isBilledPerUnit } from "./provider-id.js";
 import { MAX_PUBLIC_ADDRESS_LENGTH, parsePublicAddress } from "./public-address.js";
 import { extendedTokenPricingProblems, hasExtendedTokenPricing } from "@antseed/protocol/token-pricing";
 import { isUnitBilledProtocol, validateUnitBillingModelForProtocolV1, validateUnitBillingModelV1 } from "../billing/unit.js";
@@ -460,7 +461,7 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
           if (!p.services.includes(serviceName)) {
             errors.push({ field, message: "A cache-write price or context tiers must belong to a service listed in providers[].services" });
           }
-          for (const message of extendedTokenPricingProblems(servicePricing, field)) errors.push({ field, message });
+          for (const message of extendedTokenPricingProblems(servicePricing, field, isBilledPerUnit(p, serviceName))) errors.push({ field, message });
           // A request names its provider in any case, so it would not say which of the two prices it takes.
           if (metadata.providers.some((other) => other.provider !== p.provider && other.provider.toLowerCase() === p.provider.toLowerCase())) {
             errors.push({ field, message: "A provider with a cache-write price or context tiers must not have the name of another one in other letter case" });

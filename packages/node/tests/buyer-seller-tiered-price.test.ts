@@ -9,7 +9,7 @@ import { CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1 } from '@antseed/protocol/me
 import { PAYMENT_CODE_CHANNEL_EXHAUSTED } from '@antseed/protocol';
 import { setupBuyerSellerStack, type BuyerSellerStack, type BuyerSellerStackOptions } from './helpers/buyer-seller-stack.js';
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
-import type { SerializedHttpRequest } from '../src/types/http.js';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, type SerializedHttpRequest } from '../src/types/http.js';
 
 const WINDOW = 300_000n;
 const FLAT = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
@@ -242,56 +242,6 @@ describe('a tiered seller and requests in flight', () => {
     expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([248_000n, 248_000n]);
     await close(stack);
     expect(stack.totalSigned()).toBe(248_000n);
-  }, 60_000);
-});
-
-describe('a service with tiers and a price per image', () => {
-  const unitModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
-  const imageSeller = (options: Partial<BuyerSellerStackOptions> = {}, delayMs = 0, inputTokens = 1_000, whileAnswering?: () => void) => stackFor({
-    ...options,
-    announced: {
-      ...announced(TIERED),
-      providerServiceApiProtocols: { venice: { services: { 'chat-model': ['openai-images'] } } },
-      providerServiceUnitBillingModels: { venice: { services: { 'chat-model': { 'openai-images': unitModel } } } },
-    },
-    provider: { serviceApiProtocols: { 'chat-model': ['openai-images'] }, serviceUnitBillingModels: { 'chat-model': { 'openai-images': unitModel } } },
-  }, { input_tokens: inputTokens, output_tokens: 500 }, delayMs, whileAnswering, { created: 1, data: [{ b64_json: 'AA==' }] });
-  const image = (requestId: string): SerializedHttpRequest => ({
-    requestId, method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
-    body: Buffer.from(JSON.stringify({ model: 'chat-model', prompt: 'a cat', n: 1 })),
-  });
-  // 1,000 × $1 + 500 × $2 and one image at $0.04.
-  const IMAGE_COST = 42_000n;
-
-  it.each([['at once', 0], ['after five minutes', 301_000]])('pays the tokens and the image of an answer %s', async (_name, delayMs) => {
-    const stack = imageSeller({}, delayMs);
-    expect((await stack.send(image('image'))).statusCode).toBe(200);
-    await stack.settle();
-    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([IMAGE_COST, IMAGE_COST]);
-  }, 60_000);
-
-  const picture = 'iVBORw0KGgo'.repeat(90_000);
-  const field = (name: string, value: string) => `--b\r\ncontent-disposition: form-data; name=${name}\r\n\r\n${value}\r\n`;
-  it.each([
-    ['a form with one', 1, 'multipart/form-data; boundary=b', `${field('model', 'chat-model')}${field('prompt', 'a cat')}${field('"image"; filename="a.png"', picture)}--b--\r\n`],
-    ['JSON with one and a mask', 2, 'application/json', JSON.stringify({ model: 'chat-model', prompt: 'a cat', images: [{ image_url: `data:image/png;base64,${picture}` }], mask: { file_id: 'file_1' } })],
-  ])('counts the pictures of an edit as pictures, not by their bytes: %s', async (_name, pictures, contentType, body) => {
-    const stack = imageSeller({}, 0, 900_000_000);
-    await stack.send({ ...image('edit'), path: '/v1/images/edits', headers: { 'content-type': contentType }, body: Buffer.from(body) });
-    await stack.settle();
-    // Twice the 2 tokens of the prompt, 5,160 a picture and 32,768 the seller may add, all at the base price of $1. A claim may be 1.4 times that.
-    expect(stack.buyerVerified()).toBe(BigInt(Math.ceil((4 + pictures * 5_160 + 32_768 + 1_000 + 40_000) * 1.4)));
-  }, 60_000);
-
-  it('pays the tokens and the image of a retry whose channel was replaced', async () => {
-    let runs = 0;
-    const stack = imageSeller({ sellerAnswers: exhaustedOnce('second') }, 0, 1_000, () => { runs += 1; });
-    expect((await stack.send(image('first'))).statusCode).toBe(200);
-    await stack.settle();
-    expect((await stack.send(image('second'))).statusCode).toBe(200);
-    await stack.settle();
-    await expectPaidOnBoth(stack, IMAGE_COST);
-    expect(runs).toBe(3);
   }, 60_000);
 });
 

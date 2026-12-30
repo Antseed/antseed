@@ -137,8 +137,7 @@ export const PROMPT_ESTIMATE_TIER_MARGIN = 2;
  * The most a request can cost when only its prompt estimate and its largest
  * output are known: all input at the dearest of the input, cached and
  * cache-write prices. With context tiers the prompt may come out larger than
- * its estimate, each level it could reach is priced for the most input that
- * falls under it, and the dearest counts. `largestPrompt` says how large it may
+ * its estimate, which never costs less. `largestPrompt` says how large it may
  * come out where the caller knows better.
  */
 export function computeMaxCostUsdc(
@@ -147,22 +146,15 @@ export function computeMaxCostUsdc(
   pricing: ServicePricing,
   largestPrompt = pricing.contextTiers ? inputTokens * PROMPT_ESTIMATE_TIER_MARGIN : inputTokens,
 ): bigint {
-  const tiers = pricing.contextTiers?.filter((tier) => largestPrompt > tier.aboveInputTokens) ?? [];
-  let most = 0n;
-  for (const [i, level] of [pricing, ...tiers].entries()) {
-    // A level ends where the next one starts.
-    const mostInput = tiers[i]?.aboveInputTokens ?? largestPrompt;
-    const dearest = {
-      inputUsdPerMillion: Math.max(level.inputUsdPerMillion, level.cachedInputUsdPerMillion ?? 0, level.cacheWriteUsdPerMillion ?? 0),
-      outputUsdPerMillion: level.outputUsdPerMillion,
-    };
-    // Rounded up beside a cache-write price or tiers, so it is never below what the seller bills.
-    const cost = hasExtendedTokenPricing(pricing)
-      ? BigInt(Math.ceil(costBaseUnits(mostInput, outputTokens, dearest)))
-      : computeCostUsdc(mostInput, outputTokens, dearest);
-    if (cost > most) most = cost;
-  }
-  return most;
+  const level = selectPricingLevel(pricing, largestPrompt);
+  const dearest = {
+    inputUsdPerMillion: Math.max(level.inputUsdPerMillion, level.cachedInputUsdPerMillion ?? 0, level.cacheWriteUsdPerMillion ?? 0),
+    outputUsdPerMillion: level.outputUsdPerMillion,
+  };
+  // Rounded up beside a cache-write price or tiers, so it is never below what the seller bills.
+  return hasExtendedTokenPricing(pricing)
+    ? BigInt(Math.ceil(costBaseUnits(largestPrompt, outputTokens, dearest)))
+    : computeCostUsdc(largestPrompt, outputTokens, dearest);
 }
 
 /** Token counts as `parseResponseUsage` reads them: the input count includes its cached tokens. */

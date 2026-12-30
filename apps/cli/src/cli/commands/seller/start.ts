@@ -28,6 +28,7 @@ import {
   SellerFreeTierLimiter,
   formatEther,
   hasExtendedTokenPricing,
+  isBilledPerUnit,
   isPricedProviderService,
   type Provider,
   type Prover,
@@ -596,10 +597,11 @@ export function getImageEditUnitBillingWarning(
  * Puts the configured cache-write prices and context tiers on the provider: the plugin builds its
  * prices from the environment, and the parser it ships with keeps only the three flat prices.
  */
-export function applyExtendedPricing(provider: Pick<Provider, 'pricing'>, providerConfig: SellerProviderConfig): void {
+export function applyExtendedPricing(provider: Pick<Provider, 'pricing' | 'serviceApiProtocols' | 'serviceUnitBillingModels'>, providerConfig: SellerProviderConfig): void {
   const { services } = provider.pricing
   for (const [serviceId, { pricing }] of Object.entries(providerConfig.services)) {
     if (!pricing || !hasExtendedTokenPricing(pricing)) continue
+    if (isBilledPerUnit(provider, serviceId)) throw new Error(`"${serviceId}" is billed per unit, such as an image or a video, so it can't have a cache-write price or context tiers`)
     const service = services?.[serviceId]
     if (!services || !service) throw new Error(`Its plugin does not price "${serviceId}" on its own, so it can't bill the configured cache-write price or context tiers`)
     const { cacheWriteUsdPerMillion, contextTiers } = pricing
