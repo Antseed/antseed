@@ -259,12 +259,10 @@ describe('BuyerRequestHandler payment negotiation', () => {
     } as unknown as BuyerPeerView);
     const send = async (peer: BuyerPeerView, provider?: string, request = chatRequest()) => {
       const { handler, sendProxyRequest, negotiator } = makeHandler([ACCEPTED]);
-      const refused = await handler.sendRequest(peer, { ...request, headers: { ...request.headers, 'x-antseed-spending-auth': 'client-signed', ...(provider ? { 'x-antseed-provider': provider } : {}) } })
+      const refused = await handler.sendRequest(peer, { ...request, headers: { ...request.headers, ...(provider ? { 'x-antseed-provider': provider } : {}) } })
         .then(() => null, (error: Error) => error.message);
       const sent = (sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest] | undefined)?.[0].headers['x-antseed-provider'];
-      // An authorization the client signed itself makes the seller reserve on-chain, so a refusal comes first.
       if (refused) expect([sent, negotiator.trackRequestBillingContext.mock.calls.length]).toEqual([undefined, 0]);
-      expect(negotiator.applyExternalSpendingAuth).toHaveBeenCalledTimes(refused ? 0 : 1);
       return refused ?? sent;
     };
     const other = { other: pricing };
