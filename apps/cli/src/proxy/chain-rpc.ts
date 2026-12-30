@@ -16,9 +16,10 @@
  *   call on without the back-off, and so does any failure but a rate limit of
  *   a read of another block than the latest: an endpoint without an archive
  *   refuses those and serves the rest, also as a JSON-RPC error with HTTP 200.
- *   Such a read is refused only when no endpoint was merely unavailable. When every endpoint is backing off the
- *   call fails at once with `RpcUnavailableError` without touching the
- *   network, so callers serve cached data instead of hammering.
+ *   Such a read is refused only when no endpoint was merely unavailable. When
+ *   every endpoint is backing off the call fails at once with
+ *   `RpcUnavailableError` without touching the network, so callers serve
+ *   cached data instead of hammering.
  * - Requests are paced per endpoint so a burst never exceeds a few per second.
  * - Errors name the primary by its redacted origin and a fallback by its
  *   position: a fallback can be a secret, and its origin alone gives it away.
@@ -519,7 +520,7 @@ function readsOtherBlock(payload: object): boolean {
 
 /** Whether the endpoint says it does not have a block or its state, as one without an archive does. A contract's revert is an answer, whatever its reason. */
 function isBlockUnavailable(body: unknown): boolean {
-  const error = (body as { error?: { code?: number; message?: string; data?: unknown } } | null)?.error
+  const error = (body as { error?: { code?: number; message?: string } } | null)?.error
   const message = String(error?.message ?? '')
   if (!error || error.code === 3 || /revert/i.test(message)) return false
   return /missing trie node|\bpruned\b|\barchive\b|historical state|state .*(?:not|un)\s?available|(?:header|block) not found|unknown block/i.test(message)
