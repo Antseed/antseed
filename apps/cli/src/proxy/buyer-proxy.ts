@@ -6549,6 +6549,8 @@ export class BuyerProxy {
         fallbackModel: transformed.requestedModel,
         includeReasoning: transformed.includeReasoning,
         namespacedTools: transformed.namespacedTools,
+        toolNames: transformed.toolNames,
+        forcedToolName: transformed.forcedToolName,
       }
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponseWithOutcome(response, { ...responseOptions, streamRequested: transformed.streamRequested }) ?? { response }

@@ -5287,6 +5287,66 @@ test('a translated stream is kept alive while the seller is silent, and a call t
   assert.equal(native.body, native.seller)
 })
 
+test('a call whose name a chat seller streams in parts reaches a Responses client as the tool it forced, or not at all', async () => {
+  const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })
+  const namespace = (name: string, tool: string) => ({ type: 'namespace', name, tools: [fn(tool)] })
+  const run = async (tools: unknown[], forced: Record<string, string> | undefined, parts: Array<[index: number, name: string, args: string]>) => {
+    const peer = makePeer('a', ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+    const proxy = makeBuyerProxyWithPeers([peer], [peer])
+    const seen = new Set<number>()
+    const frames = parts.map(([index, name, args]) => {
+      const start = seen.has(index) ? {} : { id: `call_${index}`, type: 'function' }
+      seen.add(index)
+      return { tool_calls: [{ index, ...start, function: { ...(name ? { name } : {}), arguments: args } }] }
+    }).map((delta) => `data: ${JSON.stringify({ id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`)
+    frames.push('data: {"id":"chatcmpl-1","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n', 'data: [DONE]\n\n')
+    let forcedName: string | undefined
+    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      forcedName = JSON.parse(new TextDecoder().decode(request.body)).tool_choice?.function.name
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      for (const [index, data] of frames.entries()) {
+        callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(data), done: index === frames.length - 1 })
+      }
+      return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.from(frames.join('')) }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses', headers: { 'x-antseed-pin-peer': peer.peerId },
+      body: { model: 'model-a', stream: true, input: 'hi', tools, ...(forced ? { tool_choice: { type: 'function', ...forced } } : {}) },
+    }))
+    const events = res.body.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice('data: '.length)))
+    const named = (type: string) => events.filter((event) => event.type === type).map(({ item }) => [item.namespace, item.name])
+    return { forcedName, added: named('response.output_item.added'), done: named('response.output_item.done'), last: events.at(-1) }
+  }
+
+  for (const [tools, forced, forcedName, [one, two]] of [
+    [[namespace('devices', 'reregister'), namespace('users', 'register')], { namespace: 'devices', name: 'reregister' }, 'reregister', ['re', 'register']],
+    [[namespace('one', 'gogo'), namespace('two', 'go')], { namespace: 'one', name: 'gogo' }, 'gogo', ['go', 'go']],
+    [[fn('sh_exec'), fn('ssh_exec')], { name: 'ssh_exec' }, 'ssh_exec', ['s', 'sh_exec']],
+  ] as Array<[unknown[], Record<string, string>, string, [string, string]]>) {
+    const parts: Array<[number, string, string]> = [[0, one, ''], [0, two, ''], [0, '', '{}']]
+    const answer = await run(tools, forced, parts)
+    const expected = [[forced.namespace, forced.name]]
+    assert.equal(answer.forcedName, forcedName)
+    assert.deepEqual([answer.added, answer.done], [expected, expected])
+    assert.deepEqual(answer.last.response.output.map((item: any) => [item.namespace, item.name]), expected)
+
+    const unforced = await run(tools, undefined, parts)
+    assert.deepEqual([unforced.added, unforced.done, unforced.last.type], [[], [], 'response.failed'])
+  }
+
+  const tools = [fn('search'), namespace('docs', 'search'), namespace('plain', 'docs')]
+  const split: Array<[string, string]> = [['docs', '{'], ['__search', '}']]
+  for (const [forced, before] of [[{ namespace: 'docs', name: 'search' }, []], [undefined, []], [undefined, [[0, 'search', '']]]] as Array<[Record<string, string> | undefined, Array<[number, string, string]>]>) {
+    const { added, done, last } = await run(tools, forced, [...before, ...split.map(([name, args]) => [before.length, name, args] as [number, string, string])])
+    const expected = [...before.map(() => [undefined, 'search']), ['docs', 'search']]
+    assert.deepEqual([added, done], [expected, expected])
+    assert.equal(last.type, 'response.completed')
+    assert.equal(last.response.output.at(-1).arguments, '{}')
+  }
+})
+
 test('a Responses request to a Responses seller loses only the reasoning items the adapter made', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }
