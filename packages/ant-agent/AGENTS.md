@@ -1,6 +1,6 @@
 # @antseed/ant-agent
 
-`AntAgentProvider` wraps a seller's `Provider`, adds a persona, guardrails and `antseed_*` tools to each request, and runs a tool loop against the inner provider. `antseed seller start` applies it when `seller.agentDir` is set. `@antseed/node` is used only for types.
+`AntAgentProvider` wraps a seller's `Provider`, adds a persona, guardrails and `antseed_*` tools to each request, and runs a tool loop against the inner provider. `antseed seller start` applies it when `seller.agentDir` is set. From `@antseed/node` it uses types and `usageForBilling`, the reader buyer and seller bill by.
 
 ## Inside
 
@@ -30,7 +30,8 @@
 
 - Discovery fields were dropped twice (`serviceCapabilities`, `serviceUnitBillingModels`), so agent sellers announced no capabilities or unit billing. Forward every new `Provider` field.
 - After `maxIterations` the streaming loop makes one more call with the `antseed_*` tools still in the body and forwards every chunk unfiltered.
-- If `handleRequestStream` throws, the stream falls back to `inner.handleRequest` and sends the JSON body as one chunk, possibly after SSE went out.
+- If `handleRequestStream` throws before the buyer has a part of the answer, the loop retries through `inner.handleRequest` and ends like any other answer: as events if the stream began, else as JSON. After a part of the answer it sends a failure event and does not retry. The call after `maxIterations` has no retry: it throws.
+- A loop never reports more output than released buyers pay for on one request (`paidOutput` in `src/usage.ts`, the bound of `boundedUsage` in `packages/buyer-core/src/estimated-usage.ts`). Raising it needs buyers that say they accept more.
 - Stream suppression is substring matching on chunk text; a tool name split across chunks leaks.
 - In OpenAI format the system `content` is assumed to be a string; a content-parts array becomes `[object Object]`.
 - Manifest tools run seller-supplied code in the seller process via `import()`.

@@ -5,6 +5,7 @@ import type {
   SerializedHttpResponseChunk,
   ProviderStreamCallbacks,
 } from '@antseed/node';
+import { headerValue } from '@antseed/api-adapter';
 import type { AntAgentDefinition } from './loader.js';
 import type { AntAgentTool } from './tools.js';
 import {
@@ -15,7 +16,6 @@ import {
   inspectResponse,
   executeTools,
   appendToolLoop,
-  stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
@@ -25,7 +25,6 @@ import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, separateEvent
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** A buyer pays for the output of this many rounds and the answer: `AGENT_OUTPUT_MULTIPLIER` in `packages/buyer-core/src/estimated-usage.ts`. */
 const DEFAULT_MAX_ITERATIONS = 5;
 
 export interface AgentLoopOptions {
@@ -170,7 +169,7 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string; buyerInstructions: unknown } | null {
+): { body: Record<string, unknown>; agent: ResolvedAgent; format: RequestFormat; reqTag: string; buyerInstructions: unknown } | null {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
@@ -188,10 +187,11 @@ function prepareBody(
   debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${willInjectTools ? '' : ' (tools skipped)'}`);
 
   const systemPrompt = buildSystemPrompt(definition, willInjectTools);
-  body = injectSystemPrompt(body, systemPrompt, detectRequestFormat(req.path));
-  body = injectTools(body, tools, detectRequestFormat(req.path));
+  const format = detectRequestFormat(req.path);
+  body = injectSystemPrompt(body, systemPrompt, format);
+  body = injectTools(body, tools, format);
 
-  return { body, agent, reqTag, buyerInstructions };
+  return { body, agent, format, reqTag, buyerInstructions };
 }
 
 /**
@@ -206,11 +206,10 @@ export async function runAgentLoop(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequest(req);
 
-  const { agent, reqTag } = prepared;
+  const { agent, format, reqTag } = prepared;
   let { body } = prepared;
-  const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage(format);
+  const usage = new LoopUsage(format, req.body);
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -269,25 +268,24 @@ export async function runAgentLoopStream(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequestStream!(req, callbacks);
 
-  const { agent, reqTag, buyerInstructions } = prepared;
+  const { agent, format, reqTag, buyerInstructions } = prepared;
   let { body } = prepared;
-  const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
-  const usage = new LoopUsage(format);
+  const usage = new LoopUsage(format, req.body);
   const sent: Uint8Array[] = [];
   /** The headers of the event stream the buyer receives, once it started. */
   let streamHeaders: Record<string, string> | undefined;
   let messageStartSent = false;
   const onResponseStart = (res: SerializedHttpResponse, end: AnswerEnd): void => {
-    if (Object.entries(res.headers).some(([name, value]) => name.toLowerCase() === 'content-type' && value.toLowerCase().includes('json'))) end.jsonStart = res;
+    if (headerValue(res.headers, 'content-type').toLowerCase().includes('json')) end.jsonStart = res;
     if (end.jsonStart || streamHeaders) return;
     streamHeaders = res.headers;
     sent.push(res.body);
     callbacks.onResponseStart(res);
   };
-  /** End the loop with a call's response. One without events, after a round that was streamed, is delivered as events. */
-  const finish = (requestBody: Uint8Array, response: SerializedHttpResponse, end: AnswerEnd, isHidden = false): SerializedHttpResponse => {
-    if (!streamHeaders || end.isUsed || usage.calls === 0) {
+  /** End the loop with a call's response. One without events, after the stream began, is delivered as events. */
+  const finish = (requestBody: Uint8Array, response: SerializedHttpResponse, end: AnswerEnd, isHidden = false, isRetry = false): SerializedHttpResponse => {
+    if (!streamHeaders || end.isUsed || (usage.calls === 0 && !isRetry)) {
       const result = usage.finish(requestBody, response, end, isHidden);
       if (end.jsonStart) {
         callbacks.onResponseStart({ ...end.jsonStart, body: new Uint8Array(0) });
@@ -344,24 +342,19 @@ export async function runAgentLoopStream(
         },
       });
     } catch (err) {
-      // If streaming fails, try non-streaming fallback with tool call stripping
-      debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
-      end.release();
+      // If streaming fails, retry without streaming. What the failed call still held back is dropped with it. A buyer
+      // that already has a part of its answer gets a failure instead: a second answer can't follow the first.
+      debugLog(`${reqTag}: stream failed, ${end.hasContent ? 'ending it' : 'falling back to non-streaming'}`);
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
       };
-      const response = await inner.handleRequest(augReqNonStream);
-      let responseBody: Uint8Array = response.body;
-      try {
-        const parsed = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-        const cleaned = stripInternalToolCalls(parsed, format);
-        responseBody = encoder.encode(JSON.stringify(cleaned));
-      } catch { /* non-JSON — use as-is */ }
-      const cleanedResponse = { ...response, body: responseBody };
-      if (!streamHeaders) callbacks.onResponseStart(cleanedResponse);
-      callbacks.onResponseChunk({ requestId: req.requestId, data: responseBody, done: true });
-      return cleanedResponse;
+      const response = end.hasContent
+        ? { requestId: req.requestId, statusCode: 502, headers: {}, body: new Uint8Array(0) }
+        : await inner.handleRequest(augReqNonStream);
+      const retryEnd = new AnswerEnd(req.requestId, callbacks, format, true, sent);
+      if (!streamHeaders) retryEnd.jsonStart = response;
+      return finish(augReqNonStream.body, response, retryEnd, false, true);
     }
 
     // Parse the buffered SSE response to check for tool calls

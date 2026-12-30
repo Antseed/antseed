@@ -255,9 +255,10 @@ describe('ant-agent usage and framing regressions', () => {
     const req = makeReq(path);
     const starts: SerializedHttpResponse[] = [];
     const chunks: Uint8Array[] = [];
-    const returned = await new AntAgentProvider(inner, agent, { maxIterations }).handleRequestStream!(req, { onResponseStart: (start) => { starts.push(start); }, onResponseChunk: (chunk) => { chunks.push(chunk.data); } });
+    let ends = 0;
+    const returned = await new AntAgentProvider(inner, agent, { maxIterations }).handleRequestStream!(req, { onResponseStart: (start) => { starts.push(start); }, onResponseChunk: (chunk) => { expect(ends, 'a chunk after the end').toBe(0); chunks.push(chunk.data); if (chunk.done) ends += 1; } });
     const received = new Uint8Array(Buffer.concat(chunks));
-    return { req, starts, returned, received, text: decoder.decode(received) };
+    return { req, starts, returned, received, text: decoder.decode(received), ends };
   }
 
   it.each([['LF', '\n'], ['CRLF', '\r\n']])('an answer without any blank line between its events costs every call, and its events arrive apart (%s)', async (_name, eol) => {
@@ -459,5 +460,132 @@ describe('ant-agent usage and framing regressions', () => {
     expect(text).toMatch(/[^\n]\n\ndata: \[DONE\]/);
     expect(text).not.toContain('\n\n\n');
     expect(text).not.toContain('SECRET');
+  });
+
+  // What every released buyer counts for one request: four times its output limit, 128,000 tokens without one.
+  it.each([
+    ['max_tokens', PATHS.chat, { max_tokens: 100 }, 400],
+    ['the larger of two limits, for each answer', PATHS.chat, { max_tokens: 50, max_completion_tokens: 100, n: 2 }, 800],
+    ['max_output_tokens', PATHS.responses, { max_output_tokens: 100 }, 400],
+    ['no limit', PATHS.chat, {}, 512_000],
+  ])('a loop reports no more output than a buyer pays for: %s', async (_name, path, limits, paid) => {
+    const isChat = path === PATHS.chat;
+    const each = paid / 4;
+    const call = { id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } };
+    const item = { type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
+    const answerOf = (isLast: boolean) => (isChat
+      ? { choices: [{ index: 0, message: isLast ? { role: 'assistant', content: '42' } : { role: 'assistant', content: null, tool_calls: [call] }, finish_reason: isLast ? 'stop' : 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: each, completion_tokens_details: { reasoning_tokens: each } } }
+      : { status: 'completed', output: [isLast ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '42' }] } : item], usage: { input_tokens: 10, output_tokens: each, output_tokens_details: { reasoning_tokens: each } } });
+    const req = makeReq(path);
+    req.body = encoder.encode(JSON.stringify({ ...JSON.parse(decoder.decode(req.body)), ...limits }));
+    for (const rounds of [2, 5, 8]) {
+      const inner = scripted([...Array(rounds).fill(false), true].map((isLast: boolean) => ({ body: JSON.stringify(answerOf(isLast)), stream: false })));
+      const { body } = await new AntAgentProvider(inner, agent, { maxIterations: rounds }).handleRequest(req);
+      const output = Math.min(rounds + 1, 4) * each;
+      expect(usageForBilling(req.body, { statusCode: 200, body }).usage).toMatchObject({ inputTokens: 10 * (rounds + 1), outputTokens: output });
+      expect(JSON.stringify(JSON.parse(decoder.decode(body)).usage)).toContain(`"reasoning_tokens":${output}`);
+    }
+  });
+
+  /** What call N sends before its stream breaks. The JSON answers go to the calls without a stream. */
+  function breaking(streams: { body: string; breaks?: boolean }[], answers: { body: string; statusCode?: number }[]): Provider {
+    const inner = scripted([]);
+    const start = (requestId: string, type: string) => ({ requestId, statusCode: 200, headers: { 'content-type': type }, body: new Uint8Array(0) });
+    return {
+      ...inner,
+      handleRequest: async (req) => { const { body, statusCode = 200 } = answers.shift()!; return { ...start(req.requestId, 'application/json'), statusCode, body: encoder.encode(body) }; },
+      handleRequestStream: async (req, callbacks) => {
+        const { body, breaks } = streams.shift()!;
+        const isJson = body.startsWith('{');
+        if (body && !isJson) {
+          callbacks.onResponseStart(start(req.requestId, SSE));
+          callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(body), done: false });
+        }
+        if (breaks) throw new Error('upstream closed the connection');
+        if (!isJson) callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return { ...start(req.requestId, isJson ? 'application/json' : SSE), body: encoder.encode(body) };
+      },
+    };
+  }
+
+  const FACTS = { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
+  const RETRIES = {
+    chat: {
+      opening: sse([[null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] }]]),
+      round: sse([[null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: FACTS }] }, finish_reason: 'tool_calls' }] }], [null, { id: 'c1', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20 } }], [null, '[DONE]']]),
+      part: sse([[null, { id: 'c2', choices: [{ index: 0, delta: { content: 'PART' }, finish_reason: null }] }]]),
+      answer: JSON.stringify({ id: 'c3', choices: [{ index: 0, message: { role: 'assistant', content: 'WHOLE' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 20 } }),
+      failure: /^data: \{"error":/,
+    },
+    responses: {
+      opening: sse([['response.created', { type: 'response.created', response: { id: 'r1', status: 'in_progress', output: [] } }], ['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [] } }]]),
+      round: sse([['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'call_1', ...FACTS } }], ['response.completed', { type: 'response.completed', response: { id: 'r1', status: 'completed', output: [{ type: 'function_call', call_id: 'call_1', ...FACTS }], usage: { input_tokens: 1000, output_tokens: 20 } } }]]),
+      part: sse([['response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'PART' }]]),
+      answer: JSON.stringify({ id: 'r3', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'WHOLE' }] }], usage: { input_tokens: 1000, output_tokens: 20 } }),
+      failure: /^event: response\.failed\n/,
+    },
+    messages: {
+      opening: sse([['message_start', { type: 'message_start', message: { id: 'm1', type: 'message', role: 'assistant', content: [], usage: { input_tokens: 1000, output_tokens: 1 } } }], ['ping', { type: 'ping' }]]),
+      round: sse([['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'call_1', name: FACTS.name, input: {} } }], ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: FACTS.arguments } }], ['content_block_stop', { type: 'content_block_stop', index: 0 }], ['message_delta', { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 20 } }], ['message_stop', { type: 'message_stop' }]]),
+      part: sse([['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }], ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'PART' } }]]),
+      answer: JSON.stringify({ id: 'm3', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'WHOLE' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } }),
+      failure: /^event: error\n/,
+    },
+  };
+
+  describe.each(['chat', 'responses', 'messages'] as const)('a call whose stream breaks (%s)', (format) => {
+    const { opening, round, part, answer, failure } = RETRIES[format];
+    const path = PATHS[format];
+
+    it('after a streamed round: the retry arrives as events and costs both calls', async () => {
+      for (const sent of ['', opening]) {
+        const { text, ends, returned } = await run(breaking([{ body: opening + round }, { body: sent, breaks: true }], [{ body: answer }]), path);
+        expect(cost(makeReq(path).body, encoder.encode(text))).toBe(6600);
+        expect(text.split('WHOLE').length).toBeGreaterThan(1);
+        expect(text).not.toMatch(/^\{/m);
+        expect(text).not.toContain('antseed_');
+        expect(ends).toBe(1);
+        expect(returned.headers).toEqual({ 'content-type': SSE });
+        expect(decoder.decode(returned.body)).toBe(text);
+      }
+    });
+
+    it('before any round, with only the opening sent: the retry arrives as events and costs one call', async () => {
+      const { text, ends, returned } = await run(breaking([{ body: opening, breaks: true }], [{ body: answer }]), path);
+      expect(cost(makeReq(path).body, encoder.encode(text))).toBe(3300);
+      expect(text).toContain('WHOLE');
+      expect(text).not.toMatch(/^\{/m);
+      expect(ends).toBe(1);
+      expect(decoder.decode(returned.body)).toBe(text);
+    });
+
+    it.each([0, 1])('with a part of its answer sent, after %s streamed rounds: a failure follows, and nothing is asked again', async (rounds) => {
+      const answers = [{ body: answer }];
+      const { text, ends, returned } = await run(breaking([...(rounds ? [{ body: opening + round }] : []), { body: opening + part, breaks: true }], answers), path);
+      expect(text).toContain('PART');
+      expect(text).not.toContain('WHOLE');
+      expect(text.trimEnd().split('\n\n').at(-1)).toMatch(failure);
+      expect(answers).toHaveLength(1);
+      expect(ends).toBe(1);
+      expect(returned).toMatchObject({ statusCode: 502, headers: { 'content-type': SSE } });
+      expect(decoder.decode(returned.body)).toBe(text);
+    });
+
+    it('and the retry fails too: the stream ends with a failure', async () => {
+      const { text, ends, returned } = await run(breaking([{ body: opening + round }, { body: '', breaks: true }], [{ body: '{"error":{"message":"SECRET"}}', statusCode: 500 }]), path);
+      expect(text.trimEnd().split('\n\n').at(-1)).toMatch(failure);
+      expect(text).not.toContain('SECRET');
+      expect(ends).toBe(1);
+      expect(returned.statusCode).toBe(500);
+    });
+  });
+
+  it('a call whose stream breaks after a JSON round: the retry is one JSON answer that costs both calls', async () => {
+    const round = JSON.stringify({ id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: FACTS }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1000, completion_tokens: 20 } });
+    const { text, ends, returned } = await run(breaking([{ body: round }, { body: '', breaks: true }], [{ body: RETRIES.chat.answer }]), PATHS.chat);
+    expect(JSON.parse(text)).toMatchObject({ choices: [{ message: { content: 'WHOLE' } }], usage: { prompt_tokens: 2000, completion_tokens: 40 } });
+    expect(ends).toBe(1);
+    expect(decoder.decode(returned.body)).toBe(text);
+    expect(returned.headers).toEqual({ 'content-type': 'application/json' });
   });
 });

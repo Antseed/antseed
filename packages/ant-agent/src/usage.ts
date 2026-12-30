@@ -81,6 +81,16 @@ export function withoutAgentRequest(event: string, instructions: unknown): strin
 /** Whether an SSE event opens an answer, by its own name or type: its text can quote either. */
 export const isStart = (event: string): boolean => [fields(event, 'event').pop(), payloadOf(event)?.type].some((type) => type === 'message_start' || type === 'response.created');
 
+/** Whether an event that was sent is more than the opening of an answer, so that no other answer can follow it. */
+export function hasContent(event: string): boolean {
+  if (fields(event, 'data').every((line) => line === '')) return false;
+  const payload = payloadOf(event);
+  if (!payload || payload.error) return true;
+  // A chat stream opens with a chunk that has only a role.
+  if (Array.isArray(payload.choices)) return payload.choices.some((choice) => isObject(choice) && (isReason(choice.finish_reason) || Object.entries(choice.delta ?? {}).some(([name, value]) => name !== 'role' && value !== null && value !== '')));
+  return !/^(ping|message_start|response\.(created|queued|in_progress))$/.test(String(payload.type));
+}
+
 /** Whether a payload's type, or an event's name, is that of a failure. */
 const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|cancelled))$/.test(String(type));
 
@@ -153,6 +163,16 @@ export function isAnswer(body: Uint8Array, format: RequestFormat): boolean {
   }
 }
 
+/** The output of one request that every released buyer pays for: `boundedUsage` in `packages/buyer-core/src/estimated-usage.ts` counts four times the request's limit, or this default. A total above it would leave the seller unpaid and its next requests refused. */
+const PAID_OUTPUT_LIMITS = 4;
+const DEFAULT_OUTPUT_LIMIT = 128_000;
+function paidOutput(requestBody: Uint8Array): number {
+  const request = parseObject(requestBody);
+  const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : 0);
+  const chatLimit = Math.max(count(request?.max_completion_tokens), count(request?.max_tokens)) * Math.max(1, count(request?.n));
+  return (count(request?.max_output_tokens) || chatLimit || DEFAULT_OUTPUT_LIMIT) * PAID_OUTPUT_LIMITS;
+}
+
 /** `total` as the format's own usage. What else `reported` said stays, except token counts at any depth, which cover one call only. */
 function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: RequestFormat, reported?: unknown): Json {
   const kept = JSON.parse(JSON.stringify({ ...(reported as Json | undefined), estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
@@ -171,12 +191,16 @@ function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: 
  * Token usage of a whole agent loop. A request is priced from its answer alone, so the answer reports the sum of
  * the calls, each read with the function buyer and seller bill by. One call that did not complete or reported no
  * usage switches the sum off, and so does an answer the loop hides: the bytes then stay as the upstream sent them.
+ * The sum has no more output than a buyer pays for on one request.
  */
 export class LoopUsage {
   private _sum: Tokens | undefined = { fresh: 0, written: 0, cached: 0, output: 0, reasoning: 0 };
   calls = 0;
+  private readonly _maxOutput: number;
 
-  constructor(private readonly _format: RequestFormat) {}
+  constructor(private readonly _format: RequestFormat, buyerRequestBody: Uint8Array) {
+    this._maxOutput = paidOutput(buyerRequestBody);
+  }
 
   /** Count a call. Returns the payload with its last usage report. */
   add(requestBody: Uint8Array, response: SerializedHttpResponse): Json | undefined {
@@ -194,7 +218,8 @@ export class LoopUsage {
     const [details, count] = REASONING[this._format];
     const reasoning = Math.floor(reportsOf('outputTokens').map((each) => (each[details] as Json | undefined)?.[count])
       .filter((each): each is number => typeof each === 'number' && each >= 0).pop() ?? NaN);
-    this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens, reasoning: sum.reasoning + reasoning };
+    const output = Math.min(this._maxOutput, sum.output + usage.outputTokens);
+    this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output, reasoning: Math.min(output, sum.reasoning + reasoning) };
     return payloads.filter(usageHolder).pop();
   }
 
@@ -222,6 +247,8 @@ export class AnswerEnd {
   private readonly _held: { chunk: SerializedHttpResponseChunk; payload?: Json; isReadable: boolean }[] = [];
   /** Whether the call streamed anything, forwarded or not. */
   isUsed = false;
+  /** Whether the buyer got more of this call than the opening of an answer. */
+  hasContent = false;
   /** The start of a call that answers in JSON. It waits with its body for the outcome: the body can call the agent's tools, and a stream may have begun. */
   jsonStart?: SerializedHttpResponse;
 
@@ -235,6 +262,7 @@ export class AnswerEnd {
   ) {}
 
   private _send(chunk: SerializedHttpResponseChunk): void {
+    this.hasContent ||= chunk.done || hasContent(decoder.decode(chunk.data));
     this.sent.push(chunk.data);
     this._callbacks.onResponseChunk(chunk);
   }

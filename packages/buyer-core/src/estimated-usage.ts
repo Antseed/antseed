@@ -169,11 +169,8 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
   };
 }
 
-/**
- * Upstream calls a seller-side agent may make for one request, each up to the request's output limit:
- * ant-agent's default, `DEFAULT_MAX_ITERATIONS` tool rounds and the answer.
- */
-const AGENT_OUTPUT_MULTIPLIER = 6;
+/** Upstream calls a seller-side agent may make for one request, each up to the request's output limit. */
+const AGENT_OUTPUT_MULTIPLIER = 4;
 /** The output limit of a request that sets none: above what any current model writes in one answer. */
 const DEFAULT_OUTPUT_LIMIT = 128_000;
 /** Output tokens any answer may report, however fast it came. */

@@ -220,13 +220,14 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
       continue;
     }
 
-    if (event === 'response.created' || event === 'response.completed') {
-      if (data.id) id = data.id as string;
-      if (data.model) model = data.model as string;
-      if (data.status) status = data.status as string;
-      // If response.completed has output, use it directly
-      if (event === 'response.completed' && Array.isArray(data.output)) {
-        return data;
+    if (event === 'response.created' || event === 'response.completed' || event === 'response.incomplete') {
+      const response = isItem(data.response) ? data.response : data;
+      if (response.id) id = response.id as string;
+      if (response.model) model = response.model as string;
+      if (response.status) status = response.status as string;
+      // The output of the event that ends the answer is the whole output. Without one, the item events tell it.
+      if (event !== 'response.created' && listOf(response.output).length > 0) {
+        return { ...response, output: listOf(response.output) };
       }
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;

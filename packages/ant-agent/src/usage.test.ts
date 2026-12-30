@@ -153,7 +153,7 @@ async function stream(provider: Provider, format: Format, maxIterations?: number
     },
   });
   const received = new Uint8Array(Buffer.concat(chunks));
-  return { received, text: decoder.decode(received), ends, returned: returned.body, headers: returned.headers };
+  return { received, text: decoder.decode(received), ends, returned: returned.body, headers: returned.headers, statusCode: returned.statusCode };
 }
 
 const PROTOCOLS = { chat: 'openai-chat-completions', responses: 'openai-responses', anthropic: 'anthropic-messages' } as const;
@@ -225,7 +225,7 @@ describe('agent loop usage of a complete answer', () => {
     expectPaid(returned, 'anthropic', TOTAL_COST);
   });
 
-  it('a JSON answer after a stream that did not start is forwarded as it came', async () => {
+  it('a JSON answer after a stream that did not start costs every call', async () => {
     const inner = scriptedProvider(JSON_ANSWERS);
     let calls = 0;
     const streamed = inner.handleRequestStream!;
@@ -234,8 +234,8 @@ describe('agent loop usage of a complete answer', () => {
       return streamed(req, callbacks);
     };
     const { text, returned } = await stream(inner, 'anthropic');
-    expect(text).toBe(JSON_ANSWERS[2]);
-    expect(decoder.decode(returned)).toBe(JSON_ANSWERS[2]);
+    expectPaid(returned, 'anthropic', TOTAL_COST);
+    expect(text).toBe(decoder.decode(returned));
   });
 
   // Two chat calls of 1,000 input and 20 output tokens each.
@@ -415,7 +415,6 @@ describe('agent loop usage of a complete answer', () => {
     ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end'), null],
     ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages, 1000 * 3 + 1 * 15],
     ['responses', 'responses', responsesSse(false, USAGE), mixedResponses, null],
-    ['responses that end with the agent\'s tool call only', 'responses', responsesSse(false, USAGE), early + hiddenEnd(mixedItems.slice(1), null), CHAT_COST / 2],
   ])('an answer that is hidden from the agent\'s tool name on costs what it did before, and ends once (%s)', async (_name, format, first, last, price) => {
     const { received, text, ends, returned } = await stream(scriptedProvider([first, last], { chunkBytes: 37 }), format);
     expect(text).toBe(untotalled([first, last]));
@@ -586,15 +585,20 @@ describe('agent loop usage of a complete answer', () => {
     expect(ends).toBe(1);
   });
 
-  it.each([['only the agent\'s tool call', mixedItems.slice(1)]])('a hidden Responses end that lists %s, in a stream without output, adds no charge', async (_name, output) => {
-    const early = sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: USAGE } }]]);
-    const end = echoing(sse([['response.incomplete', { type: 'response.incomplete', response: { id: 'resp_1', status: 'incomplete', output, usage: USAGE } }]]));
-    for (const [answer, expected] of [[end, 0], [early + end, CHAT_COST / 2]] as const) {
-      const { received, text, ends } = await stream(scriptedProvider([responsesSse(false, USAGE), answer]), 'responses');
-      expect(cost(received, 'responses')).toBe(expected);
-      expect(text.endsWith(answer.slice(0, -end.length))).toBe(true);
-      expect(ends).toBe(1);
-    }
+  // Some upstreams name a call only in the output of the event that ends the answer.
+  const endOnly = (status: string) => sse([[`response.${status}`, { type: `response.${status}`, response: { id: 'resp_1', status, output: mixedItems.slice(1), usage: USAGE } }]]);
+
+  it.each(['completed', 'incomplete'])('a call of the agent\'s tool that only response.%s lists adds no earlier call\'s usage at the round limit', async (status) => {
+    const { received, ends } = await stream(scriptedProvider([responsesSse(false, USAGE), endOnly(status)]), 'responses', 1);
+    expect(cost(received, 'responses')).toBe(CHAT_COST / 2);
+    expect(ends).toBe(1);
+  });
+
+  it.each(['completed', 'incomplete'])('a call of the agent\'s tool that only response.%s lists runs, and the answer after it costs every call', async (status) => {
+    const { received, text, ends } = await stream(scriptedProvider([responsesSse(false, USAGE), endOnly(status), responsesSse(true, USAGE)]), 'responses');
+    expectPaid(received, 'responses', CHAT_COST / 2 * 3);
+    expect(text).not.toContain('antseed_');
+    expect(ends).toBe(1);
   });
 
   const REASONING = { chat: ['completion_tokens_details', 'reasoning_tokens'], responses: ['output_tokens_details', 'reasoning_tokens'], anthropic: ['output_tokens_details', 'thinking_tokens'] } as const;
@@ -768,12 +772,17 @@ describe('agent loop usage of an irregular loop', () => {
   });
 
   it.each([
-    ['before its usage report', /event: message_delta[^]*/, 2100 * 3 + 1 * 15],
-    ['after its usage report', /event: message_stop[^]*/, 2100 * 3 + 500 * 15],
-  ])('a stream that breaks %s adds nothing for the JSON answer that follows it', async (_name, cut, expected) => {
+    ['before its usage report', /event: message_delta[^]*/],
+    ['after its usage report', /event: message_stop[^]*/],
+  ])('a stream that breaks %s, with a part of the answer sent, ends with a failure and no second answer', async (_name, cut) => {
     const bodies = [STREAMS.anthropic[0]!, STREAMS.anthropic[1]!, STREAMS.anthropic[2]!.replace(cut, ''), JSON_ANSWERS[2]!];
-    const { received } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
-    expect(cost(received, 'anthropic')).toBe(expected);
+    const { text, ends, returned, statusCode } = await stream(scriptedProvider(bodies, { failAfterStream: 2 }), 'anthropic');
+    expect(text.split(ANSWER)).toHaveLength(2);
+    expect(text.trimEnd().split('\n\n').at(-1)).toMatch(/^event: error\ndata: \{"type":"error"/);
+    expect(decoder.decode(returned)).toBe(text);
+    // A failed request is not charged.
+    expect(statusCode).toBe(502);
+    expect(ends).toBe(1);
   });
 
   // A Responses tool call whose response then fails: the parsed call still runs, the failed round costs nothing.
