@@ -125,7 +125,7 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
 
 /** The key under which the same-name check groups one provider's service: the name, case-insensitive, and the service. */
 export function sameNameServiceKey(providerName: string, service: string): string {
-  return `${providerName.trim().toLowerCase()}\u0000${service}`;
+  return `${providerName.toLowerCase()}\u0000${service}`;
 }
 
 /**

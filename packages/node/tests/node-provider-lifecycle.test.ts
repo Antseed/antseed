@@ -7,6 +7,7 @@ import type { PeerAnnouncer } from '../src/discovery/announcer.js';
 import { DHTNode } from '../src/discovery/dht-node.js';
 import { ServicePerformanceTracker } from '../src/health/service-performance.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
+import type { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { peerServiceUsesWorkerE2E, WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/buyer-core/worker-e2e';
 
 // No UPnP on the test machine's router.
@@ -195,9 +196,9 @@ describe('seller providers', () => {
 
     it('refuses to start with provider IDs when two upstreams would share one ID at different prices', async () => {
       const priced = (name: string, usd: number) => provider(name, { services: ['test-model'], pricing: { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } });
-      await expect(start([priced('openai', 1), priced(' openai ', 100)], true)).rejects.toThrow(/sharing the name " openai " offer "test-model" with different pricing/);
+      await expect(start([priced('openai', 1), priced('OpenAI', 100)], true)).rejects.toThrow(/sharing the name "OpenAI" offer "test-model" with different pricing/);
       // The ID hides a malformed name from buyers, but not from the seller.
-      await expect(start([priced('openai', 1), priced(' openai ', 1)], true)).rejects.toThrow(/providers\[1\]\.provider: Provider name " openai " must not/);
+      await expect(start([priced('openai', 1), priced(' openai ', 100)], true)).rejects.toThrow(/providers\[1\]\.provider: Provider name " openai " must not/);
     });
 
     it('starts when a description with a bad service name is empty, which is not announced', async () => {
@@ -266,6 +267,26 @@ describe('seller providers', () => {
       expect(announcer.getLatestMetadata()!.providers[1]!.serviceApiProtocols).toEqual({ 'dyn-model': ['openai-chat-completions'] });
       expect(dropped).toHaveBeenCalledOnce();
       expect(announcer.getLatestMetadata()!.providers.find((p) => p.provider === 'honest')?.services).toEqual(['good-model']);
+    });
+
+    it('signs the price it charges for a service a provider adds while it runs', async () => {
+      const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+      const services = ['model-a'];
+      const openai = provider('OpenAI', { services, pricing: { defaults: at(1) } });
+      const node = await startSeller([openai]);
+      services.push('model-new');
+      openai.pricing.services = { 'model-new': at(50) };
+      openai.serviceApiProtocols = { 'model-new': ['openai-chat-completions'] };
+      await node.refreshSellerMetadata();
+      const { _announcer, _sellerHandler } = node as unknown as { _announcer: PeerAnnouncer; _sellerHandler: SellerRequestHandler };
+      const [announced] = _announcer.getLatestMetadata()!.providers;
+      const request = {
+        requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'model-new' })),
+      };
+      expect(announced!.services).toEqual(['model-a', 'model-new']);
+      expect(announced!.servicePricing!['model-new']).toEqual(_sellerHandler.resolveProviderPricing(openai, request));
+      expect(announced!.serviceApiProtocols).toEqual({ 'model-new': ['openai-chat-completions'] });
     });
 
     it('starts when a listed provider has an unannounced service pricing key that the announcer drops', async () => {

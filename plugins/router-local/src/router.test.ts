@@ -569,6 +569,25 @@ describe('LocalRouter', () => {
     expect(protoShadow.allowsPeerForPolicy(named('constructor'), seller('constructor', 1))).toBe(true);
   });
 
+  it('prices the service a request is billed as, also when only `service` or a form names it', () => {
+    const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+    const router = new LocalRouter({ maxPricing: { defaults: at(5) } });
+    const seller = withEstablishedHistory(makePeer({ providers: ['OpenAI'], providerPricing: { OpenAI: { defaults: at(1), services: { 'model-a': at(50) } } } }));
+    const json = (body: Record<string, unknown>) => ({ ...makeRequest(), body: new TextEncoder().encode(JSON.stringify(body)) });
+    const form = {
+      ...makeRequest(), path: '/v1/images/edits', headers: { 'content-type': 'multipart/form-data; boundary=x' },
+      body: new TextEncoder().encode('--x\r\nContent-Disposition: form-data; name="model"\r\n\r\nmodel-a\r\n--x--\r\n'),
+    };
+    for (const request of [json({ model: 'model-a' }), json({ service: 'model-a' }), json({ service: 'model-a', model: 'model-b' }), form]) {
+      expect(router.explainPolicyRejection(request, seller)).toBe('input price $50 over buyer cap $5');
+      expect(router.selectPeer(request, [seller])).toBeNull();
+    }
+    expect(router.allowsPeerForPolicy(json({ service: 'model-b', model: 'model-a' }), seller)).toBe(true);
+    // A native video create is billed by its `model` alone.
+    const video = { ...json({ service: 'model-b', model: 'model-a' }), path: '/fal/v1/video/queue' };
+    expect(router.allowsPeerForPolicy(video, seller)).toBe(false);
+  });
+
   it('keeps price caps for names like __proto__ from the JSON config', async () => {
     const router = async (providers: string) => (await plugin.createRouter({
       ANTSEED_MAX_PRICING_JSON: `{"defaults":{"inputUsdPerMillion":100,"outputUsdPerMillion":100},"providers":${providers}}`,

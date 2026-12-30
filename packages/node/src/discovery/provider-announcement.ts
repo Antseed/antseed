@@ -4,6 +4,7 @@ import type { AnnouncerConfig } from "./announcer.js";
 import { SERVICE_MAPS } from "./metadata-validator.js";
 import { serviceMap } from "./metadata/wire.js";
 import type { ProviderAnnouncement } from "./peer-metadata.js";
+import type { PeerInfo } from "../types/peer.js";
 
 const UNPRICED: ProviderPricingMatrixEntry = { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } };
 
@@ -58,7 +59,16 @@ export function describeProvider(
   };
 }
 
-/** The announcement with only the services `keep` accepts, or null when that empties its service list: an empty list means every service. */
+/** Whether an announcement names services, in its list or in the maps that make an offer: measurements alone make none. */
+function namesServices(announcement: ProviderAnnouncement): boolean {
+  return announcement.services.length > 0 || SERVICE_MAPS.some((map) =>
+    map !== "serviceHealth" && map !== "servicePerformance" && Object.keys(announcement[map] ?? {}).length > 0);
+}
+
+/**
+ * The announcement with only the services `keep` accepts, or null when that empties its service list
+ * or leaves none of the services it named: without any, it would read as one that serves every model.
+ */
 export function keepServices(announcement: ProviderAnnouncement, keep: (service: string) => boolean): ProviderAnnouncement | null {
   const services = announcement.services.filter(keep);
   if (services.length === 0 && announcement.services.length > 0) return null;
@@ -68,12 +78,12 @@ export function keepServices(announcement: ProviderAnnouncement, keep: (service:
     if (entries.length > 0) kept[map] = Object.assign(serviceMap(), Object.fromEntries(entries)) as never;
     else delete kept[map];
   }
-  return kept;
+  return namesServices(announcement) && !namesServices(kept) ? null : kept;
 }
 
 /** Visible Latin-1 without outer spaces: one way to read it, and Node accepts it in a header. New listings are held to ASCII. */
-function isRoutableName(name: string): boolean {
-  return /^[\x20-\x7e\xa1-\xac\xae-\xff]+$/.test(name) && name === name.trim();
+function isRoutableName(name: unknown): name is string {
+  return typeof name === "string" && /^[\x20-\x7e\xa1-\xac\xae-\xff]+$/.test(name) && name === name.trim();
 }
 
 /**
@@ -81,9 +91,12 @@ function isRoutableName(name: string): boolean {
  * with today, so a buyer leaves out what it cannot match and keeps the rest of the listing. This
  * holds for every metadata version: announcing an older one is no way around it. Of provider names
  * that differ only in letter case none is kept, since a request could be billed at either's price.
+ * A listing arrives as JSON, so what should be a list or a name can be anything.
  */
 export function routableProviders(providers: readonly ProviderAnnouncement[]): ProviderAnnouncement[] {
-  const named = providers.filter(({ provider }) => isRoutableName(provider) && !provider.includes(","));
+  if (!Array.isArray(providers)) return [];
+  const named = (providers as readonly ProviderAnnouncement[]).filter(({ provider, services }) =>
+    isRoutableName(provider) && !provider.includes(",") && Array.isArray(services));
   const spellings = new Map<string, Set<string>>();
   for (const { provider } of named) {
     const key = provider.toLowerCase();
@@ -91,4 +104,53 @@ export function routableProviders(providers: readonly ProviderAnnouncement[]): P
   }
   return named.flatMap((announcement) =>
     spellings.get(announcement.provider.toLowerCase())!.size > 1 ? [] : keepServices(announcement, isRoutableName) ?? []);
+}
+
+/** Where a peer keeps what its providers announce in each service map. */
+const PEER_MAPS = {
+  servicePricing: "providerPricing",
+  serviceCategories: "providerServiceCategories",
+  serviceApiProtocols: "providerServiceApiProtocols",
+  serviceUnitBillingModels: "providerServiceUnitBillingModels",
+  serviceCapabilities: "providerServiceCapabilities",
+  serviceHealth: "providerServiceHealth",
+  servicePerformance: "providerServicePerformance",
+} as const satisfies Record<typeof SERVICE_MAPS[number], keyof PeerInfo>;
+
+/** A peer read back from a file, held to the rules of `routableProviders`: an older release saved it without them. */
+export function routableSavedPeer(peer: PeerInfo): PeerInfo {
+  const saved = (map: typeof SERVICE_MAPS[number], provider: string): { services?: Record<string, unknown> } | undefined => {
+    const entries = peer[PEER_MAPS[map]] ?? {};
+    return Object.hasOwn(entries, provider) ? entries[provider] ?? undefined : undefined;
+  };
+  const kept = routableProviders([...new Set(peer.providers)].map((provider) => ({
+    provider,
+    // The price list names every service the provider lists.
+    services: Object.keys(saved("servicePricing", provider)?.services ?? {}),
+    ...Object.fromEntries(SERVICE_MAPS.map((map) => [map, saved(map, provider)?.services])),
+  }) as unknown as ProviderAnnouncement));
+
+  // Several upstreams can share a name, which the peer then repeats.
+  const names = new Set(kept.map(({ provider }) => provider));
+  const routable: PeerInfo = { ...peer, providers: peer.providers.filter((provider) => names.has(provider)) };
+  for (const map of SERVICE_MAPS) {
+    const entries = serviceMap<object>();
+    for (const { provider, [map]: services } of kept) {
+      const entry = saved(map, provider);
+      if (entry && services) entries[provider] = { ...entry, services };
+      // Without prices per service, a provider still has its default.
+      else if (entry && map === "servicePricing") entries[provider] = entry;
+    }
+    if (Object.keys(entries).length > 0) routable[PEER_MAPS[map]] = entries as never;
+    else delete routable[PEER_MAPS[map]];
+  }
+  // A peer's default price is that of its first provider.
+  const first = routable.providers[0];
+  if (first !== peer.providers[0]) {
+    const defaults = first === undefined ? undefined : routable.providerPricing?.[first]?.defaults;
+    routable.defaultInputUsdPerMillion = defaults?.inputUsdPerMillion;
+    routable.defaultOutputUsdPerMillion = defaults?.outputUsdPerMillion;
+    routable.defaultCachedInputUsdPerMillion = defaults?.cachedInputUsdPerMillion;
+  }
+  return routable;
 }

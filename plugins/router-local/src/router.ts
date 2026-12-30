@@ -4,6 +4,7 @@ import {
   isServiceHealthFailing,
   providerServiceHealthFor,
   normalizedModelReputationScore,
+  requestBodyFields,
   type Router,
   type PeerInfo,
   type SerializedHttpRequest,
@@ -188,22 +189,13 @@ export class LocalRouter implements Router {
     return normalizedModelReputationScore(p) ?? 0;
   }
 
+  /** The service the buyer pays for, read from the body as its billing reads it. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
-    const contentType = req.headers['content-type'] ?? req.headers['Content-Type'] ?? '';
-    if (!contentType.toLowerCase().includes('application/json')) {
-      return null;
-    }
-
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(req.body)) as unknown;
-      if (!parsed || typeof parsed !== 'object') {
-        return null;
-      }
-      const service = (parsed as Record<string, unknown>)['model'];
-      return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
-    } catch {
-      return null;
-    }
+    const fields = requestBodyFields(req);
+    const protocol = detectRequestServiceApiProtocol(req);
+    // A native video create is billed by its `model` alone.
+    const service = protocol && isNativeVideoProtocol(protocol) ? fields?.['model'] : fields?.['service'] ?? fields?.['model'];
+    return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
   }
 
   /**

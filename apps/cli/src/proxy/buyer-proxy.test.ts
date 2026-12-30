@@ -18,6 +18,7 @@ import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
 import {
+  buildNetworkServiceOffers,
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
@@ -4201,6 +4202,32 @@ test('pinned proxy request reports protocol or service mismatch when provider is
   assert.match(res.body, /protocol=openai-responses/)
 })
 
+test('pinned proxy request is held to the price of the provider it is sent through', async () => {
+  const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const pinned = async (usd: number) => {
+    const seller = makePeer('a', ['Typesafe', 'OpenAI'])
+    seller.providerPricing = {
+      Typesafe: { defaults: at(1), services: { 'model-a': at(1) } },
+      OpenAI: { defaults: at(usd), services: { 'model-a': at(usd) } },
+    }
+    const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: at(5) }) })
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], router)
+    const sent: Array<string | undefined> = []
+    const send = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push(request.headers['x-antseed-provider'])
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"choices":[]}') }
+    }
+    Object.assign((proxy as any)._node, { sendRequest: send, sendRequestStream: send })
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: `${seller.peerId}@model-a`, messages: [{ role: 'user', content: 'Hello' }] } }))
+    return { sent, res }
+  }
+  const dear = await pinned(50)
+  assert.deepEqual(dear.sent, [])
+  assert.equal(dear.res.statusCode, 502)
+  assert.match(dear.res.body, /outside your buyer routing policy/)
+  assert.deepEqual((await pinned(2)).sent.map((provider) => provider?.toLowerCase()), ['openai'])
+})
+
 test('pinned proxy request enforces buyer routing policy', async () => {
   const pinnedPeer = makePeer('a', ['openai'])
   const router = {
@@ -5891,6 +5918,44 @@ test('parsePersistedPeers drops peer when both lastSeen and lastReachedAt are st
   assert.equal(result.length, 0)
 })
 
+test('parsePersistedPeers leaves out saved names a buyer cannot match, as discovery does', () => {
+  const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const saved = (offers: Array<[provider: string, services: string[], usd: number]>, extra: Record<string, unknown> = {}) => parsePersistedPeers({ discoveredPeers: [{
+    peerId: validPeerId,
+    providers: offers.map(([provider]) => provider),
+    providerPricing: Object.fromEntries(offers.map(([provider, services, usd]) =>
+      [provider, { defaults: at(usd), ...(services.length > 0 ? { services: Object.fromEntries(services.map((service) => [service, at(usd)])) } : {}) }])),
+    defaultInputUsdPerMillion: offers[0]![2],
+    defaultOutputUsdPerMillion: offers[0]![2],
+    lastSeen: NOW - 5_000,
+    ...extra,
+  }] }, NOW)[0]!
+  const offered = (peer: PeerInfo) => buildNetworkServiceOffers([peer]).map((offer) => `${offer.provider}/${offer.serviceId}@${offer.inputUsdPerMillion}`)
+
+  const twins = saved([['OpenAI', ['other'], 1], ['openai', ['model'], 50], ['Anthropic', ['model-b', 'model-c ', 'café-model'], 3], ['padded ', ['model-d'], 1]])
+  assert.deepEqual(twins.providers, ['Anthropic'])
+  assert.deepEqual(offered(twins), ['Anthropic/model-b@3', 'Anthropic/café-model@3'])
+  assert.deepEqual(Object.keys(twins.providerPricing!), ['Anthropic'])
+  // The peer's default price is its first provider's, so it follows the one that is left.
+  assert.deepEqual([twins.defaultInputUsdPerMillion, twins.defaultOutputUsdPerMillion], [3, 3])
+
+  assert.deepEqual(saved([['OpenAI', ['model-a '], 1]]).providers, [])
+  assert.deepEqual(saved([['OpenAI', ['model-a'], 1], ['OpenAI', ['model-a'], 1]]).providers, ['OpenAI', 'OpenAI'])
+  const wildcard = saved([['OpenAI', [], 1]], { providerServiceApiProtocols: { OpenAI: { services: { 'model-a ': ['openai-chat-completions'] } } } })
+  assert.deepEqual(offered(wildcard), [])
+  // Values that are not maps do not stop the rest of the file from loading.
+  assert.deepEqual(saved([['OpenAI', ['model-a'], 1]], { providerServiceCategories: { OpenAI: null }, providerServiceCapabilities: ['x'] }).providers, ['OpenAI'])
+})
+
+test('a saved service named like a built-in property reads as itself after a restart', () => {
+  const saved = JSON.parse(`{"discoveredPeers":[{"peerId":"${validPeerId}","providers":["openai"],"lastSeen":${NOW - 5_000},
+    "providerPricing":{"openai":{"defaults":{"inputUsdPerMillion":1,"outputUsdPerMillion":1},
+      "services":{"model-a":{"inputUsdPerMillion":1,"outputUsdPerMillion":1},"__proto__":{"inputUsdPerMillion":2,"outputUsdPerMillion":2}}}},
+    "providerServiceApiProtocols":{"openai":{"services":{"model-a":["openai-chat-completions"]}}}}]}`) as unknown
+  const offers = buildNetworkServiceOffers(parsePersistedPeers(saved, NOW))
+  assert.deepEqual(offers.map((offer) => [offer.serviceId, offer.inputUsdPerMillion]), [['model-a', 1], ['__proto__', 2]])
+})
+
 test('parsePersistedPeers preserves provider metadata so routing filters still work', () => {
   const persisted = {
     discoveredPeers: [
@@ -5939,10 +6004,11 @@ test('parsePersistedPeers preserves provider metadata so routing filters still w
   assert.deepEqual(peer!.providers, ['claude-oauth'])
   assert.deepEqual(peer!.capabilities, ['verification.response-auth.v1'])
   assert.deepEqual(peer!.metadata?.capabilities, ['verification.response-auth.v1'])
-  assert.deepEqual(peer!.providerServiceUnitBillingModels, {
+  // Compared by content: the restored maps are prototype-free.
+  assert.deepEqual(JSON.parse(JSON.stringify(peer!.providerServiceUnitBillingModels)), {
     'claude-oauth': { services: { 'claude-opus-4-6': {} } },
   })
-  assert.deepEqual(peer!.providerServiceCapabilities, {
+  assert.deepEqual(JSON.parse(JSON.stringify(peer!.providerServiceCapabilities)), {
     'claude-oauth': { services: { 'claude-opus-4-6': { contextWindow: 200000 } } },
   })
   assert.equal(peer!.defaultInputUsdPerMillion, 3)

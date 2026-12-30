@@ -78,4 +78,30 @@ describe.each([10, 12, METADATA_VERSION])('a buyer reading a v%i listing signed 
     expect(offered(found!.peer)).toEqual(['Anthropic/model-b', 'Anthropic/model-c']);
     expect(found!.peer.defaultInputUsdPerMillion).toBe(3);
   });
+
+  it('offers nothing from a provider without a service list when every service it describes is left out', async () => {
+    const found = await discover(version, [upstream('OpenAI', [], { serviceApiProtocols: { 'model-a ': ['openai-chat-completions'] } })]);
+    expect(offered(found!.peer)).toEqual([]);
+    expect(found!.peer.providers).toEqual([]);
+    // One that describes no service still stands for its own name.
+    expect(offered((await discover(version, [upstream('OpenAI', [])]))!.peer)).toEqual(['OpenAI/OpenAI']);
+  });
+
+  it('keeps finding other sellers when one listing holds values that are not names', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as unknown as { _lookupResultsToPeerInfos(results: LookupResult[]): Promise<PeerInfo[]> };
+    const good = await discover(version, [upstream('openai', ['model-a'])]);
+    const malformed = [
+      [upstream('openai', [12, 'model-b'] as never)],
+      [upstream('openai', [null] as never)],
+      [upstream('openai', 'model-b' as never)],
+      [upstream('openai', { length: 0 } as never)],
+      [upstream(12 as never, ['model-b'])],
+      { length: 0 } as never,
+    ];
+    for (const providers of malformed) {
+      const bad = { ...good!.result, metadata: { ...good!.result.metadata, peerId: toPeerId('b'.repeat(40)), providers } };
+      const peers = await node._lookupResultsToPeerInfos([bad, good!.result]);
+      expect(peers.map((peer) => peer.peerId)).toEqual(expect.arrayContaining([good!.peer.peerId, 'b'.repeat(40)]));
+    }
+  });
 });

@@ -2660,7 +2660,8 @@ export class AntseedNode extends EventEmitter {
       const announcerConfig: AnnouncerConfig = {
         identity,
         dht: this._dht,
-        providers: announcedProviders(),
+        // Read again for every refresh, so a service that appears while the seller runs comes with its own price and terms.
+        get providers() { return announcedProviders(); },
         ...(this._config.displayName ? { displayName: this._config.displayName } : {}),
         ...(this._config.publicAddress ? { publicAddress: this._config.publicAddress } : {}),
         ...(this._config.verifications ? { verifications: this._config.verifications } : {}),
