@@ -96,12 +96,18 @@ function paymentManager(reserveMax: bigint) {
   };
 }
 
+interface ServeOptions { limiter?: SellerBuyerLimiter; freeTier?: SellerFreeTierLimiter; price?: typeof PRICE; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }
+
 /** Serves one request and returns the status the buyer is answered. */
-async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; freeTier?: SellerFreeTierLimiter; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }) {
+const serve = async (body: Uint8Array, options: ServeOptions) => (await serveAndCharge(body, options)).statusCode;
+
+/** Serves one request and returns the status the buyer is answered and what it is charged. */
+async function serveAndCharge(body: Uint8Array, options: ServeOptions) {
+  const payments = paymentManager(options.reserveMax ?? 1_000_000_000n);
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
-    providers: [provider(options.freeTier ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } : PRICE)],
-    sellerPaymentManager: paymentManager(options.reserveMax ?? 1_000_000_000n) as any,
+    providers: [provider(options.price ?? (options.freeTier ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } : PRICE))],
+    sellerPaymentManager: payments as any,
     sessionTracker: null,
     channelsClient: {} as any,
     announcer: null,
@@ -118,7 +124,7 @@ async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; 
     payload: encodeHttpRequest({ requestId: 'req-1', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body }),
   });
   const frame = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).find((message) => message.type === MessageType.HttpResponse)!;
-  return decodeHttpResponse(frame.payload).statusCode;
+  return { statusCode: decodeHttpResponse(frame.payload).statusCode, charged: payments.getCumulativeSpend() };
 }
 
 /** A limiter that has already counted one small request from the buyer. */
@@ -162,6 +168,21 @@ const IMAGE_SHAPED_TEXT: Array<[string, Uint8Array]> = [
   ] }))],
 ];
 
+/** Text in an image's own part, beside or around the image: translated for another API, it can reach the model as text. */
+const PNG = 'data:image/png;base64,iVBORw0KGgo=';
+const PNG_SOURCE = { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' };
+const TEXT_IN_IMAGE_PARTS: Array<[string, Record<string, unknown>]> = [
+  ['the text of an OpenAI Chat image', { type: 'image_url', image_url: { url: PNG }, text: LONG_TEXT_VALUE }],
+  ['the text of a Responses image', { type: 'input_image', image_url: PNG, text: LONG_TEXT_VALUE }],
+  ['the text of an Anthropic image', { type: 'image', source: PNG_SOURCE, text: LONG_TEXT_VALUE }],
+  ['another field of an OpenAI Chat image', { type: 'image_url', image_url: { url: PNG }, note: LONG_TEXT_VALUE }],
+  ['the source of an OpenAI Chat image', { type: 'image_url', image_url: { url: PNG }, source: LONG_TEXT_VALUE }],
+  ['the image URL of an Anthropic image', { type: 'image', source: PNG_SOURCE, image_url: LONG_TEXT_VALUE }],
+  ['a field beside an OpenAI Chat image URL', { type: 'image_url', image_url: { url: PNG, note: LONG_TEXT_VALUE } }],
+  ['a field beside Anthropic image data', { type: 'image', source: { ...PNG_SOURCE, note: LONG_TEXT_VALUE } }],
+  ['a list in place of a Responses image URL', { type: 'input_image', file_id: 'file-1', image_url: [LONG_TEXT_VALUE] }],
+];
+
 /** Attachments whose tokens grow with their length: they keep counting by their bytes. */
 const LONG_ATTACHMENT_PARTS: Array<[string, Record<string, unknown>]> = [
   ['an OpenAI Chat file', { type: 'file', file: { file_data: `data:application/pdf;base64,${SCREENSHOT}`, filename: 'report.pdf' } }],
@@ -195,6 +216,10 @@ describe('seller pre-request size estimate', () => {
     it.each(IMAGE_SHAPED_TEXT)('counts image-shaped text in %s in full', async (_shape, body) => {
       expect(await serve(body, { limiter: limiter() })).toBe(429);
     });
+
+    it.each(TEXT_IN_IMAGE_PARTS)('counts %s in full', async (_place, part) => {
+      expect(await serve(withScreenshot(part), { limiter: limiter() })).toBe(429);
+    });
   });
 
   describe('locked reserve', () => {
@@ -223,6 +248,10 @@ describe('seller pre-request size estimate', () => {
     it.each(IMAGE_SHAPED_TEXT)('refuses image-shaped text in %s the reserve cannot cover', async (_shape, body) => {
       expect(await serve(body, reserve)).toBe(402);
     });
+
+    it.each(TEXT_IN_IMAGE_PARTS)('counts %s in full', async (_place, part) => {
+      expect(await serve(withScreenshot(part), reserve)).toBe(402);
+    });
   });
 
   describe("a new buyer's free requests", () => {
@@ -242,6 +271,25 @@ describe('seller pre-request size estimate', () => {
 
     it.each([['prose', LONG_TEXT] as [string, Uint8Array], ...UNEVEN_PROMPTS])('counts a long prompt of %s in full', async (_kind, body) => {
       expect(await serve(body, { freeTier: freeTier() })).toBe(403);
+    });
+
+    it.each(TEXT_IN_IMAGE_PARTS)('counts %s in full', async (_place, part) => {
+      expect(await serve(withScreenshot(part), { freeTier: freeTier() })).toBe(403);
+    });
+  });
+
+  describe("a new buyer's free allowance on a priced service", () => {
+    const allowance = () => ({
+      price: PRICE,
+      freeTier: new SellerFreeTierLimiter({ services: { 'test-model': { maxRequestsPerAddress: 10, newBuyerMaxInputTokens: LIMIT_TOKENS } } }),
+    });
+
+    it.each(SCREENSHOT_PARTS)('covers a short chat with %s', async (_shape, part) => {
+      expect(await serveAndCharge(withScreenshot(part), allowance())).toEqual({ statusCode: 200, charged: 0n });
+    });
+
+    it.each(TEXT_IN_IMAGE_PARTS)('does not cover %s over its input limit', async (_place, part) => {
+      expect(await serveAndCharge(withScreenshot(part), allowance())).toEqual({ statusCode: 200, charged: 1_304n });
     });
   });
 });
