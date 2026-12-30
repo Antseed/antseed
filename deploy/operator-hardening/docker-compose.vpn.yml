@@ -22,9 +22,18 @@ services:
       PUBLICIP_FILE: /tmp/ip
       VPN_SERVICE_PROVIDER: "${VPN_SERVICE_PROVIDER:-custom}"
       VPN_TYPE: wireguard
+      # Override Gluetun's image default (VPN_INTERFACE=tun0) so WireGuard consistently creates wg0.
+      VPN_INTERFACE: wg0
       FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT: "on"
       DOT: "on"
       STORAGE_FILEPATH: /tmp/servers.json
+      # Gluetun v3.40.0 starts its HTTP control server unconditionally with an unauthenticated
+      # "public" role unless an auth file overrides [[roles]]. Bind loopback only, disable request
+      # logging, and mount a deny-all gluetun-auth.toml into vpn only so seller (on service:vpn)
+      # cannot stop the VPN or alter the firewall.
+      HTTP_CONTROL_SERVER_ADDRESS: "127.0.0.1:8000"
+      HTTP_CONTROL_SERVER_LOG: "off"
+      HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun/auth/config.toml
       # Optional: only needed for a direct inbound P2P seller on a WireGuard provider that supports
       # port forwarding (Mullvad discontinued port forwarding in 2023). List the provider-assigned
       # port(s) here and match network.signalingPort (and network.dhtPort if forwarding UDP) in
@@ -54,7 +63,11 @@ services:
       retries: 5
       start_period: 15s
     volumes:
-      - "${SECRETS_DIR:?Set SECRETS_DIR to an absolute directory outside the repository containing wg0.conf and config.json}/wg0.conf:/gluetun/wireguard/wg0.conf:ro"
+      - "${SECRETS_DIR:?Set SECRETS_DIR to an absolute directory outside the repository containing wg0.conf, gluetun-auth.toml, gluetun-post-rules.txt, and config.json}/wg0.conf:/gluetun/wireguard/wg0.conf:ro"
+      - "${SECRETS_DIR:?Set SECRETS_DIR to an absolute directory outside the repository containing wg0.conf, gluetun-auth.toml, gluetun-post-rules.txt, and config.json}/gluetun-auth.toml:/gluetun/auth/config.toml:ro"
+      # Gluetun v3.40.0 binds its DoT listener on wildcard :53 across engine_net; post-rules drop
+      # non-loopback UDP/TCP port 53 so engine cannot tunnel DNS out through vpn.
+      - "${SECRETS_DIR:?Set SECRETS_DIR to an absolute directory outside the repository containing wg0.conf, gluetun-auth.toml, gluetun-post-rules.txt, and config.json}/gluetun-post-rules.txt:/iptables/post-rules.txt:ro"
     # /run tmpfs lets userspace wireguard-go (/var/run/wireguard) and iptables-legacy (/run/xtables.lock) run under read_only.
     tmpfs:
       - "/tmp:rw,noexec,nosuid,size=16m"
@@ -90,7 +103,7 @@ services:
     volumes:
       # Persistent volume: never mount ANTSEED_DATA_DIR on tmpfs, or restarts wipe identity.key and unsettled payments/sessions.db channels.
       - antseed_data:/var/lib/antseed
-      - "${SECRETS_DIR:?Set SECRETS_DIR to an absolute directory outside the repository containing wg0.conf and config.json}/config.json:/etc/antseed/config.json:ro"
+      - "${SECRETS_DIR:?Set SECRETS_DIR to an absolute directory outside the repository containing wg0.conf, gluetun-auth.toml, gluetun-post-rules.txt, and config.json}/config.json:/etc/antseed/config.json:ro"
     tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
     ulimits: { core: 0 }
     logging: { driver: none }
