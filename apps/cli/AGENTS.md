@@ -16,7 +16,7 @@ Published to npm (bin `antseed`). Node, ES modules. The desktop and Nix ship it 
 | --- | --- |
 | The buyer proxy answers only local callers: loopback or IP-literal `Host`, a local `Origin`, no cross-site `Sec-Fetch-Site`. Front doors (gateway, system proxy) strip browser headers before forwarding. | `src/proxy/local-request-guard.test.ts`, `src/proxy/buyer-proxy.test.ts` |
 | Gateway-only control routes need a loopback socket and the control secret. A policy header without a valid secret is ignored; a wrong secret fails closed. | `src/proxy/gateway-policy.test.ts` |
-| Plugins install with `--ignore-scripts`. A trusted verifier pins an exact version; providers never do. | `src/plugins/registry.test.ts`, `src/plugins/loader.test.ts` |
+| Plugins install with `--ignore-scripts`; afterwards only the native modules in `PLUGIN_NATIVE_MODULES` (`better-sqlite3`, `node-datachannel`) are rebuilt, and only when their binding is missing. A trusted verifier pins an exact version; providers never do. | `src/plugins/registry.test.ts`, `src/plugins/loader.test.ts`, `src/plugins/manager.test.ts` |
 | A stale "AntSeed Local CA" (same CN, other fingerprint) is classified `stale` and purged on install. | `src/system-proxy/ca-manager.test.ts` (classification only) |
 | No duplicate command names or aliases in the tree. | `src/cli/program.test.ts` |
 

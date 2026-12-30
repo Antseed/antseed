@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { builtinModules } from 'node:module'
 import path, { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { getPluginsDir, installPlugin } from './manager.js'
+import { ensurePluginNativeModules, getPluginsDir, installPlugin } from './manager.js'
 import { TRUSTED_PLUGINS } from './registry.js'
 import type { AntseedProviderPlugin, AntseedRouterPlugin, AntseedVerifierPlugin, Prover, PluginConfigKey } from '@antseed/node'
 
@@ -131,7 +131,10 @@ async function ensureTrustedPluginInstallReady(
     || !existsSync(pkgJsonPath)
     || pinMismatch
     || hasMissingDeclaredDependencyTree(pkgName, pluginsDir)
-  if (!shouldInstall) return
+  if (!shouldInstall) {
+    await ensurePluginNativeModules(pluginsDir) // an install from before native rebuilds still lacks its bindings
+    return
+  }
   if (isTruthyEnv(process.env['ANTSEED_SKIP_PLUGIN_UPDATE_CHECK'])) return
 
   const action = existsSync(entryPath)

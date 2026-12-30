@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { normalizePluginInstallError, npmCommand, npmInvocation, pluginInstallArgs } from './manager.js'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { installPluginSpec, missingNativeBindings, normalizePluginInstallError, npmCommand, npmInvocation, pluginInstallArgs, pluginsPackageJson } from './manager.js'
 import { hostPeerInstallSpecs } from './bundled-versions.js'
 
 test('normalizePluginInstallError explains when npm is unavailable', () => {
@@ -63,4 +66,68 @@ test('a plugin install falls back to npm peer resolution when the CLI\'s node ve
 test('the CLI reads its own bundled @antseed/node version for plugin installs', () => {
   const [spec] = hostPeerInstallSpecs()
   assert.match(spec ?? '', /^@antseed\/node@\d+\.\d+\.\d+/)
+})
+
+function fakeModule(pluginsDir: string, name: string, binding?: string): void {
+  const dir = join(pluginsDir, 'node_modules', name)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
+  if (binding) {
+    mkdirSync(join(dir, 'build', 'Release'), { recursive: true })
+    writeFileSync(join(dir, 'build', 'Release', binding), '')
+  }
+}
+
+test('a plugin install builds the native modules --ignore-scripts left without a binding, and only those', async () => {
+  const pluginsDir = mkdtempSync(join(tmpdir(), 'antseed-plugins-'))
+  try {
+    const calls: string[][] = []
+    const run = async (args: string[]) => {
+      calls.push(args)
+      if (args[0] === 'install') { // what npm leaves behind: the package files, no compiled binding
+        fakeModule(pluginsDir, 'better-sqlite3')
+        fakeModule(pluginsDir, 'node-datachannel', 'node_datachannel.node')
+      }
+      if (args[0] === 'rebuild') fakeModule(pluginsDir, 'better-sqlite3', 'better_sqlite3.node')
+    }
+    await installPluginSpec('@antseed/provider-colony-pool@latest', [], 1_000, { run, pluginsDir })
+    assert.deepEqual(calls, [
+      ['install', '--ignore-scripts', '@antseed/provider-colony-pool@latest'],
+      ['rebuild', 'better-sqlite3'],
+    ])
+    assert.deepEqual(missingNativeBindings(pluginsDir), [])
+  } finally {
+    rmSync(pluginsDir, { recursive: true, force: true })
+  }
+})
+
+test('a plugin with no native modules installs with no rebuild', async () => {
+  const pluginsDir = mkdtempSync(join(tmpdir(), 'antseed-plugins-'))
+  try {
+    const calls: string[][] = []
+    await installPluginSpec('@antseed/router-local@latest', [], 1_000, { run: async (args) => { calls.push(args) }, pluginsDir })
+    assert.deepEqual(calls, [['install', '--ignore-scripts', '@antseed/router-local@latest']])
+  } finally {
+    rmSync(pluginsDir, { recursive: true, force: true })
+  }
+})
+
+test('a rebuild that leaves a binding missing fails with the command to retry', async () => {
+  const pluginsDir = mkdtempSync(join(tmpdir(), 'antseed-plugins-'))
+  try {
+    const run = async (args: string[]) => { if (args[0] === 'install') fakeModule(pluginsDir, 'better-sqlite3') }
+    await assert.rejects(
+      installPluginSpec('@antseed/provider-colony-pool@latest', [], 1_000, { run, pluginsDir }),
+      /Could not build better-sqlite3.*npm rebuild better-sqlite3/,
+    )
+  } finally {
+    rmSync(pluginsDir, { recursive: true, force: true })
+  }
+})
+
+test('the plugins package.json allows only the native modules\' scripts and keeps what npm wrote', () => {
+  assert.deepEqual(pluginsPackageJson(null)['allowScripts'], { 'better-sqlite3': true, 'node-datachannel': true })
+  const kept = pluginsPackageJson({ name: 'antseed-plugins', dependencies: { '@antseed/provider-openai': '^1.0.0' }, allowScripts: { 'better-sqlite3': false } })
+  assert.deepEqual(kept['dependencies'], { '@antseed/provider-openai': '^1.0.0' })
+  assert.deepEqual(kept['allowScripts'], { 'better-sqlite3': false, 'node-datachannel': true }) // a denial the user wrote stays
 })
