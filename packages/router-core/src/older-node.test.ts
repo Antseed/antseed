@@ -1,11 +1,11 @@
 import { expect, it, vi } from 'vitest'
 import type { PeerInfo } from '@antseed/node'
+import { ModelRoutingClient, routingProtocolOfTarget } from './model-routing-client.js'
 
 // `router-local` installs this package beside a node of any version from 0.1.0 on.
 vi.mock('@antseed/node', async (original) => ({ ...await original<object>(), routingOffers: undefined, routingProtocolOf: undefined }))
 
-it('reads routing services beside a node without the helpers for it', async () => {
-  const { ModelRoutingClient, routingProtocolOfTarget } = await import('./model-routing-client.js')
+it('reads routing services beside a node without the helpers for it', () => {
   const peerId = 'a'.repeat(40)
   const router = (provider: string) => ({
     provider, services: ['route'], defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, maxConcurrency: 1, currentLoad: 0,
