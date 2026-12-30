@@ -4,14 +4,12 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
 /**
  * `AntseedVerificationRewards`: the verification share of emissions, one shared credit pool per epoch that
  * every approved audit feeds, split by credits alone. Credits are keyed by the auditor's payout recipient for
- * the audited epoch. `claimAuditorReward` pays the caller; `claimAuditorRewardFor` is permissionless and pays
- * the named recipient (a cold payout wallet). Credits land only while their epoch is current; an epoch is
+ * the audited epoch, and only that recipient can claim them (`claimAuditorReward` pays the caller). Credits land only while their epoch is current; an epoch is
  * claimable (`isClaimable`) as soon as the next one starts.
  */
 export const VERIFICATION_REWARDS_ABI = [
   'function BPS() view returns (uint256)',
   'function claimAuditorReward(uint256 epoch) returns (uint256 claimedAmount)',
-  'function claimAuditorRewardFor(uint256 epoch, address recipient) returns (uint256 claimedAmount)',
   'function claimed(uint256 epoch, address recipient) view returns (bool done)',
   'function DEFAULT_MAX_AUDITOR_SHARE_BPS() view returns (uint16)',
   'function DEFAULT_MAX_CREDITS_PER_AUDITOR_PER_EPOCH() view returns (uint32)',
@@ -97,10 +95,6 @@ export class VerificationRewardsClient extends VerificationContractClient {
   /** Claims the signer's own reward for `epoch`; it pays the signer. */
   claimAuditorReward(signer: AbstractSigner, epoch: number | bigint): Promise<VerificationWriteResult> {
     return this.write(signer, 'claimAuditorReward', big(epoch));
-  }
-  /** Claims `recipient`'s reward for `epoch` (anyone may send it); it pays `recipient`. */
-  claimAuditorRewardFor(signer: AbstractSigner, epoch: number | bigint, recipient: string): Promise<VerificationWriteResult> {
-    return this.write(signer, 'claimAuditorRewardFor', big(epoch), recipient);
   }
   /** Owner only: lets an audit grant credits into the shared pool, or stops it. */
   setAudit(signer: AbstractSigner, audit: string, allowed: boolean): Promise<VerificationWriteResult> {

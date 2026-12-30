@@ -65,9 +65,8 @@ export async function auditorRewards(input: {
 }
 
 /**
- * Claims every claimable, unclaimed reward of these rows, one transaction per epoch. A row paid to the signer uses
- * `claimAuditorReward`; one paid to another address (a cold payout wallet) uses the permissionless
- * `claimAuditorRewardFor`, which still pays that recipient.
+ * Claims every claimable, unclaimed reward of these rows, one transaction per epoch. Only the payout address can claim,
+ * so a row paid to another address than the signer's is refused, and the reason says how to claim it.
  */
 export async function claimAuditorRewards(input: { suite: VerificationV2Suite; signer: AbstractSigner; rows: readonly AuditorRewardRow[] }): Promise<PublishOutcome[]> {
   const { suite } = input
@@ -76,17 +75,17 @@ export async function claimAuditorRewards(input: { suite: VerificationV2Suite; s
   const self = getAddress(await input.signer.getAddress())
   const results: PublishOutcome[] = []
   for (const row of due) {
-    const own = row.recipient === self
+    if (row.recipient !== self) {
+      results.push(outcome('refused', `epoch ${row.epoch} is paid to ${row.recipient}, and only that wallet can claim it: run this with --recipient ${row.recipient} and --keystore <its keystore>, or call claimAuditorReward(${row.epoch}) on the rewards contract from it`))
+      continue
+    }
     try {
-      if (own) await suite.rewards.simulate(self, 'claimAuditorReward', row.epoch)
-      else await suite.rewards.simulate(self, 'claimAuditorRewardFor', row.epoch, row.recipient)
+      await suite.rewards.simulate(self, 'claimAuditorReward', row.epoch)
     } catch (error) {
       results.push(outcome('refused', `claim of epoch ${row.epoch} for ${row.recipient} would revert: ${revertReason(error, (e) => suite.rewards.errorName(e))}`))
       continue
     }
-    const sent = own
-      ? await suite.rewards.claimAuditorReward(input.signer, row.epoch)
-      : await suite.rewards.claimAuditorRewardFor(input.signer, row.epoch, row.recipient)
+    const sent = await suite.rewards.claimAuditorReward(input.signer, row.epoch)
     results.push(outcome('sent', `claimed epoch ${row.epoch} for ${row.recipient}`, sent.hash))
   }
   return results

@@ -1449,7 +1449,8 @@ async function watchScenario(world: World): Promise<void> {
 async function rewardsScenario(world: World): Promise<void> {
   const { suite, sellers, auditors, contracts } = world
   const [auditor, second] = auditors as [Auditor, Auditor]
-  const cold = testWallet().address
+  const payout = testWallet()
+  const cold = payout.address
   await owned(world, 'auditorRegistry', 'setAuditorPayout', auditor.wallet.address, cold)
   const epoch = EPOCH + 1n
   await enterEpoch(world, epoch, 3_600)
@@ -1457,29 +1458,33 @@ async function rewardsScenario(world: World): Promise<void> {
     await writeRun(world, entry, entry.name, { SAME: [sellers[index]!] }, epoch)
     submit(world, entry)
   }
-  const claim = (entry: Auditor = auditor) => {
-    const result = runCli(world, entry, ['rewards', '--epochs', String(epoch), '--claim', '--yes'])
-    assert.equal(result.status, 0, result.output)
+  const claim = (entry: Auditor, { args = [], status = 0 }: { args?: string[]; status?: number } = {}) => {
+    const result = runCli(world, entry, ['rewards', '--epochs', String(epoch), '--claim', '--yes', ...args])
+    assert.equal(result.status, status, result.output)
     return result.output
   }
   const minted = async (address: string) => await contracts.gate.getFunction('minted')(address) as bigint
 
   // Not claimable while the epoch runs, claimable the second the next one starts.
   assert.equal(await suite.rewards.isClaimable(epoch), false)
-  assert.match(claim(), /nothing claimable/)
+  assert.match(claim(auditor), /nothing claimable/)
   await enterEpoch(world, epoch + 1n, 60)
   assert.equal(await suite.rewards.isClaimable(epoch), true)
   const credits = await suite.rewards.recipientCredits(epoch, cold)
   assert.ok(credits > 0n)
   const { reward } = await suite.rewards.pendingAuditorReward(cold, epoch)
   assert.equal(reward, BUDGET / 5n, 'an auditor\'s share is capped at 20% of the epoch')
-  // A cold payout wallet: the hot auditor key claims for it, and it is paid.
-  assert.match(claim(), new RegExp(`claimed epoch ${epoch} for ${cold}`))
+  // A cold payout wallet: the auditor key cannot claim for it, its own key can, also where `verifier.auditor` is another.
+  assert.match(claim(auditor, { status: 1 }), new RegExp(`only that wallet can claim it: .*--recipient ${cold}`))
+  assert.equal(await minted(cold), 0n)
+  await fund(world.provider, cold)
+  const wallet = { ...auditor, dataDir: (await makeAuditor(world, 'payout-wallet', payout)).dataDir }
+  assert.match(claim(wallet, { args: ['--recipient', cold] }), new RegExp(`claimed epoch ${epoch} for ${cold}`))
   assert.equal(await minted(cold), reward, 'paid to the payout address')
   assert.equal(await minted(auditor.wallet.address), 0n, 'never to the signing key')
-  assert.match(claim(), /nothing claimable/)
+  assert.match(claim(wallet, { args: ['--recipient', cold] }), /nothing claimable/)
   assert.equal(await minted(cold), reward, 'once')
-  // Without a payout address the auditor is paid itself, through `claimAuditorReward`.
+  // Without a payout address the auditor is paid itself.
   assert.match(claim(second), new RegExp(`claimed epoch ${epoch} for ${second.wallet.address}`))
   assert.equal(await minted(second.wallet.address), reward)
 }

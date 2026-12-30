@@ -464,8 +464,10 @@ By default an epoch can be claimed as soon as it ends, so epoch 40 from the star
 
 ```bash
 antseed verifier rewards --epochs 40            # credits and pending ANTS
-antseed verifier rewards --epochs 40 --claim    # claim to your payout address
+antseed verifier rewards --epochs 40 --claim    # claim them
 ```
+
+Only your payout address can claim. If it is another wallet than your auditor key, claim with that wallet: add `--recipient <its address> --keystore <its keystore>`. It needs a little ETH on Base for gas.
 
 One payout address gets at most 20% of the budget per epoch, and the part above goes to the emissions reserve. See [Auditor rewards](/docs/model-verification#auditor-rewards).
 

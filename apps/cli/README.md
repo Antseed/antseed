@@ -878,8 +878,9 @@ epoch, whether it is claimable, and the payout address it goes to; the current e
 shows 0 until it ends. Every verification method credits one shared pool per epoch,
 split by credits. `--claim` claims what is claimable on `AntseedVerificationRewards`,
 one transaction per epoch. An epoch becomes claimable once it has ended.
-The reward always goes to the auditor's payout address,
-so the auditor key can claim for a separate wallet (`claimAuditorRewardFor`). One payout address gets at most the
+The reward always goes to the auditor's payout address, and only that address can claim it. A separate
+payout wallet claims with `--recipient <its address> --keystore <its keystore>`, or by calling
+`claimAuditorReward(epoch)` itself, and pays the gas. One payout address gets at most the
 per-auditor cap (20% by default); the rest of a capped reward goes to the emissions
 reserve in the same claim.
 
