@@ -9,6 +9,15 @@ import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
+/**
+ * Request header of a buyer that acts on an ordinary 429 itself, by asking
+ * another seller or this one again: with the value `buyer`, the relay returns
+ * an upstream 429 at once. Without it (a pinned request, an older buyer), a
+ * 429 listed in `retryStatusCodes` is retried here.
+ */
+export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
+export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';
+
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
 
@@ -69,7 +78,7 @@ export interface RelayConfig {
   retryOn5xx?: number;
   /** Base delay in ms for 5xx retries. Default: 1000. */
   retryBaseDelayMs?: number;
-  /** Additional status codes eligible for retry. */
+  /** Additional status codes eligible for retry. A 429 is not retried for a buyer that sends `RATE_LIMIT_HANDLED_BY_HEADER`. */
   retryStatusCodes?: number[];
   /**
    * Rewrite request paths before forwarding upstream.
@@ -651,6 +660,7 @@ export class HttpRelay {
     const maxRetries = this._config.retryOn5xx ?? 0;
     const baseDelay = this._config.retryBaseDelayMs ?? 1000;
     const retryableStatusCodes = new Set(this._config.retryStatusCodes ?? []);
+    if (request.headers[RATE_LIMIT_HANDLED_BY_HEADER] === RATE_LIMIT_HANDLED_BY_BUYER) retryableStatusCodes.delete(429);
 
     const runFetch = this._limiter
       ? (headers: Record<string, string>) => this._limiter!.schedule(() => doFetch(headers))

@@ -39,6 +39,7 @@ import {
   type ServiceApiProtocol,
   FlaggedPeers,
 } from '@antseed/node'
+import { HttpRelay } from '@antseed/provider-core'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
@@ -9840,6 +9841,63 @@ for (const [name, status, body] of [
     if ('error' in body) assert.ok(res.body.includes(body.error.message), res.body)
     else assert.deepEqual(JSON.parse(res.body), body)
     assert.deepEqual(attempts, ['cheap', 'extra', 'cheap', 'cheap'])
+  })
+}
+
+for (const [name, recoversAt, expected] of [
+  ['recovers', 2, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
+  ['recovers on its last try', 3, { status: 200, attempts: ['cheap', 'pricier', 'cheap', 'cheap'] }],
+  ['stays busy', Infinity, { status: 422, attempts: ['cheap', 'pricier', 'cheap', 'cheap', 'extra'] }],
+] as const) {
+  test(`after another seller's 400, a rate-limited seller that ${name} is retried before a third seller is asked`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier, extra } = makeModelSellers()
+    const peers = [cheap, pricier, extra]
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
+      if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 400, { error: { message: 'this seller does not take the parameter' } })
+      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 422, { error: { message: 'unprocessable' } })
+      return attempts.filter((seller) => seller === 'cheap').length < recoversAt
+        ? tooManyRequests(request.requestId, '0', 'rate_limited')
+        : jsonResponse(request.requestId, 200, answer())
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual({ status: res.statusCode, attempts }, expected)
+  })
+}
+
+for (const [name, pinned, expected] of [
+  ['a pinned request leaves its seller retrying an upstream 429', true, { status: 200, attempts: ['cheap'], upstreamCalls: 2 }],
+  ['automatic routing gets an upstream 429 at once and asks the next seller', false, { status: 200, attempts: ['cheap', 'extra'], upstreamCalls: 2 }],
+] as const) {
+  test(name, async (t) => {
+    const { cheap, extra } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    let upstreamCalls = 0
+    t.mock.method(globalThis, 'fetch', async () => {
+      upstreamCalls += 1
+      return upstreamCalls === 1
+        ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'content-type': 'application/json' } })
+        : new Response(JSON.stringify(answer()), { status: 200, headers: { 'content-type': 'application/json' } })
+    })
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+      return new Promise<SerializedHttpResponse>((resolve, reject) => {
+        const relay = new HttpRelay({
+          baseUrl: 'https://upstream.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
+          retryOn5xx: 3, retryBaseDelayMs: 1, retryStatusCodes: [429],
+        }, { onResponse: resolve })
+        relay.handleRequest(request).catch(reject)
+      })
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      headers: pinned ? { 'x-antseed-pin-peer': cheap.peerId } : {},
+      body: { model: 'gpt-5', messages: [] },
+    }))
+    assert.deepEqual({ status: res.statusCode, attempts, upstreamCalls }, expected)
   })
 }
 

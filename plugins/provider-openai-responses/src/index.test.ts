@@ -993,7 +993,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('retries transient upstream failures', async () => {
+  it('retries a transient upstream 429 for a buyer that does not retry it itself, such as a pinned one', async () => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -1002,7 +1002,7 @@ describe('provider-openai-responses plugin', () => {
     });
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(new Response('try again', { status: 503, headers: { 'content-type': 'text/plain' } }))
+      .mockResolvedValueOnce(new Response('slow down', { status: 429, headers: { 'content-type': 'text/plain' } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler) => {
@@ -1034,7 +1034,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('returns an upstream 429 at once, so the buyer can ask another seller', async () => {
+  it('returns an upstream 429 at once to a buyer that retries it itself', async () => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -1062,6 +1062,7 @@ describe('provider-openai-responses plugin', () => {
       path: '/v1/responses',
       headers: {
         'content-type': 'application/json',
+        'x-antseed-rate-limit-handled-by': 'buyer',
       },
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-5-codex',

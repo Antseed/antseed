@@ -84,6 +84,7 @@ import {
   FlaggedPeers,
   isChannelReserveInFlight,
 } from '@antseed/node'
+import { RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER } from '@antseed/provider-core'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
@@ -5816,15 +5817,21 @@ export class BuyerProxy {
         /** `Date.now()` before which it is not asked again. */
         notBefore: number
       }
+      const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
       const untried: QueuedSeller[] = candidates.map((selected, index) => ({ selected, index, tries: 0, notBefore: 0 }))
       const waiting: QueuedSeller[] = []
       const canServe = ({ selected }: QueuedSeller): boolean => !unfunded || servesUnfunded(selected)
       /** The sellers that may still be asked for this request. */
       const sellersLeft = (): QueuedSeller[] => [...untried, ...waiting].filter(canServe)
       const isRateLimited = ({ selected }: QueuedSeller): boolean => this._isRateLimited(
-        serializedReq.headers[BUYER_IDENTITY_HEADER], selected.peerId, selected.offer.provider, selected.serviceId, this._now())
-      /** The next seller not asked yet, when it is in good health: one that is failing or limited waits behind the retries. */
-      const nextHealthy = (): QueuedSeller | null => {
+        buyerIdentity, selected.peerId, selected.offer.provider, selected.serviceId, this._now())
+      /**
+       * The next seller not asked yet, when it goes before the retries: not one
+       * that is failing or limited, nor any once the comparison is used, as its
+       * refusal would then end the request with a retry still waiting.
+       */
+      const nextBeforeRetries = (): QueuedSeller | null => {
+        if (comparisonUsed) return null
         const next = untried.find(canServe)
         const health = next && selections.get(next.selected)
         return next && !health?.failing && !health?.coolingDown && !isRateLimited(next) ? next : null
@@ -5835,7 +5842,7 @@ export class BuyerProxy {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
         }
         const retry = waiting.filter(canServe).sort((a, b) => a.notBefore - b.notBefore || a.index - b.index)[0]
-        if (!retry || nextHealthy()) return untried.shift()
+        if (!retry || nextBeforeRetries()) return untried.shift()
         waiting.splice(waiting.indexOf(retry), 1)
         return retry
       }
@@ -5843,16 +5850,17 @@ export class BuyerProxy {
       // last served by or, when the buyer has no record of that (it restarted),
       // the first one on a later turn. A short pause there costs less than the
       // whole prompt uncached elsewhere.
-      const holdsConversation = ({ selected, index }: QueuedSeller): boolean => preferredConversationPeerId
-        ? selected.peerId.toLowerCase() === preferredConversationPeerId
-        : index === 0 && (affinityKey !== null || context.conversationIdentity !== null) && hasEarlierTurns(context.conversationBody)
+      const holdsConversation = ({ selected, index }: QueuedSeller): boolean => {
+        if (preferredConversationPeerId) return selected.peerId.toLowerCase() === preferredConversationPeerId
+        const recognized = affinityKey !== null || context.conversationIdentity !== null
+        return index === 0 && recognized && hasEarlierTurns(context.conversationBody)
+      }
       const dispatchedTo = new Set<string>()
       // A client error or empty answer that came while a busy seller waited for
       // its retry: the client's answer if that seller does not serve either.
       let heldReply: DispatchFailure | null = null
       for (let queued = takeNext(); queued; queued = takeNext()) {
         const { selected, index } = queued
-        const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
         // A passing TEE check on a required route pins the request to the attested connection.
         let teeBinding: string | null = null
         if (this._verifier || requireTee) {
@@ -5872,14 +5880,14 @@ export class BuyerProxy {
         // seller that fails is replaced by the next one's before any header goes out.
         const selection = selections.get(selected)
         if (selection && !res.headersSent) {
-          const othersAsked = [...dispatchedTo].filter((peerId) => peerId !== selected.peerId).length
-          const recovered = queued.tries > 0 && othersAsked > 0
+          // A seller asked again is in the set itself.
+          const othersAsked = queued.tries > 0 ? dispatchedTo.size - 1 : 0
           res.setHeader(ROUTE_SELECTION_HEADER, encodeServedSelection({
             ...selection,
             rank: index + 1,
             of: candidates.length,
             attempt: queued.tries > 0 ? othersAsked : index,
-            pick: recovered ? 'failover' : index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
+            pick: othersAsked > 0 ? 'failover' : index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
           }))
         }
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
@@ -6001,7 +6009,7 @@ export class BuyerProxy {
           if (peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER
             && (askedMs === null || askedMs <= MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS)
             && !holdsConversation(queued)
-            && (nextHealthy() || waiting.some(canServe))) {
+            && (nextBeforeRetries() || waiting.some(canServe))) {
             const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
             log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; trying another model peer now and this one again in ${delayMs}ms at the earliest.`)
             // With tries left, its 429 neither counts against its health nor
@@ -6495,6 +6503,8 @@ export class BuyerProxy {
         ...headersForPeer,
         'x-antseed-provider': selectedRoutePlan.provider,
         ...(latencyServiceId ? { 'x-antseed-service': latencyServiceId } : {}),
+        // Automatic routing acts on a 429 itself; a pinned request is sent once, so its seller goes on retrying.
+        ...(pinned ? {} : { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }),
       },
     }
     if (selectedRoutePlan.serviceId) {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
-import { HttpRelay, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
+import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
@@ -647,6 +647,28 @@ describe('HttpRelay', () => {
     expect(retryHeaders['authorization']).toBe('Bearer refreshed-token');
     expect(retryHeaders['x-plugin-session']).toBe('session-1');
     expect(Object.keys(retryHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+  });
+
+  it.each([
+    ['is retried for a buyer that says nothing', {}, 429, 200, 2],
+    ['goes back at once to a buyer that retries it itself', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }, 429, 429, 1],
+    ['of another kind (503) is retried for that buyer too', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }, 503, 200, 2],
+  ])('an upstream refusal listed for retries %s', async (_name, headers, firstStatus, expectedStatus, fetches) => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: firstStatus }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    const responses: SerializedHttpResponse[] = [];
+    const relay = new HttpRelay(
+      makeConfig({ retryOn5xx: 3, retryBaseDelayMs: 1, retryStatusCodes: [429] }),
+      { onResponse: (response) => { responses.push(response); } },
+    );
+
+    await relay.handleRequest(makeRequest({ headers: { 'content-type': 'application/json', ...headers } }));
+
+    expect(responses.map(({ statusCode }) => statusCode)).toEqual([expectedStatus]);
+    expect(fetchMock).toHaveBeenCalledTimes(fetches);
+    const sent = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(sent[RATE_LIMIT_HANDLED_BY_HEADER]).toBeUndefined();
   });
 
   it('never sends an Antseed-named auth header on the retry after a 401 refresh', async () => {
