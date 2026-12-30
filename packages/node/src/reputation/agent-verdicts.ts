@@ -52,10 +52,11 @@ export function verdictReadsOf(peer: PeerInfo): AgentVerdicts[] {
     peer.onChainDiffServices ?? [], peer.onChainSameServices ?? [], peer.onChainVerificationStatus)];
 }
 
-/** What still counts of `known` at `nowMs`: each check, and the agent's status, until its own read expires. */
-export function liveVerdicts(known: AgentVerdicts, nowMs: number): AgentVerdicts | null {
-  const services = known.services.filter((check) => isLiveVerificationRead(check.fetchedAt, nowMs));
-  if (isLiveVerificationRead(known.fetchedAt, nowMs)) return { ...known, services };
+/** What still counts of `known` at `nowMs`: each check, and the agent's status, until its own read expires. Leaves out what is dated after `latest`. */
+export function liveVerdicts(known: AgentVerdicts, nowMs: number, latest = Infinity): AgentVerdicts | null {
+  const counts = (fetchedAt: number): boolean => fetchedAt <= latest && isLiveVerificationRead(fetchedAt, nowMs);
+  const services = known.services.filter((check) => counts(check.fetchedAt));
+  if (counts(known.fetchedAt)) return { ...known, services };
   if (services.length === 0) return null;
   return { agentId: known.agentId, fetchedAt: Math.max(...services.map((check) => check.fetchedAt)), services };
 }
@@ -64,7 +65,7 @@ export function liveVerdicts(known: AgentVerdicts, nowMs: number): AgentVerdicts
  * Two reads of one agent id as one, whichever ended first: the later check of each service counts, and the later status.
  * A read says nothing about a service it did not check. Reads with the same time are the same read; `read` wins then.
  */
-export function mergeVerdictReads(known: AgentVerdicts | undefined, read: AgentVerdicts, nowMs: number): AgentVerdicts | null {
+export function mergeVerdictReads(known: AgentVerdicts | null | undefined, read: AgentVerdicts, nowMs: number): AgentVerdicts | null {
   const [a, b] = [known ? liveVerdicts(known, nowMs) : null, liveVerdicts(read, nowMs)];
   if (!a || !b) return b ?? a;
   const [earlier, later] = b.fetchedAt >= a.fetchedAt ? [a, b] : [b, a];

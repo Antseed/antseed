@@ -7679,6 +7679,46 @@ test('a wash flag read by the later of two reads started in the same millisecond
   assert.equal(started, 2)
 })
 
+for (const [step, back, later] of [['1 ms', 1, 0], ['5 minutes and 1 second', 301_000, 2_000], ['44 minutes', 44 * 60_000, 0]] as const) {
+  test(`a penalty read after the clock was set back by ${step} stays when a read from before ends last, also after a restart`, async (t) => {
+    for (const kind of ['trust', 'verdict'] as const) {
+      t.mock.timers.reset()
+      t.mock.timers.enable({ apis: ['Date'], now: NOW })
+      const node = new AntseedNode({ role: 'buyer' }) as any
+      let release = (): void => {}
+      const gates = [new Promise<void>((resolve) => { release = resolve })]
+      let started = 0
+      const isLater = async (): Promise<boolean> => { const index = started++; await gates[index]; return index > 0 }
+      node._trustSignalsClient = { readWithMisses: async (addresses: string[]) => {
+        const washFlagged = kind === 'trust' && await isLater()
+        return { signals: new Map(addresses.map((address) => [address, { ...goodSignals, agentId: 7, washFlagged }])), unregistered: new Set<string>() }
+      } }
+      if (kind === 'verdict') node._verificationSignalsClient = { readServiceVerdicts: async () => new Map([[7, await isLater() ? { diff: ['gpt-4o'], same: [] } : { diff: [], same: ['gpt-4o'] }]]) }
+      const enriched = async () => { const peer = announcedSeller(1_000, offers('gpt-4o')); await node._enrichPeersWithOnChainStats([peer]); return peer }
+
+      const early = enriched()
+      while (started === 0) await new Promise((resolve) => setImmediate(resolve))
+      t.mock.timers.setTime(NOW - back)
+      const penalized = await enriched()
+      const { discovered, seller } = discoveringProxy()
+      discovered(penalized)
+      t.mock.timers.setTime(NOW - back + later)
+      release()
+      const reports = [await early, await enriched()]
+      // The read from before as a slow identity check of the same seller could still report it.
+      if (later === 0 && back > 1) reports.push(chainScored(announcedSeller(1_000, offers('gpt-4o')), { ...verdicts(12_000, NOW), onChainStatsFetchedAt: NOW }))
+      for (const report of reports) {
+        discovered(report)
+        const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(seller())] })))
+        for (const peer of [seller(), restored!]) {
+          if (kind === 'trust') assert.equal(peer.onChainReputationScore, 0)
+          else assert.deepEqual([hasLiveDiffVerdict(peer, 'gpt-4o'), hasLiveSameVerdict(peer, 'gpt-4o')], [true, false])
+        }
+      }
+    }
+  })
+}
+
 test('a verification bonus read before the clock was set back does not count, also after a restart', (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW })
   const { discovered, seller } = discoveringProxy()

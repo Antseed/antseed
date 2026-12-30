@@ -403,6 +403,74 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
+  /** A clock set back between the starts of two reads, and what passes until the first one ends. `other`: another seller is read first, that long after. */
+  const clockSetBack = [
+    { step: '1 ms', back: 1 },
+    { step: '4 minutes', back: 4 * 60_000 },
+    { step: '5 minutes and 1 second, 2 seconds before the first read ends', back: 301_000, later: 2_000 },
+    { step: '6 minutes, with a read of another seller in between', back: 6 * 60_000, other: 2 * 60_000 },
+    { step: '44 minutes', back: 44 * 60_000 },
+  ];
+
+  it.each(clockSetBack)('a trust read that ends last does not replace one started after the clock was set back by $step', async ({ back, later = 0, other = 0 }) => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const washed = signals({ washFlagged: true });
+      const { read, finish } = heldTrustReads(other ? [signals(), signals(), washed] : [signals(), washed]);
+      node._trustSignalsClient = trustClient(read);
+      const start = async (peer: PeerInfo): Promise<{ ended: Promise<void>; finish: () => void }> => {
+        const index = finish.length;
+        const ended = node._enrichPeersWithOnChainStats([peer]);
+        await vi.waitFor(() => expect(finish).toHaveLength(index + 1), { interval: 0 });
+        return { ended, finish: finish[index]! };
+      };
+      const [early, late, next] = [makePeer(), makePeer(), makePeer()];
+      const first = await start(early);
+      vi.setSystemTime(Date.now() + other);
+      if (other) await start(makePeer('b'.repeat(40)));
+      vi.setSystemTime(Date.now() - back);
+      const second = await start(late);
+      second.finish();
+      await second.ended;
+      vi.setSystemTime(Date.now() + later);
+      first.finish();
+      await first.ended;
+      await node._enrichPeersWithOnChainStats([next]);
+
+      expect(read).toHaveBeenCalledTimes(other ? 3 : 2);
+      expect([early, late, next].map((peer) => peer.onChainWashFlagged)).toEqual([true, true, true]);
+      expect(next.onChainStatsFetchedAt).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
+      expect(JSON.parse(JSON.stringify(next)).onChainStatsFetchedAt).toBe(late.onChainStatsFetchedAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a trust read does not count when the clock was set back more than 5 minutes before it ended', async () => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const { read, finish } = heldTrustReads([signals(), signals()]);
+      node._trustSignalsClient = trustClient(read);
+      const [early, next] = [makePeer(), makePeer()];
+      const first = node._enrichPeersWithOnChainStats([early]);
+      await vi.waitFor(() => expect(finish).toHaveLength(1), { interval: 0 });
+      vi.setSystemTime(1_700_000_000_000 - 44 * 60_000);
+      finish[0]!();
+      await first;
+      expect(early.onChainStatsFetchedAt).toBeUndefined();
+      // Like a failed read, it is made again.
+      const second = node._enrichPeersWithOnChainStats([next]);
+      await vi.waitFor(() => expect(finish).toHaveLength(2), { interval: 0 });
+      finish[1]!();
+      await second;
+      expect(next.onChainAgentId).toBe(signals().agentId);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a slow read of a retired seller contract does not replace the read of the address the seller uses now', async () => {
     vi.useFakeTimers({ now: 1_700_000_000_000 });
     try {
@@ -445,7 +513,9 @@ describe('AntseedNode incremental discovery enrichment', () => {
       vi.setSystemTime(1_700_000_000_000 - 44 * 60_000);
       await node._enrichPeersWithOnChainStats([peer, makePeer()]);
       expect(read).toHaveBeenCalledTimes(2);
-      expect(peer.onChainStatsFetchedAt).toBe(Date.now());
+      // Later than every read that still counts, and not further ahead than that.
+      expect(peer.onChainStatsFetchedAt! - Date.now()).toBeGreaterThan(0);
+      expect(peer.onChainStatsFetchedAt! - Date.now()).toBeLessThanOrEqual(5 * 60_000);
     } finally {
       vi.useRealTimers();
     }
@@ -971,6 +1041,34 @@ describe('AntseedNode incremental discovery enrichment', () => {
           expect(Object.fromEntries(peer.onChainAgentVerdicts![0]!.services.map((check) => [check.service, check.fetchedAt])))
             .toEqual({ a: late.onChainVerificationFetchedAt, c: 1_700_000_000_000 });
         }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each(clockSetBack)('a verdict read that ends last does not replace one started after the clock was set back by $step', async ({ back, later = 0, other = 0 }) => {
+      vi.useFakeTimers({ now: 1_700_000_000_000 });
+      try {
+        const node = new AntseedNode({ role: 'buyer' }) as any;
+        let finishFirst = (): void => {};
+        const readServiceVerdicts = vi.fn(async () => new Map([[7, { diff: ['a'], same: [] as string[] }]]))
+          .mockImplementationOnce(() => new Promise((resolve) => { finishFirst = () => resolve(new Map([[7, { diff: [], same: ['a'] }]])); }));
+        node._verificationSignalsClient = { readServiceVerdicts };
+        const listing = (agentId = 7): PeerInfo => ({ ...pricedPeer('a'.repeat(40), ['a']), onChainAgentId: agentId });
+        const [early, late, next] = [listing(), listing(), listing()];
+        const first = node._enrichPeersWithVerificationStatus([early]);
+        vi.setSystemTime(Date.now() + other);
+        if (other) await node._enrichPeersWithVerificationStatus([listing(8)]);
+        vi.setSystemTime(Date.now() - back);
+        await node._enrichPeersWithVerificationStatus([late]);
+        vi.setSystemTime(Date.now() + later);
+        finishFirst();
+        await first;
+        readServiceVerdicts.mockRejectedValue(new Error('rpc down'));
+        await node._enrichPeersWithVerificationStatus([next]);
+
+        for (const peer of [early, late, next]) expect(peer).toMatchObject({ onChainDiffServices: ['a'], onChainSameServices: [] });
+        expect(next.onChainVerificationFetchedAt).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
       } finally {
         vi.useRealTimers();
       }

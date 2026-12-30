@@ -875,10 +875,11 @@ function chainReadAt(peer: PeerInfo): number | null {
 
 /**
  * Whether something found out at `at` replaces what is known from `knownAt`. The clock can have stepped back a little
- * since then, so a known time slightly ahead still orders the two; one further ahead is a clock error.
+ * since then, so a time slightly ahead still orders the two; one further ahead is a clock error, and replaces nothing.
  */
 function replacesKnown(at: number | null | undefined, knownAt: number | null | undefined, now: number): boolean {
-  return typeof at === 'number' && (typeof knownAt !== 'number' || knownAt > now + MAX_CLOCK_AHEAD_MS || at >= knownAt)
+  const latest = now + MAX_CLOCK_AHEAD_MS
+  return typeof at === 'number' && (typeof knownAt !== 'number' || knownAt > latest || (at >= knownAt && at <= latest))
 }
 
 function sellerContractKey(metadata: PeerMetadata | undefined): string | null {
