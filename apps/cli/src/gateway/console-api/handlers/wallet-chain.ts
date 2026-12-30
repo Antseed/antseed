@@ -37,20 +37,19 @@ class SharedAntsContext extends AntsContext {
  * Buyer rewards for one address, read-only (no signer, the zero address as
  * the connected wallet). One context per chain is kept, so the protocol
  * stack (registry pointers, epoch config) is resolved once per TTL rather
- * than per request; reads run one at a time because the context carries the
- * buyer address.
+ * than per request; reads on one run one at a time because the context
+ * carries the buyer address.
  */
 export function createRewardsReader(): (chain: AntsChainConfig, address: string) => Promise<RewardsView & { legacyEpochs: number[] }> {
-  const contexts = new Map<string, SharedAntsContext>()
-  let queue: Promise<unknown> = Promise.resolve()
+  const contexts = new Map<string, { ctx: SharedAntsContext; queue: Promise<unknown> }>()
   return (chain, address) => {
     const key = `${chain.evmChainId}|${chain.rpcUrl}|${chain.registryContractAddress ?? ''}`
     let context = contexts.get(key)
     if (!context) {
-      context = new SharedAntsContext({ chain, address: ZeroAddress, buyerAddress: address, stackTtlMs: REWARDS_TTL_MS })
+      context = { ctx: new SharedAntsContext({ chain, address: ZeroAddress, buyerAddress: address, stackTtlMs: REWARDS_TTL_MS }), queue: Promise.resolve() }
       contexts.set(key, context)
     }
-    const ctx = context
+    const { ctx, queue } = context
     const run = queue.then(async () => {
       ctx.buyerAddress = address
       const view = await rewards(ctx)
@@ -58,7 +57,7 @@ export function createRewardsReader(): (chain: AntsChainConfig, address: string)
       const legacyEpochs = BigInt(view.legacy.buyer || '0') > 0n ? (await ctx.claimableEpochs()).legacy : []
       return { ...view, legacyEpochs }
     })
-    queue = run.catch(() => {})
+    context.queue = run.catch(() => {})
     return run
   }
 }
