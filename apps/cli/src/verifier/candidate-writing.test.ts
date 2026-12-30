@@ -163,3 +163,13 @@ test('the larger writing limit is recorded even when no answer rambled', () => {
     version: 1, fallbackStrategy: null, ramblingAnswers: 0, retriedBatches: 0, directBatches: 0, recoveredBatches: 0, maxTokens: 16000,
   })
 })
+
+test('a source that takes over brings its fallback, but not after the build gave one up', async () => {
+  const policy = new CandidateWritingPolicy(null)
+  assert.equal(policy.observeRecordedAnswer(true, false), null)
+  policy.useFallback('reasoning-effort-minimal')
+  assert.equal(policy.observeRecordedAnswer(true, false), 'reasoning-effort-minimal')
+  policy.refuseFallback('HTTP 400')
+  policy.useFallback('reasoning-effort-minimal')
+  assert.equal(policy.observeRecordedAnswer(true, false), null)
+})

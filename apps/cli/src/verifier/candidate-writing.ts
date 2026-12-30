@@ -124,6 +124,13 @@ export class CandidateWritingPolicy {
     return { trial: false, strategy: this.fallback }
   }
 
+  /** Another source answers from now on: its fallback applies, when the build has none yet. */
+  useFallback(fallback: ThinkingDiscoveryStrategy | null): void {
+    if (this.fallback || !fallback || this.record.fallbackRefused || this.record.fallbackAbandoned) return
+    this.fallback = fallback
+    this.record.fallbackStrategy = fallback
+  }
+
   /** Ends a trial batch, whatever its outcome, so waiting batches can start. */
   endTrialBatch(): void {
     this.trialFinished += 1

@@ -24,7 +24,7 @@ import { TEE_ATTESTATIONS_MAX_BYTES, currentAttestedUpstream, dropTeeSeller, fin
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
-setAuditedModelsForTesting({ 'model-a': { upstreamModel: MODEL, contrastModels: [] } })
+setAuditedModelsForTesting({ 'model-a': { upstreamModel: MODEL, contrastModels: [] }, 'glm-5.3': { upstreamModel: MODEL, contrastModels: [] } })
 
 const config: VerifierCLIConfig = {
   referenceRetryBaseDelayMs: 1,
@@ -552,6 +552,29 @@ test('a calibration without a seller goes on at referenceEndpoint, says so, and 
     assert.equal((await calibrateOn(buyer, endpoint.fetchFn)).exchanges.upstream.unattested?.answers, endpoint.asked.length)
   }
   assert.deepEqual([buyer.asked.length, endpoint.asked.length], bought, 'every answer is found again, whoever gave it')
+})
+
+test('referenceEndpoint is asked with the audit rules\' thinking setting for it, and with its fallback when it refuses that', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 503 }))
+  const asked: Array<{ reasoning?: { effort?: string }; provider?: unknown }> = []
+  const { 'model-a': model } = config.models!
+  await calibrateReferenceSets({
+    model: MODEL, references: [{ ...bank, referenceModel: 'glm-5.3' }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    config: { ...anySeller, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['z-ai/fp8'] } } }, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' } },
+    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+    fetchFn: async (url, init) => {
+      if (!String(url).startsWith('https://openrouter.ai/')) return fetch(url, init)
+      if (!String(url).endsWith('/chat/completions')) return Response.json({ data: { endpoints: [{ tag: 'z-ai/fp8', provider_name: 'Z.AI' }] } })
+      const body = JSON.parse(String(init?.body)) as (typeof asked)[number]
+      asked.push(body)
+      return body.reasoning?.effort === 'low'
+        ? new Response('{"error":{"message":"unsupported effort"}}', { status: 400 })
+        : Response.json({ choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
+    },
+  })
+  assert.deepEqual([...new Set(asked.map(({ reasoning }) => reasoning?.effort))], ['low', 'minimal'])
+  assert.equal(asked.filter(({ reasoning }) => reasoning?.effort === 'low').length, 1)
+  assert.ok(asked.length > 2 && asked.every(({ provider }) => provider !== undefined))
 })
 
 test('a named seller is held to the maximum price too', async (context) => {

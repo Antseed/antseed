@@ -319,6 +319,7 @@ export async function appendModelReferenceToBank(input: {
     bank.contrastModels = [...incoming.contrastModels].sort()
     if (!bank.sourceReferenceIds.includes(validatedReference.referenceId)) {
       bank.sourceReferenceIds.push(validatedReference.referenceId)
+      addUnattestedAnswers(bank, validatedReference)
     }
     if (!bank.referenceCosts.some((entry) => entry.referenceId === validatedReference.referenceId)) {
       bank.referenceCosts.push(...incoming.referenceCosts)
@@ -332,6 +333,19 @@ export async function appendModelReferenceToBank(input: {
   } finally {
     await lock.release()
   }
+}
+
+/** The bank's source record names the upstream of its first build; the answers of later builds that no attestation covers are counted in it too. */
+function addUnattestedAnswers(bank: ProbeBankV1, added: KbfReferenceV1): void {
+  type Upstream = { unattested?: { answers: number } } | undefined
+  const more = (added.provenance?.upstream as Upstream)?.unattested
+  const provenance = bank.referenceTemplate.provenance
+  if (!more || !provenance) return
+  const upstream = provenance.upstream as Upstream
+  bank.referenceTemplate.provenance = {
+    ...provenance,
+    upstream: { ...upstream, unattested: { ...more, answers: more.answers + (upstream?.unattested?.answers ?? 0) } },
+  } as typeof provenance
 }
 
 async function storeBankExchanges(
