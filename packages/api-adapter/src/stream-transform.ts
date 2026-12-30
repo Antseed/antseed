@@ -218,8 +218,10 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const thinkCloser = createLeakedThinkCloserFilter();
+  let emittedText = false;
   const emitText = (delta: string): void => {
     if (delta.length === 0) return;
+    emittedText = true;
     emitStart(parser.getId(), parser.getModel());
     emitted.push({ type: 'text_delta', delta });
   };
@@ -255,7 +257,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
         endTurn: responsesEndTurn(info.toolCalls.length),
         usage: info.usage,
         toolCalls: info.toolCalls,
-        lastWritten: info.lastWritten,
+        lastWritten: info.lastWritten === 'text' && !emittedText ? info.lastToolWritten : info.lastWritten,
       });
     },
     onError(failure) {

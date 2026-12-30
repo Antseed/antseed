@@ -171,6 +171,20 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
     expect(itemTypes(out.at(-1)!.response)).toEqual(['function_call', 'message']);
     expect([streamedText(out), out.at(-1)!.response.output_text]).toEqual([text, text]);
   });
+
+  it('keeps the tool call incomplete at the limit when a leaked closing tag after it is removed', () => {
+    const call = chunk({ tool_calls: [{ index: 0, ...run }] });
+    for (const frames of [
+      [call, chunk({ content: '</think>' })],
+      [chunk({ content: '</think>' }), call, chunk({ content: '\n' })],
+    ]) {
+      const out = stream(RESPONSES, [thoughts, ...frames, chunk({}, 'length')]);
+      expect(out.at(-1)!.response).toMatchObject({
+        status: 'incomplete',
+        output: [expect.objectContaining({ type: 'function_call', name: 'run', status: 'incomplete' })],
+      });
+    }
+  });
 });
 
 describe('the keep-alive of a translated stream', () => {
@@ -517,6 +531,35 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       const out = calls([[{ ...first(0), ...part('docs', '', 0) }], [{ ...first(1), ...part('sea', '', 1) }], [part('rch', '{"b":1}', 1)], [part('__search', '', 0)], [part(undefined, '{"a":1}', 0)]]);
       expect(out.at(-1)!.response.output.map((item: Json) => [item.call_id, item.namespace, item.name, item.arguments]))
         .toEqual([['call_0', 'docs', 'search', '{"a":1}'], ['call_1', undefined, 'search', '{"b":1}']]);
+    });
+
+    it('get a longer split or cumulative tool name even when its prefix was forced', () => {
+      const active = answer([[{ ...first(), ...part('read', '{') }], [part('_file', '}')]], { declared: read, forced: { name: 'read' } });
+      expect(active.at(-1)!.type).toBe('response.completed');
+      expect(active.at(-1)!.response.output).toEqual([expect.objectContaining({ name: 'read_file', arguments: '{}' })]);
+
+      const stale = answer([[{ ...first(), ...part('go', '{') }], [part('gog', '')], [part('gogo', '}')]], {
+        declared: [namespace('one', [fn('gogo')])], forced: { name: 'go' },
+      });
+      expect(stale.at(-1)!.type).toBe('response.completed');
+      expect(stale.at(-1)!.response.output).toEqual([expect.objectContaining({ namespace: 'one', name: 'gogo', arguments: '{}' })]);
+
+      const messages = answer([[{ ...first(), ...part('read', '{') }], [part('_file', '}')]], {
+        declared: read, forced: { name: 'read' }, to: MESSAGES,
+      });
+      expect(messages.at(-1)!.type).toBe('message_stop');
+      expect(messages.find((event) => event.type === 'content_block_start')!.content_block).toMatchObject({ type: 'tool_use', name: 'read_file' });
+
+      const argumentsFirst = answer([[{ ...first(), ...part('', '{') }], [part('read', '')], [part('_file', '}')]], { declared: read, forced: { name: 'read' } });
+      expect(argumentsFirst.at(-1)!.response.output).toEqual([expect.objectContaining({ name: 'read_file', arguments: '{}' })]);
+    });
+
+    it('stream a forced call whose name begins another one from the first arguments that come without a name', () => {
+      const { namespacedTools, toolNames, forcedToolName } = send(read, 'hi', CHAT, { type: 'function', name: 'read' });
+      const { feed } = open({ to: RESPONSES, namespacedTools, toolNames, forcedToolName });
+      const starts = (toolCall: Json): number =>
+        feed(chunk({ tool_calls: [toolCall] })).filter((event) => event.type === 'response.output_item.added').length;
+      expect([starts({ ...first(), ...part('read', '{') }), starts(part(undefined, '}'))]).toEqual([0, 1]);
     });
 
     it('never get a call the seller did not name', () => {

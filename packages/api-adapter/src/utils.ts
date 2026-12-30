@@ -1042,6 +1042,8 @@ export interface ChatStreamFinishInfo {
   toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
   /** What the seller wrote last, the text or the call with this index: a call may be reported later than it came. */
   lastWritten: 'text' | number | null;
+  /** The call the seller wrote last: what an answer was cut in when the text after it was only a removed tag. */
+  lastToolWritten: number | null;
 }
 
 export interface ChatStreamCallbacks {
@@ -1147,7 +1149,6 @@ function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames):
       if (!toolNames) return unknown.length > 0;
       const name = read();
       if (name === null || !toolNames.has(name)) return false;
-      if (name === forcedToolName) return true;
       const others = ended ? [forcedToolName ?? name] : [...toolNames];
       return !others.some((other) => other !== name && canBe(other));
     },
@@ -1193,6 +1194,7 @@ export function createChatStreamParser(
   let sawDoneMarker = false;
   let reasoned = false;
   let lastWritten: ChatStreamFinishInfo['lastWritten'] = null;
+  let lastToolWritten: number | null = null;
   const toolCalls = new Map<number, StreamedCall>();
   // Some sellers send a call's name after its id, or in parts. A call waits here until its name is sure, and
   // what the seller sent after it waits behind it, so that the client gets everything in the seller's order.
@@ -1340,13 +1342,13 @@ export function createChatStreamParser(
             call = { index: idx, id: '', name: null, streamedName: createStreamedToolName(sellerTools), nameEnded: false, arguments: '' };
             toolCalls.set(idx, call);
             waiting.push(call);
-            lastWritten = idx;
+            lastWritten = lastToolWritten = idx;
           }
           if (incomingId) call.id = incomingId;
           const namePart = typeof fn.name === 'string' ? fn.name : '';
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
           if (namePart.length > 0 || argsDelta.length > 0) {
-            lastWritten = idx;
+            lastWritten = lastToolWritten = idx;
             call.nameEnded = namePart.length === 0;
           }
           if (namePart.length > 0) {
@@ -1370,7 +1372,7 @@ export function createChatStreamParser(
           const sorted = [...toolCalls.entries()]
             .sort((a, b) => a[0] - b[0])
             .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name: name ?? '', arguments: args }));
-          callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastWritten });
+          callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastWritten, lastToolWritten });
         }
       }
     },
