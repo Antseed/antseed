@@ -1471,8 +1471,8 @@ export class SellerRequestHandler {
           responseBody = response.body ?? new Uint8Array(0);
           responseForAuth = response;
           if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
-          // The buyer checks the signature against the status its stream began with; a call that failed later has another.
-          else if (streamedResponseStarted) responseForAuth = { ...response, statusCode: streamAuthStatusCode };
+          // The buyer checks the signature against the status and headers its stream began with; an agent's later call has others.
+          else if (streamedResponseStarted) responseForAuth = { ...response, statusCode: streamAuthStatusCode, headers: streamAuthHeaders ?? response.headers };
           if (statusCode >= 400) {
             const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);

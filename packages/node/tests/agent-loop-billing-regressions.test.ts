@@ -189,10 +189,13 @@ describe('agent loop billing and framing regressions', () => {
       }
     };
 
-    return { buyerHandler, negotiator, buyerConn: buyerSide, peer, chain, reserve, settle, responseAuths };
+    const channelId = () => seller.getChannelByPeer(buyerIdentity.peerId)!.sessionId;
+    return { buyerHandler, negotiator, buyerConn: buyerSide, peer, chain, reserve, settle, responseAuths, buyer, seller, channelId };
   }
 
-  it('settles default five-round agent loops without channel churn or shortfall', async () => {
+  it('settles successive full agent loops within the output every released buyer counts, without channel churn or a refused request', async () => {
+    // Six calls of 500 tokens each, for a request that allows 500: a buyer counts four times that, 2,000.
+    const paidOutput = 4 * 500;
     let totalCalls = 0;
     const h = setupStack({
       pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 100 },
@@ -223,7 +226,8 @@ describe('agent loop billing and framing regressions', () => {
       },
     });
 
-    for (let i = 1; i <= 4; i++) {
+    const loops = 8;
+    for (let i = 1; i <= loops; i++) {
       const res = await h.buyerHandler.sendRequest(
         h.peer,
         {
@@ -235,15 +239,20 @@ describe('agent loop billing and framing regressions', () => {
         },
         { onResponseStart() {}, onResponseChunk() {} },
       );
-      expect(res.statusCode).toBe(200);
+      expect(res.statusCode, `request ${i}`).toBe(200);
+      expect(parseResponseUsage(res.body).outputTokens).toBe(paidOutput);
       await h.settle();
+      // The buyer signed all that the seller charged.
+      expect(h.seller.getCumulativeSpend(h.channelId()), `request ${i}`).toBe(BigInt(paidOutput * 100 * i));
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId), `request ${i}`).toBe(BigInt(paidOutput * 100 * i));
     }
+    expect(totalCalls).toBe(6 * loops);
     await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn);
     await h.settle();
 
     const totalSettledOnChain = [...h.chain.values()].reduce((acc, c) => acc + c.settled, 0n);
     expect(h.reserve).toHaveBeenCalledTimes(1);
-    expect(totalSettledOnChain).toBe(1_200_000n);
+    expect(totalSettledOnChain).toBe(BigInt(paidOutput * 100 * loops));
   }, 20_000);
 
   it('preserves text for translated clients when a late chat JSON answer uses array content', async () => {
@@ -377,6 +386,99 @@ describe('agent loop billing and framing regressions', () => {
     await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn);
     await h.settle();
     expect([...h.chain.values()].reduce((sum, { settled }) => sum + settled, 0n)).toBe(0n);
+  });
+
+  describe('an agent request whose second call breaks off', () => {
+    const tool = { id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } };
+    const usage = { prompt_tokens: 1000, completion_tokens: 20 };
+    const streamedRound = sse([
+      [null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, ...tool }] }, finish_reason: 'tool_calls' }] }],
+      [null, { id: 'c1', choices: [], usage }],
+      [null, '[DONE]'],
+    ]);
+    const jsonRound = JSON.stringify({ id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [tool] }, finish_reason: 'tool_calls' }], usage });
+    const part = sse([[null, { id: 'c2', choices: [{ index: 0, delta: { role: 'assistant', content: 'PART' }, finish_reason: null }] }]]);
+
+    // $3 input and $15 output: 3,300 for each call.
+    it.each([
+      ['after a JSON round, costs both calls once its retry answers', jsonRound, '', 'WHOLE', 6600n],
+      ['after a streamed round, costs both calls once its retry answers', streamedRound, '', 'WHOLE', 6600n],
+      ['with a part of the answer sent, ends in a failure and costs nothing', streamedRound, part, 'The model call failed', 0n],
+    ])('%s', async (_name, round, sent, received, price) => {
+      let call = 0;
+      const h = setupStack({
+        pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+        maxPerRequestUsdc: 5_000_000n,
+        upstream: async (req, cb) => {
+          call += 1;
+          const response = (type: string, body: string): SerializedHttpResponse => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': type, 'x-request-id': `upstream-${call}`, ...(type.includes('json') ? {} : { 'x-antseed-streaming': '1' }) }, body: encoder.encode(body) });
+          if (!cb) return response('application/json', JSON.stringify({ id: 'c3', choices: [{ index: 0, message: { role: 'assistant', content: 'WHOLE' }, finish_reason: 'stop' }], usage }));
+          const text = call === 1 ? round : sent;
+          if (text.startsWith('{')) return response('application/json', text);
+          const res = response('text/event-stream', text);
+          if (text) {
+            cb.onResponseStart({ ...res, body: new Uint8Array(0) });
+            cb.onResponseChunk({ requestId: req.requestId, data: res.body, done: false });
+          }
+          if (call === 2) throw new Error('upstream closed the connection');
+          cb.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+          return res;
+        },
+      });
+      const res = await h.buyerHandler.sendRequest(
+        h.peer,
+        {
+          requestId: 'req-retry',
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' },
+          body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+        },
+        { onResponseStart() {}, onResponseChunk() {} },
+      );
+      await h.settle();
+      expect(decoder.decode(res.body)).toContain(received);
+      expect(h.responseAuths).toEqual([{ verified: true, verificationError: null }]);
+      expect(h.seller.getCumulativeSpend(h.channelId())).toBe(price);
+      await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn);
+      await h.settle();
+      expect([...h.chain.values()].reduce((sum, { settled }) => sum + settled, 0n)).toBe(price);
+    });
+  });
+
+  it('signs the headers the stream began with when the calls of an agent have different ones', async () => {
+    let call = 0;
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        call += 1;
+        const delta = call === 1 ? { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] } : { content: '42' };
+        const body = encoder.encode(sse([
+          [null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: call === 1 ? 'tool_calls' : 'stop' }] }],
+          [null, { id: 'c1', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20 } }],
+          [null, '[DONE]'],
+        ]));
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': call === 1 ? 'text/event-stream' : 'text/event-stream; charset=utf-8', 'x-antseed-streaming': '1' }, body };
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: body, done: false });
+        cb?.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return res;
+      },
+    });
+    await h.buyerHandler.sendRequest(
+      h.peer,
+      {
+        requestId: 'req-headers',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' },
+        body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+      },
+      { onResponseStart() {}, onResponseChunk() {} },
+    );
+    await h.settle();
+    expect(h.responseAuths).toEqual([{ verified: true, verificationError: null }]);
   });
 
   it('handles mixed-case application/json content-type on round 1 callbacks without corrupting round 2 JSON', async () => {
