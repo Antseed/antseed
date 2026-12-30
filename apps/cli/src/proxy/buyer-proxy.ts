@@ -2,7 +2,7 @@ import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
-import { createServer, validateHeaderValue, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer, validateHeaderName, validateHeaderValue, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
@@ -6726,8 +6726,10 @@ export class BuyerProxy {
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    // Ends the seller's attempt, with the reason, when what was held of its answer cannot be written to the client.
+    const unwritable = new AbortController()
     const nodeRequestOptions = {
-      signal: sellerClock.signal,
+      signal: AbortSignal.any([sellerClock.signal, unwritable.signal]),
       pinned,
       onSellerStart: sellerClock.startAttempt,
       onPaymentWait: sellerClock.stopDeadline,
@@ -6830,11 +6832,19 @@ export class BuyerProxy {
             pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             if (hold) {
               // A head Node refuses to write fails here, as it does when nothing is held, and not once the hold ends.
-              for (const [name, value] of Object.entries(streamingHeaders)) validateHeaderValue(name, value)
+              for (const [name, value] of Object.entries(streamingHeaders)) {
+                validateHeaderName(name)
+                validateHeaderValue(name, value)
+              }
               held = []
               holdTimer = setTimeout(() => {
-                // A head Node refuses to write must not throw out of a timer.
-                try { releaseHeld() } catch { res.destroy() }
+                try {
+                  releaseHeld()
+                } catch (err) {
+                  // Never `res.destroy()`: that reads as the client leaving, and the seller may then charge for a whole
+                  // answer. This reason is no AbortError, so the attempt fails as the seller's and owes nothing.
+                  unwritable.abort(new Error(`The seller's answer could not be written: ${err instanceof Error ? err.message : String(err)}`))
+                }
               }, STREAM_HOLD_MS)
             } else if (streamResponseAdapter) {
               flushStreamHead()
@@ -7071,7 +7081,8 @@ export class BuyerProxy {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight,
         })
       }
-    } catch (err) {
+    } catch (thrown) {
+      const err: unknown = unwritable.signal.aborted ? unwritable.signal.reason : thrown
       // Never retried: a seller whose connection dropped finishes the answer and charges for it.
       try {
         releaseHeld()

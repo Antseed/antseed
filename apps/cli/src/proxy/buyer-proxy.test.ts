@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, request as httpRequest, validateHeaderValue } from 'node:http'
+import { createServer, request as httpRequest, validateHeaderName, validateHeaderValue } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11241,15 +11241,21 @@ test('a held stream whose head cannot be written fails as its seller\'s', async 
     // Translation sets its own content type, and the proxy passes on few other headers.
     ['a translated stream that dropped', { 'content-type': 'text/event-stream', 'content-language': '\x01' }, { path: '/v1/responses' }],
     ['a stream held for its full time', badType, { waitMs: 5_000 }],
+    ['a stream with an invalid header name held for its full time', { 'content-type': 'text/event-stream', 'x-antseed-bad name': '1' }, { waitMs: 5_000 }],
     ['a head refused for another reason', { 'content-type': 'text/event-stream' }, { refusals: 1 }],
+    ['a head refused for another reason when the hold ends', { 'content-type': 'text/event-stream' }, { waitMs: 5_000, refusals: 1 }],
+    ['a translated head refused when the hold ends', { 'content-type': 'text/event-stream' }, { path: '/v1/responses', waitMs: 5_000, refusals: 1 }],
   ] as Array<[string, Record<string, string>, { path?: string; waitMs?: number; refusals?: number }]>) await t.test(name, async () => {
     const { cheap, pricier } = makeModelSellers()
     const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
     const asked: string[] = []
-    ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    let chargeable = false
+    ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
       asked.push(peer.peerId)
       return streamingSellerStub([OPENING_FRAME], headers, { failAfterChunks: () => {
         t.mock.timers.tick(waitMs)
+        // An AbortError says the client gave the request up: the node then lets the seller charge for all it could have written.
+        chargeable = options.signal?.aborted === true && options.signal.reason.name === 'AbortError'
         return streamReset()
       } })(peer, request, callbacks)
     }
@@ -11260,12 +11266,21 @@ test('a held stream whose head cannot be written fails as its seller\'s', async 
     let refusalsLeft = refusals
     res.writeHead = function (statusCode: number, head: Record<string, string>) {
       // As Node's own response does.
-      for (const [header, value] of Object.entries(head)) validateHeaderValue(header, value)
+      for (const [header, value] of Object.entries(head)) {
+        validateHeaderName(header)
+        validateHeaderValue(header, value)
+      }
       if (refusalsLeft-- > 0) throw new Error('head refused')
       return writeHead.call(this, statusCode, head)
     }
+    // A destroyed response closes, which the proxy reads as the client leaving.
+    const onClose: Array<() => void> = []
+    Object.assign(res, {
+      once: (event: string, listener: () => void) => { if (event === 'close') onClose.push(listener) },
+      destroy: () => { res.destroyed = true; onClose.forEach((listener) => listener()) },
+    })
     await (proxy as any)._handleRequest(makeProxyRequest({ ...(path ? { path } : {}), body: { model: 'gpt-5', messages: [], input: 'hi', stream: true } }), res)
-    assert.deepEqual([res.statusCode, res.destroyed, asked, failures], [502, false, [cheap.peerId], [cheap.peerId]])
+    assert.deepEqual([res.statusCode, res.destroyed, asked, failures, chargeable], [502, false, [cheap.peerId], [cheap.peerId], false])
   })
 })
 
