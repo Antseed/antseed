@@ -45,11 +45,13 @@ import {
   normalizedModelReputationScore,
   hasLiveDiffVerdict,
   verificationServiceKey,
+  domainVerificationMethods,
   isLiveVerificationRead,
   liveVerdicts,
   mergeVerdictReads,
   verdictReadsOf,
   type AgentVerdicts,
+  type DomainVerificationMethod,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   peerSupportsCooperativeClose,
   isRoutingSelection,
@@ -772,13 +774,22 @@ function parseVerdictServices(value: unknown): string[] | undefined {
     .filter((service) => service.length > 0))]
 }
 
+/** The saved checks of single services, each validated. */
+function parseVerdictChecks(value: unknown[]): AgentVerdicts['services'] {
+  return value.flatMap((check: unknown) => {
+    const { service, fetchedAt, verdict } = (check ?? {}) as Record<string, unknown>
+    if (typeof service !== 'string' || typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt)) return []
+    return [{ service, fetchedAt, ...(verdict === 'diff' || verdict === 'same' ? { verdict } : {}) }]
+  })
+}
+
 function parseAgentVerdicts(value: unknown): AgentVerdicts[] {
   if (!Array.isArray(value)) return []
   return value.flatMap((entry: unknown) => {
-    const { agentId, fetchedAt, services, status } = (entry ?? {}) as Record<string, unknown>
+    const { agentId, fetchedAt, services, status, multiplierFetchedAt } = (entry ?? {}) as Record<string, unknown>
     if (!Number.isSafeInteger(agentId) || !Number.isFinite(fetchedAt) || !Array.isArray(services)) return []
-    return [{ agentId: agentId as number, fetchedAt: fetchedAt as number, status: parseVerificationStatus(status) ?? undefined,
-      services: services.filter((check) => typeof check?.service === 'string' && Number.isFinite(check.fetchedAt)) as AgentVerdicts['services'] }]
+    return [{ agentId: agentId as number, fetchedAt: fetchedAt as number, status: parseVerificationStatus(status) ?? undefined, services: parseVerdictChecks(services),
+      ...(typeof multiplierFetchedAt === 'number' && Number.isFinite(multiplierFetchedAt) ? { multiplierFetchedAt } : {}) }]
   })
 }
 
@@ -862,6 +873,7 @@ const VERDICT_FIELDS = [
 const EVIDENCE_FIELDS = [...CHAIN_READ_FIELDS, ...VERDICT_FIELDS, 'verificationResults'] as const
 
 type VerificationResults = NonNullable<PeerInfo['verificationResults']>
+type DomainCheck = VerificationResults['domains'][number]
 type IdentityHistory = NonNullable<VerificationResults['identityHistory']>['identities'][number]
 
 function pickFields(peer: PeerInfo, fields: readonly (keyof PeerInfo)[]): Partial<PeerInfo> {
@@ -890,24 +902,40 @@ function sellerContractKey(metadata: PeerMetadata | undefined): string | null {
 const githubClaimKey = (claim: { username: string; repository?: string }): string => `github:${claim.username}/${claim.repository || claim.username}`.toLowerCase()
 const domainClaimKey = (claim: { domain: string }): string => `domain:${claim.domain}`.toLowerCase()
 
-/** The external identities an announcement claims. */
-function identityClaims(metadata: PeerMetadata | undefined): Set<string> {
-  return new Set([
-    ...(metadata?.verifications?.github ?? []).map(githubClaimKey),
-    ...(metadata?.verifications?.domains ?? []).map(domainClaimKey),
+/** The external identities an announcement claims, each with the proof methods it accepts (none for GitHub, which has only one). */
+type IdentityClaims = ReadonlyMap<string, readonly DomainVerificationMethod[]>
+
+function identityClaims(metadata: PeerMetadata | undefined): IdentityClaims {
+  return new Map<string, readonly DomainVerificationMethod[]>([
+    ...(metadata?.verifications?.github ?? []).map((claim) => [githubClaimKey(claim), []] as const),
+    ...(metadata?.verifications?.domains ?? []).map((claim) => [domainClaimKey(claim), domainVerificationMethods(claim)] as const),
   ])
 }
 
-function sameClaims(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  return a.size === b.size && [...a].every((claim) => b.has(claim))
+function sameClaims(a: IdentityClaims, b: IdentityClaims): boolean {
+  return a.size === b.size && [...a].every(([claim, methods]) => b.get(claim)?.join() === methods.join())
+}
+
+/**
+ * What `check` says about a claim of its domain that accepts `methods`, or null when it says nothing: a proof found
+ * another way is not one, and a failure counts only when all of these methods were tried.
+ */
+function domainCheckFor(check: DomainCheck, methods: readonly DomainVerificationMethod[]): DomainCheck | null {
+  if (check.verified && check.method && methods.includes(check.method)) return check
+  const attempts = (check.attempts ?? []).filter((attempt) => methods.includes(attempt.method))
+  const success = attempts.find((attempt) => attempt.verified)
+  if (success) return { ...check, verified: true, method: success.method, attempts }
+  if (attempts.length < methods.length) return null
+  return check.verified ? { ...check, verified: false, method: undefined, attempts } : check
 }
 
 /**
  * The latest proof check of each of `claims`, from what is known and a new report, or undefined when there is none.
  * Claim by claim: a check started for other claims still says something about those it has in common with them.
  */
-function mergeResults(known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: ReadonlySet<string>, now: number): VerificationResults | undefined {
-  const sources = [known, reported].filter((results) => results !== undefined)
+function mergeResults(known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: IdentityClaims, now: number): VerificationResults | undefined {
+  const sources = [known, reported].filter((results) => results !== undefined).map((results) => ({ ...results,
+    domains: (results.domains ?? []).flatMap((check) => domainCheckFor(check, claims.get(domainClaimKey(check)) ?? []) ?? []) }))
   const latest = <T extends { checkedAtMs: number }>(checksOf: (results: VerificationResults) => T[], keyOf: (check: T) => string): T[] => {
     const kept = new Map<string, T>()
     // Results saved by an older version can lack one of the lists.
@@ -918,7 +946,7 @@ function mergeResults(known: VerificationResults | undefined, reported: Verifica
     return [...kept.values()]
   }
   const github = latest<VerificationResults['github'][number]>((results) => results.github, githubClaimKey)
-  const domains = latest<VerificationResults['domains'][number]>((results) => results.domains, domainClaimKey)
+  const domains = latest<DomainCheck>((results) => results.domains, domainClaimKey)
   const checks = [...github, ...domains]
   if (checks.length === 0) return undefined
 
@@ -948,34 +976,50 @@ const multiplierOf = (status: PeerInfo['onChainVerificationStatus']): number => 
 /** The status can count a DIFF verdict on a service the seller did not list. */
 const isPenaltyStatus = (status: AgentVerdicts['status']): boolean => multiplierOf(status) < VERIFICATION_POINTS_BPS || (status?.diffCount ?? 0) > 0
 
-/** What still counts of `read` once the seller uses another agent id: DIFF penalties, never SAME verdicts or a bonus. */
-function penaltiesOf(read: AgentVerdicts, now: number): AgentVerdicts | null {
+const isPenalty = (read: AgentVerdicts): boolean => read.services.some((check) => check.verdict === 'diff') || isPenaltyStatus(read.status)
+
+/** `status` without a bonus. An unread multiplier stays unread: an earlier read of it still counts. */
+function atMostNeutral(status: NonNullable<AgentVerdicts['status']>): NonNullable<AgentVerdicts['status']> {
+  const { pointsMultiplierBps: multiplier } = status
+  return { ...status, pointsMultiplierBps: multiplier === null ? null : Math.min(multiplier, VERIFICATION_POINTS_BPS) }
+}
+
+/** What stays of `read` once the seller uses another agent id: what was checked and when, without SAME verdicts or a bonus. */
+function withoutBonus(read: AgentVerdicts, now: number): AgentVerdicts | null {
   const live = liveVerdicts(read, now)
-  if (!live || (!live.services.some((check) => check.verdict === 'diff') && !isPenaltyStatus(live.status))) return null
-  const { agentId, fetchedAt, status } = live
-  return { agentId, fetchedAt, services: live.services.map((check) => check.verdict === 'same' ? { service: check.service, fetchedAt: check.fetchedAt } : check),
-    ...(status ? { status: { ...status, pointsMultiplierBps: Math.min(multiplierOf(status), VERIFICATION_POINTS_BPS) } } : {}) }
+  if (!live) return null
+  const { status } = live
+  return { ...live, services: live.services.map((check) => check.verdict === 'same' ? { service: check.service, fetchedAt: check.fetchedAt } : check),
+    ...(status ? { status: atMostNeutral(status) } : {}) }
+}
+
+/** The status of `read`. A bonus from before the last read does not count once that one found a DIFF verdict on the agent. */
+function countingStatus({ status, multiplierFetchedAt }: AgentVerdicts): AgentVerdicts['status'] {
+  if (!status || multiplierFetchedAt === undefined || status.diffCount === 0) return status
+  return atMostNeutral(status)
 }
 
 /**
  * Set the verification fields of `peer` from what is known of each agent id. Verdicts belong to an agent id, and a
  * seller can change its agent id and the services it lists at will: everything known of its current agent counts, and
- * the DIFF penalties of an earlier one, each until its own read expires.
+ * the DIFF penalties of an earlier one, each until its own read expires. A clean read of an earlier one is kept too, so
+ * that a late report of an older read cannot bring back a penalty it cleared.
  */
 function applyVerdictReads(peer: PeerInfo, reads: readonly AgentVerdicts[], now: number): void {
   for (const field of VERDICT_FIELDS) delete peer[field]
   const agentId = peer.onChainAgentId ?? 0
   const current = reads.find((read) => read.agentId === agentId)
   const own = current ? liveVerdicts(current, now) : null
-  const earlier = reads.flatMap((read) => (read.agentId === agentId ? null : penaltiesOf(read, now)) ?? [])
-  const live = [...(own ? [own] : []), ...earlier]
+  const earlier = reads.flatMap((read) => (read.agentId === agentId ? null : withoutBonus(read, now)) ?? [])
+  if (own || earlier.length > 0) peer.onChainAgentVerdicts = [...(own ? [own] : []), ...earlier]
+  const live = [...(own ? [own] : []), ...earlier.filter(isPenalty)]
   if (live.length === 0) return
   // All of them apply: every DIFF verdict and the strictest multiplier.
   const diffs = live.flatMap((read) => read.services.filter((check) => check.verdict === 'diff'))
   const diffServices = [...new Set(diffs.map((check) => check.service))]
-  const penalties = [...diffs, ...live.filter((read) => isPenaltyStatus(read.status))].map((penalty) => penalty.fetchedAt)
-  const status = live.map((read) => read.status).reduce((strictest, next) => multiplierOf(next) < multiplierOf(strictest) ? next : strictest)
-  peer.onChainAgentVerdicts = live
+  const penalties = [...diffs.map((check) => check.fetchedAt), ...live.filter((read) => isPenaltyStatus(read.status))
+    .map((read) => multiplierOf(read.status) < VERIFICATION_POINTS_BPS ? read.multiplierFetchedAt ?? read.fetchedAt : read.fetchedAt)]
+  const status = live.map(countingStatus).reduce((strictest, next) => multiplierOf(next) < multiplierOf(strictest) ? next : strictest)
   // A reader that knows only this one time must not end a penalty early.
   peer.onChainVerificationFetchedAt = penalties.length > 0 ? Math.max(...penalties) : live[0]!.fetchedAt
   peer.onChainDiffServices = diffServices
@@ -983,15 +1027,18 @@ function applyVerdictReads(peer: PeerInfo, reads: readonly AgentVerdicts[], now:
   if (status) peer.onChainVerificationStatus = status
 }
 
-/** Bring the verdicts of `merged` up to date: those known for `prev`, with `report` when it is about the agent id `merged` has now. */
-function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo | null, now: number): void {
+/**
+ * Bring the verdicts of `merged` up to date: those known for `prev`, with those of `report`. A report can end after the
+ * seller moved on from the agent id it was made for: its verdicts still belong to that one, as if it had ended before.
+ */
+function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo, now: number): void {
   let reads = verdictReadsOf(prev)
-  const agentId = merged.onChainAgentId ?? 0
-  const known = reads.find((read) => read.agentId === agentId)
-  const read = report ? verdictReadsOf(report).find((entry) => entry.agentId === agentId) : undefined
-  // Verdicts on a report without an agent id are left over from the agent it had before: they count only when that read is not known.
-  const leftover = agentId === 0 && reads.some((entry) => entry.fetchedAt <= now + MAX_CLOCK_AHEAD_MS && entry.fetchedAt >= (read?.fetchedAt ?? 0))
-  if (read && !leftover) reads = [mergeVerdictReads(known, read, now) ?? read, ...reads.filter((entry) => entry !== known)]
+  for (const read of verdictReadsOf(report)) {
+    // Verdicts on a report without an agent id are left over from the agent it had before: they count only when that read is not known.
+    if (read.agentId === 0 && reads.some((entry) => entry.fetchedAt <= now + MAX_CLOCK_AHEAD_MS && entry.fetchedAt >= read.fetchedAt)) continue
+    const known = reads.find((entry) => entry.agentId === read.agentId)
+    reads = [mergeVerdictReads(known, read, now) ?? read, ...reads.filter((entry) => entry !== known)]
+  }
   applyVerdictReads(merged, reads, now)
 }
 
@@ -1009,7 +1056,7 @@ function rescored(peer: PeerInfo, now: number): PeerInfo {
  * of them, and its score still holds the multiplier of the time it was computed.
  */
 function withLiveVerdicts(peer: PeerInfo, now: number): PeerInfo {
-  const times = peer.onChainAgentVerdicts?.flatMap((read) => [read, ...read.services]) ?? [{ fetchedAt: peer.onChainVerificationFetchedAt }]
+  const times = peer.onChainAgentVerdicts?.flatMap((read) => [read, { fetchedAt: read.multiplierFetchedAt }, ...read.services]) ?? [{ fetchedAt: peer.onChainVerificationFetchedAt }]
   if (times.every(({ fetchedAt }) => fetchedAt === undefined || isLiveVerificationRead(fetchedAt, now))) return peer
   const current = { ...peer }
   applyVerdictReads(current, verdictReadsOf(peer), now)
@@ -1081,8 +1128,7 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
     Object.assign(merged, pickFields(peer, ['onChainChannelCount', 'onChainGhostCount']))
   }
 
-  const verdictsForAgent = readForAddress && peer.onChainAgentId === merged.onChainAgentId
-  mergeVerdicts(merged, prev, verdictsForAgent ? peer : null, now)
+  mergeVerdicts(merged, prev, peer, now)
 
   const claims = identityClaims(merged.metadata)
   const results = peer.verificationResults
@@ -3773,7 +3819,8 @@ export class BuyerProxy {
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
-        onChainAgentVerdicts: p.onChainAgentVerdicts ?? null,
+        // Also for a seller reported once, whose fields above do not say which services were checked.
+        onChainAgentVerdicts: verdictReadsOf(p),
         // Persisted so cold-started buyers can still resolve the facade address
         // for channelId derivation. See parsePersistedPeers for the round-trip.
         sellerContract: p.metadata?.sellerContract ?? null,

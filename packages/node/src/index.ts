@@ -227,6 +227,7 @@ export {
   DOMAIN_VERIFICATION_WELL_KNOWN_TYPE,
   buildDomainVerificationTxtValue,
   buildDomainVerificationWellKnownProof,
+  domainVerificationMethods,
   verifyDomainVerificationClaim,
   verifyPeerMetadataDomains,
   type DomainVerificationAttemptResult,

@@ -137,8 +137,8 @@ export interface PeerInfo {
   onChainSameServices?: string[];
   /**
    * The seller agent's on-chain verification status (every service with a live verdict) and
-   * the points multiplier the verification policy gives it, in bps (null when the rates are
-   * unread). A multiplier below 10,000 cuts the trust score by the same factor.
+   * the points multiplier the verification policy gives it, in bps (null when no policy is
+   * configured or its rates are unread). A multiplier below 10,000 cuts the trust score by the same factor.
    */
   onChainVerificationStatus?: { sameCount: number; diffCount: number; pointsMultiplierBps: number | null };
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
@@ -159,6 +159,8 @@ export interface PeerInfo {
     fetchedAt: number;
     services: Array<{ service: string; fetchedAt: number; verdict?: 'diff' | 'same' }>;
     status?: PeerInfo['onChainVerificationStatus'];
+    /** Set when the multiplier in `status` is of an earlier read, because the one at `fetchedAt` could not read the policy's rates. */
+    multiplierFetchedAt?: number;
   }>;
   /**
    * Unix ms of the chain read behind this peer's on-chain stats, also when it confirmed that

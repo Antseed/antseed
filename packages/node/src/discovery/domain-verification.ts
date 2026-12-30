@@ -51,7 +51,8 @@ function normalizeDomain(domain: string): string {
   return domain.trim().toLowerCase();
 }
 
-function normalizeMethods(claim: DomainVerificationClaim): DomainVerificationMethod[] {
+/** The proof methods a claim accepts, in a fixed order: all of them when it names none. */
+export function domainVerificationMethods(claim: DomainVerificationClaim): DomainVerificationMethod[] {
   const methods = claim.methods && claim.methods.length > 0
     ? claim.methods
     : ALL_DOMAIN_VERIFICATION_METHODS;
@@ -149,7 +150,7 @@ export async function verifyDomainVerificationClaim(
 ): Promise<DomainVerificationResult> {
   const normalizedPeerId = normalizePeerId(peerId);
   const normalizedDomain = normalizeDomain(claim.domain);
-  const methods = normalizeMethods(claim);
+  const methods = domainVerificationMethods(claim);
   const attempts = await Promise.all(methods.map((method) => {
     if (method === "dns-txt") {
       return verifyDnsTxt(

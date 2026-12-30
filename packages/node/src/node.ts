@@ -5,7 +5,7 @@ import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
-import { MAX_CLOCK_AHEAD_MS, VERIFICATION_STATUS_STALE_MAX_MS } from './reputation/model-reputation.js';
+import { MAX_CLOCK_AHEAD_MS, VERIFICATION_STATUS_STALE_MAX_MS, isRecentRead } from './reputation/model-reputation.js';
 import { advertisedVerificationKeys, liveVerdicts, mergeVerdictReads, verdictRead, type AgentVerdicts } from './reputation/agent-verdicts.js';
 
 import type { Identity, IdentityStore } from "./p2p/identity.js";
@@ -241,11 +241,6 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   p.onChainStatsFetchedAt = fetchedAt;
 }
 
-/** Whether a read made at `fetchedAt` can be used again. A time further ahead of the clock than MAX_CLOCK_AHEAD_MS is a clock error. */
-function isRecentRead(fetchedAt: number, nowMs: number, ttlMs: number): boolean {
-  return fetchedAt <= nowMs + MAX_CLOCK_AHEAD_MS && nowMs - fetchedAt < ttlMs;
-}
-
 /**
  * A clock for the start of reads, in Unix ms. A read that starts later gets a later time, also in the same ms or after
  * the clock was set back, so that the order goes wherever the time goes: into the caches, to the buyer proxy and into
@@ -279,7 +274,7 @@ function applyVerdicts(peer: PeerInfo, services: readonly string[], known: Agent
   if (checks.length < listed.size) peer.onChainVerificationServices = checks.map((check) => check.service).sort();
   else delete peer.onChainVerificationServices;
   // One time is not enough for checks of different reads.
-  if (checks.some((check) => check.fetchedAt !== known.fetchedAt)) peer.onChainAgentVerdicts = [{ ...known, services: checks }];
+  if (known.multiplierFetchedAt !== undefined || checks.some((check) => check.fetchedAt !== known.fetchedAt)) peer.onChainAgentVerdicts = [{ ...known, services: checks }];
   else delete peer.onChainAgentVerdicts;
   if (known.status) peer.onChainVerificationStatus = { ...known.status };
   else delete peer.onChainVerificationStatus;

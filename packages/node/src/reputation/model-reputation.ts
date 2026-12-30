@@ -22,9 +22,14 @@ export const VERIFICATION_STATUS_STALE_MAX_MS = 15 * 60_000;
 /** How far ahead of this buyer's clock a time still counts: as far as discovery accepts an announcement (`maxClientServerClockSkewMs` in `peer-lookup.ts`). */
 export const MAX_CLOCK_AHEAD_MS = 5 * 60_000;
 
-/** Whether a verification read made at `fetchedAt` still counts. The clock can have stepped back a little since; a time further ahead is a clock error. */
+/** Whether a read made at `fetchedAt` is younger than `maxAgeMs`. The clock can have stepped back a little since; a time further ahead is a clock error. */
+export function isRecentRead(fetchedAt: number, nowMs: number, maxAgeMs: number): boolean {
+  return fetchedAt <= nowMs + MAX_CLOCK_AHEAD_MS && nowMs - fetchedAt < maxAgeMs;
+}
+
+/** Whether a verification read made at `fetchedAt` still counts. */
 export function isLiveVerificationRead(fetchedAt: number | null | undefined, nowMs: number): fetchedAt is number {
-  return typeof fetchedAt === 'number' && fetchedAt <= nowMs + MAX_CLOCK_AHEAD_MS && nowMs - fetchedAt < VERIFICATION_STATUS_STALE_MAX_MS;
+  return typeof fetchedAt === 'number' && isRecentRead(fetchedAt, nowMs, VERIFICATION_STATUS_STALE_MAX_MS);
 }
 
 export type VerificationDiffSource = {

@@ -20,6 +20,12 @@ export function advertisedVerificationKeys(p: PeerInfo): string[] {
   return [...keys].sort();
 }
 
+function verdictOf(service: string, diffs: ReadonlySet<string>, sames: ReadonlySet<string>): 'diff' | 'same' | undefined {
+  if (diffs.has(service)) return 'diff';
+  if (sames.has(service)) return 'same';
+  return undefined;
+}
+
 /** One verdict read of an agent that checked `services` at `fetchedAt`. */
 export function verdictRead(
   agentId: number,
@@ -34,11 +40,10 @@ export function verdictRead(
   return {
     agentId,
     fetchedAt,
-    services: [...new Set([...services, ...diffs, ...sames])].map((service) => ({
-      service,
-      fetchedAt,
-      ...(diffs.has(service) ? { verdict: 'diff' as const } : sames.has(service) ? { verdict: 'same' as const } : {}),
-    })),
+    services: [...new Set([...services, ...diffs, ...sames])].map((service) => {
+      const verdict = verdictOf(service, diffs, sames);
+      return { service, fetchedAt, ...(verdict ? { verdict } : {}) };
+    }),
     ...(status ? { status: { ...status } } : {}),
   };
 }
@@ -52,18 +57,27 @@ export function verdictReadsOf(peer: PeerInfo): AgentVerdicts[] {
     peer.onChainDiffServices ?? [], peer.onChainSameServices ?? [], peer.onChainVerificationStatus)];
 }
 
-/** What still counts of `known` at `nowMs`: each check, and the agent's status, until its own read expires. Leaves out what is dated after `latest`. */
+/** What still counts of `known` at `nowMs`: each check, the agent's status and its multiplier, until its own read expires. Leaves out what is dated after `latest`. */
 export function liveVerdicts(known: AgentVerdicts, nowMs: number, latest = Infinity): AgentVerdicts | null {
   const counts = (fetchedAt: number): boolean => fetchedAt <= latest && isLiveVerificationRead(fetchedAt, nowMs);
   const services = known.services.filter((check) => counts(check.fetchedAt));
-  if (counts(known.fetchedAt)) return { ...known, services };
+  if (counts(known.fetchedAt)) {
+    if (!known.status || known.multiplierFetchedAt === undefined || counts(known.multiplierFetchedAt)) return { ...known, services };
+    return { ...known, services, status: { ...known.status, pointsMultiplierBps: null }, multiplierFetchedAt: undefined };
+  }
   if (services.length === 0) return null;
   return { agentId: known.agentId, fetchedAt: Math.max(...services.map((check) => check.fetchedAt)), services };
 }
 
+/** When the multiplier of `read` was read, -Infinity when it has none. */
+function multiplierReadAt(read: AgentVerdicts): number {
+  return typeof read.status?.pointsMultiplierBps === 'number' ? read.multiplierFetchedAt ?? read.fetchedAt : -Infinity;
+}
+
 /**
  * Two reads of one agent id as one, whichever ended first: the later check of each service counts, and the later status.
- * A read says nothing about a service it did not check. Reads with the same time are the same read; `read` wins then.
+ * A read says nothing about a service it did not check, nor about the multiplier when it could not read the policy's
+ * rates: the last multiplier read then stays, with the time of its own read. Reads with the same time are the same read; `read` wins then.
  */
 export function mergeVerdictReads(known: AgentVerdicts | null | undefined, read: AgentVerdicts, nowMs: number): AgentVerdicts | null {
   const [a, b] = [known ? liveVerdicts(known, nowMs) : null, liveVerdicts(read, nowMs)];
@@ -73,6 +87,12 @@ export function mergeVerdictReads(known: AgentVerdicts | null | undefined, read:
   for (const check of later.services) {
     if (check.fetchedAt >= (services.get(check.service)?.fetchedAt ?? 0)) services.set(check.service, check);
   }
+  const merged: AgentVerdicts = { agentId: read.agentId, fetchedAt: later.fetchedAt, services: [...services.values()] };
   const status = later.status ?? earlier.status;
-  return { agentId: read.agentId, fetchedAt: later.fetchedAt, services: [...services.values()], ...(status ? { status } : {}) };
+  if (!status) return merged;
+  const source = multiplierReadAt(later) >= multiplierReadAt(earlier) ? later : earlier;
+  const readAt = multiplierReadAt(source);
+  merged.status = { ...status, pointsMultiplierBps: source.status?.pointsMultiplierBps ?? null };
+  if (Number.isFinite(readAt) && readAt !== later.fetchedAt) merged.multiplierFetchedAt = readAt;
+  return merged;
 }
