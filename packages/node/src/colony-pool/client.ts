@@ -322,7 +322,13 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
           && a.cachedInputTokens === clear.cachedInputTokens && a.outputTokens === clear.outputTokens;
       },
       get usage() {
-        return usageCounts(sealed.opener.usage.authenticated);
+        const { authenticated, authenticatedBeforeDetailsSubset } = sealed.opener.usage;
+        const counts = usageCounts(authenticated);
+        // A pool seller on an older release bills one usage shape higher: kept beside, only where it differs.
+        const older = usageCounts(authenticatedBeforeDetailsSubset);
+        const differs = older.inputTokens !== counts.inputTokens || older.cachedInputTokens !== counts.cachedInputTokens
+          || older.outputTokens !== counts.outputTokens;
+        return differs ? { ...counts, beforeDetailsSubset: older } : counts;
       },
     };
   }
