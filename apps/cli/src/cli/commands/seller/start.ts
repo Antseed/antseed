@@ -1251,7 +1251,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         for (const [index, provider] of registeredProviders.entries()) {
           // Preserve initial unavailability across optional agent wrappers.
           if (providers[index]?.healthCheckAvailable === false) provider.healthCheckAvailable = false
-          node.registerProvider(provider)
+          node.registerProvider(provider, { configuredCapabilities: filled[index]!.before ?? {} })
         }
         await node.start()
         nodeSpinner.succeed(chalk.green('Seeding active'))

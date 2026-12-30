@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { AntseedNode } from '../src/node.js';
 import type { PeerAnnouncer } from '../src/discovery/announcer.js';
+import { METADATA_VERSION } from '../src/discovery/peer-metadata.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { peerServiceUsesWorkerE2E, WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/buyer-core/worker-e2e';
 
@@ -20,6 +21,7 @@ const dirs: string[] = [];
 const nodes: AntseedNode[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const node of nodes.splice(0)) await node.stop();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -36,17 +38,33 @@ function provider(name: string, extra: Partial<Provider> = {}): Provider {
   } as Provider;
 }
 
-async function startSeller(providers: Provider[], announceProviderIds = false): Promise<AntseedNode> {
+async function startSeller(providers: Provider[], announceProviderIds = false, configuredCapabilities?: Provider['serviceCapabilities']): Promise<AntseedNode> {
   const dataDir = mkdtempSync(join(tmpdir(), 'antseed-provider-lifecycle-'));
   dirs.push(dataDir);
   const node = new AntseedNode({ role: 'seller', dataDir, bootstrapNodes: [], noOfficialBootstrap: true, dhtPort: 0, signalingPort: 0, announceProviderIds });
   nodes.push(node);
-  for (const p of providers) node.registerProvider(p);
+  for (const p of providers) node.registerProvider(p, { configuredCapabilities });
   await node.start();
   return node;
 }
 
 describe('seller providers', () => {
+  it('leaves out capabilities the host filled, not configured ones, when the announcement is too large', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const services = Array.from({ length: 200 }, (_, index) => `service-${index}`);
+    const forAll = <T>(value: T) => Object.fromEntries(services.map((service) => [service, value]));
+    const reasoningEfforts = Array.from({ length: 16 }, (_, index) => `label-${index}`.padEnd(60, 'x'));
+    const node = await startSeller(
+      [provider('openai', { services, serviceCapabilities: forAll({ toolUse: true, reasoningEfforts }) })],
+      true,
+      forAll({ toolUse: true }),
+    );
+    const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+    await announcer.refreshMetadata();
+    expect(announcer.getLatestMetadata()?.version).toBe(METADATA_VERSION);
+    expect(announcer.getLatestMetadata()?.providers[0]?.serviceCapabilities?.['service-7']).toEqual({ toolUse: true });
+  });
+
   it('publish valid metadata when two providers contribute the same capability', async () => {
     const shared = ['colony-pool-e2e.v2', 'colony-pool-e2e.v2.pool-a'];
     const node = await startSeller([
