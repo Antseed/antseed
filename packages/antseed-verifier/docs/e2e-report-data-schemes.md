@@ -70,6 +70,9 @@ Expected verdict:
 
 ## Chutes flow: a live Chutes chute as the provider
 
+This flow covers VM images before 1.6.0. A 1.6.0+ instance binds more than one JSON field, so it needs
+the Chutes adapter and the `chutes-workload-v1` scheme (see [CHUTES.md](../CHUTES.md)).
+
 The Chutes evidence endpoint is Bearer-authed. It returns an **array** of instances. It binds
 `report_data[0:32] = SHA-256(nonce_hex ‖ e2e_pubkey_b64)`, the frozen
 `nonce-pubkey-sha256-v1` scheme (verified from the `chutes-api` docs and code). A small local
@@ -96,8 +99,9 @@ Run the buyer as before. Expected:
 - `seller-provider-tee-genuine` PASS. The **Chutes** quote's report_data equals
   `SHA-256(nonce_hex ‖ e2e_pubkey_b64)` for this round. This proves, in a generic way, that the
   Chutes instance minted a fresh quote for the nonce and that its E2E pubkey is enclave-born.
-- `seller-provider-measured-image`: set `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` to the Chutes
-  published reference measurements to PASS. Otherwise it reports "no approved measurement set".
+- `seller-provider-measured-image`: the built-in Chutes entries count only for a quote fetched from
+  Chutes itself, by a seller that encrypts prompts to the instance. Through the shim, set `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` to the Chutes published
+  reference measurements to PASS.
 
 The seller config is byte-for-byte the standard flow except `BINDING_SCHEME` and the URL.
 This is the point: you swap providers with config only. Each provider's binding is a frozen

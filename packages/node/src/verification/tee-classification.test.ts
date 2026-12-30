@@ -76,6 +76,16 @@ describe('TEE requirement order', () => {
 });
 
 describe('typed TEE facts', () => {
+  it('reads the binding scheme as a short text, or refuses the facts', () => {
+    for (const providerBindingScheme of ['x', 'chutes-workload-v1', 'x'.repeat(64)]) {
+      expect(parseAttestedTeeFacts({ ...privateFacts, providerBindingScheme })).toEqual({ ...privateFacts, providerBindingScheme });
+    }
+    for (const providerBindingScheme of ['', 'x'.repeat(65), 7, null, true, ['chutes-workload-v1'], {}]) {
+      expect(parseAttestedTeeFacts({ ...privateFacts, providerBindingScheme }), JSON.stringify(providerBindingScheme)).toBeUndefined();
+    }
+    expect(parseAttestedTeeFacts(privateFacts)).not.toHaveProperty('providerBindingScheme');
+  });
+
   it('accepts well-formed facts only, and copies only the known fields', () => {
     expect(parseAttestedTeeFacts({ ...privateFacts, extra: 'x' })).toEqual(privateFacts);
     expect(parseAttestedTeeFacts({ ...nodeFacts, malformedPolicy: true })).toEqual({ ...nodeFacts, malformedPolicy: true });
@@ -166,7 +176,8 @@ describe('sealed', () => {
       expect(classify(evidence(upstream(`https://${host}`))).tier).toBe('sealed');
     }
     for (const url of [
-      'https://my-vps.example', 'https://openrouter.ai', 'https://api.together.xyz', 'https://together.xyz', 'https://api.venice.ai',
+      'https://my-vps.example', 'https://relay.example.com', 'https://api.together.xyz', 'https://together.xyz',
+      'https://venice.ai', 'https://api.venice.ai.evil.example', 'https://eu.openrouter.ai', 'https://openrouter.ai.evil.example', 'http://openrouter.ai',
       'https://api.typesafe.ai', 'https://dashscope-intl.aliyuncs.com', 'http://api.openai.com', 'https://api.openai.com:8443',
       'https://api.openai.com.', 'https://user@api.openai.com', 'https://api.openai.com@evil.example', 'https://eu.api.openai.com',
       'https://api.openai.com.evil.example', 'https://xn--api-openai-x.com', 'https://api.open\u0430i.com', 'https://127.0.0.1', 'https://[::1]',
@@ -178,15 +189,36 @@ describe('sealed', () => {
       expect(result.disclosures, url).toContain('unapproved_upstream');
       expect(formatTeeBadge(result)).toMatchObject({ label: null, icon: null, reason: expect.any(String) });
     }
-    expect(classify(evidence(upstream('https://openrouter.ai')))).toMatchObject({ upstreamHosts: ['openrouter.ai'], destinations: [{ destinationClass: 'intermediary' }] });
-    expect(classify(evidence(config({ a: { plugin: 'venice-video' } }))).tier).toBe('none');
+    for (const host of ['api.together.xyz', 'api.typesafe.ai']) {
+      expect(classify(evidence(upstream(`https://${host}`)))).toMatchObject({ upstreamHosts: [host], destinations: [{ destinationClass: 'intermediary', approved: false }] });
+    }
+    expect(classify(evidence(config({ a: { plugin: 'typesafe' } }))).tier).toBe('none');
+    expect(classify(evidence(config({ a: { plugin: 'alibaba-video' } }))).tier).toBe('none');
+  });
+  it('approves Venice.ai and OpenRouter without calling them the model\'s lab', () => {
+    const venice = upstream('https://api.venice.ai/api');
+    for (const [sellerConfig, host, label] of [
+      [venice, 'api.venice.ai', 'Venice.ai'],
+      [{ ...venice, bodyInject: '{"venice_parameters":{"include_venice_system_prompt":false}}' }, 'api.venice.ai', 'Venice.ai'],
+      [config({ a: { plugin: 'venice-video' } }), 'api.venice.ai', 'Venice.ai'],
+      [upstream('https://openrouter.ai/api'), 'openrouter.ai', 'OpenRouter'],
+    ] as const) {
+      const result = classify(evidence(sellerConfig));
+      expect(result).toMatchObject({
+        tier: 'sealed', verified: true, upstreamHosts: [host], disclosures: ['upstream_receives_plaintext'],
+        destinations: [{ label, destinationClass: 'intermediary', approved: true }],
+      });
+      expect(formatTeeBadge(result)).toMatchObject({ label: 'Sealed (TEE)', subtitle: `Direct to ${host} · ${label} terms apply` });
+    }
+    // Never by a plugin a TEE seller may not run.
+    expect(classify(evidence(upstream('https://openrouter.ai', 'claude-oauth'))).tier).toBe('none');
   });
   it('needs every fallback approved, and says when there are several upstreams', () => {
     const withFallback = (baseUrl: string) => config({ a: { plugin: 'openai', services: { m: {} }, fallbackUpstreams: [{ baseUrl }] } });
     const labs = classify(evidence(withFallback('https://api.x.ai')));
     expect(labs).toMatchObject({ tier: 'sealed', disclosures: ['upstream_receives_plaintext', 'multiple_upstreams'] });
     expect(formatTeeBadge(labs).subtitle).toBe('Routes to api.openai.com, api.x.ai · Lab terms apply');
-    expect(classify(evidence(withFallback('https://openrouter.ai'))).tier).toBe('none');
+    expect(classify(evidence(withFallback('https://relay.example.com'))).tier).toBe('none');
   });
   it('accepts managed clouds only when the buyer opts in', () => {
     const policy = { ...DEFAULT_TEE_UPSTREAM_POLICY, allowManagedCloud: true };
@@ -263,6 +295,7 @@ describe('fail-closed evidence', () => {
       '{"store":false,"\\u0073tore":true}', '{"metadata":{"id":"x"}}', '{"user":"x"}', '{"a":{"user":"x"}}', '{"__proto__":{}}',
       '{"a":{"constructor":{}}}', '{"prototype":1}', '{"tools":[]}', '{"mcp_servers":[]}',
       '{"previous_response_id":"r"}', '{"conversation":"c"}', '{"background":true}', '{"prompt_cache_key":"k"}', '{"safety_identifier":"s"}',
+      '{"plugins":[{"id":"web"}]}', '{"venice_parameters":{"enable_web_search":"on"}}', '{"venice_parameters":{"enable_web_search":"auto"}}', '{"venice_parameters":{"enable_web_scraping":true}}',
       '{"web_search_options":{}}', '{"search_parameters":{"mode":"on"}}', '{"a":[{"conversation":"c"}]}', '[]', 'null', 'nonsense',
     ]) {
       expect(inspectAttestedBodyInject({ bodyInject }).ok, bodyInject).toBe(false);
@@ -270,7 +303,9 @@ describe('fail-closed evidence', () => {
       expect(classify(confidential({}, { ...upstream(PROVIDER), bodyInject })).tier, bodyInject).toBe('none');
     }
     expect(classify(evidence({ ...lab, bodyInjectOmitted: true }))).toMatchObject({ tier: 'none', disclosures: ['upstream_storage_enabled'] });
-    expect(classify(evidence({ ...lab, bodyInject: '{"store":false,"reasoning":{"effort":"high"}}' })).tier).toBe('sealed');
+    for (const bodyInject of ['{"store":false,"reasoning":{"effort":"high"}}', '{"venice_parameters":{"enable_web_search":"off","enable_web_scraping":false}}']) {
+      expect(classify(evidence({ ...lab, bodyInject })).tier, bodyInject).toBe('sealed');
+    }
   });
 });
 
@@ -307,6 +342,55 @@ describe('private', () => {
     expect(classify(confidential({ teeFacts: { ...privateFacts, providerFreshnessBound: false } })).disclosures).toContain('provider_freshness_unverified');
     expect(classify(confidential({ teeFacts: { ...privateFacts, providerMeasured: false } })).disclosures).toContain('provider_image_unmeasured');
   });
+  it('is private behind Chutes only with prompts encrypted to its attested VMs and GPUs', () => {
+    for (const origin of ['https://api.chutes.ai', 'https://llm.chutes.ai']) {
+      const claims = privateClaims.map((claim) => (claim.claim === TEE_UPSTREAMS_CLAIM ? { ...claim, detail: origin } : claim));
+      const facts: AttestedTeeFacts = { ...privateFacts, providerOrigin: origin };
+      const chutes = (plugin: string, extra: Partial<TeeEvidence> = {}) => classify(confidential({ claims, teeFacts: facts, ...extra }, upstream(origin, plugin)));
+      expect(chutes('chutes-e2ee')).toMatchObject({ tier: 'private', destinations: [{ plugin: 'chutes-e2ee', destinationClass: 'tee_provider', approved: true }] });
+      expect(chutes('@antseed/provider-chutes-e2ee').tier).toBe('private');
+      // Any other client hands Chutes' API the prompt in plain text, whatever the buyer's own policy measured.
+      expect(chutes('openai')).toMatchObject({ tier: 'none', disclosures: ['unapproved_upstream'], reason: expect.stringContaining(new URL(origin).host) });
+      const both = config({ a: { plugin: 'chutes-e2ee', baseUrl: origin, services: { m: {} } }, b: { plugin: 'openai', baseUrl: origin, services: { m: {} } } });
+      expect(classify(confidential({ claims, teeFacts: facts }, both), { serviceId: 'm' }).tier).toBe('none');
+      const noGpuClaim = claims.filter((claim) => claim.claim !== TEE_PROVIDER_GPU_CC_CLAIM);
+      expect(chutes('chutes-e2ee', { claims: noGpuClaim, teeFacts: { ...facts, providerGpuCcStatus: 'absent' } }).tier).toBe('none');
+      expect(chutes('chutes-e2ee', { claims: noGpuClaim }).tier).toBe('none');
+      expect(chutes('chutes-e2ee', { teeFacts: { ...facts, providerGpuCcStatus: 'failed' } }).tier).toBe('none');
+      expect(chutes('chutes-e2ee', { teeFacts: { ...facts, providerMeasured: false } }).tier).toBe('none');
+    }
+  });
+
+  it('knows Chutes by its hosts and by its quotes, wherever the seller reached it', () => {
+    const chutes = (origin: string, plugin: string, facts: Partial<AttestedTeeFacts> = {}, claims?: TeeClaim[]) => {
+      const all = claims ?? privateClaims;
+      return classify(confidential({
+        claims: all.map((claim) => (claim.claim === TEE_UPSTREAMS_CLAIM ? { ...claim, detail: origin } : claim)),
+        teeFacts: { ...privateFacts, providerOrigin: origin, ...facts },
+      }, upstream(origin, plugin))).tier;
+    };
+    const noGpu = privateClaims.filter(({ claim }) => claim !== TEE_PROVIDER_GPU_CC_CLAIM);
+    for (const origin of ['https://example-chute.chutes.ai', 'https://chutes.ai', 'https://a.b.chutes.ai', 'https://example-chute.chutes.ai:8443', 'https://example-chute.chutes.ai.']) {
+      expect(chutes(origin, 'openai'), origin).toBe('none');
+      expect(chutes(origin, 'chutes-e2ee'), origin).toBe('private');
+      expect(chutes(origin, 'chutes-e2ee', { providerGpuCcStatus: 'absent' }, noGpu), origin).toBe('none');
+    }
+    // A seller's own proxy in front of Chutes reads the prompt just the same, and the quote gives it away.
+    for (const providerBindingScheme of ['chutes-workload-v1', 'nonce-pubkey-sha256-v1']) {
+      expect(chutes(PROVIDER, 'openai', { providerBindingScheme })).toBe('none');
+      expect(chutes(PROVIDER, 'chutes-e2ee', { providerBindingScheme })).toBe('private');
+      expect(chutes(PROVIDER, 'chutes-e2ee', { providerBindingScheme, providerGpuCcStatus: 'absent' }, noGpu)).toBe('none');
+    }
+    // Others are not held to it, nor hosts that only look like Chutes'.
+    expect(chutes(PROVIDER, 'openai', { providerBindingScheme: 'aci-keyset-v1' })).toBe('private');
+    for (const origin of ['https://notchutes.ai', 'https://chutes.ai.example.com']) expect(chutes(origin, 'openai'), origin).toBe('private');
+  });
+
+  it('never seals Chutes', () => {
+    // Its default address is on no approved list.
+    expect(classify(evidence(config({ c: { plugin: 'chutes-e2ee' } })))).toMatchObject({ tier: 'none', upstreamHosts: ['api.chutes.ai'], disclosures: ['unapproved_upstream'] });
+  });
+
   it('never calls a lab private on the claims alone', () => {
     const claims = [...privateClaims.filter((item) => item.claim !== TEE_UPSTREAMS_CLAIM), ...upstreamsClaim(lab)];
     expect(classify(evidence(lab, { claims })).tier).toBe('sealed');
@@ -334,12 +418,22 @@ describe('sealed badge wording', () => {
     const own = badge('https://api.lab.example', custom);
     expect(own.subtitle).toBe('Direct to api.lab.example · Custom upstream policy');
     expect(own.bullets[2]).toMatchObject({ title: 'Custom upstream policy', detail: expect.stringMatching(/^api\.lab\.example receives plaintext.*this buyer approved/) });
-    for (const item of [bedrock, own]) expect(JSON.stringify(item)).not.toContain('Lab terms');
+    const venice = badge('https://api.venice.ai');
+    expect(venice.bullets[2]).toEqual({
+      title: 'Venice.ai terms apply',
+      detail: 'Venice.ai receives plaintext under the seller’s API account and may pass it on to the model’s provider; upstream logging and retention may apply',
+    });
+    const openrouter = badge('https://openrouter.ai');
+    expect(openrouter).toMatchObject({ subtitle: 'Direct to openrouter.ai · OpenRouter terms apply', bullets: { 2: { title: 'OpenRouter terms apply', detail: expect.stringMatching(/^OpenRouter receives plaintext/) } } });
+    for (const item of [bedrock, own, venice, openrouter]) expect(JSON.stringify(item)).not.toContain('Lab terms');
   });
   it('names each kind when a seller has several', () => {
     const mixed = badge('https://api.openai.com', custom, 'https://global-aiplatform.googleapis.com');
     expect(mixed.subtitle).toBe('Routes to api.openai.com, global-aiplatform.googleapis.com · Lab terms apply · Managed cloud terms apply');
     expect(mixed.bullets.slice(2).map((bullet) => bullet.detail)).toEqual([expect.stringMatching(/^OpenAI /), expect.stringMatching(/^Google Vertex AI /)]);
+  });
+  it('names a lab and a platform apart', () => {
+    expect(badge('https://openrouter.ai', custom, 'https://api.openai.com').subtitle).toBe('Routes to openrouter.ai, api.openai.com · Lab terms apply · OpenRouter terms apply');
   });
   it('claims no lab when the upstream is unknown', () => {
     expect(JSON.stringify(formatTeeBadge({ tier: 'sealed', upstreamHosts: [] }))).not.toContain('Lab');

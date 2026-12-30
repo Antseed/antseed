@@ -21,12 +21,18 @@ import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_SELLER
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
 import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH } from './index.js'
-import { TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
+import { TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfig, withSellerConfigContent } from './dstack-build.fixture.js'
+import { CHUTES_1_5_0, GPU_EVIDENCE, chutesInstance, verifyChutesQuote } from './chutes-evidence.fixture.js'
+import { capabilityIds, registerCapability } from './capability.js'
+import { gpuNvidiaCapability, makeGpuNvidiaCap, type GpuVerifyFn } from './caps/gpu-nvidia.js'
 import {
   MAX_ATTESTED_BODY_INJECT_LENGTH as NODE_MAX_ATTESTED_BODY_INJECT_LENGTH,
   MAX_ATTESTED_CONFIG_JSON_LENGTH as NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH,
+  classifyTeeEvidence,
   parseAttestedSellerConfig,
   parseAttestedTeeFacts,
+  type AttestedSellerConfig,
+  type AttestedTeeFacts,
 } from '../../node/src/verification/tee-status.js'
 
 // A seller key pair. seller-bound signatures must recover to this peer id.
@@ -136,6 +142,10 @@ it('both halves report the package version', async () => {
   expect([verifierPlugin.version, prover.version]).toEqual([version, version])
 })
 
+it('verifies measured-image last, since it reads what the other caps verified', () => {
+  expect(capabilityIds().at(-1)).toBe('seller-provider-measured-image')
+})
+
 describe('runVerify — request shape', () => {
   it('POSTs the reserved path with a 32-byte nonce and the full cap menu', async () => {
     const { ctx, seen } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
@@ -167,9 +177,9 @@ describe('runVerify — happy path (one claim per capability)', () => {
     expect(findClaim(r, BOUND)?.ok).toBe(true)
     // provider tee is present and genuine, but informational. It is not in the required set.
     expect(findClaim(r, PROVIDER)?.ok).toBe(true)
-    // measured-image derives from the provider quote but never passes without a policy.
+    // measured-image derives from the provider quote; the built-in list doesn't know this image.
     expect(findClaim(r, MEASURED)?.ok).toBe(false)
-    expect(findClaim(r, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(r, MEASURED)?.detail).toMatch(/matches no approved measurement/)
   })
 
   it('fails the provider tee when the attested provider is not where the seller sends prompts', async () => {
@@ -255,11 +265,22 @@ describe('runVerify — measured-image policy from env', () => {
     }
   })
 
-  it('still reports measured-image ok:false with no policy configured', async () => {
+  it('names the approved image when the policy does', async () => {
+    const { ctx } = makeCtx(async (nonce) => ok200(await fullBundleEvidence(nonce)))
+    process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY'] = JSON.stringify({ approvedMeasurements: [{ name: 'Example image', mrtd: MRTD }] })
+    try {
+      const r = await runVerify(ctx, okVerify)
+      expect(findClaim(r, MEASURED)).toMatchObject({ ok: true, detail: expect.stringMatching(/approved image "Example image" \(MRTD 0707070707070707…\)/) })
+    } finally {
+      delete process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY']
+    }
+  })
+
+  it('fails an unknown image under the built-in list', async () => {
     const { ctx } = makeCtx(async (nonce) => ok200(await fullBundleEvidence(nonce)))
     const r = await runVerify(ctx, okVerify)
     expect(findClaim(r, MEASURED)?.ok).toBe(false)
-    expect(findClaim(r, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(r, MEASURED)?.detail).toMatch(/matches no approved measurement/)
   })
 })
 
@@ -294,7 +315,7 @@ describe('runVerify — typed TEE facts', () => {
     expect(findClaim(result, MEASURED)?.ok).toBe(true)
     expect(facts).toStrictEqual({
       schemaVersion: 1, nodeVerified: true, providerTeeVerified: true, providerFreshnessBound: true,
-      providerMeasured: true, providerGpuCcStatus: 'absent', providerOrigin: 'https://upstream.example',
+      providerMeasured: true, providerBindingScheme: 'nonce-pubkey-sha256-v1', providerGpuCcStatus: 'absent', providerOrigin: 'https://upstream.example',
     })
     expect(parseAttestedTeeFacts(facts)).toStrictEqual(facts)
   })
@@ -319,7 +340,7 @@ describe('runVerify — typed TEE facts', () => {
     }
   })
 
-  it('is fresh but not measured without a measured-image policy', async () => {
+  it('is fresh but not measured when the built-in list does not know the image', async () => {
     expect((await round()).facts).toMatchObject({ providerFreshnessBound: true, providerMeasured: false })
   })
 
@@ -346,6 +367,8 @@ describe('runVerify — typed TEE facts', () => {
     ['a measurement that is not hex', `{"approvedMeasurements":[{"mrtd":"${'zz'.repeat(48)}"}]}`],
     ['a measurement that is too short', `{"approvedMeasurements":[{"mrtd":"${'07'.repeat(47)}"}]}`],
     ['a measurement that is too long', `{"approvedMeasurements":[{"mrtd":"${HASH}\\n"}]}`],
+    ['a name that is not text', `{"approvedMeasurements":[{"name":7,"mrtd":"${HASH}"}]}`],
+    ['a name and no measurement', '{"approvedMeasurements":[{"name":"Example image"}]}'],
     ['a misspelled register', `{"approvedMeasurements":[{"mrtd":"${HASH}","rtmr":"${HASH}"}]}`],
     ['one bad entry after a good one', `{"approvedMeasurements":[{"mrtd":"${HASH}"},{"mrtd":"${HASH}","rtmr1":"0x07"}]}`],
   ])('fails closed on a configured policy with %s', async (_label, policy) => {
@@ -360,11 +383,136 @@ describe('runVerify — typed TEE facts', () => {
     expect(nodeOnly.metadata?.['teeFacts']).toMatchObject({ malformedPolicy: true })
   })
 
-  it('treats a blank policy as none', async () => {
+  it('uses the built-in list for a blank policy', async () => {
     process.env[POLICY] = '  '
     const { result, facts } = await round()
-    expect(findClaim(result, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(result, MEASURED)?.detail).toMatch(/matches no approved measurement/)
     expect(facts).not.toHaveProperty('malformedPolicy')
+  })
+})
+
+describe('runVerify — a seller that forwards to Chutes', () => {
+  const GPU = claimId('seller-provider-gpu-cc')
+  const gpuOk: GpuVerifyFn = async () => ({ ok: true, detail: 'NRAS-verified' })
+  afterEach(() => { registerCapability(gpuNvidiaCapability) })
+
+  interface Options { version?: string; plugin?: string; scheme?: string; gpu?: unknown; verifyGpu?: GpuVerifyFn; ingredients?: object; origin?: string }
+  /** A round of an attested seller on `plugin`, with a Chutes instance's evidence, and the tier a buyer gives it. */
+  async function round({ version = '1.6.2', plugin = 'chutes-e2ee', scheme, gpu = GPU_EVIDENCE, verifyGpu = gpuOk, ingredients = {}, origin = 'https://api.chutes.ai' }: Options = {}) {
+    registerCapability(makeGpuNvidiaCap(verifyGpu))
+    const app = appCompose(withSellerConfig(referenceCompose(), { seller: { providers: { c: { plugin, baseUrl: origin, apiKeyEnv: 'OPENAI_API_KEY', services: { m: {} } } } } }))
+    const boot = bootEvents(app)
+    const { ctx } = makeCtx(async (nonce) => {
+      const instance = chutesInstance(version, nonce)
+      const { raw, workload } = instance
+      const bound = version >= '1.6.0'
+      const binding = {
+        scheme: scheme ?? (bound ? 'chutes-workload-v1' : 'nonce-pubkey-sha256-v1'),
+        ingredients: {
+          e2ePubkey: instance.e2ePubkey,
+          ...(bound ? {
+            chuteId: workload.chute_id, configId: workload.config_id, imageDigest: workload.image_digest,
+            gpuEvidenceRaw: raw.gpu_evidence_raw as string, nvswitchEvidenceRaw: raw.nvswitch_evidence_raw as string,
+            responderCertDerB64: raw.certificate as string, responderSigB64: raw.signature as string, responderAttestedBodyB64: raw.attested_body as string,
+          } : {}),
+          ...ingredients,
+        },
+      }
+      const bundle = {
+        'seller-node-tee-genuine': encodeTeeTdxEvidence(boundNodeQuote(nonce), undefined, undefined, { eventLog: boot.eventLog, appCompose: app }),
+        'seller-provider-tee-genuine': encodeTeeTdxEvidence(instance.quote, undefined, binding, { origin }),
+        ...(gpu ? { 'seller-provider-gpu-cc': new TextEncoder().encode(JSON.stringify(gpu)) } : {}),
+      }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    // A node quote is its 64-byte report_data; a Chutes one also names its VM image.
+    const result = await runVerify(ctx, async (quote, ...rest) => (quote.length > 64
+      ? verifyChutesQuote(quote, ...rest)
+      : { status: 'UpToDate', td: td({ rtMr3: boot.rtmr3, reportData: new Uint8Array(quote) }) }))
+    const { teeFacts, sellerConfig } = result.metadata as { teeFacts: AttestedTeeFacts; sellerConfig: AttestedSellerConfig }
+    const { tier } = classifyTeeEvidence({
+      peerId: PEER, verifierId: VERIFIER_ID, fingerprint: 'f', checkedAt: 0, expiresAt: 2, sellerNodeVerified: result.ok, claims: result.claims, sellerConfig, teeFacts,
+    }, { now: 1, serviceId: 'm' })
+    return { result, teeFacts, tier }
+  }
+
+  it('is private with prompts encrypted to an attested 1.6.2 instance', async () => {
+    const { result, teeFacts, tier } = await round()
+    expect(result.claims.filter((claim) => !claim.ok)).toEqual([])
+    expect(findClaim(result, MEASURED)?.detail).toContain('Chutes TDX VM 1.6.2')
+    expect(teeFacts).toEqual({
+      schemaVersion: 1, nodeVerified: true, providerTeeVerified: true, providerFreshnessBound: true, providerMeasured: true,
+      providerBindingScheme: 'chutes-workload-v1', providerGpuCcStatus: 'passed', providerOrigin: 'https://api.chutes.ai',
+    })
+    expect(tier).toBe('private')
+  })
+
+  it('is nothing on a 1.5.0 instance under the built-in list, however genuine', async () => {
+    const { result, teeFacts, tier } = await round({ version: '1.5.0' })
+    expect(findClaim(result, PROVIDER)?.ok).toBe(true)
+    expect(findClaim(result, GPU)?.ok).toBe(true)
+    expect(findClaim(result, MEASURED)).toMatchObject({ ok: false, detail: expect.stringMatching(/matches no approved measurement/) })
+    expect(teeFacts).toMatchObject({ providerBindingScheme: 'nonce-pubkey-sha256-v1', providerMeasured: false })
+    expect(tier).toBe('none')
+  })
+
+  it('is private with the GPU evidence only inside the signed body', async () => {
+    const { result, tier } = await round({ ingredients: { gpuEvidenceRaw: undefined, nvswitchEvidenceRaw: undefined } })
+    expect(result.claims.filter((claim) => !claim.ok)).toEqual([])
+    expect(tier).toBe('private')
+  })
+
+  it('keeps its own terms under a buyer policy that asks for none of them', async () => {
+    process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY'] = JSON.stringify({ approvedMeasurements: [{ name: 'Mine', mrtd: CHUTES_1_5_0.mrtd }] })
+    try {
+      for (const version of ['1.5.0', '1.6.2']) {
+        expect((await round({ version })).tier, version).toBe('private')
+        // At Chutes' API, at a chute's own address and behind a seller's own proxy, plain prompts are read on the way.
+        for (const origin of ['https://api.chutes.ai', 'https://example-chute.chutes.ai', 'https://proxy.example.com']) {
+          const { teeFacts, tier } = await round({ version, plugin: 'openai', origin })
+          expect([teeFacts.providerMeasured, tier], `${version} ${origin}`).toEqual([true, 'none'])
+        }
+        const noGpu = await round({ version, gpu: null })
+        expect([noGpu.teeFacts.providerMeasured, noGpu.tier], version).toEqual([true, 'none'])
+      }
+    } finally {
+      delete process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY']
+    }
+  })
+
+  it('is nothing with a plugin that sends Chutes the prompt in plain text', async () => {
+    const { result, teeFacts, tier } = await round({ plugin: 'openai' })
+    expect(findClaim(result, PROVIDER)?.ok).toBe(true)
+    expect(findClaim(result, MEASURED)).toMatchObject({ ok: false, detail: expect.stringMatching(/plugin openai/) })
+    expect(teeFacts.providerMeasured).toBe(false)
+    expect(tier).toBe('none')
+  })
+
+  it('is nothing for a 1.6.2 instance declared under the older scheme', async () => {
+    const { result, tier } = await round({ scheme: 'nonce-pubkey-sha256-v1' })
+    expect(findClaim(result, PROVIDER)).toMatchObject({ ok: false, detail: expect.stringMatching(/does not match scheme/) })
+    expect(findClaim(result, MEASURED)).toMatchObject({ ok: false, detail: expect.stringMatching(/not bound by report_data scheme "nonce-pubkey-sha256-v1"/) })
+    expect(tier).toBe('none')
+  })
+
+  it('is nothing with other GPUs than the quote commits to, without GPU evidence, or when NVIDIA does not vouch for them', async () => {
+    const swapped = await round({ gpu: { ...GPU_EVIDENCE, evidence_list: GPU_EVIDENCE.evidence_list.slice(1) } })
+    expect(findClaim(swapped.result, GPU)).toMatchObject({ ok: false, detail: expect.stringMatching(/does not match the signed GPU evidence/) })
+    const refused = await round({ verifyGpu: async () => ({ ok: false, detail: 'not genuine' }) })
+    const missing = await round({ gpu: null })
+    expect(missing.teeFacts.providerGpuCcStatus).toBe('absent')
+    for (const { result, teeFacts, tier } of [swapped, refused, missing]) {
+      expect(findClaim(result, MEASURED)?.ok).toBe(false)
+      expect([teeFacts.providerMeasured, tier]).toEqual([false, 'none'])
+    }
+  })
+
+  it('is nothing when the attestation service\'s signature does not verify', async () => {
+    const { result, tier } = await round({ ingredients: { responderSigB64: 'AAAA' } })
+    expect(findClaim(result, PROVIDER)).toMatchObject({ ok: false, detail: expect.stringMatching(/signature does not verify/) })
+    // The image's registers match, but nothing shows this round came from it.
+    expect(findClaim(result, MEASURED)).toMatchObject({ ok: false, detail: expect.stringMatching(/provider TEE check.* did not pass/) })
+    expect(tier).toBe('none')
   })
 })
 

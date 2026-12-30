@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, vi, afterEach } from 'vitest'
 import { randomBytes } from 'node:crypto'
-import { SignJWT, generateKeyPair, type JWTVerifyGetKey } from 'jose'
+import { SignJWT, exportJWK, generateKeyPair, type JWTVerifyGetKey } from 'jose'
 import {
   makeGpuNvidiaCap,
   makeNrasGpuVerify,
@@ -11,8 +11,11 @@ import {
 } from './gpu-nvidia.js'
 import type { NrasRequest, NvidiaGpuEvidence } from '../nras.js'
 import { claimId } from '../shared.js'
+import type { ClaimResult } from '../antseed-node-types.js'
+import type { VerifyRound } from '../capability.js'
 import { encodeTeeTdxEvidence, PROVIDER_TEE_CAP_ID } from './tee-tdx.js'
 import { noncePubkeySha256V1 } from '../report-data.js'
+import { GPUS, GPU_EVIDENCE, chutesInstance } from '../chutes-evidence.fixture.js'
 
 const CLAIM = claimId('seller-provider-gpu-cc')
 const NONCE = randomBytes(32)
@@ -88,6 +91,79 @@ describe('NRAS nonce derives from the provider quote binding', () => {
   })
 })
 
+describe('GPU evidence a chutes-workload-v1 quote commits to', () => {
+  const instance = chutesInstance('1.6.2', NONCE)
+  /** One round: the GPU evidence submitted, beside a provider quote that commits to `gpuEvidenceRaw`. */
+  async function round(evidence: unknown, { scheme = 'chutes-workload-v1', ...over }: { scheme?: string; gpuEvidenceRaw?: unknown; responderAttestedBodyB64?: string } = {}) {
+    const stub = vi.fn<GpuVerifyFn>(async () => ({ ok: true, detail: 'NRAS-verified' }))
+    const ingredients = { e2ePubkey: instance.e2ePubkey, gpuEvidenceRaw: JSON.stringify(GPUS), ...over } as { e2ePubkey: string; gpuEvidenceRaw: string }
+    const input = {
+      nonce: NONCE, peerId: 'a'.repeat(40), round: {} as VerifyRound,
+      evidence: new TextEncoder().encode(typeof evidence === 'string' ? evidence : JSON.stringify(evidence)),
+      evidenceBundle: { [PROVIDER_TEE_CAP_ID]: encodeTeeTdxEvidence(instance.quote, undefined, { scheme, ingredients }) },
+    }
+    const claim = await makeGpuNvidiaCap(stub).verify(input) as ClaimResult
+    return { claim, stub, status: input.round.providerFacts?.gpuCcStatus }
+  }
+
+  it('passes the same evidence on, under the key binding', async () => {
+    const { claim, stub, status } = await round(GPU_EVIDENCE)
+    expect(claim.ok).toBe(true)
+    expect(status).toBe('passed')
+    expect(Buffer.from(stub.mock.calls[0]![1]).equals(instance.n)).toBe(true)
+  })
+
+  it.each([
+    ['other evidence', { ...GPU_EVIDENCE, evidence_list: [{ ...GPU_EVIDENCE.evidence_list[0], evidence: 'b3RoZXI=' }, GPU_EVIDENCE.evidence_list[1]] }],
+    ['another certificate', { ...GPU_EVIDENCE, evidence_list: [{ ...GPU_EVIDENCE.evidence_list[0], certificate: 'b3RoZXI=' }, GPU_EVIDENCE.evidence_list[1]] }],
+    ['another architecture', { ...GPU_EVIDENCE, arch: 'BLACKWELL' }],
+    ['another order', { ...GPU_EVIDENCE, evidence_list: [...GPU_EVIDENCE.evidence_list].reverse() }],
+    ['fewer GPUs', { ...GPU_EVIDENCE, evidence_list: GPU_EVIDENCE.evidence_list.slice(1) }],
+    ['more GPUs', { ...GPU_EVIDENCE, evidence_list: [...GPU_EVIDENCE.evidence_list, GPU_EVIDENCE.evidence_list[0]] }],
+  ])('fails %s than the quote commits to, without asking NVIDIA', async (_name, evidence) => {
+    const { claim, stub, status } = await round(evidence)
+    expect(claim).toMatchObject({ ok: false, detail: 'GPU evidence does not match the signed GPU evidence committed in the provider TDX quote' })
+    expect(status).toBe('failed')
+    expect(stub).not.toHaveBeenCalled()
+  })
+
+  it('compares with the evidence in the signed body when it is not sent beside it', async () => {
+    const slim = { gpuEvidenceRaw: undefined, responderAttestedBodyB64: instance.raw.attested_body as string }
+    expect(await round(GPU_EVIDENCE, slim)).toMatchObject({ claim: { ok: true }, status: 'passed' })
+    const { claim, stub, status } = await round({ ...GPU_EVIDENCE, evidence_list: GPU_EVIDENCE.evidence_list.slice(1) }, slim)
+    expect(claim).toMatchObject({ ok: false, detail: expect.stringMatching(/does not match the signed GPU evidence/) })
+    expect([status, stub.mock.calls.length]).toEqual(['failed', 0])
+    expect((await round(GPU_EVIDENCE, { ...slim, responderAttestedBodyB64: 'AAAA' })).claim.ok).toBe(false)
+  })
+
+  it('fails, without asking NVIDIA, beside provider evidence that cannot be read', async () => {
+    const stub = vi.fn<GpuVerifyFn>(async () => ({ ok: true, detail: 'NRAS-verified' }))
+    const input = {
+      nonce: NONCE, peerId: 'a'.repeat(40), round: {} as VerifyRound, evidence: new TextEncoder().encode(JSON.stringify(GPU_EVIDENCE)),
+      evidenceBundle: { [PROVIDER_TEE_CAP_ID]: new TextEncoder().encode('nonsense') },
+    }
+    expect(await makeGpuNvidiaCap(stub).verify(input)).toMatchObject({ ok: false, detail: expect.stringMatching(/provider TDX evidence cannot be read/) })
+    expect(input.round.providerFacts?.gpuCcStatus).toBe('failed')
+    expect(stub).not.toHaveBeenCalled()
+  })
+
+  it('fails evidence that cannot be compared', async () => {
+    const twice = JSON.stringify(GPU_EVIDENCE).replace('{', '{"arch":"BLACKWELL",')
+    for (const evidence of ['nonsense', '{}', 'null', twice]) {
+      const { claim, stub, status } = await round(evidence)
+      expect([claim.ok, status, stub.mock.calls.length]).toEqual([false, 'failed', 0])
+    }
+    for (const raw of [undefined, null, 7, '', 'null', '[]', 'nonsense', '[{"arch":"HOPPER","arch":"HOPPER"}]']) {
+      const { claim, stub, status } = await round(GPU_EVIDENCE, { gpuEvidenceRaw: raw })
+      expect([claim.ok, status, stub.mock.calls.length], String(raw)).toEqual([false, 'failed', 0])
+    }
+  })
+
+  it('compares nothing under a scheme that commits to no GPU evidence', async () => {
+    expect((await round({ arch: 'HOPPER', evidence_list: [] }, { scheme: 'nonce-pubkey-sha256-v1', gpuEvidenceRaw: undefined })).claim.ok).toBe(true)
+  })
+})
+
 describe('gpu mode dispatch', () => {
   it('localGpuVerify returns a clear not-implemented error (offline path reserved)', async () => {
     const r = await localGpuVerify(EVIDENCE, NONCE)
@@ -146,7 +222,7 @@ describe('makeNrasGpuVerify (injected submit + getKey)', () => {
   let getKey: JWTVerifyGetKey
 
   beforeAll(async () => {
-    ;({ privateKey: priv, publicKey: pub } = await generateKeyPair('ES256'))
+    ;({ privateKey: priv, publicKey: pub } = await generateKeyPair('ES256', { extractable: true }))
     getKey = (async () => pub) as unknown as JWTVerifyGetKey
   })
 
@@ -178,6 +254,56 @@ describe('makeNrasGpuVerify (injected submit + getKey)', () => {
     expect(r.ok).toBe(false)
     expect(r.transient).toBe(true)
     expect(r.detail).toMatch(/NRAS request failed/)
+  })
+
+  const GPU = new TextEncoder().encode(JSON.stringify({ arch: 'HOPPER', evidence_list: [{ evidence: 'e', certificate: 'c' }] }))
+  /** NRAS's answer for a request, signed by `priv` under `kid`. */
+  const answer = (kid: string) => async (_url: string, body: NrasRequest) => {
+    const sign = (claims: object) => new SignJWT({ ...claims, eat_nonce: body.nonce }).setProtectedHeader({ alg: 'ES256', kid }).sign(priv)
+    return [await sign({ 'x-nvidia-overall-att-result': true }), { 'GPU-0': await sign({ measres: 'success' }) }]
+  }
+
+  it('fetches NVIDIA\'s keys once for all rounds', async () => {
+    const jwks = { keys: [{ ...await exportJWK(pub), kid: 'k1', alg: 'ES256' }] }
+    const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(jwks))
+    try {
+      const jwksUrl = 'https://jwks-once.example/keys'
+      // Each round builds its own verifier, as a caller without a shared one does.
+      for (let i = 0; i < 3; i += 1) expect(await makeNrasGpuVerify({ submit: answer('k1'), jwksUrl })(GPU, NONCE)).toMatchObject({ ok: true })
+      expect(fetched).toHaveBeenCalledTimes(1)
+      await makeNrasGpuVerify({ submit: answer('k1'), jwksUrl: 'https://jwks-other.example/keys' })(GPU, NONCE)
+      expect(fetched).toHaveBeenCalledTimes(2)
+      // A key the read keyset lacks is a verdict.
+      const unknown = await makeNrasGpuVerify({ submit: answer('k2'), jwksUrl })(GPU, NONCE)
+      expect(unknown.ok).toBe(false)
+      expect(unknown.transient).toBeUndefined()
+    } finally {
+      fetched.mockRestore()
+    }
+  })
+
+  it.each<[string, () => Promise<Response>]>([
+    ['cannot be reached', async () => { throw new TypeError('fetch failed') }],
+    ['answers with an error', async () => new Response('busy', { status: 503 })],
+    ['answers with something that is no key set', async () => Response.json({ nope: true })],
+  ])('is transient when NVIDIA\'s key service %s', async (name, reply) => {
+    const fetched = vi.spyOn(globalThis, 'fetch').mockImplementation(reply)
+    try {
+      const verify = makeNrasGpuVerify({ submit: answer('k1'), jwksUrl: `https://jwks-down.example/${encodeURIComponent(name)}` })
+      expect(await verify(GPU, NONCE)).toMatchObject({ ok: false, transient: true, detail: expect.stringMatching(/signing keys could not be fetched/) })
+      // Nothing about the failure is kept: the next round asks again.
+      fetched.mockImplementation(async () => Response.json({ keys: [{ ...await exportJWK(pub), kid: 'k1', alg: 'ES256' }] }))
+      expect(await verify(GPU, NONCE)).toMatchObject({ ok: true })
+    } finally {
+      fetched.mockRestore()
+    }
+  })
+
+  it('is a verdict, not transient, when the signature is another key\'s', async () => {
+    const other = await generateKeyPair('ES256')
+    const r = await makeNrasGpuVerify({ submit: answer('k1'), getKey: (async () => other.publicKey) as unknown as JWTVerifyGetKey })(GPU, NONCE)
+    expect(r.ok).toBe(false)
+    expect(r.transient).toBeUndefined()
   })
 
   it('fails closed on malformed GPU evidence before any submit', async () => {

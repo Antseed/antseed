@@ -35,7 +35,7 @@ function verify(t: TdMeasurements | null, policy?: MeasuredImagePolicy, bound = 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex')
 
 describe('measured-image capability', () => {
-  it('never passes by default: no policy → ok:false', () => {
+  it('never passes without a policy', () => {
     const r = verify(td())
     expect(r).toMatchObject({ claim: CLAIM, ok: false })
     expect(r.detail).toMatch(/no approved measurement set configured/)

@@ -3,8 +3,10 @@ import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityCollectInput, CapabilityVerifyInput } from '../capability.js'
 import { claimId } from '../shared.js'
 import { collectJsonFieldViaHttp } from '../collect/http.js'
-import { decodeTeeTdxEvidence, PROVIDER_TEE_CAP_ID } from './tee-tdx.js'
-import { getReportDataScheme } from '../report-data.js'
+import { decodeTeeTdxEvidence, PROVIDER_TEE_CAP_ID, type ReportDataBinding } from './tee-tdx.js'
+import { chutesWorkloadV1, getReportDataScheme } from '../report-data.js'
+import { parseChutesAttestedBody, reshapeChutesGpuEvidence } from '../chutes-verify.js'
+import { parseStrictJson } from '../strict-json.js'
 import {
   NRAS_GPU_ATTEST_URL_DEFAULT,
   NRAS_JWKS_URL_DEFAULT,
@@ -66,6 +68,19 @@ export interface NrasOptions {
   getKey?: JWTVerifyGetKey
 }
 
+/** NVIDIA's signing keys by JWKS URL: jose keeps the fetched keys on the resolver, so a new one each time fetches them each time. */
+const keysets = new Map<string, JWTVerifyGetKey>()
+
+async function keysetOf(jwksUrl: string): Promise<JWTVerifyGetKey> {
+  const { createRemoteJWKSet } = await import('jose')
+  let keyset = keysets.get(jwksUrl)
+  if (!keyset) keysets.set(jwksUrl, keyset = createRemoteJWKSet(new URL(jwksUrl)))
+  return keyset
+}
+
+/** jose's errors for a keyset that was read but has no single key for this token. All others mean it could not be read. */
+const NO_KEY_CODES: ReadonlySet<unknown> = new Set(['ERR_JWKS_NO_MATCHING_KEY', 'ERR_JWKS_MULTIPLE_MATCHING_KEYS', 'ERR_JOSE_NOT_SUPPORTED'])
+
 /**
  * Build a NRAS-backed GpuVerifyFn. It submits the provider evidence and nonce to NRAS and
  * verifies the EAR. Network or service errors are marked transient (retryable). Anything else
@@ -91,14 +106,19 @@ export function makeNrasGpuVerify(opts: NrasOptions = {}): GpuVerifyFn {
       return { ok: false, transient: true, detail: `NRAS request failed: ${msg(err)}` }
     }
 
-    let getKey = opts.getKey
-    if (!getKey) {
-      const jwksUrl = opts.jwksUrl ?? process.env[NRAS_JWKS_ENV]?.trim() ?? NRAS_JWKS_URL_DEFAULT
-      const jose = await import('jose')
-      getKey = jose.createRemoteJWKSet(new URL(jwksUrl))
+    const keyset = opts.getKey ?? await keysetOf(opts.jwksUrl ?? process.env[NRAS_JWKS_ENV]?.trim() ?? NRAS_JWKS_URL_DEFAULT)
+    let unreadable: unknown
+    const getKey: JWTVerifyGetKey = async (header, token) => {
+      try {
+        return await keyset(header, token)
+      } catch (err) {
+        if (!NO_KEY_CODES.has((err as { code?: unknown } | null)?.code)) unreadable = err
+        throw err
+      }
     }
-
     const r = await verifyEar(response, nonce, getKey)
+    // Without NVIDIA's keys nothing was checked, so it is no verdict either.
+    if (!r.ok && unreadable !== undefined) return { ok: false, transient: true, detail: `NRAS signing keys could not be fetched: ${msg(unreadable)}` }
     return { ok: r.ok, detail: r.reason }
   }
 }
@@ -134,23 +154,56 @@ function msg(err: unknown): string {
 }
 
 /**
+ * The report_data binding the provider quote in the bundle declares; undefined when there is no quote or it
+ * declares none. Throws when the quote's evidence is malformed: read as "no binding", it would skip the
+ * comparison with the signed GPU evidence.
+ */
+function providerBinding(bundle: Record<string, Uint8Array> | undefined): ReportDataBinding | undefined {
+  const providerEvidence = bundle?.[PROVIDER_TEE_CAP_ID]
+  return providerEvidence ? decodeTeeTdxEvidence(providerEvidence).binding : undefined
+}
+
+/**
  * The nonce to submit to NRAS this round. A provider that binds its TDX quote with a report_data
  * scheme (e.g. Chutes' nonce-pubkey-sha256-v1) also binds its GPU evidence to that scheme's derived
  * nonce, not the raw round nonce — so the code asks the declared scheme for it. With no scheme, it
- * uses the raw nonce. It reads the provider quote from the bundle; any decode issue falls back to
- * the raw nonce (fail-open is safe here — verifyEar still enforces the eat_nonce match).
+ * uses the raw nonce. Any issue with the scheme falls back to the raw nonce (fail-open is safe
+ * here — verifyEar still enforces the eat_nonce match).
  */
-function nrasNonceFor(nonce: Uint8Array, bundle: Record<string, Uint8Array> | undefined): Uint8Array {
-  const providerEvidence = bundle?.[PROVIDER_TEE_CAP_ID]
-  if (!providerEvidence) return nonce
+function nrasNonceFor(nonce: Uint8Array, binding: ReportDataBinding | undefined): Uint8Array {
+  if (!binding) return nonce
   try {
-    const { binding } = decodeTeeTdxEvidence(providerEvidence)
-    if (!binding) return nonce
     const scheme = getReportDataScheme(binding.scheme)
     return scheme ? scheme.gpuNonce(nonce, binding.ingredients) : nonce
   } catch {
     return nonce
   }
+}
+
+/**
+ * A chutes-workload-v1 quote commits to the GPU evidence. The evidence this cap submits arrives
+ * separately, so it must be that same evidence, or NVIDIA would vouch for other GPUs than the ones
+ * the quote names. Returns why it isn't, if it isn't.
+ */
+function differsFromSignedGpuEvidence(evidence: Uint8Array, binding: ReportDataBinding | undefined): string | undefined {
+  if (binding?.scheme !== chutesWorkloadV1.id) return undefined
+  // The binding is the seller's word, but the provider TEE cap checks it against the quote.
+  const { gpuEvidenceRaw, responderAttestedBodyB64 } = binding.ingredients
+  let signed: NvidiaGpuEvidence | undefined
+  let submitted: NvidiaGpuEvidence | undefined
+  try {
+    signed = reshapeChutesGpuEvidence(parseStrictJson(gpuEvidenceRaw ?? parseChutesAttestedBody(responderAttestedBodyB64 ?? '').gpuEvidenceRaw))
+  } catch (err) {
+    return `the signed GPU evidence committed in the provider TDX quote cannot be read: ${msg(err)}`
+  }
+  try {
+    submitted = reshapeChutesGpuEvidence(parseStrictJson(new TextDecoder().decode(evidence)))
+  } catch (err) {
+    return `invalid GPU evidence: ${msg(err)}`
+  }
+  // Both are rebuilt with the same fields in the same order, so equal text means equal evidence.
+  if (signed && submitted && JSON.stringify(signed) === JSON.stringify(submitted)) return undefined
+  return 'GPU evidence does not match the signed GPU evidence committed in the provider TDX quote'
 }
 
 /**
@@ -170,7 +223,15 @@ export function makeGpuNvidiaCap(gpuVerify: GpuVerifyFn = defaultGpuVerify): Cap
       // Failed until it passes, so a check that throws or is unreachable never reads as "no GPU".
       const facts = input.round ? (input.round.providerFacts ??= {}) : undefined
       if (facts) facts.gpuCcStatus = 'failed'
-      const r = await gpuVerify(input.evidence, nrasNonceFor(input.nonce, input.evidenceBundle))
+      let binding: ReportDataBinding | undefined
+      try {
+        binding = providerBinding(input.evidenceBundle)
+      } catch (err) {
+        return { claim, ok: false, detail: `the provider TDX evidence cannot be read: ${msg(err)}` }
+      }
+      const differs = differsFromSignedGpuEvidence(input.evidence, binding)
+      if (differs) return { claim, ok: false, detail: differs }
+      const r = await gpuVerify(input.evidence, nrasNonceFor(input.nonce, binding))
       if (facts && r.ok) facts.gpuCcStatus = 'passed'
       // ClaimResult has no transient field; show retryability in the human-readable detail.
       const detail = r.transient ? `[transient] ${r.detail}` : r.detail

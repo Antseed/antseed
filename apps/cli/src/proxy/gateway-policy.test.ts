@@ -2461,7 +2461,7 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
 
 const TEE_CAPS = ['verifier.antseed-verifier']
 const LAB = 'https://api.openai.com'
-const RELAY = 'https://openrouter.ai'
+const RELAY = 'https://relay.example.com'
 const ENCLAVE = 'https://enclave.example'
 const enclaveFacts: AttestedTeeFacts = {
   schemaVersion: 1, nodeVerified: true, providerTeeVerified: true, providerFreshnessBound: true, providerMeasured: true,
@@ -2514,10 +2514,10 @@ test('sealed sends nothing to a genuine TEE seller behind an unapproved relay, a
       assert.equal(res.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER), 'buyer')
       assert.equal(res.headers.get('x-should-retry'), 'false')
       const { message, ...error } = await teeError(res)
-      assert.match(message, /openrouter\.ai/)
+      assert.match(message, /relay\.example\.com/)
       assert.deepEqual(error, {
         type: 'tee_policy_blocked', code: 'tee_policy_blocked', teeLevel: 'sealed',
-        blockedReason: 'unapproved_upstream', availableTier: 'none', upstreams: ['openrouter.ai'],
+        blockedReason: 'unapproved_upstream', availableTier: 'none', upstreams: ['relay.example.com'],
       })
     }
   }
@@ -2612,7 +2612,7 @@ test('a level is judged for the very service the request goes to', async (t) => 
     relay: { plugin: 'openai', baseUrl: RELAY, services: { 'open-model': {} } },
   } } }) } } })
   assert.equal((await chat(h, withPolicy({ teeLevel: 'sealed' }), 'lab-model')).status, 200)
-  assert.deepEqual((await teeError(await chat(h, withPolicy({ teeLevel: 'sealed' }), 'open-model'))).upstreams, ['openrouter.ai'])
+  assert.deepEqual((await teeError(await chat(h, withPolicy({ teeLevel: 'sealed' }), 'open-model'))).upstreams, ['relay.example.com'])
   assert.equal(h.dispatched.length, 1)
 
   const list = await fetch(`${h.url}/v1/models`, { headers: withPolicy({ teeLevel: 'sealed' }) })
@@ -2688,7 +2688,7 @@ test('a routing service reads the conversation only at the level asked for, and 
   // The ranking was bought and read the conversation, so the refusal does not claim that nothing was sent.
   assert.equal(blocked.promptSent, true)
   assert.equal(blocked.message, 'The router selected a seller that does not meet the required Sealed (TEE) level, so the inference request was not sent: '
-    + 'The seller runs in a TEE but sends prompts to openrouter.ai, which is not an approved upstream.')
+    + 'The seller runs in a TEE but sends prompts to relay.example.com, which is not an approved upstream.')
   assert.deepEqual(misled.dispatched.map((entry) => entry.peerId), [router.peerId])
 })
 
@@ -2698,11 +2698,11 @@ test('a refusal after ranking names the router pick, one before it says nothing 
   attest(h, { ...everySeller, [router.peerId]: { sellerConfig: configTo(RELAY) } })
   const before = await teeError(await chat(h, withPolicy({ teeLevel: 'sealed' }), `${router.peerId}@alpha-route`))
   assert.equal(before.message, 'The routing service does not meet the required Sealed (TEE) level, so nothing was sent: '
-    + 'The seller runs in a TEE but sends prompts to openrouter.ai, which is not an approved upstream.')
+    + 'The seller runs in a TEE but sends prompts to relay.example.com, which is not an approved upstream.')
   assert.deepEqual(h.dispatched, [])
   const direct = await teeError(await chat(h, { ...withPolicy({ teeLevel: 'sealed' }), 'x-antseed-pin-peer': relaySeller.peerId }))
   assert.equal(direct.message, `Pinned peer ${relaySeller.peerId.slice(0, 12)}... does not meet the required Sealed (TEE) level, so nothing was sent: `
-    + 'The seller runs in a TEE but sends prompts to openrouter.ai, which is not an approved upstream.')
+    + 'The seller runs in a TEE but sends prompts to relay.example.com, which is not an approved upstream.')
 })
 
 test('a router pick refused for its TEE level does not hide the failure of an earlier pick that got the request', async (t) => {
@@ -2795,7 +2795,7 @@ test('a level picks the provider that meets it among one seller\'s, and never le
     }
     assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['openai', 'openai'])
     const named = await teeError(await chat(h, { ...headers, 'x-antseed-provider': 'relayer' }))
-    assert.deepEqual([named.code, named.upstreams], ['tee_policy_blocked', ['openrouter.ai']])
+    assert.deepEqual([named.code, named.upstreams], ['tee_policy_blocked', ['relay.example.com']])
     assert.equal(h.dispatched.length, 2)
 
     const cold = await startHarness(t, [peer], { verifier: { require: false } })
@@ -2830,7 +2830,7 @@ test('a seller outside a strict model route is never offered as the lower tier a
   const strict = (strictRoute: boolean): Record<string, string> =>
     withPolicy({ teeLevel: 'private', modelRoutes: { 'gpt-5': { peerIds: [relaySeller.peerId], strict: strictRoute } } })
   const blocked = await teeError(await chat(h, strict(true)))
-  assert.deepEqual([blocked.code, blocked.availableTier, blocked.upstreams], ['tee_policy_blocked', 'none', ['openrouter.ai']])
+  assert.deepEqual([blocked.code, blocked.availableTier, blocked.upstreams], ['tee_policy_blocked', 'none', ['relay.example.com']])
   // A route that only sets the order leaves the other seller usable, so there it is the nearest one.
   assert.equal((await teeError(await chat(h, strict(false)))).availableTier, 'sealed')
   const preview = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: strict(true) })).json() as { candidates: Array<{ peerId: string; reasons: string[] }> }
@@ -2887,7 +2887,7 @@ test('lists under a named level hold only sellers proven to meet it, and preview
   const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ teeLevel: 'private' }) })
   const { candidates } = await preview.json() as { candidates: Array<{ peerId: string; eligible: boolean; reasons: string[]; teeOnly?: boolean; teeTier?: string; teeUpstreams?: string[] }> }
   const byId = new Map(candidates.map((candidate) => [candidate.peerId, candidate]))
-  assert.deepEqual([byId.get(relaySeller.peerId)?.teeTier, byId.get(relaySeller.peerId)?.teeUpstreams, byId.get(relaySeller.peerId)?.eligible], ['none', ['openrouter.ai'], false])
+  assert.deepEqual([byId.get(relaySeller.peerId)?.teeTier, byId.get(relaySeller.peerId)?.teeUpstreams, byId.get(relaySeller.peerId)?.eligible], ['none', ['relay.example.com'], false])
   assert.deepEqual(byId.get(labSeller.peerId)?.reasons, ['Sealed (TEE) only (api.openai.com); Private (TEE) requires end-to-end confidential inference'])
   assert.deepEqual([byId.get(enclaveSeller.peerId)?.teeTier, byId.get(enclaveSeller.peerId)?.eligible], ['private', true])
   assert.equal(byId.get(cheap.peerId)?.teeTier, undefined)

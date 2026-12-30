@@ -10,10 +10,10 @@ import type { NvidiaGpuEvidence } from '../nras.js'
 export interface ProviderEvidence {
   /** The provider's raw TDX quote bytes. */
   quote: Uint8Array
-  /** Frozen report_data scheme the quote binds (e.g. 'nonce-pubkey-sha256-v1', 'aci-keyset-v1'). */
+  /** Frozen report_data scheme the quote binds (e.g. 'chutes-workload-v1', 'aci-keyset-v1'). */
   bindingScheme?: string
-  /** The scheme's ingredients (e.g. { e2ePubkey } for Chutes, { keysetDigest } for ACI). */
-  ingredients?: Pick<BindingIngredients, 'peerId' | 'e2ePubkey' | 'keysetDigest'>
+  /** The scheme's ingredients (e.g. { e2ePubkey } for an older Chutes image, { keysetDigest } for ACI). */
+  ingredients?: BindingIngredients
   /** Provider GPU CC evidence for seller-provider-gpu-cc, when the provider offers it. */
   gpuEvidence?: NvidiaGpuEvidence
   /** The https origin the quote was fetched from, without following redirects. */

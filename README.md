@@ -66,6 +66,7 @@ plugins/              Provider and router plugins
   provider-openai-responses/ OpenAI Responses provider via Codex auth (testing only)
   provider-local-llm/       Local LLM provider (Ollama, llama.cpp)
   provider-typesafe/        TypeSafe System One decision-model provider
+  provider-chutes-e2ee/     Chutes confidential models, encrypted to attested GPU instances
   provider-venice-video/    Venice video API provider
   provider-fal-video/       fal.ai video models provider
   provider-fal-image/       fal.ai image models provider (OpenAI Images API)
@@ -94,7 +95,8 @@ docs/protocol/        Protocol specification
   │         provider-openai, provider-openai-responses, provider-local-llm,
   │         provider-typesafe, provider-venice-video, provider-fal-video,
   │         provider-fal-image, provider-alibaba-video, provider-runware-video,
-  │         provider-runware-image, provider-irp-router, provider-free-model-router
+  │         provider-runware-image, provider-irp-router, provider-free-model-router,
+  │         provider-chutes-e2ee
   ├── router-core
   │     └── router-local
   ├── payments (peer: node)

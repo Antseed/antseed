@@ -20,10 +20,11 @@ import {
   type TdMeasurements,
   type VerifyQuoteFn,
 } from './tee-tdx.js'
-import type { Capability } from '../capability.js'
+import type { Capability, VerifyRound } from '../capability.js'
 import type { ClaimResult } from '../antseed-node-types.js'
 import { claimId, computeReportData } from '../shared.js'
 import { noncePubkeySha256V1 } from '../report-data.js'
+import { chutesInstance } from '../chutes-evidence.fixture.js'
 import { APPROVED_OS_IMAGES } from '../approved-node-measurements.js'
 import { appCompose, bootEvents, referenceCompose, testBuilds } from '../dstack-build.fixture.js'
 import {
@@ -316,6 +317,29 @@ describe('provider cap — declared report_data scheme binding', () => {
     expect(r.ok).toBe(true)
   })
 
+  it('names the scheme in the round\'s facts only when it matched', async () => {
+    const rd = noncePubkeySha256V1.build(NONCE, { e2ePubkey: PUBKEY })
+    const factsOf = async (binding?: { scheme: string; ingredients: Record<string, string> }) => {
+      const evidence = encodeTeeTdxEvidence(rd, undefined, binding)
+      const round: VerifyRound = {}
+      await providerTeeCapability.verify({ nonce: NONCE, peerId: PEER, evidence, parsedQuote: await verifyTdxEvidence(evidence, reflect, now), round })
+      return round.providerFacts
+    }
+    expect(await factsOf({ scheme: 'nonce-pubkey-sha256-v1', ingredients: { e2ePubkey: PUBKEY } })).toMatchObject({ freshnessBound: true, bindingScheme: 'nonce-pubkey-sha256-v1' })
+    expect(await factsOf({ scheme: 'nonce-pubkey-sha256-v1', ingredients: { e2ePubkey: 'AAAA' } }) ?? {}).not.toHaveProperty('bindingScheme')
+    expect(await factsOf()).not.toHaveProperty('bindingScheme')
+  })
+
+  it.each<[string, unknown]>([
+    ['null', null], ['text', 'nonce-pubkey-sha256-v1'], ['a list', []], ['no scheme', { ingredients: {} }], ['an empty scheme', { scheme: '', ingredients: {} }],
+    ['a scheme that is not text', { scheme: 7, ingredients: {} }], ['no ingredients', { scheme: 'x' }], ['a list of ingredients', { scheme: 'x', ingredients: [] }],
+    ['an ingredient that is not text', { scheme: 'x', ingredients: { a: 'ok', b: 7 } }], ['a null ingredient', { scheme: 'x', ingredients: { a: null } }],
+  ])('refuses evidence whose binding is %s', (_name, binding) => {
+    const evidence = JSON.parse(new TextDecoder().decode(encodeTeeTdxEvidence(randomBytes(64)))) as object
+    expect(() => decodeTeeTdxEvidence(new TextEncoder().encode(JSON.stringify({ ...evidence, binding })))).toThrow(/"binding"/)
+    expect(decodeTeeTdxEvidence(new TextEncoder().encode(JSON.stringify({ ...evidence, binding: { scheme: 'x', ingredients: { a: 'b' } } }))).binding).toEqual({ scheme: 'x', ingredients: { a: 'b' } })
+  })
+
   it('fails closed when report_data does not match the declared scheme (wrong pubkey / relayed quote)', async () => {
     const rd = noncePubkeySha256V1.build(NONCE, { e2ePubkey: PUBKEY })
     const ev = encodeTeeTdxEvidence(rd, undefined, { scheme: 'nonce-pubkey-sha256-v1', ingredients: { e2ePubkey: 'AAAA' } })
@@ -323,6 +347,24 @@ describe('provider cap — declared report_data scheme binding', () => {
     const r = await providerTeeCapability.verify({ nonce: NONCE, peerId: PEER, evidence: ev, parsedQuote: parsed }) as ClaimResult
     expect(r.ok).toBe(false)
     expect(r.detail).toMatch(/does not match scheme/)
+  })
+
+  it('checks a scheme that signs the whole quote against the quote it verified', async () => {
+    const { raw, workload, quote, e2ePubkey } = chutesInstance('1.6.2', NONCE)
+    const ingredients = {
+      e2ePubkey, chuteId: workload.chute_id, configId: workload.config_id, imageDigest: workload.image_digest,
+      gpuEvidenceRaw: raw.gpu_evidence_raw as string, nvswitchEvidenceRaw: raw.nvswitch_evidence_raw as string,
+      responderCertDerB64: raw.certificate as string, responderSigB64: raw.signature as string, responderAttestedBodyB64: raw.attested_body as string,
+    }
+    const verify = async (bytes: Uint8Array) => {
+      const evidence = encodeTeeTdxEvidence(bytes, undefined, { scheme: 'chutes-workload-v1', ingredients })
+      const parsedQuote = await verifyTdxEvidence(evidence, reflect, now)
+      expect(Buffer.from(parsedQuote.quoteBytes!).equals(bytes)).toBe(true)
+      return await providerTeeCapability.verify({ nonce: NONCE, peerId: PEER, evidence, parsedQuote }) as ClaimResult
+    }
+    expect(await verify(quote)).toMatchObject({ ok: true, detail: expect.stringMatching(/bound to this round \(chutes-workload-v1\)/) })
+    // The same report_data in a quote the attestation service did not sign.
+    expect(await verify(Buffer.concat([quote, Buffer.from('x')]))).toMatchObject({ ok: false, detail: expect.stringMatching(/another quote/) })
   })
 
   it('with no declared scheme, stays genuineness-only', async () => {
@@ -335,7 +377,7 @@ describe('seller-provider-tee-genuine for a verified seller node', () => {
   const verifyFor = async (upstreams: string[], origin?: string) => {
     const evidence = encodeTeeTdxEvidence(randomBytes(64), undefined, undefined, origin ? { origin } : undefined)
     const parsedQuote = await verifyTdxEvidence(evidence, async () => ({ status: 'UpToDate', td: td() }), 0)
-    const out = await providerTeeCapability.verify({ nonce: randomBytes(32), peerId: PEER, evidence, parsedQuote, round: { sellerNode: { upstreams } } })
+    const out = await providerTeeCapability.verify({ nonce: randomBytes(32), peerId: PEER, evidence, parsedQuote, round: { sellerNode: { upstreams, plugins: ['openai'] } } })
     return Array.isArray(out) ? out[0]! : out
   }
 

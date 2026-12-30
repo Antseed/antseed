@@ -93,7 +93,7 @@ take effect from the verifier release that includes them.
    `baseUrl` is HTTPS. Settings that load code or configure another role (`seller.agentDir`,
    `plugins`, `buyer`, `verifier`, `relayer`) are rejected. Don't put a key in a URL: buyers read the
    whole config. Allowed plugins: `openai`, `anthropic`, `typesafe`, `venice-video`,
-   `alibaba-video`.
+   `alibaba-video`, `chutes-e2ee`.
 2. Generate the compose file (JSON, which is valid compose YAML and what buyers parse):
 
    ```bash
@@ -107,7 +107,8 @@ take effect from the verifier release that includes them.
    comma-separated list of HTTPS endpoints tried before `payments.crypto.fallbackRpcUrls`,
    `--alerts-token-secret` to pass the seller alerts' Telegram bot token as the secret
    `ANTSEED_ALERTS_TELEGRAM_TOKEN`, and
-   `--env ANTSEED_VERIFIER_PROVIDER_...=<value>` for provider attestation settings. It prints the
+   `--env ANTSEED_VERIFIER_PROVIDER_...=<value>` for provider attestation settings. A `chutes-e2ee`
+   seller pins its chutes with `--env CHUTES_E2EE_CHUTE_IDS_JSON='{"<service>":"<chute uuid>"}'`. It prints the
    encrypted variables to allow. [`docker-compose.json`](docker-compose.json) is an example.
    The fallback list allows HTTP only on loopback. Reads go to the primary first and then to each
    fallback in order, but settlement transactions are sent to every endpoint at once.

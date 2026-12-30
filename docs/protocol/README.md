@@ -69,6 +69,7 @@ cd my-router && npm install && npm run verify
 - [@antseed/provider-openai-responses](https://npmjs.com/package/@antseed/provider-openai-responses) — OpenAI Responses provider (Codex auth, testing only)
 - [@antseed/provider-local-llm](https://npmjs.com/package/@antseed/provider-local-llm) — Local LLM provider
 - [@antseed/provider-typesafe](https://npmjs.com/package/@antseed/provider-typesafe) — TypeSafe System One decision-model provider
+- [@antseed/provider-chutes-e2ee](https://npmjs.com/package/@antseed/provider-chutes-e2ee) — Chutes confidential models, encrypted to attested GPU instances
 - [@antseed/provider-venice-video](https://npmjs.com/package/@antseed/provider-venice-video) — Venice video API provider
 - [@antseed/provider-fal-video](https://npmjs.com/package/@antseed/provider-fal-video) — fal.ai video models provider
 - [@antseed/provider-fal-image](https://npmjs.com/package/@antseed/provider-fal-image) — fal.ai image models provider (OpenAI Images API)

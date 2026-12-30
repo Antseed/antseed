@@ -23,6 +23,7 @@ export const ANTSEED_TEE_LEVEL_HEADER = 'x-antseed-tee-level'
 
 export const MAX_ATTESTED_CONFIG_JSON_LENGTH = 262_144
 export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
+const MAX_BINDING_SCHEME_LENGTH = 64
 
 export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
@@ -46,6 +47,8 @@ export interface AttestedTeeFacts {
   providerTeeVerified: boolean
   /** True only when the provider's quote matched a declared report_data scheme for this round. */
   providerFreshnessBound: boolean
+  /** The report_data scheme it matched. */
+  providerBindingScheme?: string
   /** True only when the provider's image matched the buyer's approved list, on a quote bound to this round. */
   providerMeasured: boolean
   providerGpuCcStatus: 'passed' | 'failed' | 'absent'
@@ -182,14 +185,17 @@ export function parseAttestedSellerConfig(raw: unknown): AttestedSellerConfig | 
 /** Validate and copy an untrusted `metadata.teeFacts` payload; undefined for anything but a well-formed one. */
 export function parseAttestedTeeFacts(raw: unknown): AttestedTeeFacts | undefined {
   if (!isPlainObject(raw) || raw['schemaVersion'] !== 1) return undefined
-  const { nodeVerified, providerTeeVerified, providerFreshnessBound, providerMeasured, providerGpuCcStatus, providerOrigin, malformedPolicy } = raw
+  const { nodeVerified, providerTeeVerified, providerFreshnessBound, providerBindingScheme, providerMeasured, providerGpuCcStatus, providerOrigin, malformedPolicy } = raw
   if (typeof nodeVerified !== 'boolean' || typeof providerTeeVerified !== 'boolean'
     || typeof providerFreshnessBound !== 'boolean' || typeof providerMeasured !== 'boolean') return undefined
   if (providerGpuCcStatus !== 'passed' && providerGpuCcStatus !== 'failed' && providerGpuCcStatus !== 'absent') return undefined
   if (providerOrigin !== undefined && (typeof providerOrigin !== 'string' || httpsOrigin(providerOrigin) !== providerOrigin)) return undefined
   if (malformedPolicy !== undefined && typeof malformedPolicy !== 'boolean') return undefined
+  if (providerBindingScheme !== undefined
+    && (typeof providerBindingScheme !== 'string' || providerBindingScheme.length === 0 || providerBindingScheme.length > MAX_BINDING_SCHEME_LENGTH)) return undefined
   return {
     schemaVersion: 1, nodeVerified, providerTeeVerified, providerFreshnessBound, providerMeasured, providerGpuCcStatus,
+    ...(providerBindingScheme !== undefined ? { providerBindingScheme } : {}),
     ...(providerOrigin !== undefined ? { providerOrigin } : {}),
     ...(malformedPolicy !== undefined ? { malformedPolicy } : {}),
   }
@@ -269,6 +275,8 @@ export const DEFAULT_TEE_UPSTREAM_POLICY: TeeUpstreamPolicy = Object.freeze({
     'api.mistral.ai': 'Mistral',
     'api.cohere.com': 'Cohere',
     'api.deepseek.com': 'DeepSeek',
+    'api.venice.ai': 'Venice.ai',
+    'openrouter.ai': 'OpenRouter',
   }),
   allowManagedCloud: false,
 })
@@ -278,9 +286,12 @@ const MANAGED_CLOUDS: readonly { label: string; host: RegExp }[] = [
   { label: 'AWS Bedrock', host: /^bedrock-runtime\.[a-z]{2}(?:-[a-z]+)+-\d+\.amazonaws\.com$/ },
 ]
 
-/** Hosts that pass prompts on to other parties; only named so they are described as such. */
+/** Approved hosts that serve other labs' models, so they are never described as a model's own lab. */
+const APPROVED_PLATFORM_HOSTS: ReadonlySet<string> = new Set(['api.venice.ai', 'openrouter.ai'])
+
+/** Unapproved hosts that pass prompts on to other parties; only named so they are described as such. */
 const INTERMEDIARY_HOSTS: ReadonlySet<string> = new Set([
-  'openrouter.ai', 'together.xyz', 'api.together.xyz', 'api.venice.ai', 'api.typesafe.ai', 'dashscope-intl.aliyuncs.com',
+  'together.xyz', 'api.together.xyz', 'api.typesafe.ai', 'dashscope-intl.aliyuncs.com',
 ])
 
 /**
@@ -295,7 +306,26 @@ export const TEE_PLUGIN_DEFAULT_URLS: Readonly<Record<string, string>> = Object.
   typesafe: 'https://api.typesafe.ai',
   'venice-video': 'https://api.venice.ai',
   'alibaba-video': 'https://dashscope-intl.aliyuncs.com',
+  'chutes-e2ee': 'https://api.chutes.ai',
 })
+
+/**
+ * Chutes' own front ends (its API and each chute's `<slug>.chutes.ai`) read a prompt in plain text before passing it
+ * to a confidential VM, and so does anything the seller puts in front of them. Only a seller that encrypts prompts to
+ * the attested instance itself (this plugin) keeps them private.
+ */
+const CHUTES_E2EE_PLUGIN = 'chutes-e2ee'
+/** The report_data schemes only Chutes' VMs use: its evidence, whatever address the seller reached it at. */
+const CHUTES_BINDING_SCHEMES: ReadonlySet<string> = new Set(['chutes-workload-v1', 'nonce-pubkey-sha256-v1'])
+
+function isChutesHost(host: string): boolean {
+  return host === 'chutes.ai' || host.endsWith('.chutes.ai')
+}
+
+/** An origin's hostname, without port or a fully qualified name's trailing dots; '' when it is no URL. */
+function originHostname(origin: string): string {
+  return URL.canParse(origin) ? new URL(origin).hostname.replace(/\.+$/, '') : ''
+}
 
 /** The origin of an https URL without credentials, else undefined. */
 function httpsOrigin(raw: string): string | undefined {
@@ -327,7 +357,8 @@ function classifyDestination(url: string | undefined, plugin: string, policy: Te
   const host = publicHttpsHost(url)
   if (host === undefined) return { ...base, destinationClass: 'unapproved', approved: false }
   if (Object.hasOwn(policy.allowedCommercialHosts, host)) {
-    return { ...base, label: policy.allowedCommercialHosts[host]!, destinationClass: knownPlugin ? 'first_party_lab' : 'unapproved', approved: knownPlugin }
+    const approvedClass = APPROVED_PLATFORM_HOSTS.has(host) ? 'intermediary' : 'first_party_lab'
+    return { ...base, label: policy.allowedCommercialHosts[host]!, destinationClass: knownPlugin ? approvedClass : 'unapproved', approved: knownPlugin }
   }
   const extra = knownPlugin && policy.extraApprovedOrigins?.includes(origin) === true
   const cloud = MANAGED_CLOUDS.find((entry) => entry.host.test(host))
@@ -432,8 +463,10 @@ export function resolveAttestedDestinations(
 const FORBIDDEN_INJECTED_KEYS: ReadonlySet<string> = new Set([
   'metadata', 'user', 'safety_identifier', 'prompt_cache_key',
   'previous_response_id', 'conversation', 'background',
-  'tools', 'mcp_servers', 'web_search_options', 'search_parameters',
+  'tools', 'mcp_servers', 'web_search_options', 'search_parameters', 'plugins',
 ])
+/** Venice's switches that hand the conversation to a search service; fine when they turn it off. */
+const SEARCH_SWITCHES: ReadonlySet<string> = new Set(['enable_web_search', 'enable_web_scraping'])
 
 /** Whether the request fields a seller adds to every OpenAI request keep the upstream from storing or tracking it. */
 export function inspectAttestedBodyInject(
@@ -459,7 +492,7 @@ export function inspectAttestedBodyInject(
     if (!isPlainObject(value)) continue
     for (const [key, item] of Object.entries(value)) {
       if (key === 'store' && item !== false) return refuse('the seller asks the upstream to store requests')
-      if (FORBIDDEN_INJECTED_KEYS.has(key)) return refuse(`the seller adds "${key}" to every request`)
+      if (FORBIDDEN_INJECTED_KEYS.has(key) || (SEARCH_SWITCHES.has(key) && item !== false && item !== 'off')) return refuse(`the seller adds "${key}" to every request`)
       pending.push(item)
     }
   }
@@ -581,7 +614,13 @@ export function classifyTeeEvidence(evidence: TeeEvidence | null | undefined, op
         ...(technicalProof.providerMeasured ? [] : ['provider_image_unmeasured'] as const),
       ]
     : []
-  if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins
+  // The verifier's built-in list asks for the same; a buyer's own measurement policy may not.
+  const servedByChutes = destinations.some((destination) => isChutesHost(originHostname(destination.origin)))
+    || CHUTES_BINDING_SCHEMES.has(facts?.providerBindingScheme ?? '')
+  const readableByChutes = servedByChutes
+    && !(destinations.every((destination) => destination.plugin === CHUTES_E2EE_PLUGIN)
+      && technicalProof.providerGpuCcStatus === 'passed' && passedClaim(claims, TEE_PROVIDER_GPU_CC_CLAIM))
+  if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins && !readableByChutes
     && origins.length === 1 && origin !== '' && origin === facts?.providerOrigin
     && claimed.length > 0 && claimed.every((item) => item === origin)) {
     return result('private', destinations.map((destination) => ({ ...destination, destinationClass: 'tee_provider', approved: true })), [])
@@ -621,22 +660,24 @@ export interface TeeBadge {
   technicalProof?: TeeTechnicalProof
 }
 
-type SealedUpstreamKind = 'lab' | 'cloud' | 'custom'
+type SealedUpstreamKind = 'lab' | 'platform' | 'cloud' | 'custom'
 
-const SEALED_TERMS: Readonly<Record<SealedUpstreamKind, string>> = {
-  lab: 'Lab terms apply',
-  cloud: 'Managed cloud terms apply',
-  custom: 'Custom upstream policy',
+const SEALED_TERMS: Readonly<Record<SealedUpstreamKind, (labels: string) => string>> = {
+  lab: () => 'Lab terms apply',
+  platform: (labels) => `${labels} terms apply`,
+  cloud: () => 'Managed cloud terms apply',
+  custom: () => 'Custom upstream policy',
 }
 
 /** What kind of approved upstream a sealed seller's host is, and its name; the host alone says so when the API sent no class. */
 function sealedUpstream(host: string, destination: TeeDestination | undefined): { kind: SealedUpstreamKind; label: string } {
-  const lab = Object.hasOwn(DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts, host) ? DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts[host] : undefined
+  const known = Object.hasOwn(DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts, host) ? DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts[host] : undefined
+  if (known && APPROVED_PLATFORM_HOSTS.has(host)) return { kind: 'platform', label: destination?.label ?? known }
   const cloud = MANAGED_CLOUDS.find((entry) => entry.host.test(host))
-  const byHost: SealedUpstreamKind = lab ? 'lab' : cloud ? 'cloud' : 'custom'
+  const byHost: SealedUpstreamKind = known ? 'lab' : cloud ? 'cloud' : 'custom'
   const kind = destination?.destinationClass === 'first_party_lab' ? 'lab' : destination?.destinationClass === 'managed_cloud' ? 'cloud'
     : destination ? 'custom' : byHost
-  return { kind, label: destination?.label ?? lab ?? cloud?.label ?? host }
+  return { kind, label: destination?.label ?? known ?? cloud?.label ?? host }
 }
 
 /** Words and icon for a classification. Display only: never decide anything by it. */
@@ -661,23 +702,24 @@ export function formatTeeBadge(
   }
   if (tier === 'sealed') {
     const upstreams = upstreamHosts.map((host) => sealedUpstream(host, classification.destinations?.find((destination) => destination.host === host)))
-    const named = (['lab', 'cloud', 'custom'] as const).flatMap((kind) => {
+    const named = (['lab', 'platform', 'cloud', 'custom'] as const).flatMap((kind) => {
       const labels = [...new Set(upstreams.filter((upstream) => upstream.kind === kind).map((upstream) => upstream.label))].join(', ')
       return labels ? [{ kind, labels }] : []
     })
     const detail: Record<SealedUpstreamKind, (labels: string) => string> = {
       lab: (labels) => `${labels} receives plaintext under the seller’s API account; upstream logging and retention may apply`,
+      platform: (labels) => `${labels} receives plaintext under the seller’s API account and may pass it on to the model’s provider; upstream logging and retention may apply`,
       cloud: (labels) => `${labels} receives plaintext. ${TEE_DISCLOSURE_TEXT.managed_cloud_account_logging_possible}`,
       custom: (labels) => `${labels} receives plaintext. It is an upstream this buyer approved, not a known model lab`,
     }
     return {
       label: 'Sealed (TEE)', icon: 'shield', headline: 'Sealed (TEE)',
-      subtitle: [upstreamSummary ?? 'Approved upstream', ...(named.length > 0 ? named.map(({ kind }) => SEALED_TERMS[kind]) : ['Upstream terms apply'])].join(' · '),
+      subtitle: [upstreamSummary ?? 'Approved upstream', ...(named.length > 0 ? named.map(({ kind, labels }) => SEALED_TERMS[kind](labels)) : ['Upstream terms apply'])].join(' · '),
       bullets: [
         seller,
         { title: 'Verified upstream', detail: `${upstreamSummary ?? 'Approved upstream'} (no unapproved relay)` },
         ...(named.length > 0
-          ? named.map(({ kind, labels }) => ({ title: SEALED_TERMS[kind], detail: detail[kind](labels) }))
+          ? named.map(({ kind, labels }) => ({ title: SEALED_TERMS[kind](labels), detail: detail[kind](labels) }))
           : [{ title: 'Upstream terms apply', detail: 'The upstream receives plaintext under the seller’s API account; upstream logging and retention may apply' }]),
       ],
       upstreamSummary, ...proof,

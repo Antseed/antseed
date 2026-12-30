@@ -1,0 +1,32 @@
+{
+  "name": "@antseed/provider-chutes-e2ee",
+  "version": "0.1.0",
+  "description": "Chutes confidential GPU E2EE provider plugin for Antseed (ML-KEM-768 + TDX/GPU attestation)",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "engines": {
+    "node": ">=24.7.0"
+  },
+  "scripts": {
+    "prebuild": "node ../../scripts/remove-paths.mjs dist",
+    "build": "tsc",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@antseed/antseed-verifier": "workspace:*",
+    "@antseed/provider-core": "workspace:*"
+  },
+  "peerDependencies": {
+    "@antseed/node": ">=0.1.0"
+  },
+  "devDependencies": {
+    "@antseed/node": "workspace:*",
+    "typescript": "catalog:",
+    "vitest": "^2.0.0"
+  }
+}

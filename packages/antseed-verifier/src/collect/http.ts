@@ -23,16 +23,28 @@ const FETCH_TIMEOUT_MS = 20_000
 /** The most of an evidence response that is read, so a hostile endpoint cannot force an OOM parse. */
 export const MAX_EVIDENCE_RESPONSE_BYTES = 4 * 1024 * 1024
 
+/** An evidence endpoint answered with an HTTP error. */
+export class EvidenceHttpError extends Error {
+  constructor(what: string, readonly status: number) {
+    super(`${what} HTTP ${status}`)
+  }
+}
+
 /**
  * Fetch evidence JSON from a provider: no redirects, so it comes from the configured URL's origin,
  * which the buyer checks; a body counted as it arrives, whatever content-length says; strict JSON.
  */
-export async function fetchEvidenceJson(url: string, what: string, headers: Record<string, string> = {}): Promise<unknown> {
+export async function fetchEvidenceJson(
+  url: string,
+  what: string,
+  headers: Record<string, string> = {},
+  maxBytes = MAX_EVIDENCE_RESPONSE_BYTES,
+): Promise<unknown> {
   const resp = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
-  if (!resp.ok) throw new Error(`${what} HTTP ${resp.status}`)
+  if (!resp.ok) throw new EvidenceHttpError(what, resp.status)
   const chunks: Uint8Array[] = []
-  const tooLarge = () => new Error(`${what} response is larger than ${MAX_EVIDENCE_RESPONSE_BYTES} bytes`)
-  if (Number(resp.headers.get('content-length')) > MAX_EVIDENCE_RESPONSE_BYTES) {
+  const tooLarge = () => new Error(`${what} response is larger than ${maxBytes} bytes`)
+  if (Number(resp.headers.get('content-length')) > maxBytes) {
     await resp.body?.cancel()
     throw tooLarge()
   }
@@ -40,7 +52,7 @@ export async function fetchEvidenceJson(url: string, what: string, headers: Reco
   // Leaving the loop by a throw also cancels the rest of the body.
   for await (const chunk of resp.body ?? []) {
     size += chunk.length
-    if (size > MAX_EVIDENCE_RESPONSE_BYTES) throw tooLarge()
+    if (size > maxBytes) throw tooLarge()
     chunks.push(chunk)
   }
   return parseStrictJson(Buffer.concat(chunks).toString('utf8'))

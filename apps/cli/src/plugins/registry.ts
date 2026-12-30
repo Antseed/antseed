@@ -35,6 +35,8 @@ export interface TrustedPlugin {
    * this machine) without credentials, query or fragment: the CLI and the seller dashboard refuse to save another.
    */
   httpsOnly?: true
+  /** A provider that offers a service through its `extraProtocols` too, so the config may set them. */
+  extraProtocols?: true
 }
 
 export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
@@ -69,6 +71,7 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
     type: 'provider',
     description: 'OpenAI-compatible provider (OpenAI, Together, OpenRouter, API key)',
     package: '@antseed/provider-openai',
+    extraProtocols: true,
   },
   {
     name: 'openai-responses',
@@ -93,6 +96,14 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
     type: 'provider',
     description: 'TypeSafe System One decision-model provider (API key)',
     package: '@antseed/provider-typesafe',
+  },
+  {
+    name: 'chutes-e2ee',
+    type: 'provider',
+    description: 'Chutes confidential GPU E2EE provider (ML-KEM-768 + TDX/GPU attestation)',
+    package: '@antseed/provider-chutes-e2ee',
+    httpsOnly: true,
+    extraProtocols: true,
   },
   {
     name: 'irp-router',
@@ -151,6 +162,11 @@ export function upstreamModelFormat(nameOrPackage: string): UpstreamModelFormat 
 /** Whether a plugin starts only on an https base URL (see `TrustedPlugin.httpsOnly`). */
 export function requiresHttpsBaseUrl(nameOrPackage: string): boolean {
   return trustedPlugin(nameOrPackage)?.httpsOnly === true
+}
+
+/** Whether a plugin's services may set `extraProtocols` (see `TrustedPlugin.extraProtocols`). */
+export function supportsExtraProtocols(nameOrPackage: string): boolean {
+  return trustedPlugin(nameOrPackage)?.extraProtocols === true
 }
 
 /**

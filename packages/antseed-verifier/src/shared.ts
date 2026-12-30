@@ -163,10 +163,10 @@ export function encodeAttestRequest(nonce: Uint8Array, caps: string[], bindChann
  * parse counterparty-controlled bytes (the prover reads buyer requests; the buyer reads
  * seller responses), so a hostile peer must not be able to force an unbounded parse.
  * A response carries the evidence of every cap in base64: Confidential Space evidence alone
- * can take over 500 KiB of it.
+ * can take over 500 KiB of it, and the signed evidence of a machine with 8 to 16 GPUs over 2 MiB.
  */
 const MAX_ATTEST_REQUEST_BYTES = 512 * 1024
-const MAX_ATTEST_RESPONSE_BYTES = 2 * 1024 * 1024
+const MAX_ATTEST_RESPONSE_BYTES = 4 * 1024 * 1024
 
 function assertBodySize(body: Uint8Array, limit: number, what: string): void {
   if (body.length > limit) {

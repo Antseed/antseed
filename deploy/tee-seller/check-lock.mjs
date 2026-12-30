@@ -24,15 +24,15 @@ if (!existsSync(join(verifier, 'dist/image-provenance.js'))) {
 }
 const { TRUSTED_VERIFIER_PLUGINS } = await import(`./${modules}/@antseed/cli/dist/plugins/registry.js`)
 const pinned = TRUSTED_VERIFIER_PLUGINS.find((p) => p.name === 'antseed-verifier')?.version
-const installed = JSON.parse(readFileSync(join(verifier, 'package.json'), 'utf8')).version
-if (pinned !== installed) fail(`verifier ${installed} installed, CLI pins ${pinned}`)
 
 // Every copy of these packages must keep a buyer's request on the measured upstreams and its
 // content out of the seller's logs and databases, which the operator may read:
 //   - provider-core refuses upstream redirects (they would resend the request elsewhere) and never
 //     logs a stream's content;
-//   - buyer-core has the content-free mode the image turns on (ANTSEED_CONTENT_FREE_LOGS).
-const copies = { 'provider-core': [], 'buyer-core': [] }
+//   - buyer-core has the content-free mode the image turns on (ANTSEED_CONTENT_FREE_LOGS);
+//   - antseed-verifier is the pinned version in every copy: a provider plugin checks its upstream with
+//     its own nested copy when npm could not share one.
+const copies = { 'provider-core': [], 'buyer-core': [], 'antseed-verifier': [] }
 const walk = (dir) => {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue
@@ -43,6 +43,10 @@ const walk = (dir) => {
 }
 walk(modules)
 for (const [name, paths] of Object.entries(copies)) if (paths.length === 0) fail(`no @antseed/${name} installed`)
+for (const copy of copies['antseed-verifier']) {
+  const installed = JSON.parse(readFileSync(join(copy, 'package.json'), 'utf8')).version
+  if (pinned !== installed) fail(`${copy} is version ${installed}, CLI pins ${pinned}`)
+}
 for (const core of copies['provider-core']) {
   const relay = readFileSync(join(core, 'dist/http-relay.js'), 'utf8')
   if (!relay.includes("this._config.redirect ?? 'error'")) {

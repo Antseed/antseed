@@ -204,7 +204,7 @@ plugins/*    provider-anthropic, provider-claude-code, provider-claude-oauth,
              provider-openai, provider-openai-responses, provider-local-llm,
              provider-typesafe, provider-venice-video, provider-fal-video,
              provider-fal-image, provider-alibaba-video, provider-runware-video, provider-runware-image,
-             provider-irp-router, provider-free-model-router, router-local
+             provider-irp-router, provider-free-model-router, provider-chutes-e2ee, router-local
 apps/*       @antseed/cli, @antseed/payments
              @antseed/ants, @antseed/relay, @antseed/gateway-console
 ```

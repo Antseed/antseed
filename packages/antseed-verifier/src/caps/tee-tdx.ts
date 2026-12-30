@@ -33,7 +33,7 @@ import { composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuil
 /** A provider quote's declared report_data binding: a frozen scheme id + its string ingredients. */
 export interface ReportDataBinding {
   scheme: string
-  ingredients: Pick<BindingIngredients, 'peerId' | 'e2ePubkey' | 'keysetDigest' | 'channelBinding'>
+  ingredients: BindingIngredients
 }
 
 /**
@@ -103,6 +103,8 @@ export type VerifyQuoteFn = (
  */
 export interface ParsedTdxQuote {
   quoteEvidence: Uint8Array
+  /** The raw TDX quote that was verified, decoded from the evidence. */
+  quoteBytes?: Uint8Array
   status: string
   td: TdMeasurements | null
   /** The provider-declared report_data binding, if the evidence carried one. */
@@ -212,10 +214,11 @@ function decodeTeeTdxEnvelope(envelope: unknown): Omit<TeeTdxEvidence, 'quote'> 
   if (parsed.origin !== undefined && typeof parsed.origin !== 'string') {
     throw new Error('tee-tdx evidence "origin" is not a string')
   }
+  const binding = parsed.binding !== undefined ? decodeBinding(parsed.binding) : undefined
   return {
     quote,
     ...(parsed.collateral !== undefined ? { collateral: parsed.collateral } : {}),
-    ...(parsed.binding !== undefined ? { binding: parsed.binding } : {}),
+    ...(binding !== undefined ? { binding } : {}),
     ...(eventLog !== undefined ? { eventLog } : {}),
     ...(parsed.rawEventLog !== undefined ? { rawEventLog: parsed.rawEventLog } : {}),
     ...(parsed.vmConfig !== undefined ? { vmConfig: parsed.vmConfig } : {}),
@@ -223,6 +226,17 @@ function decodeTeeTdxEnvelope(envelope: unknown): Omit<TeeTdxEvidence, 'quote'> 
     ...(parsed.imageBuild !== undefined ? { imageBuild: parsed.imageBuild } : {}),
     ...(parsed.origin !== undefined ? { origin: parsed.origin } : {}),
   }
+}
+
+/** The seller's word for how its quote is bound, so its types are checked before anything relies on them. */
+function decodeBinding(raw: unknown): ReportDataBinding {
+  if (!isObj(raw)) throw new Error('tee-tdx evidence "binding" is not an object')
+  const { scheme, ingredients } = raw
+  if (typeof scheme !== 'string' || scheme.length === 0) throw new Error('tee-tdx evidence "binding" names no scheme')
+  if (!isObj(ingredients) || !Object.values(ingredients).every((value) => typeof value === 'string')) {
+    throw new Error('tee-tdx evidence "binding" ingredients are not a map of strings')
+  }
+  return { scheme, ingredients }
 }
 
 /** Verify the evidence's image build record, if any, into the images it approves or why it approves none. */
@@ -305,7 +319,7 @@ export async function verifyTdxEvidence(
   try {
     const raw = await verifyQuote(quote, collateral, nowSecs)
     return {
-      quoteEvidence: evidence, status: raw.status, td: raw.td,
+      quoteEvidence: evidence, quoteBytes: quote, status: raw.status, td: raw.td,
       ...(binding ? { binding } : {}), ...(eventLog !== undefined ? { eventLog } : {}), ...(appCompose !== undefined ? { appCompose } : {}),
       ...(rawEventLog !== undefined ? { rawEventLog } : {}), ...(vmConfig !== undefined ? { vmConfig } : {}),
       ...(origin !== undefined ? { origin } : {}), ...(await verifiedImageBuild(imageBuild)),
@@ -432,6 +446,7 @@ function recordSellerNode(
   checked: CheckedSellerConfig,
 ): string[] {
   const upstreams = [...new Set(checked.upstreams.map((u) => u.origin))].sort()
+  const plugins = [...new Set(checked.upstreams.map((u) => u.plugin))].sort()
   if (input.round) {
     let sellerConfig: AttestedSellerConfig | undefined
     const configJson = returnedConfigJson(checked.configJson)
@@ -448,7 +463,7 @@ function recordSellerNode(
         ...bodyInjectFields,
       }
     }
-    input.round.sellerNode = { upstreams, ...(sellerConfig ? { sellerConfig } : {}) }
+    input.round.sellerNode = { upstreams, plugins, ...(sellerConfig ? { sellerConfig } : {}) }
   }
   return upstreams
 }
@@ -544,7 +559,7 @@ export function makeTdxCap(
         ? { scheme: antseedRdV1.id, ingredients: { peerId: input.peerId, ...(channelBinding ? { channelBinding } : {}) } }
         : p.binding
       if (binding) {
-        const bad = verifyReportData(binding.scheme, p.td.reportData, input.nonce, binding.ingredients)
+        const bad = verifyReportData(binding.scheme, p.td.reportData, input.nonce, binding.ingredients, p.quoteBytes)
         if (bad) return { claim, ok: false, detail: bad }
       }
       const freshness = binding
@@ -563,6 +578,7 @@ export function makeTdxCap(
             teeVerified: true,
             // A declared binding that did not match has already failed above.
             freshnessBound: binding !== undefined,
+            ...(binding ? { bindingScheme: binding.scheme } : {}),
             // Without a verified seller node the origin is only the seller's word.
             ...(input.round.sellerNode && p.origin ? { origin: p.origin } : {}),
           }

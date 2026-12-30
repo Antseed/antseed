@@ -44,6 +44,8 @@ The **prover** (seller) reads its config from the environment, never from buyer-
 | `ANTSEED_VERIFIER_DSTACK_SOCKET` | override the dstack guest-agent socket path (default `/var/run/dstack.sock`) |
 | `ANTSEED_VERIFIER_PROVIDER_ADAPTER` | in-process provider adapter id (`chutes`, `aci`). It fetches provider evidence directly, no shim. See [CHUTES.md](./CHUTES.md) or [REDPILL.md](./REDPILL.md) |
 | `ANTSEED_VERIFIER_PROVIDER_ACI_URL` | ACI adapter attestation URL, allowed as a literal TEE seller setting. Falls back to the legacy `ACI_ATTESTATION_URL` |
+| `ANTSEED_VERIFIER_PROVIDER_CHUTES_CHUTE` | Chutes adapter: chute ids or model names (each of exactly one public confidential chute), comma-separated, tried in order. Falls back to `CHUTES_CHUTE` |
+| `ANTSEED_VERIFIER_PROVIDER_CHUTES_API_BASE` | Chutes adapter: API base URL (https; default `https://api.chutes.ai`). Falls back to `CHUTES_API_BASE` |
 | `ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL` | generic provider evidence route (`{nonce}` → hex nonce). The manual alternative to an adapter |
 | `ANTSEED_VERIFIER_PROVIDER_TEE_FIELD` | JSON field with the base64 provider quote (default `quote`) |
 | `ANTSEED_VERIFIER_PROVIDER_GPU_FIELD` | JSON field with per-GPU NVIDIA CC evidence → enables `seller-provider-gpu-cc` |
@@ -58,7 +60,7 @@ The **buyer** needs no special hardware. Optional policy knobs:
 | `ANTSEED_VERIFIER_REQUIRED_CAPS` | comma-separated capabilities that gate the overall `ok` (default `seller-node-tee-genuine,seller-bound`). For example, a provenance buyer sets `seller-provider-tee-genuine,seller-bound` to require the downstream provider's TEE |
 | `ANTSEED_VERIFIER_CS_JWKS_URL` | buyer: override Google's Confidential Space token signing keys URL |
 | `ANTSEED_VERIFIER_NODE_BUILDS` | buyer: extra approved dstack OS releases, OS image hashes and seller images, JSON `{ "os": [{ name, mrtd, rtmr0, rtmr1, rtmr2 }], "osImages": [{ name, hash }], "images": [{ version, digest }] }` (inline or `@/path/to/file.json`), added to the built-in lists. `osImages` hashes are 64 lowercase hex |
-| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | approved-measurement allow-list (inline JSON or `@/path.json`) for `measured-image` |
+| `ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY` | approved-measurement allow-list for `measured-image`: `{ "approvedMeasurements": [{ name?, mrtd, rtmr0?, rtmr1?, rtmr2?, rtmr3? }] }`, inline or `@/path.json`. It replaces the built-in list (`APPROVED_PROVIDER_MEASUREMENTS`: audited Phala, 0G and Chutes builds, each at its provider's own address; Chutes entries [ask for more](./CHUTES.md#what-a-buyers-built-in-list-accepts)). One that can't be read fails the check |
 | `ANTSEED_VERIFIER_STRICT_TCB` | `true` requires TCB exactly `UpToDate` (default also accepts `SWHardeningNeeded`) |
 | `ANTSEED_VERIFIER_NRAS_URL` / `_NRAS_JWKS_URL` | override NVIDIA NRAS endpoints for `gpu-cc` |
 
@@ -81,13 +83,13 @@ There is no separate process. The SDK core stays provider-neutral. Each adapter 
 module that loads lazily. Two adapters are available:
 
 ```bash
-export ANTSEED_VERIFIER_PROVIDER_ADAPTER=chutes   # + CHUTES_API_KEY, CHUTES_CHUTE
+export ANTSEED_VERIFIER_PROVIDER_ADAPTER=chutes   # + CHUTES_API_KEY, ANTSEED_VERIFIER_PROVIDER_CHUTES_CHUTE
 export ANTSEED_VERIFIER_PROVIDER_ADAPTER=aci      # + ANTSEED_VERIFIER_PROVIDER_ACI_URL (RedPill / dstack ACI)
 ```
 
 The adapter fetches the provider's fresh, nonce-bound quote. It declares its frozen `report_data`
-scheme (`nonce-pubkey-sha256-v1` for Chutes, `aci-keyset-v1` for ACI). The buyer verifies the
-scheme unchanged. Full setup: [CHUTES.md](./CHUTES.md) · [REDPILL.md](./REDPILL.md) · [PHALA.md](./PHALA.md)
+scheme (`chutes-workload-v1` for Chutes from VM image 1.6.0 and `nonce-pubkey-sha256-v1` before it,
+`aci-keyset-v1` for ACI). The buyer verifies the scheme unchanged. Full setup: [CHUTES.md](./CHUTES.md) · [REDPILL.md](./REDPILL.md) · [PHALA.md](./PHALA.md)
 (run the seller node in a dstack TDX CVM).
 
 ---

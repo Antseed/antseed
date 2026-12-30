@@ -9,8 +9,8 @@ import { providerClaimsCapability } from './provider-claims.js'
  * Registration order defines both the advertised menu order and the seller's collect order.
  * Invariant: seller-bound signs over the whole bundle, so every evidence-producing cap (the
  * TDX caps, gpu-cc and provider-claims) must be registered before seller-bound. They are then
- * already collected when it builds the digest it signs. measured-image derives from the
- * provider quote (no own evidence), so its position does not matter.
+ * already collected when it builds the digest it signs. measured-image comes last: it has no
+ * own evidence, and reads what the node, provider and gpu-cc caps verified before it.
  */
 registerCapability(nodeTeeCapability)
 registerCapability(providerTeeCapability)

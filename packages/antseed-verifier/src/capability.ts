@@ -44,6 +44,8 @@ export interface ProviderFacts {
   teeVerified: boolean
   /** The provider's quote declared a report_data scheme and matched it for this round's nonce. */
   freshnessBound: boolean
+  /** The report_data scheme it matched. */
+  bindingScheme?: string
   /** The https origin the passing quote was fetched from, which is the seller node's only upstream. */
   origin?: string
   /** measured-image passed, on a quote bound to this round. */
@@ -54,8 +56,11 @@ export interface ProviderFacts {
 /** What the caps of one round learn for the caps verified after them. */
 export interface VerifyRound {
   providerFacts?: Partial<ProviderFacts>
-  /** Set by a passing seller node cap: the https origins its measured config sends prompts to, plus optional bounded attested config. */
-  sellerNode?: { upstreams: string[]; sellerConfig?: AttestedSellerConfig }
+  /**
+   * Set by a passing seller node cap: the https origins its measured config sends prompts to, the
+   * plugins that send them (short names, e.g. "openai"), plus optional bounded attested config.
+   */
+  sellerNode?: { upstreams: string[]; plugins: string[]; sellerConfig?: AttestedSellerConfig }
 }
 
 /**
@@ -68,6 +73,8 @@ export interface AttestedTeeFacts {
   providerTeeVerified: boolean
   /** True only when the provider's quote matched a declared report_data scheme for this round. */
   providerFreshnessBound: boolean
+  /** The scheme it matched: Chutes' own ones show the provider is Chutes, whatever address it was reached at. */
+  providerBindingScheme?: string
   /** True only when measured-image passed on a quote bound to this round. */
   providerMeasured: boolean
   providerGpuCcStatus: 'passed' | 'failed' | 'absent'

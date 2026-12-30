@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { randomBytes } from 'node:crypto'
-import { collectViaHttp, collectJsonFieldViaHttp } from './http.js'
+import { collectViaHttp, collectJsonFieldViaHttp, fetchEvidenceJson } from './http.js'
 
 const NONCE = randomBytes(32)
 const HEX = Buffer.from(NONCE).toString('hex')
@@ -59,6 +59,14 @@ describe('evidence response limits', () => {
 
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { headers: { 'content-length': '4194305' } })))
     await expect(collectViaHttp('https://x.example/att', NONCE, 'quote')).rejects.toThrow(/larger than/)
+  })
+
+  it('reads up to another limit when the caller names one', async () => {
+    const body = JSON.stringify({ pad: 'x'.repeat(5 * 1024 * 1024) })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body)))
+    await expect(fetchEvidenceJson('https://x.example', 'evidence', {}, 6 * 1024 * 1024)).resolves.toHaveProperty('pad')
+    await expect(fetchEvidenceJson('https://x.example', 'evidence')).rejects.toThrow(/larger than 4194304 bytes/)
+    await expect(fetchEvidenceJson('https://x.example', 'evidence', {}, 100)).rejects.toThrow(/larger than 100 bytes/)
   })
 
   it('refuses a repeated key and never follows a redirect', async () => {

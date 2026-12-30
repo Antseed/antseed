@@ -4,6 +4,7 @@ import prover from './prover.js'
 import { decodeAttestResponse, encodeAttestRequest } from './shared.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
 import { decodeTeeTdxEvidence } from './caps/tee-tdx.js'
+import { CHUTE_ID } from './chutes-evidence.fixture.js'
 
 /**
  * Seller-side opt-in semantics: the prover offers only the capabilities that the buyer
@@ -34,6 +35,9 @@ const ENV_KEYS = [
   'ANTSEED_VERIFIER_PROVIDER_ADAPTER',
   'CHUTES_API_KEY',
   'CHUTES_CHUTE',
+  'CHUTES_API_BASE',
+  'ANTSEED_VERIFIER_PROVIDER_CHUTES_CHUTE',
+  'ANTSEED_VERIFIER_PROVIDER_CHUTES_API_BASE',
 ] as const
 let saved: Record<string, string | undefined>
 
@@ -94,7 +98,7 @@ describe('prover — in-process provider adapter', () => {
     delete process.env['ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL'] // use the adapter path only
     process.env['ANTSEED_VERIFIER_PROVIDER_ADAPTER'] = 'chutes'
     process.env['CHUTES_API_KEY'] = 'k'
-    process.env['CHUTES_CHUTE'] = 'mychute'
+    process.env['CHUTES_CHUTE'] = CHUTE_ID
     const quoteBytes = randomBytes(64)
     // Chutes serves the pubkey and the quote from two endpoints; the adapter joins them.
     vi.stubGlobal('fetch', vi.fn(async (u: string) => Response.json(String(u).includes('/e2e/instances/')

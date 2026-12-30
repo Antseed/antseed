@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, resolvePluginPackage, videoProviderName } from './registry.js'
+import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, resolvePluginPackage, supportsExtraProtocols, videoProviderName } from './registry.js'
 
 test('trusted plugin registry keeps typed lists and verifier invariants', () => {
   assert.deepEqual(TRUSTED_PLUGINS, [
@@ -30,6 +30,11 @@ test('the CLI pins the antseed-verifier version of this repository, which the de
   assert.equal(pin, manifest.version, 'a verifier bump must move its pin in registry.ts, or the desktop installs a verifier its own CLI refuses')
 })
 
+test('supportsExtraProtocols names the plugins that read a service\'s extraProtocols, by alias or package', () => {
+  for (const name of ['openai', '@antseed/provider-openai', 'chutes-e2ee', '@antseed/provider-chutes-e2ee']) assert.equal(supportsExtraProtocols(name), true, name)
+  for (const name of ['anthropic', 'openai-responses', 'local-llm', 'antseed-verifier', '@antseed/provider-anthropic', 'unknown', 'constructor', '']) assert.equal(supportsExtraProtocols(name), false, name)
+})
+
 test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs, by alias or package', () => {
   assert.equal(requiredUnitBillingProtocol('runware-video'), 'fal-video')
   assert.equal(requiredUnitBillingProtocol('@antseed/provider-runware-video'), 'fal-video')
@@ -41,6 +46,7 @@ test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs
   assert.equal(knownUpstreamModels('fal-video'), undefined)
   assert.equal(requiresHttpsBaseUrl('runware-video'), true)
   assert.equal(requiresHttpsBaseUrl('runware-image'), true)
+  assert.equal(requiresHttpsBaseUrl('chutes-e2ee'), true)
   assert.equal(requiresHttpsBaseUrl('fal-video'), false)
   assert.equal(requiredUnitBillingProtocol('@someone/other-plugin'), undefined)
 })

@@ -9,6 +9,7 @@ import type {
   TokenPricingUsdPerMillion,
 } from './types.js';
 import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
+import { supportsExtraProtocols } from '../plugins/registry.js';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
@@ -252,8 +253,8 @@ function validateSellerProviders(
       } else if (serviceCfg.imageEditModel !== undefined && !isVeniceOpenAiProvider(providerCfg) && !FAL_IMAGE_PLUGINS.has(providerCfg.plugin?.trim())) {
         errors.push(`${servicePath}.imageEditModel requires the fal-image plugin or the openai plugin with a Venice baseUrl (https://api.venice.ai/api)`);
       }
-      if (serviceCfg.extraProtocols !== undefined && !OPENAI_PLUGINS.has(providerCfg.plugin?.trim())) {
-        errors.push(`${servicePath}.extraProtocols requires the openai plugin`);
+      if (serviceCfg.extraProtocols !== undefined && !supportsExtraProtocols(providerCfg.plugin?.trim())) {
+        errors.push(`${servicePath}.extraProtocols requires the openai or chutes-e2ee plugin`);
       }
       if (serviceCfg.pricing) {
         validatePricingLeaf(`${servicePath}.pricing`, serviceCfg.pricing, errors);

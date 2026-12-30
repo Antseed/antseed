@@ -62,10 +62,11 @@ const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
 /**
  * Settings an operator may set in the open (the buyer reads them): the peer id, provider
  * attestation settings, the request-body fields the openai plugin adds (OPENAI_BODY_INJECT_JSON,
- * which cannot change where a request goes) and the Base RPC URLs (they never see a request;
+ * which cannot change where a request goes), the Chutes chutes the chutes-e2ee plugin is pinned to
+ * (it still encrypts only to an attested instance, at the config's upstream) and the Base RPC URLs (they never see a request;
  * URLs holding API keys belong in secrets, since buyers read open settings).
  */
-const LITERAL_ENV_NAMES = new Set(['ANTSEED_TEE_PEER_ID', ...RPC_ENVS, BODY_INJECT_ENV])
+const LITERAL_ENV_NAMES = new Set(['ANTSEED_TEE_PEER_ID', ...RPC_ENVS, BODY_INJECT_ENV, 'CHUTES_E2EE_CHUTE_IDS_JSON'])
 const VERIFIER_PROVIDER_ENV = /^ANTSEED_VERIFIER_PROVIDER_[A-Z0-9_]+$/
 export function isLiteralEnvName(name: string): boolean {
   return LITERAL_ENV_NAMES.has(name) || VERIFIER_PROVIDER_ENV.test(name)

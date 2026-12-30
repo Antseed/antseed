@@ -3,5 +3,6 @@
   "anthropic": { "defaultUrl": "https://api.anthropic.com", "baseUrl": false },
   "typesafe": { "defaultUrl": "https://api.typesafe.ai", "baseUrl": true },
   "venice-video": { "defaultUrl": "https://api.venice.ai", "baseUrl": true },
-  "alibaba-video": { "defaultUrl": "https://dashscope-intl.aliyuncs.com", "baseUrl": true }
+  "alibaba-video": { "defaultUrl": "https://dashscope-intl.aliyuncs.com", "baseUrl": true },
+  "chutes-e2ee": { "defaultUrl": "https://api.chutes.ai", "baseUrl": true, "fallbacks": false }
 }

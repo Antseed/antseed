@@ -111,7 +111,7 @@ describe('attestation request codec (multi-cap)', () => {
 
 it.each([
   { kind: 'request', decode: decodeAttestRequest, limit: 512 * 1024 },
-  { kind: 'response', decode: decodeAttestResponse, limit: 2 * 1024 * 1024 },
+  { kind: 'response', decode: decodeAttestResponse, limit: 4 * 1024 * 1024 },
 ])('enforces the attestation $kind body limit before parsing', ({ kind, decode, limit }) => {
   expect(() => decode(new Uint8Array(limit + 1))).toThrow(`attestation ${kind} exceeds ${limit} bytes`)
   // A body of exactly the limit reaches JSON.parse.

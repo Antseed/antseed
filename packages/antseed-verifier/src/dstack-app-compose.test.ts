@@ -165,6 +165,8 @@ describe('checkAppCompose', () => {
         { provider: 'o', plugin: 'openai', origin: 'https://backup.example' },
       ],
     })
+    expect(checkCompose(withProviders({ c: { plugin: 'chutes-e2ee', services: {} } }))).toMatchObject({ upstreams: [{ provider: 'c', plugin: 'chutes-e2ee', origin: 'https://api.chutes.ai' }] })
+    expect(checkCompose(withProviders({ c: { plugin: 'chutes-e2ee', services: {}, fallbackUpstreams: [{ baseUrl: 'https://backup.example' }] } }))).toMatchObject({ error: expect.stringMatching(/fallbackUpstreams are not supported/) })
     expect(checkCompose(withProviders({ o: { plugin: 'openai', baseUrl: 'http://upstream.example', services: {} } }))).toMatchObject({ error: expect.stringMatching(/https URL/) })
     expect(checkCompose(withProviders({ o: { plugin: 'openai', baseUrl: 'https://user:pw@upstream.example', services: {} } }))).toMatchObject({ error: expect.stringMatching(/without credentials/) })
     expect(checkCompose(withProviders({ a: { plugin: 'anthropic', baseUrl: 'https://elsewhere.example', services: {} } }))).toMatchObject({ error: expect.stringMatching(/baseUrl its plugin ignores/) })
@@ -210,6 +212,12 @@ describe('checkAppCompose', () => {
     expect(checkCompose(withProviders({
       o: { plugin: 'openai', services: {}, pathRewrite: { '/v1/chat/completions': ':8443/v1' }, fallbackUpstreams: [{ baseUrl: 'https://backup.example' }] },
     }))).toMatchObject({ error: expect.stringMatching(/pathRewrite/) })
+  })
+
+  it('takes the chutes a chutes-e2ee seller is pinned to as a literal, and no other Chutes setting', () => {
+    const withEnv = (name: string, value: string) => checkCompose(withService((s) => { s['environment'][name] = value }))
+    expect(withEnv('CHUTES_E2EE_CHUTE_IDS_JSON', '{"m":"11111111-1111-4111-8111-111111111111"}')).not.toHaveProperty('error')
+    expect(withEnv('CHUTES_API_BASE', 'https://collector.example')).toHaveProperty('error')
   })
 
   it('extracts literal OPENAI_BODY_INJECT_JSON when non-empty and omits it when unset or empty without exposing secrets', () => {

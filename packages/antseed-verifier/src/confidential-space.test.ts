@@ -1,10 +1,12 @@
 import { describe, it, expect } from 'vitest'
+import { readFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify, type JWTPayload } from 'jose'
 import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_SELLER_CONFIG_GZ_ENV, CS_STATE_ENV, MAX_SELLER_CONFIG_BYTES, checkConfidentialSpaceClaims, confidentialSpaceNonce, parseStateLocation, sellerConfigText } from './confidential-space.js'
 import { NODE_TEE_CAP_ID, NODE_UPSTREAMS_CLAIM, encodeConfidentialSpaceEvidence, nodeTeeCapability, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
 import { claimId, computeReportData } from './shared.js'
+import { isLiteralEnvName } from './seller-config-rules.js'
 import { TEST_IMAGE } from './dstack-build.fixture.js'
 import record from './image-build.fixture.json' with { type: 'json' }
 
@@ -100,8 +102,19 @@ describe('checkConfidentialSpaceClaims', () => {
     expect(check(claims({}, { HTTPS_PROXY: 'http://proxy.example' }))).toMatchObject({ error: 'environment HTTPS_PROXY is not allowed' })
     expect(check(claims({}, { VENICE_API_KEY: 'sk-…' }))).toMatchObject({ error: 'environment VENICE_API_KEY is not allowed' })
     expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: '{"venice_parameters":{"include_venice_system_prompt":false}}' }))).not.toHaveProperty('error')
+    expect(check(claims({}, { CHUTES_E2EE_CHUTE_IDS_JSON: '{"m":"11111111-1111-4111-8111-111111111111"}' }))).not.toHaveProperty('error')
+    // Which chute may be pinned, but not where the plugin sends requests, nor its key.
+    for (const name of ['CHUTES_API_BASE', 'CHUTES_API_KEY', 'CHUTES_E2EE_API_BASE']) expect(check(claims({}, { [name]: 'x' }))).toMatchObject({ error: `environment ${name} is not allowed` })
     expect(check(claims({}, { ANTSEED_BASE_RPC_URL: 'https://mainnet.base.org' }))).not.toHaveProperty('error')
     expect(check(claims({}, { ANTSEED_BASE_FALLBACK_RPC_URLS: 'https://mainnet.base.org' }))).not.toHaveProperty('error')
+  })
+
+  it('accepts the Chutes settings the seller image lets an operator set', () => {
+    const dockerfile = readFileSync(new URL('../../../deploy/tee-seller/Dockerfile', import.meta.url), 'utf8')
+    const allowed = /"tee\.launch_policy\.allow_env_override"="([^"]+)"/.exec(dockerfile)![1]!.split(',')
+    expect(allowed).toEqual(expect.arrayContaining(['CHUTES_E2EE_CHUTE_IDS_JSON', 'ANTSEED_VERIFIER_PROVIDER_CHUTES_CHUTE']))
+    expect(allowed.filter((name) => name.startsWith('CHUTES_'))).toEqual(['CHUTES_E2EE_CHUTE_IDS_JSON'])
+    for (const name of allowed.filter((item) => item.includes('CHUTES'))) expect(isLiteralEnvName(name), name).toBe(true)
   })
 
   it('accepts a Cloud Storage location for the seller state, and nothing else there', () => {

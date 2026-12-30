@@ -31,7 +31,10 @@ test('media runtime configuration maps each seller endpoint to its credentials a
 });
 import { DEFAULT_MIN_SETTLE_DELTA_STR } from '@antseed/node/payments';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e';
+import type { AntseedProviderPlugin } from '@antseed/node';
 import { createDefaultConfig } from '../../../config/defaults.js';
+import { configFromObject } from '../../../config/loader.js';
+import { buildPluginConfig } from '../../../plugins/loader.js';
 import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js';
 import { SellerAlerts } from '../../../seller-alerts/alerts.js';
 import { alertOverridesPath, alertSecretsPath, writeAlertOverrides, writeAlertSecrets } from '../../../seller-alerts/settings.js';
@@ -352,6 +355,69 @@ test('buildSellerPluginRuntimeEnv maps base URL and API key to TYPESAFE_* for th
   } finally {
     delete process.env['TEST_DECISIONS_KEY'];
   }
+});
+
+test('buildSellerPluginRuntimeEnv maps base URL, API key and model names to the chutes-e2ee plugin', () => {
+  const config = createDefaultConfig();
+  config.seller.providers = {
+    chutes: {
+      plugin: 'chutes-e2ee',
+      baseUrl: 'https://chutes.example.test',
+      apiKeyEnv: 'TEST_CHUTES_KEY',
+      services: {
+        'deepseek-v3.2': { upstreamModel: 'deepseek-ai/DeepSeek-V3.2-TEE' },
+      },
+    },
+  };
+  process.env['TEST_CHUTES_KEY'] = 'cpk-test';
+  try {
+    const runtimeEnv = buildSellerPluginRuntimeEnv(config.seller, 'chutes');
+    assert.equal(runtimeEnv['CHUTES_BASE_URL'], 'https://chutes.example.test');
+    assert.equal(runtimeEnv['CHUTES_API_KEY'], 'cpk-test');
+    assert.equal(runtimeEnv['ANTSEED_ALLOWED_SERVICES'], 'deepseek-v3.2');
+    assert.deepEqual(JSON.parse(runtimeEnv['ANTSEED_SERVICE_ALIAS_MAP_JSON'] ?? ''), { 'deepseek-v3.2': 'deepseek-ai/DeepSeek-V3.2-TEE' });
+    assert.equal(runtimeEnv['OPENAI_API_KEY'], undefined);
+  } finally {
+    delete process.env['TEST_CHUTES_KEY'];
+  }
+});
+
+test('extraProtocols of a chutes-e2ee service reach the provider the plugin makes from the config', async () => {
+  const chuteId = '11111111-1111-4111-8111-111111111111';
+  const config = configFromObject({ seller: { providers: { chutes: {
+    plugin: 'chutes-e2ee',
+    baseUrl: 'https://chutes.example.test',
+    apiKeyEnv: 'TEST_CHUTES_KEY',
+    services: {
+      model: { upstreamModel: 'example/Model-TEE', extraProtocols: ['openai-responses', 'anthropic-messages'] },
+      'chat-only': { upstreamModel: 'example/Other-TEE' },
+    },
+  } } } });
+  process.env['TEST_CHUTES_KEY'] = 'cpk-test';
+  process.env['CHUTES_E2EE_CHUTE_IDS_JSON'] = JSON.stringify({ model: chuteId });
+  try {
+    // The CLI loads plugins at run time and does not depend on them, so this one comes from its build.
+    const built = new URL('../../../../../../plugins/provider-chutes-e2ee/dist/index.js', import.meta.url).href;
+    const { default: plugin } = await import(built) as { default: AntseedProviderPlugin };
+    const pluginConfig = buildPluginConfig(plugin.configSchema ?? [], buildSellerPluginRuntimeEnv(config.seller, 'chutes'));
+    // Set in the seller's environment, not in its config.
+    assert.equal(pluginConfig['CHUTES_E2EE_CHUTE_IDS_JSON'], JSON.stringify({ model: chuteId }));
+    const provider = await plugin.createProvider(pluginConfig);
+    assert.deepEqual(provider.services, ['model', 'chat-only']);
+    assert.deepEqual(provider.serviceApiProtocols, {
+      model: ['openai-chat-completions', 'openai-responses', 'anthropic-messages'],
+      'chat-only': ['openai-chat-completions'],
+    });
+  } finally {
+    delete process.env['TEST_CHUTES_KEY'];
+    delete process.env['CHUTES_E2EE_CHUTE_IDS_JSON'];
+  }
+});
+
+test('extraProtocols are refused on a plugin that would not read them', () => {
+  const withPlugin = (plugin: string) => () => configFromObject({ seller: { providers: { main: { plugin, services: { model: { extraProtocols: ['anthropic-messages'] } } } } } });
+  for (const plugin of ['openai', '@antseed/provider-openai', 'chutes-e2ee', '@antseed/provider-chutes-e2ee']) assert.doesNotThrow(withPlugin(plugin), plugin);
+  for (const plugin of ['anthropic', 'local-llm', '@example/provider-other']) assert.throws(withPlugin(plugin), /extraProtocols requires the openai or chutes-e2ee plugin/, plugin);
 });
 
 test('buildSellerPluginRuntimeEnv maps apiKeyEnv to ANTHROPIC_API_KEY and baseUrl to OPENAI_RESPONSES_BASE_URL', () => {
