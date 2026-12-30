@@ -415,6 +415,23 @@ describe('stripInternalToolCalls', () => {
     expect(stripped.stop_reason).toBe('end_turn');
   });
 
+  it.each(['length', 'content_filter', 'error', 'stop', null, undefined])('keeps finish_reason %s when all tool_calls are removed (OpenAI)', (finish_reason) => {
+    const message = { tool_calls: [{ id: 'tc1', function: { name: 'antseed_load_knowledge', arguments: '{}' } }] };
+    const stripped = stripInternalToolCalls({ choices: [{ message, finish_reason }] }, 'openai');
+    expect(stripped.choices).toEqual([{ message: {}, finish_reason }]);
+    expect(stripInternalToolCalls({ choices: [{ message, finish_reason: 'function_call' }] }, 'openai').choices).toEqual([{ message: {}, finish_reason: 'stop' }]);
+  });
+
+  it.each(['max_tokens', 'refusal', 'end_turn', null, undefined])('keeps stop_reason %s when all tool_use is removed (Anthropic)', (stop_reason) => {
+    const content = [{ type: 'tool_use', id: 'tc1', name: 'antseed_load_knowledge', input: {} }];
+    expect(stripInternalToolCalls({ content, stop_reason }, 'anthropic')).toEqual({ content: [], stop_reason });
+  });
+
+  it.each(['incomplete', 'cancelled', 'failed', 'completed', undefined])('keeps status %s when all function_calls are removed (Responses)', (status) => {
+    const output = [{ type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{}' }];
+    expect(stripInternalToolCalls({ output, status }, 'openai-responses')).toEqual({ output: [], status });
+  });
+
   it('strips antseed_* calls, keeps buyer calls (Responses)', () => {
     const response = {
       output: [

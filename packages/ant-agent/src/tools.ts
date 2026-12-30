@@ -115,10 +115,15 @@ export function injectTools(
   return { ...body, tools: existing };
 }
 
-/** The body of a call that has to answer: it may call no tool. One that also has tools of the buyer stays as it is, because the answer can be a call of those. */
-export function withoutToolCalls(body: Record<string, unknown>, format: RequestFormat): Record<string, unknown> {
+/**
+ * The body of a call that has to answer, because no tool of the agent runs after it: it offers only the buyer's tools.
+ * Without any it keeps the agent's, and forbids to call them: an upstream can refuse earlier tool calls in a request without tools.
+ */
+export function withoutAgentTools(body: Record<string, unknown>, format: RequestFormat): Record<string, unknown> {
   const tools = Array.isArray(body.tools) ? (body.tools as ({ name?: unknown; function?: { name?: unknown } } | null)[]) : [];
-  if (tools.length === 0 || !tools.every((tool) => isInternal(tool?.function ?? tool))) return body;
+  const buyerTools = tools.filter((tool) => !isInternal(tool?.function ?? tool));
+  if (buyerTools.length === tools.length) return body;
+  if (buyerTools.length > 0) return { ...body, tools: buyerTools };
   return { ...body, tool_choice: format === 'anthropic' ? { type: 'none' } : 'none' };
 }
 
@@ -266,13 +271,14 @@ export const isInternal = (entry: { name?: unknown } | null | undefined): boolea
 
 /**
  * Strip antseed_* tool-call blocks from a response body. One without any, or of another shape, is returned as it is.
+ * If no tool call is left, an answer that ended to call one has just ended. One that was cut off, cancelled or failed still says so.
  */
 export function stripInternalToolCalls(
   responseBody: Record<string, unknown>,
   format: RequestFormat,
 ): Record<string, unknown> {
   if (format === 'openai') {
-    const choices = responseBody.choices as ({ message?: Record<string, unknown> } | null)[] | undefined;
+    const choices = responseBody.choices as ({ message?: Record<string, unknown>; finish_reason?: unknown } | null)[] | undefined;
     if (!Array.isArray(choices)) return responseBody;
     const cleaned = choices.map(choice => {
       const calls = choice?.message?.tool_calls as ({ function?: { name?: unknown } } | null)[] | undefined;
@@ -281,7 +287,8 @@ export function stripInternalToolCalls(
       msg.tool_calls = calls.filter(tc => !isInternal(tc?.function));
       if ((msg.tool_calls as unknown[]).length === 0) {
         delete msg.tool_calls;
-        return { ...choice, message: msg, finish_reason: 'stop' };
+        const endedForTool = choice?.finish_reason === 'tool_calls' || choice?.finish_reason === 'function_call';
+        return { ...choice, message: msg, ...(endedForTool ? { finish_reason: 'stop' } : {}) };
       }
       return { ...choice, message: msg };
     });
@@ -297,7 +304,7 @@ export function stripInternalToolCalls(
     return {
       ...responseBody,
       output: filtered,
-      ...(!hasRemainingFunctionCall ? { status: 'completed' } : {}),
+      ...(!hasRemainingFunctionCall && responseBody.status === 'requires_action' ? { status: 'completed' } : {}),
     };
   }
 
@@ -309,6 +316,6 @@ export function stripInternalToolCalls(
   return {
     ...responseBody,
     content: filtered,
-    ...(!hasRemainingToolUse ? { stop_reason: 'end_turn' } : {}),
+    ...(!hasRemainingToolUse && responseBody.stop_reason === 'tool_use' ? { stop_reason: 'end_turn' } : {}),
   };
 }

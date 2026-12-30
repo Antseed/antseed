@@ -18,10 +18,10 @@ import {
   appendToolLoop,
   isInternal,
   TOOL_PREFIX,
-  withoutToolCalls,
+  withoutAgentTools,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { isEventStream, parseSSEResponse, readEvent, separateEvents, SSE_EVENT_DELIMITER, unreadableIn, type Item } from './sse-parser.js';
+import { isEventStream, parseSSEResponse, readEvent, separateEvents, SSE_EVENT_DELIMITER, type Item } from './sse-parser.js';
 import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
@@ -149,9 +149,9 @@ function forwardChunkAsEvents(
  * runs tools from. Data that can't be read is not taken apart: a tool's name in it hides it.
  */
 function eventHasInternalToolCall(event: string, format: RequestFormat): boolean {
-  const unreadable = unreadableIn(event);
+  const { payloads, unreadable } = readEvent(event);
   if (unreadable.includes(`"name":"${TOOL_PREFIX}`) || unreadable.includes(`"name": "${TOOL_PREFIX}`)) return true;
-  return readEvent(event).payloads.some((payload: Item) => {
+  return payloads.some((payload: Item) => {
     if (format === 'openai-responses') return hasInternalCall(payload);
     if (format === 'anthropic') return isInternal(payload.content_block as { name?: unknown } | undefined);
     const choices = payload.choices as ({ delta?: { tool_calls?: ({ function?: { name?: unknown } } | null)[] } } | null)[] | undefined;
@@ -240,7 +240,7 @@ export async function runAgentLoop(
 
   // Out of iterations or output budget — one final call
   debugLog(`${reqTag}: tool rounds ended after ${usage.calls} of ${maxIterations}, making final call`);
-  if (!usage.hasRoomForRound()) body = withoutToolCalls(body, format);
+  if (!usage.hasRoomForRound()) body = withoutAgentTools(body, format);
   const finalReq: SerializedHttpRequest = {
     ...req,
     body: encoder.encode(JSON.stringify(body)),
@@ -324,51 +324,53 @@ export async function runAgentLoopStream(
   /** What of a call's event the buyer may see. */
   const visible = (event: string): string => (format === 'openai-responses' ? withoutAgentRequest(event, buyerInstructions) : event);
 
-  for (let i = 0; i < maxIterations && usage.hasRoomForRound(); i++) {
-    debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
-
-    const augReq: SerializedHttpRequest = {
-      ...req,
-      body: encoder.encode(JSON.stringify({ ...body, stream: true })),
-    };
-
-    // Stream the call, forwarding whole SSE events to the buyer.
-    // For Anthropic format: suppress message_start on non-first iterations and
-    // message_stop on non-final iterations to maintain one continuous SSE envelope.
-    // For all formats: suppress antseed_* tool call events.
-    let streamResponse: SerializedHttpResponse;
-    let suppressingChunks = false;
+  /**
+   * Make one model call and forward its whole SSE events to the buyer, without a second message_start or
+   * response.created: the calls are one continuous envelope. Unless it `isLast`, the events of a call of the agent's
+   * tools and all after them are hidden.
+   */
+  const callModel = async (isLast: boolean): Promise<{ response: SerializedHttpResponse; requestBody: Uint8Array; end: AnswerEnd; isHidden: boolean; isRetry: boolean }> => {
+    const requestOf = (stream: boolean): SerializedHttpRequest => ({ ...req, body: encoder.encode(JSON.stringify({ ...body, stream })) });
     let end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
+    let isHidden = false;
     const forwardEvent = (event: string): void => {
-      if (suppressingChunks) return;
-      if (eventHasInternalToolCall(event, format)) {
-        suppressingChunks = true;
-        return;
-      }
+      isHidden ||= !isLast && eventHasInternalToolCall(event, format);
+      if (isHidden) return;
       if (isStart(event)) {
-        // Suppress message_start or response.created if we already sent one (one continuous envelope)
         if (messageStartSent) return;
         messageStartSent = true;
       }
       end.event(visible(event));
     };
+    const streamed = requestOf(true);
     try {
-      streamResponse = await streamCall((streaming) => inner.handleRequestStream!(augReq, streaming), end, forwardEvent, () => suppressingChunks);
+      const response = await streamCall((streaming) => inner.handleRequestStream!(streamed, streaming), end, forwardEvent, () => isHidden);
+      return { response, requestBody: streamed.body, end, isHidden, isRetry: false };
     } catch (err) {
       // If streaming fails, retry without streaming. What the failed call still held back is dropped with it. A buyer
       // that already has a part of its answer gets a failure instead: a second answer can't follow the first.
-      debugLog(`${reqTag}: stream failed, ${end.hasContent ? 'ending it' : 'falling back to non-streaming'}`);
-      const augReqNonStream: SerializedHttpRequest = {
-        ...req,
-        body: encoder.encode(JSON.stringify({ ...body, stream: false })),
-      };
-      const failed = end.hasContent ? { requestId: req.requestId, statusCode: 502, headers: {}, body: new Uint8Array(0) } : undefined;
+      const { hasContent } = end;
+      debugLog(`${reqTag}: stream failed, ${hasContent ? 'ending it' : 'falling back to non-streaming'}`);
+      if (hasContent && isLast) {
+        end.release();
+        throw err;
+      }
+      const retry = requestOf(false);
       end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
-      suppressingChunks = false;
-      const response = failed ?? await streamCall(() => inner.handleRequest(augReqNonStream), end, forwardEvent, () => suppressingChunks);
+      isHidden = false;
+      const response = hasContent
+        ? { requestId: req.requestId, statusCode: 502, headers: {}, body: new Uint8Array(0) }
+        : await streamCall(() => inner.handleRequest(retry), end, forwardEvent, () => isHidden);
       if (!streamHeaders) end.jsonStart = response;
-      return finish(response, end, suppressingChunks, true);
+      return { response, requestBody: retry.body, end, isHidden, isRetry: true };
     }
+  };
+
+  for (let i = 0; i < maxIterations && usage.hasRoomForRound(); i++) {
+    debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
+
+    const { response: streamResponse, requestBody, end, isHidden, isRetry } = await callModel(false);
+    if (isRetry) return finish(streamResponse, end, isHidden, true);
 
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
@@ -382,12 +384,12 @@ export async function runAgentLoopStream(
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
       // Suppressed chunks and still done: an internal tool call next to one of the buyer's, for example.
-      const response = finish(streamResponse, end, suppressingChunks);
+      const response = finish(streamResponse, end, isHidden);
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
       return response;
     }
     end.goOn();
-    usage.add(streamResponse, augReq.body);
+    usage.add(streamResponse, requestBody);
 
     // Internal tool calls found — execute them
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -398,19 +400,7 @@ export async function runAgentLoopStream(
 
   // Out of iterations (maxIterations can be 0) or output budget — one final streaming call
   debugLog(`${reqTag}: tool rounds ended after ${usage.calls} of ${maxIterations}, making final streaming call`);
-  if (!usage.hasRoomForRound()) body = withoutToolCalls(body, format);
-  const finalReq: SerializedHttpRequest = {
-    ...req,
-    body: encoder.encode(JSON.stringify({ ...body, stream: true })),
-  };
-  const end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
-  const forwardFinalEvent = (event: string): void => {
-    if (messageStartSent && isStart(event)) return;
-    end.event(visible(event));
-  };
-  const response = await streamCall((streaming) => inner.handleRequestStream!(finalReq, streaming), end, forwardFinalEvent).catch((err: unknown) => {
-    end.release();
-    throw err;
-  });
-  return finish(response, end);
+  if (!usage.hasRoomForRound()) body = withoutAgentTools(body, format);
+  const { response, end, isHidden, isRetry } = await callModel(true);
+  return finish(response, end, isHidden, isRetry);
 }

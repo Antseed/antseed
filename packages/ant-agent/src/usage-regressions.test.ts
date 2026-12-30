@@ -657,12 +657,13 @@ describe('ant-agent usage and framing regressions', () => {
   });
 
   type Limits = Record<string, unknown>;
-  /** An upstream whose every call writes `each` tokens. It calls the agent's tool until it has `rounds` results or the request forbids tools, then it answers. */
+  /** An upstream whose every call writes `each` tokens. It calls the agent's tool until it has `rounds` results or the request does not offer it, then it answers. */
   function writing(format: 'chat' | 'messages' | 'responses', each: number, rounds: number) {
     const requests: Limits[] = [];
     const respond = (req: SerializedHttpRequest, isStream: boolean): SerializedHttpResponse => {
       const request = JSON.parse(decoder.decode(req.body)) as Limits;
-      const isLast = requests.push(request) > rounds || JSON.stringify(request.tool_choice ?? '').includes('none');
+      const offersTool = JSON.stringify(request.tools ?? []).includes('antseed_') && !JSON.stringify(request.tool_choice ?? '').includes('none');
+      const isLast = requests.push(request) > rounds || !offersTool;
       const tool = { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
       const body = {
         chat: () => {
@@ -750,13 +751,46 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
-  it('the last call of a spent budget can still call the buyer\'s own tools', async () => {
+  it.each([
+    ['chat', { max_tokens: 100, tool_choice: 'auto', tools: [{ type: 'function', function: { name: 'get_weather', parameters: {} } }] }],
+    ['responses', { max_output_tokens: 100, tool_choice: 'auto', tools: [{ type: 'function', name: 'get_weather', parameters: {} }] }],
+    ['messages', { max_tokens: 100, tool_choice: { type: 'auto' }, tools: [{ name: 'get_weather', input_schema: {} }] }],
+  ] as const)('the last call of a spent budget offers only the buyer\'s own tools, and every call is billed (%s)', async (format, limits) => {
     passMinutes();
-    const tools = [{ type: 'function', function: { name: 'get_weather', parameters: {} } }];
-    for (const { requests } of await answersTo('chat', { max_tokens: 100, tools }, 100, 5)) {
+    for (const { requests, text, usage } of await answersTo(format, limits, 100, 5)) {
       expect(requests).toHaveLength(4);
-      expect(requests.at(-1)).not.toHaveProperty('tool_choice');
+      for (const request of requests.slice(0, 3)) expect(request.tools).toHaveLength(2);
+      expect(requests.at(-1)).toMatchObject(limits);
+      expect(requests.at(-1)!.tools).toHaveLength(1);
+      expect(text).toContain('It is 42.');
+      expect(usage).toMatchObject({ inputTokens: 40, outputTokens: 400 });
     }
+  });
+
+  // An answer that is cut off or cancelled next to a call of the agent's tool, at the round limit.
+  const cutAnswers = {
+    chat: (reason: string) => jsonOf({ role: 'assistant', content: 'It is', tool_calls: [chatTool] }, reason),
+    messages: (reason: string) => JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'It is' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_load_knowledge', input: {} }], stop_reason: reason, usage: { input_tokens: 1000, output_tokens: 20 } }),
+    responses: (status: string) => JSON.stringify({ id: 'r1', status, ...(status === 'incomplete' ? { incomplete_details: { reason: 'max_output_tokens' } } : {}), output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is' }] }, { type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{}' }], usage: { input_tokens: 1000, output_tokens: 20 } }),
+  };
+  it.each([
+    ['chat', 'length', '"finish_reason":"length"'], ['chat', 'content_filter', '"finish_reason":"content_filter"'], ['chat', 'tool_calls', '"finish_reason":"stop"'],
+    ['messages', 'max_tokens', '"stop_reason":"max_tokens"'], ['messages', 'tool_use', '"stop_reason":"end_turn"'],
+    ['responses', 'incomplete', '"status":"incomplete"'], ['responses', 'completed', '"status":"completed"'], ['responses', 'cancelled', '"status":"cancelled"'],
+  ] as const)('an answer without its call of the agent\'s tool still says how it ended (%s, %s)', async (format, reason, expected) => {
+    const answer = cutAnswers[format](reason);
+    const buffered = await new AntAgentProvider(scripted([{ body: jsonRoundOf[format] }, { body: answer }]), agent, { maxIterations: 1 }).handleRequest(makeReq(PATHS[format]));
+    const unstreamed = await run(scripted([{ body: jsonRoundOf[format], stream: false }, { body: answer, stream: false }]), PATHS[format], 1);
+    for (const { body } of [buffered, unstreamed.returned]) {
+      expect(decoder.decode(body)).toContain(expected);
+      expect(decoder.decode(body)).not.toContain('antseed_');
+    }
+    // After a streamed round the answer comes as events. A cancelled one is a failure there.
+    const round = { chat: chatRound, messages: messagesRound, responses: responsesRound }[format];
+    const late = await run(scripted([{ body: round }, { body: answer, stream: false }]), PATHS[format], 1);
+    expect(late.text).toContain(reason === 'cancelled' ? 'event: response.failed' : expected);
+    if (format === 'responses' && reason !== 'cancelled') expect(late.text).toContain(`event: response.${reason}\n`);
+    expect(late.text).not.toContain('antseed_');
   });
 
   it.each([

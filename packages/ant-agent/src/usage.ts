@@ -1,6 +1,6 @@
 import { extractReportedUsage, extractUsage, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol, type TokenUsage } from '@antseed/api-adapter';
 import { boundedUsage, outputBudget, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { answerEvents, eventText, failureEvent, isEventStream, isItem, parseObject, parseSSEResponse, readEvent, resultOf, separateEvents, SSE_EVENT_DELIMITER, withLineFeeds, type Item as Json } from './sse-parser.js';
+import { answerEvents, eventsOf, eventText, failureEvent, isEventStream, isItem, parseObject, parseSSEResponse, readEvent, resultOf, separateEvents, SSE_EVENT_DELIMITER, withLineFeeds, type Item as Json } from './sse-parser.js';
 import { callsOnlyAgentTools, isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 /** Tokens the way a request is priced: fresh input, cached input and output, counted apart. `written` is the part of `fresh` written to a cache, `reasoning` the part of `output` spent on it: NaN if a call did not say. */
@@ -110,10 +110,10 @@ function isEnd(payload: Json | undefined, format: RequestFormat): boolean {
 const usageHolder = (payload: Json | undefined): (Json & { usage: Json }) | undefined =>
   [payload, payload?.response, payload?.message].filter(isItem).find((part): part is Json & { usage: Json } => isItem(part.usage));
 
-/** `payload` with another usage in the part that reports it. */
+/** `payload` with another usage in the part that reports it, or that would. */
 function withUsage(payload: Json, usage: Json): Json {
-  const holder = usageHolder(payload);
-  if (!holder || holder === payload) return { ...payload, usage };
+  const holder = usageHolder(payload) ?? resultOf(payload);
+  if (holder === payload) return { ...payload, usage };
   return { ...payload, [holder === payload.response ? 'response' : 'message']: { ...holder, usage } };
 }
 
@@ -147,7 +147,7 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   const json = parseObject(text);
   if (statusCode >= 400) return undefined;
   if (json) return isResult(json, format) && !hasFailedChoice(json) ? [json] : undefined;
-  const events = text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).map(readEvent);
+  const events = eventsOf(text);
   // A failure also counts in a single line, as the shared usage reader reads it.
   if (events.some(({ names, payloads }) => names.some(isFailureType) || payloads.some(isFailure))) return undefined;
   const payloads = events.map(({ payload }) => payload).filter(isItem);
@@ -386,9 +386,8 @@ export class AnswerEnd {
     }
     for (const each of held) {
       if (total && each === last && each.payload) {
-        const holder: Json = usageHolder(each.payload) ?? resultOf(each.payload);
-        holder.usage = usageOf(total, this._format, holder.usage);
-        this._send({ ...each.chunk, data: encoder.encode(withPayload(decoder.decode(each.chunk.data), each.payload)) });
+        const payload = withUsage(each.payload, usageOf(total, this._format, usageHolder(each.payload)?.usage));
+        this._send({ ...each.chunk, data: encoder.encode(withPayload(decoder.decode(each.chunk.data), payload)) });
       } else this._send(each.chunk);
     }
   }

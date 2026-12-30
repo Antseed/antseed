@@ -35,6 +35,8 @@ export interface SseEvent {
   payload?: Item;
   /** Its payloads as the metering reads them: `payload`, or if there is none, each data line that parses alone. */
   payloads: Item[];
+  /** What `payloads` leaves out: data that is not JSON, or a text that is no event at all. */
+  unreadable: string;
 }
 
 export function readEvent(event: string): SseEvent {
@@ -46,7 +48,11 @@ export function readEvent(event: string): SseEvent {
     return json && { ...json, type: typeof json.type === 'string' ? json.type : names.at(-1) };
   };
   const payload = typed(data.filter((line) => line !== '[DONE]').join('\n'));
-  return { names, data, payload, payloads: payload ? [payload] : data.map(typed).filter(isItem) };
+  if (payload) return { names, data, payload, payloads: [payload], unreadable: '' };
+  const lines = data.map(typed);
+  let index = 0;
+  const unreadable = event.replace(/^data:[^\r\n]*/gm, (line) => (lines[index++] ? '' : line));
+  return { names, data, payloads: lines.filter(isItem), unreadable };
 }
 
 /** The Responses result an event carries: some upstreams send its fields without a `response` around them. */
@@ -61,10 +67,10 @@ export function separateEvents(event: string): string[] {
   return events.map((each, index) => (index < events.length - 1 ? each + eol : each));
 }
 
-const payloadsOf = (text: string): Item[] => text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).flatMap((event) => readEvent(event).payloads);
+/** The events of a whole stream. */
+export const eventsOf = (text: string): SseEvent[] => text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).map(readEvent);
 
-/** What `payloads` leaves out of an event: data that is not JSON, or a text that is no event at all. */
-export const unreadableIn = (event: string): string => (readEvent(event).payload ? '' : event.replace(/^data:([^\r\n]*)/gm, (line, data: string) => (parseObject(data) ? '' : line)));
+const payloadsOf = (text: string): Item[] => eventsOf(text).flatMap(({ payloads }) => payloads);
 
 /** Whether a body is an event stream, not JSON or plain text. */
 export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && /^data:/m.test(decoder.decode(body));
