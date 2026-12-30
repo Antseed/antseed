@@ -721,6 +721,11 @@ export class SellerRequestHandler {
           inFlightHoldCost = estimatedRequestCost;
           return inFlightHoldCost;
         }
+        if (requestBilling && hasExtendedTokenPricing(requestPricing)) {
+          // Priced as one request: the tier its input can reach sets the output's price too.
+          inFlightHoldCost = this._estimateRequestCostUsdc(request, requestBilling, requestPricing, unitBillingModel, DEFAULT_OUTPUT_RESERVATION_TOKENS)?.cost ?? 0n;
+          return inFlightHoldCost;
+        }
         const unpricedInputTokens = requestCostEstimate?.inputTokens ? 0 : estimatedPromptTokens();
         inFlightHoldCost = estimatedRequestCost + computeCostUsdc(unpricedInputTokens, DEFAULT_OUTPUT_RESERVATION_TOKENS, requestPricing);
         return inFlightHoldCost;
@@ -2442,8 +2447,9 @@ export class SellerRequestHandler {
     requestBilling: SellerBillingContext,
     pricing: ServiceTokenPricing,
     unitModel: UnitBillingModelV1 | undefined,
+    unnamedOutputTokens = 0,
   ): { cost: bigint; inputTokens: number; maxOutputTokens: number } | null {
-    const tokenEstimate = this._estimateMaxTokenRequestCostUsdc(request, pricing);
+    const tokenEstimate = this._estimateMaxTokenRequestCostUsdc(request, pricing, unnamedOutputTokens);
     const unitEstimate = unitModel
       ? this._estimateUnitRequestCostUsdc(requestBilling, unitModel)
       : null;
@@ -2459,16 +2465,19 @@ export class SellerRequestHandler {
   private _estimateMaxTokenRequestCostUsdc(
     request: SerializedHttpRequest,
     pricing: ServiceTokenPricing,
+    /** Output counted for a request that names no limit; without it, one whose body names none the seller can read has no estimate. */
+    unnamedOutputTokens: number,
   ): { cost: bigint; inputTokens: number; maxOutputTokens: number } | null {
     // A free model costs nothing whatever the size: skip parsing and token
     // estimation, which on multi-MB bodies were a large share of the seller's CPU.
     if (isZeroTokenPricing(pricing)) {
       return { cost: 0n, inputTokens: 0, maxOutputTokens: 0 };
     }
-    const maxOutputTokens = this._requestedMaxOutputTokens(request);
-    if (maxOutputTokens === null) {
+    const namedOutputTokens = this._requestedMaxOutputTokens(request);
+    if (namedOutputTokens === null && !unnamedOutputTokens) {
       return null;
     }
+    const maxOutputTokens = namedOutputTokens || unnamedOutputTokens;
 
     const { promptTokens: inputTokens, largestPrompt } = this._estimatedPrompt(request);
     return {

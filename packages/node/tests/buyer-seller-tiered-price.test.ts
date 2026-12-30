@@ -273,6 +273,41 @@ describe('a tiered seller and requests in flight', () => {
     release();
     await Promise.all(slow);
   }, 60_000);
+
+  it('counts a running request without an output limit at the prices its input can reach, and both sides agree on one that waited for it', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const started: string[] = [];
+    const turnedAway = new Set<string>();
+    const pricing: ServiceTokenPricing = {
+      inputUsdPerMillion: 1, outputUsdPerMillion: 10, cacheWriteUsdPerMillion: 2,
+      contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 1, outputUsdPerMillion: 100, cacheWriteUsdPerMillion: 2 }],
+    };
+    const usage = { prompt_tokens: 20_000, completion_tokens: 1_000, prompt_tokens_details: { cache_write_tokens: 4_000 } };
+    const stack = stackFor({
+      sellerPricing: { defaults: FLAT, services: { 'chat-model': pricing } }, announced: announced(pricing), maxPerRequestUsdc: 1_000_000n,
+      sellerAnswers: (response) => { if (response.statusCode === 429) turnedAway.add(response.requestId); return response; },
+      provider: { handleRequest: async (request: SerializedHttpRequest) => {
+        started.push(request.requestId);
+        await held;
+        return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage })) };
+      } },
+    });
+    // About 10,000 tokens, which may come out above 16,000: at $100 the 8,192 output tokens held for each leave no room for two.
+    const ask = (requestId: string) => stack.send({ ...stack.chat(requestId), body: Buffer.from(JSON.stringify({ model: 'chat-model', messages: [{ role: 'user', content: 'word '.repeat(8_000) }] })) });
+    const first = ask('first');
+    await vi.waitFor(() => expect(started).toEqual(['first']), 5_000);
+    const second = ask('second');
+    await vi.waitFor(() => expect(started.length + turnedAway.size).toBe(2), 5_000);
+    expect([started, [...turnedAway]]).toEqual([['first'], ['second']]);
+    release();
+    expect([(await first).statusCode, (await second).statusCode]).toEqual([200, 200]);
+    await stack.settle();
+    // Each 16,000 × $1 + 4,000 written × $2 + 1,000 × $100.
+    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([248_000n, 248_000n]);
+    await close(stack);
+    expect(stack.totalSigned()).toBe(248_000n);
+  }, 60_000);
 });
 
 describe('a service with tiers and a price per image', () => {
