@@ -649,6 +649,12 @@ const MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS = 10_000
 const RATE_LIMITED_SELLER_MAX_MEMORY_MS = 60 * 60_000
 /** Bound on remembered (buyer identity, seller, provider, service) "retry later" marks. */
 const MAX_RATE_LIMITED_SELLERS = 1_024
+/**
+ * A seller's "retry later". A `short` one, which the buyer would still retry
+ * on that seller, moves it back for other requests but not for a conversation
+ * whose prompt cache it holds.
+ */
+type RateLimitMark = { until: number; short: boolean }
 
 /**
  * A 429's `retry-after` in milliseconds from `now`, given in seconds or as an
@@ -1720,7 +1726,7 @@ export class BuyerProxy {
    * then. Each mark is a new entry, so an answer clears only the entry that
    * was already there when its request went out.
    */
-  private readonly _rateLimitedUntil = new Map<string, { until: number }>()
+  private readonly _rateLimitedUntil = new Map<string, RateLimitMark>()
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
   /** performance.now() when the last peer state write was queued, so a wall-clock jump can't stretch the interval. */
   private _lastPeerStateQueuedAt: number | null = null
@@ -2229,6 +2235,8 @@ export class BuyerProxy {
     requiredParameters: readonly string[]
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
+    /** A later turn of a conversation with no recorded seller: the one ranked first is taken to hold its prompt cache. */
+    unrecordedLaterTurn?: boolean
     /** Route preview: no random spreading or probing, so it shows the expected order. */
     deterministic?: boolean
     /** Stable key of the conversation, so all its turns go to the seller holding its prompt cache. */
@@ -2385,9 +2393,13 @@ export class BuyerProxy {
     // when they all fail. Previews and listings carry no buyer identity of
     // their own, so they show the order without these marks.
     const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
-    const isRateLimited = (candidate: (typeof ranked)[number]): boolean =>
-      !input.deterministic
-      && this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
+    const mayHoldConversation = (candidate: (typeof ranked)[number]): boolean =>
+      input.preferredPeerId ? candidate.peerId.toLowerCase() === input.preferredPeerId : input.unrecordedLaterTurn === true
+    const isRateLimited = (candidate: (typeof ranked)[number]): boolean => {
+      if (input.deterministic) return false
+      const mark = this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId), now)
+      return mark !== undefined && !(mark.short && mayHoldConversation(candidate))
+    }
     const openChannels = input.openChannels ? input.openChannels() : this._openChannelPeers(request.headers[BUYER_IDENTITY_HEADER])
     // Among the sellers the buyer's limits allow, rank by what this buyer has
     // seen them do: expected cost of a successful answer, spread across the
@@ -2556,7 +2568,7 @@ export class BuyerProxy {
   }
 
   /** The mark under `key` that has not run out yet; one that has is dropped. */
-  private _rateLimitEntry(key: string, now: number): { until: number } | undefined {
+  private _rateLimitEntry(key: string, now: number): RateLimitMark | undefined {
     if (this._rateLimitedUntil.size === 0) return undefined
     const entry = this._rateLimitedUntil.get(key)
     if (entry === undefined || entry.until > now) return entry
@@ -2572,7 +2584,10 @@ export class BuyerProxy {
     const now = this._now()
     // Set again at the end, so the bound below drops the marks set longest ago.
     this._rateLimitedUntil.delete(key)
-    this._rateLimitedUntil.set(key, { until: now + Math.min(waitMs, RATE_LIMITED_SELLER_MAX_MEMORY_MS) })
+    this._rateLimitedUntil.set(key, {
+      until: now + Math.min(waitMs, RATE_LIMITED_SELLER_MAX_MEMORY_MS),
+      short: waitMs <= MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS,
+    })
     if (this._rateLimitedUntil.size <= MAX_RATE_LIMITED_SELLERS) return
     for (const [other, entry] of this._rateLimitedUntil) {
       if (entry.until <= now) this._rateLimitedUntil.delete(other)
@@ -5655,6 +5670,12 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      // The seller that holds a conversation's prompt cache is the one it was
+      // last served by or, when the buyer has no record of that (it restarted),
+      // the first one on a later turn.
+      const unrecordedLaterTurn = !preferredConversationPeerId
+        && (affinityKey !== null || context.conversationIdentity !== null)
+        && hasEarlierTurns(context.conversationBody)
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5667,6 +5688,7 @@ export class BuyerProxy {
         requiredParameters: routeRequiredParameters,
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
+        unrecordedLaterTurn,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
       })
@@ -5842,13 +5864,8 @@ export class BuyerProxy {
       const takeNext = () => queue.take(untriedFirst(), ({ peerId }) => {
         if (trace && peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
       })
-      // The seller that holds this conversation's prompt cache: the one it was
-      // last served by or, when the buyer has no record of that (it restarted),
-      // the first one on a later turn. A short pause there costs less than the
-      // whole prompt uncached elsewhere.
-      const unrecordedLaterTurn = !preferredConversationPeerId
-        && (affinityKey !== null || context.conversationIdentity !== null)
-        && hasEarlierTurns(context.conversationBody)
+      // The seller that holds this conversation's prompt cache. A short pause
+      // there costs less than the whole prompt uncached elsewhere.
       const holdsConversation = ({ selected, index }: QueuedSeller<(typeof candidates)[number]>): boolean =>
         preferredConversationPeerId ? selected.peerId.toLowerCase() === preferredConversationPeerId : index === 0 && unrecordedLaterTurn
       /** Whether a 429 of this seller sends the request to a new one at once, instead of being retried in place. */
@@ -6036,20 +6053,19 @@ export class BuyerProxy {
           // The buyer already retried a reserve 429 on this seller for as long as was worth it.
           if (result.reserveInFlight) break
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
+          // Other requests try it last until then, whether or not this one asks it again.
+          if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) this._rememberRateLimited(rateLimitKey, askedMs)
           if (peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER
             && (askedMs === null || askedMs <= MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS)
             && (failsOverAtOnce(queued) || (!holdsConversation(queued) && queue.nextRetry()))) {
             const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
             log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; trying another model peer now and this one again in ${delayMs}ms at the earliest.`)
-            // With tries left, its 429 neither counts against its health nor
-            // moves it back for other requests: that would take the
-            // conversations it holds off their prompt cache.
+            // With tries left, its 429 does not count against its health.
             queue.retryLater(queued, peerAttempt + 1, Date.now() + delayMs)
             failedSellers.delete(selected.peer.peerId)
             break
           }
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
-            this._rememberRateLimited(rateLimitKey, askedMs)
             const tooLong = askedMs > MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS
             log(
               `Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; `
@@ -6485,7 +6501,7 @@ export class BuyerProxy {
       mayBeCharged?: boolean
       /** The caller has another seller's reply for the client: a buffered answer that is empty for the client is returned to it, not sent. */
       holdsReply?: boolean
-      /** A busy seller waits for its retry: a buffered client error, or an answer that is empty for the client, is returned to the caller, not sent. */
+      /** A busy seller waits for its retry: a buffered client error or empty answer is returned to the caller, not sent, but not one that is only empty once translated. */
       retryWaiting?: boolean
       /** Tell the seller to return an upstream 429 at once: the buyer then asks another one. */
       handlesRateLimit?: boolean
@@ -6604,9 +6620,11 @@ export class BuyerProxy {
       }
       // A reply with no body is no answer for the client either. It is not
       // counted against the seller, and only a busy seller waiting for its
-      // retry is asked after it.
+      // retry is asked after it. An answer that is only empty once translated
+      // is complete, and may be paid for: a waiting retry is no reason to ask again.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
-      if ((failedReply || holdsReply || retryWaiting) && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) {
+      const noAnswer = emptyAutoRoutedAnswer || bodiless
+      if (response.statusCode < 300 && ((failedReply || holdsReply) && (noAnswer || untranslatedClientEmpty) || retryWaiting && noAnswer)) {
         // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
         const trace = traceFor(res)
         if (trace) trace.firstByteAtMs = null

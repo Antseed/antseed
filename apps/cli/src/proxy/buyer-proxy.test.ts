@@ -10051,6 +10051,33 @@ for (const [name, { retry, withThird }, expected] of [
   })
 }
 
+test('a complete answer the client\'s API cannot show, which may be paid for, does not send the request back to a rate-limited seller', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier, extra } = makeModelSellers('openai-responses')
+  const peers = [cheap, pricier, extra]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
+    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '0', 'rate_limited')
+    return jsonResponse(request.requestId, 200, {
+      id: 'resp_ws', object: 'response', model: 'gpt-5', status: 'completed', error: null,
+      output: [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }], usage: { input_tokens: 5, output_tokens: 2 },
+    })
+  }
+  const results: unknown[] = []
+  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
+    const result = await dispatch(...args)
+    results.push(result.done ? result : result.statusCode)
+    return result
+  }
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['cheap', 'pricier'] })
+  assert.deepEqual(results, [429, { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }])
+  assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.failures ?? 0, 0)
+})
+
 for (const [name, recoversAt, expected] of [
   ['recovers', 2, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
   ['recovers on its last try', 3, { status: 200, attempts: ['cheap', 'pricier', 'cheap', 'cheap'] }],
@@ -10310,10 +10337,66 @@ for (const [name, chatTurn] of [
         assert.equal((await invokeProxy(proxy, chatTurn(turn))).statusCode, 200)
         warm.push(attempts)
       }
-      assert.deepEqual(cold, cold.map(() => ['cheap', 'pricier']))
+      // The first refusal sends the other requests elsewhere, until the seller answers the conversation's next turn.
+      assert.deepEqual(cold, cold.map((_, i) => i % 4 === 0 ? ['cheap', 'pricier'] : ['pricier']))
       assert.deepEqual(warm, warm.map((_, i) => i % 2 === 0 ? ['cheap'] : ['cheap', 'cheap']))
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
+  })
+}
+
+test('a seller that asked for a few seconds is not tried first by unrelated requests until they have passed', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let retryAfter = '5'
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    return peer.peerId === cheap.peerId ? tooManyRequests(request.requestId, retryAfter, 'rate_limited') : jsonResponse(request.requestId, 200, answer())
+  }
+  const burst = async () => {
+    attempts.length = 0
+    for (let i = 0; i < 4; i += 1) assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+    return [...attempts]
+  }
+  const asked = await burst()
+  clock.advance(4_999)
+  const justBefore = await burst()
+  clock.advance(1)
+  // A pause of 2 seconds or less is one the buyer waits out, so it leaves no mark.
+  retryAfter = '2'
+  const after = await burst()
+  assert.deepEqual({ asked, justBefore, after }, {
+    asked: ['cheap', 'extra', 'extra', 'extra', 'extra'],
+    justBefore: ['extra', 'extra', 'extra', 'extra'],
+    after: ['cheap', 'extra', 'cheap', 'extra', 'cheap', 'extra', 'cheap', 'extra'],
+  })
+})
+
+for (const [name, headers] of [['recorded for it', { 'x-antseed-prefer-peer': 'cheap' }], ['ranked first, with no record of it', {}]] as const) {
+  test(`another request's 429 moves a conversation off the seller ${name} only when it asks for more than 10 seconds`, async () => {
+    for (const [retryAfter, expected] of [['10', ['cheap']], ['11', ['extra']]] as const) {
+      let calls = 0
+      const clock = makeTestClock()
+      const { cheap, extra } = makeModelSellers()
+      const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+      const attempts: string[] = []
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+        calls += 1
+        return calls === 1 ? tooManyRequests(request.requestId, retryAfter, 'rate_limited') : jsonResponse(request.requestId, 200, answer())
+      }
+      assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+      assert.deepEqual(attempts, ['cheap', 'extra'])
+      attempts.length = 0
+      const res = await invokeProxy(proxy, makeProxyRequest({
+        headers: 'x-antseed-prefer-peer' in headers ? { 'x-antseed-prefer-peer': cheap.peerId } : {},
+        body: { model: 'gpt-5', messages: turnsOf('warm', 3), prompt_cache_key: 'warm' },
+      }))
+      assert.equal(res.statusCode, 200)
+      assert.deepEqual(attempts, expected, `retry-after ${retryAfter}`)
     }
   })
 }
