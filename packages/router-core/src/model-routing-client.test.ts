@@ -213,6 +213,21 @@ describe('ModelRoutingClient', () => {
     expect(ids).not.toContain(routingCandidateId(paidCache))
   })
 
+  it('keeps the seller with this conversation in its cache when cheaper offers fill the list', async () => {
+    const state = setup()
+    const warm = { ...state.context.candidates[0]!, inputUsdPerMillion: 9 }
+    // 600 cheaper sellers of the same model.
+    const cheaper = Array.from({ length: 600 }, (_, index) => ({ ...warm, peerId: index.toString(16).padStart(40, '0'), inputUsdPerMillion: 1 }))
+    state.context.candidates = [...cheaper, warm]
+    const sentIds = () => decode(state.sendRequest.mock.lastCall![1].body).routing.candidates.map((candidate: { id: string }) => candidate.id)
+    await state.client.selectRoute(request('First turn'), [peer], state.context)
+    expect(sentIds()).not.toContain(routingCandidateId(warm))
+    state.client.recordUsage({ conversationKey: 'chat-1', requestId: 'done', peerId: warm.peerId, provider: warm.provider, serviceId: warm.serviceId, inputTokens: 100, cachedInputTokens: 80 })
+    await state.client.selectRoute(request('Second turn'), [peer], state.context)
+    expect(sentIds()).toHaveLength(512)
+    expect(sentIds()).toContain(routingCandidateId(warm))
+  })
+
   it('keeps every model the router lists when 512 offers have room for them, also two releases of one', async () => {
     const state = setup()
     const names = [...Array.from({ length: 510 }, (_, index) => `model-${index}`), 'release-20260101', 'release-20260201']

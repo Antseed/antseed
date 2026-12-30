@@ -25,7 +25,7 @@ import {
   type SerializedHttpRequest,
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
-import { candidatePricing, RouterCannotRankError, type RoutingClientAdapter } from './types.js'
+import { candidatePricing, RouterCannotRankError, type RankCandidate, type RoutingClientAdapter } from './types.js'
 
 const decodeJson = (body: Uint8Array): unknown => JSON.parse(new TextDecoder().decode(body))
 const encodeJson = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
@@ -71,8 +71,10 @@ function irpInferenceRequest(request: SerializedHttpRequest, body: Record<string
 /**
  * At most `limit` candidates: every model's cheapest offer first, then every model's second
  * cheapest, and so on, so a cut drops the dearest sellers of a model before it drops a model.
+ * A seller that has part of this conversation in its cache comes right after the cheapest offers:
+ * its list price says little about what the next request costs there.
  */
-function cheapestOfEachModel<T extends RouteCandidate>(candidates: readonly T[], limit: number): readonly T[] {
+function cheapestOfEachModel(candidates: readonly RankCandidate[], limit: number): readonly RankCandidate[] {
   if (candidates.length <= limit) return candidates
   const offersOfModel = new Map<string, number>()
   return candidates
@@ -87,7 +89,7 @@ function cheapestOfEachModel<T extends RouteCandidate>(candidates: readonly T[],
       const model = candidate.routerModel ?? (canonicalModelKey(candidate.serviceId) || candidate.serviceId)
       const place = offersOfModel.get(model) ?? 0
       offersOfModel.set(model, place + 1)
-      return { candidate, place }
+      return { candidate, place: candidate.expectedCachedInputTokens > 0 ? Math.min(place, 0.5) : place }
     })
     .sort((a, b) => a.place - b.place)
     .slice(0, limit)
