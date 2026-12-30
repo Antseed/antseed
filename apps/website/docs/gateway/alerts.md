@@ -19,7 +19,9 @@ Alerts tell you about a problem before your requests start failing: a workspace 
 | Spend limit reached (`limit.reached`) | A spend limit is used up, so its requests are refused. | The next period, a raised limit or a removed key. No recovery alert is sent. |
 | Spend tracking down (`spend_tracking.down`) | For a few minutes the gateway cannot read spend from its buyer, so keys with a spend limit are refused. | Spend tracking recovered (`spend_tracking.ok`). |
 
-Each alert goes out once when its condition starts. Credits and spend tracking alerts get one recovery when the condition ends; spend limit alerts end quietly. To get reminders, set **Repeat an open alert**; the alert is then sent again on that schedule until it resolves.
+A gateway on the same host as a [verifier](/docs/verify) can also send the [verifier's alerts](#verifier-alerts).
+
+Each alert goes out once when its condition starts. Credits and spend tracking alerts get one recovery when the condition ends; spend limit alerts end quietly. Which verifier alerts get one is in [their table](#verifier-alerts). To get reminders, set **Repeat an open alert**; the alert is then sent again on that schedule until it resolves. Verifier alerts have their own **Repeat an open verifier alert**.
 
 ## Thresholds
 
@@ -29,7 +31,7 @@ Each alert goes out once when its condition starts. Credits and spend tracking a
 
 ## Destinations
 
-Add as many destinations as you need, up to 20 per workspace. For each one, choose which alerts it gets: **Credits**, **Spend limits** and **Spend tracking**. Use **Send a test alert** in a destination's menu to check that it works. **Recent deliveries** lists every alert sent, including retries. A failed delivery is retried three times over about 12 minutes. A retry is dropped once its condition ends, once a newer alert or recovery for it is sent, or once the destination no longer takes that alert, so an old alert never arrives after a newer one.
+Add as many destinations as you need, up to 20 per workspace. For each one, choose which alerts it gets: **Credits**, **Spend limits**, **Spend tracking** and, for organization admins in the Default workspace with a verifier on the gateway's host, **Verifier**. Use **Send a test alert** in a destination's menu to check that it works. **Recent deliveries** lists every alert sent, including retries. A failed delivery is retried three times over about 12 minutes. A retry is dropped once its condition ends, once a newer alert or recovery for it is sent, or once the destination no longer takes that alert, so an old alert never arrives after a newer one.
 
 ### Webhook
 
@@ -91,6 +93,31 @@ Email goes through an SMTP server you configure on the gateway host. Set both va
 
 Any SMTP provider works. Until both variables are set, the console cannot add email destinations. Each email destination takes up to 10 addresses.
 
+## Verifier alerts
+
+When a verifier is configured on the gateway's host (through `verifier` settings in `config.json` or `ANTSEED_VERIFIER_DATA_DIR`), or `antseed verifier watch` runs or ran there, organization admins in the Default workspace see how the verifier is doing on **Alerts** and can subscribe destinations there to **Verifier**. Before `watch` starts for the first time, the page shows that the verifier is not started yet without firing a stopped alert, so you can configure destinations ahead of time. The gateway reads verifier status from a small file the verifier writes (`verifier/evidence/health.json` in its data directory). It makes no chain requests for it.
+
+To tell whether `watch` is still running, the gateway checks the verifier's process ID, so it must be able to see that process. In Docker, a shared data folder alone is not enough: run both in the same container, or let their containers share a PID namespace (`--pid`); otherwise the gateway can report the wrong status.
+
+Run the verifier with the same CLI version as the gateway, or a newer one. A `watch` from before verifier alerts writes no status file, so the page shows it as running but not monitored, and the gateway can't alert when it stops.
+
+| Alert | When | Resolves with |
+| --- | --- | --- |
+| Verifier stopped (`verifier.stopped`) | Continuous `antseed verifier watch` is gone, or it has made no progress for a long time. One-shot `watch --once` runs are not monitored for missed or stalled ticks; monitor those through your cron or systemd timer. | `verifier.running` |
+| Deposit too low (`verifier.deposit_shortfall`) | A run stopped, or the buyer refused an audit, for lack of USDC deposits. | `verifier.deposit_ok` |
+| ETH low (`verifier.gas_low`), out of ETH (`verifier.gas_out`) | The auditor wallet has less than 0.001 ETH on Base, or a submit could not pay for gas. Every submit reads the balance once when it ends, also one with nothing to send yet, but not while a transaction may still be pending. | `verifier.gas_ok` |
+| Run failed (`verifier.run_failed`) | A run or some of its models failed, or the Base RPC did not answer two runs in a row. One seller's own failure does not count. | Ends quietly, with a run that audits without a problem while no failed audit waits for its retry, or with the first run of a later epoch that has no problem. |
+| Submit failed (`verifier.submit_failed`) | A submit failed, a transaction stayed pending for two submits, the Base RPC did not answer two submits in a row, or an epoch ended with results that were not submitted. | Ends quietly, with a submit that goes through or finds the results on-chain. Results lost at the end of an epoch are alerted once, without reminders. |
+| Deadline close (`verifier.deadline_risk`) | The epoch ends within 2 hours and results are not submitted, or a confirmation this auditor owes is due within 3 hours. Results and confirmations are alerted separately, each once per epoch while the warning stays open. | Ends quietly, when nothing is due any more or the deadline has passed. |
+
+An alert names the kind of problem and the models it concerns. The error itself stays on the verifier's host: see the output of `verifier watch`, or run `antseed verifier logs` there.
+
+The gateway looks in its own data directory (`verifier/evidence/health.json`), or in `verifier.evidenceDir` when the gateway's config sets it. For a verifier with another data directory that uses the default `verifier/evidence` subdirectory, set `ANTSEED_VERIFIER_DATA_DIR` to that data directory in the gateway's environment and restart the gateway. If the verifier writes to a custom `verifier.evidenceDir`, set `verifier.evidenceDir` in the gateway's config instead, leave `ANTSEED_VERIFIER_DATA_DIR` unset (the environment variable always looks under `<dir>/verifier/evidence`), and restart the gateway.
+
+Enable **Credits** (with a **Low credits below** threshold) alongside **Verifier** to get warned before buyer USDC runs too low for new payment channels. **Credits** watches the selected workspace's buyer wallet, so it gives advance warnings for the verifier's buyer only when the gateway workspace monitors the same wallet the verifier uses. If the verifier uses a different buyer wallet, `ANTSEED_VERIFIER_DATA_DIR` only reads verifier status; **Verifier** still sends `verifier.deposit_shortfall` when an audit stops or the buyer refuses a request, rather than warning on a low balance in advance.
+
+Stopping `verifier watch` on purpose also raises `verifier.stopped`. When you stop running a verifier on this host for good, delete its `health.json` and remove `ANTSEED_VERIFIER_DATA_DIR` or the `verifier` settings from the gateway's config. Then restart the gateway, and it no longer shows the verifier.
+
 ## Who can see and change alerts
 
-Workspace admins and organization admins can open **Alerts**, change thresholds, and add, edit, test or remove destinations. Every change is recorded in the audit log. Alerts link to the console only when the gateway has a public URL (`--public-url`, or a tunnel).
+Workspace admins and organization admins can open **Alerts**, change thresholds, and add, edit, test or remove ordinary destinations. Host verifier status, verifier delivery logs and **Repeat an open verifier alert** are visible only to organization admins in the Default workspace. Default workspace admins who are not organization admins can see destinations subscribed to **Verifier** in read-only form, but cannot change, test, rotate secrets on, or remove them, nor subscribe destinations to **Verifier**. Every change is recorded in the audit log. Alerts link to the console only when the gateway has a public URL (`--public-url`, or a tunnel).
