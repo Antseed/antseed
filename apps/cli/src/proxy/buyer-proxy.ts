@@ -888,11 +888,18 @@ function chainReadAt(peer: PeerInfo): number | null {
 
 /**
  * Whether something found out at `at` replaces what is known from `knownAt`. The clock can have stepped back a little
- * since then, so a time slightly ahead still orders the two; one further ahead is a clock error, and replaces nothing.
+ * since then, so a time slightly ahead still orders the two; one further ahead is a clock error, and does not count,
+ * also when nothing is known yet.
  */
 function replacesKnown(at: number | null | undefined, knownAt: number | null | undefined, now: number): boolean {
   const latest = now + MAX_CLOCK_AHEAD_MS
-  return typeof at === 'number' && (typeof knownAt !== 'number' || knownAt > latest || (at >= knownAt && at <= latest))
+  return typeof at === 'number' && at <= latest && (typeof knownAt !== 'number' || knownAt > latest || at >= knownAt)
+}
+
+/** The latest of `items` that is not ahead of the clock: the identity score counts no other. When all are ahead, the latest. */
+function latestNow<T>(items: readonly T[], timeOf: (item: T) => number, now: number): T | undefined {
+  const past = items.filter((item) => timeOf(item) <= now)
+  return (past.length > 0 ? past : items).reduce<T | undefined>((a, b) => a === undefined || timeOf(b) > timeOf(a) ? b : a, undefined)
 }
 
 function sellerContractKey(metadata: PeerMetadata | undefined): string | null {
@@ -937,10 +944,8 @@ function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck
   const attempts = domainVerificationMethods({ domain: reported.domain }).flatMap((method) => latest.get(method) ?? [])
   if (attempts.length === 0) return undefined
   const accepted = attempts.filter((attempt) => methods.includes(attempt.method))
-  const newest = (from: typeof attempts) => from.reduce((a, b) => b.checkedAtMs > a.checkedAtMs ? b : a)
-  const proofs = accepted.filter((attempt) => attempt.verified)
-  const proof = proofs.length > 0 ? newest(proofs) : undefined
-  const checkedAtMs = (proof ?? newest(accepted.length > 0 ? accepted : attempts)).checkedAtMs
+  const proof = latestNow(accepted.filter((attempt) => attempt.verified), (attempt) => attempt.checkedAtMs, now)
+  const { checkedAtMs } = proof ?? (accepted.length > 0 ? accepted : attempts).reduce((a, b) => b.checkedAtMs > a.checkedAtMs ? b : a)
   return {
     domain: reported.domain,
     peerId: reported.peerId,
@@ -977,6 +982,10 @@ function mergeResults(known: VerificationResults | undefined, reported: Verifica
 
   // The public history of an account comes from the report that brought its check. That of a domain is the same whichever
   // method proved it: the one found last counts.
+  const domainHistory = (key: string): IdentityHistory | undefined => latestNow(
+    sources.flatMap((results) => results.identityHistory?.identities ?? [])
+      .filter((history) => `${history.kind}:${history.claim}` === key && replacesKnown(history.fetchedAtMs, null, now)),
+    (history) => history.fetchedAtMs, now)
   const histories = new Map<string, IdentityHistory>()
   let version: NonNullable<VerificationResults['identityHistory']>['version'] | undefined
   for (const results of sources) {
@@ -985,13 +994,13 @@ function mergeResults(known: VerificationResults | undefined, reported: Verifica
       const key = `${history.kind}:${history.claim}`
       const counts = history.kind === 'github'
         ? github.some((check) => check.username.toLowerCase() === history.claim && results.github?.includes(check))
-        : domainByClaim.has(key) && replacesKnown(history.fetchedAtMs, histories.get(key)?.fetchedAtMs, now)
+        : domainByClaim.has(key) && history === domainHistory(key)
       if (counts) histories.set(key, history)
     }
   }
   return {
     verified: checks.length === claims.size && checks.every((check) => check.verified),
-    checkedAtMs: Math.max(...checks.map((check) => check.checkedAtMs)),
+    checkedAtMs: latestNow(checks.map((check) => check.checkedAtMs), (at) => at, now)!,
     domains,
     github,
     ...(version === undefined ? {} : { identityHistory: { version, identities: [...histories.values()] } }),
@@ -1307,10 +1316,14 @@ function destinationKey(peerId: string, provider: string | undefined, serviceId:
   return JSON.stringify([peerId.toLowerCase(), provider ?? null, serviceId])
 }
 
+/** Whether an error status leaves open that the seller did the work: a timeout or an unusual 5xx, not a clear refusal. */
+function isAmbiguousStatus(statusCode: number): boolean {
+  return statusCode === 408 || (statusCode >= 500 && !RECOMMENDATION_FALLBACK_STATUS_CODES.has(statusCode))
+}
+
 /** Whether a seller may have done the work of a failed attempt: a transport failure, a timeout or an empty answer, not a clear refusal. */
 function mayHaveServed(result: DispatchFailure): boolean {
-  return result.errorMessage !== null || result.mayBeCharged === true || result.emptyAnswer === true || result.statusCode === 408
-    || (result.statusCode >= 500 && !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode))
+  return result.errorMessage !== null || result.mayBeCharged === true || result.emptyAnswer === true || isAmbiguousStatus(result.statusCode)
 }
 
 function dispatchFailure(
@@ -5672,11 +5685,12 @@ export class BuyerProxy {
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (ranked.mayBeCharged || result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      if (mayHaveServed(result)) ranked.mayBeCharged = true
+      if (ranked.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
-    // The last answer must not hide that a seller asked before it may have done the work.
+    // An SDK that repeats a routed request buys the ranking and the answer again.
     if (lastFailure && ranked.mayBeCharged) lastFailure.mayBeCharged = true
     writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
@@ -6283,8 +6297,7 @@ export class BuyerProxy {
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               failedReply,
-              // An SDK that repeats a routed request also buys another recommendation.
-              mayBeCharged: source === 'recommendation' && ranked.mayBeCharged,
+              ranked: source === 'recommendation' ? ranked : null,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -6631,7 +6644,7 @@ export class BuyerProxy {
       router,
       true,
       signal,
-      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
+      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy), ranked: source === 'recommendation' ? ranked : null },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     const interruption = result.done ? dispatchInterruption(result) : null
@@ -6798,7 +6811,7 @@ export class BuyerProxy {
       routingConversationKey = null,
       extraAttempt = false,
       failedReply = null,
-      mayBeCharged = false,
+      ranked = null,
       attemptTimeoutMs = null,
       teeBinding = null,
     }: {
@@ -6808,8 +6821,8 @@ export class BuyerProxy {
       extraAttempt?: boolean
       /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
       failedReply?: DispatchFailure | null
-      /** A seller asked before this one may have done the work: the client must not repeat the request when this one refuses it. */
-      mayBeCharged?: boolean
+      /** Set for a routing service's pick: the client is told not to repeat it once this seller, or one before it, may have done the work. */
+      ranked?: RankedAttempt | null
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
@@ -6817,6 +6830,12 @@ export class BuyerProxy {
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
+    /** Called before an answer that is not returned to the caller goes to the client. `served`: the seller did not clearly refuse, whatever the status. */
+    const setRetryHeader = (statusCode: number, served = false): void => {
+      if (statusCode < 400) return
+      const mayBeCharged = failedReply !== null || (ranked !== null && (ranked.mayBeCharged || served || isAmbiguousStatus(statusCode)))
+      if (mayBeCharged) res.setHeader('x-should-retry', 'false')
+    }
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
@@ -6929,7 +6948,8 @@ export class BuyerProxy {
         if (trace) trace.firstByteAtMs = null
         return failedReply
       }
-      if ((failedReply || mayBeCharged) && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
+      // A 2xx that said it failed may have been charged for.
+      setRetryHeader(response.statusCode, failedAnswer)
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
@@ -6940,6 +6960,7 @@ export class BuyerProxy {
       const transformKey = `${requestProtocol}→${selectedRoutePlan.selection.targetProtocol}`
       const strategy = PROTOCOL_TRANSFORMS[transformKey]
       if (!strategy) {
+        setRetryHeader(502)
         res.writeHead(502, { 'content-type': 'text/plain' })
         res.end('Unsupported protocol transformation path')
         return { done: true, outcome: 'completed' }
@@ -6956,6 +6977,7 @@ export class BuyerProxy {
         toolResultImages: Array.isArray(selectedRoutePlan.inputs) && selectedRoutePlan.inputs.includes('image'),
       })
       if (!transformed) {
+        setRetryHeader(502)
         res.writeHead(502, { 'content-type': 'text/plain' })
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
@@ -6983,6 +7005,7 @@ export class BuyerProxy {
           includeReasoning: transformed.includeReasoning,
         })
         if (!streamResponseAdapter) {
+          setRetryHeader(502)
           res.writeHead(502, { 'content-type': 'text/plain' })
           res.end(`Failed to create stream adapter for ${transformKey}`)
           return { done: true, outcome: 'completed' }
@@ -7169,7 +7192,7 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
-            if ((failedReply || mayBeCharged) && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
+            setRetryHeader(adaptedStartResponse.statusCode)
             if (streamResponseAdapter) {
               if (
                 adaptedStartResponse.statusCode >= 200
@@ -7595,7 +7618,7 @@ export class BuyerProxy {
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
-        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null || mayBeCharged })
+        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null || ranked !== null })
         return fault === 'buyer'
           ? { done: true, outcome: 'buyer-interrupted' }
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }

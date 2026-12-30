@@ -1364,6 +1364,63 @@ test('the client may repeat a routed request only when every seller clearly refu
   }
 })
 
+type SellerReply = number | 'transport failure' | 'broken stream' | 'timeout stream' | 'refusal stream'
+
+/** A routed or direct request to sellers that answer in turn with `replies` (the last one again after that). */
+async function repliesTo(model: string, recommendations: RouteRecommendation[] | undefined, replies: readonly SellerReply[]) {
+  const { proxy } = makeRankedRoutingFixture([], recommendations)
+  const stream = replies.some((reply) => typeof reply === 'string' && reply.endsWith('stream'))
+  let sent = 0
+  const reply = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks?: RequestStreamCallbacks) => {
+    const next = replies[Math.min(sent, replies.length - 1)]!
+    sent += 1
+    if (next === 'transport failure') throw new Error('Connection closed after dispatch')
+    if (typeof next === 'number') return jsonResponse(request.requestId, next, { error: { message: 'unavailable' } })
+    const start = { requestId: request.requestId, statusCode: next === 'broken stream' ? 200 : next === 'timeout stream' ? 504 : 503,
+      headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(next === 'broken stream' ? '' : 'data: {"error":{"message":"unavailable"}}\n\n') }
+    callbacks?.onResponseStart?.(start, { streaming: true })
+    if (next === 'broken stream') throw new Error('Connection closed after dispatch')
+    return { ...start, body: Buffer.alloc(0) }
+  }
+  ;(proxy as any)._node.sendRequest = reply
+  ;(proxy as any)._node.sendRequestStream = reply
+  const { statusCode, headers } = await invokeProxy(proxy, makeProxyRequest({ body: { model, messages: [], ...(stream ? { stream } : {}) } }))
+  return { status: statusCode, retry: headers['x-should-retry'] as string | undefined, sent }
+}
+
+for (const [replies, status, retry] of [
+  [[408], 408, 'false'], [[504], 504, 'false'], [['transport failure'], 502, 'false'], [[501], 501, 'false'],
+  [['timeout stream'], 504, 'false'], [['broken stream'], 502, 'false'], [[503, 504], 504, 'false'], [[503, 'transport failure'], 502, 'false'],
+  // Clear refusals: nothing was paid for the answer.
+  [[503], 503, undefined], [[503, 401], 401, undefined], [[400], 400, undefined], [['refusal stream'], 503, undefined],
+] as const) {
+  test(`the client may repeat a routed request to named sellers that answer ${replies.join(', then ')}: ${retry ?? 'its own choice'}`, async () => {
+    const result = await repliesTo('antseed', undefined, replies)
+    assert.deepEqual([result.status, result.retry], [status, retry])
+    // An answer that may have been paid for is the last one.
+    if (retry) assert.equal(result.sent, replies.length)
+  })
+}
+
+test('the client may not repeat a routed request to any seller of a model when the last answer may have been paid for', async () => {
+  for (const [replies, status, retry] of [
+    [['timeout stream'], 504, 'false'], [['broken stream'], 502, 'false'], [[501], 501, 'false'], [[504], 504, 'false'], [['transport failure'], 502, 'false'],
+    [['refusal stream'], 503, undefined], [[503], 503, undefined],
+  ] as const) {
+    const result = await repliesTo('antseed', [{ serviceId: 'model-a' }], replies)
+    assert.deepEqual([result.status, result.retry], [status, retry], replies.join())
+  }
+})
+
+test('a request no routing service chose the seller for leaves repeating it to the client, as before', async () => {
+  for (const model of ['model-a', `${'a'.repeat(40)}@model-a`]) {
+    for (const [replies, status] of [[[504], 504], [[501], 501], [['transport failure'], 502], [['timeout stream'], 504], [['broken stream'], 502]] as const) {
+      const result = await repliesTo(model, undefined, replies)
+      assert.deepEqual([result.status, result.retry], [status, undefined], `${model}: ${replies.join()}`)
+    }
+  }
+})
+
 test('a missed seller is forgotten when it ages out of the known sellers while scans find others', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { proxy, peers: [gone, live], state, request } = rankedRoutingWithOfflineSeller()
@@ -8130,6 +8187,40 @@ test('a failed check of one method ends the proof found with it, also when the s
     assert.deepEqual(state(), [true, true, 'https-well-known', NOW - 2_000])
     discovered(report(2_000, both, 0, { 'dns-txt': false, 'https-well-known': false }))
     assert.deepEqual(state(), [false, false, undefined, NOW])
+  }
+})
+
+for (const [ahead, when] of [[300_001, 'further ahead of the clock than counts'], [299_999, 'ahead of the clock']] as const) {
+  test(`a proof dated ${when} does not displace the one the seller has, also after a restart`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const https = domainChecked(NOW - 3_000, { 'https-well-known': true })
+    const first = discoveringProxy()
+    first.discovered(chainScored(announcedSeller(1_000, domainClaim('https-well-known'), https)))
+    const points = first.seller().trust?.identity?.score
+    assert.ok(points! > 0)
+    first.discovered(chainScored(announcedSeller(2_000, domainClaim())))
+    // The check ran before the clock was set back. One that counts also ends the HTTPS proof when it tried it.
+    const late = chainScored(announcedSeller(2_000, domainClaim(), domainChecked(NOW + ahead, { 'dns-txt': true, ...(ahead > 300_000 ? { 'https-well-known': false } : {}) })))
+    first.discovered(late)
+    for (const { discovered, seller } of [discoveringProxy(reloaded(first.seller())), first]) {
+      for (const again of [false, true]) {
+        if (again) discovered(late)
+        assert.equal(seller().trust?.identity?.score, points)
+        const [check] = seller().verificationResults!.domains
+        assert.deepEqual([check!.verified, check!.method, check!.checkedAtMs, seller().verificationResults!.checkedAtMs], [true, 'https-well-known', NOW - 3_000, NOW - 3_000])
+        assert.equal(check!.attempts.some((attempt) => attempt.method === 'dns-txt'), ahead < 300_000)
+      }
+    }
+  })
+}
+
+test('a check of the same method counts up to 5 minutes ahead of the clock', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  for (const [ahead, verified] of [[299_999, false], [300_000, false], [300_001, true]] as const) {
+    const { discovered, seller } = discoveringProxy()
+    discovered(chainScored(announcedSeller(1_000, domainClaim('https-well-known'), domainChecked(NOW - 3_000, { 'https-well-known': true }))))
+    discovered(chainScored(announcedSeller(1_000, domainClaim('https-well-known'), domainChecked(NOW + ahead, { 'https-well-known': false }))))
+    assert.equal(seller().verificationResults?.verified, verified, String(ahead))
   }
 })
 
