@@ -40,6 +40,17 @@ test('a seller that hung is not probed', () => {
 test('one probe is out at a time, and only a quick failure brings the next', () => {
   const outages = new OutageRecovery()
   outages.setAside(A, 3, 50, T)
+  const release = outages.claimProbe(A)
+  // Another request to the seller fails quickly meanwhile: that plans the next probe, but this one is still out.
+  outages.setAside(A, 4, 50, T)
+  assert.equal(outages.isProbeDue(A, T + 24 * 60 * 60_000), false)
+  release()
+  assert.equal(outages.isProbeDue(A, T + 20_000), true)
+  const second = outages.claimProbe(A)
+  release()
+  outages.setAside(A, 4, 50, T)
+  assert.equal(outages.isProbeDue(A, T + 20_000), false, 'an ended claim ends no other')
+  second()
   outages.stopProbes(A)
   assert.equal(outages.isProbeDue(A, T + 24 * 60 * 60_000), false)
   outages.setAside(A, 4, 50, T)

@@ -770,6 +770,17 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(onPaymentWait).not.toHaveBeenCalled();
   });
 
+  it('passes on that a request may not open a reserve', async () => {
+    for (const noNewReserve of [true, false]) {
+      const { handler, handle402, sendProxyRequest } = makeHandler([]);
+      sendProxyRequest.mockImplementationOnce(after(50, sellerWantsPayment)).mockImplementationOnce(after(50, ok));
+      const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, noNewReserve ? { noNewReserve } : {});
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await sent).statusCode).toBe(200);
+      expect((handle402.mock.calls as unknown[][])[0]![4]).toBe(noNewReserve);
+    }
+  });
+
   it('negotiates nothing when the payment-wait callback aborts the request', async () => {
     const { handler, handle402, sendProxyRequest } = makeHandler([]);
     sendProxyRequest.mockImplementation(after(50, sellerWantsPayment));

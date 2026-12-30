@@ -930,6 +930,9 @@ type BuyerDispatchContext = {
   trackedRequestIds: string[]
 }
 
+/** Ends this request's claim on the seller it tries early (`OutageRecovery.claimProbe`); null when it has none. */
+type ProbeClaim = { release: (() => void) | null }
+
 type PeerDispatchResult =
   | CompletedPeerDispatch
   | {
@@ -2181,15 +2184,24 @@ export class BuyerProxy {
    * the node cannot say.
    */
   private _openChannelPeers(buyerIdentity: string | undefined): Set<string> | null {
+    const channels = this._sessionChannels(buyerIdentity)
+    return channels && new Set(channels.map((channel) => channel.peerId.toLowerCase()))
+  }
+
+  private _sessionChannels(buyerIdentity: string | undefined): ReturnType<AntseedNode['getActiveBuyerChannels']> | null {
     const node = this._node as Partial<Pick<AntseedNode, 'getActiveBuyerChannels'>>
     if (typeof node.getActiveBuyerChannels !== 'function') return null
     try {
-      return new Set(node.getActiveBuyerChannels(buyerIdentity)
-        .filter((channel) => channel.channelKind !== 'one_off')
-        .map((channel) => channel.peerId.toLowerCase()))
+      return node.getActiveBuyerChannels(buyerIdentity).filter((channel) => channel.channelKind !== 'one_off')
     } catch {
       return null
     }
+  }
+
+  /** Whether the buyer can pay the seller on the channel it is using with it now: a stored row alone may be an old one, or used up. */
+  private _hasUsableChannel(buyerIdentity: string | undefined, peerId: string): boolean {
+    return this._sessionChannels(buyerIdentity)?.some((channel) => channel.live && channel.peerId.toLowerCase() === peerId.toLowerCase()
+      && (channel.reserveCeiling === null || BigInt(channel.cumulativeSigned) < BigInt(channel.reserveCeiling))) ?? false
   }
 
   private _attemptTimeoutMs(
@@ -4077,6 +4089,7 @@ export class BuyerProxy {
           streamFirstTokenMs: stats.streamFirstTokenMs == null ? null : Math.round(stats.streamFirstTokenMs),
           tokensPerSecond: stats.tokensPerSecond === null ? null : Math.round(stats.tokensPerSecond),
           provenTokensPerSecond: stats.provenTokensPerSecond == null ? null : Math.round(stats.provenTokensPerSecond),
+          shortStreamTokensPerSecond: stats.shortStreamTokensPerSecond == null ? null : Math.round(stats.shortStreamTokensPerSecond * 10) / 10,
           lastSuccessAt: stats.lastSuccessAt,
           lastFailureAt: stats.lastFailureAt,
           lastFailureReason: stats.lastFailureReason,
@@ -5570,6 +5583,22 @@ export class BuyerProxy {
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
   ): Promise<PeerDispatchResult> {
+    const probeClaim: ProbeClaim = { release: null }
+    try {
+      return await this._dispatchInferenceClaiming(probeClaim, res, context, request, trackedConversationId, source)
+    } finally {
+      probeClaim.release?.()
+    }
+  }
+
+  private async _dispatchInferenceClaiming(
+    probeClaim: ProbeClaim,
+    res: ServerResponse,
+    context: BuyerDispatchContext,
+    request: SerializedHttpRequest,
+    trackedConversationId: string | null,
+    source: 'direct' | 'recommendation',
+  ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
       ? this._conversations.get(trackedConversationId)?.pinnedModel ?? null
@@ -5838,25 +5867,30 @@ export class BuyerProxy {
       // to lose, a request that needs a new channel, a seller at its concurrency limit, or a video or
       // image, which is not tried on two sellers.
       const usual = candidates[0]!
+      let probe: typeof usual | undefined
+      /** What the sellers other than `except` usually take to start answering. */
+      const othersFirstTokenMs = (except: typeof usual): number =>
+        typicalFirstTokenMs(candidates.map((other) => (other === except ? null : selections.get(other)?.firstTokenMs)))
       if (usual !== explored && !preferredConversationPeerId && !(affinityKey && !routingConversationKey) && !nativeVideo && requestProtocol !== 'openai-images' && !requireTee && !requireVerified
         && !isCoolingDown(this._peerHealth.get(usual.peer.peerId), this._now())) {
         const now = this._now()
-        const probe = candidates.find((candidate) => {
+        const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
+        probe = candidates.find((candidate) => {
           if (!isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now) || !this._outages.isProbeDue(candidate.peer.peerId, now)) return false
           const selection = selections.get(candidate)
-          if (selection?.channel !== 'open' && selection?.channel !== 'free') return false
+          if (!selection || (selection.channel !== 'free' && !this._hasUsableChannel(buyerIdentity, candidate.peerId))) return false
           if (selection.maxConcurrency !== null && selection.inFlight >= selection.maxConcurrency) return false
-          if (this._isRateLimited(serializedReq.headers[BUYER_IDENTITY_HEADER], candidate.peerId, candidate.offer.provider, candidate.serviceId, now)) return false
+          if (this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)) return false
           if (!plan.mayGoEarly(candidate, usual)) return false
           // It is given the usual seller's deadline: there must be one, and it must not be too short for a seller
           // that usually takes much longer, or that has no deadline of its own.
-          const typicalMs = typicalFirstTokenMs(candidates.map((other) => (other === candidate ? null : selections.get(other)?.firstTokenMs)))
+          const typicalMs = othersFirstTokenMs(candidate)
           const deadlineMs = this._attemptTimeoutMs(usual, shape, typicalMs)
           const ownMs = this._attemptTimeoutMs(candidate, shape, typicalMs)
           return deadlineMs !== null && ownMs !== null && ownMs <= deadlineMs * (1 + SELLER_SPREAD_TOLERANCE)
         })
         if (probe) {
-          this._outages.stopProbes(probe.peer.peerId)
+          probeClaim.release = this._outages.claimProbe(probe.peer.peerId)
           candidates.splice(candidates.indexOf(probe), 1)
           candidates.unshift(probe)
           explored = probe
@@ -5905,6 +5939,8 @@ export class BuyerProxy {
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
       for (const [index, selected] of candidates.entries()) {
+        // Only the first seller can be one tried early: that is over once the next one's turn comes.
+        if (index > 0) probeClaim.release?.()
         if (unfunded && !servesUnfunded(selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
@@ -5983,10 +6019,11 @@ export class BuyerProxy {
                 ? this._attemptTimeoutMs(
                   selected === explored ? candidates[index + 1]! : selected,
                   shape,
-                  typicalFirstTokenMs(candidates.map((other) => (other === selected ? null : selections.get(other)?.firstTokenMs))),
+                  othersFirstTokenMs(selected),
                 )
                 : null,
               teeBinding,
+              noNewReserve: selected === probe,
             },
           )
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
@@ -6019,6 +6056,12 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
+          // It could not be paid on its open channel. That says nothing about the seller, the request or the
+          // buyer's deposits: the request goes on as if this seller had not been tried.
+          if (selected === probe && (result.statusCode === 402 || isBuyerFault(result) || isBuyerPaymentNegotiationError(result.responseBody))) {
+            log(`Peer ${selected.peer.peerId.slice(0, 12)}... could not be paid on its open channel; going on to the usual seller.`)
+            break
+          }
           if (result === failedReply) {
             // It names the extra seller's rank, not that of the seller whose error this is.
             res.removeHeader(ROUTE_SELECTION_HEADER)
@@ -6475,6 +6518,7 @@ export class BuyerProxy {
       failedReply = null,
       attemptTimeoutMs = null,
       teeBinding = null,
+      noNewReserve = false,
     }: {
       gatewayRouted?: boolean
       freeOnly?: boolean
@@ -6486,6 +6530,8 @@ export class BuyerProxy {
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
       teeBinding?: string | null
+      /** Pay on the seller's open channel only, and return any 402 instead of sending it to the client. */
+      noNewReserve?: boolean
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
@@ -6580,7 +6626,7 @@ export class BuyerProxy {
         pinned,
         gatewayAutoRoute,
         extraAttempt: extraAttempt && responseFault !== 'buyer',
-        buyerFault: responseFault === 'buyer',
+        buyerFault: responseFault === 'buyer' || noNewReserve,
       })) {
         return {
           ...dispatchFailure(response.statusCode, responseHeaders, response.body),
@@ -6785,6 +6831,7 @@ export class BuyerProxy {
       captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
       ...(buyerIdentity ? { buyerIdentity } : {}),
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
+      ...(noNewReserve ? { noNewReserve } : {}),
     }
     let streamedStatusCode = 0
     let streamStarted = false

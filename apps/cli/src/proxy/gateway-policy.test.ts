@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, AntseedRequestError, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -2414,7 +2414,7 @@ async function startWithRestartedSeller(t: TestContext, usual: PeerInfo, down: P
     routingPreferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, preferFreePeers },
     adaptiveRouting: { explorationRate },
   })
-  ;(h.proxy as any)._node.getActiveBuyerChannels = () => [usual, down, ...others].map(({ peerId }) => ({ peerId, channelKind: 'paid' }))
+  ;(h.proxy as any)._node.getActiveBuyerChannels = () => [usual, down, ...others].map(({ peerId }) => ({ peerId, channelKind: 'paid', live: true, reserveCeiling: '1000000', cumulativeSigned: '0' }))
   const asked: string[] = []
   let failing = false
   ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
@@ -2426,6 +2426,7 @@ async function startWithRestartedSeller(t: TestContext, usual: PeerInfo, down: P
     }
   }
   const ask = (peer: PeerInfo) => chat(h, { 'x-antseed-pin-peer': peer.peerId })
+  const pass = (ms: number): void => { now += ms }
   for (let i = 0; i < 5; i += 1) {
     assert.equal((await ask(down)).status, 200)
     assert.equal((await ask(usual)).status, 200)
@@ -2447,7 +2448,7 @@ async function startWithRestartedSeller(t: TestContext, usual: PeerInfo, down: P
     }
     return [...asked]
   }
-  return { h, asked, firstTurns }
+  return { h, asked, firstTurns, ask, pass, setFailing: (value: boolean): void => { failing = value } }
 }
 
 test('a cooling seller is not tried early ahead of a seller the routing policy puts first, and a new conversation stays there', async (t) => {
@@ -2558,4 +2559,79 @@ test('failures an evicted record held are not taken back from a later one', asyn
   proxy._recordSellerFailure(down.peerId, 'gpt-5', 'response failed verification', 3)
   assert.equal((await chat(h, { 'x-antseed-pin-peer': down.peerId })).status, 200)
   assert.ok(proxy._sellerHealth.stats(down.peerId, key, proxy._now()).failures > 2.99)
+})
+
+test('an early retry that would need a new reserve goes on to the usual seller, and marks nobody', async (t) => {
+  const seller = (seed: string, price: number) => makePeer(seed, { input: price, output: price, trust: 90 })
+  // A 402 of the seller's own proves that it is up, which ends its cooldown.
+  const refusals: Array<[string, (requestId: string) => unknown, boolean?]> = [
+    ['refused before anything is signed', () => { throw new AntseedRequestError('needs a new payment reserve', 'buyer-session-state', 'buyer') }],
+    ['the buyer has no deposits', (requestId) => ({
+      requestId, statusCode: 402, headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': 'buyer' }, body: Buffer.from('{"error":"payment_required"}'),
+    })],
+    ['the seller asks again', (requestId) => ({ requestId, statusCode: 402, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":"payment_required"}') }), true],
+  ]
+  for (const [name, refuse, reached = false] of refusals) {
+    await t.test(name, async (t) => {
+      const [usual, down, free] = [seller('a', 1), seller('b', 1), seller('c', 0)]
+      const { h, asked } = await startWithRestartedSeller(t, usual, down, { others: [free] })
+      const proxy = h.proxy as any
+      const key = proxy._healthServiceKey('gpt-5')
+      // Free but slow, so tried last: a request taken for unfunded would skip the usual seller for it.
+      for (let i = 0; i < 50; i += 1) proxy._sellerHealth.recordSuccess(free.peerId, key, proxy._now(), { firstTokenMs: 90_000, outputTokens: 10, streamed: false })
+      const send = proxy._node.sendRequest
+      const options: Array<[string, unknown]> = []
+      proxy._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, sent: { noNewReserve?: boolean }) => {
+        options.push([peer.peerId, sent.noNewReserve])
+        const response = await send(peer, request)
+        return peer.peerId === down.peerId ? refuse(request.requestId) : response
+      }
+      const failures = proxy._sellerHealth.stats(down.peerId, key, proxy._now()).failures
+      const { failureStreak, cooldownUntil } = proxy._peerHealth.get(down.peerId)
+      asked.length = 0
+      assert.equal((await chat(h)).status, 200)
+      assert.deepEqual(asked, [down.peerId, usual.peerId])
+      assert.deepEqual(options, [[down.peerId, true], [usual.peerId, undefined]])
+      assert.equal(proxy._sellerHealth.stats(down.peerId, key, proxy._now()).failures, failures)
+      const after = proxy._peerHealth.get(down.peerId)
+      assert.deepEqual([after.failureStreak, after.cooldownUntil], reached ? [0, 0] : [failureStreak, cooldownUntil])
+    })
+  }
+})
+
+test('no second early retry goes out while one is under way, also when another request to the seller fails', async (t) => {
+  const seller = (seed: string) => makePeer(seed, { input: 1, output: 1, trust: 90 })
+  const [usual, down] = [seller('a'), seller('b')]
+  const { h, asked, ask, pass, setFailing } = await startWithRestartedSeller(t, usual, down)
+  const node = (h.proxy as any)._node
+  const send = node.sendRequest
+  let end = (): void => {}
+  node.sendRequest = async (peer: PeerInfo) => {
+    node.sendRequest = send
+    asked.push(peer.peerId)
+    await new Promise<void>((resolve) => { end = resolve })
+    throw new Error('connect ECONNREFUSED')
+  }
+  asked.length = 0
+  const early = chat(h)
+  while (asked.length === 0) await new Promise((resolve) => setImmediate(resolve))
+  try {
+    assert.deepEqual(asked, [down.peerId])
+    setFailing(true)
+    await ask(down)
+    pass(25_000)
+    assert.ok((h.proxy as any)._peerHealth.get(down.peerId).cooldownUntil > (h.proxy as any)._now())
+    asked.length = 0
+    assert.equal((await chat(h)).status, 200)
+    assert.deepEqual(asked, [usual.peerId], 'the first is still out')
+  } finally {
+    // Also when an assertion fails: a request left open would hold the test until its timeout.
+    end()
+  }
+  assert.equal((await early).status, 200)
+  setFailing(false)
+  pass(60_000)
+  asked.length = 0
+  assert.equal((await chat(h)).status, 200)
+  assert.deepEqual(asked, [down.peerId], 'over, so the next may go out')
 })

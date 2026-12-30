@@ -186,8 +186,8 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
  * no end chunk to forward, so returning it would leave the buyer waiting until its own timeout. Thrown instead: the
  * node then ends the stream with an error, as for any provider that fails mid-stream.
  */
-function unstreamedFollowUp(response: SerializedHttpResponse): Error {
-  return new Error(`Agent follow-up call was answered without a stream (HTTP ${response.statusCode})`);
+function assertFollowUpStreamed(buyerStreamStarted: boolean, streamed: boolean, response: SerializedHttpResponse): void {
+  if (buyerStreamStarted && !streamed) throw new Error(`Agent follow-up call was answered without a stream (HTTP ${response.statusCode})`);
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
@@ -379,7 +379,7 @@ export async function runAgentLoopStream(
       return cleanedResponse;
     }
 
-    if (headersSent && !streamed) throw unstreamedFollowUp(streamResponse);
+    assertFollowUpStreamed(headersSent, streamed, streamResponse);
 
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
@@ -438,6 +438,6 @@ export async function runAgentLoopStream(
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
     },
   });
-  if (headersSent && !finalStreamed) throw unstreamedFollowUp(finalResponse);
+  assertFollowUpStreamed(headersSent, finalStreamed, finalResponse);
   return finalResponse;
 }

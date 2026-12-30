@@ -123,6 +123,12 @@ export interface RequestExecutionOptions {
    * throws stops it before anything is negotiated.
    */
   onPaymentWait?: () => void;
+  /**
+   * Pay on the seller's open channel only. When its 402 can only be answered by opening a reserve (there is no
+   * channel, or it is exhausted, was never opened on-chain or cannot catch up), the request is rejected with a buyer
+   * fault: no reserve is signed, and an open channel is neither closed nor dropped.
+   */
+  noNewReserve?: boolean;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -1022,7 +1028,7 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
-        const result = await negotiator.handle402(paymentResponse, peer, conn, req);
+        const result = await negotiator.handle402(paymentResponse, peer, conn, req, options?.noNewReserve === true);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }

@@ -856,8 +856,10 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
     req: SerializedHttpRequest,
+    /** See `RequestExecutionOptions.noNewReserve`. */
+    noNewReserve = false,
   ): Promise<Handle402Result> {
-    return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req));
+    return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req, noNewReserve));
   }
 
   private async _handle402(
@@ -865,7 +867,12 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
     req: SerializedHttpRequest,
+    noNewReserve: boolean,
   ): Promise<Handle402Result> {
+    const newReserveRefused = (): Error => buyerFault(
+      `Seller ${peer.peerId.slice(0, 12)}... needs a new payment reserve, which this request may not open`,
+      'buyer-session-state',
+    );
     const hadLockedSession = this._lockedPeers.has(peer.peerId);
     const directPaymentBody = parsePaymentRequiredBody(response.body);
     const responseAlreadyHasRequirements = Boolean(directPaymentBody?.minBudgetPerRequest);
@@ -971,6 +978,7 @@ export class BuyerPaymentNegotiator {
         ? buffered.oneOffPlan ?? null
         : null;
     if (oneOffPlan) {
+      if (noNewReserve) throw newReserveRefused();
       // A video create is paid from its own channel; the session channel (if
       // any) is left exactly as it is.
       if (!this._channelsClient || !this._depositsClient) {
@@ -1075,6 +1083,11 @@ export class BuyerPaymentNegotiator {
 
     const hasActiveSession = hadLockedSession || session != null;
 
+    if (noNewReserve && (
+      session == null || !this._channelsClient || (channelExhausted && !aboutOtherChannel)
+      || (liveTarget != null && liveTarget > this._bpm.getReserveCeiling(peer.peerId))
+    )) throw newReserveRefused();
+
     if (channelExhausted && hasActiveSession && !aboutOtherChannel) {
       debugLog(
         `[BuyerNegotiator] Channel exhausted for ${peer.peerId.slice(0, 12)}... ` +
@@ -1096,6 +1109,7 @@ export class BuyerPaymentNegotiator {
           liveTarget,
           liveTarget == null,
           req.requestId,
+          noNewReserve,
         );
       } catch (err) {
         if (!(err instanceof SessionReplacedError)) throw err;
@@ -1112,6 +1126,7 @@ export class BuyerPaymentNegotiator {
       if (recovered) {
         return { action: 'retry' };
       }
+      if (noNewReserve) throw newReserveRefused();
 
       // Older stored sessions for this seller (e.g. from a reserve that never
       // locked) would each block a fresh reserve; check every one on-chain.
@@ -1904,6 +1919,8 @@ export class BuyerPaymentNegotiator {
     targetCumulative: bigint | null = null,
     requireFreshAck = false,
     requestId?: string,
+    /** Give up where recovery would replay a ReserveAuth that never locked, or close or drop an open channel to replace it. */
+    noNewReserve = false,
   ): Promise<boolean> {
     if (!session) {
       return false;
@@ -1921,6 +1938,7 @@ export class BuyerPaymentNegotiator {
     this._assertLiveChannel(peer.peerId, session.sessionId);
 
     if (!onChain.exists) {
+      if (noNewReserve) return false;
       if (this._bpm.canReplayReserveAuth(peer.peerId)) {
         // The seller's reserve() locks the replayed ceiling from the buyer's
         // deposits. Without enough there it reverts, no AuthAck comes, and the
@@ -1998,6 +2016,7 @@ export class BuyerPaymentNegotiator {
         return true;
       }
       if (!resendable || resent?.target === targetCumulative) {
+        if (noNewReserve) return false;
         // The resend did not reach the seller either (or could not be
         // accepted). Close the channel cooperatively so its reserve is
         // released before a replacement is funded; never forget a channel
@@ -2056,6 +2075,7 @@ export class BuyerPaymentNegotiator {
         cumulativeAfter = await signedAfterExtend();
       }
       if (cumulativeAfter <= cumulativeBefore) {
+        if (noNewReserve) return false;
         // extendCurrentSpendingAuth was a no-op — the overdraft window and reserve ceiling
         // are both wedged. Retire the session so the caller negotiates a fresh channel
         // instead of spinning in an infinite 402 retry loop.

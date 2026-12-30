@@ -7606,7 +7606,7 @@ function makeRestartingSeller() {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.getActiveBuyerChannels = () => [{ peerId: cheap.peerId }, { peerId: pricier.peerId }]
+  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', cumulativeSigned: '0' }))
   const attempts: string[] = []
   const state = { down: false, whileFailing: () => {} }
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
@@ -7681,12 +7681,17 @@ test('a turn with a prompt cache to lose, or one that needs a new channel, does 
   const body = { model: 'gpt-5', messages: [] }
   assert.deepEqual(await send(makeProxyRequest({ headers: { 'x-antseed-prefer-peer': pricier.peerId }, body })), [pricier.peerId])
   assert.deepEqual(await send(makeProxyRequest({ body: { ...body, prompt_cache_key: 'cache-1' } })), [pricier.peerId])
-  const channels: Array<{ peerId: string; channelKind?: string }> = [{ peerId: pricier.peerId }]
+  const channels: Array<Record<string, unknown>> = [{ peerId: pricier.peerId }]
+  const live = { peerId: cheap.peerId, channelKind: 'paid', live: true, reserveCeiling: '1000000', cumulativeSigned: '999999' }
   ;(proxy as any)._node.getActiveBuyerChannels = () => channels
   assert.deepEqual(await send(), [pricier.peerId])
   channels.push({ peerId: cheap.peerId, channelKind: 'one_off' })
   assert.deepEqual(await send(), [pricier.peerId], 'a channel that pays for one request is not an open one')
-  channels.push({ peerId: cheap.peerId, channelKind: 'paid' })
+  channels.push({ ...live, live: false, reserveCeiling: null })
+  assert.deepEqual(await send(), [pricier.peerId], 'nor is an old one the buyer moved on from')
+  channels.push({ ...live, cumulativeSigned: '1000000' })
+  assert.deepEqual(await send(), [pricier.peerId], 'nor one that is used up')
+  channels.push(live)
   assert.deepEqual(await send(), [cheap.peerId, pricier.peerId])
 })
 

@@ -42,6 +42,8 @@ function fadedCount(failure: { count: number; at: number } | undefined, now: num
 
 export class OutageRecovery {
   private readonly _outages = new Map<string, Outage>()
+  /** Sellers with a probe under way, by the claim that holds them. Apart from the schedule: other requests' failures still set that. */
+  private readonly _probing = new Map<string, symbol>()
 
   /**
    * A failure set the seller aside (or kept it there): `failureStreak` as its cooldown counts it, `tookMs` infinite
@@ -63,10 +65,21 @@ export class OutageRecovery {
 
   isProbeDue(peerId: string, now: number): boolean {
     const probeAt = this._outages.get(peerId)?.probeAt
-    return probeAt != null && now >= probeAt
+    return probeAt != null && now >= probeAt && !this._probing.has(peerId)
   }
 
-  /** A probe goes out, or a stream broke: no probe until the seller next fails quickly (`setAside`). */
+  /**
+   * A probe goes out: no other one until it is over, and then only after the seller next failed quickly (`setAside`).
+   * Returns what ends the claim; calling it again does nothing.
+   */
+  claimProbe(peerId: string): () => void {
+    const claim = Symbol(peerId)
+    this._probing.set(peerId, claim)
+    this.stopProbes(peerId)
+    return () => { if (this._probing.get(peerId) === claim) this._probing.delete(peerId) }
+  }
+
+  /** A stream broke: no probe until the seller next fails quickly (`setAside`). */
   stopProbes(peerId: string): void {
     const outage = this._outages.get(peerId)
     if (outage) outage.probeAt = null

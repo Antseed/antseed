@@ -76,6 +76,8 @@ const MIN_THROUGHPUT_TOKENS = 20
  */
 const MIN_SLOW_DRIP_TOKENS = 5
 const MIN_SLOW_DRIP_MS = 5_000
+/** A seller's short streams no longer crawl once their typical speed is back at this share of the default. */
+const SHORT_STREAM_RECOVERED_SHARE = 0.8
 /**
  * Bounds on the wait for a stream of a seller the buyer has too little data on. The least is twice that of a seller
  * with a known usual time: other sellers only suggest what this one takes.
@@ -111,6 +113,11 @@ export type SellerHealthStats = {
    * streaming throughput when available.
    */
   provenTokensPerSecond?: number | null
+  /**
+   * Typical speed of the seller's short streams while they crawl; null when they do not. Kept apart from
+   * `tokensPerSecond`: a short stream that is quick proves no speed, so it could never lift a slow one from there.
+   */
+  shortStreamTokensPerSecond?: number | null
   lastSuccessAt: number
   lastFailureAt: number
   lastFailureReason: string | null
@@ -140,6 +147,7 @@ function emptyStats(now: number): SellerHealthStats {
     streamFirstTokenMs: null,
     tokensPerSecond: null,
     provenTokensPerSecond: null,
+    shortStreamTokensPerSecond: null,
     lastSuccessAt: 0,
     lastFailureAt: 0,
     lastFailureReason: null,
@@ -209,8 +217,9 @@ export class SellerHealthBook {
           next.firstTokenMs = ema(stats.firstTokenMs, initialResponseMs)
           next.streamFirstTokenMs = ema(stats.streamFirstTokenMs ?? null, initialResponseMs)
         }
-        const measuredSample = throughputSample(outputTokens, streamMs) ?? slowDripSample(outputTokens, streamMs)
+        const measuredSample = throughputSample(outputTokens, streamMs)
         if (measuredSample !== null) next.tokensPerSecond = ema(stats.tokensPerSecond, measuredSample)
+        next.shortStreamTokensPerSecond = nextShortStreamSpeed(stats.shortStreamTokensPerSecond ?? null, outputTokens, streamMs)
       } else if (wholeMs !== null) {
         // Only the whole time is known: take out the generation time, at the speed this answer has just
         // updated, to estimate when it started. Where that leaves nothing, a share of the answer counts.
@@ -332,6 +341,7 @@ export class SellerHealthBook {
         streamFirstTokenMs,
         tokensPerSecond,
         provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
+        shortStreamTokensPerSecond: positiveThroughputOrNull(value.shortStreamTokensPerSecond),
         lastSuccessAt,
         lastFailureAt,
         lastFailureReason: typeof value.lastFailureReason === 'string' ? value.lastFailureReason.slice(0, 200) : null,
@@ -428,6 +438,8 @@ function observedFirstTokenMs(stats: SellerHealthStats | null, streamed = false)
  */
 function observedTokensPerSecond(stats: SellerHealthStats | null, streamed: boolean, fallback: number): number | null {
   const measured = stats?.tokensPerSecond ?? null
+  const crawling = streamed ? stats?.shortStreamTokensPerSecond ?? null : null
+  if (crawling !== null) return Math.min(crawling, measured ?? fallback)
   if (streamed && measured !== null) return measured
   const proven = stats?.provenTokensPerSecond ?? 0
   return proven > (measured ?? fallback) ? proven : measured
@@ -445,11 +457,18 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
     : null
 }
 
-/** The speed of a short stream that crawled (`MIN_SLOW_DRIP_TOKENS`); null for any other. */
-function slowDripSample(outputTokens: number, streamMs: number | null): number | null {
-  if (streamMs === null || streamMs < MIN_SLOW_DRIP_MS || outputTokens < MIN_SLOW_DRIP_TOKENS) return null
-  const speed = outputTokens / (streamMs / 1000)
-  return speed < DEFAULT_TOKENS_PER_SECOND ? speed : null
+/**
+ * The speed of the seller's crawling short streams after one more stream. One too short to prove a speed that takes
+ * long all the same (`MIN_SLOW_DRIP_MS`) crawled; a quicker one counts as the default speed, so a few of them end the
+ * slowdown. So does a stream long enough to measure, and one of a few tokens says nothing.
+ */
+function nextShortStreamSpeed(previous: number | null, outputTokens: number, streamMs: number | null): number | null {
+  if (streamMs === null || outputTokens < MIN_SLOW_DRIP_TOKENS) return previous
+  if (throughputSample(outputTokens, streamMs) !== null) return null
+  if (streamMs >= MIN_SLOW_DRIP_MS) return ema(previous, outputTokens / (streamMs / 1000))
+  if (previous === null) return null
+  const speed = ema(previous, DEFAULT_TOKENS_PER_SECOND)
+  return speed < SHORT_STREAM_RECOVERED_SHARE * DEFAULT_TOKENS_PER_SECOND ? speed : null
 }
 
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */

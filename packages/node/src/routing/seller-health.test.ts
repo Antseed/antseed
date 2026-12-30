@@ -101,8 +101,31 @@ describe('hanging and dripping sellers', () => {
     // 10 tokens over 20 s: too few to prove a speed, plenty to show a crawl.
     stream(book, drips, 500, 3, NOW, 10, 20_000);
     stream(book, steady, 500, 3);
-    expect(book.stats(drips.peerId, drips.serviceId, NOW)!.tokensPerSecond).toBe(0.5);
+    expect(book.stats(drips.peerId, drips.serviceId, NOW)).toMatchObject({ tokensPerSecond: null, shortStreamTokensPerSecond: 0.5 });
     expect(order([drips, steady], book, { spreadTolerance: 0 }, STREAMED).ordered[0]).toBe(steady);
+  });
+
+  it('lets quick short streams end the slowdown of a crawling one', () => {
+    const recovers = seller('a', 1, 1);
+    const steady = seller('b', 1.1, 1.1);
+    const book = new SellerHealthBook();
+    stream(book, recovers, 500, 1, NOW, 10, 20_000);
+    stream(book, steady, 500, 6);
+    const pool = (): Seller[] => order([recovers, steady], book, {}, STREAMED).pool;
+    expect(pool()).toEqual([steady]);
+    // 10 tokens in 0.2 s: too few to prove a speed, but no crawl. One is not enough, a tiny one says nothing.
+    stream(book, recovers, 500, 1, NOW, 10, 200);
+    stream(book, recovers, 500, 5, NOW, 2, 200);
+    expect(pool()).toEqual([steady]);
+    stream(book, recovers, 500, 4, NOW, 10, 200);
+    expect(book.stats(recovers.peerId, recovers.serviceId, NOW)!.shortStreamTokensPerSecond).toBeNull();
+    expect(pool()).toContain(recovers);
+    // A stream long enough to measure ends it at once, and the slowdown survives a restart until then.
+    stream(book, recovers, 500, 1, NOW, 10, 20_000);
+    const restored = SellerHealthBook.parse(JSON.parse(JSON.stringify(book.serialize(NOW))), NOW);
+    expect(restored.stats(recovers.peerId, recovers.serviceId, NOW)!.shortStreamTokensPerSecond).toBe(0.5);
+    stream(book, recovers, 500, 1, NOW, 100, 2_000);
+    expect(book.stats(recovers.peerId, recovers.serviceId, NOW)).toMatchObject({ tokensPerSecond: 50, shortStreamTokensPerSecond: null });
   });
 
   it('never reads a speed from a short answer that was quick or tiny', () => {
