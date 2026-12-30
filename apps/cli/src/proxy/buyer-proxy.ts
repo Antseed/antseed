@@ -928,6 +928,8 @@ type PeerDispatchResult =
     modelNotFound?: boolean
     /** A 2xx answer with no text and no tool call, held back so another seller can be asked. */
     emptyAnswer?: boolean
+    /** The seller was sent nothing: it would need the request translated, which the request's tool choice rules out. */
+    needsRefusedTranslation?: true
     /** A seller asked before this one sent a 2xx that said it failed, and may have charged for it. */
     mayBeCharged?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
@@ -2270,7 +2272,7 @@ export class BuyerProxy {
     }
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, nativeOnly: input.nativeOnly })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, preferNativeProtocol: input.nativeOnly })
       if (!plan?.serviceId) continue
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -5186,7 +5188,9 @@ export class BuyerProxy {
     let routerPeers: PeerInfo[] | null = null
     const refusedToolChoice = toolChoiceRejection(serializedReq)
     // Returned as it is when only a seller of the request's own protocol could follow its tool choice, and there is none.
-    const refusedTranslation = refusedToolChoice?.translatedOnly ? adapterRejection(refusedToolChoice.response) : null
+    const refusedTranslation = refusedToolChoice?.translatedOnly
+      ? { ...adapterRejection(refusedToolChoice.response), needsRefusedTranslation: true as const }
+      : null
     if (activeSelection && useModelRouter) {
       if (invalidRouting) {
         sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' } })
@@ -5297,8 +5301,8 @@ export class BuyerProxy {
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', refusedTranslation)
       if (result.done) return
-      // Since the ranking this seller stopped taking the request untranslated. It was sent nothing.
-      if (result === refusedTranslation) continue
+      // Since the ranking this seller stopped taking the request untranslated.
+      if (result.needsRefusedTranslation) continue
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
@@ -5382,7 +5386,7 @@ export class BuyerProxy {
     requestPolicy: RoutingPolicy | null,
     request: SerializedHttpRequest,
     peer: PeerInfo,
-    nativeOnly: boolean,
+    preferNativeProtocol: boolean,
   ): boolean {
     if (!requestPolicy) return true
     const provider = getExplicitProviderOverride(request)
@@ -5391,7 +5395,7 @@ export class BuyerProxy {
     const offer = findExactAdvertisedServiceOffer(peer, provider, serviceId)
     if (!offer) return false
     const requestProtocol = detectRequestServiceApiProtocol(request)
-    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly })?.selection?.targetProtocol ?? requestProtocol
+    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), preferNativeProtocol })?.selection?.targetProtocol ?? requestProtocol
     return this._policyAllowsOffer(requestPolicy, peer, offer, targetProtocol)
   }
 
@@ -5661,12 +5665,12 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const selectModelPeers = (candidateSources: PeerInfo[], nativeOnly = refusedTranslation !== null): CandidatePeerRouteSelection =>
+      const selectModelPeers = (candidateSources: PeerInfo[], preferNativeProtocol = refusedTranslation !== null): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
-          nativeOnly,
+          preferNativeProtocol,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -6042,7 +6046,7 @@ export class BuyerProxy {
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, nativeOnly: refusedTranslation !== null },
+      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters, preferNativeProtocol: refusedTranslation !== null },
     )
 
     let hasForcedRefresh = false
@@ -6143,7 +6147,7 @@ export class BuyerProxy {
         voice: requestedVoice,
         preferFreeRoutes: pinnedFreeOnly,
         requiredParameters,
-        nativeOnly: refusedTranslation !== null,
+        preferNativeProtocol: refusedTranslation !== null,
       })
     if (refusedTranslation && selectedPlan?.selection?.requiresTransform) return refusedTranslation
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
@@ -6593,6 +6597,7 @@ export class BuyerProxy {
         toolNames: transformed.toolNames,
         forcedToolName: transformed.forcedToolName,
         unnamedToolName: transformed.unnamedToolName,
+        allowedToolNames: transformed.allowedToolNames,
       }
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponseWithOutcome(response, { ...responseOptions, streamRequested: transformed.streamRequested }) ?? { response }

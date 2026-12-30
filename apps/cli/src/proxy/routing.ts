@@ -99,7 +99,7 @@ export interface RoutePlanOptions {
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
   /** Take an offer of the request's own protocol, also a dearer one; without any, the ordinary plan, so that the caller can explain the refusal. */
-  nativeOnly?: boolean
+  preferNativeProtocol?: boolean
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -504,7 +504,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], nativeOnly = false } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], preferNativeProtocol = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -561,7 +561,7 @@ export function resolvePeerRoutePlan(
 
   if (requestedService?.trim()) {
     const passes = healthPasses.map((includeFailing) => ({ includeFailing, untranslated: false }))
-    if (nativeOnly) passes.unshift(...healthPasses.map((includeFailing) => ({ includeFailing, untranslated: true })))
+    if (preferNativeProtocol) passes.unshift(...healthPasses.map((includeFailing) => ({ includeFailing, untranslated: true })))
     for (const { includeFailing, untranslated } of passes) {
       const exactPlan = selectAdvertisedServiceByProtocol(
         peer,

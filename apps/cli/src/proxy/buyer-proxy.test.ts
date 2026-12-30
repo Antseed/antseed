@@ -5250,15 +5250,10 @@ test('a translated stream is kept alive while the seller is silent, and a call t
       'data: [DONE]\n\n',
     ]
     let sentTools: Array<{ function: { name: string } }> = []
-    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
-      sentTools = JSON.parse(new TextDecoder().decode(request.body)).tools ?? []
-      const headers = { 'content-type': 'text/event-stream' }
-      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
-      for (const [index, data] of frames.entries()) {
-        if (index < 3) await new Promise((resolve) => setTimeout(resolve, 100))
-        callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(data), done: index === frames.length - 1 })
-      }
-      return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.from(frames.join('')) }
+    const seller = streamingSellerStub(frames, undefined, { silentMs: (index) => (index < 3 ? 100 : 0) })
+    ;(proxy as any)._node.sendRequestStream = (...args: Parameters<typeof seller>) => {
+      sentTools = JSON.parse(new TextDecoder().decode(args[1].body)).tools ?? []
+      return seller(...args)
     }
     const res = await invokeProxy(proxy, makeProxyRequest({ path, headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'model-a', stream: true, ...body } }))
     const ended = res.body
@@ -5302,14 +5297,10 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
     }).map((delta) => `data: ${JSON.stringify({ id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`)
     frames.push('data: {"id":"chatcmpl-1","model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n', 'data: [DONE]\n\n')
     let forcedName: string | undefined
-    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
-      forcedName = JSON.parse(new TextDecoder().decode(request.body)).tool_choice?.function?.name
-      const headers = { 'content-type': 'text/event-stream' }
-      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
-      for (const [index, data] of frames.entries()) {
-        callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(data), done: index === frames.length - 1 })
-      }
-      return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.from(frames.join('')) }
+    const seller = streamingSellerStub(frames)
+    ;(proxy as any)._node.sendRequestStream = (...args: Parameters<typeof seller>) => {
+      forcedName = JSON.parse(new TextDecoder().decode(args[1].body)).tool_choice?.function?.name
+      return seller(...args)
     }
     const res = await invokeProxy(proxy, makeProxyRequest({
       path: '/v1/responses', headers: { 'x-antseed-pin-peer': peer.peerId },
@@ -5336,10 +5327,19 @@ test('a call whose name a chat seller streams in parts reaches a Responses clien
     assert.deepEqual([unforced.added, unforced.done, unforced.last.type], [[], [], 'response.failed'])
   }
 
-  // Not named at all: never one that the client left out for this seller either.
-  const onlyRead = { type: 'allowed_tools', mode: 'required', tools: [{ type: 'function', name: 'read' }] }
-  const unnamed = await run([fn('tool'), fn('read')], undefined, [[0, '', '{}']], 'hi', onlyRead)
+  // Not named at all: never the client's own tool of the stand-in's name.
+  const unnamed = await run([{ type: 'custom', name: 'tool' }, fn('read')], undefined, [[0, '', '{}']])
   assert.deepEqual([unnamed.added, unnamed.done], [[[undefined, 'tool_2']], [[undefined, 'tool_2']]])
+
+  // Under `allowed_tools` only the allowed ones, also when an earlier call to a function that is gone had the same name.
+  const onlyRead = { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', name: 'read' }] }
+  const docs = [{ type: 'function_call', call_id: 'old', namespace: 'docs', name: 'search', arguments: '{}' }, { type: 'function_call_output', call_id: 'old', output: 'ok' }]
+  for (const name of ['search', 'docs__search', '']) {
+    const left = await run([fn('search'), fn('read')], undefined, [[0, name, '{}']], docs, onlyRead)
+    assert.deepEqual([left.added, left.done, left.last.type], [[], [], 'response.failed'], name)
+  }
+  const allowed = await run([fn('search'), fn('read')], undefined, [[0, 'read', '{}']], docs, onlyRead)
+  assert.deepEqual([allowed.done, allowed.last.type], [[[undefined, 'read']], 'response.completed'])
 
   // A function that is gone is still in the history, and may still be forced.
   const history = [{ type: 'function_call', call_id: 'old', name: 'go', arguments: '{}' }, { type: 'function_call_output', call_id: 'old', output: 'ok' }]
@@ -5599,8 +5599,8 @@ test('a seller with a cheaper offer for another API still gets a request whose t
   }
 
   // A pinned seller is asked through the offer that can take the request, also one it reports failing.
-  const plan = (nativeOnly: boolean, serviceFilterMode: 'strict' | 'lenient' = 'lenient') =>
-    resolvePeerRoutePlan(twoProviders, 'openai-responses', 'model-a', null, { serviceFilterMode, nativeOnly })?.provider
+  const plan = (preferNativeProtocol: boolean, serviceFilterMode: 'strict' | 'lenient' = 'lenient') =>
+    resolvePeerRoutePlan(twoProviders, 'openai-responses', 'model-a', null, { serviceFilterMode, preferNativeProtocol })?.provider
   twoProviders.providerServiceHealth = { openai: { services: { 'model-a': { status: 'failing', checkedAt: Date.now() } } } } as PeerInfo['providerServiceHealth']
   assert.deepEqual([plan(false), plan(true), plan(true, 'strict')], ['cheap', 'openai', 'cheap'])
 })
@@ -5621,6 +5621,23 @@ test('a pinned seller is not sent a request through the only offer that can take
         assert.deepEqual([other.status, other.paths], [200, ['/v1/chat/completions']], label)
       }
     }
+  }
+})
+
+test('a request that forces a function from its stored prompt goes only to sellers of its own protocol, with the prompt and the choice', async () => {
+  const { chat, native } = makeRoutedSellers()
+  chat.reputationScore = 100
+  const request = { prompt: { id: 'pmpt_1', variables: { city: 'Oslo' } }, tool_choice: { type: 'function', name: 'lookup' } }
+  const ranked = await askColdRouter([chat, native], request)
+  assert.deepEqual([ranked.paths, ranked.status], [['/v1/routing/models', '/v1/routing/rank', '/v1/responses'], 200])
+  assert.ok(ranked.sent[1]!.body.routing.candidates.every(({ id }: { id: string }) => id.endsWith(`@${native.peerId}`)))
+  const direct = await askColdRouter([chat, native], { ...request, model: 'model-a' })
+  assert.deepEqual([direct.paths, direct.status], [['/v1/responses'], 200])
+  for (const { sent } of [ranked, direct]) assert.deepEqual([sent.at(-1)!.peerId, sent.at(-1)!.body.prompt, sent.at(-1)!.body.tool_choice], [native.peerId, request.prompt, request.tool_choice])
+
+  for (const fields of [{}, { model: 'model-a' }]) {
+    const refused = await askColdRouter([chat], { ...request, ...fields })
+    assert.deepEqual([refused.paths, refused.failed, refused.status, refused.error.message], [[], [], 400, "Tool choice 'lookup' not found in 'tools' parameter."])
   }
 })
 
@@ -5656,16 +5673,18 @@ test('a recommended seller that needs a translation by the time it is asked is p
 
 test('a seller of another protocol gets only the functions `allowed_tools` allows', async () => {
   const fn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })
-  for (const [provider, protocol, required] of [['openai', 'openai-chat-completions', 'required'], ['anthropic', 'anthropic-messages', { type: 'any' }]] as const) {
+  for (const [provider, protocol, required, obeys] of [true, false].flatMap((obeys) => [
+    ['openai', 'openai-chat-completions', 'required', obeys] as const, ['anthropic', 'anthropic-messages', { type: 'any' }, obeys] as const,
+  ])) {
     const peer = makePeer('a', [provider])
     peer.providerServiceApiProtocols = { [provider]: { services: { 'model-a': [protocol] } } }
     const proxy = makeBuyerProxyWithPeers([peer], [peer])
     let sent: any
-    // The seller calls `write` when it is offered.
+    // The seller calls `write` when it is offered, or in any case.
     ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
       sent = JSON.parse(Buffer.from(request.body).toString())
       const offered: string[] = sent.tools.map((tool: any) => tool.function?.name ?? tool.name)
-      const name = offered.includes('write') ? 'write' : 'read'
+      const name = offered.includes('write') || !obeys ? 'write' : 'read'
       const answer = protocol === 'anthropic-messages'
         ? { id: 'msg_1', type: 'message', role: 'assistant', model: 'model-a', content: [{ type: 'tool_use', id: 'call_1', name, input: {} }], stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 } }
         : { id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name, arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }
@@ -5678,8 +5697,13 @@ test('a seller of another protocol gets only the functions `allowed_tools` allow
         tool_choice: { type: 'allowed_tools', mode: 'required', tools: [{ type: 'function', name: 'read' }] },
       },
     }))
-    assert.equal(res.statusCode, 200, res.body)
     assert.deepEqual([sent.tools.length, sent.tool_choice], [1, required])
+    if (!obeys) {
+      assert.equal(res.statusCode, 424, res.body)
+      assert.deepEqual(Object.keys(JSON.parse(res.body)), ['error'])
+      continue
+    }
+    assert.equal(res.statusCode, 200, res.body)
     assert.deepEqual(JSON.parse(res.body).output.map((item: any) => [item.type, item.namespace, item.name]), [['function_call', undefined, 'read']])
   }
 })

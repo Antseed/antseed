@@ -30,6 +30,7 @@ import {
   reasoningUsageFields,
   responsesEndTurn,
   textFromResponsesContent,
+  TOOL_NOT_ALLOWED_MESSAGE,
   toolArgumentsWhole,
   type ReportedUsage,
   type SellerToolNames,
@@ -46,6 +47,8 @@ export interface ServiceApiStreamTransformOptions extends SellerToolNames {
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
   /** See `unnamedToolName` on transformRequest. */
   unnamedToolName?: string;
+  /** See `allowedToolNames` on transformRequest. */
+  allowedToolNames?: ReadonlySet<string>;
 }
 
 interface CanonicalStreamToolCall {
@@ -148,12 +151,25 @@ export function createStreamingAdapter(
   let ending: StreamingResponseOutcome | null = null;
   let sawText = false;
   let sawToolCall = false;
+  const { allowedToolNames } = options;
+  const allowedCalls = new Set<number>();
+  /** Whether `event` belongs to a call that the client does not allow, as arguments without a start do. */
+  const isForbiddenCall = (event: CanonicalStreamEvent): boolean => {
+    if (!allowedToolNames) return false;
+    if (event.type === 'tool_call_start' && allowedToolNames.has(event.name)) allowedCalls.add(event.index);
+    return (event.type === 'tool_call_start' || event.type === 'tool_call_delta') && !allowedCalls.has(event.index);
+  };
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
     // Once ended, the source is no longer read; the renderer still gets the final chunk.
     if (ending !== null) return renderer.render([], chunk, ending);
     const events: CanonicalStreamEvent[] = [];
     for (const event of normalizer.feed(chunk)) {
       if (ending !== null) break;
+      if (isForbiddenCall(event)) {
+        ending = 'error';
+        events.push({ type: 'response_error', message: TOOL_NOT_ALLOWED_MESSAGE, code: null });
+        break;
+      }
       events.push(event);
       if (event.type === 'text_delta' && event.delta.trim().length > 0) {
         sawText = true;
@@ -722,7 +738,9 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   const endedTools = new Set<number>();
   type HeldTool = { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] };
   const held: Array<HeldTool | { text: string }> = [];
-  // The calls in `held`, by their index.
+  // Where in `held` the first that is not streamed yet is.
+  let nextHeld = 0;
+  // The calls still held, by their index.
   const heldTools = new Map<number, HeldTool>();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
@@ -835,8 +853,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
 
   /** Streams what is held, in order, while the open block is done (`all`: everything, at the end of the response). */
   const releaseHeld = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
-    while (held.length > 0 && (all || canCloseTool())) {
-      const next = held.shift()!;
+    while (nextHeld < held.length && (all || canCloseTool())) {
+      const next = held[nextHeld++]!;
       if ('text' in next) {
         emitText(emitted, next.text);
         continue;
@@ -845,6 +863,9 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
       openTool(emitted, next.start);
       for (const delta of next.deltas) emitToolDelta(emitted, next.start.index, delta);
     }
+    if (nextHeld < held.length) return;
+    held.length = 0;
+    nextHeld = 0;
   };
 
   return {

@@ -699,30 +699,101 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     expect(answer('run').map((item) => [item.namespace, item.name])).toEqual(Array(3).fill([undefined, 'run']));
   });
 
-  it('are never picked for an unnamed call when the request has them but the seller was not told of them', () => {
-    // Left out by `allowed_tools`: a plain function, one in a namespace, one that a tool search loaded, and a tool of another kind.
-    const tools = [fn('tool'), fn('read'), namespace('files', [fn('tool_2')]), { type: 'custom', name: 'tool_4' }];
-    const input = [{ role: 'user', content: 'hi' }, { type: 'tool_search_output', call_id: 'find', tools: [fn('tool_3')] }];
-    const choice = { type: 'allowed_tools', mode: 'required', tools: [{ type: 'function', name: 'read' }] };
-    const messagesCall = [
-      { type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 1 } } },
-      { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'use_1', input: {} } },
-      { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } },
-      { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } },
-      { type: 'message_stop' },
-    ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-    const message = { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { arguments: '{}' } }] };
-    const chatCall = [chunk({ tool_calls: [{ index: 0, ...message.tool_calls[0] }] }), chunk({}, 'tool_calls')];
-    for (const [from, frames] of [[CHAT, chatCall], [MESSAGES, messagesCall]] as const) {
-      const { body, namespacedTools, toolNames, forcedToolName, unnamedToolName } = send(tools, input, from, choice);
-      expect([names(body), [...toolNames!]]).toEqual([['read'], ['read']]);
-      const out = stream(RESPONSES, [...frames], { from, namespacedTools, toolNames, forcedToolName, unnamedToolName });
-      const items = [...out.filter((event) => /output_item\.(added|done)$/.test(event.type)).map((event) => event.item), ...out.at(-1)!.response.output];
-      expect(items.map((item) => [item.namespace, item.name])).toEqual(Array(3).fill([undefined, 'tool_5']));
+  // One call, as a Chat Completions and as a Messages seller streams it and sends it whole.
+  const sellerCall = (from: ServiceApiProtocol, name?: string): { frames: string[]; whole: Json } => (from === CHAT
+    ? {
+      frames: [chunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { ...(name === undefined ? {} : { name }), arguments: '{}' } }] }), chunk({}, 'tool_calls')],
+      whole: { id: 'c', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name, arguments: '{}' } }] }, finish_reason: 'tool_calls' }] },
     }
-    const { toolNames, unnamedToolName } = send(tools, input, CHAT, choice);
-    expect(JSON.parse(buffered(RESPONSES, message, { toolNames, unnamedToolName })).output[0].name).toBe('');
+    : {
+      frames: [
+        { type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 1 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'use_1', name, input: {} } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } },
+        { type: 'message_stop' },
+      ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`),
+      whole: { id: 'msg_1', type: 'message', role: 'assistant', model: 'm', content: [{ type: 'tool_use', id: 'use_1', name, input: {} }], stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 } },
+    });
+  /** The calls a Responses client is told of when a seller that got `sent` calls `name`: streamed, streamed from a whole answer, and whole. */
+  const answersTo = (sent: ReturnType<typeof send>, from: ServiceApiProtocol, name?: string) => {
+    const { frames, whole } = sellerCall(from, name);
+    const { body: _body, request: _request, ...options } = sent;
+    const streamed = stream(RESPONSES, frames, { from, ...options });
+    const transform = (streamRequested: boolean) => transformResponse(
+      { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(whole)) },
+      { from, to: RESPONSES, fallbackModel: 'm', ...options, streamRequested },
+    )!;
+    const buffered = transform(false);
+    const calls = (items: Json[]) => items.filter((item) => item.type === 'function_call').map((item) => [item.namespace, item.name]);
+    return {
+      streamed: [streamed.at(-1)!.type, calls(streamed.filter((event) => /output_item\.(added|done)$/.test(event.type)).map((event) => event.item)), calls(streamed.at(-1)!.response.output)],
+      whole: [buffered.statusCode, calls(JSON.parse(decoder.decode(buffered.body)).output ?? [])],
+      wholeStreamed: transform(true).statusCode,
+    };
+  };
+
+  it('are never picked for an unnamed call when the request has them but the seller was not told of them', () => {
+    // Tools of another kind, plain and in a namespace, stay out.
+    const tools = [{ type: 'custom', name: 'tool' }, fn('read'), namespace('files', [{ type: 'custom', name: 'tool_2' }])];
+    for (const from of [CHAT, MESSAGES]) {
+      const sent = send(tools, 'hi', from);
+      expect(names(sent.body)).toEqual(['read']);
+      expect(answersTo(sent, from).streamed).toEqual(['response.completed', Array(2).fill([undefined, 'tool_3']), [[undefined, 'tool_3']]]);
+      expect(answersTo(sent, from).whole).toEqual([200, [[undefined, '']]]);
+    }
+  });
+
+  it('are called only when `allowed_tools` allows them, whatever name the seller gives', () => {
+    const tools = [fn('search'), fn('read'), namespace('files', [fn('write'), fn('open')])];
+    const input = [
+      { type: 'function_call', call_id: 'old', namespace: 'docs', name: 'search', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'old', output: 'ok' },
+      { type: 'function_call', call_id: 'older', name: 'search', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'older', output: 'ok' },
+      { role: 'user', content: 'hi' },
+    ];
+    for (const from of [CHAT, MESSAGES]) {
+      for (const mode of ['auto', 'required']) {
+        const sent = send(tools, input, from, { type: 'allowed_tools', mode, tools: [{ type: 'function', name: 'read' }, { type: 'function', namespace: 'files', name: 'write' }] });
+        expect(names(sent.body)).toEqual(['read', 'write']);
+        // The earlier call to a function that is gone does not take the name of the one left out, which keeps it.
+        expect([...sent.toolNames!]).toEqual(['read', 'write', 'docs__search', 'search']);
+        for (const name of ['search', 'docs__search', 'open', 'made_up', '', undefined]) {
+          expect(answersTo(sent, from, name), `${from} ${name}`).toEqual({ streamed: ['response.failed', [], []], whole: [424, []], wholeStreamed: 424 });
+        }
+        for (const [name, called] of [['read', [undefined, 'read']], ['write', ['files', 'write']]] as const) {
+          expect(answersTo(sent, from, name)).toEqual({ streamed: ['response.completed', [called, called], [called]], whole: [200, [called]], wholeStreamed: 200 });
+        }
+      }
+    }
+    // No tool the seller could be sent is allowed.
+    const none = send([fn('read'), { type: 'web_search' }], 'hi', CHAT, { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'web_search' }] });
+    expect(answersTo(none, CHAT, 'read').streamed[0]).toBe('response.failed');
+
+    // An allowed call before it is not finished either.
+    const { body: _body, request: _request, ...options } = send(tools, input, CHAT, { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', name: 'read' }] });
+    const both = stream(RESPONSES, [chunk({ tool_calls: ['read', 'search'].map((name, index) => ({ index, id: `call_${index}`, type: 'function', function: { name, arguments: '{}' } })) }), chunk({}, 'tool_calls')], options);
+    expect(both.filter((event) => /output_item/.test(event.type)).map((event) => [event.type, event.item.name])).toEqual([['response.output_item.added', 'read']]);
+    expect(both.at(-1)!.type).toBe('response.failed');
+  });
+
+  it('come back with their namespace when they are gone and the seller calls one from the history again', () => {
+    const call = (called: Json): Json[] => [{ type: 'function_call', call_id: 'old', arguments: '{}', ...called }, { type: 'function_call_output', call_id: 'old', output: 'ok' }];
+    for (const from of [CHAT, MESSAGES]) {
+      for (const [tools, called, sentAs] of [
+        [[fn('search')], { namespace: 'docs', name: 'search' }, 'docs__search'],
+        [[fn('read')], { namespace: 'docs', name: 'search' }, 'search'],
+        [[namespace('docs', [fn('search')])], { name: 'search' }, 'search_2'],
+      ] as Array<[Json[], Json, string]>) {
+        const expected = [called.namespace, called.name];
+        expect(answersTo(send(tools, call(called), from), from, sentAs)).toEqual({ streamed: ['response.completed', [expected, expected], [expected]], whole: [200, [expected]], wholeStreamed: 200 });
+      }
+      // A plain name the request forces is not the gone function's.
+      const forced = send([fn('read')], call({ namespace: 'docs', name: 'search' }), from, { type: 'function', name: 'search' });
+      expect(answersTo(forced, from, 'search').whole).toEqual([200, [[undefined, 'search']]]);
+    }
   });
 
   it('are never picked for a call that a Responses seller did not name', () => {
@@ -855,6 +926,13 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       for (const context of [{ previous_response_id: 'resp_1' }, { conversation: 'conv_1' }, { prompt: { id: 'pmpt_1' } }]) {
         expect(early(choice, context)).toEqual({ response: rejection, translatedOnly: true });
       }
+    }
+    // So may a plain one that nothing in the request is called, with or without tools beside it.
+    const stored = { type: 'function', name: 'lookup' };
+    expect(early(stored)).toBeNull();
+    for (const fields of [{ prompt: { id: 'pmpt_1' } }, { previous_response_id: 'resp_1' }, { conversation: 'conv_1' }]) {
+      for (const given of [fields, { ...fields, tools: undefined }]) expect(early(stored, given)).toMatchObject({ response: { statusCode: 400 }, translatedOnly: true });
+      expect(early({ type: 'function', name: 'run' }, fields)).toBeNull();
     }
     const hosted = { ...allowed, tools: [{ type: 'web_search' }] };
     expect(early(hosted)).toEqual({ response: send(tools, 'hi', CHAT, hosted).rejection, translatedOnly: true });

@@ -21,6 +21,7 @@ import {
   parseJsonObject,
   parseSseBlock,
   reasoningUsageFields,
+  TOOL_NOT_ALLOWED_MESSAGE,
   type ReportedUsage,
 } from './utils.js';
 
@@ -37,6 +38,8 @@ export interface ServiceApiResponseTransformOptions {
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
   /** See `unnamedToolName` on transformRequest. */
   unnamedToolName?: string;
+  /** See `allowedToolNames` on transformRequest. */
+  allowedToolNames?: ReadonlySet<string>;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -105,6 +108,10 @@ export function transformResponseWithOutcome(
     : undefined;
   if (noAnswer !== undefined && saysItFailed(parsed, options.from)) {
     return { response: transformErrorResponse({ ...response, statusCode: 424 }, FAILED_ANSWER_ERROR, options), noAnswer };
+  }
+  const { allowedToolNames } = options;
+  if (noAnswer !== undefined && allowedToolNames && canonical.output.some((item) => item.type === 'function_call' && !allowedToolNames.has(item.name))) {
+    return { response: transformErrorResponse({ ...response, statusCode: 424 }, { error: { type: 'api_error', message: TOOL_NOT_ALLOWED_MESSAGE } }, options), noAnswer };
   }
 
   const body = render(canonical, options);

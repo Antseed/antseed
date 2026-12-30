@@ -1204,8 +1204,10 @@ export function createChatStreamParser(
   // Some sellers send a call's name after its id, or in parts. A call waits here until its name is sure, and
   // what the seller sent after it waits behind it, so that the client gets everything in the seller's order.
   const waiting: Array<StreamedCall | (() => void)> = [];
+  // Where in `waiting` the first that is not released yet is.
+  let nextWaiting = 0;
   const inOrder = (report: () => void) => {
-    if (waiting.length > 0) waiting.push(report);
+    if (nextWaiting < waiting.length) waiting.push(report);
     else report();
   };
   // A call that can't be told from one to another tool (see `read`): the client is told of no more, so it runs neither.
@@ -1215,8 +1217,8 @@ export function createChatStreamParser(
     callbacks.onError('The upstream streamed a tool name that can be read as more than one tool');
   };
   const release = (atEnd: boolean) => {
-    while (waiting.length > 0) {
-      const next = waiting[0]!;
+    for (; nextWaiting < waiting.length; nextWaiting++) {
+      const next = waiting[nextWaiting]!;
       if (typeof next === 'function') {
         next();
       } else {
@@ -1226,8 +1228,9 @@ export function createChatStreamParser(
         callbacks.onToolCallStart(next.index, next.id, next.name);
         if (next.arguments.length > 0) callbacks.onToolCallDelta(next.index, next.id, next.arguments);
       }
-      waiting.shift();
     }
+    waiting.length = 0;
+    nextWaiting = 0;
   };
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
@@ -1385,6 +1388,9 @@ export function createChatStreamParser(
     },
   };
 }
+
+/** What the client is told when the model calls a tool that the request does not allow. */
+export const TOOL_NOT_ALLOWED_MESSAGE = 'The model called a tool that the request does not allow';
 
 /** The error a Responses `failed` carries when the model gave no answer. */
 export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream sent no answer' } as const;

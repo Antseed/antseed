@@ -38,8 +38,9 @@ export interface ServiceApiRequestTransformResult extends SellerToolNames {
    */
   includeReasoning: boolean;
   /**
-   * The functions taken out of the request's Responses `namespace` tools, by the name the seller sees. Pass it
-   * to `createStreamingAdapter` and `transformResponse`, which then name a call to one as the client defined it.
+   * The functions taken out of the request's Responses `namespace` tools, by the name the seller sees, and those that
+   * only earlier calls name, when they are sent under another name (`namespace` is empty for a plain one). Pass it
+   * to `createStreamingAdapter` and `transformResponse`, which then name a call to one as the client did.
    */
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
   /**
@@ -47,6 +48,11 @@ export interface ServiceApiRequestTransformResult extends SellerToolNames {
    * that the seller was not told of. Pass it to `createStreamingAdapter` and `transformResponse`.
    */
   unnamedToolName?: string;
+  /**
+   * Set when the client allows calls to these functions only, as the seller sees them. Pass it to
+   * `createStreamingAdapter` and `transformResponse`, which then fail an answer that calls any other.
+   */
+  allowedToolNames?: ReadonlySet<string>;
   /** Set when no seller may get `request`: the answer to give the client, in its own protocol. */
   rejection?: SerializedHttpResponse;
 }
@@ -182,10 +188,14 @@ export function transformRequest(
     streamRequested,
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
-    namespacedTools: new Map((normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : []))),
+    namespacedTools: new Map([
+      ...normalized.goneTools ?? [],
+      ...(normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : [])),
+    ]),
     toolNames,
     unnamedToolName: freeUnnamedToolName(new Set([...toolNames, ...normalized.clientToolNames ?? []])),
     ...(forcedToolName ? { forcedToolName } : {}),
+    ...(normalized.onlyToolsAllowed ? { allowedToolNames: new Set(normalized.tools?.map(({ name }) => name)) } : {}),
     ...(toolChoice?.type === 'refused' ? { rejection: refusedToolChoiceResponse(request.requestId, toolChoice.reason) } : {}),
   };
 }
@@ -197,7 +207,9 @@ export function transformRequest(
 export function toolChoiceRejection(request: SerializedHttpRequest): { response: SerializedHttpResponse; translatedOnly: boolean } | null {
   if (detectRequestServiceApiProtocol(request) !== 'openai-responses') return null;
   const body = parseJsonObject(request.body);
-  const toolChoice = body ? normalizeResponsesToolUse(body).toolChoice : undefined;
+  // Most requests have one of these, which is never refused: their tools need not be read.
+  if (!body || ['auto', 'none', 'required'].includes((body.tool_choice ?? 'auto') as string)) return null;
+  const { toolChoice } = normalizeResponsesToolUse(body);
   if (typeof toolChoice !== 'object' || toolChoice.type !== 'refused') return null;
   return { response: refusedToolChoiceResponse(request.requestId, toolChoice.reason), translatedOnly: toolChoice.translatedOnly };
 }
