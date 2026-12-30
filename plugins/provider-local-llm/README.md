@@ -46,11 +46,21 @@ When `antseed seller start` starts the provider, it asks the local server which 
 - **llama.cpp server:** `GET /props?model=<model>&autoload=false` (it never loads a model to answer). The levels are `chat_template_caps.reasoning_effort_levels` minus `reasoning_effort_rejected`.
 - **Ollama:** `POST /api/show` with the model. The levels are the named levels in `thinking.values`. A model with only on/off values (`true`, `false`) gets nothing.
 
-`reasoning: true` is set when the server says the model reasons. Nothing is filled for a service with `reasoning: false`, and a list with any label that breaks the label rule fills nothing. A filled list is exactly what the server publishes, so it may lack `none`. It asks about four models at a time, each call waits at most 10 seconds, and the whole read ends after 30 seconds, so a server that does not answer holds the start for at most 30 seconds. If the server answers with an error or more than 4 MiB, or not at all, the services without an answer keep their configured capabilities, the provider logs one line naming the host, and the seller starts normally. A server that has neither endpoint (it answers both with 404 or 405, as vLLM and SGLang do) publishes no levels: nothing is filled and nothing is logged.
+`reasoning: true` is set when the server says the model reasons. No effort list is filled for a service with `reasoning: false` (its window still is, below), and a list with any label that breaks the label rule fills nothing. A filled list is exactly what the server publishes, so it may lack `none`. It asks about four models at a time, each call waits at most 10 seconds, and the whole read ends after 30 seconds, so a server that does not answer holds the start for at most 30 seconds. If the server answers with an error or more than 4 MiB, or not at all, the services without an answer keep their configured capabilities, the provider logs one line naming the host, and the seller starts normally. A server that has neither endpoint (it answers both with 404 or 405, as vLLM and SGLang do) publishes no levels: no effort list is filled and nothing is logged.
+
+### Token limits
+
+The same answers fill each service's `capabilities.contextWindow`, unless the service config sets one:
+
+- **llama.cpp server:** `default_generation_settings.n_ctx` from `/props`, the context of the slot a request runs in.
+- **Ollama:** only a `num_ctx` the model's parameters set (`PARAMETER num_ctx` in its Modelfile), or the length the model was trained for when that is smaller, as Ollama runs it. Nothing is filled without a `num_ctx`, since Ollama then runs its own default context, or when `/api/show` does not give the trained length.
+- **vLLM, SGLang:** they are neither of the two above, so the provider reads `GET /v1/models` once at start. The smallest of `context_length`, `context_window` and `max_model_len` fills the window, and the smaller of `max_completion_tokens` and `max_output_tokens` fills `capabilities.maxOutputTokens`. A service that lacks only an output cap is looked up in this listing on any server, since the other two never state one.
+
+An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`. No window is filled beside your own `maxPromptTokens`, since buyers size their prompts by the window: set `contextWindow` too if you want to announce both, or when the server runs with a context it does not publish. No limit or quantization is filled beside a CLI from before metadata v21: it resets every filled value, or refuses to start, when two providers with one name fill different ones.
 
 ### Quantization
 
-In the same startup probe, Ollama's `POST /api/show` answer (`details.quantization_level`, lowercased — for example `Q4_K_M` → `q4_k_m`) fills `capabilities.quantization` for any service that does not configure `quantization` itself (placeholders such as `unknown` are ignored). When the service sets `reasoningEfforts` or `reasoning: false`, only `/api/show` is checked. The startup probe always runs when any service leaves `quantization` unset; set `capabilities.quantization` on the service to override it. Beside a CLI from before metadata v21, which can't announce the label, it is not read.
+In the same startup probe, Ollama's `POST /api/show` answer (`details.quantization_level`, lowercased — for example `Q4_K_M` → `q4_k_m`) fills `capabilities.quantization` for any service that does not configure `quantization` itself (placeholders such as `unknown` are ignored). When a service leaves only `quantization` unset, only `/api/show` is asked. Set `capabilities.quantization` on the service to override it.
 
 ## How It Works
 

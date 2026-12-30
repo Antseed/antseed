@@ -4,7 +4,7 @@ import {
   ANTHROPIC_LISTING_PROTOCOLS,
   BaseProvider,
   StaticTokenProvider,
-  announceAnthropicReasoning,
+  announceAnthropicCapabilities,
   anthropicMessagesRelay,
   buildServiceApiProtocols,
   parseNonNegativeNumber,
@@ -12,6 +12,7 @@ import {
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
   servicesAwaitingReasoning,
+  servicesAwaitingTokenLimits,
   upstreamModelOf,
 } from '@antseed/provider-core';
 
@@ -64,12 +65,13 @@ const plugin: AntseedProviderPlugin = {
     const serviceApiProtocols = buildServiceApiProtocols(allowedServices, 'anthropic-messages');
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
-    const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, ANTHROPIC_LISTING_PROTOCOLS).length > 0;
+    const fills = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, ANTHROPIC_LISTING_PROTOCOLS).length > 0
+      || servicesAwaitingTokenLimits(allowedServices, serviceApiProtocols, configuredCapabilities).length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
-    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
-    // The Models API lists each model's effort levels; fill the lists the seller left unset.
-    const fillReasoning = fillsReasoning && serviceCapabilities
-      ? () => announceAnthropicReasoning(
+    const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);
+    // The Models API lists each model's effort levels, context window and output cap; fill what the seller left unset.
+    const fillFromModels = fills && serviceCapabilities
+      ? () => announceAnthropicCapabilities(
           ANTHROPIC_BASE_URL,
           // The headers the relay sends with a Messages request that names no version.
           { 'x-api-key': apiKey, 'anthropic-version': ANTHROPIC_DEFAULT_VERSION },
@@ -87,7 +89,7 @@ const plugin: AntseedProviderPlugin = {
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
       // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-      fillCapabilities: fillReasoning,
+      fillCapabilities: fillFromModels,
       relay: {
         ...anthropicMessagesRelay,
         baseUrl: ANTHROPIC_BASE_URL,

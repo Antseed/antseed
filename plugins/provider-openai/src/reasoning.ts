@@ -4,12 +4,14 @@ import {
   fetchUpstreamJson,
   fillQuantizationCapability,
   fillReasoningCapabilities,
+  fillTokenLimitCapabilities,
+  indexOpenAiModels,
   namesReasoningLevel,
   normalizeQuantizationLabel,
   OPENAI_LISTING_PROTOCOLS,
-  servicesAwaitingQuantization,
-  servicesAwaitingReasoning,
+  smallestTokenCount,
   type UpstreamReasoning,
+  type UpstreamTokenLimits,
   warnUnreadListing,
 } from '@antseed/provider-core';
 
@@ -48,6 +50,18 @@ export function modelEntryQuantization(entry: unknown): string | null {
   if (!model) return null;
   return normalizeQuantizationLabel(model.quantization)
     ?? normalizeQuantizationLabel(asJsonObject(asJsonObject(model.model_spec)?.capabilities)?.quantization);
+}
+
+/**
+ * Token limits of one entry of Venice's `/models` listing: the window from
+ * `model_spec.availableContextTokens` and the top-level `context_length`, and the
+ * output cap from `model_spec.maxCompletionTokens`. Null for an entry that is not an object.
+ */
+export function veniceModelTokenLimits(entry: unknown): UpstreamTokenLimits | null {
+  const model = asJsonObject(entry);
+  if (!model) return null;
+  const spec = asJsonObject(model.model_spec);
+  return { contextWindow: smallestTokenCount(spec?.availableContextTokens, model.context_length), maxOutputTokens: spec?.maxCompletionTokens };
 }
 
 /**
@@ -123,7 +137,7 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
-/** Each text format's request path. */
+/** The path each text format's requests start with. */
 const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
   'openai-chat-completions': '/v1/chat/completions',
   'openai-responses': '/v1/responses',
@@ -131,69 +145,75 @@ const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
 };
 
 /**
- * Whether the listing describes the weights that answer every `protocol` request: it is `/v1/models`,
- * and no rewrite takes the format's path elsewhere, also not with a query or a path under it
- * (`/v1/responses/compact`). The relay sends a query that no rewrite names to `/v1`, so a listing
- * under another prefix never covers all requests.
+ * Whether the listing describes the deployment, so the weights and token limits, that answers every
+ * `protocol` request: it is `/v1/models`, and no rewrite takes the format's path elsewhere, also not
+ * with a query, a path under it (`/v1/responses/compact`) or in other letter case, which the relay
+ * tells apart. The relay sends a query that no rewrite names to `/v1`, so a listing under another
+ * prefix never covers all requests.
  */
-export function listingDescribesWeights(protocol: ServiceApiProtocol, pathRewrite: Record<string, string> | undefined): boolean {
+export function listingDescribesDeployment(protocol: ServiceApiProtocol, pathRewrite: Record<string, string> | undefined): boolean {
   const path = TEXT_PATHS[protocol];
   return path !== undefined
     && modelsListingPath(pathRewrite) === '/v1/models'
-    && Object.entries(pathRewrite ?? {}).every(([from, to]) => !from.startsWith(path) || to === path || to === from);
+    && Object.entries(pathRewrite ?? {}).every(([from, to]) => !from.toLowerCase().startsWith(path) || to === path || to === from);
+}
+
+/** Whether the body injection sets an output cap, which replaces the buyer's, so the model's own is not announced. */
+export function injectsOutputCap(bodyInject: Record<string, unknown>): boolean {
+  return ['max_completion_tokens', 'max_tokens', 'max_output_tokens'].some((field) => Object.hasOwn(bodyInject, field));
 }
 
 /** The fixed label the log names for the listing, whatever path it was read from. */
 const LISTING_LABEL = 'the model listing';
 
+/** What one start-time read of the upstream's model listing fills. */
+export interface UpstreamListingFill {
+  baseUrl: string;
+  pathRewrite: Record<string, string> | undefined;
+  /** The headers a chat request carries, filtered as the relay filters them. */
+  headers: Record<string, string>;
+  /** Services whose effort list the listing may fill. */
+  reasoningServices: string[];
+  /** Services whose quantization the listing may fill. */
+  quantizationServices: string[];
+  /** Services whose token limits the listing may fill. */
+  tokenLimitServices: string[];
+  /** How this upstream's listing states a model's token limits. */
+  tokenLimitsOf: (entry: unknown) => UpstreamTokenLimits | null;
+  serviceCapabilities: Record<string, ServiceCapabilities>;
+  upstreamModelOf: (service: string) => string;
+}
+
 /**
- * Announce the reasoning efforts and quantization of chat services that the
- * seller did not set itself, from the upstream's own model listing, read once
- * at start with the relay's base URL, key and extra headers. Leaves capabilities
- * unchanged when the listing can't be read (and logs one line) or names no
- * values, and makes no request when the listing's path would leave the base
- * URL's origin.
+ * Announce the reasoning efforts, quantization and token limits of chat services
+ * that the seller did not set itself, from the upstream's own model listing, read once at
+ * start with the relay's base URL, key and extra headers. Leaves capabilities
+ * unchanged when the listing can't be read (and logs one line) or names nothing,
+ * and makes no request when the listing's path would leave the base URL's origin.
  */
-export async function announceUpstreamReasoning(
-  baseUrl: string,
-  pathRewrite: Record<string, string> | undefined,
-  headers: Record<string, string>,
-  reasoningServices: string[],
-  quantizationServices: string[],
-  serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
-  serviceCapabilities: Record<string, ServiceCapabilities>,
-  upstreamModelOf: (service: string) => string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<void> {
-  const pendingReasoning = servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
-  const pendingQuantization = servicesAwaitingQuantization(quantizationServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
-  if (pendingReasoning.length === 0 && pendingQuantization.length === 0) return;
-  const warnSubject = pendingReasoning.length > 0 ? 'reasoning efforts' : 'quantization';
-  // Without a listing `describedProtocols` describes nothing, so the plugin sets no fill.
-  const path = modelsListingPath(pathRewrite);
+export async function announceUpstreamCapabilities(fill: UpstreamListingFill, fetchImpl: typeof fetch = fetch): Promise<void> {
+  const { baseUrl, serviceCapabilities, upstreamModelOf } = fill;
+  // Without a listing neither effort lists nor limits are described, so the plugin sets no fill.
+  const path = modelsListingPath(fill.pathRewrite);
   if (path === null) return;
   const url = modelsListingUrl(baseUrl, path);
   if (url === null) {
-    warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`, warnSubject);
+    warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`);
     return;
   }
-  const listing = await fetchUpstreamJson(url, { headers }, fetchImpl);
+  const listing = await fetchUpstreamJson(url, { headers: fill.headers }, fetchImpl);
   if (listing === undefined) {
-    warnUnreadListing(baseUrl, LISTING_LABEL, warnSubject);
+    warnUnreadListing(baseUrl, LISTING_LABEL);
     return;
   }
-  const entries = asJsonObject(listing)?.data;
-  if (!Array.isArray(entries)) return;
-  // The first entry of an id wins, as a search of the list would find it.
-  const byId = new Map<string, unknown>();
-  for (const entry of entries) {
-    const id = asJsonObject(entry)?.id;
-    if (typeof id === 'string' && !byId.has(id)) byId.set(id, entry);
-  }
-  for (const service of pendingReasoning) {
+  const byId = indexOpenAiModels(listing);
+  for (const service of fill.reasoningServices) {
     fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(byId.get(upstreamModelOf(service))));
   }
-  for (const service of pendingQuantization) {
+  for (const service of fill.quantizationServices) {
     fillQuantizationCapability(serviceCapabilities, service, modelEntryQuantization(byId.get(upstreamModelOf(service))));
+  }
+  for (const service of fill.tokenLimitServices) {
+    fillTokenLimitCapabilities(serviceCapabilities, service, fill.tokenLimitsOf(byId.get(upstreamModelOf(service))));
   }
 }

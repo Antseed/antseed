@@ -34,6 +34,29 @@ export function namesReasoningLevel(levels: unknown): boolean {
   return Array.isArray(levels) && levels.some((level) => typeof level === 'string' && level !== 'none');
 }
 
+/** A service's own entry, so a service named `constructor` or `__proto__` never reads the prototype. */
+export function ownEntry<T>(map: Record<string, T> | undefined, service: string): T | undefined {
+  return map && Object.hasOwn(map, service) ? map[service] : undefined;
+}
+
+/** Write a service's entry. Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype. */
+export function setEntry(serviceCapabilities: Record<string, ServiceCapabilities>, service: string, value: ServiceCapabilities): void {
+  Object.defineProperty(serviceCapabilities, service, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/** The services that offer an API format and whose formats and configured capabilities `matches` accepts. */
+export function servicesMatching(
+  services: readonly string[],
+  serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
+  serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
+  matches: (protocols: readonly ServiceApiProtocol[], capabilities: ServiceCapabilities) => boolean,
+): string[] {
+  return services.filter((service) => {
+    const protocols = ownEntry(serviceApiProtocols, service);
+    return protocols !== undefined && protocols.length > 0 && matches(protocols, ownEntry(serviceCapabilities, service) ?? {});
+  });
+}
+
 /**
  * Services whose effort list an upstream listing may fill: a service that
  * announces no list and not `reasoning: false`, and whose every API format is
@@ -46,12 +69,8 @@ export function servicesAwaitingReasoning(
   serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
   described: readonly ServiceApiProtocol[],
 ): string[] {
-  return services.filter((service) => {
-    const protocols = serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] : undefined;
-    if (!protocols?.length || !protocols.every((protocol) => described.includes(protocol))) return false;
-    const caps = serviceCapabilities && Object.hasOwn(serviceCapabilities, service) ? serviceCapabilities[service] : undefined;
-    return caps?.reasoning !== false && caps?.reasoningEfforts === undefined;
-  });
+  return servicesMatching(services, serviceApiProtocols, serviceCapabilities, (protocols, caps) =>
+    protocols.every((protocol) => described.includes(protocol)) && caps.reasoning !== false && caps.reasoningEfforts === undefined);
 }
 
 /**
@@ -67,14 +86,13 @@ export function fillReasoningCapabilities(
   upstream: UpstreamReasoning | null | undefined,
 ): boolean {
   if (!upstream || !Array.isArray(upstream.efforts) || upstream.efforts.length === 0) return false;
-  const configured = (Object.hasOwn(serviceCapabilities, service) && serviceCapabilities[service]) || {};
+  const configured = ownEntry(serviceCapabilities, service) ?? {};
   if (configured.reasoning === false || configured.reasoningEfforts !== undefined) return false;
   const next: ServiceCapabilities = { ...configured, reasoningEfforts: [...upstream.efforts] as string[] };
   if (configured.reasoning === undefined && upstream.reasons === true) next.reasoning = true;
   // The announce path's own rule (label pattern, count, duplicates), so a filled list always announces.
   if (validateServiceCapabilityFields(next).length > 0) return false;
-  // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
-  Object.defineProperty(serviceCapabilities, service, { value: next, writable: true, enumerable: true, configurable: true });
+  setEntry(serviceCapabilities, service, next);
   return true;
 }
 
@@ -122,11 +140,6 @@ export function listingHost(url: string): string {
  * (services filled from another answer keep theirs). It names the host and a
  * fixed `endpoint` label, never the configured path, which can hold a credential.
  */
-export function warnUnreadListing(
-  baseUrl: string,
-  endpoint: string,
-  subject: 'reasoning efforts' | 'quantization' = 'reasoning efforts',
-): void {
-  const omission = subject === 'reasoning efforts' ? 'announcing no list' : 'announcing no quantization';
-  console.warn(`${subject}: could not read ${endpoint} on ${listingHost(baseUrl)}; ${omission} for the services it would have filled`);
+export function warnUnreadListing(baseUrl: string, endpoint: string, /** @deprecated Ignored. */ _subject?: 'reasoning efforts' | 'quantization'): void {
+  console.warn(`model capabilities: could not read ${endpoint} on ${listingHost(baseUrl)}; announcing only the configured values for the services it would have filled`);
 }

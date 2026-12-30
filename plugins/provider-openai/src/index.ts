@@ -2,6 +2,7 @@ import type { AntseedProviderPlugin, Provider } from '@antseed/node';
 import {
   BaseProvider,
   StaticTokenProvider,
+  awaitsContextWindow,
   fallbackServesService,
   isImageModelId,
   isSpeechModelId,
@@ -15,15 +16,17 @@ import {
   parseServiceAliasMap,
   parseServicePricingJson,
   OPENAI_LISTING_PROTOCOLS,
+  openAiModelEntryTokenLimits,
   servicesAwaitingQuantization,
   servicesAwaitingReasoning,
+  servicesAwaitingTokenLimits,
   stripRelayRequestHeaders,
   upstreamModelOf,
 } from '@antseed/provider-core';
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
-import { announceUpstreamReasoning, describedProtocols, listingDescribesWeights } from './reasoning.js';
+import { announceUpstreamCapabilities, describedProtocols, injectsOutputCap, listingDescribesDeployment, veniceModelTokenLimits } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -313,36 +316,46 @@ const plugin: AntseedProviderPlugin = {
     // Venice publishes its levels for `reasoning_effort`, so on Venice they describe Chat Completions only.
     const described = describedProtocols(pathRewrite, bodyInject)
       .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
-    const primaryOnlyServices = allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
-    const reasoningServices = primaryOnlyServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => described.includes(protocol)));
-    // Quantization belongs to the weights, so it is read only when the listing's deployment serves every format of the service.
-    const quantizationServices = Object.hasOwn(bodyInject, 'model')
-      ? []
-      : primaryOnlyServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => listingDescribesWeights(protocol, pathRewrite)));
-    // Venice lists reasoning and quantization in `model_spec`. OpenRouter lists per model but not per host,
-    // so its catalogue is not read.
+    const primaryOnly = allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
+    // Venice lists them in `model_spec`. OpenRouter lists levels, weights and windows per model but not per
+    // host, and the host that serves a request may accept others or less, so its catalogue is not read.
     const readsListing = flavor === 'generic' || flavor === 'venice';
-    const fillsCapabilities = readsListing && (
-      servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
-      || servicesAwaitingQuantization(quantizationServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
-    );
+    const reasoningServices = readsListing
+      ? servicesAwaitingReasoning(primaryOnly, serviceApiProtocols, configuredCapabilities, described)
+      : [];
+    // Weights and token limits belong to a deployment, whatever the effort or thinking switch: they are filled only
+    // when the listing's own deployment answers every format of the service.
+    const listedServices = readsListing && !Object.hasOwn(bodyInject, 'model')
+      ? primaryOnly.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => listingDescribesDeployment(protocol, pathRewrite)))
+      : [];
+    const quantizationServices = servicesAwaitingQuantization(listedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS);
+    // An injected output cap replaces the buyer's, so then only a window is filled.
+    const outputCapInjected = injectsOutputCap(bodyInject);
+    const tokenLimitServices = servicesAwaitingTokenLimits(listedServices, serviceApiProtocols, configuredCapabilities)
+      .filter((service) => !outputCapInjected || awaitsContextWindow(configuredCapabilities?.[service] ?? {}));
+    const fills = reasoningServices.length > 0 || quantizationServices.length > 0 || tokenLimitServices.length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
-    const serviceCapabilities = configuredCapabilities ?? (fillsCapabilities ? {} : undefined);
+    const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);
 
     const modelOf = upstreamModelOf(serviceRewriteMap);
-    // Upstreams that list each model's reasoning levels or quantization (by response shape) fill what the seller left unset.
-    const fillCapabilities = fillsCapabilities && serviceCapabilities
-      ? () => announceUpstreamReasoning(
+    const listedLimits = flavor === 'venice' ? veniceModelTokenLimits : openAiModelEntryTokenLimits;
+    // Upstreams that list each model's reasoning levels, quantization or token limits (by response shape) fill what the seller left unset.
+    const fillFromListing = fills && serviceCapabilities
+      ? () => announceUpstreamCapabilities({
           baseUrl,
           pathRewrite,
           // The headers a chat request carries, in the relay's order (extra headers after the key), filtered as the relay filters them.
-          stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
+          headers: stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
           reasoningServices,
           quantizationServices,
-          serviceApiProtocols,
+          tokenLimitServices,
+          tokenLimitsOf: (entry) => {
+            const limits = listedLimits(entry);
+            return limits && outputCapInjected ? { contextWindow: limits.contextWindow } : limits;
+          },
           serviceCapabilities,
-          modelOf,
-        )
+          upstreamModelOf: modelOf,
+        })
       : undefined;
 
     const baseProvider = new BaseProvider({
@@ -353,7 +366,7 @@ const plugin: AntseedProviderPlugin = {
       ...(serviceUnitBillingModels ? { serviceUnitBillingModels } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
       // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-      fillCapabilities,
+      fillCapabilities: fillFromListing,
       relay: {
         baseUrl,
         authHeaderName: 'authorization',

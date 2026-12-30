@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import plugin from './index.js';
-import { announceLocalReasoning, llamaCppReasoning, ollamaQuantization, ollamaReasoning } from './reasoning.js';
+import { announceLocalReasoning, llamaCppReasoning, llamaCppTokenLimits, ollamaQuantization, ollamaReasoning, ollamaTokenLimits } from './reasoning.js';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -12,12 +12,17 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const notFound = () => new Response('404 page not found', { status: 404 });
 
-/** Answers `/props` and `/api/show` by path; anything else is a 404. */
-function mockServer(routes: { props?: (url: URL) => Response | Promise<Response>; show?: (model: string) => Response | Promise<Response> }) {
+/** Answers `/props`, `/api/show` and `/v1/models` by path; anything else is a 404. */
+function mockServer(routes: {
+  props?: (url: URL) => Response | Promise<Response>;
+  show?: (model: string) => Response | Promise<Response>;
+  models?: () => Response | Promise<Response>;
+}) {
   const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
     const url = new URL(input);
     if (url.pathname === '/props' && routes.props) return routes.props(url);
     if (url.pathname === '/api/show' && routes.show) return routes.show((JSON.parse(String(init?.body)) as { model: string }).model);
+    if (url.pathname === '/v1/models' && routes.models) return routes.models();
     return notFound();
   });
   globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -132,8 +137,8 @@ describe('a local server that does not answer', () => {
         });
         expect(provider.serviceCapabilities?.example).toEqual({ contextWindow: 32000 });
         // One line for the server however many models failed, with the host only.
-        const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:'));
-        expect(lines).toEqual(['reasoning efforts: could not read /props or /api/show on localhost:11434; announcing no list for the services it would have filled']);
+        const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('model capabilities:'));
+        expect(lines).toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing only the configured values for the services it would have filled']);
         expect(lines[0]).not.toContain('local-key');
       }
     } finally {
@@ -147,7 +152,7 @@ describe('a local server that does not answer', () => {
       // Every request under the base path fails, so the read is reported.
       globalThis.fetch = vi.fn().mockImplementation(async () => json({ error: 'boom' }, 500)) as unknown as typeof fetch;
       await startedProvider({ LOCAL_LLM_BASE_URL: 'http://localhost:8080/key-sk-path-secret', ANTSEED_ALLOWED_SERVICES: 'example' });
-      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['reasoning efforts: could not read /props or /api/show on localhost:8080; announcing no list for the services it would have filled']);
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['model capabilities: could not read /props or /api/show on localhost:8080; announcing only the configured values for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
@@ -174,7 +179,7 @@ describe('a local server that does not answer', () => {
           ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"contextWindow":32000}}',
         });
         expect(provider.serviceCapabilities?.example).toEqual({ contextWindow: 32000 });
-        expect(warn.mock.calls.filter((call) => String(call[0]).startsWith('reasoning efforts:'))).toEqual([]);
+        expect(warn.mock.calls.filter((call) => String(call[0]).startsWith('model capabilities:'))).toEqual([]);
       }
     } finally {
       warn.mockRestore();
@@ -186,8 +191,8 @@ describe('a local server that does not answer', () => {
     try {
       mockServer({ props: notFound, show: () => json({ error: 'boom' }, 500) });
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
-      expect(warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:')))
-        .toEqual(['reasoning efforts: could not read /props or /api/show on localhost:11434; announcing no list for the services it would have filled']);
+      expect(warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('model capabilities:')))
+        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing only the configured values for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
@@ -204,7 +209,7 @@ describe('a local server that does not answer', () => {
         return warn.mock.calls.map((call) => String(call[0]));
       };
       expect(await lines(() => json({ error: 'boom' }, 500)))
-        .toEqual(['reasoning efforts: could not read /props or /api/show on localhost:11434; announcing no list for the services it would have filled']);
+        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing only the configured values for the services it would have filled']);
       // The server has no /api/show, so nothing failed.
       expect(await lines(notFound)).toEqual([]);
     } finally {
@@ -217,7 +222,7 @@ describe('a local server that does not answer', () => {
     try {
       mockServer({ show: () => json({ capabilities: ['completion'] }) });
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
-      expect(warn.mock.calls.filter((call) => String(call[0]).startsWith('reasoning efforts:'))).toEqual([]);
+      expect(warn.mock.calls.filter((call) => String(call[0]).startsWith('model capabilities:'))).toEqual([]);
     } finally {
       warn.mockRestore();
     }
@@ -312,19 +317,20 @@ describe('quantization from Ollama /api/show', () => {
     expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/show'))).toHaveLength(1);
   });
 
-  it('probes only /api/show (skips /props) when reasoning is already settled and quantization is unset', async () => {
+  it('probes only /api/show (skips /props) when only quantization is unset', async () => {
+    const limits = { contextWindow: 2048, maxOutputTokens: 512 };
     const fetchMock = mockServer({
       show: () => json({ details: { quantization_level: 'Q8_0' } }),
     });
     const provider = await startedProvider({
       ANTSEED_ALLOWED_SERVICES: 'off,configured',
       ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({
-        off: { reasoning: false },
-        configured: { reasoning: false, quantization: 'bf16' },
+        off: { reasoning: false, ...limits },
+        configured: { reasoning: false, quantization: 'bf16', ...limits },
       }),
     });
-    expect(provider.serviceCapabilities?.off).toEqual({ reasoning: false, quantization: 'q8_0' });
-    expect(provider.serviceCapabilities?.configured).toEqual({ reasoning: false, quantization: 'bf16' });
+    expect(provider.serviceCapabilities?.off).toEqual({ reasoning: false, quantization: 'q8_0', ...limits });
+    expect(provider.serviceCapabilities?.configured).toEqual({ reasoning: false, quantization: 'bf16', ...limits });
     expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/api/show']);
   });
 
@@ -337,19 +343,255 @@ describe('quantization from Ollama /api/show', () => {
     expect(provider.serviceCapabilities?.bad).toBeUndefined();
   });
 
-  it('logs a quantization warning naming /api/show when only quantization was pending and the read fails', async () => {
+  it('logs one line naming /api/show when only quantization was pending and the read fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       mockServer({ show: () => json({ error: 'boom' }, 500) });
       await startedProvider({
         ANTSEED_ALLOWED_SERVICES: 'example',
-        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"reasoning":false}}',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"reasoning":false,"contextWindow":2048,"maxOutputTokens":512}}',
       });
       expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
-        'quantization: could not read /api/show on localhost:11434; announcing no quantization for the services it would have filled',
+        'model capabilities: could not read /api/show on localhost:11434; announcing only the configured values for the services it would have filled',
       ]);
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('token limits from a local server', () => {
+  /** Ollama's `/api/show`: `parameters` is the Modelfile's parameters, one `name value` per line. */
+  const ollamaShowWith = (parameters: string | undefined, contextLength = 131072) => ({
+    ...(parameters === undefined ? {} : { parameters }),
+    model_info: { 'general.architecture': 'example', 'example.context_length': contextLength },
+    capabilities: ['completion'],
+  });
+
+  it('fills the window from llama.cpp\'s slot context, with the levels from the same answer', async () => {
+    const fetchMock = mockServer({ props: () => json({ ...llamaProps, default_generation_settings: { n_ctx: 65536, params: { n_predict: -1 } } }) });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+    expect(provider.serviceCapabilities?.example).toEqual({ reasoning: true, reasoningEfforts: ['none', 'low', 'medium', 'high'], contextWindow: 65536 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('recognises llama.cpp by its generation settings alone, without asking Ollama\'s endpoint', async () => {
+    const fetchMock = mockServer({ props: () => json({ default_generation_settings: { n_ctx: 8192 } }) });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+    expect(provider.serviceCapabilities?.example).toEqual({ contextWindow: 8192 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('fills Ollama\'s window only from an explicit num_ctx, the last one winning', async () => {
+    mockServer({
+      show: (model) => json(model === 'explicit'
+        ? ollamaShowWith('num_ctx                        16384\nstop                           "<|end|>"')
+        : model === 'twice' ? ollamaShowWith('num_ctx 4096\nnum_ctx 32768\nnum_ctx not-a-number')
+          : model === 'other-params' ? ollamaShowWith('temperature 0.7\nnum_ctx_extra 9999')
+            : ollamaShowWith(undefined)),
+    });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'explicit,twice,other-params,default' });
+    expect(provider.serviceCapabilities?.explicit).toEqual({ contextWindow: 16384 });
+    expect(provider.serviceCapabilities?.twice).toEqual({ contextWindow: 32768 });
+    // Without num_ctx Ollama runs its default context, so the trained length in model_info is not announced.
+    expect(provider.serviceCapabilities?.['other-params']).toBeUndefined();
+    expect(provider.serviceCapabilities?.default).toBeUndefined();
+  });
+
+  it('bounds an Ollama num_ctx by the trained length, and announces nothing when that length is unknown', () => {
+    // Ollama runs a num_ctx above the trained length at the trained length.
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx 262144', 131072))).toEqual({ contextWindow: 131072 });
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx 65536', 131072))).toEqual({ contextWindow: 65536 });
+    // Without num_ctx Ollama runs its own default context, not the trained length.
+    expect(ollamaTokenLimits(ollamaShowWith(undefined, 131072))).toBeNull();
+    // Ollama may have lowered num_ctx, and nothing here says to what.
+    expect(ollamaTokenLimits({ parameters: 'num_ctx 262144' })).toBeNull();
+    expect(ollamaTokenLimits({ parameters: 'num_ctx 262144', model_info: { 'general.architecture': 'example', 'other.context_length': 8192 } })).toBeNull();
+    expect(ollamaTokenLimits({ parameters: 42 })).toBeNull();
+    expect(ollamaTokenLimits(null)).toBeNull();
+    expect(llamaCppTokenLimits({ default_generation_settings: { n_ctx: 4096 } })).toEqual({ contextWindow: 4096 });
+    expect(llamaCppTokenLimits({ chat_template_caps: {} })).toBeNull();
+  });
+
+  it('reads num_ctx one line at a time, in linear time', () => {
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx\n8192'))).toBeNull();
+    expect(ollamaTokenLimits(ollamaShowWith('num_ctx \t 8192 \r\nstop "x"\r\n'))).toEqual({ contextWindow: 8192 });
+    // A pattern that crosses lines rescans the blank ones: over a second here, a few ms line by line.
+    const start = performance.now();
+    expect(ollamaTokenLimits(ollamaShowWith(`${'\n'.repeat(100_000)}temperature 1`))).toBeNull();
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
+  it('fills from the listing only a model whose endpoints are both missing, never one whose probe failed', async () => {
+    mockServer({
+      show: (model) => (model === 'failed' ? json({ error: 'boom' }, 500) : notFound()),
+      models: () => json({ data: [{ id: 'missing', max_model_len: 32768 }, { id: 'failed', max_model_len: 65536 }] }),
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const provider = await startedProvider({
+        ANTSEED_ALLOWED_SERVICES: 'missing,failed',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"failed":{"toolUse":true}}',
+      });
+      expect(provider.serviceCapabilities).toEqual({ missing: { contextWindow: 32768 }, failed: { toolUse: true } });
+      expect(warn.mock.calls.map((call) => String(call[0])))
+        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing only the configured values for the services it would have filled']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('reads vLLM\'s or SGLang\'s /v1/models once, when the server has neither endpoint', async () => {
+    const fetchMock = mockServer({
+      models: () => json({ object: 'list', data: [
+        { id: 'org/model-a', object: 'model', max_model_len: 32768 },
+        { id: 'org/model-b', object: 'model', max_model_len: 131072, max_tokens: 1 },
+      ] }),
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const provider = await startedProvider({
+        ANTSEED_ALLOWED_SERVICES: 'a,b,c',
+        ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"a":"org/model-a","b":"org/model-b","c":"org/unlisted"}',
+      });
+      expect(provider.serviceCapabilities).toEqual({ a: { contextWindow: 32768 }, b: { contextWindow: 131072 } });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+    // `/props` and `/api/show` for each of the three models, then the listing once.
+    expect(fetchMock.mock.calls.filter(([url]) => new URL(String(url)).pathname === '/v1/models')).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+  });
+
+  it('reads no listing for Ollama or llama.cpp, nor when everything is configured', async () => {
+    const fetchMock = mockServer({ show: () => json(ollamaShowWith('num_ctx 4096')), models: () => json({ data: [{ id: 'example', max_model_len: 1 }] }) });
+    await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/props', '/api/show']);
+
+    fetchMock.mockClear();
+    const configured = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'example',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"contextWindow":2048,"maxOutputTokens":512,"reasoningEfforts":[],"quantization":"q8_0"}}',
+    });
+    expect(configured.fillCapabilities).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('asks neither /props nor /api/show for a service that awaits only an output cap, and reads that from /v1/models', async () => {
+    for (const limit of [{ contextWindow: 16384 }, { maxPromptTokens: 2048 }]) {
+      const configured = { ...limit, reasoning: false, quantization: 'q8_0' };
+      const fetchMock = mockServer({
+        show: () => json(ollamaShowWith('num_ctx 4096')),
+        props: () => json({ default_generation_settings: { n_ctx: 4096 } }),
+        models: () => json({ data: [{ id: 'example', max_model_len: 32768, max_completion_tokens: 8192 }] }),
+      });
+      const provider = await startedProvider({
+        LOCAL_LLM_API_KEY: 'local-key',
+        ANTSEED_ALLOWED_SERVICES: 'example',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ example: configured }),
+      });
+      expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname), JSON.stringify(limit)).toEqual(['/v1/models']);
+      expect((fetchMock.mock.calls[0]![1] as RequestInit).headers).toEqual({ authorization: 'Bearer local-key' });
+      expect(provider.serviceCapabilities?.example).toEqual({ ...configured, maxOutputTokens: 8192 });
+    }
+  });
+
+  it('reads that cap from /v1/models also when another service asked the server about the same model', async () => {
+    mockServer({
+      props: () => json({ default_generation_settings: { n_ctx: 16384 } }),
+      models: () => json({ data: [{ id: 'example', max_model_len: 32768, max_completion_tokens: 8192 }] }),
+    });
+    const settled = { reasoning: false, quantization: 'q8_0' };
+    const provider = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'window,cap',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"window":"example","cap":"example"}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ window: { ...settled, maxOutputTokens: 1024 }, cap: { ...settled, contextWindow: 16384 } }),
+    });
+    expect(provider.serviceCapabilities).toEqual({
+      window: { ...settled, contextWindow: 16384, maxOutputTokens: 1024 },
+      cap: { ...settled, contextWindow: 16384, maxOutputTokens: 8192 },
+    });
+  });
+
+  it('keeps the window the seller configured, and still reads levels and the rest', async () => {
+    mockServer({ props: () => json({ ...llamaProps, default_generation_settings: { n_ctx: 65536 } }), models: () => json({ data: [] }) });
+    const provider = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'example',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"contextWindow":16000}}',
+    });
+    expect(provider.serviceCapabilities?.example).toEqual({ contextWindow: 16000, reasoning: true, reasoningEfforts: ['none', 'low', 'medium', 'high'] });
+
+    // `reasoning: false` still gets its window.
+    mockServer({ show: () => json(ollamaShowWith('num_ctx 8192')) });
+    const off = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example', ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"reasoning":false}}' });
+    expect(off.serviceCapabilities?.example).toEqual({ reasoning: false, contextWindow: 8192 });
+  });
+
+  it('logs a /v1/models that fails, and nothing for one that is missing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockServer({ models: () => json({ error: 'boom' }, 500) });
+      await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+      expect(warn.mock.calls.map((call) => String(call[0])))
+        .toEqual(['model capabilities: could not read /v1/models (read for token limits) on localhost:11434; announcing only the configured values for the services it would have filled']);
+      warn.mockClear();
+      mockServer({});
+      await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('reads no listing after the deadline has passed', async () => {
+    // Both endpoints answer 404 only after the deadline.
+    const fetchMock = vi.fn().mockImplementation(async (input: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return new URL(input).pathname === '/v1/models' ? json({ data: [{ id: 'm', max_model_len: 1024 }] }) : notFound();
+    });
+    const capabilities = {};
+    await announceLocalReasoning('http://localhost:8000', {}, ['m'], { m: ['openai-chat-completions'] }, capabilities, (s) => s, fetchMock as unknown as typeof fetch, 50);
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain('/v1/models');
+    expect(capabilities).toEqual({});
+  });
+
+  it('ends a listing that hangs at the same deadline', async () => {
+    const hang = vi.fn().mockImplementation(async (input: string, init: RequestInit) => (new URL(input).pathname === '/v1/models'
+      ? new Promise((_resolve, reject) => { init.signal?.addEventListener('abort', () => reject(init.signal?.reason)); })
+      : notFound()));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const started = Date.now();
+    try {
+      await announceLocalReasoning('http://localhost:8000', {}, ['m'], { m: ['openai-chat-completions'] }, {}, (s) => s, hang as unknown as typeof fetch, 50);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('asks last about models that await only a window, so slow ones cannot use up the time of the others', async () => {
+    const slow = ['slow-1', 'slow-2', 'slow-3', 'slow-4'];
+    const fetchMock = vi.fn().mockImplementation(async (_input: string, init: RequestInit) => (String(init.body).includes('"fast"')
+      ? json({ details: { quantization_level: 'Q4_K_M' } })
+      : new Promise((_resolve, reject) => {
+        if (init.signal?.aborted) reject(init.signal.reason);
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })));
+    const settled = { reasoning: false, maxOutputTokens: 1024 };
+    const capabilities = {
+      ...Object.fromEntries(slow.map((model) => [model, { ...settled, quantization: 'q8_0' }])),
+      fast: { ...settled, contextWindow: 8192 },
+    };
+    const services = [...slow, 'fast'];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await announceLocalReasoning('http://localhost:11434', {}, services, Object.fromEntries(services.map((s) => [s, ['openai-chat-completions' as const]])),
+        capabilities, (s) => s, fetchMock as unknown as typeof fetch, 50);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(capabilities.fast).toEqual({ ...settled, contextWindow: 8192, quantization: 'q4_k_m' });
   });
 });
