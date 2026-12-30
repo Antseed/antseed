@@ -53,7 +53,8 @@ import {
   type FinalUnitBillingResult,
 } from './unit-billing.js';
 import { AntseedRequestError, buyerFault, faultCodeOf, peerFault } from './errors.js';
-import { withHighestReserve } from './total-budget.js';
+import { runQueued } from './run-queued.js';
+import { hasUnknownReserve, withHighestReserve } from './total-budget.js';
 
 export interface BuyerNegotiatorConfig {
   /**
@@ -160,7 +161,8 @@ function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | n
 type ExternalAmounts = { spend: bigint; reserve: bigint | null; batch: { spend: bigint; reserve: bigint } | null };
 
 /** Read the amounts of an external SpendingAuth header for a total budget: anything but whole numbers as strings is refused. */
-function externalAmounts({ cumulativeAmount, reserveMaxAmount, reserveDeadline, reserveBatch }: SpendingAuthPayload): ExternalAmounts {
+function externalAmounts(payload: SpendingAuthPayload): ExternalAmounts {
+  const { cumulativeAmount, reserveSalt, reserveMaxAmount, reserveDeadline, reserveBatch } = payload;
   const refuse = (what: string): never => {
     throw buyerFault(`Invalid x-antseed-spending-auth header: ${what}`, 'invalid-spending-auth-header');
   };
@@ -170,6 +172,10 @@ function externalAmounts({ cumulativeAmount, reserveMaxAmount, reserveDeadline, 
   const checkDeadline = (value: unknown, name: string): void => {
     if (!Number.isSafeInteger(value) || (value as number) < 0) refuse(`${name} is not a time in seconds`);
   };
+  for (const name of ['spendingAuthSig', 'metadata'] as const) {
+    if (typeof payload[name] !== 'string') refuse(`${name} is not a string`);
+  }
+  if (reserveSalt !== undefined && typeof reserveSalt !== 'string') refuse('reserveSalt is not a string');
   if (reserveDeadline !== undefined) checkDeadline(reserveDeadline, 'reserveDeadline');
   if (reserveBatch !== undefined) {
     if (typeof reserveBatch !== 'object' || reserveBatch === null || Array.isArray(reserveBatch)) refuse('reserveBatch is not an object');
@@ -178,9 +184,12 @@ function externalAmounts({ cumulativeAmount, reserveMaxAmount, reserveDeadline, 
       if (typeof reserveBatch[name] !== 'string') refuse(`reserveBatch.${name} is not a string`);
     }
   }
+  const spend = amount(cumulativeAmount, 'cumulativeAmount');
+  // A seller opens a channel whose header names no reserve with its spend.
+  const unnamed = reserveSalt ? spend : null;
   return {
-    spend: amount(cumulativeAmount, 'cumulativeAmount'),
-    reserve: reserveMaxAmount === undefined ? null : amount(reserveMaxAmount, 'reserveMaxAmount'),
+    spend,
+    reserve: reserveMaxAmount === undefined ? unnamed : amount(reserveMaxAmount, 'reserveMaxAmount'),
     batch: reserveBatch === undefined ? null : {
       spend: amount(reserveBatch.cumulativeAmount, 'reserveBatch.cumulativeAmount'),
       reserve: amount(reserveBatch.maxAmount, 'reserveBatch.maxAmount'),
@@ -192,9 +201,9 @@ function externalAmounts({ cumulativeAmount, reserveMaxAmount, reserveDeadline, 
  * The row an external header is stored as under a total budget. `row` is what
  * the header alone says and `existing` what is stored: the channel keeps the
  * highest spend and the highest reserve signed for it, each with the signature
- * it was signed with.
+ * it was signed with. `reserved` is what the header was claimed with.
  */
-function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, amounts: ExternalAmounts): StoredChannel {
+function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, amounts: ExternalAmounts, reserved: bigint): StoredChannel {
   const { reserveBatch: batch } = payload;
   const merged: StoredChannel = { ...row };
   if (existing) {
@@ -240,12 +249,12 @@ function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, 
   return withHighestReserve({
     ...merged,
     ...reserve,
-    // Every reserve of the header counts, also one that cannot be replayed without its salt.
-    highestReserveAmount: highestOf(amounts.reserve ?? 0n, amounts.batch?.reserve ?? 0n).toString(),
+    // Counts also what cannot be replayed: a reserve without its salt, or one that is not known.
+    highestReserveAmount: reserved.toString(),
     reserveSalt: existing?.reserveSalt ?? payload.reserveSalt,
     initialReserveAmount: existing?.initialReserveAmount ?? row.initialReserveAmount,
     // Any reserve signed for it may still land until the last of their deadlines.
-    deadline: Math.max(row.deadline, existing?.deadline ?? 0, batch?.deadline ?? 0),
+    deadline: Math.max(row.deadline, batch?.deadline ?? 0),
   }, existing);
 }
 
@@ -327,6 +336,8 @@ export class BuyerPaymentNegotiator {
   private readonly _bufferedPaymentRequired = new Map<string, PaymentRequiredPayload>();
   /** Per-peer mutex to prevent concurrent payment negotiations. */
   private readonly _negotiationLocks = new Map<string, Promise<void>>();
+  /** Per-channel queue of external headers under a total budget. */
+  private readonly _externalHeaders = new Map<string, Promise<unknown>>();
   /** Cached AntseedChannels TOP_UP_SETTLED_THRESHOLD_BPS. */
   private _topUpThresholdBps: bigint | null = null;
   /** Cached AntseedChannels FIRST_SIGN_CAP. */
@@ -1581,14 +1592,21 @@ export class BuyerPaymentNegotiator {
 
     if (this._bpm.hasTotalBudget) {
       const amounts = externalAmounts(payload);
-      const spend = highestOf(amounts.spend, amounts.batch?.spend ?? 0n);
-      const claim = await this._bpm.claimReserveBudget(payload.channelId, highestOf(spend, amounts.reserve ?? 0n, amounts.batch?.reserve ?? 0n), spend);
-      try {
-        await this._storeExternal(peer, payload, sellerEvmAddrExternal, amounts);
-        claim.commit();
-      } finally {
-        claim.release();
-      }
+      // One header at a time per channel: each is merged with what the one before it stored.
+      await runQueued(this._externalHeaders, payload.channelId.toLowerCase(), async () => {
+        const existing = this._channelStore?.getChannel(payload.channelId);
+        // Without a salt the header opens nothing, so the channel was opened elsewhere, with a reserve not known here.
+        const unknown = existing ? hasUnknownReserve(existing) : !payload.reserveSalt;
+        const spend = highestOf(amounts.spend, amounts.batch?.spend ?? 0n);
+        const reserved = highestOf(spend, amounts.reserve ?? 0n, amounts.batch?.reserve ?? 0n, unknown ? this._bpm.maxReserveAmountUsdc : 0n);
+        const claim = await this._bpm.claimReserveBudget(payload.channelId, reserved, spend);
+        try {
+          await this._storeExternal(peer, payload, sellerEvmAddrExternal, { amounts, reserved });
+          claim.commit();
+        } finally {
+          claim.release();
+        }
+      });
     } else {
       await this._storeExternal(peer, payload, sellerEvmAddrExternal);
     }
@@ -1614,12 +1632,12 @@ export class BuyerPaymentNegotiator {
     });
   }
 
-  /** Store the channel of an external header. With `amounts` (a total budget) nothing stored is lowered. */
+  /** Store the channel of an external header. With a `claimed` total budget nothing stored is lowered. */
   private async _storeExternal(
     peer: BuyerPeerView,
     payload: SpendingAuthPayload,
     sellerEvmAddrExternal: string,
-    amounts?: ExternalAmounts,
+    claimed?: { amounts: ExternalAmounts; reserved: bigint },
   ): Promise<void> {
     // Store session so handleAuthAck can find it
     if (this._channelStore) {
@@ -1675,8 +1693,8 @@ export class BuyerPaymentNegotiator {
         updatedAt: Date.now(),
       };
       const existing = this._channelStore.getChannel(payload.channelId);
-      const externalChannel = amounts
-        ? externalChannelRow(headerChannel, existing, payload, amounts)
+      const externalChannel = claimed
+        ? externalChannelRow(headerChannel, existing, payload, claimed.amounts, claimed.reserved)
         : withHighestReserve(headerChannel, existing);
       if (this._channelStore.commitAuthorization) {
         await this._channelStore.commitAuthorization(externalChannel);

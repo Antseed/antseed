@@ -20,7 +20,11 @@ export interface BudgetClaim {
 /** What stands in for a claim when nothing has to be counted. */
 export const NO_CLAIM: BudgetClaim = { commit() {}, release() {} };
 
-/** `channel` as it is to be stored over `stored`: with the highest reserve either of them knows of. */
+/**
+ * `channel` as it is to be stored over `stored`: with the highest reserve and
+ * the last deadline either of them knows of. The other reserve fields are what
+ * can be replayed, and a replay of the opening lowers them on purpose.
+ */
 export function withHighestReserve(channel: StoredChannel, stored: StoredChannel | null): StoredChannel {
   let highest = 0n;
   for (const row of [channel, stored]) {
@@ -28,7 +32,32 @@ export function withHighestReserve(channel: StoredChannel, stored: StoredChannel
       if (typeof value === 'string' && /^\d+$/.test(value) && BigInt(value) > highest) highest = BigInt(value);
     }
   }
-  return highest > 0n ? { ...channel, highestReserveAmount: highest.toString() } : channel;
+  return {
+    ...channel,
+    deadline: stored && stored.deadline > channel.deadline ? stored.deadline : channel.deadline,
+    ...(highest > 0n ? { highestReserveAmount: highest.toString() } : {}),
+  };
+}
+
+/** `channel` with everything `stored` says of its reserve. */
+export function withReserveOf(channel: StoredChannel, stored: StoredChannel): StoredChannel {
+  return {
+    ...channel,
+    deadline: stored.deadline,
+    reserveSalt: stored.reserveSalt,
+    initialReserveAmount: stored.initialReserveAmount,
+    reserveMaxAmount: stored.reserveMaxAmount,
+    latestReserveAuthSig: stored.latestReserveAuthSig,
+    latestReserveDeadline: stored.latestReserveDeadline,
+    reserveAuthPending: stored.reserveAuthPending,
+    confirmedReserveAmount: stored.confirmedReserveAmount,
+    highestReserveAmount: stored.highestReserveAmount,
+  };
+}
+
+/** Whether nothing stored says what was reserved for the channel, so that it counts with a whole reserve step. */
+export function hasUnknownReserve(row: StoredChannel): boolean {
+  return row.reserveMaxAmount == null && row.confirmedReserveAmount == null && BigInt(row.highestReserveAmount ?? '0') === 0n;
 }
 
 /** One channel's claims: those still open, and the highest amount and number of those committed. */
@@ -148,7 +177,7 @@ export class TotalBudget {
     if (row) {
       amounts.push(BigInt(row.authMax || '0'));
       if (limit === 'reserve') {
-        amounts.push(row.reserveMaxAmount == null && row.confirmedReserveAmount == null ? this._defaultReserve : 0n);
+        amounts.push(hasUnknownReserve(row) ? this._defaultReserve : 0n);
         amounts.push(BigInt(row.reserveMaxAmount ?? '0'), BigInt(row.confirmedReserveAmount ?? '0'), BigInt(row.highestReserveAmount ?? '0'));
       }
     }

@@ -29,7 +29,8 @@ import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import type { ChannelInfo } from './channels-client.js';
-import { NO_CLAIM, TotalBudget, withHighestReserve, type BudgetClaim } from './total-budget.js';
+import { runQueued } from './run-queued.js';
+import { NO_CLAIM, TotalBudget, withHighestReserve, withReserveOf, type BudgetClaim } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
@@ -201,21 +202,6 @@ function hasPositiveCost(cost: string | undefined): boolean {
   } catch {
     return false;
   }
-}
-
-/**
- * Run `run` after everything queued under `key` has finished, whether it
- * succeeded or not. The queue entry removes itself once it is the last.
- */
-function runQueued<T>(queues: Map<string, Promise<unknown>>, key: string, run: () => Promise<T>): Promise<T> {
-  const previous = queues.get(key) ?? Promise.resolve();
-  const next = previous.then(run, run);
-  const tail = next.catch(() => undefined);
-  queues.set(key, tail);
-  void tail.then(() => {
-    if (queues.get(key) === tail) queues.delete(key);
-  });
-  return next;
 }
 
 /** What the buyer saw of a served response, for signPerRequestAuth. */
@@ -1081,7 +1067,9 @@ export class BuyerPaymentManager {
   private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     if (BigInt(channel.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
-    await this._commitAuthorization(channel, metadata);
+    // A SpendingAuth says nothing of the reserve, and one may have been signed or confirmed meanwhile.
+    const stored = this._channelStore.getChannel(channel.sessionId);
+    await this._commitAuthorization(stored ? withReserveOf(channel, stored) : channel, metadata);
     return this._isLive(channel) ? 'committed' : 'retired';
   }
 
@@ -1596,7 +1584,6 @@ export class BuyerPaymentManager {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
     const snapshot: StoredChannel = {
-      // Read right before the write: `channel` may be older than a top-up stored meanwhile.
       ...withHighestReserve(channel, this._channelStore.getChannel(channel.sessionId)),
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
@@ -1635,7 +1622,7 @@ export class BuyerPaymentManager {
     }
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     const encodedMetadata = encodeMetadata(metadata);
-    await this._commitClaimed(claim, {
+    const signed = withHighestReserve({
       ...current,
       deadline: pending.deadline,
       latestBuyerSig: pending.signature,
@@ -1650,8 +1637,22 @@ export class BuyerPaymentManager {
       reserveAuthPending: true,
       confirmedReserveAmount: pending.confirmedAmount.toString(),
       updatedAt: Date.now(),
-    }, metadata);
-    if (!this._isLive(session)) return false;
+    }, current);
+    await this._commitAuthorization(signed, metadata).catch(releaseAndThrow(claim));
+    if (!this._isLive(session)) {
+      // Retired while it was stored: it is not sent, so the row forgets it too, unless another reserve was stored since.
+      claim.release();
+      const retired = this._channelStore.getChannel(session.sessionId);
+      if (retired
+        && retired.latestReserveAuthSig === signed.latestReserveAuthSig
+        && retired.highestReserveAmount === signed.highestReserveAmount
+        && retired.deadline === signed.deadline) {
+        this._channelStore.upsertChannel(withReserveOf(retired, current));
+        await this._channelStore.flush?.();
+      }
+      return false;
+    }
+    claim.commit();
     this._pendingReserveAuth.set(sellerPeerId, pending);
 
     paymentMux.sendSpendingAuth({
