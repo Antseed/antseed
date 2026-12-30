@@ -647,7 +647,8 @@ const setAttestedOn = (baseUrl: string) => {
 }
 for (const [what, set, refusal] of [
   ['answered before requireTee was turned on is not audited', calibratedSet({ sourceId: `trusted:antseed:${TEE_PEER}:${TEE_SERVICE}` }), /this bank was enrolled on trusted:antseed:.* and records no attested upstream; it needs a new bank/],
-  ['whose attested seller moved to another upstream is not audited', setAttestedOn('https://api.z.ai'), /enrolled on https:\/\/api\.z\.ai\/v1\/chat\/completions as model-a; it needs a new bank/],
+  ['whose attested upstream no seller uses now is audited', setAttestedOn('https://api.z.ai'), null],
+  ['answered at referenceEndpoint because there was no seller is audited', calibratedSet({ sourceId: 'trusted' }), null],
   ['of the upstream the seller is attested to use is audited', setAttestedOn('https://api.venice.ai'), null],
 ] as const) {
   for (const enroll of [true, false]) {

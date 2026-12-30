@@ -976,14 +976,14 @@ test('a question set is built on an attested seller, and every one of its answer
 const CONTRAST = 'contrast-test'
 /** A buyer whose attested seller also serves the contrast model, and a build on it that counts what `referenceEndpoint` is asked. */
 async function contrastBuild(context: TestContext, options: {
-  answer?: (prompt: string, model: string) => { statusCode: number } | undefined
+  answer?: (prompt: string, model: string, body: Record<string, unknown>) => { statusCode: number } | undefined
   verdict?: VerifyResult
 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-contrast-'))
   context.after(() => rm(directory, { recursive: true, force: true }))
   const services = { [TEE_SERVICE]: { upstreamModel: 'upstream-test' }, [CONTRAST]: { upstreamModel: CONTRAST } }
-  const buyer = await startTeeBuyer(context, options.verdict ?? attestedVerdict('upstream-test', '7'.repeat(64), { provider: { services } }), (prompt, _maxTokens, model) =>
-    options.answer?.(prompt, model) ?? (prompt.includes(DISCOVERY_MARKER) ? DISCOVERY_ANSWERS : successfulContent(model === CONTRAST ? CONTRAST : 'upstream-test', prompt)),
+  const buyer = await startTeeBuyer(context, options.verdict ?? attestedVerdict('upstream-test', '7'.repeat(64), { provider: { services } }), (prompt, _maxTokens, model, body) =>
+    options.answer?.(prompt, model, body) ?? (prompt.includes(DISCOVERY_MARKER) ? DISCOVERY_ANSWERS : successfulContent(model === CONTRAST ? CONTRAST : 'upstream-test', prompt)),
   { services: [CONTRAST] })
   const value = config({ upstreams: { attested: { type: 'antseed', requireTee: true } } })
   value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
@@ -1014,6 +1014,7 @@ test('contrast models are asked on an attested seller too, with their own thinki
   const built = await h.build()
   assert.deepEqual(h.endpointAsked, [], 'referenceEndpoint is asked nothing')
   assert.ok(h.askedOnSeller(CONTRAST) > 0 && h.askedOnSeller(TEE_SERVICE) > 0)
+  assert.ok(h.buyer.asked.every(({ body }) => body.temperature === (body.model === CONTRAST ? 0 : undefined)), 'a contrast answers once, so at temperature 0')
   assert.deepEqual(built.reference.generator.params.attestedContrasts, VENICE_CONTRAST)
   assert.ok((built.reference.generator.params.thinkingDiscovery as { contrasts: Record<string, unknown> }).contrasts[CONTRAST])
   assert.equal(built.reference.contrasts[0]!.model, CONTRAST)
@@ -1032,6 +1033,13 @@ test('contrast models are asked on an attested seller too, with their own thinki
   h.buyer.restart(attestedVerdict('upstream-test', '8'.repeat(64)))
   await h.build({ referencesDir: join(h.directory, 'elsewhere'), settingsReference })
   assert.ok(h.endpointAsked.length > 0 && h.endpointAsked.every(({ model, max_tokens: limit }) => model === CONTRAST && limit! > 1600))
+})
+
+test('an upstream that refuses a thinking setting with 422 is tried with the next one, and its seller is not dropped', async (context) => {
+  const h = await contrastBuild(context, { answer: (_prompt, model, body) => model === CONTRAST && 'reasoning' in body ? { statusCode: 422 } : undefined })
+  await assert.rejects(h.build({ maxNewRequests: 60 }), /request budget exhausted for this run/)
+  assert.match(h.logs.join('\n'), /thinking suppression for contrast-test: 'bare' works/)
+  assert.deepEqual(h.endpointAsked, [])
 })
 
 test('a contrast model stays at referenceEndpoint when no attested seller qualifies for it, or only for too high a price', async (context) => {
@@ -1057,7 +1065,7 @@ test('a contrast model stays at referenceEndpoint when no attested seller qualif
   }
 })
 
-test('a contrast model goes on at referenceEndpoint when its attested seller fails, and the audited model never does', async (context) => {
+test('a contrast model goes on at referenceEndpoint when its attested seller fails, and the audited model stays on its own', async (context) => {
   for (const [fails, answersFirst] of [['at once', 0], ['after its first questions', 2]] as const) {
     let answered = 0
     const h = await contrastBuild(context, { answer: (prompt, model) => {
@@ -1104,107 +1112,94 @@ test('a new bank does not start on the seller that just failed on another truste
       return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
     },
   })
-  await assert.rejects(build())
+  await (await build()).finalize()
   const wasted = buyer.asked.filter(({ peerId }) => peerId === failing).length
   assert.ok(wasted > 0)
   assert.equal((await build()).reference.provenance?.sourceId, 'test-source:antseed-tee:https://api.venice.ai/v1/chat/completions:upstream-test')
   assert.equal(buyer.asked.filter(({ peerId }) => peerId === failing).length, wasted)
 })
 
-test('a build stops and keeps its paid answers when no attested seller qualifies any more', async (context) => {
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-gone-'))
-  context.after(() => rm(directory, { recursive: true, force: true }))
-  const value = config({ upstreams: { attested: { type: 'antseed', requireTee: true } } })
-  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
-  const buyer = await startTeeBuyer(context, attestedVerdict('upstream-test', '3'.repeat(64)), (prompt) => {
-    if (buyer.asked.length === 3) buyer.reprice({ inputUsdPerMillion: 50, outputUsdPerMillion: 50 })
-    return successfulContent('upstream-test', prompt)
-  })
-  const logs: string[] = []
-  let raiseFirst = true
-  const build = () => buildModelReference({
-    model: MODEL, referencesDir: directory, config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, log: (line) => logs.push(line),
-    fetchFn: async (url, init) => {
-      if (raiseFirst && String(url).endsWith('/chat/completions')) buyer.reprice({ inputUsdPerMillion: 50, outputUsdPerMillion: 50 })
-      if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
-      const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
-      return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
-    },
-  })
-  // Already while the questions are written: that is no list the model failed to give.
-  await assert.rejects(build(), /no TEE seller can be the reference/)
-  assert.equal(buyer.asked.length, 0)
-  raiseFirst = false
-  buyer.reprice({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
-  await assert.rejects(build(), /no TEE seller can be the reference/)
-  buyer.reprice({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
-  logs.length = 0
-  await build()
-  assert.ok(logs.some((line) => /continu\w+ from (the|its) checkpoint/.test(line)), logs.join('\n'))
+const sourceOf = (built: { reference: KbfReferenceV1 }) => {
+  const { sourceId, upstream } = built.reference.provenance as { sourceId: string; upstream: { unattested?: { answers: number } } }
+  return [sourceId, upstream.unattested !== undefined]
+}
+const ON_VENICE = 'test-source:antseed-tee:https://api.venice.ai/v1/chat/completions:upstream-test'
+const TOO_DEAR = { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }
+const FAIR = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+
+test('without an attested seller a new question set is built at referenceEndpoint, and stays there', async (context) => {
+  const h = await contrastBuild(context)
+  h.buyer.reprice(TOO_DEAR)
+  await assert.rejects(h.build({ maxNewRequests: 40 }), /request budget exhausted for this run/)
+  assert.match(h.logs.join('\n'), /no TEE seller can be the reference.*building the gpt-test question set at referenceEndpoint instead/)
+  h.buyer.reprice(FAIR)
+  const built = await h.build()
+  assert.equal(h.buyer.asked.length, 0)
+  assert.deepEqual(sourceOf(built), ['test-source', false])
+  await built.finalize()
+
+  const banksDir = join(h.directory, 'banks')
+  await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: built.reference, cost: built.cost })
+  const more = await h.build({ settingsReference: await loadBankEnrollmentReference(banksDir, MODEL, '7') })
+  assert.deepEqual([h.buyer.asked.length, ...sourceOf(more)], [0, 'test-source', false], 'its next questions come from the same source')
+  await built.finalize()
+  assert.equal(sourceOf(await h.build({ epoch: '8' }))[0], ON_VENICE, 'the next set starts on the seller again')
 })
 
-test('a bank takes no more questions, and a build does not go on, once its attested seller uses another trusted upstream', async (context) => {
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-moved-'))
-  context.after(() => rm(directory, { recursive: true, force: true }))
-  const value = config({ upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } } })
-  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
-  const buyer = await startTeeBuyer(context, attestedVerdict('upstream-test', '1'.repeat(64)), (prompt) => successfulContent('upstream-test', prompt))
-  let contrastsAsked = 0
-  const logs: string[] = []
-  const build = (name: string, more: Partial<Parameters<typeof buildModelReference>[0]> = {}) => buildModelReference({
-    model: MODEL, referencesDir: join(directory, name), config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, log: (line) => logs.push(line),
-    fetchFn: async (url, init) => {
-      if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
-      contrastsAsked += 1
-      const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
-      return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
-    },
-    ...more,
-  })
-  const enrolled = await build('enrolled')
-  await appendModelReferenceToBank({ banksDir: join(directory, 'banks'), model: MODEL, epoch: '7', reference: enrolled.reference, cost: enrolled.cost })
-  const settingsReference = await loadBankEnrollmentReference(join(directory, 'banks'), MODEL, '7')
-  await assert.rejects(build('unfinished', { maxNewRequests: 5 }), /request budget exhausted for this run/)
-
-  buyer.restart(attestedVerdict('upstream-test', '2'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api' } }))
-  logs.length = 0
-  // The first build after the restart is on the new upstream, not on the one attested before.
-  const moved = await build('unfinished')
-  assert.equal(logs.some((line) => /continu\w+ from (the|its) checkpoint/.test(line)), false, 'the answers of the other upstream are not used')
-  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:https://api.venice.ai/api/v1/chat/completions:upstream-test`)
-
-  const [asked, contrasts] = [buyer.asked.length, contrastsAsked]
-  await assert.rejects(build('more', { settingsReference }), /but this question bank was enrolled on https:\/\/api\.venice\.ai\/v1\/chat\/completions as upstream-test; it needs a new bank/)
-  assert.deepEqual([buyer.asked.length, contrastsAsked], [asked, contrasts], 'no model was asked')
-  await assert.rejects(appendModelReferenceToBank({ banksDir: join(directory, 'banks'), model: MODEL, epoch: '7', reference: moved.reference, cost: moved.cost }), /incompatible/)
+test('a question set goes on at referenceEndpoint when its attested seller fails, keeps what was paid for, and counts those answers', async (context) => {
+  let failing = false
+  let answered = 0
+  const h = await contrastBuild(context, { answer: (_prompt, model) => {
+    if (model !== TEE_SERVICE) return undefined
+    answered += 1
+    if (answered === 30) failing = true
+    return failing ? { statusCode: 503 } : undefined
+  } })
+  // The questions under way are each tried again on the seller first.
+  await assert.rejects(h.build({ maxNewRequests: 260 }), /request budget exhausted for this run/)
+  assert.ok(h.endpointAsked.some(({ model }) => model === 'upstream-test'))
+  assert.match(h.logs.join('\n'), /gpt-test is asked at referenceEndpoint from now on/)
+  // In the next run the seller uses another trusted upstream: the set still goes on from what both sources answered.
+  h.buyer.restart(attestedVerdict('upstream-test', '3'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api', services: h.services } }))
+  h.logs.length = 0
+  const built = await h.build()
+  assert.match(h.logs.join('\n'), /continu\w+ from (the|its) checkpoint/)
+  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
+  const questions = [...h.buyer.asked.map(({ body }) => body), ...h.endpointAsked as unknown as Array<{ model: string; messages: Array<{ content: string }> }>]
+    .filter(({ model }) => model === 'upstream-test').map(({ messages }) => JSON.stringify(messages))
+  assert.equal(questions.length > 0, true)
+  const { exchanges, upstream } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; url: string; attestation?: string }>; upstream: { unattested: { answers: number } } }
+  const target = exchanges.filter(({ model }) => model === 'upstream-test')
+  assert.ok(target.some(({ attestation }) => attestation) && target.some(({ attestation }) => !attestation))
+  assert.ok(target.every(({ url, attestation }) => Boolean(attestation) === url.startsWith('http://127.0.0.1:')), 'an answer without a proof is never passed off as one with it')
+  assert.ok(upstream.unattested.answers > 0)
 })
 
-test('a bank takes no more questions once its attested seller sends them to another API endpoint of the same upstream', async (context) => {
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-endpoint-'))
-  context.after(() => rm(directory, { recursive: true, force: true }))
-  const value = config({ upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } } })
-  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
-  // The verifier reports the origin as `baseUrl`, so only `endpoint` tells the two apart.
-  const on = (digit: string, path: string) => attestedVerdict('upstream-test', digit.repeat(64), {
-    provider: { baseUrl: 'https://api.venice.ai', endpoint: { protocol: 'openai-chat-completions', url: `https://api.venice.ai${path}/chat/completions` } },
+for (const [what, change] of [
+  ['uses another trusted upstream', { baseUrl: 'https://api.venice.ai/api' }],
+  ['sends them to another API endpoint of the same upstream', { baseUrl: 'https://api.venice.ai', endpoint: { protocol: 'openai-chat-completions', url: 'https://api.venice.ai/other/v1/chat/completions' } }],
+] as const) {
+  test(`a bank's next questions go to referenceEndpoint, not to the seller, once it ${what}`, async (context) => {
+    const h = await contrastBuild(context)
+    const enrolled = await h.build()
+    await enrolled.finalize()
+    const banksDir = join(h.directory, 'banks')
+    await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: enrolled.reference, cost: enrolled.cost })
+    const settingsReference = await loadBankEnrollmentReference(banksDir, MODEL, '7')
+    h.buyer.restart(attestedVerdict('upstream-test', '2'.repeat(64), { provider: { ...change, services: h.services } }))
+    const asked = h.askedOnSeller(TEE_SERVICE)
+    const more = await h.build({ settingsReference })
+    assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
+    assert.deepEqual(sourceOf(more), [ON_VENICE, true])
+    await more.finalize()
+    await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: more.reference, cost: more.cost })
+    // A new set may start on the upstream the seller uses now, and is a bank of its own.
+    const moved = await h.build({ epoch: '8' })
+    assert.equal(sourceOf(moved)[1], false)
+    assert.notEqual(sourceOf(moved)[0], ON_VENICE)
+    await assert.rejects(appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: moved.reference, cost: moved.cost }), /incompatible/)
   })
-  const buyer = await startTeeBuyer(context, on('1', '/api/paas/v4'), (prompt) => successfulContent('upstream-test', prompt))
-  const build = (name: string, settingsReference?: KbfReferenceV1) => buildModelReference({
-    model: MODEL, referencesDir: join(directory, name), config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, ...(settingsReference ? { settingsReference } : {}),
-    fetchFn: async (url, init) => {
-      if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
-      const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
-      return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
-    },
-  })
-  const enrolled = await build('enrolled')
-  await appendModelReferenceToBank({ banksDir: join(directory, 'banks'), model: MODEL, epoch: '7', reference: enrolled.reference, cost: enrolled.cost })
-  const settings = await loadBankEnrollmentReference(join(directory, 'banks'), MODEL, '7')
-  const asked = buyer.asked.length
-  buyer.restart(on('2', '/api/coding/paas/v4'))
-  await assert.rejects(build('more', settings), /but this question bank was enrolled on https:\/\/api\.venice\.ai\/api\/paas\/v4\/chat\/completions as upstream-test; it needs a new bank/)
-  assert.equal(buyer.asked.length, asked, 'the seller got no question')
-})
+}
 
 test('Antseed reference route failures preserve cached work and never fall back', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-route-resume-'))

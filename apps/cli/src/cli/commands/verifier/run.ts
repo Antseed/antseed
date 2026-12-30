@@ -2737,8 +2737,8 @@ async function collectQuestionSetProblems(input: {
 }
 
 /**
- * Rejects when `model` has an attested reference now and this epoch's question set was not answered by it: `requireTee`
- * was turned on after the set was made, or the seller moved to another upstream. A calibrated set is otherwise used as it is.
+ * Rejects when `model` has an attested reference and this epoch's question set records another source than an attested
+ * upstream or `referenceEndpoint`. A calibrated set is otherwise used as it is.
  */
 async function assertQuestionSetSource(input: {
   config: AntseedConfig
@@ -2751,7 +2751,7 @@ async function assertQuestionSetSource(input: {
   if (!usesAttestedReference(config, model)) return
   const set = await loadEpochQuestionSet({ banksDir, model, epoch, config })
   if (!set) return
-  await assertAttestedBankSource({
+  assertAttestedBankSource({
     model, references: [set.reference, ...set.extensions], config, catalog: await loadConfiguredVerifierModelCatalog(config),
     buyerProxyPort: buyer.proxyPort, buyerDataDir: input.dataDir,
   })

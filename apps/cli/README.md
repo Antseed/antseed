@@ -703,14 +703,20 @@ no further question. The sellers the buyer has discovered are checked, so its
 own routing settings and price limits apply too. Set `peerId` next to `requireTee` to
 use only that seller; `pricing` is its limit too.
 
-With `requireTee`, question sets, token counts and replies of that model are taken only
-from answers covered by a passing seller-node attestation whose config sends the model,
+When no seller qualifies, or the one in use fails and no other can take over, question sets are
+built and calibrated at `referenceEndpoint` instead, so that is still needed. One question set can hold answers of both.
+The log names each switch, and the question set and its raw exchanges record how many answers `referenceEndpoint` gave
+(`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint` stays there; the
+next epoch's set starts on a seller again. Only the questions switch: for a set started on a seller, token counts and the cap,
+echo and randomness checks are never asked at `referenceEndpoint`, and decide nothing while no seller answers.
+
+With `requireTee`, an answer of a seller counts only when it is covered by a passing seller-node attestation whose config sends the model,
 under its exact id (no `-latest`, date or other path; Venice's own ids for GPT-6.1 and GPT-6.2 are known) and without a fallback, to a trusted upstream: the API of the model's own maker,
 Venice, or an upstream that runs the model in a TEE itself (Phala, RedPill), while the seller's
 attestation carries that upstream's own TEE quote, made for the same check, too (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
 system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
 Its `baseUrl` and `pathRewrite` must lead to a known chat API path without a query, which the attestation then names.
-Otherwise the reference is refused, also when the buyer runs with verifier settings
+Otherwise the seller is refused, also when the buyer runs with verifier settings
 that accept more than the published rules (`ANTSEED_VERIFIER_NODE_BUILDS`,
 `ANTSEED_VERIFIER_CS_JWKS_URL`, or `ANTSEED_VERIFIER_REQUIRED_CAPS` without a default
 capability). Every raw attestation is kept in `verifier/tee-attestations/` in the data
@@ -720,9 +726,9 @@ audit's records name the attestation of each reference answer.
 The contrast models of such a model are asked on attested sellers too: any seller that qualifies for
 the contrast model by the same rule, for at most $3 per 1M input and $15 per 1M output tokens. This needs no
 setting. A contrast model for which none qualifies, or whose seller fails during the build, is asked at
-`referenceEndpoint`, so that is still needed. The build's log names the source of each, and the question set records the contrast models
+`referenceEndpoint`. The build's log names the source of each, and the question set records the contrast models
 that stayed on an attested upstream (`generator.params.attestedContrasts`). A contrast model never decides which
-answer is right; the audited model itself is never asked at `referenceEndpoint`.
+answer is right.
 
 An attestation proves which API the seller asks, not that one deployment answers there. So when
 the reference's answers name no provider, the tokenizer pre-check and the cap, echo and randomness
@@ -730,10 +736,10 @@ checks of that model decide nothing. The question sets are not affected.
 
 The audit checks this before it asks a seller, again at least every minute, and for the attestation that covers each answer.
 A seller that stops qualifying in between may still be paid for a few questions, but their answers do not count. A question bank belongs to the one attested API
-endpoint and model id that answered its enrollment: when the seller moves to another one (also
-a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`), the bank takes no more questions, calibrations or audits, and a new bank is needed.
-Turning on `requireTee` during an epoch needs one too. `verifier run` checks both right before a
-model's audits, also with `--no-enroll` and `--ignore-pre-run-checks`, and skips the model with the reason.
+endpoint and model id that answered its enrollment: a seller on another one (also
+a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`) is not asked for it, and `referenceEndpoint` answers its
+further questions and calibrations when no seller on its own endpoint is left. A bank enrolled on a seller without `requireTee` needs a new bank
+once it is turned on. `verifier run` checks this right before a model's audits, also with `--no-enroll` and `--ignore-pre-run-checks`, and skips the model with the reason.
 
 `verifier.models.<model>` is optional and only accepts audited models. It can set
 `upstream`, `referenceProvider`, `contrastModels`, `excludedDomains`,

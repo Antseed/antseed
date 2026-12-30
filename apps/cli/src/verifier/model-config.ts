@@ -227,6 +227,14 @@ export function withAntseedUpstreamRoute(
   }
 }
 
+/** `config` with the model's correct answers asked at `referenceEndpoint` instead of an attested seller. */
+export function withoutAttestedReference(config: VerifierCLIConfig, service: string): VerifierCLIConfig {
+  const key = Object.keys(config.models ?? {}).find((name) => findVerifierModel(config, name)?.[0] === findVerifierModel(config, service)?.[0])
+  if (!key || !usesAttestedReference(config, service)) return config
+  const { upstream: _upstream, referenceRoute: _referenceRoute, ...model } = config.models![key]!
+  return { ...config, models: { ...config.models, [key]: model } }
+}
+
 /** Whether the model's reference is an attested TEE seller (`tee-reference.ts`). */
 export function usesAttestedReference(config: VerifierCLIConfig | undefined, service: string): boolean {
   const model = findVerifierModel(config, service)?.[1]
