@@ -11,6 +11,7 @@ import { auditorRotationForModel } from './audit-assignment.js'
 import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
 import type { AuditCheckId } from './audit-checks.js'
+import { ChainUnreadableError } from './errors.js'
 import { isFreshConfirmation } from './same-check.js'
 import type { TestTimingConfig } from './test-timing.js'
 
@@ -209,14 +210,14 @@ export function waitingReportBlocks(reports: ReadonlyMap<string, EpochReport>): 
   return [...blocks]
 }
 
-/** Unix seconds of each block; a block the node cannot return is an error, so no two auditors work out different turns. */
+/** Unix seconds of each block; a block the node cannot return is an RPC error, so no two auditors work out different turns. */
 export async function loadBlockTimestamps(
   reader: { getBlock(block: number): Promise<{ timestamp: number } | null> },
   blocks: readonly number[],
 ): Promise<Map<number, number>> {
   const timestamps = await mapConcurrently(blocks, SETTLED_READ_CONCURRENCY, async (block) => {
     const header = await reader.getBlock(block)
-    if (!header) throw new Error(`block ${block} of an earlier report is unavailable`)
+    if (!header) throw new ChainUnreadableError(`block ${block} of an earlier report is unavailable`)
     return [block, header.timestamp] as const
   })
   return new Map(timestamps)
@@ -246,6 +247,8 @@ export interface PendingConfirmation {
   confirmer: string | null
   /** True when `auditor` is to audit this seller now. */
   mine: boolean
+  /** Unix seconds when the confirmer's turn passes to another auditor; null when it does not. */
+  turnEndsAt: number | null
 }
 
 /**
@@ -295,12 +298,13 @@ export function pendingConfirmations(input: {
       })
       rotations.set(model, rotation)
     }
-    const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
+    const turn = disputed || twoOpinions ? null : confirmerOnTurn(
       rotation.filter((auditor) => !reported.has(auditor) && !input.revoked?.has(auditor)),
       input.blockTimestamps?.get(waitingSinceBlock(report)),
       input.now,
       input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,
     )
+    const confirmer = turn?.confirmer ?? null
     pending.push({
       model,
       modelHash: report.modelHash,
@@ -312,6 +316,7 @@ export function pendingConfirmations(input: {
       disputed,
       confirmer,
       mine: confirmer === me,
+      turnEndsAt: turn?.endsAt ?? null,
     })
   }
   return pending.sort((left, right) => (
@@ -321,11 +326,20 @@ export function pendingConfirmations(input: {
   ))
 }
 
-/** Whose turn it is, counted from the first report in chain time; the turns start over after the last candidate. */
-function confirmerOnTurn(candidates: readonly string[], reportedAt: number | undefined, now: number, windowSeconds: number): string | null {
+/**
+ * Whose turn it is and when it ends (never with one candidate), counted from the first report in chain time; the turns
+ * start over after the last candidate.
+ */
+function confirmerOnTurn(
+  candidates: readonly string[], reportedAt: number | undefined, now: number, windowSeconds: number,
+): { confirmer: string; endsAt: number | null } | null {
   if (candidates.length === 0) return null
   const elapsed = reportedAt === undefined ? 0 : Math.max(0, now - reportedAt)
-  return candidates[Math.floor(elapsed / windowSeconds) % candidates.length]!
+  const turn = Math.floor(elapsed / windowSeconds)
+  return {
+    confirmer: candidates[turn % candidates.length]!,
+    endsAt: reportedAt === undefined || candidates.length === 1 ? null : reportedAt + (turn + 1) * windowSeconds,
+  }
 }
 
 /** The on-chain reads `dropSettledConfirmations` needs. */
@@ -420,6 +434,26 @@ export function localResultAnswersConfirmation(
   return target.ownReportedAt === null || local.completedAt > target.ownReportedAt
 }
 
+/** The service name a waiting report is for, among the model's configured ones; undefined when this CLI cannot confirm it. */
+function supportedService(
+  entry: Pick<PendingConfirmation, 'model' | 'serviceHash'>, servicesFor: (model: string) => readonly string[],
+): string | undefined {
+  return servicesFor(entry.model).find((name) => normalized(serviceHash(name)) === normalized(entry.serviceHash))
+}
+
+/**
+ * When the first turn of the confirmations this auditor can run ends, in chain time; null when none waits. Every supported
+ * service counts, also one `confirmationTargetsByModel` leaves to a later run: its turn ends all the same.
+ */
+export function firstConfirmationEnd(
+  pending: ReadonlyArray<Pick<PendingConfirmation, 'mine' | 'model' | 'serviceHash' | 'turnEndsAt'>>,
+  servicesFor: (model: string) => readonly string[],
+  epochEndsAt: number,
+): number | null {
+  const mine = pending.filter((entry) => entry.mine && supportedService(entry, servicesFor) !== undefined)
+  return mine.length === 0 ? null : Math.min(epochEndsAt, ...mine.map((entry) => entry.turnEndsAt ?? Infinity))
+}
+
 /**
  * The confirmations a model's run must cover, by seller agent id: the service each waiting report
  * is for, among the model's configured service names. Only confirmations that are `mine`; a report
@@ -432,7 +466,7 @@ export function confirmationTargetsByModel(
   const byModel = new Map<string, Map<string, ConfirmationTarget>>()
   for (const entry of pending) {
     if (!entry.mine) continue
-    const service = servicesFor(entry.model).find((name) => normalized(serviceHash(name)) === normalized(entry.serviceHash))
+    const service = supportedService(entry, servicesFor)
     if (!service) continue
     let agents = byModel.get(entry.model)
     if (!agents) {
