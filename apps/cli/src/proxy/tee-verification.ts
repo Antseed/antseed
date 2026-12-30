@@ -27,20 +27,13 @@ function settledEntry(entry: Entry | undefined): Entry | undefined {
   return entry?.outcome?.transient ? entry.rejection : entry
 }
 
-/**
- * Buyer-set response header: the nonce of the attestation round that covered the request, for a local
- * caller that pinned the seller and asked for TEE itself (`x-antseed-require-tee`). `GET /_antseed/verification?peerId=…&attestation=<nonce>`
- * returns that round. A seller's own header of this name is dropped (`withoutRouterHeaders`).
- */
-export const TEE_ATTESTATION_HEADER = 'x-antseed-tee-attestation'
-
 export interface TeeSnapshotOptions {
   /**
    * Return evidence only for this peer, including its bounded `sellerConfig` and raw `attestation` when verified. Only a
    * local audit reads one seller, so the read also makes the buyer hold that seller's raw rounds (`AUDITED_FOR_MS`).
    */
   peerId?: string
-  /** With `peerId`: the verdict of the round with this nonce, under whichever buyer identity it ran, or none. */
+  /** With `peerId`: the held round with this nonce, whatever the seller's latest verdict is, or none. */
   attestation?: string
   /** Return all TEE peers while attaching `sellerConfig` only for this peer (used by `/_antseed/verification/check`). */
   includeSellerConfigForPeerId?: string
@@ -48,6 +41,10 @@ export interface TeeSnapshotOptions {
 
 function normalizePeerId(id: string): string {
   return id.replace(/^0x/i, '').toLowerCase()
+}
+
+function roundKey(peerId: string, nonce: string): string {
+  return `${normalizePeerId(peerId)}:${nonce}`
 }
 
 /** How long after a read of one seller its new raw rounds are still held; no other seller's ever are. */
@@ -68,8 +65,8 @@ export class TeeVerification {
   private readonly records = new Map<string, SellerRecord>()
   /** Sellers a local audit reads, by normalized peer id: when it last did. */
   private readonly auditedAt = new Map<string, number>()
-  /** Raw evidence of the audited sellers' rounds, by nonce, oldest first. */
-  private readonly rounds = new Map<string, { peerId: string; evidence: Record<string, string> }>()
+  /** The audited sellers' rounds as they were judged, by seller and nonce (`roundKey`), oldest first. A later check does not touch them. */
+  private readonly rounds = new Map<string, TeeEvidence>()
 
   constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
 
@@ -83,22 +80,51 @@ export class TeeVerification {
       { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true })
   }
 
-  /** Holds the raw evidence of an audited seller's round, and gives the outcome without it for the verdict cache. */
-  private takeRound(peerId: string, outcome: Omit<VerifyOutcome, 'ok'>): Omit<VerifyOutcome, 'ok'> {
+  /** A local audit uses this seller: its new raw rounds are held for a while (`AUDITED_FOR_MS`). */
+  noteAudit(peerId: string): void {
+    this.auditedAt.set(normalizePeerId(peerId), this.now())
+  }
+
+  /** The held round of the seller with this nonce. */
+  round(peerId: string, nonce: string): TeeEvidence | undefined {
+    return this.rounds.get(roundKey(peerId, nonce))
+  }
+
+  /** Holds an audited seller's round, and gives the outcome without its raw evidence for the verdict cache. */
+  private takeRound(peer: Peer, fingerprint: string, checkedAt: number, judged: Omit<VerifyOutcome, 'ok'>): Omit<VerifyOutcome, 'ok'> {
     this.dropRounds()
-    if (!outcome.attestation) return outcome
-    const { evidence, ...attestation } = outcome.attestation
-    if (evidence && this.auditedAt.has(normalizePeerId(peerId))) {
-      this.rounds.set(attestation.nonce, { peerId: normalizePeerId(peerId), evidence })
-      if (this.rounds.size > MAX_HELD_ROUNDS) this.rounds.delete(this.rounds.keys().next().value!)
+    if (!judged.attestation) return judged
+    const { evidence, ...attestation } = judged.attestation
+    const outcome = { ...judged, attestation }
+    if (evidence && this.auditedAt.has(normalizePeerId(peer.peerId))) {
+      this.rounds.set(roundKey(peer.peerId, attestation.nonce), {
+        ...this.evidenceOf(peer, fingerprint, { outcome, checkedAt, seq: 0 }),
+        ...(outcome.sellerConfig ? { sellerConfig: outcome.sellerConfig } : {}),
+        attestation: { ...attestation, evidence },
+      })
+      const oldest = this.rounds.keys().next()
+      if (this.rounds.size > MAX_HELD_ROUNDS && !oldest.done) this.rounds.delete(oldest.value)
     }
-    return { ...outcome, attestation }
+    return outcome
+  }
+
+  /** What is told of an entry in every read: neither the seller's config nor a raw round. */
+  private evidenceOf(peer: Peer, fingerprint: string, entry: Entry): TeeEvidence {
+    const { outcome } = entry
+    return {
+      peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version,
+      fingerprint, checkedAt: entry.checkedAt, expiresAt: outcome ? this.cacheExpiry(entry, TEE_BADGE_MAX_AGE_MS) : 0,
+      sellerNodeVerified: outcome?.sellerNodeVerified === true,
+      claims: outcome?.claims ?? [], reason: outcome?.reason,
+      checking: !outcome,
+      unavailable: outcome?.transient === true,
+    }
   }
 
   /** Lets go of the rounds of sellers that no audit has read for a while. */
   private dropRounds(): void {
     for (const [peerId, at] of this.auditedAt) if (at + AUDITED_FOR_MS <= this.now()) this.auditedAt.delete(peerId)
-    for (const [nonce, { peerId }] of this.rounds) if (!this.auditedAt.has(peerId)) this.rounds.delete(nonce)
+    for (const [key, { peerId }] of this.rounds) if (!this.auditedAt.has(normalizePeerId(peerId))) this.rounds.delete(key)
   }
 
   private cacheExpiry(entry: Entry, maxAgeMs: number): number {
@@ -172,7 +198,7 @@ export class TeeVerification {
     const nothingShown = requireSellerNode && !rejection && !this.records.get(peer.peerId)?.verdict
     // Nor one from before an audit read the seller: its raw round was not held.
     const nonce = entry?.outcome?.attestation?.nonce
-    const roundMissing = requireSellerNode && nonce !== undefined && this.auditedAt.has(normalizePeerId(peer.peerId)) && !this.rounds.has(nonce)
+    const roundMissing = requireSellerNode && nonce !== undefined && this.auditedAt.has(normalizePeerId(peer.peerId)) && !this.round(peer.peerId, nonce)
     const reusable = (!overtaken || rejection?.rechecked === true) && !nothingShown && !roundMissing
     if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
@@ -193,7 +219,7 @@ export class TeeVerification {
         this.activeChecks += 1
         try {
           const { ok: _allowed, ...ran } = await Promise.resolve().then(run)
-          const outcome = this.takeRound(peer.peerId, ran)
+          const outcome = this.takeRound(peer, fingerprint, checkedAt, ran)
           if (outcome.transient) return { checkedAt, seq, outcome, failures: entry?.failures, rejection }
           const rechecked = rejection !== undefined && overtaken
           if (chosen !== TEE_VERIFIER_ID || outcome.verified === true) return { checkedAt, seq, outcome, rechecked }
@@ -279,8 +305,12 @@ export class TeeVerification {
     const evidence: TeeEvidence[] = []
     this.observePeers(peers)
     const filterPeerId = options?.peerId ? normalizePeerId(options.peerId) : undefined
-    if (filterPeerId !== undefined && peers.some((peer) => normalizePeerId(peer.peerId) === filterPeerId)) this.auditedAt.set(filterPeerId, this.now())
+    if (filterPeerId !== undefined && peers.some((peer) => normalizePeerId(peer.peerId) === filterPeerId)) this.noteAudit(filterPeerId)
     this.dropRounds()
+    if (options?.attestation !== undefined) {
+      const round = filterPeerId === undefined ? undefined : this.round(filterPeerId, options.attestation)
+      return { sessionId: this.sessionId, verificationEnabled: Boolean(this.policy), evidence: round ? [round] : [] }
+    }
     const sellerConfigPeerId = filterPeerId
       ?? (options?.includeSellerConfigForPeerId ? normalizePeerId(options.includeSellerConfigForPeerId) : undefined)
     for (const peer of peers) {
@@ -296,26 +326,17 @@ export class TeeVerification {
         ? { checkedAt: Number(query.meta?.checkedAt), seq: 0 }
         : own?.outcome?.transient ? own : undefined
       const retrying = verdict?.outcome?.sellerNodeVerified !== true && verdict === settledEntry(own)
-      const latest = options?.attestation !== undefined
-        ? this.queries.getQueryCache().findAll({ queryKey: [peer.peerId, TEE_VERIFIER_ID, fingerprint] })
-          .map((entry) => entry.state.data as Entry | undefined)
-          .find((entry) => entry?.outcome?.attestation?.nonce === options.attestation)
-        : verdict && !(waiting && retrying) ? verdict : waiting
+      const latest = verdict && !(waiting && retrying) ? verdict : waiting
       if (!latest) continue
-      const checking = !latest.outcome
       const { outcome } = latest
-      const raw = filterPeerId !== undefined && outcome?.attestation ? this.rounds.get(outcome.attestation.nonce) : undefined
+      const nonce = filterPeerId === undefined ? undefined : outcome?.attestation?.nonce
+      const attestation = nonce === undefined ? undefined : this.round(peer.peerId, nonce)?.attestation
       evidence.push({
-        peerId: peer.peerId, verifierId: TEE_VERIFIER_ID, verifierVersion: outcome?.version,
-        fingerprint, checkedAt: latest.checkedAt, expiresAt: checking ? 0 : this.cacheExpiry(latest, TEE_BADGE_MAX_AGE_MS),
-        sellerNodeVerified: outcome?.sellerNodeVerified === true,
-        claims: outcome?.claims ?? [], reason: outcome?.reason,
+        ...this.evidenceOf(peer, fingerprint, latest),
         ...(normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true && outcome.sellerConfig
           ? { sellerConfig: outcome.sellerConfig }
           : {}),
-        ...(raw ? { attestation: { ...outcome!.attestation!, evidence: raw.evidence } } : {}),
-        checking,
-        unavailable: outcome?.transient === true,
+        ...(attestation ? { attestation } : {}),
       })
     }
     return {

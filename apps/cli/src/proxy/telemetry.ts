@@ -1,6 +1,5 @@
-import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { ANTSEED_TEE_ATTESTATION_HEADER, computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
-import { TEE_ATTESTATION_HEADER } from './tee-verification.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER } from '@antseed/node/free-tier-program'
@@ -173,7 +172,7 @@ export const ROUTER_SERVICE_HEADER = 'x-antseed-router-service'
 export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 
 /** Headers only the buyer sets: which router ranked a request, why routing picked its seller, and which attestation covered it. */
-const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER, TEE_ATTESTATION_HEADER])
+const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER, ANTSEED_TEE_ATTESTATION_HEADER])
 
 /**
  * The seller's headers a buyer passes on to its client: Antseed's own and the

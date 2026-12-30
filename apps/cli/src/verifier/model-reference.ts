@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { ANTSEED_REQUIRE_TEE_HEADER } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, ANTSEED_TEE_REFERENCE_HEADER } from '@antseed/node'
 import { responseBodyInputUsage } from '@antseed/node/payments'
 import {
   KBF_DEFAULT_SELF_TEST_RUNS,
@@ -52,8 +52,16 @@ import {
   REFERENCE_POWER_CONFIDENCE,
   resolveReferenceSizingPolicy,
 } from './reference-sizing.js'
-import { TEE_ATTESTATION_HEADER } from '../proxy/tee-verification.js'
-import { TeeReferenceError, assertAttestedAnswer, attestReference, type TeeReferenceRoute } from './tee-reference.js'
+import {
+  TeeReferenceError,
+  assertAttestedAnswer,
+  attestReference,
+  currentAttestedUpstream,
+  isAttestedUpstream,
+  type AttestedUpstream,
+  type TeeReferenceRequirement,
+  type TeeReferenceRoute,
+} from './tee-reference.js'
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
 import { auditedVerifierModels, isOpenRouterUrl, resolveVerifierModelConfig, type ResolvedVerifierModelConfig } from './model-config.js'
@@ -277,8 +285,11 @@ interface ReferenceRequestRoute {
   model: string
   apiKey?: string
   peerId?: string
-  /** The peer is asked only as an attested TEE seller of `upstreamModel` on a trusted upstream (`tee-reference.ts`). */
-  tee?: { upstreamModel: string; dataDir: string }
+  /**
+   * The peer is asked only as an attested TEE seller of `upstreamModel` on a trusted upstream (`tee-reference.ts`).
+   * Every question of a bank has its `upstream`: the attested one the bank is enrolled on.
+   */
+  tee?: TeeReferenceRequirement & { dataDir: string }
   pricing?: VerifierModelPricingConfig
   requestOverrides: Record<string, unknown>
   requestOmissions: Array<'temperature' | 'top_p'>
@@ -310,8 +321,8 @@ export interface ReferenceUpstreamProvenanceV1 {
   request: { overrides: Record<string, unknown>; omissions: string[]; assistantPrefill?: string; minMaxTokens?: number }
   providerPin: string[] | null
   peerId?: string
-  /** Every answer is covered by a TEE attestation that names a trusted upstream; the exchanges name the rounds. */
-  attested?: true
+  /** Every answer is covered by a TEE attestation of this one trusted upstream; the exchanges name the rounds. */
+  attested?: AttestedUpstream
 }
 
 /** One raw request/response pair sent to a reference upstream, without credentials. */
@@ -439,6 +450,14 @@ export async function buildModelReference(input: {
   if (!settings) {
     const targetKey = normalized(modelConfig.upstreamModel)
     routesByModel.set(targetKey, await withListedProviders(routesByModel.get(targetKey)!, input.fetchFn ?? fetch, input.log))
+  }
+  const attestedTarget = routesByModel.get(normalized(modelConfig.upstreamModel))!
+  if (attestedTarget.tee) {
+    routesByModel.set(normalized(modelConfig.upstreamModel), await withAttestedUpstream(attestedTarget, settings, {
+      fetchFn: input.fetchFn ?? fetch,
+      retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
+      retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+    }))
   }
   // The request timeout is part of the measurement (it decides which slow answers count), so a
   // bank keeps the one it was enrolled with.
@@ -930,7 +949,7 @@ function bankReferenceRoute(input: {
 }): { route: ReferenceRequestRoute; recordedPin: { order?: string[] } | null | undefined } {
   const { endpoint, modelConfig, settings } = input
   const recordedPin = (settings.generator.params.referenceProvider as { pinned?: { order?: string[] } | null } | undefined)?.pinned
-  const route = withRecordedSettings(resolveReferenceRequestRoute({
+  const configured = resolveReferenceRequestRoute({
     endpoint,
     model: modelConfig.upstreamModel,
     apiKey: (endpoint.apiKeyEnv ? process.env[endpoint.apiKeyEnv] : undefined) ?? endpoint.apiKey,
@@ -947,8 +966,50 @@ function bankReferenceRoute(input: {
     } : undefined,
     buyerProxyPort: input.buyerProxyPort,
     buyerDataDir: input.buyerDataDir,
-  }), settings)
-  return { route, recordedPin }
+  })
+  return { route: withRecordedSettings(pinnedToAttested(configured, recordedAttestedUpstream(settings)), settings), recordedPin }
+}
+
+/** The attested upstream that answered a bank's enrollment, or none when the bank records none. */
+function recordedAttestedUpstream(settings: KbfReferenceV1): AttestedUpstream | undefined {
+  const attested = (settings.provenance?.upstream as Partial<ReferenceUpstreamProvenanceV1> | undefined)?.attested
+  return isAttestedUpstream(attested) ? { origin: attested.origin, model: attested.model } : undefined
+}
+
+function pinnedToAttested(route: ReferenceRequestRoute, upstream: AttestedUpstream | undefined): ReferenceRequestRoute {
+  return route.tee && upstream ? { ...route, tee: { ...route.tee, upstream } } : route
+}
+
+/**
+ * The attested route of a build, pinned to the one upstream every answer of its bank comes from: the bank's own for
+ * more questions of it, else the one the seller is attested to use now. Rejects before any model is asked.
+ */
+async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfReferenceV1 | undefined, options: {
+  fetchFn: typeof fetch
+  retryCount: number
+  retryBaseDelayMs: number
+}): Promise<ReferenceRequestRoute> {
+  const pinned = pinnedToAttested(route, settings && recordedAttestedUpstream(settings))
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return pinnedToAttested(pinned, await currentAttestedUpstream(teeRouteOf(pinned)!, options.fetchFn))
+    } catch (error) {
+      if (!isRetryableReferenceError(error) || attempt > options.retryCount) throw error
+      await sleep(retryDelayMs(error, options.retryBaseDelayMs, attempt))
+    }
+  }
+}
+
+function teeRouteOf(route: ReferenceRequestRoute): TeeReferenceRoute | null {
+  return route.tee ? { ...route.tee, baseUrl: route.baseUrl.replace(/\/+$/, ''), peerId: route.peerId!, service: route.model } : null
+}
+
+/** A bank's reference is asked only where the bank was enrolled: its answers are the reference's own only there. */
+function assertEnrolledRoute(asker: string, settings: KbfReferenceV1, endpoint: VerifierReferenceEndpointConfig, route: ReferenceRequestRoute): void {
+  const enrolledOn = settings.provenance?.sourceId
+  if ((settings.provenance || route.tee) && enrolledOn !== referenceSourceId(endpoint, route)) {
+    throw new Error(`${asker} would ask ${referenceSourceId(endpoint, route)}, but this bank was enrolled on ${String(enrolledOn)}`)
+  }
 }
 
 /** One reference request of the tokenizer pre-check: the input tokens the reference model counted for `content`. */
@@ -1071,10 +1132,7 @@ function referenceAskEnvironment(input: {
   const { route } = bankReferenceRoute({
     endpoint, modelConfig, settings: input.settings, config: input.config, catalog, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
   })
-  // As for calibration: the answers are the bank's reference's only when asked where the bank was enrolled.
-  if (input.settings.provenance && input.settings.provenance.sourceId !== referenceSourceId(endpoint, route)) {
-    throw new Error(`${asker} would ask ${referenceSourceId(endpoint, route)}, but this bank was enrolled on ${input.settings.provenance.sourceId}`)
-  }
+  assertEnrolledRoute(asker, input.settings, endpoint, route)
   return {
     endpoint,
     route,
@@ -1280,11 +1338,7 @@ export async function calibrateReferenceSets(input: {
   const { route, recordedPin } = bankReferenceRoute({
     endpoint, modelConfig, settings, config: input.config, catalog, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
   })
-  if (settings.provenance && settings.provenance.sourceId !== referenceSourceId(endpoint, route)) {
-    throw new Error(
-      `calibration would ask ${referenceSourceId(endpoint, route)}, but this bank was enrolled on ${settings.provenance.sourceId}`,
-    )
-  }
+  assertEnrolledRoute('calibration', settings, endpoint, route)
   if (recordedPin !== undefined && canonicalHashBytes32(recordedPin)
     !== canonicalHashBytes32(route.providerRouting ? { order: route.providerRouting.order, allowFallbacks: false } : null)) {
     throw new Error(`calibration would ask another provider than the one this bank's ${input.model} enrollment pinned`)
@@ -2720,11 +2774,16 @@ async function postChatCompletion(
   const url = anthropic ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`
   const routedBody = applyReferenceRouteToBody(route, body)
   const requestBody = JSON.stringify(anthropic ? toAnthropicMessagesBody(routedBody) : routedBody)
-  const tee: TeeReferenceRoute | null = route.tee ? { ...route.tee, baseUrl, peerId: route.peerId!, service: route.model } : null
-  if (tee) await attestReference(tee, fetchFn)
+  const tee = teeRouteOf(route)
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
+  const limit = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
+  // The attestation checks count toward the request's time, and end with it.
+  const inTime = <T>(check: Promise<T>): Promise<T> => check.catch((error: unknown) => {
+    throw controller.signal.aborted ? new ReferenceTimeoutError(timeoutMs) : error
+  })
   try {
+    if (tee) await inTime(attestReference(tee, fetchFn, limit))
     let response: Response
     try {
       response = await fetchFn(url, {
@@ -2737,10 +2796,13 @@ async function postChatCompletion(
               : { authorization: `Bearer ${route.apiKey}` }
             : anthropic ? { 'anthropic-version': ANTHROPIC_VERSION } : {}),
           ...(route.peerId ? { 'x-antseed-pin-peer': route.peerId } : {}),
-          ...(tee ? { [ANTSEED_REQUIRE_TEE_HEADER]: '1' } : {}),
+          ...(tee ? {
+            [ANTSEED_REQUIRE_TEE_HEADER]: '1',
+            [ANTSEED_TEE_REFERENCE_HEADER]: JSON.stringify({ upstreamModel: tee.upstreamModel, upstream: tee.upstream } satisfies TeeReferenceRequirement),
+          } : {}),
         },
         body: requestBody,
-        signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+        signal: limit,
       })
     } catch (error) {
       if (controller.signal.aborted) throw new ReferenceTimeoutError(timeoutMs)
@@ -2758,6 +2820,9 @@ async function postChatCompletion(
       if (controller.signal.aborted) throw new ReferenceTimeoutError(timeoutMs)
       throw error
     }
+    // Also when the proxy refused to send the question on this round: the reason and the evidence are the round's.
+    const nonce = response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)
+    const attestation = tee && (response.ok || nonce) ? await inTime(assertAttestedAnswer(tee, nonce, fetchFn, limit)) : undefined
     if (!response.ok) {
       const detail = responseBody.slice(0, 200)
       throw new ReferenceEndpointError(
@@ -2768,7 +2833,6 @@ async function postChatCompletion(
           : detail,
       )
     }
-    const attestation = tee ? await assertAttestedAnswer(tee, response.headers.get(TEE_ATTESTATION_HEADER), fetchFn) : undefined
     const exchange: ReferenceRawExchange = {
       url,
       protocol: anthropic ? 'anthropic-messages' : 'openai-chat-completions',
@@ -3464,7 +3528,11 @@ function referenceReasoningStrategy(route: ReferenceRequestRoute): ReferenceEndp
 
 /** Builds from different upstreams get different source ids, so their probes never share a bank. */
 function referenceSourceId(endpoint: VerifierReferenceEndpointConfig, route: ReferenceRequestRoute): string {
-  if (route.type === 'antseed') return `${endpoint.sourceId}:antseed${route.tee ? '-tee' : ''}:${route.peerId}:${route.model}`
+  if (route.tee) {
+    const { origin, model } = route.tee.upstream ?? { origin: 'unknown', model: 'unknown' }
+    return `${endpoint.sourceId}:antseed-tee:${route.peerId}:${route.model}:${origin}:${model}`
+  }
+  if (route.type === 'antseed') return `${endpoint.sourceId}:antseed:${route.peerId}:${route.model}`
   if (route.upstream) return `upstream:${route.upstream.name}:${route.upstream.type}:${route.model}`
   return endpoint.sourceId
 }
@@ -3490,7 +3558,7 @@ function referenceUpstreamProvenance(
     },
     providerPin: route.providerRouting ? [...route.providerRouting.order] : null,
     ...(route.peerId ? { peerId: route.peerId } : {}),
-    ...(route.tee ? { attested: true as const } : {}),
+    ...(route.tee?.upstream ? { attested: route.tee.upstream } : {}),
   }
 }
 

@@ -5,13 +5,12 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, ANTSEED_TEE_REFERENCE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
-import { TEE_ATTESTATION_HEADER } from './tee-verification.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import {
   EXCLUDE_VIDEO_MODELS_HEADER,
@@ -528,18 +527,67 @@ test('only a direct TEE-only answer of a pinned seller names its attestation, an
   const send = (h.proxy as any)._node.sendRequest
   ;(h.proxy as any)._node.sendRequest = async (...args: unknown[]) => {
     const response = await send(...args)
-    return { ...response, headers: { ...response.headers, [TEE_ATTESTATION_HEADER]: '2'.repeat(64) } }
+    return { ...response, headers: { ...response.headers, [ANTSEED_TEE_ATTESTATION_HEADER]: '2'.repeat(64) } }
   }
   const named = async (headers: Record<string, string>): Promise<string | null> => {
     const response = await chat(h, headers)
     assert.equal(response.status, 200)
-    return response.headers.get(TEE_ATTESTATION_HEADER)
+    return response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)
   }
   const pin = { 'x-antseed-pin-peer': tee.peerId }
   assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...pin }), nonce)
   assert.equal(await named({ [ANTSEED_REQUIRE_TEE_HEADER]: '1' }), null)
   assert.equal(await named(pin), null)
   assert.equal(await named({ ...withPolicy({ requireTee: true }), ...pin }), null, 'a gateway client is not told')
+})
+
+test('an audit\'s reference question is sent only on a connection whose own attestation qualifies the seller', async (t) => {
+  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
+  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  let upstream = 'https://api.openai.com'
+  let runs = 0
+  ;(h.proxy as any)._runVerifier = async () => ({
+    ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier', channelBinding: h.binding.current,
+    claims: ['seller-node-tee-genuine', 'seller-bound'].map((claim) => ({ claim: `antseed-verifier:${claim}`, ok: true })),
+    sellerConfig: { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: { main: { plugin: 'openai', baseUrl: upstream, services: { 'gpt-5': {} } } } } }) },
+    attestation: { nonce: String(++runs).repeat(64), channelBinding: h.binding.current, evidence: { 'seller-node-tee-genuine': 'YQ==' }, localOverrides: [] },
+  })
+  const direct = { [ANTSEED_REQUIRE_TEE_HEADER]: '1', 'x-antseed-pin-peer': tee.peerId }
+  const reference = (upstream?: { origin: string; model: string }) => ({ [ANTSEED_TEE_REFERENCE_HEADER]: JSON.stringify({ upstreamModel: 'openai/gpt-5', upstream }) })
+  const asked = async (headers: Record<string, string>) => {
+    const response = await chat(h, headers)
+    const { error } = await response.json() as { error?: { code: string; message: string } }
+    return { status: response.status, code: error?.code, message: error?.message ?? '', nonce: response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER), sent: h.dispatched.length }
+  }
+
+  assert.equal((await asked(direct)).status, 200)
+  // That pass is from before the audit, so its raw round was not held: the seller is attested again.
+  const first = await asked({ ...direct, ...reference() })
+  assert.deepEqual([first.status, first.nonce, first.sent, runs], [200, '2'.repeat(64), 2, 2])
+  assert.equal(h.dispatched[1]?.channelBinding, h.binding.current)
+  assert.equal(h.dispatched[1]?.headers[ANTSEED_TEE_REFERENCE_HEADER], undefined, 'the seller is not told')
+  assert.equal((await asked({ ...direct, ...reference({ origin: upstream, model: 'gpt-5' }) })).sent, 3)
+
+  const otherBank = await asked({ ...direct, ...reference({ origin: 'https://api.venice.ai', model: 'gpt-5' }) })
+  assert.deepEqual([otherBank.status, otherBank.code, otherBank.nonce, otherBank.sent], [403, 'tee_reference_refused', '2'.repeat(64), 3])
+  assert.match(otherBank.message, /it needs a new bank/)
+
+  h.binding.current = 'd'.repeat(64)
+  upstream = 'https://upstream.example'
+  const moved = await asked({ ...direct, ...reference() })
+  assert.deepEqual([moved.status, moved.code, moved.nonce, moved.sent], [403, 'tee_reference_refused', '3'.repeat(64), 3], 'refused on the new connection\'s round, which is named')
+  assert.match(moved.message, /https:\/\/upstream\.example, which is not a trusted reference upstream/)
+
+  for (const headers of [
+    { ...direct, [ANTSEED_TEE_REFERENCE_HEADER]: 'openai/gpt-5' },
+    { ...direct, [ANTSEED_TEE_REFERENCE_HEADER]: '{"upstreamModel":"openai/gpt-5","upstream":{"origin":7}}' },
+    { [ANTSEED_REQUIRE_TEE_HEADER]: '1', ...reference() },
+    { 'x-antseed-pin-peer': tee.peerId, ...reference() },
+    { ...withPolicy({ requireTee: true }), 'x-antseed-pin-peer': tee.peerId, ...reference() },
+  ] as Array<Record<string, string>>) {
+    const refused = await asked(headers)
+    assert.deepEqual([refused.status, refused.code, refused.sent], [400, 'invalid_tee_reference', 3], JSON.stringify(headers))
+  }
 })
 
 test('x-antseed-require-tee fails closed 502 on pinned TEE failure while requests without it keep existing behavior', async (t) => {

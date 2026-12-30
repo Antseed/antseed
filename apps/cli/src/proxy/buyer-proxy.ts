@@ -21,6 +21,8 @@ import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
+  ANTSEED_TEE_ATTESTATION_HEADER,
+  ANTSEED_TEE_REFERENCE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
   adaptPeerFaultErrorResponse,
@@ -198,7 +200,8 @@ import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierP
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
-import { TEE_ATTESTATION_HEADER, TeeVerification } from './tee-verification.js'
+import { TeeVerification } from './tee-verification.js'
+import { judgeTeeReference, parseTeeReferenceRequirement, type TeeReferenceRequirement } from '../verifier/tee-reference.js'
 import { TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
@@ -900,6 +903,8 @@ type BuyerDispatchContext = {
   requestPolicy: RoutingPolicy | null
   /** True only when `requestPolicy` came from an authenticated gateway header (not direct loopback `x-antseed-require-tee`). */
   gatewayRouted: boolean
+  /** A local audit's reference question: it goes only to its pinned seller, on a connection attested to serve this. */
+  teeReference: TeeReferenceRequirement | null
   signal: AbortSignal
   systemRoutedModel: boolean
   conversationIdentity: ConversationIdentity | null
@@ -4905,6 +4910,8 @@ export class BuyerProxy {
     const fromGateway = requestPolicyResult.kind === 'policy' && requestPolicyResult.fromGateway
     const excludeVideoModels = fromGateway && headers[EXCLUDE_VIDEO_MODELS_HEADER] === '1'
     delete headers[EXCLUDE_VIDEO_MODELS_HEADER]
+    const teeReferenceHeader = headers[ANTSEED_TEE_REFERENCE_HEADER]
+    delete headers[ANTSEED_TEE_REFERENCE_HEADER]
     // `/v1/models` is answered locally from the discovered-peer cache: one
     // entry per model across the whole network, with the peers serving it.
     // Routed to a single pinned seller it would only cover that seller's
@@ -5137,6 +5144,20 @@ export class BuyerProxy {
     if (useModelRouter && systemRoutedAsAlias) {
       serializedReq = withRoutedModel(serializedReq, ROUTED_MODEL_ALIAS)
     }
+    const teeReference = teeReferenceHeader === undefined ? null : parseTeeReferenceRequirement(teeReferenceHeader)
+    // Only a pinned question that a direct local caller sends TEE-only: on any other path nothing would judge the round.
+    if (teeReferenceHeader !== undefined && (!teeReference || useModelRouter || fromGateway || requestPolicy?.requireTee !== true
+      || !getExplicitPeerIdOverride(serializedReq, undefined))) {
+      sendJson(res, 400, {
+        error: {
+          type: 'invalid_request_error',
+          code: 'invalid_tee_reference',
+          message: `${ANTSEED_TEE_REFERENCE_HEADER} must name an upstreamModel, on a direct request with a pinned seller and ${ANTSEED_REQUIRE_TEE_HEADER}.`,
+          param: ANTSEED_TEE_REFERENCE_HEADER,
+        },
+      })
+      return
+    }
     // A request without `routing` uses the saved router settings (options,
     // model allow list) when it pins the router those settings belong to;
     // a request's own `routing` options override the saved ones key by key.
@@ -5149,7 +5170,7 @@ export class BuyerProxy {
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
     const context: BuyerDispatchContext = {
-      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
+      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, teeReference, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
       preferredConversationPeerId,
@@ -5513,7 +5534,7 @@ export class BuyerProxy {
 
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
-    const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
+    const { requiredParameters, requestPolicy, gatewayRouted, teeReference, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey } = context
     const {
       body: servicePinBody,
@@ -6163,6 +6184,7 @@ export class BuyerProxy {
       const outcome = await this._verifyPeer(selectedPeer, signal, {
         requireVerified: pinnedPolicy?.requireVerified === true,
         requireTee: pinnedPolicy?.requireTee === true,
+        holdRound: teeReference !== null,
         buyerIdentity,
       })
       teeBinding = outcome.boundTo ?? null
@@ -6180,7 +6202,19 @@ export class BuyerProxy {
       }
       // Only a local caller that asked for TEE itself is told which attestation covered its answer, never a gateway client.
       if (outcome.attestation && !gatewayRouted && requestPolicy?.requireTee === true && !res.headersSent) {
-        res.setHeader(TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
+        res.setHeader(ANTSEED_TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
+      }
+      if (teeReference) {
+        const round = outcome.attestation && this._teeVerification.round(selectedPeer.peerId, outcome.attestation.nonce)
+        const judged = !round ? 'the installed TEE verifier returned no raw attestation; update it'
+          : round.attestation?.channelBinding !== outcome.boundTo ? 'its attestation is not for this connection'
+            : judgeTeeReference(round, { ...teeReference, service: pinnedServiceId ?? requestedService ?? '' })
+        if (typeof judged === 'string') {
+          log(`Pinned peer ${short}... is not the reference asked for: ${judged}`)
+          return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
+            error: { type: 'permission_error', code: 'tee_reference_refused', message: `Seller ${short}... cannot be the reference: ${judged}.` },
+          }))
+        }
       }
     }
 
@@ -6233,10 +6267,13 @@ export class BuyerProxy {
     {
       requireVerified = false,
       requireTee = false,
+      holdRound = false,
       buyerIdentity,
     }: {
       requireVerified?: boolean
       requireTee?: boolean
+      /** The verdict's raw round must be held (a local audit's request): a pass from before that is checked again. */
+      holdRound?: boolean
       buyerIdentity?: string | undefined
     } = {},
   ): Promise<VerifyOutcome & { boundTo?: string }> {
@@ -6250,10 +6287,12 @@ export class BuyerProxy {
     const fingerprint = verifierSupportFingerprint(peer.capabilities)
     const check = (force: boolean): Promise<VerifyOutcome> => this._teeVerification.verify(peer, policy,
       () => this._runVerifier(peer, policy, signal, buyerIdentity), force, buyerIdentity)
+    if (holdRound) this._teeVerification.noteAudit(peer.peerId)
     let outcome = await check(false)
     // A cached TEE verdict covers only the connection it was bound to; after a reconnect, check again.
     const live = (): string | null => this._node.getChannelBinding(peer.peerId, buyerIdentity)
-    if (policy.require && outcome.sellerNodeVerified && outcome.channelBinding !== live()) outcome = await check(true)
+    const roundMissing = holdRound && outcome.attestation !== undefined && !this._teeVerification.round(peer.peerId, outcome.attestation.nonce)
+    if (policy.require && outcome.sellerNodeVerified && (outcome.channelBinding !== live() || roundMissing)) outcome = await check(true)
     const current = this._cachedPeers.find((candidate) => candidate.peerId === peer.peerId)
     if (current && verifierSupportFingerprint(current.capabilities) !== fingerprint) {
       return { ok: !policy.require, verified: false, transient: true, reason: 'Seller capabilities changed; retry verification' }

@@ -426,6 +426,7 @@ test('raw rounds are held only for a seller a local audit reads, and for a while
   assert.deepEqual(read(), round('3'));
   assert.deepEqual(read('2'), round('2'), 'by its nonce also after another identity was attested');
   assert.deepEqual(service.snapshot([peer], { peerId: peer.peerId, attestation: '9'.repeat(64) }).evidence, []);
+  assert.deepEqual(service.snapshot([peer], { peerId: 'e'.repeat(40), attestation: '2'.repeat(64) }).evidence, [], 'only under its own seller');
 
   now += 30 * 60_000;
   service.snapshot([peer]);
@@ -437,6 +438,24 @@ test('raw rounds are held only for a seller a local audit reads, and for a while
   assert.equal(held(), 32);
   service.close();
   assert.equal(held(), 0);
+});
+
+test('a round stays readable as it was judged after later checks replace the verdict', async () => {
+  const service = new TeeVerification(strict);
+  const round = (digit: string) => ({ nonce: digit.repeat(64), channelBinding: 'c'.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] });
+  const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: '{"seller":{"providers":{}}}' };
+  const read = (digit: string) => service.snapshot([peer], { peerId: peer.peerId, attestation: digit.repeat(64) }).evidence;
+  service.snapshot([peer], { peerId: peer.peerId });
+  await service.verify(peer, strict, async () => ({ ...pass, sellerConfig, attestation: round('1') }));
+  const [first] = read('1');
+  assert.deepEqual([first?.sellerNodeVerified, first?.sellerConfig, first?.attestation], [true, sellerConfig, round('1')]);
+
+  await service.verify(peer, strict, async () => ({ ...pass, attestation: round('2') }), true);
+  assert.deepEqual(read('1'), [first], 'another round');
+  await service.verify(peer, strict, async () => ({ ok: false, verified: false, sellerNodeVerified: false, reason: 'unapproved build' }), true);
+  assert.deepEqual(read('1'), [first], 'a failed check');
+  assert.equal(service.snapshot([peer], { peerId: peer.peerId }).evidence[0]?.sellerNodeVerified, false, 'the latest verdict is the failure');
+  service.close();
 });
 
 test('snapshot omits sellerConfig on bulk reads, returns it on per-peer/checked reads, and hides it on refresh or failure', async () => {

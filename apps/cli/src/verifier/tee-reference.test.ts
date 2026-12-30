@@ -8,7 +8,7 @@ import { TEE_REQUIRED_CLAIMS, type TeeEvidence } from '@antseed/node/tee-status'
 import type { VerifierCLIConfig } from '../config/types.js'
 import { setAuditedModelsForTesting } from './audited-models.js'
 import { referenceFixture } from './model-audit-fixtures.test-support.js'
-import { createReferenceRequestLimiter } from './model-reference.js'
+import { askReferenceInputTokens, calibrateReferenceSets, createReferenceRequestLimiter } from './model-reference.js'
 import { bankRouteOracle, type ReferenceOracle } from './reference-oracle.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import type { MethodEnv } from './audit-method.js'
@@ -19,7 +19,7 @@ import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { measureTokenizerReference } from './methods/tokens/tokenizer-precheck.js'
-import { pruneAttestations, teeAttestationPath, teeReferenceProblem } from './tee-reference.js'
+import { judgeTeeReference, pruneAttestations, teeAttestationPath, type AttestedUpstream } from './tee-reference.js'
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
@@ -34,25 +34,32 @@ const config: VerifierCLIConfig = {
   } },
   referenceEndpoint: { baseUrl: 'https://reference.test/v1', sourceId: 'trusted', trust: 'trusted' },
 }
-const enrolledOn = (sourceId: string) => ({ ...referenceFixture('model-a'), provenance: { sourceId, trust: 'trusted' as const } })
-const bank = enrolledOn(`trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}`)
+const VENICE = 'https://api.venice.ai'
+const Z_AI = 'https://api.z.ai'
+const enrolledOn = (sourceId: string, attested?: AttestedUpstream) => ({
+  ...referenceFixture('model-a'), provenance: { sourceId, trust: 'trusted' as const, ...(attested ? { upstream: { attested } } : {}) },
+})
+/** A question bank that the seller answered from this attested upstream. */
+const bankOn = (origin: string, model: string) => enrolledOn(`trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:${origin}:${model}`, { origin, model })
+const bank = bankOn(VENICE, 'glm-5.3')
 const nonce = (digit: string): string => digit.repeat(64)
 
 function oracleOn(buyer: TeeBuyer): ReferenceOracle {
   return bankRouteOracle({ model: 'model-a', config, catalog: async () => null, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir })
 }
-const countTokens = async (oracle: ReferenceOracle, texts = ['count me']) =>
-  (await oracle.inputTokens(bank, texts, { maxTokens: 16, limiter: createReferenceRequestLimiter(config) })).results
+const countTokens = async (oracle: ReferenceOracle, on = bank) =>
+  (await oracle.inputTokens(on, ['count me'], { maxTokens: 16, limiter: createReferenceRequestLimiter(config) })).results
 
 test('an attested seller on a trusted upstream answers an audit\'s token counts and replies, each tied to its raw attestation', async (context) => {
   const verdict = attestedVerdict('zai-org-glm-5-3', nonce('1'))
   const buyer = await startTeeBuyer(context, verdict, (prompt) => `echo ${prompt}`)
   const oracle = oracleOn(buyer)
   const limiter = createReferenceRequestLimiter(config)
+  const bank = bankOn(VENICE, 'zai-org-glm-5-3')
 
   const counted = await oracle.inputTokens(bank, ['one', 'two'], { maxTokens: 16, limiter })
   assert.deepEqual(counted.results.map((result) => [result.inputTokens, result.attestation, result.failure]), [[7, nonce('1'), null], [7, nonce('1'), null]])
-  assert.deepEqual([counted.upstream.type, counted.upstream.attested, counted.upstream.peerId], ['antseed', true, TEE_PEER])
+  assert.deepEqual([counted.upstream.type, counted.upstream.attested, counted.upstream.peerId], ['antseed', { origin: VENICE, model: 'zai-org-glm-5-3' }, TEE_PEER])
   const replied = await oracle.replies(bank, { contents: ['three'], maxTokens: 16 }, { limiter })
   assert.equal(replied.results[0]!.attestation, nonce('1'))
   assert.match(new TextDecoder().decode(replied.results[0]!.response!.body), /echo three/)
@@ -60,7 +67,7 @@ test('an attested seller on a trusted upstream answers an audit\'s token counts 
   assert.deepEqual([replied.oneProvider, replied.provenOneProvider], [true, false])
 
   assert.equal(buyer.asked.length, 3)
-  assert.ok(buyer.asked.every(({ headers }) => headers['x-antseed-require-tee'] === '1' && headers['x-antseed-pin-peer'] === TEE_PEER))
+  assert.ok(buyer.asked.every(({ headers }) => !Object.keys(headers).some((name) => name.startsWith('x-antseed-tee') || name === 'x-antseed-require-tee')), 'the seller is not told')
   const kept = JSON.parse(await readFile(teeAttestationPath(buyer.dataDir, nonce('1')), 'utf8')) as TeeEvidence
   assert.deepEqual(kept.attestation, verdict.attestation)
   assert.deepEqual(kept.claims, verdict.claims)
@@ -82,6 +89,7 @@ for (const [name, change, reason] of [
   ['it serves another model', { service: { upstreamModel: 'glm-5.3-flash' } }, /as glm-5\.3-flash, not z-ai\/glm-5\.3/],
   ['its config does not offer the service', { service: { enabled: false } }, /does not offer reference-service/],
   ['a provider names no services', { provider: { services: {} } }, /lists no services/],
+  ['it may answer from two upstreams', { result: { metadata: { sellerConfig: { platform: 'dstack', bodyInject: '{"venice_parameters":{"include_venice_system_prompt":false}}', configJson: JSON.stringify({ seller: { providers: Object.fromEntries([VENICE, Z_AI].map((baseUrl) => [baseUrl, { plugin: 'openai', baseUrl, services: { [TEE_SERVICE]: { upstreamModel: 'glm-5.3' } } }])) } }) } } } }, /a reference has one upstream/],
   ['it swaps the model in each request', { bodyInject: '{"model":"glm-5.3-flash"}' }, /OPENAI_BODY_INJECT_JSON changes requests/],
   ['Venice adds its own system prompt', { bodyInject: null }, /adds its own system prompt/],
   ['a required claim fails', { result: { claims: [{ ...passing[0]!, ok: false }, passing[1]!] } }, /cannot be the reference/],
@@ -100,7 +108,7 @@ test('an answer whose attestation the buyer proxy does not name is no reference 
   await refuses(context, attestedVerdict('glm-5.3', nonce('3')), /did not name the attestation of its answer/, { namesAttestation: false, asked: 3 })
 })
 
-test('a seller attested again on another upstream loses its answer and is asked nothing more, and its round is kept', async (context) => {
+test('a seller attested again on another upstream is sent no further question, and its round is kept', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('4')), () => 'answer')
   const oracle = oracleOn(buyer)
   assert.equal((await countTokens(oracle))[0]!.inputTokens, 7)
@@ -112,7 +120,7 @@ test('a seller attested again on another upstream loses its answer and is asked 
   const [refused] = await countTokens(oracle)
   assert.equal(refused!.inputTokens, null)
   assert.match(refused!.failure!, /not a trusted reference upstream/)
-  assert.equal(buyer.asked.length, 3, 'the one answer that showed the change, and no retry')
+  assert.equal(buyer.asked.length, 2, 'the changed seller got no question')
   const kept = JSON.parse(await readFile(teeAttestationPath(buyer.dataDir, nonce('6')), 'utf8')) as TeeEvidence
   assert.equal(kept.attestation?.nonce, nonce('6'))
 })
@@ -124,13 +132,106 @@ test('a bank enrolled on the same seller without attestation is not asked as an 
   assert.equal(buyer.asked.length, 0)
 })
 
-/** What a seller's passing evidence that serves the reference as `upstreamModel` is refused for. */
+test('a bank is asked and calibrated only on the attested upstream that answered its enrollment, also when another is trusted', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('c')), () => 'answer')
+  const calibrate = (run: string) => calibrateReferenceSets({
+    model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    checkpointPath: join(buyer.dataDir, `${run}.json`), exchangesPath: join(buyer.dataDir, `${run}.exchanges.json`), maxNewRequests: 100, maxRequests: 100,
+  })
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.inputTokens, 7)
+  const { exchanges } = await calibrate('enrolled')
+  assert.deepEqual(exchanges.upstream.attested, { origin: VENICE, model: 'glm-5.3' })
+  const asked = buyer.asked.length
+
+  for (const [digit, model, origin] of [['d', 'glm-5.3', Z_AI], ['e', 'z-ai/glm-5.3', VENICE]] as const) {
+    await buyer.reattest(attestedVerdict(model, nonce(digit), { provider: { baseUrl: origin } }))
+    const [refused] = await countTokens(oracleOn(buyer))
+    assert.equal(refused!.inputTokens, null)
+    assert.match(refused!.failure!, /but this question bank was enrolled on https:\/\/api\.venice\.ai as glm-5\.3; it needs a new bank/)
+    await assert.rejects(calibrate(digit), /it needs a new bank/)
+    assert.equal(buyer.asked.length, asked, 'no question reached the seller')
+    assert.equal((await countTokens(oracleOn(buyer), bankOn(origin, model)))[0]!.inputTokens, 7, 'a bank of its own is asked')
+    buyer.asked.length = asked
+  }
+  // A bank that does not say which attested upstream answered it is none of them.
+  await assert.rejects(countTokens(oracleOn(buyer), enrolledOn(`trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}`)), /but this bank was enrolled on/)
+})
+
+/** `fetch`, except that the control calls `held` picks answer only once `release` is called. */
+function holdingControl(held: (url: string) => boolean) {
+  let release = (): void => {}
+  let reached = (): void => {}
+  const released = new Promise<void>((resolve) => { release = resolve })
+  const waiting = new Promise<void>((resolve) => { reached = resolve })
+  let calls = 0
+  const fetchFn = (async (url, init) => {
+    if (!String(url).includes('/_antseed/verification') || !held(String(url))) return fetch(url, init)
+    calls += 1
+    reached()
+    await new Promise<void>((resolve, reject) => {
+      void released.then(resolve)
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    })
+    return fetch(url, init)
+  }) as typeof fetch
+  return { fetchFn, release: () => release(), waiting, calls: () => calls }
+}
+const within = <T>(work: Promise<T>, what: string): Promise<T> => Promise.race([
+  work, new Promise<never>((_resolve, reject) => { setTimeout(() => reject(new Error(`${what} took too long`)), 5_000).unref() }),
+])
+const slots = (count: number) => createReferenceRequestLimiter({ ...config, referenceMaxConcurrentRequests: count, referenceMaxConcurrentRequestsPerModel: count })
+const askOn = (buyer: TeeBuyer, options: Partial<Parameters<typeof askReferenceInputTokens>[0]>) => askReferenceInputTokens({
+  model: 'model-a', settings: bank, contents: ['count me'], maxTokens: 16, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, ...options,
+})
+
+test('the time of a reference request covers its attestation check', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
+  const { fetchFn } = holdingControl(() => true)
+  const { results } = await within(askOn(buyer, { fetchFn, timeoutMs: 50 }), 'a request with 50 ms')
+  assert.match(results[0]!.failure!, /timed out/)
+  assert.equal(buyer.asked.length, 0)
+})
+
+test('a cancelled measurement gives its slot back during the shared attestation check, which goes on for the others', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
+  const control = holdingControl((url) => !url.endsWith('/check'))
+  const requestLimiter = slots(2)
+  const stop = new AbortController()
+  const cancelled = askOn(buyer, { fetchFn: control.fetchFn, requestLimiter, signal: stop.signal })
+  const kept = askOn(buyer, { fetchFn: control.fetchFn, requestLimiter })
+  await control.waiting
+  assert.equal(control.calls(), 1, 'one check for both')
+  stop.abort()
+  assert.equal((await cancelled).results[0]!.inputTokens, null)
+  assert.equal(await within(requestLimiter.run('another-model', async () => 'ran'), 'the wait for the cancelled slot'), 'ran')
+  control.release()
+  assert.equal((await kept).results[0]!.inputTokens, 7)
+})
+
+test('a cancelled measurement gives its slot back during the look-up of an answer\'s attestation', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
+  const control = holdingControl((url) => url.includes('attestation='))
+  const requestLimiter = slots(1)
+  assert.equal((await askOn(buyer, { fetchFn: control.fetchFn, requestLimiter })).results[0]!.inputTokens, 7)
+  await buyer.reattest(attestedVerdict('glm-5.3', nonce('2')))
+  const stop = new AbortController()
+  const cancelled = askOn(buyer, { fetchFn: control.fetchFn, requestLimiter, signal: stop.signal })
+  await within(control.waiting, 'the look-up')
+  stop.abort()
+  assert.equal((await cancelled).results[0]!.inputTokens, null)
+  assert.equal(await within(requestLimiter.run('another-model', async () => 'ran'), 'the wait for the cancelled slot'), 'ran')
+})
+
+/** What a seller's passing evidence that serves the reference as `upstreamModel` is refused for; null when it is not. */
 function problemOf(upstreamModel: string, audited: string, configJson?: string): string | null {
   const { claims, metadata, attestation } = attestedVerdict(upstreamModel, nonce('8'))
   const sellerConfig = { ...metadata!['sellerConfig'] as NonNullable<TeeEvidence['sellerConfig']>, ...(configJson === undefined ? {} : { configJson }) }
-  return teeReferenceProblem({
+  const judged = judgeTeeReference({
     peerId: TEE_PEER, verifierId: 'antseed-verifier', fingerprint: '', checkedAt: 0, expiresAt: 0, sellerNodeVerified: true, claims, sellerConfig, attestation: attestation!,
   }, { service: TEE_SERVICE, upstreamModel: audited })
+  if (typeof judged === 'string') return judged
+  assert.deepEqual(judged, { origin: VENICE, model: upstreamModel })
+  return null
 }
 
 test('only the audited model\'s exact id is the reference: no other path, alias or snapshot', () => {

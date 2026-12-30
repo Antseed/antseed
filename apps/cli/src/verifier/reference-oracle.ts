@@ -19,7 +19,8 @@ import type { VerifierModelCatalog } from './openrouter-catalog.js'
  *
  * - **A bank is asked only where it was enrolled.** `bank` is a reference of the audit's question set. Its questions
  *   were answered by one source, and a test's reference is the model as that source serves it. An ask that would reach
- *   another source rejects before any request is sent: an answer from elsewhere is not that bank's reference.
+ *   another source rejects before any request is sent: an answer from elsewhere is not that bank's reference. Where
+ *   only an attestation tells the source (a TEE seller's upstream), each request fails instead, also before it is sent.
  * - **It never rejects for one request.** Each ask gets one result, in the order asked. A request that failed, after
  *   the implementation's own tries, is a result with its `failure` and no answer. An ask rejects only when the
  *   reference cannot be asked at all (it is not configured, or the rule above).

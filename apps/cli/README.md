@@ -708,6 +708,11 @@ capability). Every raw attestation is kept in `verifier/tee-attestations/` in th
 directory, which must be the running buyer's, up to 512 MB (the oldest go first), and the
 audit's records name the attestation of each reference answer. Contrast models still come from `referenceEndpoint`.
 
+The buyer proxy checks this on the connection it is about to use, so a seller that no
+longer qualifies is sent no question. A question bank belongs to the one attested upstream
+and model id that answered its enrollment: when the seller moves to another one, also a
+trusted one, the bank takes no more questions, calibrations or audits, and a new bank is needed.
+
 `verifier.models.<model>` is optional and only accepts audited models. It can set
 `upstream`, `referenceProvider`, `contrastModels`, `excludedDomains`,
 `pricing` and `referenceRoute`. Each audited model has built-in contrast
