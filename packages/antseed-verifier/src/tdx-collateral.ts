@@ -83,38 +83,69 @@ function tbsCertListFields(crl: Buffer): DerElement[] {
 }
 
 /**
- * A CRL's next update in seconds; NaN when it has none or can't be read. It is read here because
- * the DCAP library checks it only from 0.5.6 on, and decodes it differently from version to version.
+ * When a CRL was issued and its next update, in seconds; NaN for a date it doesn't have or that
+ * can't be read. They are read here because the DCAP library checks them only from 0.5.6 on, and
+ * decodes them differently from version to version.
  */
-function crlNextUpdate(crl: number[] | string): number {
+function crlDates(crl: number[] | string): { thisUpdate: number; nextUpdate: number } {
   try {
     const der = typeof crl === 'string' ? Buffer.from(crl, 'hex') : Buffer.from(crl)
-    const [_signature, _issuer, _thisUpdate, nextUpdate] = tbsCertListFields(der)
-    return nextUpdate ? derTime(nextUpdate) : NaN
+    const [_signature, _issuer, thisUpdate, nextUpdate] = tbsCertListFields(der)
+    return { thisUpdate: thisUpdate ? derTime(thisUpdate) : NaN, nextUpdate: nextUpdate ? derTime(nextUpdate) : NaN }
+  } catch {
+    return { thisUpdate: NaN, nextUpdate: NaN }
+  }
+}
+
+/** A date of a TCB info or QE identity, in seconds; NaN when it can't be read. */
+function jsonDate(json: string, field: 'issueDate' | 'nextUpdate'): number {
+  try {
+    return Date.parse((JSON.parse(json) as Record<typeof field, string>)[field]) / 1000
   } catch {
     return NaN
   }
 }
 
-/** A date of a TCB info or QE identity, in seconds. */
-function jsonDate(json: string, field: 'issueDate' | 'nextUpdate'): number {
-  return Date.parse((JSON.parse(json) as Record<typeof field, string>)[field]) / 1000
+/** Whether the cached part stays: it was issued later, or the fetched one's date can't be read. */
+function staysNewest(cachedIssued: number, fetchedIssued: number): boolean {
+  return cachedIssued > fetchedIssued || Number.isNaN(fetchedIssued)
 }
 
 /**
- * Put authenticated collateral in the place of the platform's entry, until its earliest next
- * update and at most a day. An entry whose policy was issued later stays.
+ * Fetched collateral, with every part of the cached collateral that stays the newest taken from
+ * there. Intel signs each part on its own, so together they are as good as one answer, and an
+ * older answer can't bring back a TCB status or a certificate that a newer part took away.
  */
+function newestParts(cached: QuoteCollateral, fetched: QuoteCollateral): QuoteCollateral {
+  const newest = { ...fetched }
+  if (staysNewest(jsonDate(cached.tcb_info, 'issueDate'), jsonDate(fetched.tcb_info, 'issueDate'))) {
+    newest.tcb_info = cached.tcb_info
+    newest.tcb_info_signature = cached.tcb_info_signature
+    newest.tcb_info_issuer_chain = cached.tcb_info_issuer_chain
+  }
+  if (staysNewest(jsonDate(cached.qe_identity, 'issueDate'), jsonDate(fetched.qe_identity, 'issueDate'))) {
+    newest.qe_identity = cached.qe_identity
+    newest.qe_identity_signature = cached.qe_identity_signature
+    newest.qe_identity_issuer_chain = cached.qe_identity_issuer_chain
+  }
+  if (staysNewest(crlDates(cached.pck_crl).thisUpdate, crlDates(fetched.pck_crl).thisUpdate)) {
+    newest.pck_crl = cached.pck_crl
+    newest.pck_crl_issuer_chain = cached.pck_crl_issuer_chain
+  }
+  if (staysNewest(crlDates(cached.root_ca_crl).thisUpdate, crlDates(fetched.root_ca_crl).thisUpdate)) {
+    newest.root_ca_crl = cached.root_ca_crl
+  }
+  return newest
+}
+
+/** Put collateral in the place of the platform's entry, until its earliest next update and at most a day. */
 function remember(key: string, collateral: QuoteCollateral, now: number): void {
-  const previous = cache.get(key)
-  if (previous && previous.expiresAt > now
-    && jsonDate(previous.collateral.tcb_info, 'issueDate') > jsonDate(collateral.tcb_info, 'issueDate')) return
   // The entry is superseded even when the new collateral can't be cached.
   cache.delete(key)
   const tcbInfoUpdate = jsonDate(collateral.tcb_info, 'nextUpdate')
   const qeIdentityUpdate = jsonDate(collateral.qe_identity, 'nextUpdate')
-  const rootCrlUpdate = crlNextUpdate(collateral.root_ca_crl)
-  const pckCrlUpdate = crlNextUpdate(collateral.pck_crl)
+  const rootCrlUpdate = crlDates(collateral.root_ca_crl).nextUpdate
+  const pckCrlUpdate = crlDates(collateral.pck_crl).nextUpdate
   const expiresAt = Math.min(now + MAX_AGE_SECS, tcbInfoUpdate, qeIdentityUpdate, rootCrlUpdate, pckCrlUpdate)
   // Also false for NaN: collateral with an unreadable date is not cached.
   if (!(expiresAt > now)) return
@@ -124,19 +155,21 @@ function remember(key: string, collateral: QuoteCollateral, now: number): void {
 }
 
 /**
- * Whether a failed DCAP check still authenticated the collateral. The library judges the TCB last,
- * after every signature of the collateral and the quote, and throws for some of its verdicts.
+ * Whether a failed DCAP check judged a genuine certificate or quote by the collateral, rather than
+ * finding the collateral or the quote invalid. The library reports a certificate as revoked only
+ * once its signature is checked, and the TCB verdicts after every signature.
  */
-function isTcbVerdict(err: unknown): boolean {
-  return err instanceof Error && /^(No matching TCB level found$|TCB status is invalid: )/.test(err.message)
+function isCollateralVerdict(err: unknown): boolean {
+  return err instanceof Error
+    && /^(Certificate is revoked$|No matching TCB level found$|TCB status is invalid: )/.test(err.message)
 }
 
 /**
  * Verify a quote that came without collateral, with its platform's cached collateral or else with
  * fresh collateral from the public PCCS. Cached collateral only ever passes a quote: when it
- * doesn't, fresh collateral decides. Fresh collateral that DCAP authenticated is cached whatever
- * the quote's own TCB status, so a newer policy always replaces the one before it. A quote that
- * isn't genuine can't change the cache.
+ * doesn't, a refresh decides, with the newest of each part. That is cached whether or not it
+ * passes the quote, so a newer policy or CRL always replaces the one before it. A failed fetch or
+ * a quote that isn't genuine doesn't change the cache.
  */
 export async function verifyWithPlatformCollateral(
   dcap: Dcap,
@@ -155,15 +188,18 @@ export async function verifyWithPlatformCollateral(
       // Not a verdict yet: the collateral may be outdated for this quote, so fresh collateral decides.
     }
   }
-  const collateral = await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote)
-  // Read after the fetch: fresh collateral can be issued later than the check started.
+  const fetched = await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote)
+  // Read after the fetch: fresh collateral can be issued later than the check started, and another
+  // check may have refreshed the entry meanwhile.
   const verifiedAt = nowSecs()
+  const current = platform && cache.get(platform.key)
+  const collateral = current && current.expiresAt > verifiedAt ? newestParts(structuredClone(current.collateral), fetched) : fetched
   try {
     const verified = dcap.verify(quote, collateral, verifiedAt)
     if (platform) remember(platform.key, collateral, verifiedAt)
     return { verified, collateral, verifiedAt }
   } catch (err) {
-    if (platform && isTcbVerdict(err)) remember(platform.key, collateral, verifiedAt)
+    if (platform && isCollateralVerdict(err)) remember(platform.key, collateral, verifiedAt)
     throw err
   }
 }

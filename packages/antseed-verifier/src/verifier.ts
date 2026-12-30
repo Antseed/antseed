@@ -11,6 +11,7 @@ import {
   type ParsedTdxQuote,
   type VerifyQuoteFn,
 } from './caps/tee-tdx.js'
+import type { TdxVerificationRecord } from './tdx-collateral.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
 import { readFileSync } from 'node:fs'
 import type { MeasuredImagePolicy } from './caps/measured-image.js'
@@ -170,7 +171,11 @@ export async function runVerify(
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
   // What each TDX quote was verified with, by cap id: with the evidence, enough to replay the check
   // as of then (TdxVerificationRecord). It says nothing about the quote's validity today.
-  const tdxCollateral = Object.fromEntries([...parsedByCap].flatMap(([id, parsed]) => (parsed.verifiedWith ? [[id, parsed.verifiedWith]] : [])))
+  const tdxCollateral: Record<string, TdxVerificationRecord> = {}
+  for (const [capId, parsed] of parsedByCap) {
+    // A quote that did not verify has no record.
+    if (parsed.verifiedWith) tdxCollateral[capId] = parsed.verifiedWith
+  }
   const metadata = {
     ...(sellerConfig ? { sellerConfig } : {}),
     ...(Object.keys(tdxCollateral).length > 0 ? { tdxCollateral } : {}),
