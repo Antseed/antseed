@@ -232,6 +232,10 @@ Limits around the points policy swap:
 - A read of many sellers goes out as several multicalls, so for one refresh around the swap it can span two blocks.
 - Keep `kbf.requiredReports(SAME)` at 1: the CLI does not send a second `SAME`.
 - After an owner clears a verdict, auditors audit that service again from the next epoch.
+- A KBF or billing report signed before an owner clears a verdict still counts when it is sent in the same epoch, so
+  no auditor may send a colleague's older signed reports after a clear.
+- When an agent goes back to an earlier owner within one epoch and another owner was TEE-confirmed in between, the same
+  attestation counts again from the next epoch, or at once after the owner calls `clearAttestation`.
 
 So a local run must advance one epoch after the bootstrap before it can expect credits or a V2 budget.
 
