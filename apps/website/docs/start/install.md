@@ -5,6 +5,8 @@ description: Install the Antseed gateway, the desktop app or the CLI.
 hide_title: true
 ---
 
+import AgentSetup from './_agent-setup.mdx';
+
 # Install
 
 Every way of using Antseed runs a local buyer that discovers sellers and pays them. Pick how you want to reach it:
@@ -12,6 +14,10 @@ Every way of using Antseed runs a local buyer that discovers sellers and pays th
 - [Gateway](#gateway): API keys, budgets and a web console. Recommended.
 - [Desktop app](#desktop-app): one person, a UI, and one-click setup for local coding tools.
 - [CLI](#cli): the bare buyer proxy for scripts and headless machines.
+
+## Fastest: let your coding agent set it up
+
+<AgentSetup />
 
 ## Gateway
 

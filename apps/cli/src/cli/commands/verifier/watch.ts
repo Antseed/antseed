@@ -7,6 +7,7 @@ import { acquirePidFileLock } from '../../../verifier/atomic-files.js'
 import { promptHidden } from '../../prompt-hidden.js'
 import { getAddress } from 'ethers'
 import { keystoreAddress, loadKeystoreSigner } from './auditor-identity.js'
+import { parseIpfsGateway } from './ipfs-gateway.js'
 import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, validateRunTuningOptions, verifierTestTiming, type RunOptions } from './run.js'
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
@@ -24,6 +25,7 @@ interface WatchOptions extends Pick<RunOptions,
   rpcUrl?: string
   /** `--no-publish-ipfs` sets this to false. */
   publishIpfs?: boolean
+  ipfsGateway?: string
   skipVersionCheck?: boolean
 }
 
@@ -44,6 +46,7 @@ export function watchSteps(options: Pick<WatchOptions, 'submit'>): readonly Watc
 export function watchStepArgs(step: WatchStep, globals: Pick<GlobalOptions, 'config' | 'dataDir' | 'verbose'>, options: WatchOptions): string[] {
   const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', step]
   if (options.skipVersionCheck) args.push('--skip-version-check')
+  if (options.ipfsGateway) args.push('--ipfs-gateway', options.ipfsGateway)
   if (step === 'run') {
     // Run's own defaults (rounds, enrollment budget) apply to whatever watch was not given.
     if (options.auditor) args.push('--auditor', options.auditor)
@@ -195,6 +198,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
     .option('--keystore <path>', 'sign with this encrypted JSON keystore; the password is read from ANTSEED_KEYSTORE_PASSWORD or asked once at start')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override for submissions')
     .option('--no-publish-ipfs', 'do not publish audit evidence to IPFS (by default it is pinned to Pinata; needs PINATA_JWT)')
+    .option('--ipfs-gateway <url>', 'pass this HTTP(S) IPFS gateway to run and submit to read other auditors\' evidence (default: try ipfs.io, then other public gateways)', parseIpfsGateway)
     .option('--skip-version-check', 'run even if the latest release audits differently from this CLI')
   for (const option of RUN_TUNING_OPTIONS) watch.option(option.flags, `run: ${option.description}`)
   watch

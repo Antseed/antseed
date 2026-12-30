@@ -4,18 +4,23 @@ pragma solidity ^0.8.24;
 /**
  * @title MockUSDC
  * @notice Minimal ERC20 used for local integration tests and examples.
- *         Implements the EIP-3009 receiveWithAuthorization (bytes-signature
- *         overload) with the same EIP-712 domain params as Circle's USDC
- *         (name "USD Coin", version "2") so off-chain signing code behaves
- *         identically against base-local and base-mainnet.
+ *         Implements the EIP-3009 receiveWithAuthorization and
+ *         transferWithAuthorization (bytes-signature overloads) with the same
+ *         EIP-712 domain params as Circle's USDC (name "USD Coin", version "2")
+ *         so off-chain signing code behaves identically against base-local and
+ *         base-mainnet.
  */
 contract MockUSDC {
     string public constant name = "USD Coin";
     string public constant symbol = "USDC";
+    string public constant version = "2";
     uint8 public constant decimals = 6;
 
     bytes32 public constant RECEIVE_WITH_AUTHORIZATION_TYPEHASH = keccak256(
         "ReceiveWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
+    );
+    bytes32 public constant TRANSFER_WITH_AUTHORIZATION_TYPEHASH = keccak256(
+        "TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)"
     );
 
     uint256 public totalSupply;
@@ -77,14 +82,14 @@ contract MockUSDC {
         emit Transfer(from, to, amount);
     }
 
-    // ─── EIP-3009 (receive-only subset, mirrors FiatTokenV2_2 semantics) ──
+    // ─── EIP-3009 (receive and transfer, mirrors FiatTokenV2_2 semantics) ──
 
     function DOMAIN_SEPARATOR() public view returns (bytes32) {
         return keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
                 keccak256(bytes(name)),
-                keccak256(bytes("2")),
+                keccak256(bytes(version)),
                 block.chainid,
                 address(this)
             )
@@ -101,6 +106,34 @@ contract MockUSDC {
         bytes calldata signature
     ) external {
         if (to != msg.sender) revert CallerMustBePayee();
+        _useAuthorization(RECEIVE_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce, signature);
+        _transfer(from, to, value);
+    }
+
+    /// Anyone may submit a payer's signed transfer; the signature fixes the recipient.
+    function transferWithAuthorization(
+        address from,
+        address to,
+        uint256 value,
+        uint256 validAfter,
+        uint256 validBefore,
+        bytes32 nonce,
+        bytes calldata signature
+    ) external {
+        _useAuthorization(TRANSFER_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce, signature);
+        _transfer(from, to, value);
+    }
+
+    function _useAuthorization(
+        bytes32 typehash,
+        address from,
+        address to,
+        uint256 value,
+        uint256 validAfter,
+        uint256 validBefore,
+        bytes32 nonce,
+        bytes calldata signature
+    ) private {
         if (block.timestamp <= validAfter) revert AuthorizationNotYetValid();
         if (block.timestamp >= validBefore) revert AuthorizationExpired();
         if (authorizationState[from][nonce]) revert AuthorizationAlreadyUsed();
@@ -109,17 +142,13 @@ contract MockUSDC {
             abi.encodePacked(
                 "\x19\x01",
                 DOMAIN_SEPARATOR(),
-                keccak256(
-                    abi.encode(RECEIVE_WITH_AUTHORIZATION_TYPEHASH, from, to, value, validAfter, validBefore, nonce)
-                )
+                keccak256(abi.encode(typehash, from, to, value, validAfter, validBefore, nonce))
             )
         );
         if (_recover(digest, signature) != from) revert InvalidAuthorizationSignature();
 
         authorizationState[from][nonce] = true;
         emit AuthorizationUsed(from, nonce);
-
-        _transfer(from, to, value);
     }
 
     function _recover(bytes32 digest, bytes calldata signature) private pure returns (address) {
