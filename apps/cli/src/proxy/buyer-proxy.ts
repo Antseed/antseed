@@ -154,7 +154,6 @@ import {
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
-  type RouterTakes,
 } from './routing.js'
 import {
   computeResponseTelemetry,
@@ -5251,7 +5250,7 @@ export class BuyerProxy {
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
     let recommendations: RouteRecommendation[]
-    let routerTakes: RouterTakes | undefined
+    let routerRanked: RoutePlanOptions['routerRanked']
     try {
       const client = this._modelRoutingClient
       if (!selection.service) throw new Error('Select an exact routing-service target')
@@ -5266,14 +5265,18 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const candidates: Parameters<typeof executeRouterSelection>[0]['candidates'] = (takes) => withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
         (policyRequest, peer, targetProtocol) => this._maxPricingRejection(policyRequest, peer) === null
           && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, targetProtocol)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), withinCaps: this._withinCaps(requestPolicy), allowedModels: selection.allowedModels, routerTakes: routerTakes = takes }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), withinCaps: this._withinCaps(requestPolicy) }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
+        onCandidates: (ranked) => {
+          routerRanked = (peer, provider, serviceId) => !hasExtendedTokenPricing(selectTokenPricing(peer, provider, serviceId))
+            || ranked.some((candidate) => candidate.peerId === peer.peerId && candidate.provider === provider && candidate.serviceId === serviceId)
+        },
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
@@ -5310,7 +5313,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', routerTakes)
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', routerRanked)
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -5552,8 +5555,7 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
-    /** For a recommendation: the service must keep the name picked and the price limits of the router that picked it. */
-    routerTakes?: RouterTakes,
+    routerRanked?: RoutePlanOptions['routerRanked'],
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5679,7 +5681,7 @@ export class BuyerProxy {
           requiredParameters: routeRequiredParameters,
           withinCaps: this._withinCaps(requestPolicy),
           pricesOf,
-          routerTakes,
+          routerRanked,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -6048,13 +6050,13 @@ export class BuyerProxy {
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
     const pinnedPlanOptions: RoutePlanOptions = {
-      serviceFilterMode: routerTakes ? 'strict' : 'lenient',
+      serviceFilterMode: 'lenient',
       voice: requestedVoice,
       preferFreeRoutes: pinnedFreeOnly,
       requiredParameters,
       withinCaps: this._withinCaps(requestPolicy),
       pricesOf: requestPricer(serializedReq),
-      routerTakes,
+      routerRanked,
     }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),

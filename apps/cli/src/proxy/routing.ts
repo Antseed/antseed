@@ -11,7 +11,6 @@ import {
   type PeerInfo,
   type SerializedHttpRequest,
   type ServiceHealth,
-  type TokenPricingUsdPerMillion,
   requestBodyService,
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
@@ -23,7 +22,7 @@ import {
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
-import { comparedPricing, hasTokenPrices, highestTokenPrices, type requestPricer } from './offer-pricing.js'
+import { hasTokenPrices, type requestPricer } from './offer-pricing.js'
 import { log, normalizePeerId, withProviderHeader } from './request-utils.js'
 
 export type PeerProtocolRoutePlan = {
@@ -93,9 +92,6 @@ export function findMissingRequiredParameters(
 // and surfaces the seller's real upstream error.
 export type ServiceFilterMode = 'strict' | 'lenient'
 
-/** Whether the router lists a service, at the most it can charge. */
-export type RouterTakes = (serviceId: string, highestPrices: TokenPricingUsdPerMillion) => boolean
-
 export interface RoutePlanOptions {
   serviceFilterMode?: ServiceFilterMode
   /** A speech request's `voice`: providers that list it are preferred. */
@@ -106,8 +102,8 @@ export interface RoutePlanOptions {
   requiredParameters?: readonly string[]
   /** Whether the price caps take an offer: one that fits is preferred, so a cheaper-looking one over them does not hide it. */
   withinCaps?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
-  /** For a router's pick: take only a service under exactly the requested name, and only while the router still takes its price. */
-  routerTakes?: RouterTakes
+  /** For a router's pick: whether a service may serve it. One with a cache-write price or context tiers only when the router ranked it, since its price limits judged them. */
+  routerRanked?: (peer: PeerInfo, provider: string, serviceId: string) => boolean
   /** The prices of the request being routed, so a seller's offers are compared at the context tier it reaches; without it, at their base prices. */
   pricesOf?: ReturnType<typeof requestPricer>
 }
@@ -196,24 +192,19 @@ function findAdvertisedServiceOffers(
   provider: string,
   requestedService: string,
   includeFailing = false,
-  { routerTakes, preferFreeRoutes }: RoutePlanOptions = {},
+  routerRanked?: RoutePlanOptions['routerRanked'],
 ): NetworkServiceOffer[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
   const wantedProvider = provider.toLowerCase()
   // Only the matching services are built: a seller announces hundreds, and
   // route planning asks for one of them per seller, per model.
-  const offers = buildNetworkServiceOffers([peer], {
+  return buildNetworkServiceOffers([peer], {
     includeFailing,
     modelKey: requestedKey,
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
-      && (routerTakes ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService)),
-  })
-  if (!routerTakes) return offers
-  return offers.filter((offer) => {
-    // One listed by its paid speech or video shows no token prices: as in the ranking, only its free protocols count for a free-only buyer.
-    const priced = hasTokenPrices(offer) || !preferFreeRoutes ? offer : narrowOfferToFreeProtocols(peer, offer)
-    return priced !== null && hasTokenPrices(priced) && routerTakes(offer.serviceId, comparedPricing(highestTokenPrices(priced)))
+      && isRequestedServiceMatch(serviceId, requestedService)
+      && routerRanked?.(peer, offerProvider, serviceId) !== false,
   })
 }
 
@@ -479,11 +470,11 @@ function selectAdvertisedServiceByProtocol(
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
   includeFailing: boolean,
-  { voice, preferFreeRoutes = false, requiredParameters = [], withinCaps, pricesOf, routerTakes }: RoutePlanOptions,
+  { voice, preferFreeRoutes = false, requiredParameters = [], withinCaps, pricesOf, routerRanked }: RoutePlanOptions,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, { routerTakes, preferFreeRoutes })
+    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, routerRanked)
     for (const offer of offers) {
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
@@ -575,7 +566,7 @@ export function resolvePeerRoutePlan(
     if (requestedService) {
       for (const includeFailing of healthPasses) {
         let pool = candidates.flatMap((provider) =>
-          findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, options).map((offer) => ({ provider, offer })))
+          findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, options.routerRanked).map((offer) => ({ provider, offer })))
         const prefer = (keep: (candidate: (typeof pool)[number]) => boolean): void => {
           const kept = pool.filter(keep)
           if (kept.length > 0) pool = kept
@@ -613,7 +604,7 @@ export function resolvePeerRoutePlan(
     const hasAdvertisedCanonicalOffer = candidates.some(
       (provider) => findAdvertisedServiceOffer(peer, provider, requestedService, true) !== null,
     )
-    if (hasAdvertisedCanonicalOffer || options.routerTakes) return null
+    if (hasAdvertisedCanonicalOffer) return null
   }
 
   return selectProviderByProtocol(

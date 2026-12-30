@@ -11293,55 +11293,6 @@ test('a provider over the price cap does not hide the seller\'s other one in a r
   assert.deepEqual([candidate!.eligible, candidate!.inputUsdPerMillion], [true, 1])
 })
 
-test('a router\'s pick is sent under the name it picked, not the seller\'s cheaper name over the router\'s price limit', async () => {
-  const { proxy, peers, calls, client } = makeRankedRoutingFixture([])
-  const seller = peers[0]!
-  seller.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: {
-    'glm-5.3': { inputUsdPerMillion: 3, outputUsdPerMillion: 3 },
-    'glm-5-3': { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 8, outputUsdPerMillion: 8 }] },
-  } } } as unknown as PeerInfo['providerPricing']
-  seller.providerServiceApiProtocols = { openai: { services: { 'glm-5.3': ['openai-chat-completions'], 'glm-5-3': ['openai-chat-completions'] } } }
-  client.listModels = async () => [{ id: 'glm-5.3', maxPricing: { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 5 } }]
-  const ask = () => invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hi' }] } }))
-  const models = () => calls.requests.splice(0).map(({ request }) => JSON.parse(Buffer.from(request.body).toString()).model)
-  // The router names the seller, or only the model.
-  for (const named of [true, false]) {
-    client.selectRoute = async (_request, _peers, { candidates }) => candidates.map(({ serviceId, peerId, provider }) => (named ? { serviceId, peerId, provider } : { serviceId }))
-    const response = await ask()
-    assert.equal(response.statusCode, 200, response.body)
-    assert.deepEqual(models(), ['glm-5.3'])
-    // A seller that stops listing the name before the request is sent is not asked for its other one.
-    const services = seller.providerPricing!.openai!.services!
-    const protocols = seller.providerServiceApiProtocols!.openai!.services
-    const [price, protocol] = [services['glm-5.3']!, protocols['glm-5.3']!]
-    const pick = client.selectRoute
-    client.selectRoute = async (...args) => {
-      const routes = await pick(...args)
-      delete services['glm-5.3']
-      delete protocols['glm-5.3']
-      return routes
-    }
-    assert.equal((await ask()).statusCode, 502)
-    assert.deepEqual(models(), [])
-    services['glm-5.3'] = price
-    protocols['glm-5.3'] = protocol
-    // Nor is the pick sent to its other provider once the one it named is no longer announced, or has lost the model.
-    const { providers, providerPricing, providerServiceApiProtocols } = seller
-    for (const announced of [['other'], ['openai', 'other']]) {
-      client.selectRoute = async (...args) => {
-        const routes = await pick(...args)
-        seller.providers = announced
-        seller.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }, other: providerPricing!.openai! }
-        seller.providerServiceApiProtocols = { other: providerServiceApiProtocols!.openai! }
-        return routes
-      }
-      assert.equal((await ask()).statusCode, 502)
-      assert.deepEqual(models(), [])
-      Object.assign(seller, { providers, providerPricing, providerServiceApiProtocols })
-    }
-  }
-})
-
 test('a request of no known protocol goes to the provider that passed the price cap, automatic and pinned', async () => {
   const cheap = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
   const dear = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 }
@@ -11357,45 +11308,31 @@ test('a request of no known protocol goes to the provider that passed the price 
   }
 })
 
-test('a router\'s pick is not sent to a seller over the router\'s own price limit, also when its price rises after the ranking', async () => {
-  const dear = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 }
-  for (const over of [dear, { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 200_000, ...dear }] }]) {
+test('a router\'s pick reaches an offer with context tiers only when the router ranked it, so its price limit holds on every tier', async () => {
+  const tiered = { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 8, outputUsdPerMillion: 8 }] }
+  const ask = async (limit: number, named: boolean, seller: (peer: PeerInfo) => void, afterRanking = (_peer: PeerInfo) => {}) => {
     const { proxy, peers, calls, client } = makeRankedRoutingFixture([])
-    client.listModels = async () => [{ id: 'model-a', maxPricing: { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 5 } }]
-    const [preferred, other, third] = peers as [PeerInfo, PeerInfo, PeerInfo]
-    preferred.reputationScore = 100
-    // Listed by its speech protocol, this one shows no token price to judge.
-    third.reputationScore = 100
-    third.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-audio-speech', 'openai-chat-completions'] } } }
-    const raise = (peer: PeerInfo) => { peer.providerPricing!.openai!.services!['model-a'] = over }
-    raise(preferred)
-    raise(third)
-    const ask = async (named: boolean, before = () => {}) => {
-      client.selectRoute = async (_request, _peers, { candidates }) => {
-        before()
-        return candidates.map(({ serviceId, peerId, provider }) => (named ? { serviceId, peerId, provider } : { serviceId }))
-      }
-      const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hi' }] } }))
-      return [statusCode, ...calls.requests.splice(0).map(({ peer }) => peer.peerId[0])]
+    peers[0]!.reputationScore = 100
+    seller(peers[0]!)
+    client.listModels = async () => [{ id: 'model-a', maxPricing: { inputUsdPerMillion: limit, cachedInputUsdPerMillion: limit, outputUsdPerMillion: limit } }]
+    client.selectRoute = async (_request, _peers, { candidates }) => {
+      afterRanking(peers[0]!)
+      return candidates.map(({ serviceId, peerId, provider }) => (named ? { serviceId, peerId, provider } : { serviceId }))
     }
-    for (const named of [false, true]) assert.deepEqual(await ask(named), [200, 'b'])
-    const price = other.providerPricing!.openai!.services!['model-a']!
-    for (const named of [false, true]) {
-      assert.deepEqual(await ask(named, () => raise(other)), [502])
-      other.providerPricing!.openai!.services!['model-a'] = price
-    }
+    const { statusCode, body } = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hi' }] } }))
+    assert.equal(statusCode, 200, body)
+    return calls.requests.map(({ peer, request }) => `${peer.peerId[0]}/${JSON.parse(Buffer.from(request.body).toString()).model}`)
+  }
+  const services = (peer: PeerInfo) => peer.providerPricing!.openai!.services as Record<string, object>
+  // The router names the seller, or only the model.
+  for (const named of [true, false]) {
+    assert.deepEqual(await ask(5, named, (peer) => { services(peer)['model-a'] = tiered }), ['b/model-a'])
+    assert.deepEqual(await ask(8, named, (peer) => { services(peer)['model-a'] = tiered }), ['a/model-a'])
+    // A second name of the model, listed after the ranking.
+    assert.deepEqual(await ask(5, named, () => {}, (peer) => {
+      services(peer)['MODEL-A'] = { ...tiered, inputUsdPerMillion: 0.5 }
+      ;(peer.providerServiceApiProtocols!.openai!.services as Record<string, string[]>)['MODEL-A'] = ['openai-chat-completions']
+    }), ['a/model-a'])
   }
 })
 
-test('a router\'s pick is not sent to a seller whose free chat stands beside paid speech', async () => {
-  const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a' }])
-  const mixed = peers[0]!
-  mixed.reputationScore = 100
-  mixed.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } }
-  mixed.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-audio-speech', 'openai-chat-completions'] } } }
-  mixed.providerServiceUnitBillingModels = { openai: { services: { 'model-a': { 'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.05 }] } } } } }
-  // Of no known protocol, so it is billed by the first one the seller lists: speech.
-  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/models/custom-operation', body: { model: 'antseed', input: 'Hi' } }))
-  assert.equal(response.statusCode, 200, response.body)
-  assert.notEqual(calls.requests[0]!.peer.peerId, mixed.peerId)
-})
