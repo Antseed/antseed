@@ -25,7 +25,10 @@ export function readImageDimensions(bytes: Uint8Array): ImageDimensions | null {
 /** A file's byte at an offset, or -1 after its end. */
 type ByteAt = (offset: number) => number;
 
-/** `head` is the start of the file, 30 bytes or more unless it is shorter: every format but JPEG has its size there. */
+/** Every format but JPEG has its size in this many bytes. */
+const HEAD_BYTES = 30;
+
+/** `head` is the start of the file, `HEAD_BYTES` or more unless it is shorter. */
 function dimensionsOf(head: Uint8Array, byteAt: ByteAt): ImageDimensions | null {
   const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
   const dimensions = pngDimensions(view) ?? jpegDimensions(byteAt) ?? webpDimensions(view) ?? gifDimensions(view);
@@ -35,24 +38,33 @@ function dimensionsOf(head: Uint8Array, byteAt: ByteAt): ImageDimensions | null 
 /** Base64 decoders disagree on some characters. All skip the others that are not base64. */
 interface Base64Decoder {
   /** Takes `-` and `_` for the URL-safe `+` and `/`, instead of skipping them. */
-  urlSafe: boolean;
+  urlSafe?: boolean;
   /** Reads only the low byte of a character above 0xFF, instead of skipping it. */
-  lowByte: boolean;
+  lowByte?: boolean;
+  /** Takes `%41` for the `A` it stands for in a URL, instead of skipping the `%` and reading `41`. */
+  percent?: boolean;
 }
+
+/** The characters met so far that a decoder with the option of that name reads differently. */
+type CharactersMet = Record<keyof Base64Decoder, boolean>;
 
 /**
  * The sizes a base64 image has for the clients that decode it. More than one when their decoders read different images
- * out of it: Node's takes the URL-safe alphabet and low bytes, Python's skips both. Decodes only as much as the size needs.
+ * out of it: Node's takes the URL-safe alphabet and low bytes, Python's skips both, and either may be given the text as a
+ * `data:` URL, which is unescaped first. Decodes only as much as the size needs.
  */
 export function readImageDimensionsFromBase64(text: string): ImageDimensions[] {
-  const first = decodedDimensions(text, { urlSafe: true, lowByte: false });
-  // Where the first one read no such character, the others read the same bytes.
-  const found = [
-    first.dimensions,
-    first.sawUrlSafe ? decodedDimensions(text, { urlSafe: false, lowByte: false }).dimensions : null,
-    first.sawHighByte ? decodedDimensions(text, { urlSafe: true, lowByte: true }).dimensions : null,
-  ].filter((dimensions) => dimensions !== null);
-  return found.filter(({ width, height }, index) => found.findIndex((other) => other.width === width && other.height === height) === index);
+  // Where a reading met no such character, one with that option reads the same bytes.
+  const met: CharactersMet = { urlSafe: false, lowByte: false, percent: false };
+  const found = [decodedDimensions(text, { urlSafe: true }, met)];
+  if (met.urlSafe) found.push(decodedDimensions(text, {}, met));
+  if (met.lowByte) found.push(decodedDimensions(text, { urlSafe: true, lowByte: true }, met));
+  if (met.percent) {
+    found.push(decodedDimensions(text, { percent: true }, met));
+    if (met.urlSafe || met.lowByte) found.push(decodedDimensions(text, { urlSafe: true, lowByte: true, percent: true }, met));
+  }
+  return found.filter((dimensions, index): dimensions is ImageDimensions => dimensions !== null
+    && found.findIndex((other) => other?.width === dimensions.width && other.height === dimensions.height) === index);
 }
 
 /** The value of each base64 character, by its code; -1 for any other. */
@@ -65,8 +77,8 @@ URL_SAFE_VALUES[0x5f] = 63;
 /** Bytes decoded at a time. */
 const WINDOW_BYTES = 3 * 1024;
 
-/** The size of a base64 image for one decoder, and whether that met characters another one reads differently. */
-function decodedDimensions(text: string, { urlSafe, lowByte }: Base64Decoder): { dimensions: ImageDimensions | null; sawUrlSafe: boolean; sawHighByte: boolean } {
+/** The size of a base64 image for one decoder. Notes in `met` the characters another one reads differently. */
+function decodedDimensions(text: string, { urlSafe, lowByte, percent }: Base64Decoder, met: CharactersMet): ImageDimensions | null {
   const values = urlSafe ? URL_SAFE_VALUES : BASE64_VALUES;
   // The text can be tens of megabytes, and all of it can be metadata: one window is held, never a copy.
   const window = new Uint8Array(Math.min(WINDOW_BYTES, text.length));
@@ -75,19 +87,30 @@ function decodedDimensions(text: string, { urlSafe, lowByte }: Base64Decoder): {
   let next = 0;
   let bits = 0;
   let bitCount = 0;
-  let sawUrlSafe = false;
-  let sawHighByte = false;
   const decodeNextWindow = (): void => {
     start += length;
     length = 0;
     while (length < window.length && next < text.length) {
       let code = text.charCodeAt(next);
       next += 1;
-      if (code > 0xff) {
-        sawHighByte = true;
+      if (code === 0x25) {
+        met.percent = true;
+        if (percent) {
+          // A URL's line breaks and tabs are dropped before it is unescaped, also inside an escape.
+          const first = afterLineBreaks(text, next);
+          const second = afterLineBreaks(text, first + 1);
+          // Negative when either is no digit: then the `%` stands for itself.
+          const escaped = (hexValue(text.charCodeAt(first)) << 4) | hexValue(text.charCodeAt(second));
+          if (escaped >= 0) {
+            code = escaped;
+            next = second + 1;
+          }
+        }
+      } else if (code > 0xff) {
+        met.lowByte = true;
         if (lowByte) code &= 0xff;
       }
-      if (code === 0x2d || code === 0x5f) sawUrlSafe = true;
+      if (code === 0x2d || code === 0x5f) met.urlSafe = true;
       const value = code < 128 ? values[code]! : -1;
       if (value < 0) continue;
       bits = ((bits << 6) | value) & 0xffff;
@@ -99,12 +122,26 @@ function decodedDimensions(text: string, { urlSafe, lowByte }: Base64Decoder): {
     }
   };
   decodeNextWindow();
-  const dimensions = dimensionsOf(window.subarray(0, length), (offset) => {
+  // The start is kept apart: the window moves on while a JPEG is read, and the other formats look at the start after that.
+  return dimensionsOf(window.slice(0, Math.min(HEAD_BYTES, length)), (offset) => {
     while (length > 0 && offset >= start + length) decodeNextWindow();
     // Undefined before the window: `jpegDimensions` only reads forward.
     return length > 0 ? window[offset - start]! : -1;
   });
-  return { dimensions, sawUrlSafe, sawHighByte };
+}
+
+/** The first position from `index` on that holds no tab or line break. */
+function afterLineBreaks(text: string, index: number): number {
+  let position = index;
+  for (let code = text.charCodeAt(position); code === 0x09 || code === 0x0a || code === 0x0d; code = text.charCodeAt(position)) position += 1;
+  return position;
+}
+
+/** The value of a hexadecimal digit's character code; -1 for any other. */
+function hexValue(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  const lower = code | 0x20;
+  return lower >= 0x61 && lower <= 0x66 ? lower - 0x57 : -1;
 }
 
 /** Whether the bytes at `offset` are `text`, one character per byte. */

@@ -277,22 +277,16 @@ describe('images of another size than the request asked for', () => {
     }
   });
 
-  it('refuses a base64 image whose size differs when standard decoders skip underscores', () => {
-    const com1 = new Uint8Array(34);
-    com1.set([0xff, 0xfe, 0x00, 0x20]);
-    const com2 = new Uint8Array(4098);
-    com2.set([0xff, 0xfe, 0x10, 0x00]);
-    const realSof = new Uint8Array([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x02, 0x00, 0x02, 0x00, 0x01, 0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x02, 0xff, 0xd9]);
-    const raw = new Uint8Array(2 + com1.length + com2.length + realSof.length);
-    raw.set([0xff, 0xd8], 0);
-    raw.set(com1, 2);
-    raw.set(com2, 2 + com1.length);
-    raw.set(realSof, 2 + com1.length + com2.length);
-    const chars = Buffer.from(raw).toString('base64').split('');
-    const altSof = Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x04, 0x00, 0x06, 0x00, 0x01, 0x01, 0x11, 0x00, 0x00, 0x00]).toString('base64');
-    for (let i = 0; i < altSof.length; i += 1) chars[5383 + i] = altSof[i]!;
-    const clean = chars.join('');
-    const encoded = `${clean.slice(0, 6)}_${clean.slice(6)}`;
+  it.each<[string, number, (text: string) => string]>([
+    ['standard decoders skip underscores', 5_383, (text) => `${text.slice(0, 6)}_${text.slice(6)}`],
+    ['a data URL decodes an escaped character', 4_855, (text) => `${text.slice(0, 6)}%41${text.slice(7)}`],
+  ])('refuses a base64 image whose size differs when %s', (_name, decoyAt, encode) => {
+    // A 512x512 JPEG behind two comments; the second holds a frame of the requested size, for decoders that misread the first one's length.
+    const frame = (width: number, height: number) => [0xff, 0xc0, 0, 11, 8, height >> 8, height & 0xff, width >> 8, width & 0xff, 1, 1, 0x11, 0];
+    const comment = (length: number) => [0xff, 0xfe, (length + 2) >> 8, (length + 2) & 0xff, ...Array<number>(length).fill(0)];
+    const text = Buffer.from([0xff, 0xd8, ...comment(30), ...comment(4_094), ...frame(512, 512), 0xff, 0xd9]).toString('base64');
+    const decoy = Buffer.from(frame(1536, 1024)).toString('base64').replace(/=+$/, '');
+    const encoded = encode(text.slice(0, decoyAt) + decoy + text.slice(decoyAt + decoy.length));
     for (const streamed of [false, true]) {
       expect(bill('1536x1024', [{ b64_json: encoded }], streamed)).toMatchObject({
         cost: 0n, images: 0, tokens: 0,
