@@ -64,6 +64,8 @@ export interface BuyerSellerStackOptions {
   depositUsdc?: bigint;
   /** What the buyer's connection tells the seller it can do. Default: nothing. */
   buyerCapabilities?: string[];
+  /** A seller from before the catch-up prompt that follows a landed top-up. */
+  olderSeller?: boolean;
 }
 
 export interface BuyerSellerStack {
@@ -91,8 +93,11 @@ export interface BuyerSellerStack {
   buyer: BuyerPaymentManager;
   /** The buyer's view of the seller, which a test may change between requests. */
   peer: PeerInfo;
+  /** The seller's payment manager. */
+  seller: SellerPaymentManager;
+  buyerPeerId: string;
   /** The buyer asks the seller to close the live channel, signing first for what it still owes. */
-  close(): Promise<CloseChannelResultPayload>;
+  close(options?: { timeoutMs?: number }): Promise<CloseChannelResultPayload>;
   cleanup(): void;
 }
 
@@ -120,7 +125,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     dataDir: join(directory, 'buyer'),
   }, buyerStore);
   buyer.setSigner(buyerIdentity.wallet);
-  const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore);
+  const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore, options.olderSeller ? undefined : () => sellerPayment);
 
   const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,
@@ -249,7 +254,9 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     buyerVerified: () => buyer.getVerifiedCost(sellerIdentity.peerId),
     buyer,
     peer,
-    close: () => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide),
+    seller,
+    buyerPeerId: buyerIdentity.peerId,
+    close: (closeOptions) => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide, closeOptions),
     totalSigned: () => [...signedByChannel().values()].reduce((a, b) => a + b, 0n),
     cleanup: () => {
       negotiator.cleanup();

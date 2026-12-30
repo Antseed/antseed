@@ -2,9 +2,10 @@ import type {JSX} from 'react';
 import {Section, SectionHead} from '../../components';
 import {Point, PointsRow} from '../../parts/PointsRow';
 import {CommandChip, JOIN_BUYER_SKILL_COMMAND} from '../../parts/CommandChip';
+import {agentPrompt} from '@site/src/lib/agentPrompt';
 import styles from './Skill.module.css';
 
-/** The four steps in skills/join-buyer/SKILL.md, which the command installs (and /skill.md serves). */
+/** The four steps in skills/join-buyer/SKILL.md, which /skill.md serves (and the gh command installs). */
 const STEPS = [
   {title: 'Install', text: 'Installs the Antseed CLI on the machine the agent runs on.'},
   {title: 'Start', text: 'Starts your local endpoint. No account, no API key.'},
@@ -12,7 +13,7 @@ const STEPS = [
   {title: 'Run', text: 'Points itself at the endpoint and picks a model. Every call goes to the best provider.'},
 ] as const;
 
-/** What the skill does: its four steps in a row, and the command that installs it. */
+/** What the skill does: its four steps in a row, and the line to paste into an agent. */
 export default function Skill(): JSX.Element {
   return (
     <Section cmp="agents/skill" id="skill" labelledBy="skill-title" railClassName={styles.rail}>
@@ -32,7 +33,10 @@ export default function Skill(): JSX.Element {
           </Point>
         ))}
       </PointsRow>
-      <div className={styles.command} data-rv=""><CommandChip command={JOIN_BUYER_SKILL_COMMAND} /></div>
+      <div className={styles.command} data-rv="">
+        <CommandChip command={agentPrompt(null)} shell={false} />
+        <p className={styles.alt}>Or install it with the GitHub CLI: <code>{JOIN_BUYER_SKILL_COMMAND}</code></p>
+      </div>
     </Section>
   );
 }

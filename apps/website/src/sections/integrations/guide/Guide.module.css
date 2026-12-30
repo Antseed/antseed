@@ -89,3 +89,6 @@
   .exports[open] summary { margin-bottom: 0; }
   .links a { padding-block: 10px; margin-block: -10px; }
 }
+
+.agentSetup { display: flex; flex-direction: column; gap: 12px; padding: 24px; border: 1px solid var(--site-tile-line); border-radius: var(--site-radius-card); background: var(--site-tile); }
+.agentSetupTitle { font: 500 16px/24px var(--site-font); color: var(--site-text); }
