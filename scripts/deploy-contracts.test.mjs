@@ -67,10 +67,9 @@ import {
 } from './deployments/m006.mjs';
 import {
   activationRecords as m007ActivationRecords, DEPLOYMENTS as M007_DEPLOYMENTS, expectedConstructorArguments as m007ConstructorArguments,
-  migration as m007, parseOptionalWiring as parseM007OptionalWiring, OPTIONAL_ENV as M007_OPTIONAL_ENV, RELEASE as M007_RELEASE,
+  migration as m007, RELEASE as M007_RELEASE,
   V2_MINTER_ID, wired as m007Wired,
 } from './deployments/m007.mjs';
-import { assertDotEnvMatches } from './deployments/runtime/env.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
 const ADDRESS = {
@@ -3035,79 +3034,23 @@ test('M007 is active only once its modules have their slots and the rewards have
     assert.equal(isWired({ slots: { [module]: '0' } }), false, 'stopped before the slot');
     assert.equal(isWired({ slots: { [module]: '4' } }), false, 'another slot');
   }
-  // No start epoch was asked for; rewards that never started still keep the deployment ready.
+  // Rewards that never started keep the deployment ready.
   assert.equal(isWired({ start: M007_REWARDS_OFF }), false, 'rewards off');
   assert.equal(isWired({ start: `${M007_REWARDS_OFF} [1.844e19]` }), false, 'rewards off, as cast prints it');
   // What the owner changed afterwards is the owner's: still active.
   assert.equal(isWired({ start: '9' }), true);
 });
 
-test('M007 parses optional wiring and checks pending rewards and auditors before active', () => {
-  const auditorA = '0x0000000000000000000000000000000000000a01';
-  const auditorB = '0x0000000000000000000000000000000000000a02';
-  assert.deepEqual(parseM007OptionalWiring({}), {});
-  assert.deepEqual(parseM007OptionalWiring({
-    V2_REWARDS_START_EPOCH: '5',
-    V2_AUDITORS: ` ${auditorA} , ${auditorB} `,
-    V2_AUDITOR_ROLE_MASK: '17',
-  }), {
-    rewardsStartEpoch: 5,
-    auditors: [auditorA, auditorB],
-    auditorRoleMask: 17,
-  });
-  assert.throws(() => parseM007OptionalWiring({ V2_REWARDS_START_EPOCH: '18446744073709551615' }), /V2_REWARDS_START_EPOCH/);
-  assert.throws(() => parseM007OptionalWiring({ V2_AUDITORS: M004_ZERO }), /nonzero addresses/);
-
-  const base = m007Checkpoint({
-    rewardsStartEpoch: 5,
-    auditors: [auditorA, auditorB],
-    auditorRoleMask: 17,
-  });
-  const makeReader = (state) => (_rpcUrl, address, signature, args = []) => {
-    if (signature.startsWith('moduleSlotPlusOne')) return M007_SLOTS_PLUS_ONE[args[0]];
-    if (signature === 'rewardsStartEpoch()(uint64)') return String(state.kbfStart);
-    if (signature === 'revocationNonce()(uint256)') return String(state.revocationNonce);
-    if (signature === 'roles(address)(uint32)') return String(state.roles[args[0]] ?? 0);
-    assert.fail(`unexpected read ${address} ${signature}`);
-  };
-
-  const complete = {
-    kbfStart: '5',
-    revocationNonce: 0, roles: { [auditorA]: 17, [auditorB]: 17 },
-  };
-  assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader(complete)), true);
-  // Interrupted after the audit, before each optional step:
-  assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({ ...complete, kbfStart: M007_REWARDS_OFF })), false, 'pending rewards start epoch');
-  assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({ ...complete, roles: { [auditorA]: 17, [auditorB]: 0 } })), false, 'pending second auditor');
-  // Deliberate non-default owner changes stay active:
-  assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({
-    kbfStart: '9',
-    revocationNonce: 0, roles: { [auditorA]: 25, [auditorB]: 1 },
-  })), true, 'non-default owner changes count as wired');
-  // Revoked auditor after revocationNonce > 0 is satisfied without re-approving:
-  assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({
-    ...complete, revocationNonce: 1, roles: { [auditorA]: 0, [auditorB]: 17 },
-  })), true, 'revocationNonce > 0 treats bootstrap auditors as satisfied');
-});
-
 /** A mocked chain for `m007.observe`: the test sets what it reads back through `state`. Any command but git and cast fails. */
 async function m007ObserveFixture(t) {
   const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m007-observe-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const envKeys = [
-    'VERIFICATION_OWNER', 'V2_REWARDS_START_EPOCH',
-    'V2_AUDITORS', 'V2_AUDITOR_ROLE_MASK',
-    'KBF_SLOT_ENABLED', 'KBF_SLOT_MIN_SELLER_CAP_BPS', 'KBF_SLOT_MIN_BUYER_CAP_BPS',
-    'KBF_SLOT_MAX_SELLER_BONUS_BPS', 'KBF_SLOT_MAX_BUYER_BONUS_BPS', 'KBF_SLOT_CAN_REVOKE_BONUSES',
-  ];
-  for (const key of envKeys) {
-    const original = process.env[key];
-    delete process.env[key];
-    t.after(() => {
-      if (original === undefined) delete process.env[key];
-      else process.env[key] = original;
-    });
-  }
+  const originalOwner = process.env.VERIFICATION_OWNER;
+  delete process.env.VERIFICATION_OWNER;
+  t.after(() => {
+    if (originalOwner === undefined) delete process.env.VERIFICATION_OWNER;
+    else process.env.VERIFICATION_OWNER = originalOwner;
+  });
 
   const M007_ARTIFACTS = [
     'AntseedAuditorRegistry', 'AntseedVerificationRegistry', 'AntseedVerificationRewards', 'AntseedKbfAuditsV2',
@@ -3123,8 +3066,6 @@ async function m007ObserveFixture(t) {
     if ([...artifactFiles.values()].includes(file)) {
       return JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } });
     }
-    // packages/contracts/.env is this folder's, so a developer's own file never reaches these tests.
-    if (file === path.join(CONTRACTS_ROOT, '.env')) return realReadFile(path.join(directory, '.env'), ...args);
     return realReadFile(file, ...args);
   });
   t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
@@ -3154,12 +3095,8 @@ async function m007ObserveFixture(t) {
 
   const state = {
     chainId: 8453,
-    currentEpoch: 10,
-    firstEpoch: 11,
     deployed: false,
     kbfStart: M007_REWARDS_OFF,
-    revocationNonce: 0,
-    auditorRole: 0,
     /** Replies that replace the defaults, by `<address> <signature>`. */
     replies: {},
   };
@@ -3199,139 +3136,29 @@ async function m007ObserveFixture(t) {
         return { status: 0, stdout: M007_SLOTS_PLUS_ONE[callArgs[0]] ?? '0', stderr: '' };
       }
       if (signature === 'rewardsStartEpoch()(uint64)') return { status: 0, stdout: String(state.kbfStart), stderr: '' };
-      if (signature === 'currentEpoch()(uint256)') return { status: 0, stdout: String(state.currentEpoch), stderr: '' };
-      if (signature === 'firstEpoch()(uint64)') return { status: 0, stdout: String(state.firstEpoch), stderr: '' };
-      if (signature === 'revocationNonce()(uint256)') return { status: 0, stdout: String(state.revocationNonce), stderr: '' };
-      if (signature === 'roles(address)(uint32)') return { status: 0, stdout: String(state.auditorRole), stderr: '' };
       assert.fail(`unexpected call ${address} ${signature}`);
     }
     assert.fail(`unexpected command ${command} ${args}`);
   });
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
-  return { directory, envKeys, makeContext, state };
+  return { directory, makeContext, state };
 }
 
-test('M007 observe checkpoints optional wiring and stays ready until it is applied', async (t) => {
-  const { envKeys, makeContext, state } = await m007ObserveFixture(t);
-  const auditorA = '0x0000000000000000000000000000000000000a01';
-
-  // 1. A first run without optional wiring records no optional field on base-mainnet.
+test('M007 observe pins N at the first run and stays ready until the wiring is complete', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
-  const plain = await m007.observe(makeContext(8453, 'plain'));
-  assert.equal(plain.state, 'ready');
-  assert.equal(Object.hasOwn(plain.deployment.checkpoint, 'kbfShareBps'), false, 'no per-audit share');
-  assert.equal(plain.deployment.checkpoint.deploymentNonce, 40);
-  assert.equal(Object.hasOwn(plain.deployment.checkpoint, 'rewardsStartEpoch'), false, 'left to the script');
-  assert.equal(plain.deployment.effectiveRewardsStartEpoch, 11, 'fresh deployment plans E+1');
-
-  // 2. A first run with optional wiring persists every field and binds it into environment().
-  process.env.V2_REWARDS_START_EPOCH = '5';
-  process.env.V2_AUDITORS = auditorA;
-  process.env.V2_AUDITOR_ROLE_MASK = '17';
-
-  const optCtx = makeContext(8453, 'optional-wiring');
-  const first = await m007.observe(optCtx);
-  assert.equal(first.state, 'ready');
-  assert.equal(first.deployment.checkpoint.rewardsStartEpoch, 5);
-  assert.deepEqual(first.deployment.checkpoint.auditors, [auditorA]);
-  assert.equal(first.deployment.checkpoint.auditorRoleMask, 17);
-
-  // Environment binds checkpointed optional wiring even if env/extra differ.
-  const bound = m007.environment(optCtx, first, { verificationOwner: ADDRESS.ants }, {
-    V2_REWARDS_START_EPOCH: '99', V2_AUDITORS: ADDRESS.registry,
-  });
-  assert.equal(bound.V2_REWARDS_START_EPOCH, '5');
-  assert.equal(bound.V2_AUDITORS, auditorA);
-  assert.equal(bound.V2_AUDITOR_ROLE_MASK, '17');
-
-  // 3. An interrupted broadcast: all contracts deployed, slots and audits set, optional wiring still pending.
-  const partialCheckpoint = {
-    ...m007Checkpoint({
-      rewardsStartEpoch: 5,
-      auditors: [auditorA], auditorRoleMask: 17,
-    }),
-  };
-  await writeJsonAtomic(optCtx.checkpointFile, partialCheckpoint);
-  state.deployed = true;
-  // Clear ambient optional env vars to prove resume reads them from the checkpoint.
-  for (const key of envKeys) delete process.env[key];
-  assert.equal((await m007.observe(optCtx)).state, 'ready', 'stays ready while optional rewards/auditors are pending');
-
-  // Applying the rewards start still leaves auditors pending -> still ready.
-  state.kbfStart = '5';
-  assert.equal((await m007.observe(optCtx)).state, 'ready', 'stays ready while auditor bootstrap is pending');
-
-  // Applying auditor role completes wiring -> active.
-  state.auditorRole = 17;
-  assert.equal((await m007.observe(optCtx)).state, 'active', 'active once all requested optional wiring is applied');
-
-  // Conflicting optional wiring on resume is rejected.
-  process.env.V2_REWARDS_START_EPOCH = '9';
-  await assert.rejects(m007.observe(optCtx), /optional wiring differs/);
-  delete process.env.V2_REWARDS_START_EPOCH;
-});
-
-const M007_KBF_SLOT_ENV = {
-  KBF_SLOT_ENABLED: 'false', KBF_SLOT_MIN_SELLER_CAP_BPS: '0', KBF_SLOT_MIN_BUYER_CAP_BPS: '500',
-  KBF_SLOT_MAX_SELLER_BONUS_BPS: '1500', KBF_SLOT_MAX_BUYER_BONUS_BPS: '10000', KBF_SLOT_CAN_REVOKE_BONUSES: 'true',
-};
-const M007_KBF_SLOT_SETTINGS = {
-  kbfSlotEnabled: false, kbfSlotMinSellerCapBps: 0, kbfSlotMinBuyerCapBps: 500,
-  kbfSlotMaxSellerBonusBps: 1500, kbfSlotMaxBuyerBonusBps: 10000, kbfSlotCanRevokeBonuses: true,
-};
-
-test('M007 takes KBF slot guardrails as true or false and 0 to 10000 bps', () => {
-  assert.deepEqual(parseM007OptionalWiring(M007_KBF_SLOT_ENV), M007_KBF_SLOT_SETTINGS);
-  assert.deepEqual(parseM007OptionalWiring({ KBF_SLOT_ENABLED: ' ', KBF_SLOT_MAX_SELLER_BONUS_BPS: '' }), {}, 'empty is unset');
-  for (const name of Object.keys(M007_KBF_SLOT_ENV)) {
-    const isBps = name.endsWith('_BPS');
-    for (const value of isBps ? ['10001', '-1', '1.5', 'true'] : ['1', '0', 'yes', 'TRUE']) {
-      assert.throws(() => parseM007OptionalWiring({ [name]: value }), new RegExp(`${name} must be`), `${name}=${value}`);
-    }
-  }
-});
-
-test('M007 keeps the first run\'s KBF slot guardrails on resume and refuses others', async (t) => {
-  const { envKeys, makeContext, state } = await m007ObserveFixture(t);
-  process.env.VERIFICATION_OWNER = ADDRESS.ants;
-  process.env.KBF_SLOT_MAX_SELLER_BONUS_BPS = '10001';
-  await assert.rejects(m007.observe(makeContext(8453, 'bad-slot')), /KBF_SLOT_MAX_SELLER_BONUS_BPS must be an integer from 0 to 10000/);
-
-  Object.assign(process.env, M007_KBF_SLOT_ENV);
-  const context = makeContext(8453, 'slot');
+  const context = makeContext(8453, 'plain');
   const first = await m007.observe(context);
-  const saved = first.deployment.checkpoint;
-  for (const [field, value] of Object.entries(M007_KBF_SLOT_SETTINGS)) assert.equal(saved[field], value, field);
+  assert.equal(first.state, 'ready');
+  assert.equal(first.deployment.checkpoint.deploymentNonce, 40);
 
-  // The broadcast stopped after the creates, before the slot was set.
-  await writeJsonAtomic(context.checkpointFile, m007Checkpoint(M007_KBF_SLOT_SETTINGS));
+  // An interrupted broadcast: all contracts deployed, slots and audits set, the rewards start still pending.
+  await writeJsonAtomic(context.checkpointFile, m007Checkpoint());
   state.deployed = true;
-  for (const key of envKeys) delete process.env[key];
-  const resumed = await m007.observe(context);
-  assert.equal(resumed.state, 'ready');
-  const signers = { verificationOwner: ADDRESS.ants };
-  const bound = m007.environment(context, resumed, signers, { KBF_SLOT_ENABLED: 'true' });
-  for (const [name, value] of Object.entries(M007_KBF_SLOT_ENV)) assert.equal(bound[name], value, `${name} from the checkpoint`);
-
-  // The same values again are fine; each changed one is refused.
-  Object.assign(process.env, M007_KBF_SLOT_ENV);
-  assert.equal((await m007.observe(context)).state, 'ready');
-  for (const name of Object.keys(M007_KBF_SLOT_ENV)) {
-    process.env[name] = name.endsWith('_BPS') ? '7' : String(M007_KBF_SLOT_ENV[name] !== 'true');
-    await assert.rejects(m007.observe(context), /optional wiring differs/, name);
-    process.env[name] = M007_KBF_SLOT_ENV[name];
-  }
-
-  // A first run without them records none: a resume cannot add one, and the script keeps its own defaults.
-  for (const key of envKeys) delete process.env[key];
-  const plain = makeContext(8453, 'plain-slot');
-  await writeJsonAtomic(plain.checkpointFile, m007Checkpoint());
-  const observed = await m007.observe(plain);
-  const unbound = m007.environment(plain, observed, signers, { KBF_SLOT_ENABLED: 'false' });
-  for (const name of Object.keys(M007_KBF_SLOT_ENV)) assert.equal(Object.hasOwn(unbound, name), false, name);
-  process.env.KBF_SLOT_ENABLED = 'false';
-  await assert.rejects(m007.observe(plain), /optional wiring differs/);
+  assert.equal((await m007.observe(context)).state, 'ready', 'stays ready while the rewards start is pending');
+  state.kbfStart = '11';
+  assert.equal((await m007.observe(context)).state, 'active');
 });
 
 test('M007 stays active once recorded, whatever its owner hands over or swaps, and still checks what cannot change', async (t) => {
@@ -3399,7 +3226,7 @@ test('M007 stays active once recorded, whatever its owner hands over or swaps, a
 test('M007 never redoes its wiring once recorded: rewards turned off stay as the owner set them', async (t) => {
   const { directory, makeContext, state } = await m007ObserveFixture(t);
   const rewardsOff = state.kbfStart;
-  const checkpoint = m007Checkpoint({ rewardsStartEpoch: 5 });
+  const checkpoint = m007Checkpoint();
   const context = makeContext(8453, 'recorded');
   await writeJsonAtomic(context.checkpointFile, checkpoint);
   state.deployed = true;
@@ -3433,7 +3260,7 @@ test('M007 never redoes its wiring once recorded: rewards turned off stay as the
 
 test('M007 repairs missing current.json from recorded history even after ownership transfer with old receipts on disk', async (t) => {
   const { directory, makeContext, state } = await m007ObserveFixture(t);
-  const checkpoint = m007Checkpoint({ rewardsStartEpoch: 5 });
+  const checkpoint = m007Checkpoint();
   const context = makeContext(8453, 'history-repair');
   const { record } = m007ActivationRecords(context, checkpoint);
   const historyPath = path.join(directory, 'base-mainnet', 'history', `${M007_RELEASE}.json`);
@@ -3485,9 +3312,8 @@ test('M007 repairs missing current.json from recorded history even after ownersh
 });
 
 test('M007 binds broadcast to the reviewed dry-run plan settings and rejects drift', async (t) => {
-  const { envKeys, makeContext, state } = await m007ObserveFixture(t);
+  const { makeContext } = await m007ObserveFixture(t);
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
-  process.env.KBF_SLOT_ENABLED = 'false';
 
   const context = makeContext(8453, 'plan-binding');
   context.forkTest = false;
@@ -3500,9 +3326,8 @@ test('M007 binds broadcast to the reviewed dry-run plan settings and rejects dri
     /requires a reviewed --dry-run plan/,
   );
 
-  // Write the reviewed dry-run plan with KBF_SLOT_ENABLED=false at epoch 10 (effective start epoch 11).
+  // Write the reviewed dry-run plan.
   const planDescriptor = deployPhase.plan(context, dryRunObservation);
-  assert.equal(planDescriptor.inputs.effectiveRewardsStartEpoch, 11);
   const planPath = path.join(context.outputRoot, context.network, 'pending', `${M007_RELEASE}.plan.json`);
   await writeJsonAtomic(planPath, {
     migration: 'M007',
@@ -3512,32 +3337,10 @@ test('M007 binds broadcast to the reviewed dry-run plan settings and rejects dri
     inputs: planDescriptor.inputs,
   });
 
-  // Matching settings pass preflight cleanly and bind V2_EXPECTED_REWARDS_START_EPOCH into Forge's env.
+  // Matching settings pass preflight cleanly.
   await deployPhase.preflight(context, dryRunObservation, 'broadcast');
-  const env = m007.environment(context, dryRunObservation, { verificationOwner: ADDRESS.ants });
-  assert.equal(env.V2_EXPECTED_REWARDS_START_EPOCH, '11');
-
-  // Epoch rollover with identical commit, nonce, and env inputs drifts effectiveRewardsStartEpoch (11 -> 12).
-  state.currentEpoch = 11;
-  const rolledOver = await m007.observe(context);
-  assert.equal(rolledOver.deployment.effectiveRewardsStartEpoch, 12);
-  await assert.rejects(
-    deployPhase.preflight(context, rolledOver, 'broadcast'),
-    /broadcast settings differ from the reviewed dry-run plan \(effectiveRewardsStartEpoch\)/,
-  );
-  state.currentEpoch = 10;
-
-  // Changing optional wiring (e.g. unsetting KBF_SLOT_ENABLED before broadcast) is rejected.
-  for (const key of envKeys) delete process.env[key];
-  process.env.VERIFICATION_OWNER = ADDRESS.ants;
-  const driftedWiring = await m007.observe(context);
-  await assert.rejects(
-    deployPhase.preflight(context, driftedWiring, 'broadcast'),
-    /broadcast settings differ from the reviewed dry-run plan \(optionalWiring\)/,
-  );
 
   // Nonce drift between dry-run and broadcast is also rejected.
-  process.env.KBF_SLOT_ENABLED = 'false';
   const driftedNonce = structuredClone(dryRunObservation);
   driftedNonce.deployment.checkpoint.deploymentNonce = 41;
   await assert.rejects(
@@ -3676,91 +3479,6 @@ test('M007 runs its first dry run and rehearsal on a checkout without an artifac
   assert.deepEqual(await planOf(), plan);
 });
 
-test('a .env value Forge would use instead of the prepared one is refused by name', async (t) => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-dotenv-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const names = ['CAP', 'LIST', 'FLAG'];
-  const check = (text, env) => {
-    writeFileSync(path.join(directory, '.env'), text);
-    return assertDotEnvMatches(names, env, directory);
-  };
-  await assertDotEnvMatches(names, {}, directory); // No file.
-  await check('CAP=5\nLIST="0xAB, 0xcd"\r\nFLAG=\nOTHER=1\n', { CAP: '5', LIST: '0xab,0xCD' });
-  await assert.rejects(check('CAP=5\n', { CAP: '6' }), /for CAP,/);
-  await assert.rejects(check('export CAP=5\nFLAG=true # on\n', {}), /for CAP, FLAG,/);
-  // Forge takes the first of two lines, Node the last.
-  await assert.rejects(check('CAP=5\nCAP=6\n', { CAP: '6' }), /for CAP,/);
-  // Forge reads a name after a byte order mark and after `export` with a tab; Node misses both.
-  await assert.rejects(check('\uFEFFCAP=5\n', {}), /for CAP,/);
-  await assert.rejects(check('OTHER=1\nexport\tCAP=5\nexport \t FLAG=true\n', {}), /for CAP, FLAG,/);
-  await check('\uFEFFexport\tCAP=5\n', { CAP: '5' });
-});
-
-test('M007 checks every setting its deploy script reads with a default', async () => {
-  const script = await readFile(path.join(CONTRACTS_ROOT, 'script/migrations/M007VerificationModules/DeployVerificationModules.s.sol'), 'utf8');
-  const read = [...script.matchAll(/(?:envOr|_envBps)\(\s*(?:string\.concat\(p, )?"([A-Z0-9_]+)"/g)]
-    .map(([call, name]) => (call.includes('concat') ? `KBF_SLOT_${name}` : name));
-  assert.deepEqual(read.sort(), [...M007_OPTIONAL_ENV].sort());
-});
-
-test('M007 starts no Forge while packages/contracts/.env gives an optional setting another value than the plan', async (t) => {
-  const { makeContext } = await m007ObserveFixture(t);
-  process.env.VERIFICATION_OWNER = ADDRESS.ants;
-  // Exported empty: the plan takes the default, and Forge would fill the setting from the file.
-  process.env.KBF_SLOT_MAX_SELLER_BONUS_BPS = '';
-  const context = makeContext(8453, 'dotenv');
-  const dotEnv = path.join(context.outputRoot, '.env');
-  const forgeCalls = [];
-  const baseSpawn = childProcess.spawnSync;
-  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
-    if (command !== 'forge') return baseSpawn(command, args, options);
-    const broadcasting = args.includes('--broadcast');
-    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
-    if (args[0] === 'script' && !broadcasting) {
-      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployVerificationModules.s.sol', '8453', 'dry-run', 'run-latest.json');
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, JSON.stringify({ transactions: [] }));
-    }
-    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
-  });
-  syncBuiltinESMExports();
-  const run = async (mode) => {
-    forgeCalls.length = 0;
-    const observation = await m007.observe(context);
-    const environment = m007.environment(context, observation, { verificationOwner: ADDRESS.ants });
-    await m007.phases[0].run(context, mode, environment, observation, { forgeArgs: [] });
-  };
-  const refusal = (name) => new RegExp(`packages/contracts/\\.env .*${name}`);
-
-  // Forge also reads the name after a byte order mark, and after `export` with a tab.
-  const files = ['', '\uFEFF', 'export\t'].map((prefix) => `${prefix}KBF_SLOT_MAX_SELLER_BONUS_BPS=9000\n`);
-  const refusedInEveryFile = async (mode, message) => {
-    for (const file of files) {
-      writeFileSync(dotEnv, file);
-      await assert.rejects(run(mode), refusal('KBF_SLOT_MAX_SELLER_BONUS_BPS'), JSON.stringify(file));
-      assert.deepEqual(forgeCalls, [], message);
-    }
-  };
-  await refusedInEveryFile('dry-run', 'the dry run simulated nothing');
-  await refusedInEveryFile('broadcast', 'the first broadcast sent nothing');
-  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
-
-  // Without the conflict both go on to Forge (which this test stops at the broadcast).
-  writeFileSync(dotEnv, '');
-  await run('dry-run');
-  assert.deepEqual(forgeCalls, ['script']);
-  await assert.rejects(run('broadcast'), /forge exited with status 1/);
-  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
-
-  // The resume keeps the first run's settings, whatever the file says since.
-  const saved = await readFile(context.checkpointFile, 'utf8');
-  await refusedInEveryFile('broadcast', 'the resume sent nothing');
-  writeFileSync(dotEnv, 'V2_EXPECTED_REWARDS_START_EPOCH=99\n');
-  await assert.rejects(run('broadcast'), refusal('V2_EXPECTED_REWARDS_START_EPOCH'));
-  assert.deepEqual(forgeCalls, [], 'the resume sent nothing');
-  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
-});
-
 test('M007 sends Foundry\'s receipts where it reads them, whatever FOUNDRY_BROADCAST says', async (t) => {
   const { makeContext } = await m007ObserveFixture(t);
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
@@ -3820,12 +3538,9 @@ test('M007 never saves an owner it could not read, so an interrupted broadcast s
   assert.deepEqual(deployed.map(([, key]) => saved[key].owner), [ADDRESS.ants, ADDRESS.ants]);
 });
 
-test('M007 keeps blank optional env vars out of the Forge child process and pins artifacts from the broadcast build', async (t) => {
+test('M007 pins artifacts from the broadcast build', async (t) => {
   const { makeContext } = await m007ObserveFixture(t);
   process.env.VERIFICATION_OWNER = ADDRESS.ants;
-  // Simulate a blank optional variable in the ambient shell or .env file.
-  process.env.KBF_SLOT_ENABLED = '';
-  process.env.V2_REWARDS_START_EPOCH = '   ';
 
   const context = makeContext(8453, 'build-pin-and-env');
   const addrOrder = M007_DEPLOYMENTS.map(([, field]) => M007_ADDRESSES[field]);
@@ -3847,7 +3562,7 @@ test('M007 keeps blank optional env vars out of the Forge child process and pins
   const baseSpawn = childProcess.spawnSync;
   t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
     if (command === 'forge') {
-      forgeCalls.push({ args: [...args], env: options?.env });
+      forgeCalls.push({ args: [...args] });
       if (args[0] === 'build') {
         // Forge rebuilds with broadcast compiler settings, replacing the stale `0xdead` artifacts.
         artifactBytecode = '0x6001';
@@ -3878,16 +3593,11 @@ test('M007 keeps blank optional env vars out of the Forge child process and pins
     /forge exited with status 1/,
   );
 
-  // 1. Both forge build and forge script received an env where blank optional vars were completely omitted.
   assert.equal(forgeCalls.length, 2);
   assert.deepEqual(forgeCalls[0].args, ['build', '--via-ir']);
   assert.equal(forgeCalls[1].args[0], 'script');
-  for (const call of forgeCalls) {
-    assert.equal(Object.hasOwn(call.env, 'KBF_SLOT_ENABLED'), false, 'blank KBF_SLOT_ENABLED must not reach forge');
-    assert.equal(Object.hasOwn(call.env, 'V2_REWARDS_START_EPOCH'), false, 'blank V2_REWARDS_START_EPOCH must not reach forge');
-  }
 
-  // 2. Checkpoint pinned the rebuilt broadcast bytecode (`0x6001`), NOT the stale pre-build bytecode (`0xdead`),
+  // Checkpoint pinned the rebuilt broadcast bytecode (`0x6001`), NOT the stale pre-build bytecode (`0xdead`),
   // so resuming after the partial deployment succeeds once receipts are reconciled and rejects subsequent drift.
   const savedCheckpoint = JSON.parse(await readFile(context.checkpointFile, 'utf8'));
   const completeReceipts = m007Checkpoint();

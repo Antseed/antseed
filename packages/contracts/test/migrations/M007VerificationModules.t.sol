@@ -135,18 +135,15 @@ contract M007VerificationModulesTest is Test {
         c.pointsPolicyRegistry = address(pointsPolicyRegistry);
         c.owner = owner;
         c.deploymentNonce = vm.getNonce(owner);
-        c.kbfSlot = script.defaultGuardrails();
-        c.rewardsStartEpoch = script.UNSET();
     }
 
-    /// @dev The roles an auditor gets by default: KBF, TEE and billing.
+    /// @dev KBF, TEE and billing.
     function _allRoles(AntseedAuditorRegistry auditorRegistry) private view returns (uint32) {
         return auditorRegistry.ROLE_KBF() | auditorRegistry.ROLE_TEE_ATTESTATION() | auditorRegistry.ROLE_BILLING();
     }
 
     function _assertSlots(M007DeployVerificationModules.Deployment memory d, uint16 kbfMaxBonus) private view {
         _assertKbfSlot(d, kbfMaxBonus);
-        assertEq(d.verificationRegistry.enabledSlotsMask(), 7, "KBF, TEE and billing");
         AntseedVerificationRegistry.ModuleSlot memory s = d.verificationRegistry.moduleSlot(1);
         assertEq(s.module, address(d.tee), "TEE slot");
         assertTrue(s.enabled);
@@ -163,6 +160,7 @@ contract M007VerificationModulesTest is Test {
         assertEq(s.minBuyerCapBps, 0);
         assertEq(s.maxSellerBonusBps, 0, "billing gives no bonus");
         assertEq(s.maxBuyerBonusBps, 0);
+        assertEq(d.verificationRegistry.moduleSlot(3).module, address(0), "only KBF, TEE and billing");
     }
 
     function _assertKbfSlot(M007DeployVerificationModules.Deployment memory d, uint16 maxBonus) private view {
@@ -225,7 +223,7 @@ contract M007VerificationModulesTest is Test {
         assertFalse(d.rewards.isAudit(address(d.tee)), "TEE audits earn nothing");
         assertEq(d.rewards.rewardsStartEpoch(), d.rewards.firstEpoch(), "rewards start in the first epoch");
 
-        assertEq(d.auditorRegistry.auditorCount(), 0, "no auditors by default");
+        assertEq(d.auditorRegistry.auditorCount(), 0, "approving auditors is a manual step");
         assertEq(pointsPolicyRegistry.policyCount(), 0, "M007 never touches the points policy registry");
 
         uint64 nonce = vm.getNonce(owner);
@@ -238,10 +236,7 @@ contract M007VerificationModulesTest is Test {
         assertEq(address(again.billing), address(d.billing));
     }
 
-    /// @dev `run()` with only the required variables set: every optional setting takes its default.
-    ///      Then the optional variables, read back through `withEnvOptions`. One test, because the
-    ///      environment is shared by every test that runs at the same time; the optional names are
-    ///      read by no other suite.
+    /// @dev `run()` with the required variables.
     function test_runReadsTheEnvironmentWithItsDefaults() public {
         vm.setEnv("EXPECTED_CHAIN_ID", vm.toString(block.chainid));
         vm.setEnv("ANTSEED_REGISTRY", vm.toString(address(registry)));
@@ -257,50 +252,6 @@ contract M007VerificationModulesTest is Test {
         assertTrue(d.rewards.isAudit(address(d.kbf)));
         assertEq(d.rewards.rewardsStartEpoch(), 4, "rewards started");
         assertEq(d.auditorRegistry.auditorCount(), 0);
-
-        vm.setEnv("KBF_SLOT_MAX_SELLER_BONUS_BPS", "1500");
-        vm.setEnv("KBF_SLOT_CAN_REVOKE_BONUSES", "true");
-        vm.setEnv("V2_REWARDS_START_EPOCH", "9");
-        vm.setEnv("V2_AUDITORS", string.concat(vm.toString(auditor), ",", vm.toString(otherAuditor)));
-        vm.setEnv("V2_AUDITOR_ROLE_MASK", "1");
-        M007DeployVerificationModules.Config memory c = script.withEnvOptions(config());
-        assertEq(c.kbfSlot.maxSellerBonusBps, 1_500);
-        assertEq(c.kbfSlot.maxBuyerBonusBps, 5_000, "unset fields keep their default");
-        assertTrue(c.kbfSlot.canRevokeBonuses);
-        assertEq(c.rewardsStartEpoch, 9);
-        assertEq(c.auditors.length, 2);
-        assertEq(c.auditors[1], otherAuditor);
-        assertEq(c.auditorRoleMask, 1);
-    }
-
-    function test_optionalTimingRewardsAndAuditors() public {
-        M007DeployVerificationModules.Config memory settings = config();
-        settings.rewardsStartEpoch = 5;
-        settings.auditors = new address[](2);
-        settings.auditors[0] = auditor;
-        settings.auditors[1] = otherAuditor;
-        M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
-        AntseedAuditorRegistry auditorRegistry = d.auditorRegistry;
-        uint32 mask = _allRoles(auditorRegistry);
-        assertEq(auditorRegistry.roles(auditor), mask);
-        assertEq(auditorRegistry.roles(otherAuditor), mask);
-        assertEq(auditorRegistry.auditorCount(), 2);
-        assertEq(d.rewards.rewardsStartEpoch(), 5);
-
-        // A re-run with other values sends nothing: the start epoch and the roles already set are kept.
-        // A new auditor is still approved.
-        settings.auditorRoleMask = auditorRegistry.ROLE_BILLING();
-        settings.rewardsStartEpoch = 8;
-        address third = address(0xB0B3);
-        settings.auditors = new address[](2);
-        settings.auditors[0] = auditor;
-        settings.auditors[1] = third;
-        uint64 nonce = vm.getNonce(owner);
-        script.runWith(settings);
-        assertEq(vm.getNonce(owner), nonce + 1, "only the new auditor");
-        assertEq(d.rewards.rewardsStartEpoch(), 5);
-        assertEq(auditorRegistry.roles(auditor), mask);
-        assertEq(auditorRegistry.roles(third), auditorRegistry.ROLE_BILLING());
     }
 
     function test_resumesAfterAPartialDeployment() public {
@@ -338,7 +289,7 @@ contract M007VerificationModulesTest is Test {
             if (done > 5) {
                 new AntseedBillingAudits(address(auditorRegistry), p[2], address(pools), address(identity), owner);
             }
-            if (done > 6) vr.setModule(0, p[3], settings.kbfSlot);
+            if (done > 6) vr.setModule(0, p[3], script.defaultGuardrails());
             if (done > 7) vr.setModule(1, p[4], script.teeGuardrails());
             if (done > 8) vr.setModule(2, p[5], script.billingGuardrails());
             if (done > 9) rewards.setAudit(p[3], true);
@@ -358,7 +309,7 @@ contract M007VerificationModulesTest is Test {
     }
 
     /// @dev The rewards contract takes no start epoch in the past: a deployment resumed epochs later starts
-    ///      the rewards in the current epoch, also when the epoch asked for at the first run has passed.
+    ///      the rewards in the current epoch.
     function test_resumesInALaterEpoch() public {
         M007DeployVerificationModules.Config memory settings = config();
         vm.startPrank(owner);
@@ -369,15 +320,8 @@ contract M007VerificationModulesTest is Test {
         vm.stopPrank();
         assertEq(rewards.firstEpoch(), 4);
         gate.setCurrentEpoch(7);
-        uint256 interrupted = vm.snapshotState();
-        uint256[3] memory asked = [script.UNSET(), 5, 9];
-        uint64[3] memory started = [uint64(7), 7, 9];
-        for (uint256 i; i < asked.length; ++i) {
-            settings.rewardsStartEpoch = asked[i];
-            M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
-            assertEq(d.rewards.rewardsStartEpoch(), started[i]);
-            vm.revertToState(interrupted);
-        }
+        M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        assertEq(d.rewards.rewardsStartEpoch(), 7);
     }
 
     /// @dev What the owner changes after the deployment survives a re-run with the deployment's own
@@ -385,8 +329,6 @@ contract M007VerificationModulesTest is Test {
     ///      re-run sends nothing.
     function test_rerunKeepsWhatTheOwnerChanged() public {
         M007DeployVerificationModules.Config memory settings = config();
-        settings.auditors = new address[](1);
-        settings.auditors[0] = auditor;
         M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
         AntseedVerificationRegistry.ModuleGuardrails memory g = script.defaultGuardrails();
         g.maxSellerBonusBps = 1_000;
@@ -423,36 +365,6 @@ contract M007VerificationModulesTest is Test {
         script.runWith(settings);
         assertFalse(d.verificationRegistry.moduleSlot(0).enabled, "a disabled slot stays disabled");
         assertFalse(d.verificationRegistry.moduleSlot(2).enabled);
-    }
-
-    /// @dev Once an auditor has been revoked (bumping `revocationNonce`), re-running M007 with the
-    ///      same `V2_AUDITORS` skips bootstrap grants so the revoked auditor stays at role mask 0.
-    function test_rerunNeverReapprovesRevokedAuditor() public {
-        M007DeployVerificationModules.Config memory settings = config();
-        settings.auditors = new address[](2);
-        settings.auditors[0] = auditor;
-        settings.auditors[1] = otherAuditor;
-        M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
-        AntseedAuditorRegistry auditorRegistry = d.auditorRegistry;
-        uint32 mask = _allRoles(auditorRegistry);
-        assertEq(auditorRegistry.roles(auditor), mask);
-        assertEq(auditorRegistry.roles(otherAuditor), mask);
-        assertEq(auditorRegistry.revocationNonce(), 0);
-
-        // Revoke `auditor`'s full role mask to 0.
-        vm.prank(owner);
-        auditorRegistry.setAuditorRoles(auditor, 0);
-        assertEq(auditorRegistry.roles(auditor), 0);
-        assertEq(auditorRegistry.revocationNonce(), 1);
-
-        // Re-running with the same V2_AUDITORS sends nothing and leaves the revoked auditor at 0.
-        uint64 nonce = vm.getNonce(owner);
-        vm.recordLogs();
-        script.runWith(settings);
-        assertEq(vm.getRecordedLogs().length, 0, "no bootstrap grants after a revocation");
-        assertEq(vm.getNonce(owner), nonce);
-        assertEq(auditorRegistry.roles(auditor), 0, "revoked auditor stays revoked");
-        assertEq(auditorRegistry.roles(otherAuditor), mask, "active auditor keeps its roles");
     }
 
     /// @dev A broadcast that stopped after some creates, and one that finished: re-run with the nonce the
@@ -525,11 +437,6 @@ contract M007VerificationModulesTest is Test {
         script.runWith(settings);
 
         settings = config();
-        settings.rewardsStartEpoch = type(uint64).max;
-        vm.expectRevert("M007: rewards cannot be left off");
-        script.runWith(settings);
-
-        settings = config();
         settings.identityRegistry = address(new MockERC8004Registry());
         vm.expectRevert("M007: wrong identity registry");
         script.runWith(settings);
@@ -538,26 +445,18 @@ contract M007VerificationModulesTest is Test {
         settings.pointsPolicyRegistry = address(new AntseedPointsPolicyRegistry(owner));
         vm.expectRevert("M007: wrong points policy registry");
         script.runWith(settings);
-
-        // The ranges the contracts accept, checked before anything is sent.
-        settings = config();
-        settings.kbfSlot.maxSellerBonusBps = 10_001;
-        vm.expectRevert("M007: slot bonus above 10000");
-        script.runWith(settings);
-
-        settings = config();
-        settings.auditors = new address[](1);
-        vm.expectRevert("M007: zero auditor");
-        script.runWith(settings);
     }
 
     /// @dev One auditor list for all three modules: a billing audit earns a credit in the shared pool, and two
     ///      auditors that confirm FULL_STACK give the seller its +25%.
     function test_auditorsCanUseEveryModule() public {
-        M007DeployVerificationModules.Config memory settings = config();
-        settings.auditors = new address[](2);
-        (settings.auditors[0], settings.auditors[1]) = (auditor, otherAuditor);
-        M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M007DeployVerificationModules.Deployment memory d = script.runWith(config());
+        address[2] memory auditors = [auditor, otherAuditor];
+        uint32 mask = _allRoles(d.auditorRegistry);
+        for (uint256 i; i < 2; ++i) {
+            vm.prank(owner);
+            d.auditorRegistry.setAuditorRoles(auditors[i], mask);
+        }
         gate.setCurrentEpoch(4);
         address sellerOwner = address(0x5E11);
         vm.prank(sellerOwner);
@@ -577,7 +476,7 @@ contract M007VerificationModulesTest is Test {
         assertEq(d.rewards.recipientCredits(4, auditor), 1);
 
         for (uint256 i; i < 2; ++i) {
-            vm.prank(settings.auditors[i]);
+            vm.prank(auditors[i]);
             d.tee
                 .submitTeeAttestations(
                     OwnAudit.tee(
@@ -591,7 +490,7 @@ contract M007VerificationModulesTest is Test {
                     )
                 );
         }
-        (uint16 sellerBps, uint16 buyerBps) = d.verificationRegistry.settlementMultipliers(agentId);
+        (uint16 sellerBps, uint16 buyerBps,) = d.verificationRegistry.agentMultipliers(agentId);
         assertEq(sellerBps, 12_500);
         assertEq(buyerBps, 12_500);
     }
@@ -802,9 +701,7 @@ contract M007VerificationModulesTest is Test {
         _deployProtocol(address(realGate), deployer);
         owner = deployer;
         uint256 shareEpoch = realGate.currentEpoch() + 1;
-        M007DeployVerificationModules.Config memory settings = config();
-        settings.rewardsStartEpoch = shareEpoch + 1;
-        M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
+        M007DeployVerificationModules.Deployment memory d = script.runWith(config());
 
         DeployLocalFull local = new DeployLocalFull();
         DeployLocalFull.WireVerificationV2 memory w = DeployLocalFull.WireVerificationV2({
@@ -909,9 +806,6 @@ contract M007VerificationModulesTest is Test {
         settings.pointsPolicyRegistry = address(localPolicyRegistry);
         settings.owner = deployer;
         settings.deploymentNonce = vm.getNonce(deployer);
-        settings.kbfSlot = script.defaultGuardrails();
-        settings.rewardsStartEpoch = script.UNSET();
-        settings.auditorRoleMask = 1;
         M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
         // Advance past rewards.firstEpoch() so cutover can move the minter share.
         vm.warp(block.timestamp + 7 days);
@@ -1004,25 +898,5 @@ contract M007VerificationModulesTest is Test {
         vm.recordLogs();
         local.wireVerificationV2With(stale);
         assertEq(vm.getRecordedLogs().length, 0);
-    }
-
-    /// @dev When `expectedRewardsStartEpoch` pins the dry-run reviewed epoch (E+1), an epoch rollover
-    ///      to E+1 before broadcast fails before any deployment transaction is sent.
-    function test_rejectsRewardsStartEpochRolloverSinceReview() public {
-        M007DeployVerificationModules.Config memory settings = config();
-        uint256 dryRunStart = gate.currentEpoch() + 1;
-        settings.expectedRewardsStartEpoch = dryRunStart;
-
-        // Simulate epoch rollover between dry-run and broadcast: new deployment would pick E+2.
-        gate.setCurrentEpoch(dryRunStart);
-        uint256 nonceBefore = vm.getNonce(owner);
-        vm.expectRevert("M007: rewards start epoch changed since review");
-        script.runWith(settings);
-        assertEq(vm.getNonce(owner), nonceBefore, "reverted before broadcasting any deployment");
-
-        // Updating expectedRewardsStartEpoch to the new reviewed value (E+2) succeeds.
-        settings.expectedRewardsStartEpoch = gate.currentEpoch() + 1;
-        M007DeployVerificationModules.Deployment memory d = script.runWith(settings);
-        assertEq(d.rewards.rewardsStartEpoch(), gate.currentEpoch() + 1);
     }
 }

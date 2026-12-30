@@ -311,21 +311,6 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         emit CheckConfigSet(checkBit, config, nextRound);
     }
 
-    /// @notice Batch version of `setCheck`; bumps `configRound` at most once if anything changed.
-    function setChecks(uint8[] calldata checkBits, CheckConfig[] calldata configs) external onlyOwner {
-        uint256 count = checkBits.length;
-        if (count == 0 || count != configs.length || count > MAX_CHECKS) revert InvalidValue();
-        bool changed;
-        for (uint256 i; i < count; ++i) {
-            if (_applyCheck(checkBits[i], configs[i])) changed = true;
-        }
-        if (!changed) return;
-        uint64 nextRound = ++configRound;
-        for (uint256 i; i < count; ++i) {
-            emit CheckConfigSet(checkBits[i], configs[i], nextRound);
-        }
-    }
-
     /// @notice Remediation for wrong billing verdicts: resets each listed service of `agentId` and
     ///         moves its `reportRound`, so reports made before the clear stop counting.
     function clearBillingServiceStatuses(uint256 agentId, bytes32[] calldata serviceHashes) external onlyOwner {
@@ -426,7 +411,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
                 revert InvalidResults();
             }
             if (i == 0 || result.agentId != previousAgent) {
-                (skipAgent, stakedAgent) = _checkBatchAgent(auditor, result.agentId, epoch, modelHash, reporter);
+                (skipAgent, stakedAgent) = _checkBatchAgent(auditor, result.agentId, epoch, reporter);
                 if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
@@ -453,7 +438,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         (, uint32 faults, uint16 penalty) = _statusAt(agentId, epoch);
         if (faults == 0) return VerificationEffects.neutral();
         uint16 cap = uint16(BPS - penalty);
-        return VerificationEffects.fault(cap, cap, 0);
+        return VerificationEffects.fault(cap, cap);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -489,43 +474,8 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         return (r.verdict, r.faultFlags);
     }
 
-    /// @notice The check bits the report of `reporter` (an auditor's payout address) under `key` names.
-    function reportFlagsOf(bytes32 key, address reporter) external view returns (uint16) {
-        return _rounds[key].reports[reporter].faultFlags;
-    }
-
-    function reportCount(bytes32 key, BillingVerdict verdict) external view returns (uint256) {
-        return _rounds[key].counts[verdict];
-    }
-
-    function faultFlagCount(bytes32 key, uint8 checkBit) external view returns (uint256) {
-        if (checkBit >= MAX_CHECKS) revert InvalidValue();
-        return (_rounds[key].faultBits >> (16 * uint256(checkBit))) & 0xffff;
-    }
-
     function serviceStatus(uint256 agentId, bytes32 serviceHash) external view returns (BillingServiceStatus memory) {
         return _services[agentId][serviceHash];
-    }
-
-    function liveBillingVerdict(uint256 agentId, bytes32 serviceHash) external view returns (BillingVerdict) {
-        return _liveVerdict(_services[agentId][serviceHash], currentEpoch());
-    }
-
-    /// @return cleanCount Live `CLEAN` services.
-    /// @return faultCount Live `FAULT` services.
-    /// @return penaltyBps Live cut: the sum of the live faults' frozen penalties, capped at 10,000.
-    function agentBillingStatus(uint256 agentId)
-        public
-        view
-        returns (uint32 cleanCount, uint32 faultCount, uint16 penaltyBps)
-    {
-        if (_lastExpiry[agentId] == 0) return (0, 0, 0);
-        return _statusAt(agentId, currentEpoch());
-    }
-
-    function isBillingClean(uint256 agentId) external view returns (bool) {
-        (uint32 clean, uint32 faults,) = agentBillingStatus(agentId);
-        return clean > 0 && faults == 0;
     }
 
     // ═══════════════════════════════════════════════════════════════════
