@@ -1737,9 +1737,13 @@ async function tokenizerSecondScenario({ step, own }: LocalChannel, world: Modul
   await step(second, 'send')
   assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
   const reports = await world.suite.billing!.queryServiceBillingAudits({ agentId: seller.agentId }, world.deployBlock)
-  assert.deepEqual(reports.map(({ auditor, verdict }) => [auditor, verdict]), [
-    [first.wallet.address, BILLING_VERDICT.CLEAN], [second.wallet.address, BILLING_VERDICT.FAULT],
+  assert.deepEqual(reports.filter(({ verdict }) => verdict === BILLING_VERDICT.FAULT).map(({ auditor, reports, required }) => [auditor, reports, required]), [
+    [second.wallet.address, 1, 1],
   ])
+  assert.equal(await verdictOf(world, seller), VERIFIER_VERDICT.DIFF)
+  await assertSentTogether(world, [first, second])
+  submit(world, first)
+  assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT, 'the first auditor found the billing CLEAN, which alone clears nothing')
 }
 
 async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
@@ -2079,8 +2083,9 @@ async function billingFaultScenario(world: ModulesWorld): Promise<void> {
   assert.equal(status.status, 0, status.output)
   assert.match(status.output, /billing slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
   assert.match(status.output, /this auditor holds the billing role/)
-  assert.match(status.output, /reports needed CLEAN 1, FAULT 2 per check/)
-  assert.match(status.output, /bit 0 INPUT_OVERBILL: 10%/)
+  assert.match(status.output, /reports needed CLEAN 1, UNDETERMINED 1, to replace a FAULT 2, for a FAULT per check as listed/)
+  assert.match(status.output, /bit 0 INPUT_OVERBILL: 10%, 2 auditor\(s\)/)
+  assert.match(status.output, /bit 4 TOKENIZER: 50%, 1 auditor\(s\)/)
   assert.match(status.output, /bit 3 CLAIM_OVERCHARGE: observe/)
 
   const reportedAt = await writeAudits(world, first, 'first', [await billedAudit(first, honest), await billedAudit(first, overbilling, true)])
