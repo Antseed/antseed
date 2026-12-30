@@ -10051,6 +10051,38 @@ for (const [name, { retry, withThird }, expected] of [
   })
 }
 
+for (const [name, withOther] of [['asks no other busy seller', true], ['is not replaced by the held refusal', false]] as const) {
+  test(`a complete answer the client's API cannot show, on a busy seller's retry with a refusal held, ${name}`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier, extra } = makeModelSellers('openai-responses')
+    const peers = withOther ? [cheap, pricier, extra] : [cheap, extra]
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      const seller = peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra'
+      const retried = attempts.includes(seller)
+      attempts.push(seller)
+      if (seller === 'extra') return jsonResponse(request.requestId, 400, { error: { message: 'this seller does not take the parameter' } })
+      if (!retried) return tooManyRequests(request.requestId, '0', 'rate_limited')
+      return jsonResponse(request.requestId, 200, {
+        id: 'resp_ws', object: 'response', model: 'gpt-5', status: 'completed', error: null,
+        output: [{ type: 'web_search_call', id: 'ws_1', status: 'completed' }], usage: { input_tokens: 5, output_tokens: 2 },
+      })
+    }
+    const results: unknown[] = []
+    const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+    ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
+      const result = await dispatch(...args)
+      results.push(result)
+      return result
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: withOther ? ['cheap', 'pricier', 'extra', 'cheap'] : ['cheap', 'extra', 'cheap'] })
+    assert.deepEqual(results.at(-1), { done: true, outcome: 'incomplete-client-answer', reason: 'empty' })
+    assert.equal(decodeServedSelection(res.headers[ROUTE_SELECTION_HEADER])?.rank, 1)
+  })
+}
+
 test('a complete answer the client\'s API cannot show, which may be paid for, does not send the request back to a rate-limited seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier, extra } = makeModelSellers('openai-responses')

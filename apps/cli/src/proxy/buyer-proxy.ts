@@ -933,7 +933,7 @@ type PeerDispatchResult =
     modelNotFound?: boolean
     /** A 2xx answer with no text and no tool call, held back so another seller can be asked. */
     emptyAnswer?: boolean
-    /** With `emptyAnswer`: the seller's reply is not counted against it, as it had no body or was only empty once translated. */
+    /** With `emptyAnswer`: the seller's reply is not counted against it, as it had no body. */
     uncounted?: boolean
     /** A seller asked before this one sent a 2xx that said it failed, and may have charged for it. */
     mayBeCharged?: boolean
@@ -6499,7 +6499,7 @@ export class BuyerProxy {
       failedReply?: DispatchFailure | null
       /** An earlier seller may have charged for this request: an error sent from here tells the client's SDK not to repeat it. */
       mayBeCharged?: boolean
-      /** The caller has another seller's reply for the client: a buffered answer that is empty for the client is returned to it, not sent. */
+      /** The caller has another seller's reply for the client: a buffered empty answer is returned to it, not sent, but not one that is only empty once translated. */
       holdsReply?: boolean
       /** A busy seller waits for its retry: a buffered client error or empty answer is returned to the caller, not sent, but not one that is only empty once translated. */
       retryWaiting?: boolean
@@ -6621,14 +6621,15 @@ export class BuyerProxy {
       // A reply with no body is no answer for the client either. It is not
       // counted against the seller, and only a busy seller waiting for its
       // retry is asked after it. An answer that is only empty once translated
-      // is complete, and may be paid for: a waiting retry is no reason to ask again.
+      // is complete, and may be paid for: it goes to the client, unless an
+      // earlier seller's error ends the request, and nobody is asked after it.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
       const noAnswer = emptyAutoRoutedAnswer || bodiless
-      if (response.statusCode < 300 && ((failedReply || holdsReply) && (noAnswer || untranslatedClientEmpty) || retryWaiting && noAnswer)) {
+      if (response.statusCode < 300 && (failedReply && (noAnswer || untranslatedClientEmpty) || (holdsReply || retryWaiting) && noAnswer)) {
         // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
         const trace = traceFor(res)
         if (trace) trace.firstByteAtMs = null
-        if (failedReply && !holdsReply) return failedReply
+        if (failedReply) return failedReply
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true, uncounted: !emptyAutoRoutedAnswer }
       }
       if (mayBeCharged && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
