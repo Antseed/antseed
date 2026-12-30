@@ -728,8 +728,8 @@ An attestation proves which API the seller asks, not that one deployment answers
 the reference's answers name no provider, the tokenizer pre-check and the cap, echo and randomness
 checks of that model decide nothing. The question sets are not affected.
 
-The buyer proxy checks this on the connection it is about to use, so a seller that no
-longer qualifies is sent no question. A question bank belongs to the one attested API
+The audit checks this before it asks a seller, again at least every minute, and for the attestation that covers each answer.
+A seller that stops qualifying in between may still be paid for a few questions, but their answers do not count. A question bank belongs to the one attested API
 endpoint and model id that answered its enrollment: when the seller moves to another one (also
 a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`), the bank takes no more questions, calibrations or audits, and a new bank is needed.
 Turning on `requireTee` during an epoch needs one too. `verifier run` checks both right before a
