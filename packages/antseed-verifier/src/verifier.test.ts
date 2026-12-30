@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { randomBytes } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
@@ -441,7 +441,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     return acceptedByParser(await runVerify(ctx, verify))
   }
 
-  async function runConfidentialSpaceWith(configJson: string, bodyInject?: string, gzipped = false) {
+  async function runConfidentialSpaceWith(configJson: string, bodyInject?: string, providerEvidence?: Uint8Array, gzipped = false) {
     const verifyToken: VerifyConfidentialSpaceTokenFn = async (token) => JSON.parse(token)
     const { ctx } = makeCtx(async (nonce) => {
       const roundNonce = confidentialSpaceNonce(computeReportData(nonce, PEER, BINDING))
@@ -477,6 +477,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
       }
       const bundle = {
         'seller-node-tee-genuine': encodeConfidentialSpaceEvidence(JSON.stringify(tokenPayload)),
+        ...(providerEvidence ? { 'seller-provider-tee-genuine': providerEvidence } : {}),
       }
       return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
     })
@@ -709,11 +710,32 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(res.metadata).toBeUndefined()
   })
 
-  it('still holds the provider quote to the upstreams of a seller node whose config summary is too long', async () => {
+  describe('a provider quote from another host than the seller node config names', () => {
     const evidence = encodeTeeTdxEvidence(randomBytes(64), undefined, undefined, { origin: 'https://other.example' })
-    const res = await runDstackWith(withModelName('x'.repeat(summaryRoom + 1)), undefined, evidence)
-    expect(findClaim(res, NODE)?.ok).toBe(false)
-    expect(findClaim(res, PROVIDER)).toMatchObject({ ok: false, detail: expect.stringMatching(/sends prompts to https:\/\/api\.example\.com, not only to the attested provider/) })
+    const refused = { ok: false, detail: expect.stringMatching(/sends prompts to https:\/\/api\.example\.com, not only to the attested provider/) }
+
+    it.each(platforms)('fails when the $platform config summary is too long', async ({ run }) => {
+      const res = await run(withModelName('x'.repeat(summaryRoom + 1)), undefined, evidence)
+      expect(findClaim(res, NODE)?.ok).toBe(false)
+      expect(findClaim(res, PROVIDER)).toMatchObject(refused)
+    })
+
+    it.each(platforms)('fails when building the $platform config summary throws', async ({ run }) => {
+      const byteLength = Buffer.byteLength
+      const spy = vi.spyOn(Buffer, 'byteLength').mockImplementation((value, encoding) => {
+        if (value === returnedConfig()) throw new Error('summary failed')
+        return byteLength(value, encoding)
+      })
+      try {
+        const res = await run(sampleConfig, undefined, evidence)
+        expect(res.ok).toBe(false)
+        expect(findClaim(res, NODE)).toMatchObject({ ok: false, detail: expect.stringMatching(/summary failed/) })
+        expect(findClaim(res, PROVIDER)).toMatchObject(refused)
+        expect(res.metadata).toBeUndefined()
+      } finally {
+        spy.mockRestore()
+      }
+    })
   })
 
   it.each(platforms)('leaves an empty path rewrite map out of the $platform config summary', async ({ run }) => {
@@ -731,17 +753,40 @@ describe('runVerify — attested sellerConfig metadata', () => {
     ])
   })
 
+  it.each(platforms)('leaves a __proto__ path rewrite, which the seller node drops, out of the $platform config summary', async ({ run }) => {
+    const own = { '/v1/chat/completions': '/own' }
+    const dropped = { ['__proto__']: '/dropped' }
+    const summaryOf = async (fields: object) => {
+      const res = await run(configWith(fields))
+      expect(res.ok).toBe(true)
+      const { configJson } = res.metadata?.['sellerConfig'] as { configJson: string }
+      expect(configJson).not.toMatch(/__proto__|dropped/)
+      return JSON.parse(configJson).seller.providers.primary
+    }
+    const fallbacks = await summaryOf({
+      pathRewrite: { ...own, ...dropped },
+      fallbackUpstreams: [{ baseUrl: 'https://a.example.com', pathRewrite: dropped }, { baseUrl: 'https://b.example.com', pathRewrite: { ...dropped, ...own } }],
+    })
+    expect(fallbacks.pathRewrite).toStrictEqual(own)
+    // With no key left, the seller node uses the provider's rewrites for the fallback.
+    expect(fallbacks.fallbackUpstreams).toStrictEqual([
+      { baseUrl: 'https://a.example.com' },
+      { baseUrl: 'https://b.example.com', pathRewrite: own },
+    ])
+    expect(await summaryOf({ pathRewrite: dropped })).not.toHaveProperty('pathRewrite')
+  })
+
   it('returns the same for a gzipped Confidential Space config as for the plain one', async () => {
     const inject = ALLOWED_BODY_INJECT
     const plain = await runConfidentialSpaceWith(sampleConfig, inject)
-    const gzipped = await runConfidentialSpaceWith(sampleConfig, inject, true)
+    const gzipped = await runConfidentialSpaceWith(sampleConfig, inject, undefined, true)
     expect(gzipped.ok).toBe(true)
     expect(gzipped.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject: inject } })
     expect(gzipped.metadata).toStrictEqual(plain.metadata)
   })
 
   it('returns the summary of a gzipped config up to the largest allowed', async () => {
-    const res = await runConfidentialSpaceWith(sampleConfig.padEnd(MAX_SELLER_CONFIG_BYTES), ALLOWED_BODY_INJECT, true)
+    const res = await runConfidentialSpaceWith(sampleConfig.padEnd(MAX_SELLER_CONFIG_BYTES), ALLOWED_BODY_INJECT, undefined, true)
     expect(res.ok).toBe(true)
     expect(res.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject: ALLOWED_BODY_INJECT } })
   })

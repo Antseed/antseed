@@ -401,8 +401,12 @@ function returnedConfigJson(configJson: string): string | undefined {
   const each = (map: unknown, copy: (item: unknown) => unknown) => (isObj(map)
     ? Object.fromEntries(Object.entries(map).map(([name, item]) => [name, copy(item)]))
     : undefined)
-  // The seller node ignores an empty map: a fallback with one uses the provider's rewrites.
-  const rewrites = (map: unknown) => (isObj(map) && Object.keys(map).length > 0 ? each(map, path) : undefined)
+  // As the seller node loads it: a `__proto__` key is dropped, and an empty map counts as none (a
+  // fallback with one uses the provider's rewrites).
+  const rewrites = (map: unknown) => {
+    const entries = isObj(map) ? Object.entries(map).filter(([from]) => from !== '__proto__') : []
+    return entries.length > 0 ? each(Object.fromEntries(entries), path) : undefined
+  }
   const { seller } = JSON.parse(configJson) as { seller: Obj }
   const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
     plugin: provider['plugin'],
@@ -429,7 +433,8 @@ function returnedConfigJson(configJson: string): string | undefined {
 
 /**
  * Record a verified seller node for the caps verified after it; returns its upstream origins, or why
- * its config can't be shown. The upstreams are recorded either way, so provider quotes are still held to them.
+ * its config can't be shown. The upstreams are recorded first, so provider quotes are held to them
+ * whatever happens to the summary.
  */
 function recordSellerNode(
   input: CapabilityVerifyInput,
@@ -437,9 +442,9 @@ function recordSellerNode(
   checked: CheckedSellerConfig,
 ): string[] | { error: string } {
   const upstreams = [...new Set(checked.upstreams.map((u) => u.origin))].sort()
+  if (input.round) input.round.sellerNode = { upstreams }
   const configJson = returnedConfigJson(checked.configJson)
   if (configJson === undefined) {
-    if (input.round) input.round.sellerNode = { upstreams }
     return { error: `the seller config summary is over ${MAX_ATTESTED_CONFIG_JSON_LENGTH} bytes, too long to show buyers` }
   }
   if (input.round) {

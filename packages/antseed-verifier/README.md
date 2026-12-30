@@ -35,7 +35,7 @@ minted fresh this round and cryptographically tied to the seller's marketplace i
 They do not prove which model answers. A service may map to another upstream model name, and an
 upstream may be a relay to other hosts. Neither fails the check. The buyer can inspect what the
 config shows in `metadata.sellerConfig`: each configured upstream's address with its path
-(`baseUrl`, absent for a provider on its plugin's default address), its `pathRewrite`, and each
+(`baseUrl`, absent when the seller leaves it unset), its `pathRewrite`, and each
 service's `upstreamModel`. A seller node whose `sellerConfig` summary is over 262,144 bytes fails.
 `OPENAI_BODY_INJECT_JSON` is enforced: a seller node passes only with it unset, empty or the JSON
 object `{"venice_parameters":{"include_venice_system_prompt":false}}` (whitespace between its JSON

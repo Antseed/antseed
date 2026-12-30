@@ -25,8 +25,13 @@ export interface SellerUpstream {
 export const BODY_INJECT_ENV = 'OPENAI_BODY_INJECT_JSON'
 /** The only fields a TEE seller may add to a request: they turn off the system prompt Venice adds by default. */
 const ALLOWED_BODY_INJECT = JSON.stringify({ venice_parameters: { include_venice_system_prompt: false } })
-/** Defensive character-length caps matching `parseAttestedSellerConfig` in `@antseed/node/tee-status`. */
+/**
+ * Size caps on what a passing seller node returns, the same numbers as in `@antseed/node/tee-status`.
+ * The buyer's `parseAttestedSellerConfig` counts characters for both. Here `configJson` is counted in
+ * UTF-8 bytes, never fewer than its characters, so the buyer's parser accepts every one returned.
+ */
 export const MAX_ATTESTED_CONFIG_JSON_LENGTH = 262_144
+/** In characters, here and in the buyer's parser. */
 export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
 
 /** Neutral seller config facts attested from a TEE deployment's measured config and literal env. */
@@ -34,7 +39,7 @@ export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
   /**
    * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
-   * its `plugin`, `baseUrl` (origin and path, absent when the seller uses the plugin's default address), `pathRewrite`, `fallbackUpstreams` (`baseUrl`,
+   * its `plugin`, `baseUrl` (origin and path, absent when the seller leaves it unset), `pathRewrite`, `fallbackUpstreams` (`baseUrl`,
    * `pathRewrite` and `upstreamModel` per service; one shown without `pathRewrite` uses the provider's) and `services`
    * (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`). A query or fragment is cut to `?…` or `#…`, since it may hold a key.
    * It shows what the seller node asks its upstreams for, not which model they answer with.
