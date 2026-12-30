@@ -16,7 +16,7 @@ import {
   formatAnts,
   formatUsdc,
 } from '../../payment-utils.js'
-import { inParts, readChannelStates, sellersInUse } from '../../../gateway/console-api/handlers/wallet-chain.js'
+import { inParts, readChannelStates, sellersInUse } from '../../../gateway/channel-chain-reader.js'
 import { formatWait, secondsUntilChannelWithdrawReady } from './channel-withdraw.js'
 import { daemonJson } from './daemon.js'
 import { pastEpochs } from '../emissions.js'

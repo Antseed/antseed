@@ -5,8 +5,8 @@
  * up on can stay open on chain with its reserve locked.
  */
 import type { AntsChainConfig } from '@antseed/ants'
-import { fourAtOnce, markFinal, readChannelStates, sellersInUse, toParts } from './console-api/handlers/wallet-chain.js'
-import { record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import { fourAtOnce, markFinal, readChannelStates, sellersInUse, toParts, type ChannelChainState } from './channel-chain-reader.js'
+import { record } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
 /** A request waits this long for the chain, then gets the last known states. */

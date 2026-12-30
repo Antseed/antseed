@@ -3,7 +3,7 @@ import test from 'node:test'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { AntsChainConfig } from '@antseed/ants'
-import type { ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import type { ChannelChainState } from './channel-chain-reader.js'
 import { createKeyWalletReader, pendingSpend } from './key-wallet.js'
 
 const channel = (overrides: Record<string, unknown>) => ({ channelId: 'c1', status: 'active', cumulativeSigned: '500000', settledAmount: null, ...overrides })

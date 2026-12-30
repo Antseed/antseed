@@ -12,8 +12,9 @@ import type { RetailPriceMap } from '@antseed/node/retail-prices'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { buyerFetch } from './buyer-control.js'
 import { ChannelStateReader, type ReadStates } from './channel-states.js'
-import { createRewardsReader, gatewayChainProvider, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
-import { baseUnitsToUsdc, isInDeposits, mapBalances, missedAt, OPEN_STATUSES, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import { gatewayChainProvider, isInDeposits, missedAt, OPEN_STATUSES, type ChannelChainState } from './channel-chain-reader.js'
+import { createRewardsReader, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
+import { baseUnitsToUsdc, mapBalances, record } from './console-api/handlers/wallet-mapping.js'
 import type { KeyRewards, KeyWalletBalance } from './server.js'
 
 const PRICES_TTL_MS = 10 * 60_000

@@ -10,8 +10,7 @@ import { buyerCommandHarness, onChain } from '../../../cli/commands/buyer/test-h
 import { ChainRpcProvider, resetSharedChainProviders } from '../../../proxy/chain-rpc.js'
 import { ChannelStateReader } from '../../channel-states.js'
 import { pendingSpend as keyPendingSpend } from '../../key-wallet.js'
-import { channelsContract, inParts, markFinal, readChannelStates } from './wallet-chain.js'
-import type { ChannelChainState } from './wallet-mapping.js'
+import { channelsContract, inParts, markFinal, readChannelStates, type ChannelChainState } from '../../channel-chain-reader.js'
 
 const DEPOSITS = `0x${'d1'.repeat(20)}`
 const REGISTRY = `0x${'e1'.repeat(20)}`

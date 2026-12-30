@@ -20,7 +20,8 @@ import {
 } from './network-test-helpers.js'
 import { registerWalletRoutes, type WalletRouteOverrides } from './wallet.js'
 import { buildCardLink, cardAmountString, cardLinkMessage, DEFAULT_ANTSEED_PAY_URL } from './wallet-card-link.js'
-import { applyChannelChainState, baseUnitsToUsdc, chainInfo, decimalUsdc, mapBalances, mapChannel, mapDepositWatch, type ChannelChainState } from './wallet-mapping.js'
+import type { ChannelChainState } from '../../channel-chain-reader.js'
+import { applyChannelChainState, baseUnitsToUsdc, chainInfo, decimalUsdc, mapBalances, mapChannel, mapDepositWatch } from './wallet-mapping.js'
 
 // Obvious fakes: fixed test keys and peer ids, never real ones.
 const DEFAULT_WALLET = new Wallet(`0x${'11'.repeat(32)}`)

@@ -2,6 +2,7 @@
 import type { AntsChainConfig, RewardsView } from '@antseed/ants'
 import { formatAntsExact } from '@antseed/ants'
 import { getChainConfig } from '@antseed/node'
+import { OPEN_STATUSES, type ChannelChainState } from '../../channel-chain-reader.js'
 import { CHANNEL_CLOSE_GRACE_MS, type Channel, type ChainInfo, type DepositWatch, type Rewards, type Usdc, type Wallet } from '../types.js'
 
 const USDC_DECIMALS = 6
@@ -127,31 +128,6 @@ export function mapChannel(value: unknown): Channel | null {
   }
 }
 
-/** A channel's on-chain record (AntseedChannels `channels(id)`); status 0 = no record, 1 active, 2 settled, 3 timed out. */
-export interface ChannelChainState {
-  status: number
-  deposit: bigint
-  settled: bigint
-  closeRequestedAt: bigint
-  /** The channels contract it was read on, or null when an exit there does not return the reserve (one only its seller names). */
-  contract?: string | null
-  /** With `contract` null: the channels contract in use, which had no record of it in the block of that time (absent when not known). */
-  missed?: { contract: string; blockTime?: number }
-  /** The time of the block it was read at, or a little before; absent when not known. */
-  blockTime?: number
-  /** Ended in a finalized block too, so no dropped block can open it again. */
-  final?: true
-  /** The time of a finalized block in which the contract in use has no record of it either. */
-  missingAt?: number
-  /** What its buyer had in the deposits when it was read: available, reserved and the time of the last change. Absent when not known. */
-  balance?: string
-  /** The block it and that balance were read at. Absent when not known. */
-  block?: { number: number; hash: string }
-}
-
-/** A channel with one of these holds funds, and a buyer row with one is still in use. */
-export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'closing', 'withdrawable'])
-
 /**
  * The buyer's channel store can lag the chain (a seller-side settle or close
  * is not always observed), and its `reserveCeiling` falls back to the
@@ -186,23 +162,6 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
     closeRequestedAt: open && state.closeRequestedAt > 0n ? Number(state.closeRequestedAt) * 1000 : null,
     settled: baseUnitsToUsdc(state.settled),
   }
-}
-
-/** Open, with its reserve in the deposits: a contract only its seller names holds nothing there. */
-export const isInDeposits = (state: ChannelChainState): boolean => state.status === 1 && state.contract !== null
-
-/** The time of the block in which the contract in use had no record of it; undefined when it has one, or that is not known. */
-export function missedAt(state: ChannelChainState): number | undefined {
-  if (state.contract === null) return state.missed?.blockTime
-  return state.status === 0 ? state.blockTime : undefined
-}
-
-/** The `available reserved lastActivityAt` (base units, unix seconds) that go with all these open channels; 'unknown' when they were not read beside the same balance, null without any. */
-export function balanceBeside(states: ReadonlyMap<string, ChannelChainState>): string | null {
-  const balances = new Set([...states.values()].filter(isInDeposits).map((state) => state.balance))
-  const [balance] = balances
-  if (balances.size === 0) return null
-  return balances.size === 1 && balance ? balance : 'unknown'
 }
 
 /** The rows of a `GET /_antseed/channels` body, as the chain has them where `states` says. */

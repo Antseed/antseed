@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { AntsChainConfig } from '@antseed/ants'
 import { ChannelStateReader } from './channel-states.js'
-import type { ChannelChainState } from './console-api/handlers/wallet-mapping.js'
+import type { ChannelChainState } from './channel-chain-reader.js'
 
 const CHAIN = async (): Promise<AntsChainConfig> => ({}) as AntsChainConfig
 const OPEN = { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n }

@@ -7,7 +7,7 @@ import { getGlobalOptions } from '../types.js';
 import { loadConfig } from '../../../config/loader.js';
 import type { AntseedConfig } from '../../../config/types.js';
 import { assertBuyerIsAuthorizedWallet } from './authorized-wallet-check.js';
-import { channelsContract } from '../../../gateway/console-api/handlers/wallet-chain.js';
+import { channelsContract } from '../../../gateway/channel-chain-reader.js';
 import { loadAuthorizingIdentity } from './set-authorized-wallet.js';
 import {
   createChannelsClient,

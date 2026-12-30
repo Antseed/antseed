@@ -7,8 +7,8 @@ import type { AntsChainConfig } from '@antseed/ants'
 import { resetSharedChainProviders } from '../../../proxy/chain-rpc.js'
 import { ChannelStateReader } from '../../channel-states.js'
 import { pendingSpend } from '../../key-wallet.js'
-import { createRewardsReader, markFinal, readChannelStates } from './wallet-chain.js'
-import { balanceBeside } from './wallet-mapping.js'
+import { balanceBeside, markFinal, readChannelStates } from '../../channel-chain-reader.js'
+import { createRewardsReader } from './wallet-chain.js'
 
 const CANONICAL = `0x${'c1'.repeat(20)}`
 const UNDERLYING = `0x${'c2'.repeat(20)}`

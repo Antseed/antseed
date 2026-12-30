@@ -6,8 +6,7 @@ import type { AntsChainConfig } from '@antseed/ants'
 import { AbiCoder, Interface, JsonRpcProvider } from 'ethers'
 import { ChainRpcProvider, resetSharedChainProviders } from '../../../proxy/chain-rpc.js'
 import { ChannelStateReader } from '../../channel-states.js'
-import { channelsContract, markFinal, readChannelStates } from './wallet-chain.js'
-import { balanceBeside, type ChannelChainState } from './wallet-mapping.js'
+import { balanceBeside, channelsContract, markFinal, readChannelStates, type ChannelChainState } from '../../channel-chain-reader.js'
 
 const DEPOSITS = `0x${'d1'.repeat(20)}`
 const REGISTRY = `0x${'e1'.repeat(20)}`
