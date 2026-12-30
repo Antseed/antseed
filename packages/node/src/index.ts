@@ -36,6 +36,7 @@ export {
   clampVideoDownloadMaxBytes,
   headerValue,
   isPermanentVideoTooLargeResponse,
+  isChannelReserveInFlight,
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
 } from './types/http.js';
@@ -129,7 +130,7 @@ export {
   type FaultAttribution,
   type AntseedErrorCode,
 } from './errors.js';
-export { VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
+export { CHANNEL_RESERVE_IN_FLIGHT_CODE, VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
 export type { UnitBillingComponentV1 } from '@antseed/protocol';
 export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED_ERROR_ID, isFreeTierExhaustedResponse, nextFreeTierStakeTier, readFreeTierLimit, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER, VIDEO_DELIVERY_UNRECORDED } from '@antseed/buyer-core';
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';

@@ -8,6 +8,7 @@ import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION } from '@an
 import { AntseedNode } from '../src/node.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 import { SellerFreeUsageManager } from '../src/payments/seller-free-usage-manager.js';
 import { BuyerFreeUsageManager } from '../src/payments/buyer-free-usage-manager.js';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
@@ -46,8 +47,8 @@ import { fakeChannelChain } from './helpers/fake-channel-chain.js';
 import { fakeSocket } from './helpers/fake-socket.js';
 import { stubWalletRpc } from './helpers/stub-wallet-rpc.js';
 
-const CHAIN_ID = 31337;
-const CHANNELS_ADDR = '0x' + 'cc'.repeat(20);
+// The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
+const { evmChainId: CHAIN_ID, channelsContractAddress: CHANNELS_ADDR } = CHAIN_CONFIGS['base-local'];
 const DEPOSITS_ADDR = '0x' + 'dd'.repeat(20);
 const USDC_ADDR = '0x' + 'ee'.repeat(20);
 const FREE_USAGE_ADDR = '0x0165878A594ca255338adfa4d48449f69242Eb8F';
@@ -869,13 +870,13 @@ describe('seller graceful shutdown regressions', () => {
     h.fake.reserve.mockImplementationOnce(async (...args: unknown[]) => { await session; return land(...args); });
     await vi.waitFor(() => expect(mine).toBeDefined());
     // Anything the one-off open waits for after its check of the id is answered only once the session is open.
-    const inner = h.spm as unknown as { _resolvedAddresses: Promise<unknown> };
-    const addresses = inner._resolvedAddresses;
+    const inner = h.spm as unknown as { _paymentAddresses: () => Promise<unknown> };
+    const addresses = inner._paymentAddresses.bind(h.spm);
     const lookUp = h.store.getChannelIgnoringCase.bind(h.store);
     vi.spyOn(h.store, 'getChannelIgnoringCase').mockImplementationOnce((channelId) => {
       const found = lookUp(channelId);
-      inner._resolvedAddresses = session.then(() => addresses);
-      setImmediate(() => { inner._resolvedAddresses = addresses; mine(); });
+      inner._paymentAddresses = () => session.then(addresses);
+      setImmediate(() => { inner._paymentAddresses = addresses; mine(); });
       return found;
     });
     expect(await h.open()).toBe('rejected');

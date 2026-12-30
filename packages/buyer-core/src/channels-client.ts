@@ -1,5 +1,5 @@
 import { type AbstractSigner, Contract, ethers } from 'ethers';
-import { BaseEvmClient } from './base-evm-client.js';
+import { BaseEvmClient, isContractRevert } from './base-evm-client.js';
 
 export interface ChannelsClientConfig {
   rpcUrl: string;
@@ -56,6 +56,12 @@ export interface CloseRequestedEvent {
   buyer: string;
 }
 
+/** The channels contract reads go to, and whether the facade probe answered. */
+export interface ReadAddress {
+  address: string;
+  resolved: boolean;
+}
+
 export class ChannelsClient extends BaseEvmClient {
   /**
    * The underlying AntseedChannels address used for reads + event filters.
@@ -64,7 +70,7 @@ export class ChannelsClient extends BaseEvmClient {
    * facade's `channelsAddress()` view. Otherwise it equals `_contractAddress`.
    * Probed lazily on first read.
    */
-  private _readAddressPromise: Promise<string> | null = null;
+  private _readAddressPromise: Promise<ReadAddress> | null = null;
 
   constructor(config: ChannelsClientConfig) {
     super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId);
@@ -76,78 +82,64 @@ export class ChannelsClient extends BaseEvmClient {
    * Otherwise fall back to the configured address.
    *
    * Three outcomes:
-   *   1. Probe returns a single ABI-encoded address word → cache that
-   *      (facade if it differs from the configured address, non-facade
-   *      otherwise).
-   *   2. Probe returns `0x`, a CALL_EXCEPTION revert, or an obviously
-   *      non-address payload (wrong length, non-string) → cache as
-   *      non-facade. These are all "selector isn't implemented" signals.
-   *   3. Probe throws a non-CALL_EXCEPTION error (network timeout, RPC
-   *      5xx, rate limit) → *transient*. Return the configured address for
-   *      this call only and do **not** memoize. Subsequent calls retry.
+   *   1. Probe returns a single ABI-encoded address word → confirmed: the
+   *      facade's channels contract if it differs from the configured
+   *      address, the configured address otherwise.
+   *   2. Probe returns `0x`, the contract reverts, or the payload is no
+   *      address word (wrong length, non-string) → confirmed non-facade.
+   *      These are all "selector isn't implemented" signals.
+   *   3. The request fails on every RPC backend (network timeout, RPC 5xx, a
+   *      JSON-RPC error such as a rate limit or "header not found") →
+   *      temporary fallback: the configured address with `resolved: false`.
    *
-   * Prior implementation memoized the fallback on any throw, which
-   * permanently wedged facade mode after a single transient RPC blip —
-   * signing every subsequent SpendingAuth against the wrong EIP-712 domain.
-   * At worst a facade seller now mis-signs *one* auth during an RPC outage
-   * (buyer verification fails, buyer retries, probe recovers, all good).
+   * One probe runs at a time and callers share it. Only a confirmed result
+   * (`resolved: true`) is cached; after a temporary fallback the next call
+   * probes again. `readAddress` returns the fallback address as it is. A caller
+   * that must know whether the configured contract is a facade (a seller's own
+   * on-chain address and EIP-712 domain depend on it) uses this method and
+   * checks `resolved` before using the address.
    */
-  private _getReadAddress(): Promise<string> {
+  resolveReadAddress(): Promise<ReadAddress> {
     if (this._readAddressPromise) return this._readAddressPromise;
-
-    const attempt = (async (): Promise<{ value: string; cache: boolean }> => {
-      const iface = new ethers.Interface(SELLER_FACADE_PROBE_ABI);
-      const callData = iface.encodeFunctionData('channelsAddress');
-      let raw: string;
-      try {
-        raw = await this._provider.call({
-          to: this._contractAddress,
-          data: callData,
-        });
-      } catch (err) {
-        const code = (err as { code?: string } | null)?.code;
-        if (code === 'CALL_EXCEPTION') {
-          // Contract didn't implement the selector — cache non-facade.
-          return { value: this._contractAddress, cache: true };
-        }
-        // Transient network/RPC error — don't cache.
-        return { value: this._contractAddress, cache: false };
-      }
-      // Treat any non-66-char response (including `0x`, tuples, malformed
-      // payloads) as "selector not implemented" — safe to cache as non-facade.
-      if (typeof raw !== 'string' || raw.length !== 66) {
-        return { value: this._contractAddress, cache: true };
-      }
-      const [resolved] = iface.decodeFunctionResult('channelsAddress', raw) as unknown as [string];
-      const value = resolved.toLowerCase() === this._contractAddress.toLowerCase()
-        ? this._contractAddress
-        : resolved;
-      return { value, cache: true };
-    })();
-
-    // Memoize the promise that resolves to the *value* only when the probe
-    // reports a cacheable outcome. Otherwise clear the memo post-resolution
-    // so the next caller re-probes.
-    const valuePromise = attempt.then(({ value, cache }) => {
-      if (!cache && this._readAddressPromise === valuePromise) {
-        this._readAddressPromise = null;
-      }
-      return value;
+    const shared = this._probeReadAddress().then((result) => {
+      if (!result.resolved) this._forgetProbe(shared);
+      return result;
     });
-    // If `attempt` itself rejects (shouldn't, since we catch above, but
-    // defence in depth), clear the memo.
-    valuePromise.catch(() => {
-      if (this._readAddressPromise === valuePromise) {
-        this._readAddressPromise = null;
-      }
-    });
-    this._readAddressPromise = valuePromise;
-    return valuePromise;
+    // `_probeReadAddress` catches what the RPC throws; anything else is not cached either.
+    shared.catch(() => this._forgetProbe(shared));
+    this._readAddressPromise = shared;
+    return shared;
   }
 
-  /** The resolved underlying channels address. Triggers the probe if not yet resolved. */
+  private _forgetProbe(probe: Promise<ReadAddress>): void {
+    if (this._readAddressPromise === probe) this._readAddressPromise = null;
+  }
+
+  /** One `channelsAddress()` call to the configured contract, classified as `resolveReadAddress` describes. */
+  private async _probeReadAddress(): Promise<ReadAddress> {
+    const configured = this._contractAddress;
+    const iface = new ethers.Interface(SELLER_FACADE_PROBE_ABI);
+    let raw: string;
+    try {
+      raw = await this._provider.call({ to: configured, data: iface.encodeFunctionData('channelsAddress') });
+    } catch (err) {
+      // A revert: the contract doesn't implement the selector, so no facade.
+      // Anything else failed on every backend: unresolved.
+      return { address: configured, resolved: isContractRevert(err) };
+    }
+    // Treat any non-66-char response (including `0x`, tuples, malformed
+    // payloads) as "selector not implemented": no facade.
+    if (typeof raw !== 'string' || raw.length !== 66) {
+      return { address: configured, resolved: true };
+    }
+    const [underlying] = iface.decodeFunctionResult('channelsAddress', raw) as unknown as [string];
+    const address = underlying.toLowerCase() === configured.toLowerCase() ? configured : underlying;
+    return { address, resolved: true };
+  }
+
+  /** The underlying channels address only. Triggers the probe if not yet resolved. */
   get readAddress(): Promise<string> {
-    return this._getReadAddress();
+    return this.resolveReadAddress().then(({ address }) => address);
   }
 
   /** `beforeSend` runs before the chain reads of the transaction, and with `broadcasting` true right before it is first sent; when it throws, nothing is. */
@@ -217,7 +209,7 @@ export class ChannelsClient extends BaseEvmClient {
   }
 
   async getSession(channelId: string): Promise<ChannelInfo> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     const result = await contract.getFunction('channels')(channelId);
     return {
       buyer: result[0],
@@ -233,27 +225,27 @@ export class ChannelsClient extends BaseEvmClient {
   }
 
   async domainSeparator(): Promise<string> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     return contract.getFunction('domainSeparator')() as Promise<string>;
   }
 
   async getFirstSignCap(): Promise<bigint> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     return contract.getFunction('FIRST_SIGN_CAP')() as Promise<bigint>;
   }
 
   async getTopUpSettledThresholdBps(): Promise<bigint> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     return contract.getFunction('TOP_UP_SETTLED_THRESHOLD_BPS')() as Promise<bigint>;
   }
 
   async computeChannelId(buyer: string, seller: string, salt: string): Promise<string> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     return contract.getFunction('computeChannelId')(buyer, seller, salt) as Promise<string>;
   }
 
   async getAgentStats(agentId: number): Promise<AgentStats> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     const result = await contract.getFunction('getAgentStats')(agentId);
     return {
       channelCount: Number(result[0]),
@@ -272,7 +264,7 @@ export class ChannelsClient extends BaseEvmClient {
     const eventTopic = iface.getEvent('CloseRequested')!.topicHash;
 
     const logs = await this._provider.getLogs({
-      address: await this._getReadAddress(),
+      address: await this.readAddress,
       topics: [eventTopic],
       fromBlock,
       toBlock,

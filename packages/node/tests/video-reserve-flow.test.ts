@@ -27,6 +27,10 @@ import { AntseedNode } from '../src/node.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
+
+// The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
+const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
 
 
 /**
@@ -156,7 +160,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       available: options.availableBalance ?? 20_000_000n, reserved: 0n, lastActivityAt: 0n,
     });
 
-    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: 31337, channelsContractAddress: '0x' + 'cc'.repeat(20) };
+    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: LOCAL_CHAIN.evmChainId, channelsContractAddress: LOCAL_CHAIN.channelsContractAddress };
     const buyerConfig = {
       ...common,
       depositsContractAddress: '0x' + 'dd'.repeat(20),
@@ -512,7 +516,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     h.seller.registerOneOffPlan(other.peerId, 'their-video', { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
     const theirs = h.seller.handleSpendingAuth(other.peerId, {
       channelId, cumulativeAmount: '0', metadataHash, metadata, reserveSalt: '0x' + '77'.repeat(32), reserveMaxAmount: '800000', reserveDeadline, oneOffRequestId: 'their-video',
-      spendingAuthSig: await other.wallet.signTypedData(makeChannelsDomain(31337, '0x' + 'cc'.repeat(20)), RESERVE_AUTH_TYPES, { channelId, maxAmount: 800_000n, deadline: BigInt(reserveDeadline) }),
+      spendingAuthSig: await other.wallet.signTypedData(makeChannelsDomain(LOCAL_CHAIN.evmChainId, LOCAL_CHAIN.channelsContractAddress), RESERVE_AUTH_TYPES, { channelId, maxAmount: 800_000n, deadline: BigInt(reserveDeadline) }),
     }, { sendAuthAck: vi.fn() } as any);
     await vi.waitFor(() => expect(mine).toHaveLength(2));
     const billed = vi.spyOn(h.seller, 'recordSpend');

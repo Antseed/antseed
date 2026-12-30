@@ -9,7 +9,7 @@ import { PeerConnection } from '../src/p2p/connection-manager.js';
 import { MeteringStorage } from '../src/metering/storage.js';
 import { METERING_RETENTION_STARTUP_DELAY_MS, MeteringRetention } from '../src/metering/retention.js';
 
-function harness(paymentOverrides: Record<string, unknown> = {}, sessionTracker: unknown = null) {
+function harness(paymentOverrides: Record<string, unknown> = {}, sessionTracker: unknown = null, connection: Record<string, unknown> = {}) {
   let finish!: () => void;
   let callbacks!: ProviderStreamCallbacks;
   const body = new TextEncoder().encode(JSON.stringify({ usage: { prompt_tokens: 2, completion_tokens: 3 } }));
@@ -41,11 +41,11 @@ function harness(paymentOverrides: Record<string, unknown> = {}, sessionTracker:
     identity: { peerId: 'a'.repeat(40) } as any, providers: [provider],
     sellerPaymentManager: payments as any, channelsClient: {} as any, sessionTracker: sessionTracker as any, announcer: null, emit: () => false,
   });
-  const { mux } = handler.handleConnection({ send: (frame: Uint8Array) => frames.push(frame), hasRemoteCapability: () => false } as any,
+  const { mux } = handler.handleConnection({ send: (frame: Uint8Array) => frames.push(frame), hasRemoteCapability: () => false, ...connection } as any,
     'b'.repeat(40), { sendNeedAuth } as any, {} as any);
-  const send = (requestId: string) => mux.handleFrame({
+  const send = (requestId: string, path = '/v1/chat/completions') => mux.handleFrame({
     type: MessageType.HttpRequest, messageId: 1,
-    payload: encodeHttpRequest({ requestId, method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'model', stream: true })) }),
+    payload: encodeHttpRequest({ requestId, method: 'POST', path, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'model', stream: true })) }),
   });
   return { provider, payments: payments as Record<string, any>, handler, send, frames, recordSpend, sendNeedAuth, finish: () => finish(), started: () => Boolean(finish) };
 }
@@ -97,6 +97,28 @@ describe('seller graceful shutdown', () => {
     const count = state.frames.length;
     state.finish();
     await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(state.frames).toHaveLength(count);
+    expect(state.recordSpend).not.toHaveBeenCalled();
+    expect(state.provider.onResponseDelivered).toHaveBeenCalledOnce();
+    expect(state.provider.onResponseDelivered).toHaveBeenCalledWith(expect.anything(), false);
+  });
+
+  it('sends no more of a compaction and bills nothing once the deadline passed between two of its chunks', async () => {
+    let writable!: () => void;
+    const whenWritable = vi.fn(() => new Promise<void>((resolve) => { writable = resolve; }));
+    const state = harness({}, null, { whenWritable });
+    const body = new TextEncoder().encode(JSON.stringify({ output: 'a'.repeat(200 * 1024), usage: { input_tokens: 2, output_tokens: 3 } }));
+    Object.assign(state.provider, {
+      serviceApiProtocols: { model: ['openai-responses'] },
+      handleRequestStream: undefined,
+      handleRequest: async (request: { requestId: string }) => ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body }),
+    });
+    const served = state.send('compaction', '/v1/responses/compact');
+    await vi.waitFor(() => expect(whenWritable).toHaveBeenCalledOnce());
+    expect(await state.handler.drain(5)).toBe(false);
+    const count = state.frames.length;
+    writable();
+    await served;
     expect(state.frames).toHaveLength(count);
     expect(state.recordSpend).not.toHaveBeenCalled();
     expect(state.provider.onResponseDelivered).toHaveBeenCalledOnce();

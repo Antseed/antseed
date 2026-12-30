@@ -398,7 +398,8 @@ describe('a seller restarted around a top-up', () => {
     dirs = [];
     chain = new FakeChain();
     const client = ChannelsClient.prototype;
-    vi.spyOn(client, 'readAddress', 'get').mockImplementation(() => Promise.resolve(CHANNELS_ADDRESS));
+    // `readAddress` reads through it too.
+    vi.spyOn(client, 'resolveReadAddress').mockImplementation(() => Promise.resolve({ address: CHANNELS_ADDRESS, resolved: true }));
     killed = new Set();
     /** A chain call from a live process; a killed one's never finishes. */
     function call<T>(from: ChannelsClient, run: () => Promise<T>): Promise<T> {
