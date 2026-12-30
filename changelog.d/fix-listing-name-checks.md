@@ -9,4 +9,5 @@
 - CLI: a seller with a service named like a built-in JavaScript property, such as `constructor`, no longer hides the routers of other sellers.
 - CLI: a response header a seller's names or headers would make invalid no longer fails the answer; the characters that cannot be sent are replaced.
 - Desktop: a seller that no longer offers anything the buyer can use no longer keeps its earlier models and free models in the counts and lists, and a default price that drops to 0 is no longer shown as the earlier one.
-- Local router: a limit on the cached-input price now also applies to a seller that announces no such price, since its cached input is billed at the input price. A peer whose price list spells a provider in another letter case than its provider list keeps that price, for the limit and for billing alike.
+- router-local: for code that creates `LocalRouter` itself, a limit on the cached-input price now also applies to a seller that announces no such price, since its cached input is billed at the input price.
+- Node, router-local: a peer whose price list spells a provider in another letter case than its provider list keeps that price, for the limit and for billing alike.
