@@ -6,8 +6,22 @@ import { debugWarn } from './debug.js';
 import { buyerFault } from './errors.js';
 
 type Limit = 'reserve' | 'spend';
-/** Every claim is a new object, so a changed object tells that the channel was claimed again. */
-type Claim = { readonly amount: bigint };
+
+/**
+ * An amount counted for a channel from before it is signed. `commit` it once
+ * what was signed is stored, `release` it when nothing signed for it was or
+ * will be sent. Only the first of the two calls does something.
+ */
+export interface BudgetClaim {
+  commit(): void;
+  release(): void;
+}
+
+/** What stands in for a claim when nothing has to be counted. */
+export const NO_CLAIM: BudgetClaim = { commit() {}, release() {} };
+
+/** One channel's claims: those still open, and the highest amount and number of those committed. */
+type ChannelClaims = { readonly open: Set<{ readonly amount: bigint }>; committed: bigint; commits: number };
 
 /**
  * The optional cap on what one buyer wallet's channels may cost in total
@@ -22,8 +36,7 @@ type Claim = { readonly amount: bigint };
 export class TotalBudget {
   /** channelId -> what a channel that can never move money again cost. */
   private readonly _final = new Map<string, bigint>();
-  /** The highest amount claimed per channel, counted from before it is signed until the stored row or the chain says more. */
-  private readonly _claimed: Record<Limit, Map<string, Claim>> = { reserve: new Map(), spend: new Map() };
+  private readonly _claims: Record<Limit, Map<string, ChannelClaims>> = { reserve: new Map(), spend: new Map() };
   private _readChannel: ((channelId: string) => Promise<ChannelInfo>) | null = null;
 
   constructor(
@@ -44,12 +57,13 @@ export class TotalBudget {
     for (const { sessionId, status } of this._channels()) {
       if (status === CHANNEL_STATUS.ACTIVE || this._final.has(sessionId)) continue;
       const readAtSec = Math.floor(Date.now() / 1000);
-      const claim = this._claimed.reserve.get(sessionId);
+      const commits = this._claims.reserve.get(sessionId)?.commits ?? 0;
       try {
         const state = classifyOnChainChannel(await this._readChannel(sessionId));
-        // Signed for again during the read: what was read no longer ends it.
+        // Signed for again, now or during the read: what was read does not end it.
         const row = this._channel(sessionId);
-        if (!row || row.status === CHANNEL_STATUS.ACTIVE || this._claimed.reserve.get(sessionId) !== claim) continue;
+        const claims = this._claims.reserve.get(sessionId);
+        if (!row || row.status === CHANNEL_STATUS.ACTIVE || claims?.open.size || (claims?.commits ?? 0) !== commits) continue;
         if (!state.exists) {
           if (reserveCanNeverLand(row, readAtSec)) this._final.set(sessionId, 0n);
           continue;
@@ -79,14 +93,10 @@ export class TotalBudget {
   /**
    * Count `amount` as the channel's new total, before it is signed, so that
    * signatures made in parallel count each other. Throws when it does not fit.
-   * An amount already signed as spent may always be signed again. Call the
-   * returned undo only when nothing signed for it was sent.
+   * An amount already stored as signed spend may always be signed again.
    */
-  claim(limit: Limit, channelId: string, amount: bigint): () => void {
-    const claimed = this._claimed[limit];
-    const before = claimed.get(channelId);
-    const counted = this._counted(limit, channelId, this._channel(channelId));
-    if (limit === 'spend' && amount <= counted) return () => {};
+  claim(limit: Limit, channelId: string, amount: bigint): BudgetClaim {
+    if (limit === 'spend' && amount <= BigInt(this._channel(channelId)?.authMax || '0')) return NO_CLAIM;
     const room = this.room(limit, channelId);
     if (amount > room) {
       throw buyerFault(
@@ -94,23 +104,26 @@ export class TotalBudget {
         'buyer-budget-too-low',
       );
     }
-    const claim: Claim = { amount: before && before.amount > amount ? before.amount : amount };
-    claimed.set(channelId, claim);
-    // Signed for again, so it can move money again until the chain is read anew.
-    const final = limit === 'reserve' ? this._final.get(channelId) : undefined;
-    if (final !== undefined) this._final.delete(channelId);
-    return () => {
-      if (claimed.get(channelId) !== claim) return;
-      if (before) claimed.set(channelId, before);
-      else claimed.delete(channelId);
-      if (final !== undefined) this._final.set(channelId, final);
+    const claims = this._claims[limit].get(channelId) ?? { open: new Set(), committed: 0n, commits: 0 };
+    this._claims[limit].set(channelId, claims);
+    const claim = { amount };
+    claims.open.add(claim);
+    return {
+      commit: () => {
+        if (!claims.open.delete(claim)) return;
+        claims.commits += 1;
+        if (amount > claims.committed) claims.committed = amount;
+        // Signed for again, so it can move money again until the chain is read anew.
+        if (limit === 'reserve') this._final.delete(channelId);
+      },
+      release: () => { claims.open.delete(claim); },
     };
   }
 
   private _countedExcept(limit: Limit, exceptChannelId: string | undefined): bigint {
     const rows = new Map(this._channels().map((row) => [row.sessionId, row]));
     let total = 0n;
-    for (const channelId of new Set([...rows.keys(), ...this._claimed[limit].keys()])) {
+    for (const channelId of new Set([...rows.keys(), ...this._claims[limit].keys()])) {
       if (channelId !== exceptChannelId) total += this._counted(limit, channelId, rows.get(channelId) ?? null);
     }
     return total;
@@ -118,8 +131,9 @@ export class TotalBudget {
 
   private _counted(limit: Limit, channelId: string, row: StoredChannel | null): bigint {
     const final = this._final.get(channelId);
-    if (final !== undefined && row?.status !== CHANNEL_STATUS.ACTIVE) return final;
-    const amounts = [this._claimed[limit].get(channelId)?.amount ?? 0n];
+    if (final !== undefined && row?.status !== CHANNEL_STATUS.ACTIVE && !this._claims.reserve.get(channelId)?.open.size) return final;
+    const claims = this._claims[limit].get(channelId);
+    const amounts = [claims?.committed ?? 0n, ...[...claims?.open ?? []].map((claim) => claim.amount)];
     if (row) {
       amounts.push(BigInt(row.authMax || '0'));
       if (limit === 'reserve') {

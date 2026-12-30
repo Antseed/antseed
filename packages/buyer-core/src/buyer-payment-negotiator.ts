@@ -155,38 +155,102 @@ function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | n
   return tryParseJsonObject(body);
 }
 
-/**
- * What an external SpendingAuth header costs a total budget: the highest amount
- * signed anywhere in it, its reserve batch included. `stored` keeps the batch's
- * higher amounts, each with its own signature, so they count after a restart too.
- */
-function externalBudget({ cumulativeAmount, reserveMaxAmount, reserveBatch }: SpendingAuthPayload): { amount: bigint; stored: Partial<StoredChannel> } {
-  try {
-    const spend = BigInt(cumulativeAmount);
-    const reserve = BigInt(reserveMaxAmount ?? '0');
-    const batchSpend = BigInt(reserveBatch?.cumulativeAmount ?? '0');
-    const batchReserve = BigInt(reserveBatch?.maxAmount ?? '0');
-    return {
-      amount: [spend, reserve, batchSpend, batchReserve].reduce((most, value) => (value > most ? value : most)),
-      stored: {
-        ...(reserveBatch && batchSpend > spend ? {
-          authMax: batchSpend.toString(),
-          latestBuyerSig: reserveBatch.spendingAuthSig,
-          latestSpendingAuthSig: reserveBatch.spendingAuthSig,
-          latestMetadata: reserveBatch.metadata,
-        } : {}),
-        ...(reserveBatch && batchReserve > reserve ? {
-          reserveMaxAmount: batchReserve.toString(),
-          latestReserveAuthSig: reserveBatch.reserveAuthSig,
-          latestReserveDeadline: reserveBatch.deadline,
-          reserveAuthPending: true,
-          confirmedReserveAmount: '0',
-        } : {}),
-      },
-    };
-  } catch {
-    throw buyerFault('Invalid x-antseed-spending-auth header: an amount is not a number', 'invalid-spending-auth-header');
+/** Every amount signed in an external SpendingAuth header, its reserve batch included. */
+type ExternalAmounts = { spend: bigint; reserve: bigint | null; batch: { spend: bigint; reserve: bigint } | null };
+
+/** Read the amounts of an external SpendingAuth header for a total budget: anything but whole numbers as strings is refused. */
+function externalAmounts({ cumulativeAmount, reserveMaxAmount, reserveDeadline, reserveBatch }: SpendingAuthPayload): ExternalAmounts {
+  const refuse = (what: string): never => {
+    throw buyerFault(`Invalid x-antseed-spending-auth header: ${what}`, 'invalid-spending-auth-header');
+  };
+  const amount = (value: unknown, name: string): bigint => (
+    typeof value === 'string' && /^\d+$/.test(value) ? BigInt(value) : refuse(`${name} is not a whole number as a string`)
+  );
+  const checkDeadline = (value: unknown, name: string): void => {
+    if (!Number.isSafeInteger(value) || (value as number) < 0) refuse(`${name} is not a time in seconds`);
+  };
+  if (reserveDeadline !== undefined) checkDeadline(reserveDeadline, 'reserveDeadline');
+  if (reserveBatch !== undefined) {
+    if (typeof reserveBatch !== 'object' || reserveBatch === null || Array.isArray(reserveBatch)) refuse('reserveBatch is not an object');
+    checkDeadline(reserveBatch.deadline, 'reserveBatch.deadline');
+    for (const name of ['spendingAuthSig', 'reserveAuthSig', 'metadata'] as const) {
+      if (typeof reserveBatch[name] !== 'string') refuse(`reserveBatch.${name} is not a string`);
+    }
   }
+  return {
+    spend: amount(cumulativeAmount, 'cumulativeAmount'),
+    reserve: reserveMaxAmount === undefined ? null : amount(reserveMaxAmount, 'reserveMaxAmount'),
+    batch: reserveBatch === undefined ? null : {
+      spend: amount(reserveBatch.cumulativeAmount, 'reserveBatch.cumulativeAmount'),
+      reserve: amount(reserveBatch.maxAmount, 'reserveBatch.maxAmount'),
+    },
+  };
+}
+
+/**
+ * The row an external header is stored as under a total budget. `row` is what
+ * the header alone says and `existing` what is stored: the channel keeps the
+ * highest spend and the highest reserve signed for it, each with the signature
+ * it was signed with, so it never counts with less than before.
+ */
+function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, amounts: ExternalAmounts): StoredChannel {
+  const { reserveBatch: batch } = payload;
+  const merged: StoredChannel = { ...row };
+  if (existing) {
+    // At the same amount a reserve header, which signs no spend, does not replace a signed spend.
+    const spent = BigInt(existing.authMax);
+    if (spent > amounts.spend || (spent === amounts.spend && payload.reserveSalt)) {
+      merged.authMax = existing.authMax;
+      merged.latestSpendingAuthSig = existing.latestSpendingAuthSig;
+      merged.latestMetadata = existing.latestMetadata;
+      merged.workerCreditDue = existing.workerCreditDue;
+    }
+  }
+  if (batch && amounts.batch!.spend > BigInt(merged.authMax)) {
+    merged.authMax = batch.cumulativeAmount;
+    merged.latestBuyerSig = batch.spendingAuthSig;
+    merged.latestSpendingAuthSig = batch.spendingAuthSig;
+    merged.latestMetadata = batch.metadata;
+    merged.workerCreditDue = undefined;
+  }
+
+  const confirmed = BigInt(existing?.confirmedReserveAmount ?? '0');
+  let highest: { reserve: bigint; fields: Partial<StoredChannel> } | null = null;
+  if (existing && (existing.reserveMaxAmount != null || existing.confirmedReserveAmount != null)) {
+    const { reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount } = existing;
+    highest = {
+      reserve: highestOf(BigInt(reserveMaxAmount ?? '0'), confirmed),
+      fields: { reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount },
+    };
+  }
+  const offer = (reserve: bigint, fields: Partial<StoredChannel>): void => {
+    // The same reserve signed again counts from its later deadline.
+    const later = (fields.latestReserveDeadline ?? 0) > (highest?.fields.latestReserveDeadline ?? 0);
+    if (!highest || reserve > highest.reserve || (reserve === highest.reserve && later)) {
+      highest = { reserve, fields: { reserveMaxAmount: reserve.toString(), ...(confirmed > 0n ? { confirmedReserveAmount: confirmed.toString() } : {}), ...fields } };
+    }
+  };
+  const signed = (reserve: bigint, signature: string, deadline: number | null | undefined): Partial<StoredChannel> => ({
+    latestReserveAuthSig: signature,
+    latestReserveDeadline: deadline,
+    reserveAuthPending: reserve > confirmed,
+    confirmedReserveAmount: confirmed.toString(),
+  });
+  // Without its salt a reserve cannot be replayed: only its amount is kept.
+  if (amounts.reserve !== null) offer(amounts.reserve, payload.reserveSalt ? signed(amounts.reserve, payload.spendingAuthSig, row.latestReserveDeadline) : {});
+  if (batch) offer(amounts.batch!.reserve, signed(amounts.batch!.reserve, batch.reserveAuthSig, batch.deadline));
+  return {
+    ...merged,
+    ...(highest as { fields: Partial<StoredChannel> } | null)?.fields,
+    reserveSalt: existing?.reserveSalt ?? payload.reserveSalt,
+    initialReserveAmount: existing?.initialReserveAmount ?? row.initialReserveAmount,
+    // Any reserve signed for it may still land until the last of their deadlines.
+    deadline: Math.max(row.deadline, existing?.deadline ?? 0, batch?.deadline ?? 0),
+  };
+}
+
+function highestOf(...amounts: bigint[]): bigint {
+  return amounts.reduce((most, amount) => (amount > most ? amount : most), 0n);
 }
 
 function safeBigInt(value: string): bigint | null {
@@ -1191,6 +1255,12 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    // What the negotiation below opens with, not what the seller suggests. A
+    // used-up total budget is refused here: more deposits would not help.
+    if (requestedReserveAmount != null && paymentRequirements) {
+      requestedReserveAmount = await this._withinTotalBudget(requestedReserveAmount, safeBigInt(paymentRequirements.minBudgetPerRequest) ?? 0n);
+    }
+
     // Check on-chain balance before sending ReserveAuth. The seller locks the full
     // reserve ceiling on-chain, so a positive-but-too-small available balance would
     // otherwise make reserve()/topUp() revert with InsufficientBalance and trigger a
@@ -1207,10 +1277,6 @@ export class BuyerPaymentNegotiator {
         const balance = await this._depositsClient.getBuyerBalance(buyerAddr);
         if (balance.available <= 0n) {
           return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
-        }
-        if (requestedReserveAmount != null && paymentRequirements) {
-          // What the negotiation below opens with, not what the seller suggests.
-          requestedReserveAmount = await this._withinTotalBudget(requestedReserveAmount, safeBigInt(paymentRequirements.minBudgetPerRequest) ?? 0n);
         }
         if (requestedReserveAmount != null && balance.available < requestedReserveAmount) {
           return returnPaymentRequired(
@@ -1451,14 +1517,18 @@ export class BuyerPaymentNegotiator {
     }
   }
 
-  /**
-   * The opening reserve: `amount`, or what the total budget has left. When that
-   * cannot even hold one request, authorizeSpending refuses the full amount.
-   */
+  /** The opening reserve: `amount`, or what the total budget has left. Refuses when that cannot hold one request. */
   private async _withinTotalBudget(amount: bigint, minBudgetPerRequest: bigint): Promise<bigint> {
     if (!this._bpm.hasTotalBudget) return amount;
     const left = await this._bpm.reserveBudgetLeft();
-    return left != null && left < amount && left > 0n && left >= minBudgetPerRequest ? left : amount;
+    if (left == null || left >= amount) return amount;
+    if (left <= 0n || left < minBudgetPerRequest) {
+      throw buyerFault(
+        `The total budget has ${left} USDC base units left, below the ${minBudgetPerRequest} this seller needs per request`,
+        'buyer-budget-too-low',
+      );
+    }
+    return left;
   }
 
   applyExternalSpendingAuth(
@@ -1499,14 +1569,20 @@ export class BuyerPaymentNegotiator {
 
     const sellerEvmAddrExternal = await this._resolveSellerAddr(peer);
 
-    const budget = this._bpm.hasTotalBudget ? externalBudget(payload) : null;
-    const unclaim = budget ? await this._bpm.claimReserveBudget(payload.channelId, budget.amount) : () => {};
-    try {
-      await this._storeAndSendExternal(peer, pmux, payload, sellerEvmAddrExternal, budget?.stored);
-    } catch (err) {
-      unclaim();
-      throw err;
+    if (this._bpm.hasTotalBudget) {
+      const amounts = externalAmounts(payload);
+      const spend = highestOf(amounts.spend, amounts.batch?.spend ?? 0n);
+      const claim = await this._bpm.claimReserveBudget(payload.channelId, highestOf(spend, amounts.reserve ?? 0n, amounts.batch?.reserve ?? 0n), spend);
+      try {
+        await this._storeExternal(peer, payload, sellerEvmAddrExternal, amounts);
+        claim.commit();
+      } finally {
+        claim.release();
+      }
+    } else {
+      await this._storeExternal(peer, payload, sellerEvmAddrExternal);
     }
+    pmux.sendSpendingAuth(payload);
     debugLog(`[BuyerNegotiator] External SpendingAuth sent to seller ${peer.peerId.slice(0, 12)}..., waiting for AuthAck...`);
 
     let reserveCtxAmount: bigint | undefined;
@@ -1528,13 +1604,12 @@ export class BuyerPaymentNegotiator {
     });
   }
 
-  /** `stored` replaces fields of the stored channel (see `externalBudget`). */
-  private async _storeAndSendExternal(
+  /** Store the channel of an external header. With `amounts` (a total budget) nothing stored is lowered. */
+  private async _storeExternal(
     peer: BuyerPeerView,
-    pmux: PaymentMux,
     payload: SpendingAuthPayload,
     sellerEvmAddrExternal: string,
-    stored: Partial<StoredChannel> = {},
+    amounts?: ExternalAmounts,
   ): Promise<void> {
     // Store session so handleAuthAck can find it
     if (this._channelStore) {
@@ -1555,7 +1630,7 @@ export class BuyerPaymentNegotiator {
         ?? this._channelStore.getChannel(payload.channelId)?.deadline
         ?? payload.reserveDeadline
         ?? (Math.floor(Date.now() / 1000) + 3600);
-      const externalChannel: StoredChannel = {
+      const headerChannel: StoredChannel = {
         sessionId: payload.channelId,
         peerId: peer.peerId,
         role: CHANNEL_ROLE.BUYER,
@@ -1586,20 +1661,22 @@ export class BuyerPaymentNegotiator {
               confirmedReserveAmount: '0',
             }
           : {}),
-        ...stored,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
+      const existing = amounts ? this._channelStore.getChannel(payload.channelId) : null;
+      const externalChannel = amounts ? externalChannelRow(headerChannel, existing, payload, amounts) : headerChannel;
       if (this._channelStore.commitAuthorization) {
         await this._channelStore.commitAuthorization(externalChannel);
       } else {
         this._channelStore.upsertChannel(externalChannel);
         await this._channelStore.flush?.();
       }
+      const wasConfirmed = !amounts || this._bpm.isLockConfirmed(peer.peerId);
       this._bpm.adoptPersistedAuthorization(externalChannel);
+      // A reserve stored without its salt is adopted as confirmed: the seller has yet to confirm a new one.
+      if (!wasConfirmed && !payload.reserveSalt && BigInt(existing?.confirmedReserveAmount ?? '0') === 0n) this._bpm.clearLockConfirmation(peer.peerId);
     }
-
-    pmux.sendSpendingAuth(payload);
   }
 
   onPeerDisconnect(peerId: PeerId): void {
