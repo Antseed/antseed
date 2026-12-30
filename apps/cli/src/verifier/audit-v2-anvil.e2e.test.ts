@@ -359,7 +359,9 @@ async function withModules(core: World, { penalties: withPenalties = true } = {}
   await owned(core, 'registry', 'setModule', BILLING_SLOT, billing.target, await guardrails({ enabled: true, canRevokeBonuses: true }))
   for (const wallet of core.auditorWallets) await owned(core, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.BILLING)
   const penalties = [[BILLING_CHECK.INPUT_OVERBILL, 1_000], [BILLING_CHECK.OUTPUT_OVERBILL, 5_000], [BILLING_CHECK.IMPOSSIBLE_CACHE, 5_000]] as const
-  if (withPenalties) await send(billing.getFunction('setChecks')(penalties.map(([bit]) => bit), penalties.map(([, penaltyBps]) => ({ enabled: true, penaltyBps, requiredReports: 2 }))), provider)
+  if (withPenalties) {
+    for (const [bit, penaltyBps] of penalties) await send(billing.getFunction('setCheck')(bit, { enabled: true, penaltyBps, requiredReports: 2 }), provider)
+  }
   const modules = { billingAudits: String(billing.target) }
   const suite = new VerificationV2Suite({
     rpcUrl: core.rpcUrl, evmChainId: 31337, addresses: { ...core.suite.addresses, ...modules }, deploymentBlock: core.deployBlock,

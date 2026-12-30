@@ -382,10 +382,7 @@ describe('BillingAuditsClient', () => {
   it('decodes statuses, reports and check configs', async () => {
     const billing = reads({
       serviceStatus: [[hash('aa'), 2, 5_000, 2, 8, 7, 9, 1_000]],
-      agentBillingStatus: [3, 1, 5_000],
-      liveBillingVerdict: [2],
       reportOf: [2, 3],
-      reportFlagsOf: [3],
       reportRound: [12],
       checkConfig: [[true, 5_000, 2]],
       creditedAudits: [1],
@@ -394,10 +391,7 @@ describe('BillingAuditsClient', () => {
       modelHash: hash('aa'), verdict: BILLING_VERDICT.FAULT, penaltyBps: 5_000, faultFlags: 2, observedFlags: 8,
       epoch: 7n, validUntilEpoch: 9n, updatedAt: 1_000n,
     });
-    expect(await billing.agentBillingStatus(1)).toEqual({ cleanCount: 3, faultCount: 1, penaltyBps: 5_000 });
-    expect(await billing.liveBillingVerdict(1, hash('01'))).toBe(BILLING_VERDICT.FAULT);
     expect(await billing.reportOf(hash('02'), OTHER)).toEqual({ verdict: BILLING_VERDICT.FAULT, faultFlags: 3 });
-    expect(await billing.reportFlagsOf(hash('02'), OTHER)).toBe(3);
     expect(await billing.reportRound(1, hash('01'))).toBe(12n);
     expect(await billing.checkConfigs()).toEqual(Array.from({ length: 5 }, () => ({ enabled: true, penaltyBps: 5_000, requiredReports: 2 })));
     expect(await billing.creditedAudits(6, OTHER, hash('aa'))).toBe(1n);
