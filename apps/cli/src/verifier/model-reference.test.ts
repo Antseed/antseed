@@ -30,7 +30,7 @@ import type { VerifierModelCatalog } from './openrouter-catalog.js'
 import { setAuditedModelsForTesting } from './audited-models.js'
 import { CANONICAL_KBF_DOMAINS } from './canonical-kbf-domains.js'
 import { appendModelReferenceToBank, loadBankEnrollmentReference } from './probe-bank.js'
-import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer } from './tee-reference.test-support.js'
+import { TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'gpt-test'
 
@@ -953,7 +953,7 @@ const buyerOrEndpoint: typeof fetch = async (url, init) => String(url).startsWit
 
 test('a question set is built on an attested seller, and every one of its answers names its attestation', async (context) => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-'))
-  const value = config({ upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } } })
+  const value = config({ upstreams: { attested: { type: 'antseed', requireTee: true } } })
   value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   const nonce = '9'.repeat(64)
   const buyer = await startTeeBuyer(context, attestedVerdict('upstream-test', nonce), sellerContent)

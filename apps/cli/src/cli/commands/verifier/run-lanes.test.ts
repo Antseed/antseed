@@ -671,7 +671,7 @@ for (const [what, set, refusal] of [
       scenario.questionSet = () => set
       scenario.verifier = {
         referenceEndpoint: { baseUrl: 'https://reference.test/v1', sourceId: 'trusted', trust: 'trusted', contrastModelBank: {} },
-        upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } },
+        upstreams: { attested: { type: 'antseed', requireTee: true } },
         models: {
           'model-a': { pricing, contrastModels: ['contrast-a'], upstream: { name: 'attested', model: TEE_SERVICE, pricing } },
           'model-b': { pricing, contrastModels: ['contrast-a'] },

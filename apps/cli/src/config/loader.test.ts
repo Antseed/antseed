@@ -656,7 +656,7 @@ test('loadConfig accepts named reference upstreams and rejects unknown ones', as
 test('loadConfig accepts requireTee only as a boolean, and an antseed upstream passes it to the model\'s route', async () => {
   const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
   const withRequireTee = (requireTee: unknown) => JSON.stringify({ verifier: {
-    upstreams: { tee: { type: 'antseed', peerId: '12'.repeat(20), ...(requireTee === undefined ? {} : { requireTee }) } },
+    upstreams: { tee: { type: 'antseed', ...(requireTee === undefined ? { peerId: '12'.repeat(20) } : { requireTee }) } },
     referenceEndpoint: REFERENCE_ENDPOINT,
     models: { 'kimi-k3': { upstream: { name: 'tee', model: 'kimi-k3', pricing } } },
   } });

@@ -42,9 +42,9 @@ export const VerifierModelPricingSchema = strictObject({
   outputUsdPerMillion: z.number().finite().min(0, 'must be a finite number >= 0'),
 })
 
-/** Only an attestation can tell which sellers qualify, so any other seller must be named. */
-const namesPeerUnlessAttested = ({ peerId, requireTee }: { peerId?: string; requireTee?: boolean }): boolean => peerId !== undefined || requireTee === true
-const PEER_REQUIRED = { path: ['peerId'], message: 'is required unless requireTee is true' }
+/** An attested seller qualifies by its attestation and is not named; any other seller must be. */
+const namesPeerUnlessAttested = ({ peerId, requireTee }: { peerId?: string; requireTee?: boolean }): boolean => (peerId !== undefined) !== (requireTee === true)
+const PEER_REQUIRED = { path: ['peerId'], message: 'is required without requireTee, and not allowed with it' }
 
 export const VerifierAntseedReferenceRouteSchema = strictObject({
   type: z.literal('antseed'),
@@ -79,8 +79,7 @@ const VerifierApiUpstreamSchema = strictObject({
 /**
  * An Antseed seller, reached through the local buyer proxy.
  * Without `requireTee`, name one you trust by its `peerId`: if it serves a different model, the reference is
- * wrong too. With it, the seller's TEE attestation must prove the model and a trusted upstream, and without
- * a `peerId` any seller that proves this is used.
+ * wrong too. With it, any seller is used whose TEE attestation proves the model and a trusted upstream.
  */
 const VerifierAntseedUpstreamSchema = strictObject({
   type: z.literal('antseed'),
@@ -102,7 +101,7 @@ export const VerifierModelUpstreamSchema = strictObject({
   name: nonEmptyStringSchema,
   /** Model id on that upstream (the seller's service for `antseed`); defaults to `upstreamModel`. */
   model: nonEmptyStringSchema.optional(),
-  /** What the seller charges, or without a `peerId` the most it may charge; required for an `antseed` upstream. */
+  /** What the seller charges, or with `requireTee` the most it may charge; required for an `antseed` upstream. */
   pricing: VerifierModelPricingSchema.optional(),
 })
 

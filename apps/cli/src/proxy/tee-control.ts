@@ -37,7 +37,7 @@ export class TeeControl {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, method: string, path: string,
-    snapshot: (options?: TeeSnapshotOptions) => TeeSnapshot | Promise<TeeSnapshot>, check: (peerId: string) => Promise<void>,
+    snapshot: (options?: TeeSnapshotOptions) => TeeSnapshot, check: (peerId: string) => Promise<void>,
     /** True when the caller already proved it is the local gateway (control secret). */
     gatewayAuthenticated = false): Promise<void> {
     const reply = (status: number, body: unknown): void => {
@@ -57,7 +57,7 @@ export class TeeControl {
     const url = new URL(path, 'http://127.0.0.1')
     if (method === 'GET' && url.pathname === '/_antseed/verification') {
       if (url.search === '') {
-        reply(200, await snapshot())
+        reply(200, snapshot())
         return
       }
       const entries = [...url.searchParams.entries()]
@@ -66,7 +66,7 @@ export class TeeControl {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      reply(200, await snapshot({ peerId }))
+      reply(200, snapshot({ peerId }))
       return
     }
     if (method !== 'POST' || url.pathname !== '/_antseed/verification/check' || url.search !== '') {
@@ -98,7 +98,7 @@ export class TeeControl {
         return
       }
       await check(body.peerId)
-      reply(200, await snapshot({ includeSellerConfigForPeerId: body.peerId }))
+      reply(200, snapshot({ includeSellerConfigForPeerId: body.peerId }))
     } catch (error) {
       reply(400, { error: error instanceof Error ? error.message : 'Verification unavailable' })
     }

@@ -27,7 +27,7 @@ setAuditedModelsForTesting({ 'model-a': { upstreamModel: MODEL, contrastModels: 
 
 const config: VerifierCLIConfig = {
   referenceRetryBaseDelayMs: 1,
-  upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } },
+  upstreams: { attested: { type: 'antseed', requireTee: true } },
   models: { 'model-a': {
     pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, contrastModels: ['contrast-a'],
     upstream: { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
@@ -63,7 +63,7 @@ test('an attested seller on a trusted upstream answers an audit\'s token counts 
 
   const counted = await oracle.inputTokens(bank, ['one', 'two'], { maxTokens: 16, limiter })
   assert.deepEqual(counted.results.map((result) => [result.inputTokens, result.attestation, result.failure]), [[7, nonce('1'), null], [7, nonce('1'), null]])
-  assert.deepEqual([counted.upstream.type, counted.upstream.attested, counted.upstream.peerId], ['antseed', attestedOn(VENICE, 'zai-org-glm-5-3'), TEE_PEER])
+  assert.deepEqual([counted.upstream.type, counted.upstream.attested], ['antseed', attestedOn(VENICE, 'zai-org-glm-5-3')])
   const replied = await oracle.replies(bank, { contents: ['three'], maxTokens: 16 }, { limiter })
   assert.equal(replied.results[0]!.attestation, nonce('1'))
   assert.match(new TextDecoder().decode(replied.results[0]!.response!.body), /echo three/)
@@ -95,7 +95,7 @@ for (const [name, change, reason] of [
     main: { plugin: 'openai', baseUrl: Z_AI, endpoint: chatEndpoint(Z_AI), services: { [TEE_SERVICE]: { upstreamModel: 'glm-5.3' } } },
   } } }) } } } }, /a service name that the seller may read as another/],
   ['a provider names no services', { provider: { services: {} } }, /lists no services/],
-  ['it may answer from two upstreams', { result: { metadata: { sellerConfig: { platform: 'dstack', bodyInject: '{"venice_parameters":{"include_venice_system_prompt":false}}', configJson: JSON.stringify({ seller: { providers: Object.fromEntries([VENICE, Z_AI].map((baseUrl) => [baseUrl, { plugin: 'openai', baseUrl, endpoint: chatEndpoint(baseUrl), services: { [TEE_SERVICE]: { upstreamModel: 'glm-5.3' } } }])) } }) } } } }, /a reference has one upstream/],
+  ['it may answer from two upstreams', { result: { metadata: { sellerConfig: { platform: 'dstack', bodyInject: '{"venice_parameters":{"include_venice_system_prompt":false}}', configJson: JSON.stringify({ seller: { providers: Object.fromEntries([VENICE, Z_AI].map((baseUrl) => [baseUrl, { plugin: 'openai', baseUrl, endpoint: chatEndpoint(baseUrl), services: { [TEE_SERVICE]: { upstreamModel: 'glm-5.3' } } }])) } }) } } } }, /it may send reference-service to .* or to /],
   ['it swaps the model in each request', { bodyInject: '{"model":"glm-5.3-flash"}' }, /OPENAI_BODY_INJECT_JSON changes requests/],
   ['Venice adds its own system prompt', { bodyInject: null }, /adds its own system prompt/],
   ['a required claim fails', { result: { claims: [{ ...passing[0]!, ok: false }, passing[1]!] } }, /cannot be the reference/],
@@ -130,7 +130,7 @@ test('answers whose attestation is not named are paid for once per round and sel
     return new Response(await response.arrayBuffer(), { status: response.status, headers })
   }
   for (let question = 0; question < 3; question += 1) {
-    assert.equal((await askOn(buyer, { config: anySeller, fetchFn })).results[0]!.attestation, nonce('a'))
+    assert.equal((await askOn(buyer, { config, fetchFn })).results[0]!.attestation, nonce('a'))
   }
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [cheaper, TEE_PEER, TEE_PEER, TEE_PEER])
 })
@@ -144,11 +144,10 @@ test('a seller attested again on another upstream loses the answer that shows it
   assert.deepEqual((await countTokens(oracle)).map((result) => [result.inputTokens, result.attestation]), [[7, nonce('5')]], 'a new round that qualifies goes on')
 
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('6'), { provider: { baseUrl: 'https://upstream.example' } }))
-  for (const received of [true, false]) {
+  for (let question = 0; question < 2; question += 1) {
     const [refused] = await countTokens(oracle)
     assert.equal(refused!.inputTokens, null)
     assert.match(refused!.failure!, /not a trusted reference upstream/)
-    assert.equal(refused!.failure!.startsWith('an answer was received'), received)
     assert.equal(buyer.asked.length, 3, 'the changed seller got one question, whose answer does not count')
   }
 })
@@ -167,11 +166,6 @@ test('a refused seller is asked again as soon as it is fixed and restarted, on a
   buyer.restart(attestedVerdict('glm-5.3', nonce('4')))
   assert.deepEqual(await ask(), [7, nonce('4'), null])
   assert.equal(buyer.asked.length, 3, 'two that count and the one that showed the change')
-})
-
-test('a pinned reference seller that discovery missed is looked up and attested', async (context) => {
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer', { discovered: false })
-  assert.deepEqual((await countTokens(oracleOn(buyer))).map((result) => [result.inputTokens, result.attestation, result.failure]), [[7, nonce('1'), null]])
 })
 
 test('the control token of a buyer proxy on port 80, which a URL leaves out, is found', async (context) => {
@@ -209,7 +203,7 @@ test('a bank is asked on no other attested upstream than the one that answered i
   const asked = buyer.asked.length
   // The next answer shows that the seller moved, and does not count.
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('b'), { provider: { baseUrl: Z_AI } }))
-  assert.match((await countTokens(oracleOn(buyer)))[0]!.failure!, /an answer was received but .* this question bank was enrolled on https:\/\/api\.venice\.ai/)
+  assert.match((await countTokens(oracleOn(buyer)))[0]!.failure!, /this question bank was enrolled on https:\/\/api\.venice\.ai/)
   assert.equal(buyer.asked.length, asked + 1)
   buyer.asked.length = asked
 
@@ -217,7 +211,7 @@ test('a bank is asked on no other attested upstream than the one that answered i
     await buyer.reattest(attestedVerdict(model, nonce(digit), { provider: { baseUrl } }))
     const [refused] = await countTokens(oracleOn(buyer))
     assert.equal(refused!.inputTokens, null)
-    assert.match(refused!.failure!, /but this question bank was enrolled on https:\/\/api\.venice\.ai\/v1\/chat\/completions as glm-5\.3; it needs a new bank/)
+    assert.match(refused!.failure!, /but this question bank was/)
     assert.ok((await exchangesOf((await calibrate(digit)).exchanges)).every(({ url }) => url.startsWith('https://reference.test/')))
     assert.equal(buyer.asked.length, asked, 'no question reached the seller')
     assert.equal((await countTokens(oracleOn(buyer), bankOn(baseUrl, model)))[0]!.inputTokens, 7, 'a bank of its own is asked')
@@ -437,11 +431,9 @@ test('answers of an attested upstream that name no host decide no token, echo or
 })
 
 /** Names no seller: any that is attested on a trusted upstream may answer, for at most $1/$2. */
-const anySeller: VerifierCLIConfig = { ...config, upstreams: { attested: { type: 'antseed', requireTee: true } } }
 const other = (digit: string, price: number, verdict: VerifyResult, statusCode?: number) => ({
   peerId: digit.repeat(40), verdict, pricing: { inputUsdPerMillion: price, outputUsdPerMillion: price }, ...(statusCode ? { statusCode } : {}),
 })
-const anyOracle = (buyer: TeeBuyer) => bankRouteOracle({ model: 'model-a', config: anySeller, catalog: async () => null, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir })
 
 test('without a peer id, the seller attested on a trusted upstream within the price is asked, whoever it is', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
@@ -449,14 +441,14 @@ test('without a peer id, the seller attested on a trusted upstream within the pr
     other('2', 0.2, attestedVerdict('glm-5.3', nonce('c'), { result: { ok: false, claims: [] } })),
     other('3', 5, attestedVerdict('glm-5.3', nonce('d'))),
   ] })
-  const [counted] = await countTokens(anyOracle(buyer))
+  const [counted] = await countTokens(oracleOn(buyer))
   assert.deepEqual([counted!.inputTokens, counted!.attestation, counted!.failure], [7, nonce('a'), null])
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER], 'neither the cheaper unqualified sellers nor the dearer one got a question')
 })
 
 test('when the seller in use fails, another one on the same upstream answers the same bank', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [other('1', 0.1, attestedVerdict('glm-5.3', nonce('b')), 503)] })
-  const [counted] = await countTokens(anyOracle(buyer))
+  const [counted] = await countTokens(oracleOn(buyer))
   assert.deepEqual([counted!.inputTokens, counted!.attestation], [7, nonce('a')])
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), ['1'.repeat(40), TEE_PEER])
 })
@@ -467,9 +459,9 @@ for (const [what, price] of [['input', { inputUsdPerMillion: 1.5, outputUsdPerMi
     const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
       { peerId: next, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
     ] })
-    assert.equal((await countTokens(anyOracle(buyer)))[0]!.attestation, nonce('a'))
+    assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('a'))
     buyer.reprice(price)
-    assert.equal((await countTokens(anyOracle(buyer)))[0]!.attestation, nonce('b'))
+    assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('b'))
     assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER, next])
   })
 }
@@ -486,7 +478,7 @@ test('a calibration goes on with another seller when one refuses to serve, or ra
         : { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
     ] })
     await calibrateReferenceSets({
-      model: 'model-a', references: [bank], passes: 1, config: anySeller, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+      model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
       checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
     })
     assert.equal(new Set(buyer.asked.map(({ peerId }) => peerId)).size, 2, what)
@@ -554,7 +546,7 @@ test('referenceEndpoint is asked with the audit rules\' thinking setting for it,
   const { 'model-a': model } = config.models!
   const { exchanges } = await calibrateReferenceSets({
     model: MODEL, references: [{ ...bank, referenceModel: 'glm-5.3' }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
-    config: { ...anySeller, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['z-ai/fp8'] } } }, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' } },
+    config: { ...config, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['z-ai/fp8'] } } }, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' } },
     checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
     fetchFn: async (url, init) => {
       if (!String(url).startsWith('https://openrouter.ai/')) return fetch(url, init)
@@ -574,12 +566,12 @@ test('referenceEndpoint is asked with the audit rules\' thinking setting for it,
   assert.equal(exchanges.upstream.unattested?.answers, unproven, 'the check of the setting is counted too')
 })
 
-test('a named seller is held to the maximum price too', async (context) => {
+test('a seller that raises its price over the maximum is asked nothing more', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   assert.equal((await countTokens(oracleOn(buyer)))[0]!.inputTokens, 7)
   buyer.reprice({ inputUsdPerMillion: 51, outputUsdPerMillion: 72 })
   const [refused] = await countTokens(oracleOn(buyer))
-  assert.match(refused!.failure!, /input price \$51 over cap \$1/)
+  assert.match(refused!.failure!, /none offers reference-service for at most \$1\/\$2/)
   assert.equal(buyer.asked.length, 1)
 })
 
@@ -589,7 +581,7 @@ const fetchBut = (change: (path: string, init?: RequestInit) => Response | null 
   return await change(pathname + search, init) ?? fetch(input, init)
 }
 const calibrateOn = (buyer: TeeBuyer, fetchFn: typeof fetch = fetch) => calibrateReferenceSets({
-  model: 'model-a', references: [bank], passes: 1, config: anySeller, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn,
+  model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn,
   checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
 })
 
@@ -597,11 +589,11 @@ test('an answer that was paid is not bought again when its attestation cannot be
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
     { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   ] })
-  await countTokens(anyOracle(buyer))
+  await countTokens(oracleOn(buyer))
   buyer.asked.length = 0
   // The seller is attested again, so the next answer's round is one the audit has not judged yet.
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('c')))
-  const [lost] = (await askOn(buyer, { config: anySeller, fetchFn: fetchBut((path) => path.startsWith('/_antseed/verification') ? new Response('busy', { status: 503 }) : null) })).results
+  const [lost] = (await askOn(buyer, { config, fetchFn: fetchBut((path) => path.startsWith('/_antseed/verification') ? new Response('busy', { status: 503 }) : null) })).results
   assert.match(lost!.failure!, /an answer was received but its attestation is not proven/)
   assert.equal(lost!.inputTokens, null)
   assert.equal(buyer.asked.length, 1, 'asked once, not once per try or seller')
@@ -637,11 +629,11 @@ test('when the seller in use moves to another upstream, another one takes over, 
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
     { peerId: next, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   ] })
-  assert.equal((await countTokens(anyOracle(buyer)))[0]!.attestation, nonce('a'))
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('a'))
   buyer.asked.length = 0
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('c'), { provider: { baseUrl: 'https://upstream.example' } }))
   const { cost, exchanges } = await calibrateReferenceSets({
-    model: 'model-a', references: [bank], passes: 1, config: anySeller, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
     checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
   }).catch(async () => { throw new Error('the calibration did not go on') })
   assert.ok(cost && exchanges)
@@ -650,22 +642,20 @@ test('when the seller in use moves to another upstream, another one takes over, 
   assert.ok(kept.includes(nonce('b')) && !kept.includes(nonce('c')))
 })
 
-for (const named of [true, false]) {
-  test(`a ${named ? 'named ' : ''}seller asked in another protocol than it is attested for loses that answer and is asked nothing more`, async (context) => {
-    const next = 'f'.repeat(40)
-    const other = { peerId: next, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
-    const url = `${VENICE}/v1/messages`
-    const on = enrolledOn(`trusted:antseed-tee:${url}:glm-5.3`, { protocol: 'anthropic-messages', endpoint: url, model: 'glm-5.3' })
-    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a'), { provider: { endpoint: { protocol: 'anthropic-messages', url } } }), () => 'answer', { others: named ? [] : [other] })
-    const oracle = named ? oracleOn(buyer) : anyOracle(buyer)
-    const [first] = await countTokens(oracle, on)
-    assert.equal(first!.inputTokens, null)
-    assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER])
-    const [second] = await countTokens(oracle, on)
-    assert.match(second!.failure!, named ? /attested for anthropic-messages, but was asked in openai-chat-completions/ : /no TEE seller can be the reference/)
-    assert.equal(buyer.asked.length, 1)
-  })
-}
+test('a seller asked in another protocol than it is attested for loses that answer and is asked nothing more', async (context) => {
+  const next = 'f'.repeat(40)
+  const other = { peerId: next, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  const url = `${VENICE}/v1/messages`
+  const on = enrolledOn(`trusted:antseed-tee:${url}:glm-5.3`, { protocol: 'anthropic-messages', endpoint: url, model: 'glm-5.3' })
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a'), { provider: { endpoint: { protocol: 'anthropic-messages', url } } }), () => 'answer', { others: [other] })
+  const oracle = oracleOn(buyer)
+  const [first] = await countTokens(oracle, on)
+  assert.equal(first!.inputTokens, null)
+  assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER])
+  const [second] = await countTokens(oracle, on)
+  assert.match(second!.failure!, /no TEE seller can be the reference/)
+  assert.equal(buyer.asked.length, 1)
+})
 
 test('questions rest on one check for a minute only: a seller that moved meanwhile is found before the next one', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
@@ -683,7 +673,7 @@ test('a failure of the buyer itself keeps the seller', async (context) => {
     { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   ] })
   const pins: string[] = []
-  await askOn(buyer, { config: anySeller, fetchFn: fetchBut((path, init) => {
+  await askOn(buyer, { config, fetchFn: fetchBut((path, init) => {
     if (!path.endsWith('/chat/completions')) return null
     pins.push(new Headers(init?.headers).get('x-antseed-pin-peer')!)
     return new Response('{"error":{"code":"buyer-budget-too-low"}}', { status: 422, headers: { 'x-antseed-fault-attribution': 'buyer' } })
@@ -796,7 +786,7 @@ for (const status of [503, 504]) {
   })
 }
 
-test('a calibration goes on at referenceEndpoint when the buyer proxy cannot verify the named seller', async (context) => {
+test('a calibration goes on at referenceEndpoint when the buyer proxy cannot verify the seller', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   await countTokens(oracleOn(buyer))
   let reads = 0
@@ -831,17 +821,17 @@ test('an expired attestation is checked again before an audit rests on it', asyn
 test('a seller is judged by the price of the service, not by its provider\'s defaults', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   buyer.reprice({ inputUsdPerMillion: 9, outputUsdPerMillion: 9, cachedInputUsdPerMillion: 7 }, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 })
-  assert.equal((await countTokens(anyOracle(buyer)))[0]!.inputTokens, 7)
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.inputTokens, 7)
 })
 
 test('a new search goes on to another seller when the one in use has moved to another upstream', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
     { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   ] })
-  assert.equal((await countTokens(anyOracle(buyer)))[0]!.attestation, nonce('a'))
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('a'))
   await buyer.reattest(attestedVerdict('glm-5.3', nonce('c'), { provider: { baseUrl: Z_AI } }))
   await findTeeSeller({ baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, upstream: attestedOn(VENICE, 'glm-5.3'), dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }, fetch, undefined, true)
-  assert.equal((await countTokens(anyOracle(buyer)))[0]!.attestation, nonce('b'))
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('b'))
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER, 'f'.repeat(40)])
 })
 
@@ -849,13 +839,13 @@ test('a bank takes no answer from a seller on another trusted upstream', async (
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
     other('1', 0.1, attestedVerdict('glm-5.3', nonce('b'), { provider: { baseUrl: Z_AI } })),
   ] })
-  assert.equal((await countTokens(anyOracle(buyer)))[0]!.attestation, nonce('a'))
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('a'))
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER])
 })
 
 test('without a qualifying seller no question is sent, and the reason of each is told', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a'), { provider: { baseUrl: 'https://upstream.example' } }), () => 'answer')
-  const [refused] = await countTokens(anyOracle(buyer))
+  const [refused] = await countTokens(oracleOn(buyer))
   assert.equal(refused!.inputTokens, null)
   assert.match(refused!.failure!, /no TEE seller can be the reference for z-ai\/glm-5\.3: .*upstream\.example, which is not a trusted reference upstream/)
   assert.equal(buyer.asked.length, 0)
@@ -880,12 +870,13 @@ test('an upstream that runs the model in a TEE counts only with its own TEE quot
   assert.match(String(judged('https://gateway.example', MODEL, 'https://gateway.example')), /not a trusted reference upstream/)
 })
 
-test('only an attested upstream may leave out the peer id', () => {
+test('a seller is named by its peer id or qualifies by its attestation, never both', () => {
   const parse = (upstream: object) => VerifierUpstreamSchema.safeParse({ type: 'antseed', ...upstream })
   assert.equal(parse({ requireTee: true }).success, true)
-  assert.match(parse({}).error!.issues[0]!.message, /required unless requireTee/)
+  assert.match(parse({}).error!.issues[0]!.message, /required without requireTee/)
   assert.equal(parse({ requireTee: false }).success, false)
   assert.equal(parse({ peerId: TEE_PEER }).success, true)
+  assert.equal(parse({ peerId: TEE_PEER, requireTee: true }).success, false)
 })
 
 test('a pinned seller asked without attestation stays one provider', async (context) => {

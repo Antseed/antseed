@@ -307,8 +307,8 @@ interface ReferenceRequestRoute {
   apiKey?: string
   peerId?: string
   /**
-   * The peer is asked only as an attested TEE seller of `upstreamModel` on a trusted upstream (`tee-reference.ts`).
-   * Without a `peerId`, any seller that qualifies is. Every question of a bank has its `upstream`: the attested one the bank is enrolled on.
+   * Any seller is asked that is attested to serve `upstreamModel` from a trusted upstream (`tee-reference.ts`).
+   * Every question of a bank has its `upstream`: the attested one the bank is enrolled on.
    */
   tee?: TeeReferenceRequirement & { dataDir: string }
   pricing?: VerifierModelPricingConfig
@@ -1233,13 +1233,13 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   retryBaseDelayMs: number
 }): Promise<ReferenceRequestRoute> {
   const pinned = pinnedToAttested(route, settings && recordedAttestedUpstream(settings))
-  const tee = teeRouteOf(pinned)
-  if (!tee) return route
+  const search = teeSearchOf(pinned)
+  if (!search) return route
   for (let attempt = 1; ; attempt += 1) {
     try {
       // A build or an audit starts here: on the sellers and prices of now, not on an earlier choice of this process.
-      const seller = tee.peerId ? await teeSellerOf(tee, options.fetchFn) : await findTeeSeller(tee.search, options.fetchFn, undefined, true)
-      const upstream = await currentAttestedUpstream(seller, options.fetchFn).catch((error: unknown) => { throw afterSellerFailure(tee, seller, error) })
+      const seller = await findTeeSeller(search, options.fetchFn, undefined, true)
+      const upstream = await currentAttestedUpstream(seller, options.fetchFn).catch((error: unknown) => { throw afterSellerFailure(search, seller, error) })
       return pinnedToAttested(pinned, upstream)
     } catch (error) {
       if (!isRetryableReferenceError(error) || attempt > options.retryCount) throw error
@@ -1248,28 +1248,20 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   }
 }
 
-/** What an attested route asks for, and the one seller it names, if any. */
-function teeRouteOf(route: ReferenceRequestRoute): { search: TeeReferenceSearch; peerId?: string } | null {
+/** What an attested route asks of any seller. */
+function teeSearchOf(route: ReferenceRequestRoute): TeeReferenceSearch | null {
   if (!route.tee) return null
   if (!route.pricing) throw new Error('An attested reference route names no price')
-  const search = { ...route.tee, baseUrl: route.baseUrl.replace(/\/+$/, ''), service: route.model, maxPrice: route.pricing }
-  return { search, ...(route.peerId ? { peerId: route.peerId } : {}) }
-}
-
-/** The seller an attested route is asked on now: the one it names, or one that qualifies. */
-async function teeSellerOf({ search, peerId }: NonNullable<ReturnType<typeof teeRouteOf>>, fetchFn: typeof fetch, signal?: AbortSignal): Promise<TeeReferenceRoute> {
-  if (!peerId) return findTeeSeller(search, fetchFn, signal)
-  const { maxPrice: _named, ...route } = search
-  return { ...route, peerId }
+  return { ...route.tee, baseUrl: route.baseUrl.replace(/\/+$/, ''), service: route.model, maxPrice: route.pricing }
 }
 
 /**
- * The error to go on with after `seller` failed with `error`. When any seller on the upstream may answer, a retry looks
- * for another one, unless the answer itself is at fault.
+ * The error to go on with after `seller` failed with `error`: a retry looks for another one on the upstream, unless the
+ * answer itself is at fault.
  */
-function afterSellerFailure(attested: NonNullable<ReturnType<typeof teeRouteOf>>, seller: TeeReferenceRoute, error: unknown): unknown {
-  if (attested.peerId || !isSellerFailure(error)) return error
-  dropTeeSeller(attested.search, seller)
+function afterSellerFailure(search: TeeReferenceSearch, seller: TeeReferenceRoute, error: unknown): unknown {
+  if (!isSellerFailure(error)) return error
+  dropTeeSeller(search, seller)
   if (error instanceof UnprovenAnswerError) return new UnprovenAnswerError(error.message, true, true)
   // This seller's refusal is final only for it.
   return error instanceof TeeReferenceError || (error instanceof ReferenceEndpointError && !isRetryableReferenceError(error))
@@ -3116,7 +3108,7 @@ async function postChatCompletion(
   const url = anthropic ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`
   const routedBody = applyReferenceRouteToBody(route, body)
   const requestBody = JSON.stringify(anthropic ? toAnthropicMessagesBody(routedBody) : routedBody)
-  const attested = teeRouteOf(route)
+  const search = teeSearchOf(route)
   let tee: TeeReferenceRoute | null = null
   let peerId = route.peerId
   const controller = new AbortController()
@@ -3127,8 +3119,8 @@ async function postChatCompletion(
     throw controller.signal.aborted ? new ReferenceTimeoutError(timeoutMs) : error
   })
   try {
-    if (attested) {
-      tee = await inTime(teeSellerOf(attested, fetchFn, limit))
+    if (search) {
+      tee = await inTime(findTeeSeller(search, fetchFn, limit))
       peerId = tee.peerId
       await inTime(attestReference(tee, fetchFn, limit))
     }
@@ -3148,8 +3140,8 @@ async function postChatCompletion(
           ...(tee ? {
             [ANTSEED_REQUIRE_TEE_HEADER]: '1',
             // It can raise its price after it was chosen.
-            [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(attested!.search.maxPrice.inputUsdPerMillion),
-            [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(attested!.search.maxPrice.outputUsdPerMillion),
+            [ANTSEED_MAX_INPUT_PRICE_HEADER]: String(search!.maxPrice.inputUsdPerMillion),
+            [ANTSEED_MAX_OUTPUT_PRICE_HEADER]: String(search!.maxPrice.outputUsdPerMillion),
           } : {}),
         },
         body: requestBody,
@@ -3246,7 +3238,7 @@ async function postChatCompletion(
     }
   } catch (error) {
     // A caller that stopped says nothing about the seller.
-    throw attested && tee && !signal?.aborted ? afterSellerFailure(attested, tee, error) : error
+    throw search && tee && !signal?.aborted ? afterSellerFailure(search, tee, error) : error
   } finally {
     clearTimeout(timeout)
   }
