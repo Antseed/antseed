@@ -36,6 +36,8 @@ export interface EpochHealth {
   endsAt: number
   /** Models with results of this epoch that are not on-chain yet, as the latest submit saw it. */
   unsubmittedModels: string[]
+  /** Unix ms when a run last added each of them, by model name in lower case. */
+  unsubmittedAddedAt?: Record<string, number>
   /** The latest scan of this epoch for this auditor's confirmations; null before one. */
   confirmation: ConfirmationScan | null
 }

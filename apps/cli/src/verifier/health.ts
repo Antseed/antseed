@@ -164,20 +164,28 @@ export function epochHealth(
   current: EpochHealth | undefined,
   next: Pick<EpochHealth, 'epoch' | 'endsAt'> & {
     unsubmittedModels?: readonly string[]
+    /** Unix ms when the submit that reports `unsubmittedModels` read the epoch's runs: models a run added since are kept. */
+    runsReadAt?: number
     addUnsubmittedModels?: readonly string[]
     /** Omitted without a scan. */
     confirmation?: ConfirmationScan
   },
+  now = Date.now(),
 ): EpochHealth {
   const known = current?.epoch === next.epoch ? current : undefined
+  const unsubmittedAddedAt = { ...known?.unsubmittedAddedAt }
+  const { runsReadAt = Infinity, addUnsubmittedModels = [] } = next
+  const kept = (known?.unsubmittedModels ?? [])
+    .filter((model) => next.unsubmittedModels === undefined || (unsubmittedAddedAt[model.toLowerCase()] ?? 0) >= runsReadAt)
+  for (const model of addUnsubmittedModels) unsubmittedAddedAt[model.toLowerCase()] = now
   const unsubmittedModels: string[] = []
-  for (const model of [...next.unsubmittedModels ?? known?.unsubmittedModels ?? [], ...next.addUnsubmittedModels ?? []]) {
+  for (const model of [...next.unsubmittedModels ?? [], ...kept, ...addUnsubmittedModels]) {
     if (!unsubmittedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())) unsubmittedModels.push(model)
   }
   const scanned = known?.confirmation ?? null
   // A run and a submit can scan side by side: the one that looked first may write last, and knows less.
   const newer = next.confirmation !== undefined && next.confirmation.checkedAt >= (scanned?.checkedAt ?? 0)
-  return { epoch: next.epoch, endsAt: next.endsAt, unsubmittedModels, confirmation: newer ? next.confirmation! : scanned }
+  return { epoch: next.epoch, endsAt: next.endsAt, unsubmittedModels, unsubmittedAddedAt, confirmation: newer ? next.confirmation! : scanned }
 }
 
 // ── run ─────────────────────────────────────────────────────────────────
@@ -327,12 +335,14 @@ export interface SubmitReport {
   epoch?: Pick<EpochHealth, 'epoch' | 'endsAt'>
   /** Models still pending submission in this epoch. */
   unsubmittedModels?: string[]
+  /** Unix ms before it read the epoch's runs. */
+  runsReadAt?: number
   /** Its latest scan for the confirmations still waiting for this auditor. */
   confirmation?: ConfirmationScan
   auditorAddress?: string | null
   /** True when `submit` is signing with the buyer hot wallet rather than a separate auditor keystore. */
   auditorUsesBuyerIdentity?: boolean
-  /** Read once, when the submit ends. */
+  /** Read once, when the submit ends; never while a transaction may still be unmined, as its gas is not paid yet. */
   ethBalanceWei?: bigint | null
   /** Transactions still pending, so nothing (more) was sent. */
   pendingTxCount?: number
@@ -343,11 +353,15 @@ export interface SubmitReport {
   unsentPreviousEpoch?: SubmitHealth['unsentPreviousEpoch']
 }
 
+/** Whether the RPC refused a transaction, unsent, because the wallet cannot pay for its gas. */
+export function isOutOfGas(error: unknown): boolean {
+  return errorCodes(error).includes('INSUFFICIENT_FUNDS') || /\binsufficient funds\b/i.test(asError(error).message)
+}
+
 function submitErrorKind({ stage, model, error }: SubmitStageError): { kind: SubmitHealthKind; message: string } {
   if (error instanceof ReceiptWaitTimeoutError) return { kind: 'stuck_tx', message: STUCK_MESSAGE }
   // A 402 of the publication service is no lack of ETH.
-  const gasOut = stage === 'transaction'
-    && (errorCodes(error).includes('INSUFFICIENT_FUNDS') || /\binsufficient funds\b/i.test(asError(error).message))
+  const gasOut = stage === 'transaction' && isOutOfGas(error)
   const reason = gasOut ? 'the auditor wallet cannot pay for gas' : healthReason(error, SUBMIT_REASONS[stage])
   return { kind: gasOut ? 'gas_out' : isRpcError(error) ? 'rpc_error' : 'failed', message: model ? `${model}: ${reason}` : reason }
 }
@@ -427,8 +441,8 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     return {
       ...(report.epoch ? {
         epoch: epochHealth(current.epoch, {
-          ...report.epoch, unsubmittedModels: report.unsubmittedModels, confirmation: report.confirmation,
-        }),
+          ...report.epoch, unsubmittedModels: report.unsubmittedModels, runsReadAt: report.runsReadAt, confirmation: report.confirmation,
+        }, now),
       } : {}),
       submit: {
         ...(stands ? previous : {

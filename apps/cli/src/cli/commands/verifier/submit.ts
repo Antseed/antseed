@@ -47,12 +47,12 @@ import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
 import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
-import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
+import { resolveAuditorAddress, resolveAuditorSigner, signerAddressWithoutUnlock } from './auditor-identity.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest, type EpochCell } from '../../../verifier/epoch-plan.js'
 import {
-  isVerifierWatchChild, readVerifierHealth, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath,
+  isOutOfGas, isVerifierWatchChild, readVerifierHealth, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath,
   warnUnsentPreviousEpoch,
   type SubmitErrorStage, type SubmitReport, type SubmitStageError, type VerifierHealthV1,
 } from '../../../verifier/health.js'
@@ -187,11 +187,15 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
       const recheckStuckSubmit = async (): Promise<void> => {
         if (report.skipped) return
-        await recheckStuckSubmitOnIdle({
-          health: await readVerifierHealth(evidenceDir),
-          report,
-          checkPending: (auditor) => pendingTransactionCount(verifierClient, auditor),
-        })
+        const health = await readVerifierHealth(evidenceDir)
+        await recheckStuckSubmitOnIdle({ health, report, checkPending: (auditor) => pendingTransactionCount(verifierClient, auditor) })
+        if (health?.submit?.pendingTxCount && !report.stuckCleared) context.readBalance = undefined
+      }
+      const signsAs = ({ address, source }: { address: string; source: string }): void => {
+        if (report.skipped) return
+        report.auditorAddress = address
+        report.auditorUsesBuyerIdentity = source === 'data-dir'
+        context.readBalance = () => verifierClient.provider.getBalance(address)
       }
       let manifest: VerifierRunManifestV1 | null
       let sourceRunIds: string[]
@@ -209,6 +213,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
           // Print any rollover warning on dry/scoped runs without writing health.json or consuming the notice for watch.
           await warnUnsentPreviousEpoch(evidenceDir, currentEpoch, warnRollover, async () => false)
         }
+        report.runsReadAt = Date.now()
         const merged = await epochSubmissionManifest(evidenceDir, currentEpoch, testTiming)
         manifest = merged?.manifest ?? null
         sourceRunIds = merged?.runIds ?? []
@@ -219,6 +224,9 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         console.log('Nothing to submit: no verifier run completed this epoch yet.')
         report.unsubmittedModels = []
         report.idle = true
+        // Warns a new auditor about missing ETH before the first submit fails.
+        const signer = await signerAddressWithoutUnlock({ config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore }).catch(() => null)
+        if (signer) signsAs(signer)
         await recheckStuckSubmit()
         return
       }
@@ -232,11 +240,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
           : await resolveAuditorSigner({
             config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore,
           })
-      if (!report.skipped) {
-        report.auditorAddress = address
-        report.auditorUsesBuyerIdentity = source === 'data-dir'
-        context.readBalance = () => verifierClient.provider.getBalance(address)
-      }
+      signsAs({ address, source })
       const publishIpfs = options.publishIpfs !== false
       // A dry run on a local fork publishes on this machine instead (`verifier.testPublication`, refused off a local RPC).
       const testPublication = config.verifier?.testPublication
@@ -585,6 +589,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       // send the same audit twice. Wait for it instead; the next submit or watch tick checks again.
       const stillPending = await pendingTransactionCount(verifierClient, address)
       if (stillPending !== 0) {
+        context.readBalance = undefined
         console.warn(chalk.yellow(stillPending === null
           ? `Could not read whether ${address} has a transaction still pending, so nothing is sent this time, `
             + 'to be sure no audit goes out twice. The next `antseed verifier submit` or watch tick tries again.'
@@ -607,14 +612,22 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         writeLedger: (value) => writeModelAuditLedger(ledgerPath, value),
         recheckBeforeSend,
         submit: async (audit, evidenceUri) => {
+          // No balance is read between a send and its receipt: it could still hold the gas and end a gas alert.
+          const { readBalance } = context
+          context.readBalance = undefined
           const transactionHash = await verifierClient.submitModelAudit(wallet, {
             expectedEpoch: audit.expectedEpoch,
             modelHash: audit.modelHash,
             evidenceHash: audit.evidenceHash,
             evidenceUri,
             results: audit.results,
+          }).catch((error: unknown) => {
+            if (isOutOfGas(error)) context.readBalance = readBalance
+            throw error
           })
           const receipt = await verifierClient.provider.getTransactionReceipt(transactionHash)
+          // At its block: an RPC node that is behind fails instead of answering with the balance from before the send.
+          if (receipt) context.readBalance = () => verifierClient.provider.getBalance(address, receipt.blockNumber)
           return { transactionHash, blockNumber: receipt?.blockNumber ?? null }
         },
         warn: (line) => console.warn(chalk.yellow(line)),
@@ -727,7 +740,7 @@ interface SubmitHealthContext {
   config: Awaited<ReturnType<typeof loadConfig>>
   evidenceDir: string
   report: SubmitReport
-  /** Set once the signer is known. */
+  /** Set once the signer is known; unset while one of its transactions may not be mined yet. */
   readBalance?: () => Promise<bigint>
 }
 

@@ -241,12 +241,12 @@ test('lost results are settled once this epoch\'s are sent, and kept until the e
 
 test('what is known of an epoch is kept within it and dropped with it', () => {
   const confirmation: ConfirmationScan = { endsAt: 61, checkedAt: 1_000, chainNow: 1 }
-  const first = epochHealth(undefined, { epoch: '7', endsAt: 100, addUnsubmittedModels: ['model-a'], confirmation })
-  assert.deepEqual(first, { epoch: '7', endsAt: 100, unsubmittedModels: ['model-a'], confirmation })
-  const merged = epochHealth(first, { epoch: '7', endsAt: 100, addUnsubmittedModels: ['MODEL-A', 'model-b'] })
-  assert.deepEqual(merged, { ...first, unsubmittedModels: ['model-a', 'model-b'] })
+  const first = epochHealth(undefined, { epoch: '7', endsAt: 100, addUnsubmittedModels: ['model-a'], confirmation }, 5)
+  assert.deepEqual(first, { epoch: '7', endsAt: 100, unsubmittedModels: ['model-a'], unsubmittedAddedAt: { 'model-a': 5 }, confirmation })
+  const merged = epochHealth(first, { epoch: '7', endsAt: 100, addUnsubmittedModels: ['MODEL-A', 'model-b'] }, 6)
+  assert.deepEqual(merged, { ...first, unsubmittedModels: ['model-a', 'model-b'], unsubmittedAddedAt: { 'model-a': 6, 'model-b': 6 } })
   assert.deepEqual(epochHealth(merged, { epoch: '7', endsAt: 100, unsubmittedModels: ['model-b'] }).unsubmittedModels, ['model-b'])
-  assert.deepEqual(epochHealth(merged, { epoch: '8', endsAt: 200 }), { epoch: '8', endsAt: 200, unsubmittedModels: [], confirmation: null })
+  assert.deepEqual(epochHealth(merged, { epoch: '8', endsAt: 200 }), { epoch: '8', endsAt: 200, unsubmittedModels: [], unsubmittedAddedAt: {}, confirmation: null })
 })
 
 test('a step that crashed without recording anything counts as failed; one that recorded its outcome does not', async () => {
@@ -374,7 +374,8 @@ test('a run and a submit that scan side by side keep the later scan, whichever w
     await updateVerifierHealth(dir, () => ({ epoch: undefined }))
     await first(newer)
     await last(older)
-    assert.deepEqual(await saved(), { ...epoch, confirmation: newer, unsubmittedModels: models }, 'the older scan is dropped, the rest of its write is kept')
+    const { confirmation, unsubmittedModels } = await saved()
+    assert.deepEqual({ confirmation, unsubmittedModels }, { confirmation: newer, unsubmittedModels: models }, 'the older scan is dropped, the rest of its write is kept')
   }
   await updateVerifierHealth(dir, () => ({ epoch: undefined }))
   await byRun(older)
@@ -385,6 +386,23 @@ test('a run and a submit that scan side by side keep the later scan, whichever w
   // Another epoch's scan is no measure for this one.
   await updateVerifierHealth(dir, (current) => ({ epoch: epochHealth(current.epoch, { epoch: '8', endsAt: 20_000, confirmation: older }) }))
   assert.deepEqual((await saved()).confirmation, older)
+})
+
+test('a model a run adds while a submit is under way stays pending after it', async () => {
+  const epoch = { epoch: '7', endsAt: 10_000 }
+  const add = (model: string, now: number) => updateVerifierHealth(dir, (current) => ({ epoch: epochHealth(current.epoch, { ...epoch, addUnsubmittedModels: [model] }, now) }))
+  const pending = async () => (await readVerifierHealth(dir))!.epoch!.unsubmittedModels
+  await add('model-a', 100)
+  // The submit reads the runs at 200 and sends model-a; model-b's run ends before the submit does.
+  await add('model-b', 300)
+  await recordSubmitHealth(dir, { errors: [], epoch, unsubmittedModels: [], runsReadAt: 200, sent: true }, 400)
+  assert.deepEqual(await pending(), ['model-b'])
+  // Sent before, audited again meanwhile.
+  await add('Model-B', 500)
+  await recordSubmitHealth(dir, { errors: [], epoch, unsubmittedModels: [], runsReadAt: 450, sent: true }, 600)
+  assert.deepEqual(await pending(), ['model-b'])
+  await recordSubmitHealth(dir, { errors: [], epoch, unsubmittedModels: [], runsReadAt: 700, sent: true }, 800)
+  assert.deepEqual(await pending(), [])
 })
 
 test('a snapshot whose lock stays taken is left as it is, and the write says so', async () => {

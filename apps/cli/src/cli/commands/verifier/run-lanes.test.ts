@@ -8,6 +8,7 @@ import { Command } from 'commander'
 import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
 import { DEFAULT_IPFS_GATEWAYS } from '@antseed/model-verifier'
 import type { PeerInfo } from '@antseed/node'
+import { ReceiptWaitTimeoutError, verifierVerdict } from '@antseed/node/payments'
 import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import type { PublishedFlagReader } from '../../../verifier/same-check.js'
 import type { RunOptions, VerifierRoundOutcome } from './run.js'
@@ -28,6 +29,7 @@ const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
   'verifier/audit-epoch.js': ['resolveAuditEpochWindow'],
   'verifier/audit-price.js': ['resolveAuditPriceCaps'],
   'verifier/ensure-auditable-reference.js': ['ensureEpochQuestionSet'],
+  'verifier/model-audit.js': ['prepareModelAudits'],
   'verifier/model-consensus-evidence.js': ['writeModelProbeConsensusEvidence', 'writeModelAuditManifest'],
   'verifier/model-run.js': ['classifyVerificationTargetServices', 'loadBuyerProxySnapshot', 'verifyModelTarget'],
   'verifier/probe-bank.js': [
@@ -56,6 +58,8 @@ registerHooks({
   },
 })
 
+const { prepareModelAudits } = await import(`${sourceRoot}verifier/model-audit.js?real`) as { prepareModelAudits: Fakes[string] }
+const { resultTimeKey } = await import('../../../verifier/model-audit.js')
 const { setAuditedModelsForTesting } = await import('../../../verifier/audited-models.js')
 const { registerVerifierRunCommand, runVerifierRound, updateRetryGiveUps } = await import('./run.js')
 const { isRpcError, readVerifierHealth, recordRunHealth, recordSubmitHealth, updateVerifierHealth } = await import('../../../verifier/health.js')
@@ -196,6 +200,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
   let reservationsMade = 0
   const realNow = Date.now
   fakeHolder.laneFakes = {
+    prepareModelAudits,
     requireCryptoConfig: () => ({ rpcUrl: 'http://localhost:8545' }),
     createVerifierClient: () => {
       if (scenario.confirmations.length === 0 && !scenario.assigned && !scenario.clientAvailable) throw new Error('no KBF audits contract configured')
@@ -2054,6 +2059,45 @@ test('a model a submit sent during a run is not listed as pending again when the
   assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.epoch!.unsubmittedModels, [audited[1]])
 }))
 
+test('a submit without a run reads the auditor\'s balance: a low one is recorded before the first result, and a top-up too', async () => withScenario(async (scenario) => {
+  const { loadConfig } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadConfig'] = async () => {
+    const config = loadConfig!() as { verifier: object }
+    return { ...config, verifier: { ...config.verifier, auditor: AUDITOR } }
+  }
+  fakeHolder.laneFakes['resolveAuditorSigner'] = () => { throw new Error('nothing to sign') }
+  let balance = 1n
+  let whileReading: () => Promise<unknown> = async () => undefined
+  fakeHolder.laneFakes['createVerifierClient'] = () => ({
+    provider: { getBalance: async (address: string) => {
+      assert.equal(address, AUDITOR)
+      await whileReading()
+      return balance
+    } },
+    currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), endsAt: scenario.window.endsAt }),
+  })
+  const submit = async () => {
+    await rm(join(scenario.evidenceDir, '.submit.lock'), { recursive: true, force: true })
+    const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+    registerVerifierSubmitCommand(program.command('verifier'))
+    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--skip-version-check'], { from: 'user' })
+    const { issues, recovered } = checkVerifier({ health: await readVerifierHealth(scenario.evidenceDir), watchAlive: true }, Date.now())
+    return [issues.map(({ type }) => type), recovered.some(({ type }) => type === 'verifier.gas_ok')]
+  }
+  assert.deepEqual(await submit(), [['verifier.gas_low'], false])
+  balance = 10n ** 18n
+  // A run beside it finishes a model after this submit looked for runs.
+  whileReading = () => updateVerifierHealth(scenario.evidenceDir, (current) => ({
+    epoch: { ...current.epoch!, unsubmittedModels: ['model-a'], unsubmittedAddedAt: { 'model-a': Date.now() } },
+  }))
+  assert.deepEqual(await submit(), [[], true])
+  assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.epoch!.unsubmittedModels, ['model-a'])
+
+  // An earlier submit's transaction may not be mined yet, so its gas is still in the balance.
+  await recordSubmitHealth(scenario.evidenceDir, { errors: [], auditorAddress: AUDITOR, ethBalanceWei: 1n, pendingTxCount: 1 })
+  assert.deepEqual(await submit(), [['verifier.gas_low'], false])
+}))
+
 test('a submit whose results are all held reads the balance once and rechecks a stuck transaction before it reports it gone', async () => withScenario(async (scenario) => {
   scenario.clientAvailable = true
   scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
@@ -2110,6 +2154,7 @@ test('a submit whose results are all held reads the balance once and rechecks a 
 
   pendingTransactions = null
   assert.deepEqual(await submit(), ['stuck_tx', 2], 'unreadable')
+  assert.equal(balanceReads, 0, 'its gas may not be paid yet')
   pendingTransactions = 0
   assert.deepEqual(await submit(), ['ok', 0])
 
@@ -2122,6 +2167,75 @@ test('a submit whose results are all held reads the balance once and rechecks a 
   balance = async () => 10n ** 18n
   await submit()
   assert.equal(await saved(), String(10n ** 18n))
+}))
+
+test('a submit that sends never saves a balance from before its transactions', async () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+  scenario.questionSets = new Set(['model-a'])
+  scenario.firstResult = closeCallResult
+  await scenario.run()
+
+  const audit = {
+    key: 'model-a', model: 'model-a', modelHash: `0x${'aa'.repeat(32)}`, expectedEpoch: BigInt(EPOCH), evidence: { results: [], excluded: [] }, evidenceHash: `0x${'10'.repeat(32)}`,
+    evidencePath: join(scenario.evidenceDir, 'audit.json'), results: [{ agentId: 7n, serviceHash: `0x${'bb'.repeat(32)}`, verdict: verifierVerdict('SAME') }],
+    references: [], auditEvidencePaths: [], referenceEvidence: [], auditedAt: { [resultTimeKey(7n, `0x${'bb'.repeat(32)}`)]: scenario.window.startedAt + 1 },
+  }
+  fakeHolder.laneFakes['prepareModelAudits'] = async () => ({ audits: [audit], excluded: [], decisions: [], alreadyOnChain: [], heldBack: [] })
+  let send: () => Promise<string> = async () => { throw new ReceiptWaitTimeoutError([`0x${'01'.repeat(32)}`], 1) }
+  let sends = 0
+  let pending = 0
+  let receipt: { blockNumber: number } | null = null
+  const reads: unknown[] = []
+  const { loadConfig } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
+  fakeHolder.laneFakes['resolveAuditorSigner'] = async () => ({ wallet: {}, address: AUDITOR, source: 'keystore' })
+  fakeHolder.laneFakes['createVerifierClient'] = () => ({
+    provider: {
+      getBlock: async () => null,
+      getBalance: async (_address: string, block?: number) => { reads.push(block); return 10n ** 18n },
+      getNetwork: async () => ({ chainId: 31_337n }),
+      getTransactionCount: async (_address: string, block: string) => (block === 'pending' ? 5 + pending : 5),
+      getTransactionReceipt: async () => receipt,
+    },
+    contractAddress: `0x${'22'.repeat(20)}`,
+    deploymentBlock: 0,
+    currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), startedAt: scenario.window.startedAt, endsAt: scenario.window.endsAt }),
+    approvedAuditor: async () => true,
+    creditLimits: async () => ({ perModel: 1n, perAuditor: 1n }),
+    auditCredits: async () => ({ auditor: 0n }),
+    agentOwner: async () => AUDITOR,
+    firstBlockAtOrAfter: async () => 0,
+    queryModelAudits: async () => [],
+    creditedAudits: async () => 0n,
+    creditsFor: async () => 1n,
+    submitModelAudit: async () => { sends += 1; return send() },
+  })
+  fakeHolder.laneFakes['loadAuditorSetEvents'] = async () => []
+  fakeHolder.laneFakes['loadEpochAuditEvents'] = async () => []
+  fakeHolder.laneFakes['sameCheckFilter'] = () => async () => []
+  const submit = async () => {
+    await rm(join(scenario.evidenceDir, '.submit.lock'), { recursive: true, force: true })
+    const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+    registerVerifierSubmitCommand(program.command('verifier'))
+    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--no-publish-ipfs', '--skip-version-check'], { from: 'user' })
+    return checkVerifier({ health: await readVerifierHealth(scenario.evidenceDir), watchAlive: true }, Date.now()).issues.map(({ type }) => type)
+      .filter((type) => type.startsWith('verifier.gas_'))
+  }
+  await recordSubmitHealth(scenario.evidenceDir, { errors: [], auditorAddress: AUDITOR, ethBalanceWei: 1n })
+  assert.deepEqual([await submit(), sends, reads], [['verifier.gas_low'], 1, []], 'sent, but not mined in time')
+  send = async () => { throw new Error('the connection was lost') }
+  assert.deepEqual([await submit(), sends, reads], [['verifier.gas_low'], 2, []], 'perhaps sent')
+  pending = 1
+  assert.deepEqual([await submit(), sends, reads], [['verifier.gas_low'], 2, []], 'still not mined')
+  pending = 0
+  send = async () => { throw new Error('insufficient funds for gas * price + value') }
+  assert.deepEqual([await submit(), sends, reads.splice(0)], [['verifier.gas_out'], 3, [undefined]], 'refused, so nothing was sent')
+  send = async () => `0x${'02'.repeat(32)}`
+  assert.deepEqual([await submit(), sends, reads], [[], 4, []], 'mined, but the RPC does not know its block yet')
+  receipt = { blockNumber: 42 }
+  audit.evidenceHash = `0x${'11'.repeat(32)}`
+  assert.deepEqual([await submit(), sends, reads], [[], 5, [42]], 'mined: the balance at its block')
 }))
 
 test('only a run that read a deposit covering a new channel ends an earlier shortfall', async () => {
