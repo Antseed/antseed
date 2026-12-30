@@ -27,6 +27,10 @@ import { toPeerId, type PeerInfo } from '../src/types/peer.js';
 import type { Identity } from '../src/p2p/identity.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
+
+// The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
+const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -84,7 +88,7 @@ describe('agent loop billing and framing regressions', () => {
       lastActivityAt: 0n,
     });
 
-    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: 31337, channelsContractAddress: '0x' + 'cc'.repeat(20) };
+    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: LOCAL_CHAIN.evmChainId, channelsContractAddress: LOCAL_CHAIN.channelsContractAddress };
     const buyer = new BuyerPaymentManager(buyerIdentity, {
       ...common,
       depositsContractAddress: '0x' + 'dd'.repeat(20),
@@ -147,7 +151,7 @@ describe('agent loop billing and framing regressions', () => {
     const negotiator = new BuyerPaymentNegotiator(
       buyerIdentity,
       buyer,
-      new DepositsClient({ rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: 31337 } as any),
+      new DepositsClient({ rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: LOCAL_CHAIN.evmChainId } as any),
       seller.channelsClient,
       buyerStore,
       {},
