@@ -40,7 +40,7 @@ export interface CapabilityVerifyInput {
 
 /** What the caps of one round learn for the caps verified after them. */
 export interface VerifyRound {
-  /** Set by a passing seller node cap: the https origins its measured config sends prompts to, plus optional bounded attested config. */
+  /** Set by a seller node cap that verified the build: the https origins its measured config sends prompts to, and its attested config when the node passes. */
   sellerNode?: { upstreams: string[]; sellerConfig?: AttestedSellerConfig }
 }
 

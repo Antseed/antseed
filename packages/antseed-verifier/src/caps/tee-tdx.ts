@@ -388,11 +388,11 @@ function approvedBuild(
  * The copy of a checked seller config that is returned: only the fields listed here, which say
  * where prompts go and as which model. Everything else is left out at every level, and so is a
  * listed field of another type. Addresses and path rewrites lose their query and fragment, which
- * may hold a key. Undefined when the config or its copy is over the size cap; that never changes
- * whether the seller passes.
+ * may hold a key. Undefined when the copy is over the size cap, which fails the seller node: buyers
+ * must be able to read where a passing seller sends prompts. The cap is in bytes, never fewer than
+ * the characters the buyer's parser counts.
  */
 function returnedConfigJson(configJson: string): string | undefined {
-  if (configJson.length > MAX_ATTESTED_CONFIG_JSON_LENGTH) return undefined
   // An undefined field or map item is not written.
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
   // The relay appends the request path to the address, so what a cut part hides is marked, not dropped.
@@ -401,58 +401,55 @@ function returnedConfigJson(configJson: string): string | undefined {
   const each = (map: unknown, copy: (item: unknown) => unknown) => (isObj(map)
     ? Object.fromEntries(Object.entries(map).map(([name, item]) => [name, copy(item)]))
     : undefined)
-  try {
-    const { seller } = JSON.parse(configJson) as { seller: Obj }
-    const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
-      plugin: provider['plugin'],
-      baseUrl: address(provider['baseUrl']),
-      pathRewrite: each(provider['pathRewrite'], path),
-      fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
-        baseUrl: address(fallback['baseUrl']),
-        pathRewrite: each(fallback['pathRewrite'], path),
-        // The seller serves every service named here, whatever its value.
-        services: each(fallback['services'], (service) => ({ upstreamModel: isObj(service) ? text(service['upstreamModel']) : undefined })),
-      })),
-      services: each(provider['services'], (service) => (isObj(service) ? {
-        upstreamModel: text(service['upstreamModel']),
-        imageEditModel: text(service['imageEditModel']),
-        extraProtocols: Array.isArray(service['extraProtocols'])
-          ? service['extraProtocols'].filter((protocol) => protocol === 'openai-responses' || protocol === 'anthropic-messages')
-          : undefined,
-        enabled: typeof service['enabled'] === 'boolean' ? service['enabled'] : undefined,
-      } : undefined)),
-    } : undefined))
-    const copy = JSON.stringify({ seller: { providers } })
-    return copy.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? copy : undefined
-  } catch {
-    return undefined
-  }
+  // The seller node ignores an empty map: a fallback with one uses the provider's rewrites.
+  const rewrites = (map: unknown) => (isObj(map) && Object.keys(map).length > 0 ? each(map, path) : undefined)
+  const { seller } = JSON.parse(configJson) as { seller: Obj }
+  const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
+    plugin: provider['plugin'],
+    baseUrl: address(provider['baseUrl']),
+    pathRewrite: rewrites(provider['pathRewrite']),
+    fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
+      baseUrl: address(fallback['baseUrl']),
+      pathRewrite: rewrites(fallback['pathRewrite']),
+      // The seller serves every service named here, whatever its value.
+      services: each(fallback['services'], (service) => ({ upstreamModel: isObj(service) ? text(service['upstreamModel']) : undefined })),
+    })),
+    services: each(provider['services'], (service) => (isObj(service) ? {
+      upstreamModel: text(service['upstreamModel']),
+      imageEditModel: text(service['imageEditModel']),
+      extraProtocols: Array.isArray(service['extraProtocols'])
+        ? service['extraProtocols'].filter((protocol) => protocol === 'openai-responses' || protocol === 'anthropic-messages')
+        : undefined,
+      enabled: typeof service['enabled'] === 'boolean' ? service['enabled'] : undefined,
+    } : undefined)),
+  } : undefined))
+  const copy = JSON.stringify({ seller: { providers } })
+  return Buffer.byteLength(copy) <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? copy : undefined
 }
 
-/** Record a verified seller node for the caps verified after it; returns its upstream origins. */
+/**
+ * Record a verified seller node for the caps verified after it; returns its upstream origins, or why
+ * its config can't be shown. The upstreams are recorded either way, so provider quotes are still held to them.
+ */
 function recordSellerNode(
   input: CapabilityVerifyInput,
   platform: AttestedSellerConfig['platform'],
   checked: CheckedSellerConfig,
-): string[] {
+): string[] | { error: string } {
   const upstreams = [...new Set(checked.upstreams.map((u) => u.origin))].sort()
+  const configJson = returnedConfigJson(checked.configJson)
+  if (configJson === undefined) {
+    if (input.round) input.round.sellerNode = { upstreams }
+    return { error: `the seller config summary is over ${MAX_ATTESTED_CONFIG_JSON_LENGTH} bytes, too long to show buyers` }
+  }
   if (input.round) {
-    let sellerConfig: AttestedSellerConfig | undefined
-    const configJson = returnedConfigJson(checked.configJson)
-    if (configJson !== undefined) {
-      const bodyInject = checked.bodyInject
-      const bodyInjectFields = bodyInject === undefined
-        ? {}
-        : bodyInject.length > MAX_ATTESTED_BODY_INJECT_LENGTH
-          ? { bodyInjectOmitted: true }
-          : { bodyInject }
-      sellerConfig = {
-        platform,
-        configJson,
-        ...bodyInjectFields,
-      }
-    }
-    input.round.sellerNode = { upstreams, ...(sellerConfig ? { sellerConfig } : {}) }
+    const bodyInject = checked.bodyInject
+    const bodyInjectFields = bodyInject === undefined
+      ? {}
+      : bodyInject.length > MAX_ATTESTED_BODY_INJECT_LENGTH
+        ? { bodyInjectOmitted: true }
+        : { bodyInject }
+    input.round.sellerNode = { upstreams, sellerConfig: { platform, configJson, ...bodyInjectFields } }
   }
   return upstreams
 }
@@ -485,6 +482,7 @@ function verifyConfidentialSpaceNode(claim: string, input: CapabilityVerifyInput
     return { claim, ok: false, detail: `Google Confidential Space attestation, but not an approved TEE seller build: ${withBuildRecord(checked.error, p)}` }
   }
   const origins = recordSellerNode(input, 'confidential-space', checked)
+  if ('error' in origins) return { claim, ok: false, detail: `Intel TDX on Google Confidential Space, but ${origins.error}` }
   return [
     { claim, ok: true, detail: `Intel TDX on Google Confidential Space (attested by Google); Antseed TEE seller image ${checked.image.version}, bound to this connection; bound to this round (${antseedRdV1.id})` },
     { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') },
@@ -563,6 +561,7 @@ export function makeTdxCap(
         return notUpstream ? { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` } : result
       }
       const origins = recordSellerNode(input, 'dstack', build)
+      if ('error' in origins) return { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${origins.error}` }
       return [result, { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') }]
     },
 

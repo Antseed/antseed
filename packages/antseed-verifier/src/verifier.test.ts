@@ -417,7 +417,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     return res
   }
 
-  async function runDstackWith(configJson: string, bodyInject?: string) {
+  async function runDstackWith(configJson: string, bodyInject?: string, providerEvidence?: Uint8Array) {
     const compose = withSellerConfigContent(referenceCompose(), configJson)
     if (bodyInject !== undefined) {
       compose['services']['seller']['environment']['OPENAI_BODY_INJECT_JSON'] = bodyInject
@@ -434,6 +434,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
           eventLog: boot.eventLog,
           appCompose: app,
         }),
+        ...(providerEvidence ? { 'seller-provider-tee-genuine': providerEvidence } : {}),
       }
       return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
     })
@@ -669,30 +670,65 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(parseAttestedSellerConfig(overLimitRes.metadata?.['sellerConfig'])).toStrictEqual(overLimitRes.metadata?.['sellerConfig'])
   })
 
-  it('enforces exact 262,144 / 262,145 configJson boundaries (omitting metadata above cap while keeping attestation passing)', async () => {
-    const makeConfigOfLength = (totalLength: number): string => {
-      const padded = sampleConfig.replace('vendor/model-a', `vendor/model-a${'x'.repeat(totalLength - sampleConfig.length)}`)
-      expect(padded.length).toBe(totalLength)
-      return padded
-    }
+  const platforms = [
+    { platform: 'dstack', run: runDstackWith },
+    { platform: 'confidential-space', run: runConfidentialSpaceWith },
+  ]
+  const primary = JSON.parse(sampleConfig).seller.providers.primary
+  const configWith = (fields: object) => JSON.stringify({ seller: { providers: { primary: { ...primary, ...fields } } } })
 
-    const atLimit = makeConfigOfLength(MAX_ATTESTED_CONFIG_JSON_LENGTH)
-    const atLimitRes = await runDstackWith(atLimit)
-    expect(atLimitRes.ok).toBe(true)
-    expect(atLimitRes.metadata).toStrictEqual({
-      sellerConfig: {
-        platform: 'dstack',
-        configJson: returnedConfig(JSON.parse(atLimit).seller.providers.primary.services['model-a'].upstreamModel),
-      },
-    })
-    expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
+  it.each(platforms)('returns the $platform config summary however long the config itself is', async ({ platform, run }) => {
+    const res = await run(sampleConfig.padEnd(MAX_ATTESTED_CONFIG_JSON_LENGTH + 1))
+    expect(res.ok).toBe(true)
+    expect(res.metadata).toStrictEqual({ sellerConfig: { platform, configJson: returnedConfig() } })
+  })
 
-    const overLimit = makeConfigOfLength(MAX_ATTESTED_CONFIG_JSON_LENGTH + 1)
-    const overLimitRes = await runDstackWith(overLimit)
-    expect(overLimitRes.ok).toBe(true)
-    expect(findClaim(overLimitRes, NODE)?.ok).toBe(true)
-    expect(findClaim(overLimitRes, claimId('seller-node-upstreams'))?.ok).toBe(true)
-    expect(overLimitRes.metadata).toBeUndefined()
+  const summaryRoom = MAX_ATTESTED_CONFIG_JSON_LENGTH - returnedConfig('').length
+  const withModelName = (upstreamModel: string) => configWith({ services: { 'model-a': { upstreamModel } } })
+
+  it.each(platforms)('returns a $platform config summary of exactly 262,144 bytes', async ({ platform, run }) => {
+    const upstreamModel = 'x'.repeat(summaryRoom)
+    const res = await run(withModelName(upstreamModel))
+    expect(res.ok).toBe(true)
+    expect(res.metadata).toStrictEqual({ sellerConfig: { platform, configJson: returnedConfig(upstreamModel) } })
+  })
+
+  // The URL parser writes each euro sign in a path as nine characters, so a short config has a long summary.
+  const longAddress = `https://api.example.com/${'€'.repeat(29_200)}`
+  it.each(platforms.flatMap((p) => [
+    { ...p, label: 'one byte over', config: withModelName('x'.repeat(summaryRoom + 1)) },
+    { ...p, label: 'over in bytes, not in characters', config: withModelName('€'.repeat(Math.ceil(summaryRoom / 3) + 1)) },
+    { ...p, label: 'long path in a 29,380-character config', config: configWith({ baseUrl: longAddress }).padEnd(29_380) },
+    { ...p, label: 'long fallback path', config: configWith({ fallbackUpstreams: [{ baseUrl: longAddress }] }) },
+  ]))('fails a $platform seller node whose config summary is over 262,144 bytes ($label)', async ({ label, config, run }) => {
+    if (label.includes('29,380')) expect(config).toHaveLength(29_380)
+    const res = await run(config)
+    expect(res.ok).toBe(false)
+    expect(findClaim(res, NODE)).toMatchObject({ ok: false, detail: expect.stringMatching(/seller config summary is over 262144 bytes/) })
+    expect(findClaim(res, claimId('seller-node-upstreams'))).toBeUndefined()
+    expect(res.metadata).toBeUndefined()
+  })
+
+  it('still holds the provider quote to the upstreams of a seller node whose config summary is too long', async () => {
+    const evidence = encodeTeeTdxEvidence(randomBytes(64), undefined, undefined, { origin: 'https://other.example' })
+    const res = await runDstackWith(withModelName('x'.repeat(summaryRoom + 1)), undefined, evidence)
+    expect(findClaim(res, NODE)?.ok).toBe(false)
+    expect(findClaim(res, PROVIDER)).toMatchObject({ ok: false, detail: expect.stringMatching(/sends prompts to https:\/\/api\.example\.com, not only to the attested provider/) })
+  })
+
+  it.each(platforms)('leaves an empty path rewrite map out of the $platform config summary', async ({ run }) => {
+    const own = { '/v1/chat/completions': '/own' }
+    const res = await run(configWith({
+      pathRewrite: { '/v1/chat/completions': '/chat' },
+      fallbackUpstreams: [{ baseUrl: 'https://a.example.com', pathRewrite: {} }, { baseUrl: 'https://b.example.com', pathRewrite: own }],
+    }))
+    expect(res.ok).toBe(true)
+    const { configJson } = res.metadata?.['sellerConfig'] as { configJson: string }
+    // The seller node uses the provider's rewrites for a fallback with an empty map, as for one with none.
+    expect(JSON.parse(configJson).seller.providers.primary.fallbackUpstreams).toStrictEqual([
+      { baseUrl: 'https://a.example.com' },
+      { baseUrl: 'https://b.example.com', pathRewrite: own },
+    ])
   })
 
   it('returns the same for a gzipped Confidential Space config as for the plain one', async () => {
@@ -704,34 +740,16 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(gzipped.metadata).toStrictEqual(plain.metadata)
   })
 
-  it('passes a gzipped config over the returned size, up to the largest allowed, without sellerConfig', async () => {
-    for (const [length, returned] of [
-      [MAX_ATTESTED_CONFIG_JSON_LENGTH, true],
-      [MAX_ATTESTED_CONFIG_JSON_LENGTH + 1, false],
-      [MAX_SELLER_CONFIG_BYTES, false],
-    ] as const) {
-      const res = await runConfidentialSpaceWith(sampleConfig.padEnd(length), ALLOWED_BODY_INJECT, true)
-      expect(res.ok).toBe(true)
-      expect(findClaim(res, NODE)?.ok).toBe(true)
-      expect(findClaim(res, claimId('seller-node-upstreams'))?.ok).toBe(true)
-      expect(res.metadata !== undefined).toBe(returned)
-    }
+  it('returns the summary of a gzipped config up to the largest allowed', async () => {
+    const res = await runConfidentialSpaceWith(sampleConfig.padEnd(MAX_SELLER_CONFIG_BYTES), ALLOWED_BODY_INJECT, true)
+    expect(res.ok).toBe(true)
+    expect(res.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject: ALLOWED_BODY_INJECT } })
   })
 
-  it('passes the seller whatever happens to the returned copy', async () => {
+  it('returns the summary of a config with deeply nested settings outside it', async () => {
     const nested = await runConfidentialSpaceWith(`${sampleConfig.slice(0, -1)},"telemetry":{"extra":${'['.repeat(100_000)}${']'.repeat(100_000)}}}`)
     expect(nested.ok).toBe(true)
     expect(nested.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig() } })
-
-    // An address with an international name gets longer as an origin: here the copy grows over the cap.
-    const { seller } = JSON.parse(sampleConfig)
-    const fallbackUpstreams = Array(9_000).fill({ baseUrl: 'https://\u00fc.io' })
-    const config = JSON.stringify({ seller: { providers: { primary: { ...seller.providers.primary, fallbackUpstreams } } } })
-    expect(config.length).toBeLessThan(MAX_ATTESTED_CONFIG_JSON_LENGTH)
-    const grown = await runConfidentialSpaceWith(config)
-    expect(findClaim(grown, claimId('seller-node-upstreams'))).toMatchObject({ ok: true, detail: 'https://api.example.com, https://xn--tda.io' })
-    expect(grown.ok).toBe(true)
-    expect(grown.metadata).toBeUndefined()
   })
 
   it('omits metadata on Confidential Space token failure and unapproved dstack app compose', async () => {
