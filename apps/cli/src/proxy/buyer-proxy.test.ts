@@ -11160,6 +11160,40 @@ test('one seller, two prices for a model: a long-context offer over the cap does
   assert.deepEqual([statuses, sent], [[200, 502], ['second']])
 })
 
+test('buyer.maxPricing holds for the model a translated request is sent for, whatever its other fields say', async () => {
+  const seller = makePeer('a', ['openai'])
+  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const services = { cheap: flat, tiered: { ...flat, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] }, flat: { inputUsdPerMillion: 9, outputUsdPerMillion: 9 } }
+  seller.providerPricing = { openai: { defaults: flat, services } }
+  seller.providerServiceApiProtocols = { openai: { services: Object.fromEntries(Object.keys(services).map((service) => [service, ['openai-chat-completions']])) } }
+  const maxPricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, undefined, undefined, { maxPricing })
+  const sent: string[] = []
+  captureProxyRequests(proxy, (request) => { sent.push(JSON.parse(Buffer.from(request.body).toString()).model) })
+  // The buyer refuses it, so it says nothing about the seller's health.
+  const failures: string[] = []
+  ;(proxy as any)._recordSellerFailure = (_peer: string, service: string) => { failures.push(service) }
+  ;(proxy as any)._attribution.isBuyerHealthy = () => true
+  const statuses: number[] = []
+  for (const model of ['cheap', 'tiered', 'flat']) {
+    const body = { model, service: '', max_tokens: 10, messages: [{ role: 'user', content: 'Hi' }] }
+    statuses.push((await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', body, headers: { 'x-antseed-pin-peer': seller.peerId } }))).statusCode)
+  }
+  assert.deepEqual([statuses, sent, failures], [[200, 400, 400], ['cheap'], []])
+  // Not pinned, and named only in the field a translation drops: the next seller serves it, and nothing counts against the first.
+  seller.providerPricing.openai!.defaults = services.flat
+  const native = makePeer('b', ['openai'])
+  native.providerPricing = { openai: { defaults: flat, services: { cheap: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } } }
+  native.providerServiceApiProtocols = { openai: { services: { cheap: ['anthropic-messages'] } } }
+  const internals = proxy as any
+  internals._cachedPeers = [seller, native]
+  internals._getPeers = async () => [seller, native]
+  sent.length = 0
+  captureProxyRequests(proxy, (request) => { sent.push(JSON.parse(Buffer.from(request.body).toString()).service) })
+  const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', body: { service: 'cheap', max_tokens: 10, messages: [{ role: 'user', content: 'Hi' }] } }))
+  assert.deepEqual([statusCode, sent, failures], [200, ['cheap'], []])
+})
+
 /** A buyer with one seller per id, each announcing `kimi-k3` at the prices given per provider, that records where requests go. */
 function sellersOfKimi(sellers: Record<string, Record<string, object>>, preferences?: ModelRoutingPreferences, client?: ModelRoutingClientApi) {
   const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }

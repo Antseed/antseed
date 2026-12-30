@@ -6608,6 +6608,15 @@ export class BuyerProxy {
       }))
     }
 
+    // A request can name its service in more than one field, and a translated one keeps only one, so its price is judged again.
+    // `modelNotFound` here means: not this seller's failure, so ask the next one.
+    const capRejection = selectedRoutePlan.selection?.requiresTransform ? this._maxPricingRejection(requestForPeer, selectedPeer) : null
+    if (capRejection) {
+      const short = selectedPeer.peerId.slice(0, 12)
+      log(`Refusing route to ${short}... over buyer.maxPricing (${capRejection})`)
+      return { ...dispatchFailure(400, { 'content-type': 'text/plain' }, `Seller ${short}... is over your buyer price limits for this request (${capRejection}).`), modelNotFound: true }
+    }
+
     if (DEBUG()) {
       log(`Outbound request shape: ${summarizeRequestShape(requestForPeer)}`)
     }
