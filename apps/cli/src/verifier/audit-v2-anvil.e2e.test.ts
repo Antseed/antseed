@@ -613,7 +613,7 @@ async function undecidedScenario(world: World): Promise<void> {
   await exchange(world, third)
   // The DIFF still has one of its two reports, so only the third auditor is asked. Neither audit goes out a second time.
   assert.deepEqual(await askedToConfirm(world, second), [])
-  assert.equal((await askedToConfirm(world, third)).length, 1)
+  await withMockIpfs(world, async () => assert.deepEqual(await askedToConfirm(world, third), [String(swapped.agentId)]))
   for (const auditor of [first, second]) {
     await exchange(world, auditor)
     submit(world, auditor)
