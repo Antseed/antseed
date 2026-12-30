@@ -39,16 +39,6 @@
 .foot a, .foot button { font-weight: 500; color: var(--cmd); white-space: nowrap; cursor: pointer; }
 .foot a:hover { color: var(--cmd); text-decoration: none; }
 
-.row.appRow { font: 500 14px/1 var(--site-font-ui); color: var(--cmd); }
-.appName { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.get { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px 0 12px; border-radius: 6px; background: var(--site-fill); color: #fafafa;
-  box-shadow: 0 3.5px .5px 0 rgba(46, 74, 14, .1), inset 0 -.5px 0 0 rgba(200, 230, 170, .63), inset 0 -2px 1px 0 #3b5e17;
-  font: 500 13px/1 var(--site-font-ui); text-decoration: none; white-space: nowrap; transition: background .15s; }
-.get:hover { background: #456b1f; color: #fafafa; text-decoration: none; }
-:global(:root[data-theme='dark']) .get:hover { background: var(--site-fill-hover); }
-.get svg { width: 14px; height: 14px; fill: currentColor; }
-.short { display: none; }
-@media (max-width: 640px) { .long { display: none; } .short { display: inline; } }
 
 /* a touch screen, a narrow one or a phone or tablet at any width (html[data-mobile-device], set by Root.tsx), turns the touch areas
    on for the whole block; the versions dialog inherits them from it */
@@ -58,37 +48,30 @@
 @media not all and (max-width: 1079px) {
   :global(html[data-mobile-device]) .install { --hit-content: ''; --hit-position: relative; }
 }
-/* there the copy button, the phone's button and the line's buttons keep their look, each in a 44px touch area */
-.get, .foot button, .copyLabel { position: var(--hit-position, static); }
-.copyLabel::after, .get::after, .foot button::after { content: var(--hit-content, none); position: absolute; }
-.get::after, .copyLabel::after { inset: -4px 0; }
-.foot button::after { inset: -10px 0; }
-/* a phone can't run a coding agent: the block shows its phone face (PhoneFace), one full-width button into the way
-   to start there and the line under it. A narrow screen gets it, and a phone or tablet at any width (html[data-mobile-device], set by
-   Root.tsx: a phone in "Desktop site" mode can lay out wider than 760px) */
-.phone { display: block; margin-top: 12px; }
-.wide { display: none; }
-/* the complement of max-width: 760px, fractional widths included: a computer's wide screen */
-@media not all and (max-width: 760px) {
-  :global(html:not([data-mobile-device])) .phone { display: none; }
-  :global(html:not([data-mobile-device])) .wide { display: block; }
-}
-/* the label over the panel says what each face offers: the prompt on a computer, the phone's way in on a phone */
+/* there the copy button and the line's links keep their look, each in a 44px touch area */
+.foot a, .copyLabel { position: var(--hit-position, static); }
+.copyLabel::after, .foot a::after { content: var(--hit-content, none); position: absolute; }
+.copyLabel::after { inset: -4px 0; }
+.foot a::after { inset: -10px 0; }
+/* the line under the prompt says what fits the device: free models on a computer; on a phone (a narrow screen, or a phone or tablet
+   at any width, html[data-mobile-device] set by Root.tsx), that a phone works too, and the Telegram guide into Antseed Desktop */
 .onWide { display: none; }
 @media not all and (max-width: 760px) {
   :global(html:not([data-mobile-device])) .onWide { display: inline; }
   :global(html:not([data-mobile-device])) .onPhone { display: none; }
 }
-.phone .get { justify-content: center; height: 44px; padding: 0 14px; font-size: 15px; }
-.phone .foot { text-align: center; }
-/* the line's button in a 44px tall touch area, up to the touch area of the button above it */
-.phone .foot button::after { inset: -8px -8px -16px; }
-/* the computer's line under it reaches up only a little, so the two touch areas barely meet across the 12px between the lines */
-.phone .computer .foot button::after { inset: -2px -8px -10px; }
-/* the computer's own setup under it, wherever the device may be a computer: a computer's narrow window (once the device check has
-   run, so a phone's first paint doesn't show it), or touch-only hardware as the only sign of a phone (a touch-only Linux computer too) */
-.computer { display: none; }
-:global(html[data-device-checked]:not([data-mobile-device])) .computer, :global(html[data-touch-only]) .computer { display: block; }
 @media (max-width: 760px) {
   .install { width: 420px; }
+}
+/* on a phone the prompt wraps to two lines so it shows whole, and the copy button is only its icon (its name stays for screen
+   readers). The phone sets these on the block, where it sets the touch areas: a narrow screen, or a phone or tablet at any width */
+.row:has(.command) { height: var(--prompt-row-height, 48px); min-height: 48px; padding: var(--prompt-row-padding, 0 6px 0 16px); }
+.row .command { white-space: var(--prompt-wrap, nowrap); overflow-wrap: anywhere; line-height: var(--prompt-line, 13px); }
+.copyLabel .copyWord { display: var(--copy-word, inline); }
+.row .copyLabel { padding: var(--copy-padding, 0 12px); }
+@media (max-width: 760px) {
+  .install { --prompt-row-height: auto; --prompt-row-padding: 8px 6px 8px 14px; --prompt-wrap: normal; --prompt-line: 20px; --copy-word: none; --copy-padding: 0 11px; }
+}
+@media not all and (max-width: 760px) {
+  :global(html[data-mobile-device]) .install { --prompt-row-height: auto; --prompt-row-padding: 8px 6px 8px 14px; --prompt-wrap: normal; --prompt-line: 20px; --copy-word: none; --copy-padding: 0 11px; }
 }

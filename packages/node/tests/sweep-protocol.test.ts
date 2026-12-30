@@ -10,8 +10,11 @@ import {
   decodeSweepRequest,
   encodeSweepReceipt,
   decodeSweepReceipt,
+  encodeTransferRequest,
+  decodeTransferRequest,
+  MAX_TRANSFER_SIGNATURE_BYTES,
 } from '../src/p2p/sweep-codec.js';
-import type { SweepRequestPayload, SweepReceiptPayload } from '../src/types/protocol.js';
+import type { SweepRequestPayload, SweepReceiptPayload, TransferRequestPayload } from '../src/types/protocol.js';
 
 const BUYER = new Wallet('0x' + 'a1'.repeat(32));
 const RELAY = '0x8A791620dd6260079BF849Dc5567aDC3F2FdC318';
@@ -112,6 +115,41 @@ describe('sweep codec', () => {
   it('rejects oversized payloads', () => {
     const bloated = { ...validRequest, reason: 'x'.repeat(10_000) };
     expect(() => decodeSweepRequest(encodeSweepRequest(bloated as SweepRequestPayload))).toThrow(/too large/);
+  });
+
+  describe('transfer requests', () => {
+    const transfer: TransferRequestPayload = {
+      version: 1,
+      evmChainId: 8453,
+      token: '0x' + '22'.repeat(20),
+      from: '0x' + '33'.repeat(20),
+      to: '0x' + '44'.repeat(20),
+      value: '5000000',
+      validAfter: 0,
+      validBefore: 2_000_000_000,
+      nonce: '0x' + '55'.repeat(32),
+      signature: '0x' + '66'.repeat(65),
+    };
+    const decode = (value: unknown) => decodeTransferRequest(new TextEncoder().encode(JSON.stringify(value)));
+
+    it('roundtrips, keeping a smart account\'s signature of any length up to the maximum', () => {
+      expect(decodeTransferRequest(encodeTransferRequest(transfer))).toEqual(transfer);
+      for (const signature of ['0x' + '66'.repeat(20), '0x' + '66'.repeat(MAX_TRANSFER_SIGNATURE_BYTES)]) {
+        expect(decode({ ...transfer, signature }).signature).toBe(signature);
+      }
+    });
+
+    it('rejects malformed fields and windows', () => {
+      expect(() => decode({ ...transfer, version: 2 })).toThrow(/version/);
+      expect(() => decode({ ...transfer, to: 'nope' })).toThrow(/to/);
+      expect(() => decode({ ...transfer, token: '0x12' })).toThrow(/token/);
+      expect(() => decode({ ...transfer, value: '1.5' })).toThrow(/value/);
+      expect(() => decode({ ...transfer, signature: '0x' })).toThrow(/signature/);
+      expect(() => decode({ ...transfer, signature: '0x' + '66'.repeat(MAX_TRANSFER_SIGNATURE_BYTES + 1) })).toThrow(/signature/);
+      expect(() => decode({ ...transfer, signature: '0x' + '6'.repeat(131) })).toThrow(/signature/);
+      expect(() => decode({ ...transfer, validBefore: 0 })).toThrow(/window/);
+      expect(() => decode({ ...transfer, validAfter: 1.5 })).toThrow(/window/);
+    });
   });
 
   it('rejects invalid receipt statuses', () => {

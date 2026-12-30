@@ -76,6 +76,9 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       undefined,
       'req-payment-mux',
       request.body,
+      expect.any(Number),
+      // The peer announces no price.
+      null,
     );
     expect(
       getOrCreatePaymentMux.mock.invocationCallOrder[0],
@@ -417,6 +420,9 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       undefined,
       'req-relock',
       request.body,
+      expect.any(Number),
+      // The peer announces no price.
+      null,
     );
   });
 });

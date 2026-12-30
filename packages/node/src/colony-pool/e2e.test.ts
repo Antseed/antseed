@@ -120,7 +120,7 @@ describe('worker end-to-end encryption', async () => {
     expect(sealed.opener.verified).toBe(true);
     // Read as the seller bills it.
     const counted = { inputTokens: 10, freshInputTokens: 10, cachedInputTokens: 0, outputTokens: 5 };
-    expect(sealed.opener.usage).toEqual({ authenticated: counted, clear: counted });
+    expect(sealed.opener.usage).toEqual({ authenticated: counted, authenticatedBeforeDetailsSubset: counted, clear: counted });
     expect(sealer.usage).toEqual(counted);
   });
 
@@ -148,7 +148,7 @@ describe('worker end-to-end encryption', async () => {
     expect(plain).toBe(upstream);
     expect(sealed.opener.verified).toBe(true);
     const counted = { inputTokens: 3, freshInputTokens: 3, cachedInputTokens: 0, outputTokens: 2 };
-    expect(sealed.opener.usage).toEqual({ authenticated: counted, clear: counted });
+    expect(sealed.opener.usage).toEqual({ authenticated: counted, authenticatedBeforeDetailsSubset: counted, clear: counted });
     expect(sealer.usage).toEqual(counted);
   });
 
