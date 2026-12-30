@@ -386,6 +386,38 @@ test('a served request names its seller\'s rank and how it was picked, and a fai
   assert.equal(next?.routeChainPosition, 2)
 })
 
+const busy = (request: SerializedHttpRequest) => ({
+  requestId: request.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from('{"error":{"code":"rate_limited"}}'),
+})
+
+test('a rate-limited seller that serves after another failed is reported as a failover, at its own rank', async (t) => {
+  const h = await startHarness(t, [cheap, pricey])
+  let turns = 0
+  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    turns += 1
+    if (turns === 1) return busy(request)
+    return { requestId: request.requestId, statusCode: peer.peerId === pricey.peerId ? 200 : 503, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+  }
+  const res = await chat(h, withPolicy({ sort: 'trust' }))
+  const served = decodeServedSelection(res.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)
+  assert.equal(turns, 3)
+  assert.deepEqual({ status: res.status, rank: served?.rank, attempt: served?.attempt, pick: served?.pick }, { status: 200, rank: 1, attempt: 1, pick: 'failover' })
+})
+
+test('a rate-limited seller is retried before a failing one next in its route, though a healthy one comes later', async (t) => {
+  const outside = makePeer('c', { input: 1, output: 1, trust: 99 })
+  const h = await startHarness(t, [cheap, pricey, outside])
+  for (let i = 0; i < 25; i += 1) (h.proxy as any)._recordSellerFailure(pricey.peerId, 'gpt-5', 'HTTP 503')
+  const asked: string[] = []
+  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    asked.push(peer.peerId)
+    return asked.length === 1 ? busy(request) : { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+  }
+  const res = await chat(h, withPolicy({ modelRoutes: { 'gpt-5': { peerIds: [cheap.peerId, pricey.peerId] } } }))
+  assert.equal(res.status, 200)
+  assert.deepEqual(asked, [cheap.peerId, cheap.peerId])
+})
+
 test('a malformed or oversized route-selection header decodes to null', () => {
   assert.equal(decodeServedSelection(undefined), null)
   assert.equal(decodeServedSelection('!!'), null)

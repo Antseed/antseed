@@ -5807,7 +5807,7 @@ export class BuyerProxy {
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
       // Each seller in order. One that is busy for a moment (a 429 with a short
-      // pause) gives way to the next that is ready, and is asked again after it.
+      // pause) waits for its retry while the next one is asked.
       type QueuedSeller = {
         selected: (typeof candidates)[number]
         index: number
@@ -5816,27 +5816,42 @@ export class BuyerProxy {
         /** `Date.now()` before which it is not asked again. */
         notBefore: number
       }
-      const queue: QueuedSeller[] = candidates.map((selected, index) => ({ selected, index, tries: 0, notBefore: 0 }))
-      const isReady = ({ selected, tries }: QueuedSeller): boolean => {
-        if (unfunded && !servesUnfunded(selected)) return false
-        if (tries > 0) return true
-        const health = selections.get(selected)
-        return !health?.failing && !health?.coolingDown
-          && !this._isRateLimited(serializedReq.headers[BUYER_IDENTITY_HEADER], selected.peerId, selected.offer.provider, selected.serviceId, this._now())
+      const untried: QueuedSeller[] = candidates.map((selected, index) => ({ selected, index, tries: 0, notBefore: 0 }))
+      const waiting: QueuedSeller[] = []
+      const canServe = ({ selected }: QueuedSeller): boolean => !unfunded || servesUnfunded(selected)
+      /** The sellers that may still be asked for this request. */
+      const sellersLeft = (): QueuedSeller[] => [...untried, ...waiting].filter(canServe)
+      const isRateLimited = ({ selected }: QueuedSeller): boolean => this._isRateLimited(
+        serializedReq.headers[BUYER_IDENTITY_HEADER], selected.peerId, selected.offer.provider, selected.serviceId, this._now())
+      /** The next seller not asked yet, when it is in good health: one that is failing or limited waits behind the retries. */
+      const nextHealthy = (): QueuedSeller | null => {
+        const next = untried.find(canServe)
+        const health = next && selections.get(next.selected)
+        return next && !health?.failing && !health?.coolingDown && !isRateLimited(next) ? next : null
+      }
+      const takeNext = (): QueuedSeller | undefined => {
+        while (untried[0] && !canServe(untried[0])) {
+          const { selected } = untried.shift()!
+          if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
+        }
+        const retry = waiting.filter(canServe).sort((a, b) => a.notBefore - b.notBefore || a.index - b.index)[0]
+        if (!retry || nextHealthy()) return untried.shift()
+        waiting.splice(waiting.indexOf(retry), 1)
+        return retry
       }
       // The seller that holds this conversation's prompt cache: the one it was
-      // last served by, or the one its cache key leads to on a later turn. A
-      // short pause there costs less than the whole prompt uncached elsewhere.
-      const holdsConversation = ({ selected, index }: QueuedSeller): boolean =>
-        selected.peerId.toLowerCase() === preferredConversationPeerId
-        || (index === 0 && affinityKey !== null && hasEarlierTurns(context.conversationBody))
-      for (let position = 0; position < queue.length; position += 1) {
-        const queued = queue[position]!
+      // last served by or, when the buyer has no record of that (it restarted),
+      // the first one on a later turn. A short pause there costs less than the
+      // whole prompt uncached elsewhere.
+      const holdsConversation = ({ selected, index }: QueuedSeller): boolean => preferredConversationPeerId
+        ? selected.peerId.toLowerCase() === preferredConversationPeerId
+        : index === 0 && (affinityKey !== null || context.conversationIdentity !== null) && hasEarlierTurns(context.conversationBody)
+      const dispatchedTo = new Set<string>()
+      // A client error or empty answer that came while a busy seller waited for
+      // its retry: the client's answer if that seller does not serve either.
+      let heldReply: DispatchFailure | null = null
+      for (let queued = takeNext(); queued; queued = takeNext()) {
         const { selected, index } = queued
-        if (unfunded && !servesUnfunded(selected)) {
-          if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
-          continue
-        }
         const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
         // A passing TEE check on a required route pins the request to the attested connection.
         let teeBinding: string | null = null
@@ -5857,21 +5872,22 @@ export class BuyerProxy {
         // seller that fails is replaced by the next one's before any header goes out.
         const selection = selections.get(selected)
         if (selection && !res.headersSent) {
+          const othersAsked = [...dispatchedTo].filter((peerId) => peerId !== selected.peerId).length
+          const recovered = queued.tries > 0 && othersAsked > 0
           res.setHeader(ROUTE_SELECTION_HEADER, encodeServedSelection({
             ...selection,
             rank: index + 1,
             of: candidates.length,
-            attempt: index,
-            pick: index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
+            attempt: queued.tries > 0 ? othersAsked : index,
+            pick: recovered ? 'failover' : index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
           }))
         }
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
+        dispatchedTo.add(selected.peerId)
+        const fallbacks = sellersLeft()
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
-        const now = this._now()
-        const untriedAfter = queue.slice(position + 1).filter(({ tries }) => tries === 0)
-        const unmarkedAfter = untriedAfter.some(({ selected: candidate }) =>
-          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+        const unmarkedLeft = fallbacks.some((fallback) => !isRateLimited(fallback))
         for (let peerAttempt = queued.tries; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -5901,7 +5917,7 @@ export class BuyerProxy {
               gatewayRouted,
               freeOnly,
               routingConversationKey,
-              extraAttempt: !comparisonUsed && untriedAfter.length > 0,
+              extraAttempt: !comparisonUsed && fallbacks.length > 0,
               failedReply,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
@@ -5909,8 +5925,8 @@ export class BuyerProxy {
               // seller it stands in for would. Video and image generations keep
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
-              attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
+              attemptTimeoutMs: unmarkedLeft && !nativeVideo && requestProtocol !== 'openai-images'
+                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1] ?? selected : selected, shape)
                 : null,
               teeBinding,
             },
@@ -5959,12 +5975,13 @@ export class BuyerProxy {
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
+              if ((result.emptyAnswer || result.statusCode < 500) && waiting.some(canServe)) heldReply = result
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
               break
             }
           }
           if (isBuyerFault(result)) {
-            const freeLeft = queue.slice(position + 1).some(({ selected: candidate }) => servesUnfunded(candidate))
+            const freeLeft = [...untried, ...waiting].some(({ selected: candidate }) => servesUnfunded(candidate))
             if (result.statusCode === 402 && freeLeft) {
               unfunded = true
               log(`No deposits to pay peer ${selected.peer.peerId.slice(0, 12)}...; trying free sellers and free allowances only.`)
@@ -5983,19 +6000,16 @@ export class BuyerProxy {
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
           if (peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER
             && (askedMs === null || askedMs <= MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS)
-            && !holdsConversation(queued)) {
-            const lastReady = queue.reduce((last, entry, at) => at > position && isReady(entry) ? at : last, -1)
-            if (lastReady > 0) {
-              const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
-              log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; trying the next model peer now and this one again in ${delayMs}ms at the earliest.`)
-              // Before sellers that are failing or limited themselves. With
-              // tries left, its 429 neither counts against its health nor moves
-              // it back for other requests: that would take the conversations
-              // it holds off their prompt cache.
-              queue.splice(lastReady + 1, 0, { selected, index, tries: peerAttempt + 1, notBefore: Date.now() + delayMs })
-              failedSellers.delete(selected.peer.peerId)
-              break
-            }
+            && !holdsConversation(queued)
+            && (nextHealthy() || waiting.some(canServe))) {
+            const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
+            log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; trying another model peer now and this one again in ${delayMs}ms at the earliest.`)
+            // With tries left, its 429 neither counts against its health nor
+            // moves it back for other requests: that would take the
+            // conversations it holds off their prompt cache.
+            waiting.push({ selected, index, tries: peerAttempt + 1, notBefore: Date.now() + delayMs })
+            failedSellers.delete(selected.peer.peerId)
+            break
           }
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
             this._rememberRateLimited(rateLimitKey, askedMs)
@@ -6011,12 +6025,17 @@ export class BuyerProxy {
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
           if (!await waitForRetry(delayMs, signal)) return { done: true, outcome: 'cancelled' }
         }
-        if (position + 1 < queue.length) {
+        if (sellersLeft().length > 0) {
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... failed retryably; trying next model peer.`)
         }
       }
 
       countFailures(null)
+      if (heldReply) {
+        // The header names the seller asked last, not the one whose answer this is.
+        res.removeHeader(ROUTE_SELECTION_HEADER)
+        return heldReply
+      }
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
