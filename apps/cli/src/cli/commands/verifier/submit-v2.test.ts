@@ -442,7 +442,7 @@ test('a KBF audit that shows a FAULT is shared after the billing audit with it, 
       config: fixture.config, suite: mockV2Suite({ epoch: 7n, billing }).suite, evidenceDir: fixture.evidenceDir, banksDir: fixture.banksDir, address: fixture.auditor.address,
       signer: fixture.auditor, testTiming: null, target: { kind: 'local-test', directory: 'unused' }, dryRun: false, channel: channelWith(true),
     }, await longEpoch(fixture.evidenceDir), new Set()))
-    return value.map(({ audit }) => audit.model)
+    return value.items.map(({ audit }) => audit.model)
   }
   assert.deepEqual(await prepared('billing', {}), ['model-a', 'model-b'])
   assert.deepEqual(await prepared('kbf', {}), ['model-a'], 'the FAULT is not shared yet')
@@ -465,7 +465,7 @@ test('a billing audit that shows a DIFF still to be shared names it, and its FAU
   const prepared = async (kind: 'kbf' | 'billing', { canAct = true, endsAt = window.endsAt, billingToShare = new Set<string>() } = {}) => (await captured(async () => prepareV2Audits(kind, {
     config: fixture.config, suite: mockV2Suite({ epoch: 7n, canAct, billing: {} }).suite, evidenceDir: fixture.evidenceDir, banksDir: fixture.banksDir, address: fixture.auditor.address,
     signer: fixture.auditor, testTiming: null, target: { kind: 'local-test', directory: 'unused' }, dryRun: false, channel: channelWith(true),
-  }, { window: { ...window, endsAt }, submission }, new Set(), billingToShare))).value
+  }, { window: { ...window, endsAt }, submission }, new Set(), billingToShare))).value.items
   const named = async (options?: Parameters<typeof prepared>[1]) => (
     (await prepared('billing', options)).map(({ audit, unsharedDiffs }) => [audit.model, [...unsharedDiffs ?? []]])
   )
@@ -1050,7 +1050,7 @@ test('one contract\'s audits are prepared without reading the other one\'s repor
     return (await prepareV2Audits(kind, {
       config: fixture.config, suite, evidenceDir: fixture.evidenceDir, banksDir: fixture.banksDir, address: fixture.auditor.address,
       signer: fixture.auditor, testTiming: null, target: null, dryRun: false,
-    }, await longEpoch(fixture.evidenceDir), new Set())).map(({ label }) => label)
+    }, await longEpoch(fixture.evidenceDir), new Set())).items.map(({ label }) => label)
   }
   const billingDown = { billing: { serviceEvents: () => { throw new Error('rpc down') } } }
   assert.deepEqual(await prepare('kbf', billingDown), ['KBF V2'])

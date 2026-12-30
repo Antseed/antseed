@@ -242,7 +242,7 @@ export async function sendSignedRequest<SellerRequest extends SignedSellerReques
           && response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() !== 'buyer') {
           answered = true
         }
-        input.responseAuthReader.noteProxyError?.(response.headers, text)
+        input.responseAuthReader.noteProxyError?.(response, text)
         const detail = sanitizeOutcomeSummary(text).slice(0, 160)
         record.failureReason = `the seller answered HTTP ${response.status}${detail ? `: ${detail}` : ''}`
         // Any other 4xx is the seller refusing the request; asking again gives the same answer.

@@ -20,6 +20,8 @@ export interface DroppedRow {
   code: string
   /** Still to be sent this epoch: a later submit decides again, or a newer audit of the seller is needed. */
   held?: true
+  /** The waiting report that the row, a finished confirmation of it, neither confirms nor clears. */
+  leavesOpen?: SameCheckConfirmationV1
 }
 
 /** Rows sorted as the contract requires: by agent id, then service hash, strictly ascending. */
@@ -107,11 +109,13 @@ export async function guardRows<R extends GuardedRow>(
 ): Promise<{ kept: R[]; dropped: DroppedRow[] }> {
   let kept = [...rows]
   const dropped: DroppedRow[] = []
-  const runStage = async (fn: (checked: readonly R[], drop: (row: R, reason: string, code: string, held?: boolean) => void) => Promise<void>) => {
+  const runStage = async (fn: (checked: readonly R[], drop: (row: R, reason: string, code: string, held?: boolean, leavesOpen?: SameCheckConfirmationV1) => void) => Promise<void>) => {
     if (kept.length === 0) return
     const removed = new Set<R>()
-    const drop = (row: R, reason: string, code: string, held = false) => {
-      dropped.push({ agentId: row.agentId, serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}) })
+    const drop = (row: R, reason: string, code: string, held = false, leavesOpen?: SameCheckConfirmationV1) => {
+      dropped.push({
+        agentId: row.agentId, serviceHash: row.serviceHash, reason, code, ...(held ? { held: true as const } : {}), ...(leavesOpen ? { leavesOpen } : {}),
+      })
       removed.add(row)
     }
     await fn(kept, drop)
@@ -152,7 +156,8 @@ export async function guardRows<R extends GuardedRow>(
         const decision = decisions[index]
         if (!decision) return
         if (decision.kind === 'send') row.confirmation = decision.confirmation
-        else drop(row, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code, decision.kind === 'hold')
+        else if (decision.kind === 'hold') drop(row, decision.reason, 'confirmation-hold', true)
+        else drop(row, decision.reason, decision.code, false, row.candidate.confirming ? decision.confirmation : undefined)
       })
     })
   }

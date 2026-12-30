@@ -174,11 +174,11 @@ test('receipts that cannot be read end the wait at once and stop every audit; a 
 test('the buyer proxy saying that it keeps no receipts stops every audit; a seller\'s own error does not', async () => {
   const reader = createResponseAuthReader({ getResponseAuth: () => null }, 60_000)
   const refusal = (code: string) => JSON.stringify({ error: { type: 'server_error', code, message: 'the buyer\'s receipt database (verification.db) does not work' } })
-  reader.noteProxyError!(new Headers(), 'upstream unavailable')
-  reader.noteProxyError!(new Headers(), refusal(RECEIPT_STORE_FAILED)) // The body alone can be a seller's.
+  reader.noteProxyError!(new Response(null, { status: 503 }), 'upstream unavailable')
+  reader.noteProxyError!(new Response(null, { status: 503 }), refusal(RECEIPT_STORE_FAILED)) // The body alone can be a seller's.
   assert.equal(reader.failed!.aborted, false)
   const waiting = reader.waitForVerified(ASKED)
-  reader.noteProxyError!(new Headers({ 'x-antseed-buyer-error': RECEIPT_STORE_FAILED }), refusal(RECEIPT_STORE_FAILED))
+  reader.noteProxyError!(new Response(null, { status: 503, headers: { 'x-antseed-buyer-error': RECEIPT_STORE_FAILED } }), refusal(RECEIPT_STORE_FAILED))
   assert.equal((await waiting).status, 'missing', 'the audits that wait for a receipt end too')
   assert.match(String(reader.failed!.reason), /receipt database/)
 })

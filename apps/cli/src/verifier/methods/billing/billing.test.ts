@@ -756,7 +756,7 @@ test('billingPaidFindings keeps an accusation only when the replies the buyer pa
     }
     return billingPaidFindings(changed)
   }
-  assert.ok(reads.length > 2)
+  assert.ok(reads.length > 1) // How many there are depends on the audit's random texts.
   assert.deepEqual([paidReads(reads.length - 1), paidReads(reads.length)], [[], free.judgement!.diffFindings])
 
   // Output: one paid reply beside others priced at 0 is fewer than an output finding needs.

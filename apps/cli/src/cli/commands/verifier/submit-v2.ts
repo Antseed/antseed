@@ -471,7 +471,8 @@ async function findingsForOther(suite: VerificationV2Suite, { label, audit, resu
  * One contract's audits of the epoch's runs that can go out now, for `exchange`: closes finished audit windows, takes the
  * rows through the guards and writes nothing else. `skipModels` (lower case) are left alone. Without those that wait for
  * the other contract (`waitingForOther`), where the billing audits in `billingToShare` (evidence hashes) count as shared: the
- * model audits are shared together with them.
+ * model audits are shared together with them. Beside them, the results left out because they settle nothing about the
+ * report they were to confirm.
  */
 export async function prepareV2Audits<K extends ServiceAuditKind>(
   kind: K,
@@ -479,27 +480,30 @@ export async function prepareV2Audits<K extends ServiceAuditKind>(
   { window, submission }: { window: EpochWindow; submission: V2SubmissionSource },
   skipModels: ReadonlySet<string>,
   billingToShare: ReadonlySet<string> = new Set(),
-): Promise<Array<PreparedItem<K>>> {
-  const prepare = async (only: ServiceAuditKind, skip: ReadonlySet<string>): Promise<PreparedItem[]> => {
-    const { batches } = await prepareEpoch(input, {
-      submission, window, billingOnly: false, only, skipModels: skip, leaveUnsent: () => {}, result: { tally: null, billing: [], dropped: [] },
-    })
-    return batches.flatMap(({ items }) => items)
+): Promise<{ items: Array<PreparedItem<K>>; undecided: SubmitV2Result['dropped'] }> {
+  const prepare = async (only: ServiceAuditKind, skip: ReadonlySet<string>) => {
+    const result: SubmitV2Result = { tally: null, billing: [], dropped: [] }
+    const { batches } = await prepareEpoch(input, { submission, window, billingOnly: false, only, skipModels: skip, leaveUnsent: () => {}, result })
+    return { prepared: batches.flatMap(({ items }) => items), dropped: result.dropped }
   }
-  const items = (await prepare(kind, skipModels)).filter((item): item is PreparedItem<K> => auditKind(item) === kind)
+  const { prepared: own, dropped } = await prepare(kind, skipModels)
+  const items = own.filter((item): item is PreparedItem<K> => auditKind(item) === kind)
   const { waiting, unsharedDiffs } = await waitingForOther(input, items, window.endsAt, async (other, models) => {
     const others = submission.manifest.modelOrder.map((model) => model.toLowerCase()).filter((model) => !models.has(model))
     try {
       const role = other === 'kbf' ? AUDITOR_ROLE.KBF : AUDITOR_ROLE.BILLING
       if (!await input.suite.auditorRegistry.canActAt(input.address, window.epoch, role)) return []
-      const prepared = await prepare(other, new Set([...skipModels, ...others]))
+      const { prepared } = await prepare(other, new Set([...skipModels, ...others]))
       return other === 'kbf' ? prepared : prepared.filter(({ audit }) => !billingToShare.has(normalized(audit.evidenceHash)))
     } catch (error) {
       console.warn(chalk.yellow(`The ${AUDITS_OF[other]} of epoch ${window.epoch} could not be prepared (${asError(error).message})`))
       return null
     }
   })
-  return items.filter((item) => !waiting.has(item)).map((item) => (unsharedDiffs.has(item) ? { ...item, unsharedDiffs: unsharedDiffs.get(item)! } : item))
+  return {
+    items: items.filter((item) => !waiting.has(item)).map((item) => (unsharedDiffs.has(item) ? { ...item, unsharedDiffs: unsharedDiffs.get(item)! } : item)),
+    undecided: dropped.filter(({ leavesOpen }) => leavesOpen),
+  }
 }
 
 /** `source` with the auditor channel's reports, as if they were on-chain already: what is confirmed, held back or already reported follows from both. */
