@@ -10,8 +10,23 @@ test('curated registry labels known models from maintained catalogs', () => {
   assert.deepEqual(modelTagsFor('deepseek-r1'), ['Reasoning', 'Open weights']);
 });
 
+test('models with public weights are tagged Open weights, and closed ones are not', () => {
+  for (const id of ['glm-5.3', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1214', 'kimi-k3.1-pro', 'gpt-oss-120b']) {
+    assert.ok(modelTagsFor(id).includes('Open weights'), id);
+  }
+  for (const id of ['gpt-6-astra', 'claude-opus-5.5', 'gemini-4-neon', 'grok-4.7', 'qwen3.8-max']) {
+    assert.ok(!modelTagsFor(id).includes('Open weights'), id);
+  }
+});
+
+test('models the catalogs added since the last update are registered', () => {
+  for (const id of ['arlen-1', 'hy4.1-flash', 'kimi-k3.2-flash', 'kling-v4-5-preview-reference-to-video', 'toolcall-fast']) {
+    assert.equal(registeredModelIdFor(id), id);
+  }
+});
+
 test('curated aliases resolve to the same reviewed model metadata', () => {
-  assert.deepEqual(modelTagsFor('glm-4.7-flash-heretic'), ['Uncensored', 'Reasoning', 'Fast']);
+  assert.deepEqual(modelTagsFor('glm-4.7-flash-heretic'), ['Uncensored', 'Reasoning', 'Fast', 'Open weights']);
   assert.deepEqual(modelTagsFor('venice-role-play-uncensored'), ['Uncensored', 'Vision', 'Roleplay']);
 });
 
