@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   IRP_ANY_MODEL,
   IRP_DEFAULT_COST_QUALITY_TRADEOFF,
+  IRP_MAX_CANDIDATES,
   IRP_MAX_CANDIDATE_ID_LENGTH,
   IRP_MODELS_PATH,
   IRP_RANK_PATH,
@@ -23,6 +24,7 @@ import {
   type RouterPricing,
   type SerializedHttpRequest,
 } from '@antseed/node'
+import { canonicalModelKey } from '@antseed/node/model-identity'
 import { candidatePricing, RouterCannotRankError, type RoutingClientAdapter } from './types.js'
 
 const decodeJson = (body: Uint8Array): unknown => JSON.parse(new TextDecoder().decode(body))
@@ -64,6 +66,30 @@ function irpInferenceRequest(request: SerializedHttpRequest, body: Record<string
   delete chat.stream_options
   if (!Array.isArray(chat.messages) || chat.messages.length === 0) throw new Error('Routing requires at least one message')
   return chat as IrpInferenceRequest
+}
+
+/**
+ * At most `limit` candidates: every model's cheapest offer first, then every model's second
+ * cheapest, and so on, so a cut drops the dearest sellers of a model before it drops a model.
+ */
+function cheapestOfEachModel<T extends RouteCandidate>(candidates: readonly T[], limit: number): readonly T[] {
+  if (candidates.length <= limit) return candidates
+  const offersOfModel = new Map<string, number>()
+  return candidates
+    .map(candidate => ({ candidate, pricing: candidatePricing(candidate) }))
+    // Cache reads break a tie, so an offer that is free throughout comes before one that bills them.
+    .sort(({ pricing: a }, { pricing: b }) => a.inputUsdPerMillion + a.outputUsdPerMillion - b.inputUsdPerMillion - b.outputUsdPerMillion
+      || a.cachedInputUsdPerMillion - b.cachedInputUsdPerMillion)
+    .map(({ candidate }) => {
+      const name = candidate.routerModel ?? candidate.serviceId
+      const model = canonicalModelKey(name) || name
+      const place = offersOfModel.get(model) ?? 0
+      offersOfModel.set(model, place + 1)
+      return { candidate, place }
+    })
+    .sort((a, b) => a.place - b.place)
+    .slice(0, limit)
+    .map(({ candidate }) => candidate)
 }
 
 /** Error text for a non-2xx router response, using IRP problem details when present. */
@@ -114,7 +140,8 @@ export const irpSuggestAdapter: RoutingClientAdapter = {
     }))
   },
 
-  async rank({ request, body, router, candidates, options, context }) {
+  async rank({ request, body, router, candidates: allowed, options, context }) {
+    const candidates = cheapestOfEachModel(allowed, IRP_MAX_CANDIDATES)
     const sent = candidates.map((candidate): IrpCandidate => ({
       id: irpCandidateId(candidate),
       model: candidate.routerModel ?? candidate.serviceId,

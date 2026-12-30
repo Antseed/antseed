@@ -178,6 +178,41 @@ describe('ModelRoutingClient', () => {
     expect(state.sendRequest).toHaveBeenCalledTimes(2)
   })
 
+  it('sends at most 512 offers, the cheapest of each model', async () => {
+    const state = setup(body => ({ body: ranking([{ candidate_id: body.routing.candidates.at(-1).id }]) }))
+    // 8 sellers of 83 models, the dearest first. Every other seller writes the names another way.
+    state.context.candidates = Array.from({ length: 664 }, (_, index) => {
+      const seller = Math.floor(index / 83)
+      return { serviceId: `${seller % 2 ? 'vendor/' : ''}model-${index % 83}`, peerId: String(seller).repeat(40), provider: 'openai', inputUsdPerMillion: 8 - seller, outputUsdPerMillion: 2 }
+    })
+    const routes = await state.client.selectRoute(request(), [peer], state.context)
+    const sent = decode(state.sendRequest.mock.calls[0]![1].body).routing.candidates as Array<{ id: string; model: string; pricing: { input: number } }>
+    expect(sent).toHaveLength(512)
+    const prices = new Map<string, number[]>()
+    for (const { model, pricing } of sent) {
+      const name = model.replace('vendor/', '')
+      prices.set(name, [...prices.get(name) ?? [], pricing.input].sort())
+    }
+    // 512 = 83 models x 6 offers + 14: each model keeps its six cheapest, and 14 of them the seventh too.
+    expect([...prices.values()].map(list => list.join()).sort()).toEqual([...Array(69).fill('1,2,3,4,5,6'), ...Array(14).fill('1,2,3,4,5,6,7')])
+    // The answer is mapped back through the offers that were sent.
+    expect(routes!.map(route => routingCandidateId(route as Parameters<typeof routingCandidateId>[0]))).toEqual([sent.at(-1)!.id])
+  })
+
+  it('keeps the offer with free cache reads when 512 offers leave room for one of two free ones', async () => {
+    const state = setup()
+    const free = { ...state.context.candidates[0]!, inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+    const others = Array.from({ length: 511 }, (_, index) => ({ ...free, serviceId: `other-${index}` }))
+    const paidCache = { ...free, peerId: 'c'.repeat(40), cachedInputUsdPerMillion: 1 }
+    const allFree = { ...free, peerId: 'd'.repeat(40), cachedInputUsdPerMillion: 0 }
+    state.context.candidates = [paidCache, allFree, ...others]
+    await state.client.selectRoute(request(), [peer], state.context)
+    const ids = decode(state.sendRequest.mock.calls[0]![1].body).routing.candidates.map((candidate: { id: string }) => candidate.id)
+    expect(ids).toHaveLength(512)
+    expect(ids).toContain(routingCandidateId(allFree))
+    expect(ids).not.toContain(routingCandidateId(paidCache))
+  })
+
   it('validates before sending: user text, candidates, router options and a routing service', async () => {
     const state = setup()
     await expect(state.client.selectRoute(request(''), [peer], state.context)).rejects.toThrow('user text')
