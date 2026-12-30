@@ -21,6 +21,7 @@ import {
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
+import { isOnRoute, type SellerRoute } from './derived-affinity.js'
 import { log, normalizePeerId } from './request-utils.js'
 
 export type PeerProtocolRoutePlan = {
@@ -98,6 +99,8 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** Only offers that speak the request's own protocol: a translation would drop the stored response it continues. */
+  nativeOnly?: boolean
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -324,6 +327,7 @@ function selectProviderByProtocol(
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   getSupportedProtocols: (provider: string) => ServiceApiProtocol[],
+  nativeOnly: boolean,
 ): PeerProtocolRoutePlan | null {
   let transformedFallback: PeerProtocolRoutePlan | null = null
   for (const provider of candidates) {
@@ -335,7 +339,7 @@ function selectProviderByProtocol(
     if (!selection.requiresTransform) {
       return { provider, selection, serviceId: null }
     }
-    if (!transformedFallback) {
+    if (!transformedFallback && !nativeOnly) {
       transformedFallback = { provider, selection, serviceId: null }
     }
   }
@@ -437,6 +441,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  nativeOnly: boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -457,7 +462,7 @@ function selectAdvertisedServiceByProtocol(
         supportedProtocols = [offer.protocol]
       }
       const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
-      if (!selection) continue
+      if (!selection || (nativeOnly && selection.requiresTransform)) continue
       compatible.push({
         offer,
         plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
@@ -501,7 +506,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], nativeOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -567,6 +572,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        nativeOnly,
       )
       if (exactPlan) return exactPlan
     }
@@ -583,7 +589,27 @@ export function resolvePeerRoutePlan(
     candidates,
     requestProtocol,
     (provider) => getPeerProviderProtocols(peer, provider, requestedService, serviceFilterMode),
+    nativeOnly,
   )
+}
+
+/**
+ * The plan that sends a request back through the provider of `route`, the one
+ * that answered the turn it continues, on a seller whose usual plan uses
+ * another, such as a cheaper one; null when they are the same, or that
+ * provider can't take the request now.
+ */
+export function resolveRememberedRoutePlan(
+  peer: PeerInfo,
+  usual: PeerProtocolRoutePlan | undefined,
+  route: SellerRoute,
+  requestProtocol: ServiceApiProtocol | null,
+  requestedService: string,
+  options: RoutePlanOptions,
+): PeerProtocolRoutePlan | null {
+  if (usual?.serviceId && isOnRoute(route, peer.peerId, usual.provider, usual.serviceId)) return null
+  const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, route.provider.toLowerCase(), { ...options, serviceFilterMode: 'strict' })
+  return plan?.serviceId && isOnRoute(route, peer.peerId, plan.provider, plan.serviceId) ? plan : null
 }
 
 export function selectCandidatePeersForRouting(

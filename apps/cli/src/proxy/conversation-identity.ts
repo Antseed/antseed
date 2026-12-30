@@ -1,5 +1,6 @@
 import { parseJsonObject } from '@antseed/api-adapter'
 import { createHash, createHmac } from 'node:crypto'
+import { Answer, canonicalJson } from './model-answer.js'
 import { SYSTEM_PROXY_SOURCE_HEADER, UNNAMED_CLIENT_SOURCE } from './request-utils.js'
 
 /**
@@ -15,6 +16,8 @@ import { SYSTEM_PROXY_SOURCE_HEADER, UNNAMED_CLIENT_SOURCE } from './request-uti
  *                   is stable across resume/fork, so it wins.
  *   - OpenCode      headers `x-session-id` / `x-session-affinity`, and
  *                   `x-parent-session-id` on subagent sessions.
+ *   - Any client    header `session_id`, read only when nothing above names
+ *                   the session.
  *
  * Not every thread a tool opens is a chat — housekeeping (titling,
  * summarizing) runs in threads of its own. Those declare themselves; see
@@ -257,7 +260,7 @@ export function extractConversationIdentity(
     || getHeader(headers, 'x-session-id')
     || getHeader(headers, 'x-session-affinity')
     || sessionKeyFromBody(parsedBody)
-    || (namesClient ? syntheticSessionKeyFromBody(parsedBody) : '')
+    || (namesClient ? syntheticSessionKeyFromBody(parsedBody) : getHeader(headers, UPSTREAM_SESSION_HEADER))
   const trimmed = sessionKey.trim()
   if (!trimmed) return null
   const parent = getHeader(headers, 'x-parent-session-id').trim()
@@ -294,8 +297,18 @@ function messageContent(content: unknown): Array<[string, unknown]> {
   })
 }
 
-/** A message as its role, content, participant name and tool calls; any other item as it is. */
+/**
+ * What the model produced as the answer a client sends back (`Answer`), so an
+ * older tool call written otherwise is still the same history. A message as its
+ * role, content, participant name and tool calls; any other item as it is.
+ */
 function messageItem(item: unknown): unknown {
+  if (isModelItem(item)) {
+    const answer = new Answer()
+    answer.add(item)
+    const digest = answer.digest()
+    if (digest !== null) return { answer: digest }
+  }
   const message = item && typeof item === 'object' ? item as Record<string, unknown> : null
   return typeof message?.['role'] === 'string'
     ? [message['role'], messageContent(message['content']), message['name'] ?? null, message['tool_calls'] ?? null]
@@ -321,6 +334,12 @@ export function isModelItem(item: unknown): boolean {
   return typeof type === 'string' && type !== 'message' && type !== 'mcp_approval_response' && !type.endsWith('_output')
 }
 
+/** The field by which a Responses request continues what its seller stored, holding only the new turn itself; null for any other request. */
+export function storedContinuation(body: Record<string, unknown> | null): 'previous_response_id' | 'conversation' | null {
+  if (typeof body?.['previous_response_id'] === 'string' && body['previous_response_id']) return 'previous_response_id'
+  return body?.['conversation'] ? 'conversation' : null
+}
+
 /**
  * The upstream session of a request that has no conversation identity (a plain
  * SDK call), or null. Such a request is never a tracked chat, and separate
@@ -338,7 +357,7 @@ export function isModelItem(item: unknown): boolean {
  * request goes out without one.
  */
 export function deriveSession(body: Record<string, unknown>, scope: SessionHashScope): DerivedSession | null {
-  if (body['previous_response_id'] || body['conversation']) return null
+  if (storedContinuation(body)) return null
   const input = body['input']
   const messages = [body['messages'], typeof input === 'string' ? [{ role: 'user', content: input }] : input]
     .find((list): list is unknown[] => Array.isArray(list) && list.some(isUserMessage))
@@ -346,8 +365,8 @@ export function deriveSession(body: Record<string, unknown>, scope: SessionHashS
   try {
     let digest = ''
     const start = messages.findIndex(isUserMessage)
-    const history = messages.map((item) => (digest = createHash('sha256').update(digest).update(JSON.stringify(messageItem(item))).digest('base64'))).slice(start)
-    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), history[0]])
+    const history = messages.map((item) => (digest = createHash('sha256').update(digest).update(canonicalJson(messageItem(item))).digest('base64'))).slice(start)
+    const opening = canonicalJson([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), history[0]])
     return {
       id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
       history,

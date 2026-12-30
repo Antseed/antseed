@@ -9779,6 +9779,30 @@ test('plain SDK calls through a gateway are derived sessions: no tracked chat, a
   assert.deepEqual(((proxy as any)._conversations.list() as Array<{ sessionKey: string }>).map(chat => chat.sessionKey), ['chat-1'])
 })
 
+test('gateway calls that name their session only by a session_id header each stay a chat on their own seller', async () => {
+  const gateway = (id: string) => ({ ...SDK_HEADERS, 'x-antseed-system-proxy-source': 'public-tunnel', session_id: id })
+  let draw = 0
+  const { proxy, forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+  await send({ messages: OPENING }, gateway('chat-x'))
+  const first = forwarded[0]?.peerId
+  await send({ messages: OPENING }, { ...gateway('chat-y'), 'x-antseed-pin-peer': first === cheap.peerId ? pricier.peerId : cheap.peerId })
+  // Both got the same answer; only the name tells them apart.
+  for (draw of [0, 0.99]) {
+    await send({ messages: laterTurn(OPENING) }, gateway('chat-x'))
+    assert.equal(forwarded.at(-1)?.peerId, first)
+  }
+  assert.deepEqual(((proxy as any)._conversations.list() as Array<{ sessionKey: string }>).map(chat => chat.sessionKey).sort(), ['chat-x', 'chat-y'])
+  assert.deepEqual(forwarded.map(entry => entry.headers['session_id']), ['chat-x', 'chat-y', 'chat-x', 'chat-x'])
+})
+
+test('a router is not asked to rank a request that no seller can continue from its stored response', async () => {
+  const { proxy, calls } = makeRankedRoutingFixture([200])
+  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: SDK_HEADERS, body: { model: 'antseed', input: 'Go on.', previous_response_id: 'resp_1' } }))
+  assert.equal(response.statusCode, 400, response.body)
+  assert.equal(JSON.parse(response.body).error.param, 'previous_response_id')
+  assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+})
+
 test('a chained Responses request goes back to the seller that stored the response it names', async () => {
   for (const stream of [false, true]) {
     const { cheap, pricier } = makeModelSellers('openai-responses')

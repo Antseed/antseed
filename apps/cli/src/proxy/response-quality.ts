@@ -15,7 +15,7 @@ import type { FinishReason } from '../telemetry/buyer.js'
 type Json = Record<string, unknown>
 
 /** Non-streamed bodies longer than this are not read: they count as answers. A stream is read whatever its length. */
-const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
+export const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
 
 /** The most characters one SSE event's data is buffered to; longer single events fail open (or use their `event:` name). */
 const MAX_SSE_EVENT_CHARS = 4 * 1024 * 1024
@@ -444,8 +444,8 @@ export class SseStreamTracker {
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  /** `onEvent` gets each complete event it could parse, with its type. */
-  constructor(contentType: string | undefined, private readonly onEvent?: (event: Json) => void) {
+  /** `onEvent` gets each complete event it could parse, with its type, and null for one too long to read. */
+  constructor(contentType: string | undefined, private readonly onEvent?: (event: Json | null) => void) {
     this.sse = isSseContentType(contentType)
   }
 
@@ -726,6 +726,7 @@ export class SseStreamTracker {
    * never falsely blames its seller.
    */
   private dispatchOverflow(eventName: string): void {
+    this.onEvent?.(null)
     if (isStreamErrorType(eventName)) {
       this.hasError = true
       this.sawEvent = true

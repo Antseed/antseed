@@ -144,6 +144,7 @@ import {
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
+  resolveRememberedRoutePlan,
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
@@ -167,6 +168,7 @@ import {
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
+  storedContinuation,
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
@@ -568,7 +570,7 @@ function conversationKeySource(
 ): ConversationKeySource {
   if (identity.sessionKey.startsWith('synthetic-')) return 'prompt_prefix'
   const sessionHeader = Object.entries(headers).some(([name, value]) => typeof value === 'string' && value.trim() === identity.sessionKey
-    && /^(?:x-.+-session-id|thread-id|session-id|x-session-id|x-session-affinity)$/i.test(name))
+    && /^(?:x-.+-session-id|thread-id|session-id|x-session-id|x-session-affinity|session_id)$/i.test(name))
   const cacheKey = body?.['prompt_cache_key']
   return !sessionHeader && typeof cacheKey === 'string' && cacheKey.trim() === identity.sessionKey ? 'prompt_cache_key' : 'tool_session'
 }
@@ -1004,6 +1006,19 @@ function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted:
   if (outcome === 'cut_off') return 'unfinished'
   if (outcome === 'no_answer') return 'empty'
   return 'other'
+}
+
+/** No seller that may serve `model` speaks the Responses API: a translated request would lose what it continues, and still be paid for. */
+function storedContinuationFailure(field: string, model: string): DispatchFailure {
+  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+    error: {
+      type: 'invalid_request_error',
+      code: 'unsupported_parameter',
+      message: `No seller available for ${model} can continue a stored response (${field}): that needs the Responses API. `
+        + 'Send the whole conversation in "input" instead, or pick another model.',
+      param: field,
+    },
+  }))
 }
 
 function isBuyerFault(result: DispatchFailure): boolean {
@@ -5224,6 +5239,7 @@ export class BuyerProxy {
       res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
+    const storedField = detectRequestServiceApiProtocol(request) === 'openai-responses' ? storedContinuation(context.conversationBody) : null
     let recommendations: RouteRecommendation[]
     try {
       const client = this._modelRoutingClient
@@ -5243,7 +5259,11 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly: storedField !== null }))
+      if (candidates.length === 0 && storedField) {
+        writeDispatchFailure(res, storedContinuationFailure(storedField, 'any model this router may choose'))
+        return
+      }
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5535,7 +5555,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey, anonymousTurn } = context
+      preferredConversationPeerId, routingConversationKey, anonymousTurn, conversationBody } = context
     // Set here, not on the client's request, which a routing service may be asked about first.
     if (anonymousTurn?.session) {
       serializedReq = { ...serializedReq, headers: withUpstreamSessionHeader(serializedReq.headers, anonymousTurn.session.id) }
@@ -5559,6 +5579,12 @@ export class BuyerProxy {
       ? extractRequestBodyFields(serializedReq.headers, serializedReq.body)?.['voice']
       : undefined
     log(`Routing: protocol=${requestProtocol ?? 'null'} service=${requestedService ?? 'null'}`)
+    // Only a seller of the Responses API can continue what one stored.
+    const storedField = requestProtocol === 'openai-responses' ? storedContinuation(conversationBody) : null
+    // A request from a client that names no session goes back to the seller
+    // whose answer it continues. Sharing an opening is no proof: a batch over
+    // one prompt keeps spreading.
+    const derivedRoute = anonymousTurn && this._derivedAffinity.routeFor(anonymousTurn)
     const explicitProvider = getExplicitProviderOverride(serializedReq)
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
@@ -5647,12 +5673,14 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
+      const routeOptions = {
+        voice: requestedVoice,
+        preferFreeRoutes: freeOnly,
+        requiredParameters: routeRequiredParameters,
+        nativeOnly: storedField !== null,
+      }
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
-        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
-          voice: requestedVoice,
-          preferFreeRoutes: freeOnly,
-          requiredParameters: routeRequiredParameters,
-        })
+        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, routeOptions)
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -5670,10 +5698,6 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
-      // A request from a client that names none goes back to the seller whose
-      // answer it continues. Sharing an opening is no proof: a batch over one
-      // prompt keeps spreading.
-      const derivedRoute = anonymousTurn && this._derivedAffinity.routeFor(anonymousTurn)
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5701,6 +5725,28 @@ export class BuyerProxy {
         selection = selectModelPeers(discoveredPeers)
         plan = planRoutes(selection)
       }
+      // Each seller was planned with its cheapest provider. When another of its
+      // providers answered before, that one takes the turn if its seller still
+      // comes first with it, and no order by price puts the cheaper one ahead.
+      const rememberedPeer = derivedRoute && !explicitProvider
+        ? selection.candidatePeers.find((peer) => peer.peerId.toLowerCase() === derivedRoute.peerId.toLowerCase())
+        : undefined
+      const rememberedPlan = derivedRoute && rememberedPeer
+        ? resolveRememberedRoutePlan(rememberedPeer, selection.routePlanByPeerId.get(rememberedPeer.peerId), derivedRoute, requestProtocol, requestedService, routeOptions)
+        : null
+      if (rememberedPeer && rememberedPlan) {
+        const remembered = { ...selection, routePlanByPeerId: new Map(selection.routePlanByPeerId).set(rememberedPeer.peerId, rememberedPlan) }
+        const rememberedRoutes = planRoutes(remembered)
+        const usual = plan.candidates.find((candidate) => candidate.peerId === rememberedPeer.peerId)
+        const lead = rememberedRoutes.candidates[0]
+        const freeFirst = (plan.effectivePolicy ?? this._routingPreferences)?.preferFreePeers === true
+        if (lead?.peerId === rememberedPeer.peerId
+          && !(usual && plan.effectivePolicy?.sort === 'price')
+          && !(usual && freeFirst && modelRouteTotalPrice(usual) === 0 && modelRouteTotalPrice(lead) !== 0)) {
+          selection = remembered
+          plan = rememberedRoutes
+        }
+      }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
       const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
@@ -5723,6 +5769,14 @@ export class BuyerProxy {
           }))
         }
         const capabilityRequired = routeRequiredParameters.length > 0
+        // Served, but only by sellers that can't continue a stored response.
+        if (storedField && !this._initialDiscoveryRunning()) {
+          const translated = selectCandidatePeersForRouting(discoveredPeers, requestProtocol, requestedService, explicitProvider, { ...routeOptions, nativeOnly: false })
+          if (translated.candidatePeers.some((peer) => translated.routePlanByPeerId.get(peer.peerId)?.selection?.requiresTransform)) {
+            log(`Request rejected: no usable seller of ${requestedService} can continue its ${storedField}`)
+            return storedContinuationFailure(storedField, `"${requestedService}"`)
+          }
+        }
         // Served, but the health check of every seller that could take it
         // announces the route failing (the model, or the protocol this request
         // needs). Only when no healthy seller could take it either: if one
@@ -6029,12 +6083,19 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    const pinnedRouteOptions = {
+      serviceFilterMode: 'lenient' as const,
+      voice: requestedVoice,
+      preferFreeRoutes: pinnedFreeOnly,
+      requiredParameters,
+      nativeOnly: storedField !== null,
+    }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      pinnedRouteOptions,
     )
 
     let hasForcedRefresh = false
@@ -6101,6 +6162,15 @@ export class BuyerProxy {
       )
     }
 
+    if (routingPeers.length === 0 && storedField) {
+      const pinnedPeer = discoveredPeers.filter((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
+      const translated = selectCandidatePeersForRouting(pinnedPeer, requestProtocol, requestedService, explicitProvider, { ...pinnedRouteOptions, nativeOnly: false })
+      if (translated.candidatePeers.length > 0) {
+        log(`Request rejected: pinned peer ${pinnedPeerId.slice(0, 12)}... can't continue its ${storedField}`)
+        return storedContinuationFailure(storedField, `"${requestedService ?? 'unknown'}" on the pinned seller`)
+      }
+    }
+
     if (routingPeers.length === 0) {
       const protocolLabel = requestProtocol ? `protocol=${requestProtocol}` : 'protocol=unknown'
       const providerLabel = explicitProvider ? `provider=${explicitProvider}` : 'provider=auto'
@@ -6129,13 +6199,37 @@ export class BuyerProxy {
       return dispatchFailure(502, { 'content-type': 'text/plain' }, `Pinned peer ${pinnedPeerId.slice(0, 12)}... is currently unreachable. Try again in a moment.`)
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
-    const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
+    // Why the gateway's policy or the buyer's hard limits refuse the pinned seller on this plan; empty when allowed.
+    const pinnedExclusionReasons = (plan: PeerProtocolRoutePlan | null, policy: RoutingPolicy): string[] => {
+      const serviceId = plan?.serviceId ?? requestedService
+      const freeOnly = isFreeOnlyPolicy(policy)
+      const facts = this._policyFacts(selectedPeer, plan && serviceId ? findExactAdvertisedServiceOffer(selectedPeer, plan.provider, serviceId, true) : null, {
+        includeFreeOnlyPricing: freeOnly,
+        targetProtocol: plan?.selection?.targetProtocol ?? requestProtocol,
       })
+      const reasons = pinnedPeerExclusionReasons(policy, facts, requestedService)
+      if (freeOnly && plan) {
+        const policyRequest = withProviderHeader(serviceId ? withRoutedModel(serializedReq, serviceId) : serializedReq, plan.provider)
+        const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, policyRequest, plan.selection?.requiresTransform === true)
+        if (nativeBillingReason) reasons.push(nativeBillingReason)
+      }
+      addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
+      return reasons
+    }
+    let selectedPlan = routingPlans.get(selectedPeer.peerId)
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
+    // The pin names the seller, not its provider: the one that answered the
+    // turn this request continues goes before a cheaper one, within the same limits.
+    const rememberedPlan = derivedRoute && !explicitProvider && requestedService
+      ? resolveRememberedRoutePlan(selectedPeer, selectedPlan ?? undefined, derivedRoute, requestProtocol, requestedService, pinnedRouteOptions)
+      : null
+    if (rememberedPlan
+      && findMissingRouteParameters(selectedPeer, rememberedPlan, rememberedPlan.serviceId, requiredParameters).length === 0
+      && !(requestPolicy && pinnedExclusionReasons(rememberedPlan, requestPolicy).length > 0)
+      && peerAllowedByPolicy(policyRouter, withProviderHeader(withRoutedModel(serializedReq, rememberedPlan.serviceId!), rememberedPlan.provider), selectedPeer)) {
+      selectedPlan = rememberedPlan
+      routingPlans = new Map(routingPlans).set(selectedPeer.peerId, rememberedPlan)
+    }
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -6157,22 +6251,11 @@ export class BuyerProxy {
     // routing preferences (they are automatic-routing defaults, as without
     // a gateway).
     const pinnedPolicy = this._effectivePolicy(requestPolicy)
-    const pinnedOffer = (requestPolicy || trace) && selectedPlan && pinnedServiceId
+    const pinnedOffer = trace && selectedPlan && pinnedServiceId
       ? findExactAdvertisedServiceOffer(selectedPeer, selectedPlan.provider, pinnedServiceId, true)
       : null
     if (requestPolicy) {
-      const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const facts = this._policyFacts(selectedPeer, pinnedOffer, {
-        includeFreeOnlyPricing: freeOnly,
-        targetProtocol: selectedPlan?.selection?.targetProtocol ?? requestProtocol,
-      })
-      const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
-      if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
-        const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
-        if (nativeBillingReason) reasons.push(nativeBillingReason)
-      }
-      addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
+      const reasons = pinnedExclusionReasons(selectedPlan, requestPolicy)
       if (reasons.length > 0) {
         log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... refused by routing policy: ${reasons.join('; ')}`)
         return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({

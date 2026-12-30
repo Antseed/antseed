@@ -175,3 +175,91 @@ test('a stored response is found by its id, for the wallet that got it, whicheve
   affinity.record(turnOf({ input: 'Hi' }), translated, routeTo('seller'))
   assert.deepEqual(['resp_2', 'resp_3', 'resp_4'].map(id => routeOf(id)), [null, null, null])
 })
+
+test('an older tool call written otherwise is the same history, in any protocol', () => {
+  const input = { path: 'a.txt', lines: { from: 1, to: 2 } }
+  const same = { lines: { to: 2, from: 1 }, path: 'a.txt' }
+  const shapes: Array<(value: unknown) => unknown[]> = [
+    value => [{ role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: JSON.stringify(value) } }] }, { role: 'tool', tool_call_id: 'call_1', content: 'ok' }],
+    value => [{ role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'read', input: value }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'ok' }] }],
+    value => [{ type: 'function_call', call_id: 'call_1', name: 'read', arguments: JSON.stringify(value) }, { type: 'function_call_output', call_id: 'call_1', output: 'ok' }],
+  ]
+  for (const [index, call] of shapes.entries()) {
+    const list = index === 2 ? 'input' : 'messages'
+    const affinity = new DerivedAffinity()
+    const next = (value: unknown) => turnOf({ [list]: [user('Hi'), ...call(value), assistant('Read.'), user('Go on')] })
+    affinity.record(turnOf({ [list]: [user('Hi')] }), replyOf(index === 2 ? [call(input)[0]] : index === 1 ? call(input)[0] as Body : { choices: [{ message: call(input)[0] }] }), routeTo('first'))
+    affinity.record(turnOf({ [list]: [user('Hi'), ...call(input)] }), replyOf({ choices: [{ message: assistant('Read.') }] }), routeTo('second'))
+    assert.equal(affinity.routeFor(next(same))?.peerId, 'second', `shape ${index}`)
+    assert.notEqual(affinity.routeFor(next({ ...same, path: 'b.txt' }))?.peerId, 'second', `shape ${index}, another call`)
+  }
+})
+
+test('a turn sent again after later ones goes back to nobody, not to the seller of the opening', () => {
+  const affinity = new DerivedAffinity()
+  const say = (text: string) => replyOf({ choices: [{ message: assistant(text) }] })
+  const turn = (answers: number) => turnOf({ messages: [user('Hi'), ...Array.from({ length: answers }, (_, n) => [assistant(`Answer ${n}`), user(`Turn ${n + 2}`)]).flat()] })
+  for (let answers = 0; answers < 40; answers += 1) affinity.record(turn(answers), say(`Answer ${answers}`), routeTo(answers < 2 ? 'first' : 'second'))
+  for (let answers = 1; answers < 40; answers += 1) assert.equal(affinity.routeFor(turn(answers)), null, `turn ${answers + 1}`)
+  assert.equal(affinity.routeFor(turn(40))?.peerId, 'second')
+  // Another conversation that got the same first answer still goes on with it.
+  assert.equal(affinity.routeFor(turnOf({ messages: [user('Hi'), assistant('Answer 0'), user('Something else')] }))?.peerId, 'first')
+})
+
+test('each of several choices is an answer the client may go on with', () => {
+  const texts = ['One.', 'Two.', 'Three.']
+  const whole = replyOf({ choices: texts.map((text, index) => ({ index, message: assistant(text) })) })
+  const streamed = streamOf(...texts.map((text, index) => ({ choices: [{ index, delta: { content: text.slice(0, 2) } }] })),
+    ...texts.map((text, index) => ({ choices: [{ index, delta: { content: text.slice(2) } }] })))
+  for (const reply of [whole, streamed]) {
+    for (const text of texts) assert.equal(continues({ messages: [user('Hi'), assistant(text), user('Go')] }, { messages: [user('Hi')], n: 3 }, reply), true, text)
+    assert.equal(continues({ messages: [user('Hi'), assistant('Four.'), user('Go')] }, { messages: [user('Hi')], n: 3 }, reply), false)
+  }
+  // Within the same limit of 8 answers to one opening.
+  const affinity = new DerivedAffinity()
+  affinity.record(turnOf({ messages: [user('Hi')], n: 20 }), replyOf({ choices: Array.from({ length: 20 }, (_, index) => ({ index, message: assistant(`${index}`) })) }), routeTo('seller'))
+  const kept = Array.from({ length: 20 }, (_, index) => affinity.routeFor(turnOf({ messages: [user('Hi'), assistant(`${index}`), user('Go')] }))).filter(Boolean)
+  assert.equal(kept.length, 8)
+})
+
+test('a seller that says anywhere in a stream that it did not store the response has not', () => {
+  const events = (...stores: Array<boolean | undefined>) => stores.map((store, index) => ({
+    type: index === stores.length - 1 ? 'response.completed' : index === 0 ? 'response.created' : 'response.in_progress',
+    response: { id: 'resp_1', output: [], ...(store === undefined ? {} : { store }) },
+  }))
+  for (const [stores, stored] of [
+    [[undefined, undefined], true], [[true, true], true], [[undefined, false], false], [[false, undefined], false], [[true, false, true], false],
+  ] as Array<[Array<boolean | undefined>, boolean]>) {
+    const affinity = new DerivedAffinity()
+    affinity.record(turnOf({ input: 'Hi' }), streamOf(...events(...stores)), routeTo('seller'))
+    assert.equal(affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: 'resp_1' })) !== null, stored, JSON.stringify(stores))
+  }
+})
+
+test('an answer of more than 4 MiB is not read for affinity, however it comes; the id of its stored response is', () => {
+  const MIB = 1024 * 1024
+  const part = 'x'.repeat(MIB)
+  const hi = { messages: [user('Hi')] }
+  const text = (parts: number) => streamOf(...Array.from({ length: parts }, () => ({ choices: [{ index: 0, delta: { content: part } }] })))
+  const input = (parts: number) => streamOf({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'write', input: {} } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"text":"' } },
+    ...Array.from({ length: parts }, () => ({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: part } })),
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '"}' } })
+  for (const parts of [3, 5]) {
+    const small = parts === 3
+    const long = part.repeat(parts)
+    assert.equal(continues({ messages: [user('Hi'), assistant(long), user('Go')] }, hi, text(parts)), small, `${parts} MiB of streamed text`)
+    assert.equal(continues({ messages: [user('Hi'), assistant(long), user('Go')] }, hi, { choices: [{ message: assistant(long) }] }), small, `${parts} MiB body`)
+    assert.equal(continues({ messages: [user('Hi'), { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'write', input: { text: long } }] }] }, hi, input(parts)), small, `${parts} MiB of tool input`)
+  }
+  // Several choices share the limit.
+  assert.equal(continues({ messages: [user('Hi'), assistant(part.repeat(3)), user('Go')] }, hi,
+    streamOf(...[0, 1].flatMap(index => Array.from({ length: 3 }, () => ({ choices: [{ index, delta: { content: part } }] }))))), false)
+  // One event too long to read leaves the answer incomplete: what else came is not taken for it.
+  const long = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: part.repeat(5) }] }
+  const affinity = new DerivedAffinity()
+  affinity.record(turnOf({ input: 'Hi' }), streamOf({ type: 'response.created', response: { id: 'resp_1', output: [] } },
+    { type: 'response.output_item.done', item: { ...long, content: [{ type: 'output_text', text: 'Short.' }] } }, { type: 'response.output_item.done', item: long }), routeTo('seller'))
+  assert.equal(affinity.routeFor(turnOf({ input: [user('Hi'), assistant('Short.'), user('Go')] })), null)
+  assert.equal(affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: 'resp_1' }))?.peerId, 'seller')
+})

@@ -223,6 +223,23 @@ test('a gateway\'s mark for a client it can\'t name does not make a plain SDK ca
   assert.match(extractConversationIdentity({ ...gateway, 'x-antseed-system-proxy-source': 'hermes' }, body)?.sessionKey ?? '', /^synthetic-/)
 })
 
+test('a literal session_id header names the session when nothing else does', () => {
+  const body = { messages: [{ role: 'user', content: 'Refactor the payment service.' }] }
+  const key = (headers: Record<string, string>, extra: Record<string, unknown> = {}) => extractConversationIdentity(headers, { ...body, ...extra })?.sessionKey
+  const gateway = { 'user-agent': 'OpenAI/Python 1.99.0', 'x-antseed-system-proxy-source': 'public-tunnel', session_id: 'chat-1' }
+  assert.equal(key(gateway), 'chat-1')
+  assert.equal(key({ ...gateway, session_id: 'chat-2' }), 'chat-2')
+  assert.equal(key({ 'user-agent': 'OpenAI/Python 1.99.0', session_id: ' chat-1 ' }), 'chat-1')
+  // The names read before keep their keys.
+  assert.equal(key({ ...gateway, 'session-id': 'dashed' }), 'dashed')
+  assert.equal(key(gateway, { prompt_cache_key: 'cache-key' }), 'cache-key')
+  for (const client of [{ 'user-agent': 'Cursor/1.0' }, { originator: 'hermes' }] as Array<Record<string, string>>) {
+    const { session_id: _, ...unnamed }: Record<string, string> = { ...gateway, ...client }
+    assert.match(key(unnamed) ?? '', /^synthetic-/)
+    assert.equal(key({ ...gateway, ...client }), key(unnamed))
+  }
+})
+
 test('synthetic conversation keys ignore title-only housekeeping requests', () => {
   assert.equal(extractConversationIdentity({ originator: 'hermes' }, {
     messages: [{ role: 'user', content: 'Generate a title for this conversation:' }],
