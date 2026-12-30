@@ -89,6 +89,7 @@ export { runVerify } from './verifier.js'
 export {
   makeTdxCap,
   defaultVerifyQuote,
+  replayTdxVerification,
   verifyTdxEvidence,
   isTcbAcceptable,
   NODE_TEE_CAP_ID,

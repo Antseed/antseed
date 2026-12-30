@@ -18,7 +18,7 @@ import {
   type VerifyConfidentialSpaceTokenFn,
 } from '../confidential-space.js'
 import { isTcbAcceptable } from '../tcb-policy.js'
-import { verifyWithPlatformCollateral, type TdxVerificationRecord } from '../tdx-collateral.js'
+import { replayVerification, verifyAgainIfSuperseded, verifyWithPlatformCollateral, type TdxVerificationRecord } from '../tdx-collateral.js'
 import { generateConfidentialSpaceToken } from '../collect/confidential-space.js'
 import { REVOKED_SELLER_IMAGES, type ApprovedSellerImage } from '../approved-seller-images.js'
 import {
@@ -91,7 +91,7 @@ export interface RawTdxVerification {
   verifiedWith?: TdxVerificationRecord
 }
 
-/** Injectable DCAP check — the default verifies for real; tests inject a stub. */
+/** Injectable DCAP check — the default verifies for real, by its own clock; tests inject a stub. `nowSecs` is when the round began. */
 export type VerifyQuoteFn = (
   quote: Uint8Array,
   collateral: unknown | undefined,
@@ -233,27 +233,15 @@ async function verifiedImageBuild(record: unknown): Promise<Pick<ParsedTdxQuote,
   return 'error' in out ? { imageBuildError: out.error } : { builtImages: out.images }
 }
 
-/**
- * Default DCAP verifier: it validates the quote's ECDSA signature + PCK cert chain to
- * Intel's production root CA + TCB, and reads the TD10 measurements. It uses the seller's
- * collateral when supplied; otherwise the platform's, cached or fetched from a public PCCS
- * (tdx-collateral.ts). It returns the collateral and time it used. @phala/dcap-qvl is
- * imported lazily so the seller/prover half never loads it.
- */
-export const defaultVerifyQuote: VerifyQuoteFn = async (quote, collateral, nowSecs) => {
-  type Dcap = typeof import('@phala/dcap-qvl')
+type Dcap = typeof import('@phala/dcap-qvl')
+
+/** Imported lazily so the seller/prover half never loads it. */
+async function loadDcap(): Promise<Dcap> {
   const mod = (await import('@phala/dcap-qvl')) as Dcap & { default?: Dcap }
-  const dcap = mod.default ?? mod
-  let verified: VerifiedReport
-  let verifiedWith: TdxVerificationRecord
-  if (collateral !== undefined) {
-    verified = dcap.verify(Buffer.from(quote), collateral as Parameters<Dcap['verify']>[1], nowSecs)
-    verifiedWith = { collateral, verifiedAt: nowSecs }
-  } else {
-    const result = await verifyWithPlatformCollateral(dcap, Buffer.from(quote))
-    verified = result.verified
-    verifiedWith = { collateral: result.collateral, verifiedAt: result.verifiedAt }
-  }
+  return mod.default ?? mod
+}
+
+function toRawVerification({ verified, ...verifiedWith }: { verified: VerifiedReport } & TdxVerificationRecord): RawTdxVerification {
   const td = verified.report.asTd10()
   return {
     status: verified.status,
@@ -268,6 +256,21 @@ export const defaultVerifyQuote: VerifyQuoteFn = async (quote, collateral, nowSe
       debug: td.tdAttributes.length > 0 ? (td.tdAttributes[0]! & 0x01) === 1 : null,
     },
   }
+}
+
+/**
+ * Default DCAP verifier: it validates the quote's ECDSA signature + PCK cert chain to
+ * Intel's production root CA + TCB, and reads the TD10 measurements. It checks the quote as of
+ * now, with the seller's collateral when supplied and otherwise the platform's, cached or fetched
+ * from a public PCCS; either way each part must be Intel's, current and the newest known
+ * (tdx-collateral.ts). It returns the collateral and time it used.
+ */
+export const defaultVerifyQuote: VerifyQuoteFn = async (quote, collateral) =>
+  toRawVerification(await verifyWithPlatformCollateral(await loadDcap(), Buffer.from(quote), collateral))
+
+/** Repeat an earlier check of a quote as of its own time, from its record alone. Throws when it doesn't verify. */
+export async function replayTdxVerification(quote: Uint8Array, record: TdxVerificationRecord): Promise<RawTdxVerification> {
+  return toRawVerification(replayVerification(await loadDcap(), Buffer.from(quote), record))
 }
 
 /**
@@ -321,6 +324,22 @@ export async function verifyTdxEvidence(
     }
   } catch (err) {
     return { quoteEvidence: evidence, status: '', td: null, ...(binding ? { binding } : {}), error: `quote verification failed: ${msg(err)}` }
+  }
+}
+
+/**
+ * The same evidence, verified again when newer collateral than it was verified with has become
+ * known since, for example with a later quote of the round. Like verifyTdxEvidence it never throws.
+ */
+export async function reverifyTdxEvidence(parsed: ParsedTdxQuote): Promise<ParsedTdxQuote> {
+  const { quoteEvidence, binding, verifiedWith } = parsed
+  if (!verifiedWith) return parsed
+  try {
+    const { quote } = decodeTeeTdxEvidence(quoteEvidence)
+    const again = verifyAgainIfSuperseded(await loadDcap(), Buffer.from(quote), verifiedWith)
+    return again ? { ...parsed, ...toRawVerification(again) } : parsed
+  } catch (err) {
+    return { quoteEvidence, status: '', td: null, ...(binding ? { binding } : {}), error: `quote verification failed: ${msg(err)}` }
   }
 }
 

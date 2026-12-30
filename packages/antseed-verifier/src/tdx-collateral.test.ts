@@ -1,7 +1,9 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
-import { encodeTeeTdxEvidence, NODE_TEE_CAP_ID, type VerifyQuoteFn } from './caps/tee-tdx.js'
+import { encodeTeeTdxEvidence, NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, type VerifyQuoteFn, type replayTdxVerification as ReplayTdxVerification } from './caps/tee-tdx.js'
 import { crl, der, generalizedTime, signJson, testPki, utcTime } from './intel-collateral.fixture.js'
-import { ATTEST_PATH, VERIFIER_ID, encodeAttestResponse } from './shared.js'
+import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
+import { appCompose, bootEvents, referenceCompose, testBuilds } from './dstack-build.fixture.js'
+import { ATTEST_PATH, VERIFIER_ID, bundleDigest, computeReportData, decodeAttestRequest, encodeAttestResponse, sellerBoundPreimage } from './shared.js'
 import type { runVerify as RunVerify } from './verifier.js'
 
 const HOUR = 3600
@@ -12,7 +14,7 @@ const PKI = testPki(START - 365 * DAY)
 /** The same names under a root that isn't Intel's. */
 const OTHER_PKI = testPki(START - 365 * DAY)
 
-interface FakeQuote { fmspc: string; machine: string; ca?: 'platform' | 'processor'; encryptedPpid?: boolean; forged?: boolean; level?: number; qeSvn?: number }
+interface FakeQuote { fmspc: string; machine: string; ca?: 'platform' | 'processor'; encryptedPpid?: boolean; forged?: boolean; level?: number; qeSvn?: number; reportData?: string }
 interface FakeCollateral {
   tcb_info: string
   tcb_info_signature: number[]
@@ -50,6 +52,10 @@ const service = vi.hoisted(() => ({
   /** An answer already prepared waits for this before it arrives. */
   hold: undefined as Promise<void> | undefined,
 }))
+
+// What a quote with report data measures: an approved seller build (testBuilds).
+const APP = appCompose(referenceCompose())
+const BOOT = bootEvents(APP)
 
 const now = () => Math.floor(Date.now() / 1000)
 const later = (secs: number) => vi.setSystemTime(Date.now() + secs * 1000)
@@ -116,7 +122,11 @@ vi.mock('@phala/dcap-qvl', () => {
     const status = tcb.levels[quote.level ?? 0]
     if (status === undefined) throw new Error('No matching TCB level found')
     if (status === 'Revoked') throw new Error('TCB status is invalid: Revoked')
-    return { status, report: { asTd10: () => null } }
+    const td = quote.reportData && {
+      mrTd: Buffer.alloc(48, 7), rtMr0: Buffer.alloc(48), rtMr1: Buffer.alloc(48), rtMr2: Buffer.alloc(48), rtMr3: BOOT.rtmr3,
+      reportData: Buffer.from(quote.reportData, 'hex'), tdAttributes: Buffer.alloc(8),
+    }
+    return { status, report: { asTd10: () => td || null } }
   }
   return {
     default: {
@@ -138,6 +148,7 @@ const quote = (fmspc = '00', machine = 'machine-a', extra: Partial<FakeQuote> = 
 
 let verifyQuote: VerifyQuoteFn
 let runVerify: typeof RunVerify
+let replay: typeof ReplayTdxVerification
 const check = (bytes = quote()) => verifyQuote(bytes, undefined, now())
 
 beforeEach(async () => {
@@ -145,7 +156,7 @@ beforeEach(async () => {
   Object.assign(service, { fetches: 0, down: false, levels: { 0: 'UpToDate' }, issued: START - DAY, revoked: [], crlIssued: START - DAY, rootRevoked: [], rootCrlIssued: START - DAY, fetchSecs: 0, hold: undefined, minQeSvn: 0, parts: {}, nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, rootCrl: 30 * DAY, pckCrl: 30 * DAY } })
   // A fresh module, and so an empty cache, per test.
   vi.resetModules()
-  ;({ defaultVerifyQuote: verifyQuote } = await import('./caps/tee-tdx.js'))
+  ;({ defaultVerifyQuote: verifyQuote, replayTdxVerification: replay } = await import('./caps/tee-tdx.js'))
   ;({ runVerify } = await import('./verifier.js'))
 })
 afterEach(() => { vi.useRealTimers() })
@@ -571,6 +582,177 @@ describe('TDX collateral cache', () => {
   })
 })
 
+/** The service's answer now, as a seller would get it, without the buyer asking. */
+const answerNow = async (bytes = quote()) => {
+  const { default: dcap } = await import('@phala/dcap-qvl')
+  const answer = await dcap.getCollateral('', Buffer.from(bytes)) as unknown as FakeCollateral
+  service.fetches -= 1
+  return answer
+}
+
+describe('TDX collateral from the seller', () => {
+  it('verifies a quote with it, without a fetch', async () => {
+    await expect(verifyQuote(quote(), await answerNow(), now())).resolves.toMatchObject({ status: 'UpToDate' })
+    const withoutChain = quote('00', 'machine-a', { encryptedPpid: true })
+    await expect(verifyQuote(withoutChain, await answerNow(withoutChain), now())).resolves.toMatchObject({ status: 'UpToDate' })
+    expect(service.fetches).toBe(0)
+  })
+
+  it.each<[string, string, Partial<Record<keyof FakeCollateral, unknown>>]>([
+    ['an expired PCK CRL', 'pckCrl', { pck_crl: crl(PKI.platformCa, START - DAY, utcTime(START)) }],
+    ['an unreadable PCK CRL', 'pckCrl', { pck_crl: [] }],
+    ['no PCK CRL', 'pckCrl', { pck_crl: undefined }],
+    ["a PCK CRL that isn't Intel's", 'pckCrl', { pck_crl: crl(OTHER_PKI.platformCa, START - DAY, utcTime(START + DAY)) }],
+    ['an expired root CRL', 'rootCrl', { root_ca_crl: crl(PKI.root, START - DAY, utcTime(START)) }],
+    ['a changed TCB info', 'tcbInfo', { tcb_info: '{}' }],
+  ])('rejects a quote that comes with %s', async (_case, part, changed) => {
+    const collateral = { ...await answerNow(), ...changed }
+    await expect(verifyQuote(quote(), collateral, now())).rejects.toThrow(`no current collateral signed by Intel: ${part}`)
+  })
+
+  it.each([[null], ['collateral'], [1], [[]]])('rejects a quote that comes with %j', async (collateral) => {
+    await expect(verifyQuote(quote(), collateral, now())).rejects.toThrow('no current collateral signed by Intel: tcbInfo, qeIdentity, pckCrl, rootCrl')
+  })
+
+  it.each<[string, Partial<typeof service>, string]>([
+    ['PCK CRL', { revoked: ['machine-c'], crlIssued: START }, 'Certificate is revoked'],
+    ['root CRL', { rootRevoked: ['machine-c'], rootCrlIssued: START }, 'Certificate is revoked'],
+    ['TCB info', { levels: { 1: 'UpToDate' }, issued: START }, 'No matching TCB level found'],
+  ])('judges the quote by a newer known %s instead', async (_part, newer, verdict) => {
+    const superseded = await answerNow(quote('00', 'machine-c'))
+    Object.assign(service, newer)
+    await check(quote('00', 'machine-a', { level: 'levels' in newer ? 1 : 0 }))
+    await expect(verifyQuote(quote('00', 'machine-c'), superseded, now())).rejects.toThrow(verdict)
+  })
+
+  it('remembers a newer part from it', async () => {
+    await check()
+    Object.assign(service, { revoked: ['machine-c'], crlIssued: START })
+    await verifyQuote(quote(), await answerNow(), now())
+    service.down = true
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    Object.assign(service, { down: false, revoked: [], crlIssued: START - DAY })
+    await expect(check(quote('00', 'machine-c'))).rejects.toThrow('Certificate is revoked')
+  })
+
+  it('does not take it for a fetch', async () => {
+    const older = await answerNow()
+    // On its own it is not enough to check other quotes of the platform.
+    await verifyQuote(quote(), older, now())
+    Object.assign(service, { revoked: ['machine-c'], crlIssued: START })
+    await expect(check(quote('00', 'machine-c'))).rejects.toThrow('Certificate is revoked')
+    expect(service.fetches).toBe(1)
+    // Nor does it extend the day of the parts that were fetched.
+    later(20 * HOUR)
+    await verifyQuote(quote(), await answerNow(), now())
+    later(4 * HOUR - 1)
+    await check()
+    expect(service.fetches).toBe(1)
+    later(1)
+    await check()
+    expect(service.fetches).toBe(2)
+  })
+})
+
+describe('replay of an earlier check', () => {
+  const recorded = async () => {
+    const { verifiedWith } = await check()
+    return JSON.parse(JSON.stringify(verifiedWith)) as { collateral: FakeCollateral; verifiedAt: number }
+  }
+
+  it('is not affected by what is known since', async () => {
+    const record = await recorded()
+    Object.assign(service, { revoked: ['machine-a'], crlIssued: START })
+    await expect(check(quote('00', 'machine-a', { forged: true }))).rejects.toThrow('Certificate is revoked')
+    await expect(replay(quote(), record)).resolves.toMatchObject({ status: 'UpToDate', verifiedWith: record })
+  })
+
+  it('does not change what is known', async () => {
+    const older = await recorded()
+    Object.assign(service, { revoked: ['machine-c'], crlIssued: START })
+    const newer = { collateral: await answerNow(), verifiedAt: START }
+    await expect(replay(quote(), newer)).resolves.toMatchObject({ status: 'UpToDate' })
+    await expect(replay(quote('00', 'machine-c'), older)).resolves.toMatchObject({ status: 'UpToDate' })
+    // Still the older CRL, from the cache.
+    await expect(check(quote('00', 'machine-c'))).resolves.toMatchObject({ status: 'UpToDate' })
+    expect(service.fetches).toBe(1)
+  })
+
+  it('needs collateral that was genuine and current at the time of the check', async () => {
+    const { collateral, verifiedAt } = await recorded()
+    await expect(replay(quote(), { collateral: { ...collateral, pck_crl: [] }, verifiedAt })).rejects.toThrow('no current collateral signed by Intel: pckCrl')
+    await expect(replay(quote(), { collateral, verifiedAt: verifiedAt + 31 * DAY })).rejects.toThrow('no current collateral signed by Intel')
+  })
+})
+
+describe('a round with two TDX quotes', () => {
+  const PRIVATE_KEY = '03'.repeat(32)
+  const PEER = evmAddressFromPrivateKey(PRIVATE_KEY)
+  const CHANNEL = 'c'.repeat(64)
+  beforeEach(() => { process.env['ANTSEED_VERIFIER_NODE_BUILDS'] = JSON.stringify(testBuilds('07'.repeat(48))) })
+  afterEach(() => { delete process.env['ANTSEED_VERIFIER_NODE_BUILDS'] })
+
+  /** The node's machine is of platform 00 and has a certificate of the platform CA. */
+  const round = async (provider = { fmspc: '01', ca: 'processor' as 'platform' | 'processor', level: 0 }) => {
+    const result = await runVerify({
+      peerId: PEER,
+      verifierId: VERIFIER_ID,
+      attestPath: ATTEST_PATH,
+      fetchFromSeller: async ({ body }) => {
+        const { nonce } = decodeAttestRequest(body ?? new Uint8Array())
+        const reportData = Buffer.from(computeReportData(nonce, PEER, CHANNEL)).toString('hex')
+        const bundle = {
+          [NODE_TEE_CAP_ID]: encodeTeeTdxEvidence(quote('00', 'machine-a', { reportData }), undefined, undefined, { eventLog: BOOT.eventLog, appCompose: APP }),
+          [PROVIDER_TEE_CAP_ID]: encodeTeeTdxEvidence(quote(provider.fmspc, 'machine-d', { ...provider, reportData })),
+        }
+        const signature = await signerFromPrivateKey(PRIVATE_KEY)(sellerBoundPreimage(nonce, bundleDigest(bundle), PEER))
+        return { statusCode: 200, headers: {}, channelBinding: CHANNEL, body: encodeAttestResponse({ ...bundle, 'seller-bound': signature }) }
+      },
+    })
+    const records = result.metadata?.['tdxCollateral'] as Record<string, { collateral: FakeCollateral; verifiedAt: number }>
+    return { ok: result.ok, node: result.claims.find(({ claim }) => claim.includes(NODE_TEE_CAP_ID)), records }
+  }
+
+  it('fails the node when the provider quote brings a CRL that revokes its authority', async () => {
+    // The node's platform is cached, so only the provider's quote asks the service.
+    await check()
+    Object.assign(service, { rootRevoked: ['platform'], rootCrlIssued: START })
+    const { ok, node, records } = await round()
+    expect(service.fetches).toBe(2)
+    expect(node).toMatchObject({ ok: false, detail: 'quote verification failed: Certificate is revoked' })
+    expect(ok).toBe(false)
+    expect(Object.keys(records)).toEqual([PROVIDER_TEE_CAP_ID])
+  })
+
+  it('fails the node when the provider quote brings a TCB info by which it is out of date', async () => {
+    await check()
+    Object.assign(service, { levels: { 0: 'OutOfDate', 1: 'UpToDate' }, issued: START })
+    const { ok, node, records } = await round({ fmspc: '00', ca: 'platform', level: 1 })
+    expect(service.fetches).toBe(2)
+    expect(node).toMatchObject({ ok: false, detail: 'TCB status not acceptable: OutOfDate' })
+    expect(ok).toBe(false)
+    expect(records[NODE_TEE_CAP_ID]!.collateral.tcb_info).toBe(records[PROVIDER_TEE_CAP_ID]!.collateral.tcb_info)
+  })
+
+  it('records the newer collateral when the node still passes', async () => {
+    await check()
+    Object.assign(service, { rootRevoked: ['another'], rootCrlIssued: START, fetchSecs: 2 })
+    const { ok, node, records } = await round()
+    expect(node).toMatchObject({ ok: true })
+    expect(ok).toBe(true)
+    expect(records[NODE_TEE_CAP_ID]!.verifiedAt).toBe(START + 2)
+    expect(records[NODE_TEE_CAP_ID]!.collateral.root_ca_crl).toEqual(records[PROVIDER_TEE_CAP_ID]!.collateral.root_ca_crl)
+  })
+
+  it('leaves the earlier check alone when nothing newer came', async () => {
+    await check()
+    service.fetchSecs = 2
+    const { ok, records } = await round()
+    expect(ok).toBe(true)
+    expect(records[NODE_TEE_CAP_ID]!.verifiedAt).toBe(START)
+  })
+})
+
 describe('TDX collateral in the verdict', () => {
   const verdict = (evidence: Record<string, Uint8Array>) => runVerify({
     peerId: 'f'.repeat(40),
@@ -595,8 +777,8 @@ describe('TDX collateral in the verdict', () => {
     const stored = JSON.parse(JSON.stringify(cached)) as typeof cached
     service.down = true
     later(31 * DAY)
-    await expect(verifyQuote(quote(), stored.collateral, now())).rejects.toThrow('TCBInfo expired')
-    await expect(verifyQuote(quote(), stored.collateral, stored.verifiedAt)).resolves.toMatchObject({ status: 'UpToDate', verifiedWith: stored })
+    await expect(verifyQuote(quote(), stored.collateral, now())).rejects.toThrow('no current collateral signed by Intel')
+    await expect(replay(quote(), stored)).resolves.toMatchObject({ status: 'UpToDate', verifiedWith: stored })
   })
 
   it('keeps the cached collateral intact when a caller changes the returned one', async () => {

@@ -7,6 +7,7 @@ import {
   NODE_TEE_CAP_ID,
   PROVIDER_TEE_CAP_ID,
   defaultVerifyQuote,
+  reverifyTdxEvidence,
   verifyTdxEvidence,
   type ParsedTdxQuote,
   type VerifyQuoteFn,
@@ -143,6 +144,8 @@ export async function runVerify(
     const ev = evidence[id]
     if (ev) parsedByCap.set(id, await verifyTdxEvidence(ev, verifyQuote, now, verifyConfidentialSpaceToken))
   }
+  // A later quote can bring newer collateral than an earlier one was verified with.
+  for (const [id, parsed] of parsedByCap) parsedByCap.set(id, await reverifyTdxEvidence(parsed))
 
   // Verify the required caps, any cap the seller returned evidence for, and derived caps.
   const wanted = new Set([...requiredCaps, ...Object.keys(evidence), ...DERIVED_CAPS])
@@ -169,8 +172,8 @@ export async function runVerify(
   const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  // What each TDX quote was verified with, by cap id: with the evidence, enough to replay the check
-  // as of then (TdxVerificationRecord). It says nothing about the quote's validity today.
+  // What each TDX quote was verified with, by cap id: with the evidence, enough for
+  // replayTdxVerification to repeat the check as of then. It says nothing about the quote's validity today.
   const tdxCollateral: Record<string, TdxVerificationRecord> = {}
   for (const [capId, parsed] of parsedByCap) {
     // A quote that did not verify has no record.
