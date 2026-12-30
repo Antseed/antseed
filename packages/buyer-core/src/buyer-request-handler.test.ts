@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, type BuyerRequestHandlerConfig, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
@@ -10,7 +10,7 @@ import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
-import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
+import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
 
 const VIDEO_MODEL = {
@@ -61,7 +61,7 @@ const ACCEPTED = response(200, { queue_id: 'new-job' });
 
 type ProxyAnswer = Parameters<ProxyMux['sendProxyRequest']>[1];
 
-function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null) {
+function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null, config: BuyerRequestHandlerConfig = {}) {
   const queue = [...responses];
   const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
     onResponse(queue.shift() ?? responses.at(-1)!, { streamingStart: false });
@@ -78,7 +78,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
   const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding };
-  const handler = new BuyerRequestHandler({}, {
+  const handler = new BuyerRequestHandler(config, {
     localPeerId: toPeerId('4'.repeat(40)),
     negotiator: negotiator as never,
     verificationStorage: null,
@@ -103,6 +103,33 @@ const chatRequest = (requestId = 'chat-request'): SerializedHttpRequest => ({
   path: '/v1/chat/completions',
   headers: { 'content-type': 'application/json' },
   body: Buffer.from(JSON.stringify({ model: 'k3', messages: [] })),
+});
+
+describe('BuyerRequestHandler reserve retries after a slow channel open', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('starts the retry budget at the first reserve 429, not before the 402 that opened the channel', async () => {
+    vi.useFakeTimers();
+    const reserveInFlight: SerializedHttpResponse = {
+      requestId: 'chat-request',
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'retry-after': '1' },
+      body: Buffer.from(JSON.stringify({ error: { code: CHANNEL_RESERVE_IN_FLIGHT_CODE, message: 'retry shortly' } })),
+    };
+    const answered = response(200, { choices: [] });
+    const { handler, handle402, sendProxyRequest } = makeHandler(
+      [response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' }), reserveInFlight, answered],
+      undefined,
+      null,
+      { requestTimeoutMs: 20_000 },
+    );
+    // Opening the channel takes longer than the whole request timeout.
+    handle402.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ action: 'retry' as const }), 30_000)));
+    const answer = handler.sendRequest(chatPeer(), chatRequest());
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect((await answer).statusCode).toBe(200);
+    expect(sendProxyRequest).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('BuyerRequestHandler TEE connection binding', () => {
@@ -236,8 +263,6 @@ describe('BuyerRequestHandler payment negotiation', () => {
 
     expect((await handler.sendRequest(makePeer(), makeRequest())).statusCode).toBe(200);
     expect(handle402).toHaveBeenCalledTimes(2);
-    // Counts the in-flight requests to the seller, including this one.
-    expect(handle402).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.anything(), expect.anything(), 3);
     expect(sendProxyRequest).toHaveBeenCalledTimes(3);
   });
 
@@ -948,6 +973,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     verificationStorage?: { insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => void } | null;
     waitForResponseAuth?: () => Promise<StoredResponseAuth>;
     workerE2E?: WorkerE2EClient | null;
+    negotiator?: unknown;
   }) {
     let onResponse: ProxyAnswer | null = null;
     let onChunk: ((chunk: SerializedHttpResponseChunk) => void | Promise<void>) | null = null;
@@ -969,7 +995,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       { maxStreamBufferBytes: options.maxStreamBufferBytes, maxStreamDurationMs: 60_000 },
       {
         localPeerId: toPeerId('4'.repeat(40)),
-        negotiator: null,
+        negotiator: (options.negotiator ?? null) as never,
         verificationStorage: options.verificationStorage ?? null,
         verificationSampler: null,
         getConnection: async () => connection as never,
@@ -1165,6 +1191,32 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     expect(seenChunks).toEqual([chunkBody]);
     expect(res.body).toEqual(chunkBody);
     expect(cancelProxyRequest).not.toHaveBeenCalled();
+  });
+
+  it('meters a paid live stream from its opening bytes and chunks, and still returns only the chunks', async () => {
+    const { negotiator } = makeHandler([]);
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({ negotiator });
+    const encoder = new TextEncoder();
+    // Anthropic reports input and cache usage in message_start, output usage in a later message_delta.
+    const startBody = encoder.encode(
+      'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":4000,"output_tokens":1}}}\n\n',
+    );
+    const chunkBody = encoder.encode(
+      'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+    );
+    const wholeStream = Buffer.concat([startBody, chunkBody]).toString('utf8');
+    const req = chatRequest('live-paid-metering');
+    // The caller may reuse or transfer the opening bytes it got: metering must not read its copy.
+    const pending = handler.sendRequest(chatPeer(), req, { onResponseStart: (start) => { start.body.fill(0); }, onResponseChunk: () => {} });
+    await waitUntilRegistered();
+    emitStart(req.requestId, 200, { 'content-type': 'text/event-stream' }, startBody);
+    await emitChunk({ requestId: req.requestId, data: chunkBody, done: true });
+
+    const res = await pending;
+    expect(res.body).toEqual(chunkBody);
+    expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
+    const metered = negotiator.estimateCostFromResponse.mock.calls[0]![1] as SerializedHttpResponse;
+    expect(Buffer.from(metered.body).toString('utf8')).toBe(wholeStream);
   });
 
   const makeSealedWorkerPeer = (): BuyerPeerView => {
@@ -1768,5 +1820,62 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
       expect(faultCodeOf(failure), `limit ${maxStreamBufferBytes}`).toBe('buyer-stream-limit');
       expect(receipts).toHaveLength(0);
     }
+  });
+});
+
+describe('requestSentPricing', () => {
+  const peerId = toPeerId('ab'.repeat(20));
+  const one = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const five = { inputUsdPerMillion: 5, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.5 };
+  const chat = (provider?: string): SerializedHttpRequest => ({
+    requestId: 'r', method: 'POST', path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [] })),
+  });
+
+  it('takes the price the buyer holds for the peer without the providers it serves', () => {
+    expect(requestSentPricing({ peerId, providerPricing: { openai: { defaults: one } } }, chat())).toEqual(one);
+    expect(requestSentPricing({ peerId, providers: [], providerPricing: { openai: { defaults: one } } }, chat('openai'))).toEqual(one);
+  });
+
+  it('takes the named provider\'s price in any letter case', () => {
+    const peer: BuyerPeerView = { peerId, providers: ['other', 'openai'], providerPricing: { other: { defaults: five }, OpenAI: { defaults: one } } };
+    expect(requestSentPricing(peer, chat('openai'))).toEqual(one);
+  });
+
+  it('takes the highest price of each kind when several providers apply and none is named', () => {
+    expect(requestSentPricing({ peerId, providerPricing: { a: { defaults: one }, b: { defaults: five } } }, chat()))
+      .toEqual({ inputUsdPerMillion: 5, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 });
+  });
+
+  it('takes a price announced for the service before any provider\'s defaults', () => {
+    const pricing = { other: { defaults: one }, venice: { defaults: one, services: { 'test-model': five } } };
+    // The named provider does not offer the model, or the view names no providers: venice serves it.
+    expect(requestSentPricing({ peerId, providers: ['other', 'venice'], providerPricing: pricing }, chat('other'))).toEqual(five);
+    expect(requestSentPricing({ peerId, providerPricing: pricing }, chat('other'))).toEqual(five);
+    expect(requestSentPricing({ peerId, providerPricing: pricing, defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 2 }, chat())).toEqual(five);
+  });
+
+  it('takes the price of each provider that offers the service, by its defaults when it has no price for it', () => {
+    const offers = (...providers: string[]) => Object.fromEntries(providers.map((provider) => [provider, { services: { 'test-model': ['openai-chat-completions'] } }]));
+    // The named provider does not offer the model; venice serves it, priced by its defaults.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: five } },
+      providerServiceApiProtocols: offers('venice'),
+    }, chat('other'))).toEqual(five);
+    // The named provider offers the model by its defaults: the request is routed to it at that price.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: one, services: { 'test-model': five } } },
+      providerServiceApiProtocols: offers('other'),
+    }, chat('other'))).toEqual(one);
+    // A view that says no provider offers the model: the named provider's defaults.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: five } },
+    }, chat('other'))).toEqual(one);
+  });
+
+  it('holds no price for a peer that announces none', () => {
+    expect(requestSentPricing({ peerId }, chat())).toBeNull();
+    expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();
   });
 });

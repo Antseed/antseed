@@ -528,4 +528,29 @@ export const MIGRATIONS: readonly string[] = [
   WHERE joined_at IS NULL
     AND EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'member.enable' AND a.target_kind = 'member' AND a.target_id = members.id);
   `,
+  // x402 top-ups handed to the network's relayers, by payer and nonce: written before anyone else sees the
+  // payment, so the key it tops up, and where on the chain to look for it, survive a lost answer or a restart.
+  // Settled from the chain alone; `paid` rows are booked to the ledger once.
+  `
+  CREATE TABLE topup_payments (
+    network TEXT NOT NULL,
+    payer TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    buyer_identity TEXT NOT NULL,
+    pay_to TEXT NOT NULL,
+    amount_usdc INTEGER NOT NULL,
+    valid_before INTEGER NOT NULL,
+    from_block INTEGER NOT NULL,
+    signature_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'not_paid')),
+    transaction_hash TEXT,
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    checked_at INTEGER,
+    settled_at INTEGER,
+    PRIMARY KEY (network, payer, nonce)
+  );
+  CREATE INDEX topup_payments_pending ON topup_payments(checked_at, created_at) WHERE status = 'pending';
+  `,
 ]

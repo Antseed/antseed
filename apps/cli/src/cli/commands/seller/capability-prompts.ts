@@ -29,13 +29,13 @@ function askUntilValid<T>(
   return askUntil<T | undefined>(rl, query, (raw) => raw ? parse(raw) : { value: undefined });
 }
 
-function parseTokenCount(field: 'contextWindow' | 'maxOutputTokens'): (raw: string) => { value: number } | { problem: string } {
+function parseTokenCount(field: 'contextWindow' | 'maxPromptTokens' | 'maxOutputTokens'): (raw: string) => { value: number } | { problem: string } {
   return (raw) => {
     const value = Number(raw);
     if (!Number.isSafeInteger(value) || value <= 0) {
       return { problem: 'Enter a positive integer, or press enter to skip.' };
     }
-    const candidate: ServiceCapabilities = field === 'contextWindow' ? { contextWindow: value } : { maxOutputTokens: value };
+    const candidate: ServiceCapabilities = { [field]: value };
     const errors = validateServiceCapabilityFields(candidate);
     if (errors.length > 0) return { problem: errors.join('; ') };
     return { value };
@@ -70,6 +70,13 @@ function parseSupportedParameters(raw: string): { value: string[] } | { problem:
   const errors = validateServiceCapabilityFields({ supportedParameters: parameters });
   if (errors.length > 0) return { problem: errors.join('; ') };
   return { value: parameters };
+}
+
+function parseQuantization(raw: string): { value: string } | { problem: string } {
+  const quantization = raw.trim().toLowerCase();
+  const errors = validateServiceCapabilityFields({ quantization });
+  if (errors.length > 0) return { problem: errors.join('; ') };
+  return { value: quantization };
 }
 
 /** Which question set the guided flow asks; derived from the service's protocol. */
@@ -122,8 +129,12 @@ export async function promptServiceCapabilities(rl: Prompt, kind: ServiceKind = 
   } else {
     const contextWindow = await askUntilValid(rl, '  Context window (tokens): ', parseTokenCount('contextWindow'));
     if (contextWindow !== undefined) caps.contextWindow = contextWindow;
+    const maxPromptTokens = await askUntilValid(rl, '  Max prompt tokens accepted (optional, e.g. a free/limited tier; usually skip): ', parseTokenCount('maxPromptTokens'));
+    if (maxPromptTokens !== undefined) caps.maxPromptTokens = maxPromptTokens;
     const maxOutputTokens = await askUntilValid(rl, '  Max output tokens: ', parseTokenCount('maxOutputTokens'));
     if (maxOutputTokens !== undefined) caps.maxOutputTokens = maxOutputTokens;
+    const quantization = await askUntilValid(rl, '  Quantization (optional, e.g. bf16, fp8, int4, q4_k_m; usually skip): ', parseQuantization);
+    if (quantization !== undefined) caps.quantization = quantization;
     const inputs = await askUntilValid(rl, `  Input modalities (comma-separated: ${MODALITY_HINT}): `, parseModalities('inputs'));
     if (inputs !== undefined) caps.inputs = inputs;
     const outputs = await askUntilValid(

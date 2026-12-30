@@ -24,9 +24,9 @@ import {
   ZERO_METADATA_HASH,
 } from '../src/payments/evm/signatures.js';
 import type { SpendingAuthMessage, ReserveAuthMessage, SpendingAuthMetadata } from '../src/payments/evm/signatures.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
-const CHAIN_ID = 31337;
-const CONTRACT_ADDR = '0x' + 'dd'.repeat(20);
+const { evmChainId: CHAIN_ID, channelsContractAddress: CONTRACT_ADDR } = CHAIN_CONFIGS['base-local'];
 const CHANNEL_ID = '0x' + 'ab'.repeat(32);
 
 function createTestIdentity(): Identity {
@@ -54,11 +54,11 @@ function createMockPaymentMux(): PaymentMux & { sentNeedAuths: unknown[] } {
   return mux as unknown as PaymentMux & { sentNeedAuths: unknown[] };
 }
 
-function metadataFor(inputTokens: bigint): SpendingAuthMetadata {
+function metadataFor(requests: bigint): SpendingAuthMetadata {
   return {
-    cumulativeInputTokens: inputTokens,
+    cumulativeInputTokens: 0n,
     cumulativeOutputTokens: 0n,
-    cumulativeRequestCount: 0n,
+    cumulativeRequestCount: requests,
   };
 }
 

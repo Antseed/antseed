@@ -1,9 +1,10 @@
 import { formatEther, verifyTypedData } from 'ethers';
 import type { Identity } from '../p2p/identity.js';
 import type { PeerId } from '../types/peer.js';
-import type { SweepRequestPayload, SweepReceiptPayload } from '../types/protocol.js';
+import type { SweepRequestPayload, SweepReceiptPayload, TransferRequestPayload } from '../types/protocol.js';
 import type { SweepMux } from '../p2p/sweep-mux.js';
 import { DepositRelayClient } from './evm/deposit-relay-client.js';
+import { UsdcAuthorizationClient, type TransferAuthorizationParams } from './evm/usdc-authorization-client.js';
 import { RECEIVE_WITH_AUTHORIZATION_TYPES, makeUsdcDomain } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
@@ -21,7 +22,8 @@ export interface DepositRelayerConfig {
    *  May be negative to relay at a loss (e.g. local testing where anvil's gas
    *  price dwarfs the fee). Default: 0. */
   minProfitBaseUnits?: bigint;
-  /** Max concurrent sweep submissions. Default: 2. */
+  /** Max concurrent submissions of each kind (sweeps, and transfers apart), so transfers waiting
+   *  to mine never take the slots sweeps need. Default: 2. */
   maxInFlight?: number;
   /** Max sweep requests accepted per peer per minute. Default: 6. */
   maxPerPeerPerMinute?: number;
@@ -38,7 +40,7 @@ export interface DepositRelayerConfig {
  */
 export interface SweepRelayFailure {
   buyerPeerId: PeerId;
-  /** The buyer wallet the sweep deposits for. */
+  /** The buyer wallet the sweep deposits for, or a relayed transfer pays. */
   buyer: string;
   reason: 'insufficient-gas' | 'submission-failed';
   /** What went wrong, for the operator's log. */
@@ -54,6 +56,11 @@ const SEEN_NONCES_MAX = 1024;
 const RATE_WINDOW_MS = 60_000;
 /** Don't bother submitting when the authorization expires too soon to land. */
 const MIN_REMAINING_VALIDITY_SECS = 30;
+/**
+ * Longest a relayed transfer holds a relay slot waiting to mine. Its authorization expires within
+ * minutes anyway, after which it can no longer land.
+ */
+const TRANSFER_RECEIPT_WAIT_MS = 120_000;
 
 /**
  * Seller-side permissionless relayer for buyer deposit sweeps.
@@ -63,14 +70,19 @@ const MIN_REMAINING_VALIDITY_SECS = 30;
  * profit, then submit sweepDeposit with the seller's funded wallet and report
  * progress via SweepReceipt. Losing a submission race to another relayer
  * (EIP-3009 nonce already used) is normal — logged and dropped.
+ *
+ * On TransferRequest (an x402 top-up of a buyer's wallet): simulate the
+ * payer's signed USDC transfer, check its gas fits within one relay FEE (the
+ * sweep that follows pays it), then submit it and report the same way.
  */
 export class DepositRelayer {
   private readonly _identity: Identity;
   private readonly _config: DepositRelayerConfig;
   private readonly _client: DepositRelayClient;
+  private readonly _usdc: UsdcAuthorizationClient;
   private readonly _seenNonces = new Set<string>();
   private readonly _requestTimes = new Map<PeerId, number[]>();
-  private _inFlight = 0;
+  private readonly _inFlight = { sweep: 0, transfer: 0 };
 
   constructor(identity: Identity, config: DepositRelayerConfig) {
     this._identity = identity;
@@ -82,9 +94,17 @@ export class DepositRelayer {
       evmChainId: config.evmChainId,
       ...(config.ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress: config.ethUsdPriceFeedAddress } : {}),
     });
+    this._usdc = new UsdcAuthorizationClient({
+      rpcUrl: config.rpcUrl,
+      ...(config.fallbackRpcUrls ? { fallbackRpcUrls: config.fallbackRpcUrls } : {}),
+      usdcAddress: config.usdcAddress,
+      evmChainId: config.evmChainId,
+      receiptWaitLimitMs: TRANSFER_RECEIPT_WAIT_MS,
+    });
   }
 
   get client(): DepositRelayClient { return this._client; }
+  get usdcClient(): UsdcAuthorizationClient { return this._usdc; }
 
   async handleSweepRequest(
     peerId: PeerId,
@@ -99,27 +119,8 @@ export class DepositRelayer {
     }
 
     const nonceKey = payload.nonce.toLowerCase();
-    if (this._seenNonces.has(nonceKey)) {
-      debugLog(`[Relayer] Dropping sweep from ${peerId.slice(0, 12)}...: nonce already seen`);
-      return 'dropped';
-    }
-
-    if (!this._admitPeerRequest(peerId)) {
-      debugWarn(`[Relayer] Rate limit exceeded for ${peerId.slice(0, 12)}...`);
-      return 'dropped';
-    }
-
-    const maxInFlight = this._config.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
-    if (this._inFlight >= maxInFlight) {
-      debugLog(`[Relayer] Dropping sweep from ${peerId.slice(0, 12)}...: ${this._inFlight} sweeps already in flight`);
-      return 'dropped';
-    }
-
-    const nowSecs = Math.floor(Date.now() / 1000);
-    if (nowSecs <= payload.validAfter || nowSecs >= payload.validBefore - MIN_REMAINING_VALIDITY_SECS) {
-      this._sendReceipt(mux, payload, 'rejected', undefined, 'authorization window invalid or expiring');
-      return 'rejected';
-    }
+    const refused = this._admit(peerId, nonceKey, 'sweep', payload, mux);
+    if (refused) return refused;
 
     let amount: bigint;
     try {
@@ -145,7 +146,7 @@ export class DepositRelayer {
       sig3009: payload.sig3009,
     };
 
-    this._inFlight++;
+    this._inFlight.sweep++;
     try {
       // Simulation failure (used nonce, bad sig, amount <= FEE, min-deposit,
       // credit limit) → reject.
@@ -174,7 +175,7 @@ export class DepositRelayer {
       if (estimate.balanceWei < estimate.upfrontGasCostWei) {
         this._seenNonces.delete(nonceKey);
         this._sendReceipt(mux, payload, 'rejected', undefined, 'insufficient gas balance');
-        this._reportFailure(peerId, payload, 'insufficient-gas',
+        this._reportFailure(peerId, payload.from, 'insufficient-gas',
           `the relayer wallet holds ${formatEther(estimate.balanceWei)} ETH and sending the sweep needs ${formatEther(estimate.upfrontGasCostWei)} ETH`);
         return 'rejected';
       }
@@ -190,16 +191,121 @@ export class DepositRelayer {
       const detail = formatRpcErrorForLog(err);
       debugLog(`[Relayer] Sweep submission failed for nonce ${payload.nonce.slice(0, 10)}...: ${detail}`);
       this._sendReceipt(mux, payload, 'rejected', undefined, 'submission failed');
-      this._reportFailure(peerId, payload, 'submission-failed', detail);
+      this._reportFailure(peerId, payload.from, 'submission-failed', detail);
       return 'rejected';
     } finally {
-      this._inFlight--;
+      this._inFlight.sweep--;
     }
   }
 
-  private _reportFailure(peerId: PeerId, payload: SweepRequestPayload, reason: SweepRelayFailure['reason'], detail: string): void {
+  /**
+   * Relay a payer's signed USDC transfer into a buyer's wallet. Never sends to a token or chain a
+   * peer names: only this relayer's own USDC. USDC itself checks the signature (ECDSA or ERC-1271),
+   * so the transfer is simulated instead of verified here.
+   */
+  async handleTransferRequest(
+    peerId: PeerId,
+    payload: TransferRequestPayload,
+    mux: SweepMux,
+  ): Promise<SweepHandleResult> {
+    if (payload.evmChainId !== this._config.evmChainId ||
+        payload.token.toLowerCase() !== this._config.usdcAddress.toLowerCase()) {
+      debugLog(`[Relayer] Dropping transfer from ${peerId.slice(0, 12)}...: chain/token mismatch`);
+      return 'dropped';
+    }
+    // Keyed by payer as well: EIP-3009 nonces are per authorizer.
+    const nonceKey = `transfer:${payload.from.toLowerCase()}:${payload.nonce.toLowerCase()}`;
+    const refused = this._admit(peerId, nonceKey, 'transfer', payload, mux);
+    if (refused) return refused;
+    const params: TransferAuthorizationParams = {
+      from: payload.from,
+      to: payload.to,
+      value: BigInt(payload.value),
+      validAfter: BigInt(payload.validAfter),
+      validBefore: BigInt(payload.validBefore),
+      nonce: payload.nonce,
+      signature: payload.signature,
+    };
+    this._rememberNonce(nonceKey);
+    const reject = (reason: string): SweepHandleResult => {
+      this._seenNonces.delete(nonceKey);
+      this._sendReceipt(mux, payload, 'rejected', undefined, reason);
+      return 'rejected';
+    };
+
+    this._inFlight.transfer++;
     try {
-      this._config.onFailure?.({ buyerPeerId: peerId, buyer: payload.from, reason, detail });
+      const minProfit = this._config.minProfitBaseUnits ?? DEFAULT_MIN_PROFIT;
+      let estimate;
+      try {
+        // Fails when USDC would refuse it: a bad signature, a used nonce, too little USDC.
+        const gas = await this._usdc.estimateTransfer(this._identity.wallet, params);
+        estimate = await this._client.estimateGasAgainstFee(this._identity.wallet, gas, { minProfitUsdc: minProfit });
+      } catch (err) {
+        debugLog(`[Relayer] Transfer simulation failed for nonce ${payload.nonce.slice(0, 10)}...: ${formatRpcErrorForLog(err)}`);
+        return reject('simulation failed');
+      }
+      if (estimate.profitUsdc < minProfit) {
+        debugLog(`[Relayer] Transfer gas above one relay fee for nonce ${payload.nonce.slice(0, 10)}...: fee=${estimate.fee} gasEst=${estimate.estGasCostUsdc} min=${minProfit}`);
+        return reject('unprofitable for relayer');
+      }
+      if (estimate.balanceWei < estimate.upfrontGasCostWei) {
+        this._reportFailure(peerId, payload.to, 'insufficient-gas',
+          `the relayer wallet holds ${formatEther(estimate.balanceWei)} ETH and sending the transfer needs ${formatEther(estimate.upfrontGasCostWei)} ETH`);
+        return reject('insufficient gas balance');
+      }
+
+      this._sendReceipt(mux, payload, 'submitted');
+      const txHash = await this._usdc.transfer(this._identity.wallet, params, { maxFeePerGasWei: estimate.maxFeePerGasWei });
+      debugLog(`[Relayer] Transfer confirmed into ${payload.to.slice(0, 10)}...: tx=${txHash}`);
+      this._sendReceipt(mux, payload, 'confirmed', txHash);
+      return 'submitted';
+    } catch (err) {
+      const detail = formatRpcErrorForLog(err);
+      debugLog(`[Relayer] Transfer submission failed for nonce ${payload.nonce.slice(0, 10)}...: ${detail}`);
+      this._sendReceipt(mux, payload, 'rejected', undefined, 'submission failed');
+      this._reportFailure(peerId, payload.to, 'submission-failed', detail);
+      return 'rejected';
+    } finally {
+      this._inFlight.transfer--;
+    }
+  }
+
+  /**
+   * The checks every relay request passes first, sweeps and transfers alike: a nonce not seen
+   * before, the peer's rate limit, room in flight for its kind, and a validity window open with time to spare.
+   * Null when admitted.
+   */
+  private _admit(
+    peerId: PeerId,
+    nonceKey: string,
+    kind: 'sweep' | 'transfer',
+    payload: { nonce: string; validAfter: number; validBefore: number },
+    mux: SweepMux,
+  ): SweepHandleResult | null {
+    if (this._seenNonces.has(nonceKey)) {
+      debugLog(`[Relayer] Dropping ${kind} from ${peerId.slice(0, 12)}...: nonce already seen`);
+      return 'dropped';
+    }
+    if (!this._admitPeerRequest(peerId)) {
+      debugWarn(`[Relayer] Rate limit exceeded for ${peerId.slice(0, 12)}...`);
+      return 'dropped';
+    }
+    if (this._inFlight[kind] >= (this._config.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)) {
+      debugLog(`[Relayer] Dropping ${kind} from ${peerId.slice(0, 12)}...: ${this._inFlight[kind]} ${kind}s already in flight`);
+      return 'dropped';
+    }
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (nowSecs <= payload.validAfter || nowSecs >= payload.validBefore - MIN_REMAINING_VALIDITY_SECS) {
+      this._sendReceipt(mux, payload, 'rejected', undefined, 'authorization window invalid or expiring');
+      return 'rejected';
+    }
+    return null;
+  }
+
+  private _reportFailure(peerId: PeerId, buyer: string, reason: SweepRelayFailure['reason'], detail: string): void {
+    try {
+      this._config.onFailure?.({ buyerPeerId: peerId, buyer, reason, detail });
     } catch (err) {
       debugLog(`[Relayer] Failure listener threw: ${err instanceof Error ? err.message : err}`);
     }
@@ -251,7 +357,7 @@ export class DepositRelayer {
 
   private _sendReceipt(
     mux: SweepMux,
-    payload: SweepRequestPayload,
+    payload: { nonce: string },
     status: SweepReceiptPayload['status'],
     txHash?: string,
     reason?: string,

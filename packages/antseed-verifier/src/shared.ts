@@ -158,20 +158,23 @@ export function encodeAttestRequest(nonce: Uint8Array, caps: string[], bindChann
 }
 
 /**
- * Upper bound on an attestation request or response body before JSON.parse. Both halves
+ * Upper bounds on an attestation request and response body before JSON.parse. Both halves
  * parse counterparty-controlled bytes (the prover reads buyer requests; the buyer reads
  * seller responses), so a hostile peer must not be able to force an unbounded parse.
+ * A response carries the evidence of every cap in base64: Confidential Space evidence alone
+ * can take over 500 KiB of it.
  */
-export const MAX_ATTEST_BODY_BYTES = 512 * 1024
+const MAX_ATTEST_REQUEST_BYTES = 512 * 1024
+const MAX_ATTEST_RESPONSE_BYTES = 2 * 1024 * 1024
 
-function assertBodySize(body: Uint8Array, what: string): void {
-  if (body.length > MAX_ATTEST_BODY_BYTES) {
-    throw new Error(`${what} exceeds ${MAX_ATTEST_BODY_BYTES} bytes (${body.length})`)
+function assertBodySize(body: Uint8Array, limit: number, what: string): void {
+  if (body.length > limit) {
+    throw new Error(`${what} exceeds ${limit} bytes (${body.length})`)
   }
 }
 
 export function decodeAttestRequest(body: Uint8Array): { nonce: Uint8Array; caps: string[]; bindChannel: boolean } {
-  assertBodySize(body, 'attestation request')
+  assertBodySize(body, MAX_ATTEST_REQUEST_BYTES, 'attestation request')
   const parsed = JSON.parse(new TextDecoder().decode(body)) as Partial<AttestRequestBody>
   if (typeof parsed.nonce !== 'string' || parsed.nonce.length === 0) {
     throw new Error('attestation request missing "nonce"')
@@ -196,7 +199,7 @@ export function encodeAttestResponse(evidence: Record<string, Uint8Array>): Uint
 }
 
 export function decodeAttestResponse(body: Uint8Array): Record<string, Uint8Array> {
-  assertBodySize(body, 'attestation response')
+  assertBodySize(body, MAX_ATTEST_RESPONSE_BYTES, 'attestation response')
   const parsed = JSON.parse(new TextDecoder().decode(body)) as Partial<AttestResponseBody>
   if (parsed.evidence === null || typeof parsed.evidence !== 'object') {
     throw new Error('attestation response missing "evidence" object')

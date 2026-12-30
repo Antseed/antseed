@@ -7,7 +7,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import type { AbstractSigner } from 'ethers';
-import { loadOrCreateIdentity, resolveChainConfig } from '@antseed/node';
+import { loadOrCreateIdentity, nonLocalRequestReason, resolveChainConfig } from '@antseed/node';
 import { AntsContext, type AntsChainConfig } from './service/context.js';
 import { JobRunner, describeError } from './jobs.js';
 import type { JobView } from './api-types.js';
@@ -142,10 +142,18 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
   let origin = `http://${host}:${options.port}`;
   await app.register(fastifyCors, { origin: (requestOrigin, callback) => callback(null, requestOrigin === origin) });
 
+  // Only this machine may reach the dashboard: a foreign Host (DNS rebinding) or
+  // a request from another site is refused before anything else runs.
+  app.addHook('onRequest', async (request, reply) => {
+    if (nonLocalRequestReason(request.headers)) return reply.status(403).send({ ok: false, error: 'Forbidden' });
+  });
+
   // Every API call carries the per-session token the CLI put in the URL fragment;
   // a page on another origin cannot read it, and a stray tab cannot sign.
+  // Decided on the route the router matched as well as the raw URL: the router
+  // percent-decodes the path, so `/%61pi/...` still reaches an `/api/` route.
   app.addHook('onRequest', async (request, reply) => {
-    if (!request.url.startsWith('/api/')) return;
+    if (!request.url.startsWith('/api/') && !request.routeOptions.url?.startsWith('/api/')) return;
     const header = request.headers.authorization;
     if (header !== `Bearer ${token}`) return reply.status(401).send({ ok: false, error: 'Unauthorized' });
   });

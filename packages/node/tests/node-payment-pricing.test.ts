@@ -1,12 +1,17 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
+import { BuyerRequestHandler, type BuyerRequestHandlerConfig } from '../src/buyer-request-handler.js';
+import { ProxyMux } from '../src/proxy/proxy-mux.js';
+import { ConnectionState } from '../src/types/connection.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
+import type { PeerInfo } from '../src/types/peer.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
-import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { decodeHttpRequest, decodeHttpResponse, encodeHttpRequest, encodeHttpResponseChunk } from '../src/proxy/request-codec.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
@@ -48,16 +53,14 @@ describe('completed-request seller payments', () => {
         headers: { 'content-type': 'application/json', ...routingHeaders },
         body: new TextEncoder().encode(JSON.stringify(body)), ...patch,
       }) });
-      // A streamed answer's chunks are their own frames; its start is the response.
-      return frames.map(frame => decodeFrame(frame).message!).filter(message => message.type === MessageType.HttpResponse)
-        .map(message => decodeHttpResponse(message.payload)).reverse().find(response => response.requestId === requestId)!;
+      return responseFor(frames, requestId);
     };
     return { provider, spm, paymentMux, send };
   }
   it('charges exactly the fee for a well-formed ranking, with zero tokens', async () => {
     const harness = setup();
     expect((await harness.send()).statusCode).toBe(200);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '1000', inputTokens: '0', outputTokens: '0', billingUsage: { version: 1, units: { completed_requests: '1' } } }));
   });
   it('sends the reserve ceiling, not the stored accepted amount, as the NeedAuth deposit', async () => {
@@ -116,13 +119,13 @@ describe('completed-request seller payments', () => {
     expect((await harness.send('first')).statusCode).toBe(200);
     expect((await harness.send('second')).statusCode).toBe(402);
     expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, undefined);
   });
   it('does not charge a malformed ranking, so the buyer and seller stay in agreement', async () => {
     const harness = setup();
     vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({ requestId: request.requestId, statusCode: 200, headers: {}, body: new TextEncoder().encode('{}') }));
     expect((await harness.send('opaque')).statusCode).toBe(200);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '0', billingUsage: { version: 1, units: { completed_requests: '0' } } }));
   });
   it('uses ordinary concurrent dispatch for paid routing requests', async () => {
@@ -149,7 +152,7 @@ describe('completed-request seller payments', () => {
     const harness = setup();
     vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({ requestId: request.requestId, statusCode: 400, headers: {}, body: new TextEncoder().encode('{}') }));
     expect((await harness.send()).statusCode).toBe(400);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '0', billingUsage: { version: 1, units: { completed_requests: '0' } } }));
   });
   it('preserves concurrent inference after a completed-request purchase', async () => {
@@ -207,7 +210,7 @@ describe('completed-request seller payments', () => {
       body: new TextEncoder().encode(JSON.stringify({ model: 'image', prompt: 'A tree', n: 2 })),
     });
     expect(response.statusCode).toBe(200);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 80_000n);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 80_000n, expect.anything());
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({
       lastRequestCost: '80000', billingUsage: { version: 1, units: { output_images: '2' } },
     }));
@@ -246,7 +249,7 @@ describe('completed-request seller payments', () => {
     async function expectBilled(harness: ReturnType<typeof unitHarness>, request: Partial<SerializedHttpRequest>, images: number) {
       const response = await harness.send('streamed', request);
       expect(response.statusCode).toBe(200);
-      expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', BigInt(images * 40_000));
+      expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', BigInt(images * 40_000), expect.anything());
       expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ billingUsage: { version: 1, units: { output_images: String(images) } } }));
     }
 
@@ -302,7 +305,7 @@ describe('completed-request seller payments', () => {
       expect(response.statusCode).toBe(200);
       expect(harness.provider.handleRequest).not.toHaveBeenCalled();
       // 11 characters at $0.000015: 165 micro-USDC.
-      expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 165n);
+      expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 165n, undefined);
       expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ billingUsage: { version: 1, units: { input_characters: '11' } } }));
     });
 
@@ -453,6 +456,28 @@ function makeConn(sentFrames: Uint8Array[]): any {
   };
 }
 
+/** Every response sent for `requestId`, oldest first. A streamed answer's chunks are their own frames; its start is the response. */
+function responsesFor(frames: Uint8Array[], requestId: string) {
+  return frames.flatMap((frame) => {
+    const message = decodeFrame(frame).message;
+    return message?.type === MessageType.HttpResponse ? [decodeHttpResponse(message.payload)] : [];
+  }).filter(response => response.requestId === requestId);
+}
+
+/** The latest response sent for `requestId`, if any. */
+function responseFor(frames: Uint8Array[], requestId: string) {
+  return responsesFor(frames, requestId).at(-1);
+}
+
+const formBoundary = 'form-boundary';
+type Part = [headers: string, content: string];
+const text = (name: string, value: string): Part => [`Content-Disposition: form-data; name="${name}"`, value];
+/** A multipart form request's headers and body. */
+const form = (parts: Part[]) => ({
+  headers: { 'content-type': `multipart/form-data; boundary=${formBoundary}` },
+  body: new TextEncoder().encode(`${parts.map(([headers, content]) => `--${formBoundary}\r\n${headers}\r\n\r\n${content}\r\n`).join('')}--${formBoundary}--\r\n`),
+});
+
 function makeSellerRequestHandler(
   deps: Omit<ConstructorParameters<typeof SellerRequestHandler>[0], 'identity'>,
 ): SellerRequestHandler {
@@ -550,22 +575,15 @@ it('charges a multipart request the price of its own service, and nothing for a 
   };
 
   expect(await serve('priced')).toBe(200);
-  expect(recordSpend.mock.calls).toEqual([['session-1', 3000n]]);
+  expect(recordSpend.mock.calls.map(([channel, amount]) => [channel, amount])).toEqual([['session-1', 3000n]]);
   expect(await serve('at-default')).toBe(200);
-  expect(recordSpend.mock.calls).toEqual([['session-1', 3000n], ['session-1', 30000n]]);
+  expect(recordSpend.mock.calls.map(([channel, amount]) => [channel, amount])).toEqual([['session-1', 3000n], ['session-1', 30000n]]);
   expect(await serve('free')).toBe(200);
-  expect(recordSpend.mock.calls).toEqual([['session-1', 3000n], ['session-1', 30000n]]);
+  expect(recordSpend.mock.calls.map(([channel, amount]) => [channel, amount])).toEqual([['session-1', 3000n], ['session-1', 30000n]]);
   expect(vi.mocked(provider.handleRequest).mock.calls.map(([request]) => request.headers['x-antseed-service'])).toEqual(['priced', 'at-default', 'free']);
 });
 
 describe('charges for requests whose fields every reader reads alike', () => {
-  const boundary = 'form-boundary';
-  type Part = [headers: string, content: string];
-  const text = (name: string, value: string): Part => [`Content-Disposition: form-data; name="${name}"`, value];
-  const form = (parts: Part[]) => ({
-    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
-    body: new TextEncoder().encode(`${parts.map(([headers, content]) => `--${boundary}\r\n${headers}\r\n\r\n${content}\r\n`).join('')}--${boundary}--\r\n`),
-  });
 
   /** An image seller priced per image by quality, on top of token prices, with every charge and provider call recorded. */
   function imageSeller() {
@@ -1557,7 +1575,67 @@ describe('SellerRequestHandler payment pricing selection', () => {
       inputTokens: 0,
       outputTokens: 0,
       service: 'local-test',
+      failed: false,
     });
+  });
+
+  it('marks a free request whose answer has an error status as failed when reporting its usage', async () => {
+    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 500,
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { message: 'upstream down' } })),
+    }));
+    const reportUsageRequest = vi.fn();
+    const handler = makeSellerRequestHandler({
+      providers: [provider],
+      sellerPaymentManager: null,
+      sellerFreeUsageManager: { reportUsageRequest } as any,
+      sessionTracker: null,
+      channelsClient: {} as any,
+      announcer: null,
+      emit: () => false,
+    });
+    const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+    const { mux } = handler.handleConnection(makeConn([]), 'b'.repeat(40), paymentMux);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free-failed', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
+
+    expect(reportUsageRequest).toHaveBeenCalledOnce();
+    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-failed', failed: true }));
+  });
+
+  it.each([
+    ['throws', [], true, true],
+    ['sends an error event', ['event: error\ndata: {"error":{"message":"upstream down"}}\n\n'], false, true],
+    ['delivers text before it throws', [`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello' } }] })}\n\n`], true, false],
+  ] as Array<[string, string[], boolean, boolean]>)('reports whether a free stream that started with 200 and %s failed', async (_case, events, thenThrow, failed) => {
+    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
+    provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
+      callbacks.onResponseStart(start);
+      const body = new TextEncoder().encode(events.join(''));
+      if (body.length > 0) callbacks.onResponseChunk({ requestId: request.requestId, data: body, done: false });
+      if (thenThrow) throw new Error('upstream reset');
+      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+      return { ...start, body };
+    });
+    const reportUsageRequest = vi.fn();
+    const handler = makeSellerRequestHandler({
+      providers: [provider],
+      sellerPaymentManager: null,
+      sellerFreeUsageManager: { reportUsageRequest } as any,
+      sessionTracker: null,
+      channelsClient: {} as any,
+      announcer: null,
+      emit: () => false,
+    });
+    const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+    const { mux } = handler.handleConnection(makeConn([]), 'b'.repeat(40), paymentMux);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free-stream-failed', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test', stream: true })) }) });
+
+    expect(provider.handleRequestStream).toHaveBeenCalledOnce();
+    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-stream-failed', failed }));
   });
 
   it('uses cumulative spend as NeedAuth required amount without double-counting the latest request', async () => {
@@ -1596,7 +1674,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
     await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-codex-cost', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.3-codex-spark' })) }) });
 
     expect(sentFrames.length).toBeGreaterThan(0);
-    expect(recordSpend).toHaveBeenCalledWith('session-1', costUsdc);
+    expect(recordSpend).toHaveBeenCalledWith('session-1', costUsdc, { inputTokens: 30_426, outputTokens: 108 });
     expect(sendNeedAuth).toHaveBeenCalledOnce();
     expect(sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'req-codex-cost', lastRequestCost: costUsdc.toString(), requiredCumulativeAmount: costUsdc.toString(), inputTokens: '30426', cachedInputTokens: '1920', freshInputTokens: '28506', outputTokens: '108' }));
   });
@@ -1730,7 +1808,8 @@ describe('SellerRequestHandler payment pricing selection', () => {
       }),
     });
 
-    expect(recordSpend).toHaveBeenCalledWith('session-1', totalCostUsdc);
+    // Each delivered image counts as OUTPUT_IMAGE_TOKEN_EQUIVALENT output tokens, as the buyer signs it.
+    expect(recordSpend).toHaveBeenCalledWith('session-1', totalCostUsdc, { inputTokens: 1000, outputTokens: 500 + 2 * 1290 });
     expect(sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({
       requestId: 'req-image-hybrid',
       lastRequestCost: totalCostUsdc.toString(),
@@ -3136,7 +3215,7 @@ describe('speech seller payments', () => {
     expect(response.statusCode).toBe(200);
     expect(response.headers['content-type']).toBe('audio/mpeg');
     expect(Array.from(response.body)).toEqual(Array.from(SPEECH_MP3));
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 62_500n);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 62_500n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '62500', billingUsage: { version: 1, units: { input_characters: '1000' } } }));
   });
 
@@ -3164,6 +3243,517 @@ describe('speech seller payments', () => {
   it('charges nothing when the upstream refuses, even with an audio content type', async () => {
     const harness = setup({ statusCode: 400, contentType: 'audio/mpeg; charset=utf-8', body: new TextEncoder().encode('{"error":"Voice is not supported"}') });
     expect((await harness.send({ model: 'tts-kokoro', input: 'Hello', voice: 'af_sky' })).statusCode).toBe(400);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n);
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, undefined);
+  });
+});
+
+/**
+ * The seller's side of a buyer's connection, open, emitting its state changes: what the seller
+ * sends is kept in `frames` and, decoded, handed to `onMessage` (a buyer's mux, when there is one).
+ */
+function sellerConnection(frames: Uint8Array[], onMessage?: (message: NonNullable<ReturnType<typeof decodeFrame>['message']>) => void) {
+  return Object.assign(new EventEmitter(), {
+    state: ConnectionState.Open as ConnectionState,
+    send: (frame: Uint8Array) => {
+      frames.push(frame);
+      const message = decodeFrame(frame).message;
+      if (message) onMessage?.(message);
+    },
+    hasRemoteCapability: () => false,
+    remoteAddress: '203.0.113.7',
+  });
+}
+
+describe('unpaid requests in flight on a session channel', () => {
+  // $10 per million tokens each way: a request that asks for at most 40k
+  // output tokens is estimated at a little over 400_000 (0.40 USDC).
+  const reserve = 1_000_000n;
+  const answer = (requestId: string, statusCode: number, usage: { prompt_tokens: number; completion_tokens: number }) => ({
+    requestId, statusCode, headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage })),
+  });
+  function setup(options: { maxTokens?: number; buyerSigns?: boolean } = {}) {
+    let spent = 0n;
+    let accepted = 0n;
+    const paymentWaiters: Array<{ target: bigint; resolve: (reached: boolean) => void }> = [];
+    const provider = makeProvider(10, 10, { name: 'openai', services: ['test-model'] });
+    let release!: () => void;
+    let gate = new Promise<void>(resolve => { release = resolve; });
+    let respond = async (request: SerializedHttpRequest) => answer(request.requestId, 200, { prompt_tokens: 10, completion_tokens: 10 });
+    const failers = new Map<string, (error: Error) => void>();
+    const handleRequest = vi.fn((request: SerializedHttpRequest) => new Promise<Awaited<ReturnType<typeof respond>>>((resolve, reject) => {
+      failers.set(request.requestId, reject);
+      gate.then(() => respond(request)).then(resolve, reject);
+    }));
+    provider.handleRequest = handleRequest;
+    const spm = makeSpmMock({
+      getReserveMax: () => reserve,
+      getCumulativeSpend: () => spent,
+      getAcceptedCumulative: () => accepted,
+      recordSpend: vi.fn((_channel: string, amount: bigint) => { spent += amount; }),
+      // A buyer that signs is waited for as the payment manager waits, until the timeout;
+      // one that never signs is not waited for, as if every wait had already run out.
+      awaitAcceptedAtLeast: vi.fn((_channel: string, target: bigint, timeoutMs: number, signal?: AbortSignal) => {
+        if (accepted >= target) return Promise.resolve(true);
+        if (options.buyerSigns !== true || signal?.aborted) return Promise.resolve(false);
+        return new Promise<boolean>(resolve => {
+          const waiter = { target, resolve: (reached: boolean) => { clearTimeout(timer); resolve(reached); } };
+          const giveUp = () => {
+            if (!paymentWaiters.includes(waiter)) return;
+            paymentWaiters.splice(paymentWaiters.indexOf(waiter), 1);
+            waiter.resolve(false);
+          };
+          const timer = setTimeout(giveUp, timeoutMs);
+          signal?.addEventListener('abort', giveUp, { once: true });
+          paymentWaiters.push(waiter);
+        });
+      }),
+    });
+    const frames: Uint8Array[] = [];
+    // Buyer limits that admit every request and count the reservations still open.
+    let openReservations = 0;
+    const sellerBuyerLimiter = {
+      admit: () => {
+        openReservations += 1;
+        return { admitted: true, reservation: { finish: () => { openReservations -= 1; } } };
+      },
+    };
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false, sellerBuyerLimiter: sellerBuyerLimiter as any });
+    // The seller's side of the buyer's connection: what it sends is kept, and handed to the buyer's mux once there is one.
+    let buyerMux: ProxyMux | null = null;
+    const conn = sellerConnection(frames, (message) => { if (buyerMux) void buyerMux.handleFrame(message); });
+    const { mux } = handler.handleConnection(conn as any, 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+    /** Per request id, how many times the buyer sent it. */
+    const attempts = new Map<string, number>();
+    /** A buyer on this connection, with its own mux; it runs no payments, so the test signs for it. */
+    const buyer = (config: BuyerRequestHandlerConfig) => {
+      const toSeller = new ProxyMux({
+        send: (data: Uint8Array) => {
+          const message = decodeFrame(data).message;
+          if (!message) return;
+          if (message.type === MessageType.HttpRequest) {
+            const { requestId } = decodeHttpRequest(message.payload);
+            attempts.set(requestId, (attempts.get(requestId) ?? 0) + 1);
+          }
+          void mux.handleFrame(message);
+        },
+      } as any);
+      buyerMux = toSeller;
+      return new BuyerRequestHandler(config, {
+        localPeerId: 'b'.repeat(40),
+        negotiator: null,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => ({ state: ConnectionState.Open }) as any,
+        getMux: () => toSeller as any,
+        getVerificationMux: () => ({}) as any,
+        registerPaymentMux: () => {},
+      });
+    };
+    let messageId = 0;
+    const jsonBody = () => new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi' }], ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}) }));
+    /** Hands the seller `request` and resolves with its response. */
+    const deliver = async (request: SerializedHttpRequest) => {
+      messageId += 1;
+      await mux.handleFrame({ type: MessageType.HttpRequest, messageId, payload: encodeHttpRequest(request) });
+      return responseFor(frames, request.requestId);
+    };
+    const chatRequest = (requestId: string, multipart = false): SerializedHttpRequest => ({
+      requestId, method: 'POST', path: '/v1/chat/completions',
+      ...(multipart ? form([text('model', 'test-model')]) : { headers: { 'content-type': 'application/json' }, body: jsonBody() }),
+    });
+    const send = (requestId: string, multipart = false) => deliver(chatRequest(requestId, multipart));
+    const internals = handler as unknown as { _inFlightRequestBytes: { usedBytes: number }; _inFlightReleaseWaiters: Map<string, Set<unknown>> };
+    return {
+      spm, handler, handleRequest, send, deliver, chatRequest, buyer,
+      spent: () => spent,
+      /** How many times the buyer sent `requestId`. */
+      attempts: (requestId: string) => attempts.get(requestId) ?? 0,
+      /** How many times the seller turned `requestId` away with a 429. */
+      refusals: (requestId: string) => responsesFor(frames, requestId).filter(response => response.statusCode === 429).length,
+      /** Request body bytes the seller holds, and the buyer-limit reservations still open. */
+      held: () => ({ bytes: internals._inFlightRequestBytes.usedBytes, reservations: openReservations }),
+      /** Requests registered to be woken by a release on a channel. */
+      releaseWaiters: () => [...internals._inFlightReleaseWaiters.values()].reduce((count, waiters) => count + waiters.size, 0),
+      /** The buyer cancels `requestId`. */
+      cancel: async (requestId: string) => {
+        messageId += 1;
+        await mux.handleFrame({ type: MessageType.HttpRequestCancel, messageId, payload: encodeHttpResponseChunk({ requestId, data: new Uint8Array(0), done: false }) });
+      },
+      connectionState: () => conn.state,
+      /** The buyer's connection ends. */
+      disconnect: () => {
+        conn.state = ConnectionState.Closed;
+        conn.emit('stateChange', ConnectionState.Closed);
+      },
+      /** Waits for a payment still registered with the payment manager. */
+      pendingPaymentWaits: () => paymentWaiters.length,
+      /** The buyer signs `amount`, by default everything served so far. */
+      sign: (amount = spent) => {
+        accepted = amount;
+        for (const waiter of paymentWaiters.filter(({ target }) => target <= accepted)) {
+          paymentWaiters.splice(paymentWaiters.indexOf(waiter), 1);
+          waiter.resolve(true);
+        }
+      },
+      respondWith: (next: typeof respond) => { respond = next; },
+      /** The provider call for `requestId` ends with an error before it answers. */
+      fail: (requestId: string) => failers.get(requestId)!(new Error('upstream gone')),
+      openGate: () => release(),
+      closeGate: () => { gate = new Promise<void>(resolve => { release = resolve; }); },
+    };
+  }
+  const statuses = async (pending: Promise<{ statusCode: number }>[]) => (await Promise.all(pending)).map(response => response.statusCode).sort();
+  /** Runs `body` on a fake clock, so a wait of minutes takes none. */
+  async function onFakeClock(body: () => Promise<void>): Promise<void> {
+    vi.useFakeTimers();
+    try {
+      await body();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it('admits a flood on a channel the buyer signed nothing on only while its estimates fit the reserve', async () => {
+    const harness = setup({ maxTokens: 40_000 });
+    const pending = ['a', 'b', 'c', 'd', 'e'].map(id => harness.send(id));
+    // Two estimates fit in the reserve; the rest are refused before any reaches the provider.
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2));
+    harness.openGate();
+    const responses = await Promise.all(pending);
+    expect(responses.map(response => response.statusCode).sort()).toEqual([200, 200, 429, 429, 429]);
+    const refused = responses.find(response => response.statusCode === 429)!;
+    expect(refused.headers['retry-after']).toBeDefined();
+    expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ error: { code: 'channel_reserve_in_flight' } });
+    expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+    // A refusal never closes the channel: an honest buyer's first payment lifts it.
+    expect(harness.spm.settleSession).not.toHaveBeenCalled();
+  });
+
+  it('admits the waiting requests of a buyer that signs as answers arrive', async () => {
+    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+    const pending = ['a', 'b', 'c', 'd', 'e'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest.mock.calls.length).toBeGreaterThanOrEqual(2));
+    harness.openGate();
+    // The first answers are paid, and the requests that waited for that payment are served.
+    await vi.waitFor(() => expect(harness.spm.recordSpend.mock.calls.length).toBeGreaterThanOrEqual(2));
+    harness.sign();
+    expect(await statuses(pending)).toEqual([200, 200, 200, 200, 200]);
+    // Once the buyer pays, its concurrent requests are admitted at once, as before.
+    harness.sign();
+    harness.closeGate();
+    const next = ['f', 'g', 'h', 'i'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(9));
+    harness.openGate();
+    expect(await statuses(next)).toEqual([200, 200, 200, 200]);
+  });
+
+  it('answers a request that does not fit with a retryable 429 after only the short catch-up wait', () => onFakeClock(async () => {
+    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+    const pending = ['a', 'b', 'c'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2));
+    let answered = false;
+    void pending[2].then(() => { answered = true; });
+    // It waits a few seconds for a first payment already on its way, then is turned away, not held.
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(answered).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    const refused = await pending[2];
+    expect(refused?.statusCode).toBe(429);
+    expect(refused?.headers['retry-after']).toBe('1');
+    expect(JSON.parse(new TextDecoder().decode(refused?.body))).toMatchObject({ error: { code: 'channel_reserve_in_flight' } });
+    harness.openGate();
+    await Promise.all(pending);
+    expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+    expect(harness.spm.settleSession).not.toHaveBeenCalled();
+  }));
+
+  describe('a buyer whose request the seller turns away until the first answer is paid', () => {
+    const peer: PeerInfo = { peerId: 'a'.repeat(40) as PeerInfo['peerId'], lastSeen: 0, providers: ['openai'] };
+    // The buyer's limit for each answer to start; the first answers take 40 s, and the last request's own answer 25 s.
+    const requestTimeoutMs = 60_000;
+    function slowFirstAnswers() {
+      const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+      harness.respondWith(async request => {
+        if (request.requestId === 'c') await new Promise(resolve => setTimeout(resolve, 25_000));
+        return answer(request.requestId, 200, { prompt_tokens: 10, completion_tokens: 10 });
+      });
+      return { harness, buyer: harness.buyer({ requestTimeoutMs }) };
+    }
+
+    it.each([
+      { route: 'a pinned route', options: { pinned: true } },
+      { route: 'an automatic route', options: {} },
+    ])('retries it on the same seller, with a fresh deadline each time, until it is served on $route', ({ options }) => onFakeClock(async () => {
+      const { harness, buyer } = slowFirstAnswers();
+      const answers = ['a', 'b', 'c'].map(id => buyer.sendRequest(peer, harness.chatRequest(id), undefined, options));
+      await vi.advanceTimersByTimeAsync(40_000);
+      harness.openGate();
+      await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+      harness.sign();
+      // Its own answer takes 25 s more: past the buyer's limit counted from the first attempt, within its own.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await Promise.all(answers)).map(response => response.statusCode)).toEqual([200, 200, 200]);
+      // The seller turned the last request away several times while the first answers ran.
+      expect(harness.refusals('c')).toBeGreaterThan(3);
+    }));
+
+    it('stops retrying once the caller gives the request up', () => onFakeClock(async () => {
+      const { harness, buyer } = slowFirstAnswers();
+      const stop = new AbortController();
+      const first = ['a', 'b'].map(id => buyer.sendRequest(peer, harness.chatRequest(id)));
+      const last = buyer.sendRequest(peer, harness.chatRequest('c'), undefined, { signal: stop.signal }).catch((error: Error) => error);
+      await vi.advanceTimersByTimeAsync(12_000);
+      const sent = harness.attempts('c');
+      expect(sent).toBeGreaterThan(1);
+      stop.abort();
+      expect(await last).toBeInstanceOf(Error);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(harness.attempts('c')).toBe(sent);
+      harness.openGate();
+      await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+      expect((await Promise.all(first)).map(response => response.statusCode)).toEqual([200, 200]);
+      expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+    }));
+
+    it('returns the 429 once its time budget is spent', () => onFakeClock(async () => {
+      const { harness, buyer } = slowFirstAnswers();
+      const first = ['a', 'b'].map(id => buyer.sendRequest(peer, harness.chatRequest(id)).catch((error: Error) => error));
+      const last = buyer.sendRequest(peer, harness.chatRequest('c'));
+      await vi.advanceTimersByTimeAsync(requestTimeoutMs + 10_000);
+      const refused = await last;
+      expect(refused.statusCode).toBe(429);
+      expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+      harness.openGate();
+      await Promise.all(first);
+    }));
+
+    it('shows a streaming caller only the start of the answer it gets, never a 429 it retried', () => onFakeClock(async () => {
+      const { harness, buyer } = slowFirstAnswers();
+      const first = ['a', 'b'].map(id => buyer.sendRequest(peer, harness.chatRequest(id)));
+      const starts: number[] = [];
+      const last = buyer.sendRequest(peer, harness.chatRequest('c'), {
+        onResponseStart: (response) => { starts.push(response.statusCode); },
+        onResponseChunk: () => {},
+      });
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(harness.refusals('c')).toBeGreaterThan(0);
+      harness.openGate();
+      await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+      harness.sign();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await last).statusCode).toBe(200);
+      expect(starts).toEqual([200]);
+      await Promise.all(first);
+    }));
+
+    it('gives a streaming caller the same time budget for retries as for its answer to start, at least 90 s', () => onFakeClock(async () => {
+      const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+      // Below the 90 s a stream waits at least for its answer to start.
+      const buyer = harness.buyer({ requestTimeoutMs: 20_000 });
+      const stream = { onResponseChunk: () => {} };
+      const answers = ['a', 'b', 'c'].map(id => buyer.sendRequest(peer, harness.chatRequest(id), stream));
+      // The first answers take 60 s: past the configured timeout, inside the streams' 90 s.
+      await vi.advanceTimersByTimeAsync(60_000);
+      harness.openGate();
+      await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+      harness.sign();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await Promise.all(answers)).map(response => response.statusCode)).toEqual([200, 200, 200]);
+      expect(harness.refusals('c')).toBeGreaterThan(3);
+    }));
+
+    it('tells the seller when the caller gives up a request waiting there for room, which then never starts', async () => {
+      const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+      const buyer = harness.buyer({ requestTimeoutMs });
+      const first = ['a', 'b'].map(id => buyer.sendRequest(peer, harness.chatRequest(id)).catch((error: Error) => error));
+      const stop = new AbortController();
+      const last = buyer.sendRequest(peer, harness.chatRequest('c'), undefined, { signal: stop.signal }).catch((error: Error) => error);
+      await vi.waitFor(() => expect(harness.releaseWaiters()).toBe(1));
+      stop.abort();
+      expect(await last).toBeInstanceOf(Error);
+      // An earlier request then ends unbilled and frees a share: nothing waits for it any more.
+      harness.fail('a');
+      await vi.waitFor(() => expect(harness.releaseWaiters()).toBe(0));
+      harness.openGate();
+      await Promise.all(first);
+      expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+      expect(harness.held().reservations).toBe(0);
+      expect(harness.connectionState()).toBe(ConnectionState.Open);
+    });
+  });
+
+
+  it.each([
+    { how: 'the buyer cancels it', end: (harness: ReturnType<typeof setup>) => harness.cancel('c') },
+    { how: 'its connection ends', end: (harness: ReturnType<typeof setup>) => harness.disconnect() },
+  ])('stops a waiting request at once when $how, and frees what it held', async ({ end }) => {
+    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+    const pending = ['a', 'b', 'c'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.releaseWaiters()).toBe(1));
+    const before = harness.held();
+    expect(before.reservations).toBe(3);
+    await end(harness);
+    // The earlier requests still run; the waiting one gives back its body bytes and its buyer-limit reservation.
+    await vi.waitFor(() => expect(harness.held().reservations).toBe(2));
+    expect(harness.held().bytes).toBeLessThan(before.bytes);
+    expect(harness.releaseWaiters()).toBe(0);
+    expect(harness.pendingPaymentWaits()).toBe(0);
+    // Nothing is sent for it, and it never reaches the provider.
+    expect(await pending[2]).toBeUndefined();
+    harness.openGate();
+    await Promise.all(pending);
+    expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it('lets only one of two waiting requests take the share one unbilled request frees; the other waits on', async () => {
+    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+    const pending = ['a', 'b', 'c', 'd'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.releaseWaiters()).toBe(2));
+    harness.fail('a');
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(3));
+    // The other was woken by the same release before the winner reached the provider, and waits again, unanswered.
+    expect(harness.releaseWaiters()).toBe(1);
+    expect(harness.refusals('c') + harness.refusals('d')).toBe(0);
+    // The one still waiting is served once the buyer pays for the first answers.
+    harness.openGate();
+    // The failed request records no cost; the two served ones do.
+    await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(3));
+    harness.sign();
+    const [, ...served] = await Promise.all(pending);
+    expect(served.map(response => response.statusCode)).toEqual([200, 200, 200]);
+    expect(harness.handleRequest).toHaveBeenCalledTimes(4);
+  });
+
+  it('admits a waiting request as soon as an earlier one ends unbilled', async () => {
+    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+    const pending = ['a', 'b', 'c'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2));
+    harness.fail('a');
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(3));
+    harness.openGate();
+    expect((await pending[2]).statusCode).toBe(200);
+    expect((await pending[0]).statusCode).not.toBe(200);
+    // The request stopped waiting for a payment that never came: its wait is not left registered.
+    expect(harness.pendingPaymentWaits()).toBe(0);
+  });
+
+  it('does not admit a waiting request when the first payment leaves newer spend unsigned', () => onFakeClock(async () => {
+    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+    const pending = ['a', 'b', 'c'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2));
+    harness.openGate();
+    await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+    // The buyer pays for the first answer only, and never for the second.
+    harness.sign(harness.spm.recordSpend.mock.calls[0][1]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await statuses(pending)).toEqual([200, 200, 402]);
+    expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+  }));
+
+  it('does not admit a waiting request when the first payment uses the whole reserve', async () => {
+    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+    // Each answer costs half the reserve (10k input and 40k output tokens at $10 per million).
+    harness.respondWith(async request => answer(request.requestId, 200, { prompt_tokens: 10_000, completion_tokens: 40_000 }));
+    const pending = ['a', 'b', 'c'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2));
+    harness.openGate();
+    await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+    expect(harness.spent()).toBe(reserve);
+    harness.sign();
+    expect(await statuses(pending)).toEqual([200, 200, 402]);
+    expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+  });
+
+  // At this price a default output reservation is about 82_000 (8_192 tokens), so a 1 USDC reserve holds twelve.
+  it.each([
+    // A multipart form names no output limit the seller can read.
+    { kind: 'JSON without an output limit', multipart: false },
+    { kind: 'token-priced multipart', multipart: true },
+  ])('holds $kind at the default output reservation', async ({ multipart }) => {
+    const harness = setup();
+    const pending = Array.from({ length: 16 }, (_, index) => harness.send(`r-${index}`, multipart));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(12));
+    harness.openGate();
+    const all = await statuses(pending);
+    expect(all.filter(status => status === 200)).toHaveLength(12);
+    expect(all.filter(status => status === 429)).toHaveLength(4);
+  });
+
+  it('releases what a request held however it ends', async () => {
+    const harness = setup({ maxTokens: 40_000 });
+    const held = (harness.handler as unknown as { _inFlightEstimates: Map<string, bigint> })._inFlightEstimates;
+    harness.respondWith(async request => {
+      if (request.requestId.startsWith('throws')) throw new Error('upstream gone');
+      return answer(request.requestId, request.requestId.startsWith('fails') ? 500 : 200, { prompt_tokens: 10, completion_tokens: 10 });
+    });
+    // A provider error and an upstream error are not billed, and what they held is free again:
+    // the same pair fits a second time, and the request refused beside them held nothing.
+    for (const round of [1, 2]) {
+      harness.closeGate();
+      const pending = ['throws', 'fails', 'over'].map(id => harness.send(`${id}-${round}`));
+      await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2 * round));
+      expect((await pending[2]).statusCode).toBe(429);
+      harness.openGate();
+      expect(await statuses(pending)).toEqual([429, 500, 500]);
+      expect(held.size).toBe(0);
+    }
+    expect(harness.spm.recordSpend.mock.calls.every(([, amount]: [string, bigint]) => amount === 0n)).toBe(true);
+    // A served answer's hold gives way to its recorded spend.
+    harness.closeGate();
+    const served = harness.send('served');
+    await vi.waitFor(() => expect(held.get('session-1')).toBeGreaterThan(0n));
+    harness.openGate();
+    expect((await served).statusCode).toBe(200);
+    expect(held.size).toBe(0);
+  });
+
+  it('serves one request at a time as before, each paid before the next', async () => {
+    const harness = setup({ maxTokens: 40_000 });
+    harness.openGate();
+    for (const id of ['one', 'two', 'three']) {
+      expect((await harness.send(id)).statusCode).toBe(200);
+      harness.sign();
+    }
+    expect(harness.handleRequest).toHaveBeenCalledTimes(3);
+  });
+
+  it('still admits a single request whose estimate is above the reserve when nothing else is in flight', async () => {
+    const harness = setup({ maxTokens: 200_000 });
+    harness.openGate();
+    expect((await harness.send('large')).statusCode).toBe(200);
+  });
+});
+
+describe('a paid request the buyer cancels during the admission waits', () => {
+  it('gets no answer and closes no channel when cancelled while the reserve ceiling is read from the chain', async () => {
+    // A channel whose spend and signed amount have reached its reserve: the seller reads the ceiling
+    // from the chain, and without a top-up it answers an exhausted 402 and closes the channel.
+    let finishRefresh!: (ceiling: bigint) => void;
+    const refreshReserveMaxFromChain = vi.fn(() => new Promise<bigint>(resolve => { finishRefresh = resolve; }));
+    const spm = makeSpmMock({
+      getReserveMax: () => 1_000_000n,
+      getCumulativeSpend: () => 1_000_000n,
+      getAcceptedCumulative: () => 1_000_000n,
+      refreshReserveMaxFromChain,
+    });
+    const provider = makeProvider(10, 10, { name: 'openai', services: ['test-model'] });
+    const handleRequest = vi.fn(provider.handleRequest);
+    provider.handleRequest = handleRequest;
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const frames: Uint8Array[] = [];
+    const conn = sellerConnection(frames);
+    const { mux } = handler.handleConnection(conn as any, 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+    const handled = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+      requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'test-model', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] })),
+    }) });
+    await vi.waitFor(() => expect(refreshReserveMaxFromChain).toHaveBeenCalled());
+    await mux.handleFrame({ type: MessageType.HttpRequestCancel, messageId: 2, payload: encodeHttpResponseChunk({ requestId: 'r', data: new Uint8Array(0), done: false }) });
+    finishRefresh(1_000_000n);
+    await handled;
+    expect(spm.settleSession).not.toHaveBeenCalled();
+    expect(responseFor(frames, 'r')).toBeUndefined();
+    expect(handleRequest).not.toHaveBeenCalled();
   });
 });
