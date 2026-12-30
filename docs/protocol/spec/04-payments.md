@@ -125,9 +125,9 @@ The input of a stream, with its cache hits and cache writes, is billed as the on
 
 For a service with a cache-write price or context tiers, the buyer counts an answer's input by its own request (`requestInputLimit`, `packages/buyer-core/src/estimated-usage.ts`):
 
-- **The input that counts** is at most the request's bytes without its images, 5,160 tokens per image, however it is sent, and 32,768 tokens for a prompt the seller adds. For a request to a service with a price per image, twice its estimated prompt stands in for the bytes, since the pictures of an edit are in its body.
+- **The input that counts** is at most the request's bytes without its images, 5,160 tokens per image, however it is sent, and 32,768 tokens for a prompt the seller adds.
 - **Input the request's size doesn't tell.** With a stored conversation, response, prompt or item (`previous_response_id`, `conversation`, `prompt.id`, `item_reference`), a file or video, inline or by id or link, or a tool the upstream runs itself (web search, web fetch, file search, code execution, MCP), as much input counts as at a flat price, with each image as 5,160 tokens. An image isn't such a file, and neither is an Anthropic `document` made of text or content parts.
-- **The tier** follows from the input that counts. A cut never raises the cost: input cut back under the threshold of a cheaper tier still counts at that tier's prices.
+- **The tier** follows from the input that counts.
 
 Two checks have no answer to count: the seller's check of its reserve before it starts work, and what a cancelled request may still be billed. For the tier, both go by the request alone: twice its estimated tokens, and 5,160 per image.
 
