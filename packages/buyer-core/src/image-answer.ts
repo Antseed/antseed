@@ -73,8 +73,10 @@ export function imageSizeMismatch(size: string | undefined, images: readonly unk
   if (!requested) return null;
   const returned = images.flatMap((image) => {
     const inline = (image as { b64_json?: unknown }).b64_json;
-    const actual = typeof inline === 'string' ? readImageDimensionsFromBase64(inline) : null;
-    return actual && (actual.width !== requested.width || actual.height !== requested.height) ? [actual] : [];
+    if (typeof inline !== 'string') return [];
+    // Text that clients decode to images of different sizes is wrong for some of them, and this buyer's client may be one.
+    const wrong = readImageDimensionsFromBase64(inline).find(({ width, height }) => width !== requested.width || height !== requested.height);
+    return wrong ? [wrong] : [];
   });
   return returned.length > 0 ? { requested, returned, everyImage: returned.length === images.length } : null;
 }

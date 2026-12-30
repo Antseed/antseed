@@ -277,6 +277,30 @@ describe('images of another size than the request asked for', () => {
     }
   });
 
+  it('refuses a base64 image whose size differs when standard decoders skip underscores', () => {
+    const com1 = new Uint8Array(34);
+    com1.set([0xff, 0xfe, 0x00, 0x20]);
+    const com2 = new Uint8Array(4098);
+    com2.set([0xff, 0xfe, 0x10, 0x00]);
+    const realSof = new Uint8Array([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x02, 0x00, 0x02, 0x00, 0x01, 0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x02, 0xff, 0xd9]);
+    const raw = new Uint8Array(2 + com1.length + com2.length + realSof.length);
+    raw.set([0xff, 0xd8], 0);
+    raw.set(com1, 2);
+    raw.set(com2, 2 + com1.length);
+    raw.set(realSof, 2 + com1.length + com2.length);
+    const chars = Buffer.from(raw).toString('base64').split('');
+    const altSof = Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x04, 0x00, 0x06, 0x00, 0x01, 0x01, 0x11, 0x00, 0x00, 0x00]).toString('base64');
+    for (let i = 0; i < altSof.length; i += 1) chars[5383 + i] = altSof[i]!;
+    const clean = chars.join('');
+    const encoded = `${clean.slice(0, 6)}_${clean.slice(6)}`;
+    for (const streamed of [false, true]) {
+      expect(bill('1536x1024', [{ b64_json: encoded }], streamed)).toMatchObject({
+        cost: 0n, images: 0, tokens: 0,
+        mismatch: { requested: { width: 1536, height: 1024 }, returned: [{ width: 512, height: 512 }], everyImage: true },
+      });
+    }
+  });
+
   it('does not take a portrait image for the landscape one asked for', () => {
     expect(bill('1536x1024', [{ b64_json: png(1024, 1536) }]).cost).toBe(0n);
   });

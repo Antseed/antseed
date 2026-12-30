@@ -1,5 +1,3 @@
-import { base64Bytes } from './data-url.js';
-
 /** An image's size in pixels. */
 export interface ImageDimensions {
   width: number;
@@ -21,71 +19,92 @@ export function parseExplicitImageSize(size: string | undefined): ImageDimension
  * format, end before the size, or declare a zero dimension.
  */
 export function readImageDimensions(bytes: Uint8Array): ImageDimensions | null {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const dimensions = pngDimensions(view) ?? jpegDimensions(view) ?? webpDimensions(view) ?? gifDimensions(view);
+  return dimensionsOf(bytes, (offset) => bytes[offset] ?? -1);
+}
+
+/** A file's byte at an offset, or -1 after its end. */
+type ByteAt = (offset: number) => number;
+
+/** `head` is the start of the file, 30 bytes or more unless it is shorter: every format but JPEG has its size there. */
+function dimensionsOf(head: Uint8Array, byteAt: ByteAt): ImageDimensions | null {
+  const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  const dimensions = pngDimensions(view) ?? jpegDimensions(byteAt) ?? webpDimensions(view) ?? gifDimensions(view);
   return dimensions && dimensions.width > 0 && dimensions.height > 0 ? dimensions : null;
 }
 
-/** Base64 characters decoded at a time (a multiple of 4). Every format but JPEG has its size in the first 30 bytes. */
-const BASE64_CHARS = 4 * 1024;
+/** Base64 decoders disagree on some characters. All skip the others that are not base64. */
+interface Base64Decoder {
+  /** Takes `-` and `_` for the URL-safe `+` and `/`, instead of skipping them. */
+  urlSafe: boolean;
+  /** Reads only the low byte of a character above 0xFF, instead of skipping it. */
+  lowByte: boolean;
+}
 
 /**
- * `readImageDimensions` for a base64 image, decoding only as much of it as its size needs. Read as clients decode it,
- * who skip characters that are not base64: a check that gave up on one would let the image through. Some take `-` and
- * `_` for the URL-safe `+` and `/`, and others skip those too, so both are tried.
+ * The sizes a base64 image has for the clients that decode it. More than one when their decoders read different images
+ * out of it: Node's takes the URL-safe alphabet and low bytes, Python's skips both. Decodes only as much as the size needs.
  */
-export function readImageDimensionsFromBase64(text: string): ImageDimensions | null {
-  const skipOthers = (part: string): string => part.replace(/[^A-Za-z0-9+/]+/g, '');
-  return base64Dimensions(text, (part) => skipOthers(part.replace(/-/g, '+').replace(/_/g, '/')))
-    ?? (/[-_]/.test(text) ? base64Dimensions(text, skipOthers) : null);
+export function readImageDimensionsFromBase64(text: string): ImageDimensions[] {
+  const first = decodedDimensions(text, { urlSafe: true, lowByte: false });
+  // Where the first one read no such character, the others read the same bytes.
+  const found = [
+    first.dimensions,
+    first.sawUrlSafe ? decodedDimensions(text, { urlSafe: false, lowByte: false }).dimensions : null,
+    first.sawHighByte ? decodedDimensions(text, { urlSafe: true, lowByte: true }).dimensions : null,
+  ].filter((dimensions) => dimensions !== null);
+  return found.filter(({ width, height }, index) => found.findIndex((other) => other.width === width && other.height === height) === index);
 }
 
-/** `clean` keeps the base64 characters of a part of `text`, in the standard alphabet. */
-function base64Dimensions(text: string, clean: (part: string) => string): ImageDimensions | null {
-  const { base64, whole } = base64Prefix(text, BASE64_CHARS, clean);
-  const bytes = decodeBase64(base64);
-  const dimensions = readImageDimensions(bytes);
-  if (dimensions || whole || bytes[0] !== 0xff || bytes[1] !== 0xd8) return dimensions;
-  // A JPEG's size follows its metadata, however long that is.
-  const size = jpegDimensions(base64ByteReader(clean(text)));
-  return size && size.width > 0 && size.height > 0 ? size : null;
-}
+/** The value of each base64 character, by its code; -1 for any other. */
+const BASE64_VALUES = new Int8Array(128).fill(-1);
+[...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'].forEach((char, value) => { BASE64_VALUES[char.charCodeAt(0)] = value; });
+const URL_SAFE_VALUES = Int8Array.from(BASE64_VALUES);
+URL_SAFE_VALUES[0x2d] = 62;
+URL_SAFE_VALUES[0x5f] = 63;
 
-/** The bytes of base64 without padding. One character over a group of four holds no whole byte, and is left out. */
-function decodeBase64(base64: string): Uint8Array {
-  return base64Bytes(base64.length % 4 === 1 ? base64.slice(0, -1) : base64) ?? new Uint8Array(0);
-}
+/** Bytes decoded at a time. */
+const WINDOW_BYTES = 3 * 1024;
 
-/** What `jpegDimensions` needs of a file's bytes. A `DataView` is one. */
-type ByteReader = Pick<DataView, 'byteLength' | 'getUint8' | 'getUint16'>;
-
-/** The bytes of `base64`, which has no other characters, decoded only where they are read. */
-function base64ByteReader(base64: string): ByteReader {
-  let bytes: Uint8Array = new Uint8Array(0);
+/** The size of a base64 image for one decoder, and whether that met characters another one reads differently. */
+function decodedDimensions(text: string, { urlSafe, lowByte }: Base64Decoder): { dimensions: ImageDimensions | null; sawUrlSafe: boolean; sawHighByte: boolean } {
+  const values = urlSafe ? URL_SAFE_VALUES : BASE64_VALUES;
+  // The text can be tens of megabytes, and all of it can be metadata: one window is held, never a copy.
+  const window = new Uint8Array(Math.min(WINDOW_BYTES, text.length));
   let start = 0;
-  const getUint8 = (offset: number): number => {
-    if (offset < start || offset >= start + bytes.length) {
-      // Three bytes are four characters: decode from the group that holds this one.
-      start = offset - (offset % 3);
-      const from = (start / 3) * 4;
-      bytes = decodeBase64(base64.slice(from, from + BASE64_CHARS));
+  let length = 0;
+  let next = 0;
+  let bits = 0;
+  let bitCount = 0;
+  let sawUrlSafe = false;
+  let sawHighByte = false;
+  const decodeNextWindow = (): void => {
+    start += length;
+    length = 0;
+    while (length < window.length && next < text.length) {
+      let code = text.charCodeAt(next);
+      next += 1;
+      if (code > 0xff) {
+        sawHighByte = true;
+        if (lowByte) code &= 0xff;
+      }
+      if (code === 0x2d || code === 0x5f) sawUrlSafe = true;
+      const value = code < 128 ? values[code]! : -1;
+      if (value < 0) continue;
+      bits = ((bits << 6) | value) & 0xffff;
+      bitCount += 6;
+      if (bitCount < 8) continue;
+      bitCount -= 8;
+      window[length] = bits >>> bitCount;
+      length += 1;
     }
-    return bytes[offset - start] ?? 0;
   };
-  return { byteLength: Math.floor((base64.length * 3) / 4), getUint8, getUint16: (offset) => (getUint8(offset) << 8) | getUint8(offset + 1) };
-}
-
-/**
- * The first `limit` characters (a multiple of 4) that `clean` keeps of a string, and whether that is all of them.
- * The scan stops once it has them, so skipped characters, however many, never hide an image.
- */
-function base64Prefix(text: string, limit: number, clean: (part: string) => string): { base64: string; whole: boolean } {
-  let base64 = '';
-  let offset = 0;
-  for (; base64.length <= limit && offset < text.length; offset += limit) {
-    base64 += clean(text.slice(offset, offset + limit));
-  }
-  return base64.length <= limit ? { base64, whole: true } : { base64: base64.slice(0, limit), whole: false };
+  decodeNextWindow();
+  const dimensions = dimensionsOf(window.subarray(0, length), (offset) => {
+    while (length > 0 && offset >= start + length) decodeNextWindow();
+    // Undefined before the window: `jpegDimensions` only reads forward.
+    return length > 0 ? window[offset - start]! : -1;
+  });
+  return { dimensions, sawUrlSafe, sawHighByte };
 }
 
 /** Whether the bytes at `offset` are `text`, one character per byte. */
@@ -134,34 +153,39 @@ function webpDimensions(view: DataView): ImageDimensions | null {
   return null;
 }
 
-function jpegDimensions(view: ByteReader): ImageDimensions | null {
-  if (view.byteLength < 2 || view.getUint16(0) !== 0xffd8) return null;
+/** Reads forward only, never a byte before one it already read: the file may be decoded as it goes. */
+function jpegDimensions(byteAt: ByteAt): ImageDimensions | null {
+  // -1 past the end, as both bytes are then.
+  const uint16At = (offset: number): number => {
+    const high = byteAt(offset);
+    const low = byteAt(offset + 1);
+    return low < 0 ? -1 : (high << 8) | low;
+  };
+  if (uint16At(0) !== 0xffd8) return null;
   let offset = 2;
-  while (offset < view.byteLength) {
-    if (view.getUint8(offset) !== 0xff) {
+  for (let byte = byteAt(offset); byte >= 0; byte = byteAt(offset)) {
+    if (byte !== 0xff) {
       // A marker has to follow the start; after a later segment, decoders skip any other bytes before the next one.
       if (offset === 2) return null;
       offset += 1;
       continue;
     }
     // Any number of 0xFF fill bytes can come before the marker's code.
-    while (offset < view.byteLength && view.getUint8(offset) === 0xff) offset += 1;
-    if (offset >= view.byteLength) return null;
-    const marker = view.getUint8(offset);
+    while (byteAt(offset) === 0xff) offset += 1;
+    const marker = byteAt(offset);
     offset += 1;
-    // The image data or its end: the size comes before both.
-    if (marker === 0xda || marker === 0xd9) return null;
+    // The file's end, the image data or its end: the size comes before them.
+    if (marker < 0 || marker === 0xda || marker === 0xd9) return null;
     // Markers with no segment: a stuffed zero, TEM, the restarts and a repeated start.
     if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
-    if (offset + 2 > view.byteLength) return null;
-    const length = view.getUint16(offset);
+    const length = uint16At(offset);
     if (length < 2) return null;
     if (isStartOfFrame(marker)) {
       // Precision, height, width and the number of components, then three bytes for each.
-      if (offset + 8 > view.byteLength) return null;
-      const components = view.getUint8(offset + 7);
-      if (components === 0 || length !== 8 + 3 * components) return null;
-      return { width: view.getUint16(offset + 5), height: view.getUint16(offset + 3) };
+      const height = uint16At(offset + 3);
+      const width = uint16At(offset + 5);
+      const components = byteAt(offset + 7);
+      return components > 0 && length === 8 + 3 * components ? { width, height } : null;
     }
     offset += length;
   }

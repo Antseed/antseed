@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseExplicitImageSize, readImageDimensions, readImageDimensionsFromBase64 } from '../src/index.js';
+import { parseExplicitImageSize, readImageDimensions, readImageDimensionsFromBase64, type ImageDimensions } from '../src/index.js';
 
 const ascii = (text: string): number[] => Array.from(text, (char) => char.charCodeAt(0));
 const be16 = (value: number): number[] => [(value >> 8) & 0xff, value & 0xff];
@@ -37,13 +37,20 @@ const CWEBP = {
   extended: 'UklGRgIHAABXRUJQVlA4WAoAAAAQAAAAAAUAzwIAQUxQSDgAAAABB9C/iAgISJL+',
 };
 
+/** The one size a base64 image has for every client, or null. */
+function sizeFromBase64(text: string): ImageDimensions | null {
+  const sizes = readImageDimensionsFromBase64(text);
+  expect(sizes.length).toBeLessThanOrEqual(1);
+  return sizes[0] ?? null;
+}
+
 describe('readImageDimensions', () => {
   it.each([
     ['lossy', 1536, 1024],
     ['lossless', 1536, 1024],
     ['extended', 1281, 720],
   ] as const)('reads a %s WebP an encoder wrote', (kind, width, height) => {
-    expect(readImageDimensionsFromBase64(CWEBP[kind])).toEqual({ width, height });
+    expect(sizeFromBase64(CWEBP[kind])).toEqual({ width, height });
   });
 
   it.each<[string, Uint8Array, number, number]>([
@@ -65,7 +72,7 @@ describe('readImageDimensions', () => {
     ['a GIF89a', gif('GIF89a', 320, 200), 320, 200],
   ])('reads %s', (_name, data, width, height) => {
     expect(readImageDimensions(data)).toEqual({ width, height });
-    expect(readImageDimensionsFromBase64(base64(data))).toEqual({ width, height });
+    expect(sizeFromBase64(base64(data))).toEqual({ width, height });
     // A view into a larger buffer is read from its own start.
     const shifted = new Uint8Array(data.length + 3);
     shifted.set(data, 3);
@@ -101,7 +108,7 @@ describe('readImageDimensions', () => {
     ['a GIF cut before its height', gif('GIF89a', 320, 200).subarray(0, 8)],
   ])('reads no size from %s', (_name, data) => {
     expect(readImageDimensions(data)).toBeNull();
-    expect(readImageDimensionsFromBase64(base64(data))).toBeNull();
+    expect(sizeFromBase64(base64(data))).toBeNull();
   });
 
   it('never throws on damaged files', () => {
@@ -122,7 +129,7 @@ describe('readImageDimensionsFromBase64', () => {
   it('finds the frame of a JPEG behind more metadata than it decodes first', () => {
     const metadata = Array.from({ length: 4 }, () => segment(0xe2, Array<number>(65_000).fill(0)));
     const jpeg = bytes(SOI, ...metadata, sof(0xc2, 1536, 1024));
-    expect(readImageDimensionsFromBase64(base64(jpeg))).toEqual({ width: 1536, height: 1024 });
+    expect(sizeFromBase64(base64(jpeg))).toEqual({ width: 1536, height: 1024 });
   });
 
   it('finds the frame of a JPEG behind more than 12 MiB of comment segments', () => {
@@ -137,23 +144,23 @@ describe('readImageDimensionsFromBase64', () => {
     for (let i = 0; i < 195; i += 1) jpeg.set(comment, 2 + i * comment.length);
     jpeg.set(frame, 2 + 195 * comment.length);
     expect(readImageDimensions(jpeg)).toEqual({ width: 512, height: 512 });
-    expect(readImageDimensionsFromBase64(base64(jpeg))).toEqual({ width: 512, height: 512 });
+    expect(sizeFromBase64(base64(jpeg))).toEqual({ width: 512, height: 512 });
   });
 
   it('reads a JPEG frame wherever its header falls, with line breaks and extraneous bytes before it', () => {
     for (let length = 9_190; length < 9_250; length += 1) {
       const jpeg = bytes(SOI, segment(0xfe, Array<number>(length).fill(0)), [0x00, 0x11], sof(0xc0, 1280, 720), [0xff, 0xda], Array<number>(5_000).fill(0));
-      expect(readImageDimensionsFromBase64(base64(jpeg)), String(length)).toEqual({ width: 1280, height: 720 });
-      expect(readImageDimensionsFromBase64(base64(jpeg).replace(/(.{76})/g, '$1\r\n')), String(length)).toEqual({ width: 1280, height: 720 });
+      expect(sizeFromBase64(base64(jpeg)), String(length)).toEqual({ width: 1280, height: 720 });
+      expect(sizeFromBase64(base64(jpeg).replace(/(.{76})/g, '$1\r\n')), String(length)).toEqual({ width: 1280, height: 720 });
     }
   });
 
   it('reads a large JPEG whatever follows its frame, and no size from one cut before it', () => {
     const text = base64(bytes(SOI, segment(0xfe, Array<number>(20_000).fill(0)), sof(0xc0, 1280, 720)));
     for (const rest of ['', '=', 'A', 'AAAA', 'AAAAA', '!']) {
-      expect(readImageDimensionsFromBase64(text.replace(/=+$/, '') + rest), rest).toEqual({ width: 1280, height: 720 });
+      expect(sizeFromBase64(text.replace(/=+$/, '') + rest), rest).toEqual({ width: 1280, height: 720 });
     }
-    expect(readImageDimensionsFromBase64(text.slice(0, 20_000))).toBeNull();
+    expect(sizeFromBase64(text.slice(0, 20_000))).toBeNull();
   });
 
   it.each([['fill bytes', 0xff], ['extraneous bytes', 0x00]])('reads past 12 MiB of %s without stalling', (_name, value) => {
@@ -161,14 +168,14 @@ describe('readImageDimensionsFromBase64', () => {
     jpeg.set([...SOI, ...segment(0xe0, [0])]);
     jpeg.set(sof(0xc0, 640, 480), jpeg.length - sof(0xc0, 640, 480).length);
     const startedAt = performance.now();
-    expect(readImageDimensionsFromBase64(base64(jpeg))).toEqual({ width: 640, height: 480 });
+    expect(sizeFromBase64(base64(jpeg))).toEqual({ width: 640, height: 480 });
     expect(performance.now() - startedAt).toBeLessThan(3_000);
   });
 
   it('reads base64 with line breaks', () => {
     const file = new Uint8Array(20_000);
     file.set(png(1536, 1024));
-    expect(readImageDimensionsFromBase64(base64(file).replace(/(.{76})/g, '$1\r\n'))).toEqual({ width: 1536, height: 1024 });
+    expect(sizeFromBase64(base64(file).replace(/(.{76})/g, '$1\r\n'))).toEqual({ width: 1536, height: 1024 });
   });
 
   const large = new Uint8Array(20_000);
@@ -182,7 +189,7 @@ describe('readImageDimensionsFromBase64', () => {
     ['whitespace around the padding of a short file', ` ${base64(png(1280, 720).slice(0, 28)).replace(/=/g, ' =\n')} `],
     ['whitespace before a file with no padding', `\n${base64(png(1280, 720).slice(0, 28)).replace(/=/g, '')}`],
   ])('reads base64 with %s', (_name, text) => {
-    expect(readImageDimensionsFromBase64(text)).toEqual({ width: 1280, height: 720 });
+    expect(sizeFromBase64(text)).toEqual({ width: 1280, height: 720 });
   });
 
   describe('as decoders that skip stray characters read it', () => {
@@ -199,22 +206,22 @@ describe('readImageDimensionsFromBase64', () => {
     it.each(files)('reads %s with a stray character anywhere before its size', (_name, text) => {
       for (const stray of ['!', '.', '=', '-', '_', '\u00e9', '!'.repeat(5_000)]) {
         for (const at of [0, 1, 8, 20]) {
-          expect(readImageDimensionsFromBase64(insert(text, at, stray)), `${stray.slice(0, 3)} at ${at}`).toEqual({ width: 1280, height: 720 });
+          expect(sizeFromBase64(insert(text, at, stray)), `${stray.slice(0, 3)} at ${at}`).toEqual({ width: 1280, height: 720 });
         }
       }
     });
 
     it.each(files)('reads %s in the URL-safe alphabet, with a stray character too', (_name, text) => {
       expect(urlSafe(text)).toMatch(/-.*_|_.*-/);
-      expect(readImageDimensionsFromBase64(urlSafe(text))).toEqual({ width: 1280, height: 720 });
-      expect(readImageDimensionsFromBase64(insert(urlSafe(text), 8, '.'))).toEqual({ width: 1280, height: 720 });
+      expect(sizeFromBase64(urlSafe(text))).toEqual({ width: 1280, height: 720 });
+      expect(sizeFromBase64(insert(urlSafe(text), 8, '.'))).toEqual({ width: 1280, height: 720 });
     });
 
     it('reads a JPEG with one deep inside its metadata', () => {
       const text = base64(bytes(SOI, segment(0xfe, Array<number>(9_000).fill(0)), sof(0xc0, 1280, 720), metadata(3_000)));
       for (const stray of ['!', '=', '-', '_']) {
         for (const at of [4_095, 4_096, 4_097, 6_000, 12_000]) {
-          expect(readImageDimensionsFromBase64(insert(text, at, stray)), `${stray} at ${at}`).toEqual({ width: 1280, height: 720 });
+          expect(sizeFromBase64(insert(text, at, stray)), `${stray} at ${at}`).toEqual({ width: 1280, height: 720 });
         }
       }
     });
@@ -222,12 +229,38 @@ describe('readImageDimensionsFromBase64', () => {
     it('reads a file with one character more than its groups of four', () => {
       const text = base64(png(1280, 720, [0, 0, 0]));
       expect(text).not.toContain('=');
-      expect(readImageDimensionsFromBase64(`${text}A`)).toEqual({ width: 1280, height: 720 });
+      expect(sizeFromBase64(`${text}A`)).toEqual({ width: 1280, height: 720 });
+    });
+
+    it.each(files)('reads %s whose characters have a high byte, as Buffer.from does', (_name, text) => {
+      const raised = (from: string, every: number): string => from.replace(/./g, (char, at: number) => (at % every === 0 ? String.fromCharCode(char.charCodeAt(0) + 0x100) : char));
+      for (const encoded of [String.fromCharCode(text.charCodeAt(0) + 0x100) + text.slice(1), raised(text, 1), raised(text, 3), raised(urlSafe(text), 3)]) {
+        expect(Buffer.from(encoded, 'base64')).toEqual(Buffer.from(text, 'base64'));
+        expect(sizeFromBase64(encoded)).toEqual({ width: 1280, height: 720 });
+      }
+    });
+
+    it('reads every size a file has when decoders read different images out of it', () => {
+      // A `_` in the first comment's length: read as `/`, that comment runs on into the second one, up to another frame.
+      const decoy = sof(0xc0, 1536, 1024);
+      const text = base64(bytes(SOI, segment(0xfe, Array<number>(30).fill(0)), segment(0xfe, Array<number>(4_094).fill(0)), sof(0xc0, 512, 512)));
+      const at = 5_383;
+      const encoded = `${text.slice(0, 6)}_${text.slice(6, at)}${base64(Uint8Array.from(decoy)).replace(/=+$/, '')}${text.slice(at + Math.ceil(decoy.length * 4 / 3))}`;
+      expect(readImageDimensionsFromBase64(encoded)).toEqual([{ width: 1536, height: 1024 }, { width: 512, height: 512 }]);
+      expect(readImageDimensions(Buffer.from(encoded, 'base64'))).toEqual({ width: 1536, height: 1024 });
+      expect(readImageDimensions(Buffer.from(encoded.replace('_', ''), 'base64'))).toEqual({ width: 512, height: 512 });
+    });
+
+    it('reads 64 MiB of metadata in two ways without stalling', () => {
+      const text = `/9j//gAD${'-_'.repeat(32 * 1024 * 1024)}`;
+      const startedAt = performance.now();
+      expect(sizeFromBase64(text)).toBeNull();
+      expect(performance.now() - startedAt).toBeLessThan(2_000);
     });
   });
 
   it.each(['', '!!not base64!!', 'data:image/png;base64,iVBORw0KGgo='])('reads no size from %j', (text) => {
-    expect(readImageDimensionsFromBase64(text)).toBeNull();
+    expect(sizeFromBase64(text)).toBeNull();
   });
 });
 
