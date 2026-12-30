@@ -148,6 +148,20 @@ describe('sealed platform attestation', () => {
     expect(() => makeCredential({ ...machine.identity, ekCertificate: huge })).toThrow(/ekCertificate is missing or too large/);
   });
 
+  it('matches `*` and `?` in data patterns, over the whole path', () => {
+    const { evidence, options } = session({ files: [...TEST_PLATFORM_FILES, { path: '/tmp/run-1/a/b.log' }] });
+    const withPattern = (pattern: string) => reason(evidence, { ...options, reference: { ...machine.reference, dataPaths: ['/var/*', pattern] } });
+    for (const pattern of ['/tmp/run-?/*.log', '/tmp/*/b.log', '*b.log*']) expect(withPattern(pattern)).toBe('valid');
+    for (const pattern of ['/tmp/run-?.log', '/tmp/*.txt', 'tmp/*', '/tmp/run-1/a/b.lo']) expect(withPattern(pattern)).toMatch(/unexpected/);
+  });
+
+  it('bounds the work of matching worker paths against data patterns', () => {
+    const files = Array.from({ length: 80 }, (_, i) => ({ path: `/tmp/${i}/${'a'.repeat(4000)}` }));
+    const { evidence, options } = session({ files: [...TEST_PLATFORM_FILES, ...files] });
+    const reference = { ...machine.reference, dataPaths: ['/var/*', `*${'a'.repeat(200)}b`] };
+    expect(reason(evidence, { ...options, reference })).toMatch(/takes too long/);
+  });
+
   it('rejects an unknown or changed file, and excuses data paths only when read', () => {
     expect(withFiles([{ path: '/usr/bin/example-unknown', executed: true }])).toMatch(/unexpected programs or files/);
     expect(withFiles([{ path: '/etc/example.conf', content: 'changed' }])).toMatch(/unexpected programs or files/);

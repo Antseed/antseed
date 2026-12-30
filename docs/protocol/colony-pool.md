@@ -1169,8 +1169,9 @@ using the key. Prompts are still in unencrypted memory, as above.
 ## Sealed DGX Spark workers
 
 A buyer can check, from TPM evidence, that a Linux worker booted and logged
-only what the buyer allows, and that its TPM held the worker's service key when
-quoted.
+only what the buyer allows, and that PCR 15 of its TPM held a measurement (a
+hash) of the worker's service public key when quoted. The TPM does not hold the
+key.
 `@antseed/node/worker-e2e` has the verifier (`makeCredential`,
 `verifyPlatformEvidence`). It is a library only: the pool protocol does not
 carry this evidence yet, and no routing depends on it.
@@ -1211,17 +1212,19 @@ The buyer accepts only if all of these hold:
   under `/run/sealed-code/`, where the sealed service's code is unpacked, is
   excused by a pattern.
 - No entry is a measurement violation.
-- PCR 15 holds exactly the service key's one measurement.
+- PCR 15 holds exactly one measurement, that of the service public key.
 
-A log over 8 MiB or 50,000 entries, or an oversized field, is refused unread.
+A log over 8 MiB or 50,000 entries, or an oversized field, is refused unread. So
+is a log whose paths take too many steps to match against the data patterns.
 
-**When the key was recorded is not proven.** A quote shows what PCR 15 held,
-not who extended it or when. "Generated and recorded at boot by the sealed
-service" holds only if the image behind the reference guarantees all of:
+**When the measurement was made is not proven.** A quote shows what PCR 15 held,
+not who extended it or when. "The key was generated and measured at boot by the
+sealed service" holds only if the image behind the reference guarantees all of:
 
 - the sealed service starts from the initrd, which PCR 9 measures, so the
   reference pins its code;
-- it generates the key and extends PCR 15, finding it empty, before anything
+- it generates the key pair and extends PCR 15 with the public key's hash,
+  finding it empty, before anything
   else on the machine could, including before any login;
 - if it does not come up, the machine reboots, so nothing can run in its place
   and extend PCR 15 first. That setting has to be part of the initrd too.

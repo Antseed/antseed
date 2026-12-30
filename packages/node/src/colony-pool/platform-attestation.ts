@@ -13,9 +13,9 @@ import { publicKeyObject } from './p256.js';
 
 /**
  * Buyer-side check of a sealed DGX Spark worker's TPM evidence: the machine
- * booted and logged only what the buyer's reference allows, and PCR 15 held the
- * worker's service key when quoted. The evidence does not show who put the key
- * there, or when: that rests on the image the reference describes. Spec: docs/protocol/colony-pool.md, "Sealed DGX Spark workers".
+ * booted and logged only what the buyer's reference allows, and PCR 15 held a
+ * measurement of the worker's service public key when quoted. The evidence does
+ * not show who extended PCR 15, or when: that rests on the image the reference describes. Spec: docs/protocol/colony-pool.md, "Sealed DGX Spark workers".
  *
  * Two steps: makeCredential() turns the TPM's identity into a challenge the
  * buyer keeps, then verifyPlatformEvidence() checks the answer against it.
@@ -102,8 +102,8 @@ export interface PlatformEvidence {
 
 export interface PlatformReport {
   /**
-   * The service key PCR 15 held when quoted, lowercase hex. It was generated and
-   * recorded at boot only if the reference's image guarantees that.
+   * The service public key whose measurement PCR 15 held when quoted, lowercase
+   * hex. Its key pair was generated and the measurement made at boot only if the reference's image guarantees that.
    */
   quotedServiceKey: string;
   pcrs: Record<string, string>;
@@ -318,12 +318,39 @@ function checkQuote(akKey: KeyObject, evidence: PlatformEvidence, nonce: Buffer)
   return pcrs;
 }
 
-function globPattern(pattern: string): RegExp {
-  const source = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '[\\s\\S]*')
-    .replace(/\?/g, '[\\s\\S]');
-  return new RegExp(`^${source}$`);
+/** Matching steps one log may cost. An ordinary log and reference need a few million. */
+const MAX_PATTERN_STEPS = 50_000_000;
+
+/**
+ * Returns a matcher for `*` and `?` patterns. The paths are the worker's, so it
+ * backtracks to the last `*` only (at most path × pattern steps) and refuses the
+ * log once all its calls together pass MAX_PATTERN_STEPS.
+ */
+function patternMatcher(): (pattern: string, path: string) => boolean {
+  let steps = 0;
+  return (pattern, path) => {
+    let p = 0;
+    let s = 0;
+    let star = -1;
+    let resume = 0;
+    while (s < path.length) {
+      if (++steps > MAX_PATTERN_STEPS) throw new Error('matching the program log against the data patterns takes too long');
+      if (pattern[p] === '*') {
+        star = p++;
+        resume = s;
+      } else if (p < pattern.length && (pattern[p] === '?' || pattern[p] === path[s])) {
+        p++;
+        s++;
+      } else if (star >= 0) {
+        p = star + 1;
+        s = ++resume;
+      } else {
+        return false;
+      }
+    }
+    while (pattern[p] === '*') p++;
+    return p === pattern.length;
+  };
 }
 
 const LOG_LINE = /^ *(\d{1,2}) ([0-9a-f]{64}) ima-ng ([a-z0-9-]+):([0-9a-f]*) (.+)$/;
@@ -345,7 +372,7 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
   if (lines.at(-1) === '') lines.pop();
   if (lines.length > MAX_PLATFORM_LOG_ENTRIES) throw new Error('the program log has too many entries');
   const allowed = new Set(reference.files.map(([path, digest]) => `${digest} ${path}`));
-  const excused = reference.dataPaths.map(globPattern);
+  const matches = patternMatcher();
   const running = new Map<number, Buffer>([[READ_PCR, Buffer.alloc(32)], [EXECUTED_PCR, Buffer.alloc(32)]]);
   const seen = new Map<number, number>();
   // PCR → how many of its entries the quoted value covers.
@@ -374,7 +401,7 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
     if (next.toString('hex') === pcrs[pcr]) covered.set(index, count);
 
     if (allowed.has(`${algorithm}:${fileDigest} ${path}`)) continue;
-    if (index === READ_PCR && !path.startsWith(SEALED_CODE_PATH) && excused.some((pattern) => pattern.test(path))) continue;
+    if (index === READ_PCR && !path.startsWith(SEALED_CODE_PATH) && reference.dataPaths.some((pattern) => matches(pattern, path))) continue;
     unknownCount += 1;
     if (unknownSample.length < 6) unknownSample.push(path);
   }
@@ -390,7 +417,7 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
  * Verifies a worker's answer to the buyer's challenge. Valid means: the
  * attestation key is inside a TPM the chip maker certified, that TPM quoted
  * this nonce, the boot matches the reference, everything executed or read is
- * allowed by it, and PCR 15 held exactly the service key's measurement when
+ * allowed by it, and PCR 15 held exactly the service public key's measurement when
  * quoted. It does not show when, or by what, PCR 15 was extended.
  */
 export function verifyPlatformEvidence(evidence: PlatformEvidence, options: PlatformVerifyOptions): PlatformVerification {
