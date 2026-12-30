@@ -482,7 +482,7 @@ async function readOnlyScenario(world: World): Promise<void> {
   assert.match(status.output, /3 auditor\(s\), 3 with the KBF role/)
   assert.match(status.output, new RegExp(`epoch ${EPOCH}; multipliers active`))
   assert.match(status.output, /KBF slot 0: enabled; .*highest bonus seller 20%, buyer 20%; can revoke bonuses/)
-  assert.match(status.output, new RegExp(`claimable 0 epoch\\(s\\) after an epoch ends; first epoch ${EPOCH}; paid from epoch ${EPOCH}; KBF credits the pool`))
+  assert.match(status.output, new RegExp(`claimable once an epoch ends; first epoch ${EPOCH}; paid from epoch ${EPOCH}; KBF credits the pool`))
   assert.match(status.output, /reports needed SAME 1, DIFF 2 per check/)
   for (const address of Object.values(suite.addresses)) assert.ok(status.output.includes(getAddress(address)), `${address} is shown`)
   const stranger = runCli(world, auditor, ['v2-status', '--auditor', testWallet().address])
