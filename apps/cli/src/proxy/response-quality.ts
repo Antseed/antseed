@@ -544,6 +544,11 @@ export class SseStreamTracker {
    */
   droppedInTranslation(): boolean {
     this.readRest()
+    return this.droppedSoFar()
+  }
+
+  /** The same while the stream still goes on, from the events that are complete: once true, it stays true. */
+  droppedSoFar(): boolean {
     return this.endedOnce && (this.continued || this.lostAnswer)
   }
 

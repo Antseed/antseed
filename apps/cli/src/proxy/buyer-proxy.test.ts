@@ -10963,13 +10963,13 @@ async function streamOverHttp(options: {
   method?: string
   /** How the seller's chunks split `frames`: as one, by the byte, or as one that is also the last. */
   chunks?: 'one' | 'bytes' | 'last'
-  /** What the seller sends after `frames`, in a chunk of its own that is the last. */
-  last?: string
+  /** The chunks the seller sends after `frames`; when it closes, the last of them ends the stream. */
+  then?: string[]
   onReply?: (res: ServerResponse) => void
   /** `replyClosed` settles once the buyer has let go of the reply. */
   request?: (port: number, path: string, body: string, replyClosed: Promise<void>) => ReturnType<typeof collectStreamingHttpOutcome>
 }) {
-  const { frames, last = '', end = 'closes', seller = 'openai-chat-completions', path = '/v1/chat/completions', statusCode = 200 } = options
+  const { frames, then = [''], end = 'closes', seller = 'openai-chat-completions', path = '/v1/chat/completions', statusCode = 200 } = options
   const peer = makePeer('c', ['openai'])
   peer.providerServiceApiProtocols = { openai: { services: { 'example-model': [seller] } } }
   const { events, telemetry } = makeTelemetry()
@@ -10988,9 +10988,9 @@ async function streamOverHttp(options: {
     const parts = chunks === 'bytes' ? Array.from(Buffer.from(frames), (byte) => Buffer.of(byte)) : [Buffer.from(frames)]
     for (const data of parts) callbacks.onResponseChunk?.({ requestId: sent.requestId, data, done: chunks === 'last' })
     if (chunks === 'last') return { ...start, body: Buffer.from(frames) }
+    then.forEach((data, index) => callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(data), done: end === 'closes' && index === then.length - 1 }))
     if (end !== 'closes') throw STREAM_END_ERRORS[end]()
-    callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(last), done: true })
-    return { ...start, body: Buffer.from(frames + last) }
+    return { ...start, body: Buffer.from(frames + then.join('')) }
   }
   let noteReplyClosed!: () => void
   const replyClosed = new Promise<void>((resolve) => { noteReplyClosed = resolve })
@@ -11269,43 +11269,56 @@ test('a translated stream whose end came before the last of its text is never a 
   }
 })
 
-test('a translated stream with the end and more text in its last chunk tells the client it failed, not that it ended', async (t) => {
+test('a translated stream with more text after its end tells the client it failed, however the seller splits it', async (t) => {
   const messagesTail = namedEvent('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'tail' } })
+  const messagesEnd = namedEvent('message_stop')
   const responsesTail = namedEvent('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'tail' })
   const responsesEnd = namedEvent('response.completed', { response: { id: 'r1', status: 'completed', output: [] } })
-  const sellers = {
+  const messagesStopped = MESSAGES_HALF + messagesStop('end_turn')
+  // What the seller sends first, then its other chunks: the last one ends the stream, and most sellers send it empty.
+  const sellers: Partial<Record<ServiceApiProtocol, Array<[label: string, frames: string, then: string[]]>>> = {
     'anthropic-messages': [
-      ['stop reason, then text and the last event', MESSAGES_HALF + messagesStop('end_turn'), messagesTail + namedEvent('message_stop')],
-      ['stop reason, then text', MESSAGES_HALF + messagesStop('end_turn'), messagesTail],
-      ['stop reason, then text with no blank line after it', MESSAGES_HALF + messagesStop('end_turn'), messagesTail.trimEnd()],
+      ['text and the last event in the last chunk', messagesStopped, [messagesTail + messagesEnd]],
+      ['text in the last chunk', messagesStopped, [messagesTail]],
+      ['text with no blank line after it in the last chunk', messagesStopped, [messagesTail.trimEnd()]],
+      ['the stop reason, text and the last event in one chunk', MESSAGES_HALF, [messagesStop('end_turn') + messagesTail + messagesEnd, '']],
+      ['text, then the last event', messagesStopped, [messagesTail, messagesEnd, '']],
+      ['text and the last event', messagesStopped, [messagesTail + messagesEnd, '']],
     ],
     'openai-responses': [
-      ['the last event, then text', RESPONSES_HALF, responsesEnd + responsesTail],
-      ['the last event, then text with no blank line after it', RESPONSES_HALF, responsesEnd + responsesTail.trimEnd()],
+      ['the last event and text in the last chunk', RESPONSES_HALF, [responsesEnd + responsesTail]],
+      ['the last event and text with no blank line after it in the last chunk', RESPONSES_HALF, [responsesEnd + responsesTail.trimEnd()]],
+      ['the last event and text in one chunk', RESPONSES_HALF, [responsesEnd + responsesTail, '']],
     ],
     'openai-chat-completions': [
-      ['finish reason, text and [DONE]', CHAT_HALF, CHAT_STOP + chatEvent({ content: 'tail' }) + DONE],
+      ['finish reason, text and [DONE] in the last chunk', CHAT_HALF, [CHAT_STOP + chatEvent({ content: 'tail' }) + DONE]],
+      ['finish reason, text and [DONE] in one chunk', CHAT_HALF, [CHAT_STOP + chatEvent({ content: 'tail' }) + DONE, '']],
+      ['finish reason, then text, then [DONE]', CHAT_HALF, [CHAT_STOP, chatEvent({ content: 'tail' }), DONE, '']],
     ],
-  } as const
+  }
   const clients = {
-    'openai-chat-completions': { path: '/v1/chat/completions', error: /"error":\{/, ended: /\[DONE\]|"finish_reason":"/ },
-    'anthropic-messages': { path: '/v1/messages', error: /event: error/, ended: /message_stop/ },
-    'openai-responses': { path: '/v1/responses', error: /event: response\.failed/, ended: /response\.completed/ },
+    'openai-chat-completions': { path: '/v1/chat/completions', error: /"error":\{/g, ended: /\[DONE\]|"finish_reason":"/ },
+    'anthropic-messages': { path: '/v1/messages', error: /event: error/g, ended: /message_stop/ },
+    'openai-responses': { path: '/v1/responses', error: /event: response\.failed/g, ended: /response\.completed/ },
   } as const
-  for (const seller of Object.keys(sellers) as Array<keyof typeof sellers>) {
+  for (const [seller, splits] of Object.entries(sellers) as Array<[ServiceApiProtocol, NonNullable<(typeof sellers)[ServiceApiProtocol]>]>) {
     for (const client of (Object.keys(clients) as Array<keyof typeof clients>).filter((protocol) => protocol !== seller)) {
       const { path, error, ended } = clients[client]
-      for (const [label, frames, last] of sellers[seller]) {
-        await t.test(`${seller} to ${client}: ${label}`, async () => {
-          const run = await streamOverHttp({ seller, path, frames, last })
-          assert.match(run.outcome.body, /half/)
-          assert.match(run.outcome.body, error)
-          assert.doesNotMatch(run.outcome.body, ended)
-          assert.equal(run.ended, 'told')
-          assert.equal(run.outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted')
-          assert.equal(run.telemetry, 'failed')
-          assert.ok(!run.routerResults.includes(true), 'no success for the seller')
-        })
+      for (const [label, frames, then] of splits) {
+        for (const end of ['closes', LOST] as const) {
+          // A connection lost before that event is whole: the client already has its end, and is broken off (tested below).
+          if (end === LOST && seller === 'openai-responses' && label.includes('no blank line')) continue
+          await t.test(`${seller} to ${client}: ${label}, ${end}`, async () => {
+            const run = await streamOverHttp({ seller, path, frames, then, end })
+            assert.match(run.outcome.body, /half/)
+            assert.equal(run.outcome.body.match(error)?.length, 1, 'told once')
+            assert.doesNotMatch(run.outcome.body, ended)
+            assert.equal(run.ended, 'told')
+            assert.equal(run.outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted')
+            assert.equal(run.telemetry, 'failed')
+            assert.ok(!run.routerResults.includes(true), 'no success for the seller')
+          })
+        }
       }
     }
   }
@@ -11368,17 +11381,27 @@ test('a broken stream that cannot be flushed is destroyed at once', async (t) =>
   assert.deepEqual(flushLimits.map((call) => (call.result as unknown as { _destroyed: boolean })._destroyed), [true])
 })
 
-test('a translated stream that goes on after its last event is broken off', async () => {
-  for (const end of ['closes', LOST] as const) {
-    const run = await streamOverHttp({
-      seller: 'openai-responses',
-      frames: RESPONSES_HALF + namedEvent('response.completed', { response: { id: 'r1', status: 'completed', output: [] } })
-        + namedEvent('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'tail' }),
-      end,
-    })
-    assert.equal(run.ended, 'broken off', end)
-    assert.equal(run.telemetry, 'failed', end)
-    assert.ok(!run.routerResults.includes(true), end)
+test('a translated stream that goes on after its last event is told so, or broken off when the client already has its end', async () => {
+  const completed = namedEvent('response.completed', { response: { id: 'r1', status: 'completed', output: [] } })
+  const tail = namedEvent('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'tail' })
+  const stopped = messagesStop('end_turn') + namedEvent('message_stop')
+  const messagesTail = namedEvent('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'tail' } })
+  for (const [seller, frames, then, ended] of [
+    ['openai-responses', RESPONSES_HALF + completed + tail, [''], 'told'],
+    ['openai-responses', RESPONSES_HALF + completed, [tail, ''], 'broken off'],
+    ['openai-responses', RESPONSES_HALF + completed + tail.trimEnd(), [''], 'broken off'],
+    ['anthropic-messages', MESSAGES_HALF + stopped + messagesTail, [''], 'told'],
+    ['anthropic-messages', MESSAGES_HALF + stopped, [messagesTail, ''], 'broken off'],
+  ] as const) {
+    for (const end of ['closes', LOST] as const) {
+      const label = `${seller}, ${JSON.stringify(frames.slice(-40))}, ${then.length} more, ${end}`
+      const run = await streamOverHttp({ seller, frames, then: [...then], end })
+      assert.equal(run.ended, ended, label)
+      assert.equal(/\[DONE\]/.test(run.outcome.body), ended === 'broken off', label)
+      assert.doesNotMatch(run.outcome.body, /tail/, label)
+      assert.equal(run.telemetry, 'failed', label)
+      assert.ok(!run.routerResults.includes(true), label)
+    }
   }
 })
 
