@@ -23,7 +23,7 @@ function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
     verifier.lastTickAt === null ? null : `last tick ${formatRelative(verifier.lastTickAt)}`,
   ].filter(Boolean).join(' · ')
   const hasIssues = verifier.issues.length > 0
-  const dotClass = hasIssues ? 'gc-attention' : (verifier.notStarted || verifier.idle) ? 'gc-attention gc-attention--idle' : 'gc-attention gc-attention--ok'
+  const dotClass = hasIssues ? 'gc-attention' : (verifier.notStarted || verifier.idle || verifier.unmonitored) ? 'gc-attention gc-attention--idle' : 'gc-attention gc-attention--ok'
   return (
     <div className="gc-stack gc-stack--tight gc-verifier-status" role="status">
       <span className={`gc-status-line gc-status-line--${hasIssues ? 'attention' : 'ok'}`}>
@@ -33,6 +33,9 @@ function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {
       </span>
       {!hasIssues && verifier.notStarted && (
         <span className="gc-verifier-status__text">Run antseed verifier watch to start auditing and submitting.</span>
+      )}
+      {verifier.unmonitored && (
+        <span className="gc-verifier-status__text">This antseed verifier watch is from an older CLI, so nothing is alerted when it stops. Update the CLI and restart it.</span>
       )}
       {hasIssues && (
         <ul className="gc-list">

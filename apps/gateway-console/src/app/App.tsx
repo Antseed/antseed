@@ -8,9 +8,9 @@ import { SellerShell } from '../components/SellerShell'
 import { ErrorAlert, LoadingRows } from '../components/ui'
 import { canOpen, isSellerPage, movedPagePath, viewerFor, type PageId, NAV_ITEMS } from '../lib/nav'
 import { useBranding, useMe } from '../lib/queries'
-import { navigate, parseLocation, useLocation } from '../lib/router'
+import { navigate, parseLocation, pathWithoutParam, useLocation } from '../lib/router'
 import { EnrollPage, LoginPage } from '../pages/Auth'
-import { ConsoleContext, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
+import { ConsoleContext, linkedWorkspace, pickWorkspace, rememberedWorkspace, rememberWorkspace, type ConsoleContextValue } from './context'
 
 const loaders: Record<PageId, () => Promise<{ default: ComponentType }>> = {
   overview: () => import('../pages/Overview'),
@@ -81,13 +81,23 @@ function isPageId(value: string): value is PageId {
 
 function MemberConsole({ me, page }: { me: Me; page: string }) {
   const [workspaceId, setWorkspaceId] = useState<string | null>(() => pickWorkspace(me, rememberedWorkspace())?.id ?? null)
-  const workspace = pickWorkspace(me, workspaceId)
   const queryClientInstance = useQueryClient()
   const location = useLocation()
+  const linked = linkedWorkspace(me, location.query)
+  const workspace = pickWorkspace(me, linked ?? workspaceId)
   const moved = movedPagePath(location.page, location.rest)
   useEffect(() => {
     if (moved) navigate(moved, { replace: true })
   }, [moved])
+  // A link's workspace becomes the open one; without the parameter, the switcher works as usual again.
+  useEffect(() => {
+    if (moved || !location.query.has('workspace')) return
+    if (linked) {
+      rememberWorkspace(linked)
+      setWorkspaceId(linked)
+    }
+    navigate(pathWithoutParam(location, 'workspace'), { replace: true })
+  }, [moved, linked, location])
 
   const value = useMemo<ConsoleContextValue | null>(() => {
     if (!workspace) return null

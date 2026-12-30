@@ -70,6 +70,8 @@ export function withConfirm<T extends object>(body: T, options?: SaveOptions): T
 type QueryValue = string | number | boolean | null | undefined
 type Query = { [key: string]: QueryValue } | object
 
+const verifierScope = (includeVerifier: boolean): Query => (includeVerifier ? {} : { verifier: 'omit' })
+
 export function buildQuery(query: Query | undefined): string {
   if (!query) return ''
   const params = new URLSearchParams()
@@ -188,7 +190,8 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       revoke: (keyId: string) => post<ApiKey>(`/keys/${id(keyId)}/revoke`),
     },
     alerts: {
-      get: (workspaceId: string) => get<AlertsConfig>(`/workspaces/${id(workspaceId)}/alerts`),
+      /** Without `includeVerifier` the gateway leaves verifier data out, also when the caller's role would allow it by now. */
+      get: (workspaceId: string, includeVerifier = false) => get<AlertsConfig>(`/workspaces/${id(workspaceId)}/alerts`, verifierScope(includeVerifier)),
       saveSettings: (workspaceId: string, settings: AlertSettingsInput) => put<AlertSettings>(`/workspaces/${id(workspaceId)}/alerts/settings`, settings),
       createDestination: (workspaceId: string, input: AlertDestinationInput) => post<AlertDestinationCreated>(`/workspaces/${id(workspaceId)}/alerts/destinations`, input),
       updateDestination: (workspaceId: string, destinationId: string, changes: Partial<AlertDestinationInput>) =>
@@ -197,7 +200,7 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       rotateSecret: (workspaceId: string, destinationId: string) => post<AlertDestinationCreated>(`/workspaces/${id(workspaceId)}/alerts/destinations/${id(destinationId)}/rotate-secret`),
       test: (workspaceId: string, destinationId: string) => post<AlertTestResult>(`/workspaces/${id(workspaceId)}/alerts/destinations/${id(destinationId)}/test`),
       deleteDestination: (workspaceId: string, destinationId: string) => request<{ ok: true }>('DELETE', `/workspaces/${id(workspaceId)}/alerts/destinations/${id(destinationId)}`),
-      deliveries: (workspaceId: string) => get<AlertDelivery[]>(`/workspaces/${id(workspaceId)}/alerts/deliveries`),
+      deliveries: (workspaceId: string, includeVerifier = false) => get<AlertDelivery[]>(`/workspaces/${id(workspaceId)}/alerts/deliveries`, verifierScope(includeVerifier)),
     },
     adminTokens: {
       list: () => get<AdminToken[]>('/admin-tokens'),

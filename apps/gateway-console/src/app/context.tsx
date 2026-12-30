@@ -34,6 +34,12 @@ export function pickWorkspace(me: Me, remembered: string | null): WorkspaceSumma
   return entries.find((ws) => ws.id === remembered) ?? entries.find((ws) => ws.isDefault) ?? entries[0] ?? null
 }
 
+/** The workspace a link asks for (`?workspace=<id>`, as verifier alerts do); null without one the member can open. */
+export function linkedWorkspace(me: Me, query: URLSearchParams): string | null {
+  const id = query.get('workspace')
+  return me.workspaces.find((entry) => entry.workspace.id === id)?.workspace.id ?? null
+}
+
 /** Usage/log filter for the current scope: the open workspace, narrowed to the member unless they administer it. */
 export function useScopeFilter(): { workspace: string; member?: string } {
   const { workspace, viewer, me } = useConsole()

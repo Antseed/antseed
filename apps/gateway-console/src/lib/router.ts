@@ -39,6 +39,14 @@ export function navigate(path: string, options: { replace?: boolean } = {}): voi
   listeners.forEach((listener) => listener())
 }
 
+/** The path of `location` without one query parameter, for `navigate`. */
+export function pathWithoutParam({ page, rest, query, hash }: Location, name: string): string {
+  const left = new URLSearchParams(query)
+  left.delete(name)
+  const search = left.toString()
+  return `${[page, ...rest].map(encodeURIComponent).join('/')}${search ? `?${search}` : ''}${hash ? `#${hash}` : ''}`
+}
+
 /** Calls `listener` after every console navigation, including back and forward. */
 export function subscribeLocation(listener: () => void): () => void {
   listeners.add(listener)

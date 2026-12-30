@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { environmentManager, QueryClient, QueryObserver } from '@tanstack/react-query'
-import { ConsoleApiError } from '../api/client'
-import type { AlertsConfig } from '../api/types'
+import { ConsoleApiError, createApiClient } from '../api/client'
+import type { AlertsConfig, Me } from '../api/types'
+import { linkedWorkspace, pickWorkspace } from '../app/context'
 import {
   alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, newDestinationInput,
   verifierAttention, verifierStatusText,
 } from './alerts'
 import { canManageVerifierAlerts } from './nav'
+import { parseLocation, pathWithoutParam } from './router'
 import {
   ALERTS_VERIFIER_POLL_MS, ALERTS_VERIFIER_REDISCOVER_MS, alertDeliveriesQueryOptions, alertsConfigQueryOptions, alertsRefetchInterval,
   isTerminalAlertsError,
@@ -74,6 +76,8 @@ describe('verifier alerts', () => {
   it('say how the verifier is doing in one line', () => {
     expect(verifierStatusText(verifier)).toBe('Verifier running')
     expect(verifierStatusText({ ...verifier, issues: [issue('a')] })).toBe('Verifier: 1 issue')
+    // A watch from an older CLI, known only by its lock.
+    expect(verifierStatusText({ ...verifier, unmonitored: true, lastTickAt: null, epoch: null })).toBe('Verifier running, not monitored')
     expect(verifierStatusText({ ...verifier, running: false, issues: [issue('a'), issue('b')] })).toBe('Verifier stopped')
     expect(verifierStatusText({ ...verifier, running: false, notStarted: true, lastTickAt: null, epoch: null, issues: [] })).toBe('Verifier not started yet')
     expect(verifierStatusText({ ...verifier, running: false, notStarted: true, issues: [issue('a')] })).toBe('Verifier: 1 issue')
@@ -236,6 +240,49 @@ describe('verifier alerts', () => {
     expect(verifierAttention(withIssue, new ConsoleApiError(502, 'bad_gateway', 'busy'))).toBe('Verifier run failed')
     // Live server capability revocation clears the nav dot even before /me refreshes.
     expect(verifierAttention({ ...withIssue, canManageVerifier: false })).toBeNull()
+  })
+
+  it('a client that still reads as a workspace admin never caches verifier data while the server role changes', async () => {
+    let role: 'member' | 'admin' = 'member'
+    // As the gateway answers: verifier data for an org admin, unless the request says to leave it out.
+    const fetch = vi.fn(async (input: string) => {
+      const url = new URL(input, 'https://gateway.example.test')
+      const privileged = role === 'admin' && url.searchParams.get('verifier') !== 'omit'
+      const body = url.pathname.endsWith('/deliveries')
+        ? (privileged ? [{ id: 1, destinationId: 'd', eventType: 'verifier.stopped', summary: 's', ok: true, error: null, at: 1 }] : [])
+        : { settings: {}, destinations: [], emailAvailable: false, canManageVerifier: privileged, verifierAvailable: privileged, verifier: privileged ? verifier : null }
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+    })
+    const { alerts } = createApiClient(fetch)
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } })
+    try {
+      const read = async (includeVerifier: boolean) => {
+        const config = await client.fetchQuery({ ...alertsConfigQueryOptions('ws_default', includeVerifier, true, alerts.get), staleTime: 0 })
+        const deliveries = await client.fetchQuery({ ...alertDeliveriesQueryOptions('ws_default', includeVerifier, alerts.deliveries), staleTime: 0 })
+        return [config.verifier !== null, deliveries.length > 0]
+      }
+      for (const next of ['member', 'admin', 'member'] as const) {
+        role = next
+        expect(await read(false)).toEqual([false, false])
+      }
+      role = 'admin'
+      expect(await read(true)).toEqual([true, true])
+      expect(await read(false)).toEqual([false, false])
+    } finally {
+      client.clear()
+    }
+  })
+
+  it('open the workspace their link names, when the member can open it', () => {
+    const workspace = (id: string, isDefault: boolean) => ({ workspace: { id, name: id, isDefault }, role: 'admin' })
+    const me = { workspaces: [workspace('ws_default', true), workspace('ws_team', false)] } as unknown as Me
+    const link = parseLocation('/console/alerts', '?workspace=ws_default&tab=a%20b', '#top')
+    // The member used another workspace last.
+    expect(pickWorkspace(me, linkedWorkspace(me, link.query) ?? 'ws_team')?.id).toBe('ws_default')
+    expect(linkedWorkspace(me, new URLSearchParams('workspace=ws_gone'))).toBeNull()
+    expect(linkedWorkspace(me, new URLSearchParams())).toBeNull()
+    expect(pathWithoutParam(link, 'workspace')).toBe('alerts?tab=a+b#top')
+    expect(pathWithoutParam(parseLocation('/console/alerts', '?workspace=ws_default'), 'workspace')).toBe('alerts')
   })
 
   it('immediately hides cached verifier issues, destination status and deliveries when an org admin is demoted', () => {

@@ -9,6 +9,9 @@ import { isDepositPending } from './channels'
  * them), the second names the shape. Never cache a projection (e.g. only a
  * workspace's routing policy) under a full object's key: select it instead.
  */
+const alertsScope = (workspaceId: string) => ['alerts', workspaceId] as const
+const alertsKey = (workspaceId: string, includeVerifier = false) => [...alertsScope(workspaceId), includeVerifier ? 'verifier' : 'workspace'] as const
+
 export const qk = {
   /** Every query of one resource group, for invalidation. */
   group: (name: 'workspaces' | 'members' | 'keys' | 'requests' | 'routing' | 'presets' | 'channels' | 'invites') => [name] as const,
@@ -34,9 +37,9 @@ export const qk = {
   deposits: (workspaceId: string) => ['deposits', workspaceId] as const,
   billingProfile: (workspaceId: string) => ['billing-profile', workspaceId] as const,
   statements: (workspaceId: string) => ['statements', workspaceId] as const,
-  alertsScope: (workspaceId: string) => ['alerts', workspaceId] as const,
-  alerts: (workspaceId: string, includeVerifier = false) => ['alerts', workspaceId, includeVerifier ? 'verifier' : 'workspace'] as const,
-  alertDeliveries: (workspaceId: string, includeVerifier = false) => ['alerts', workspaceId, includeVerifier ? 'verifier' : 'workspace', 'deliveries'] as const,
+  alertsScope,
+  alerts: alertsKey,
+  alertDeliveries: (workspaceId: string, includeVerifier = false) => [...alertsKey(workspaceId, includeVerifier), 'deliveries'] as const,
   statement: (workspaceId: string, period: string) => ['statements', workspaceId, period] as const,
   channels: (workspaceId: string, all: boolean) => ['channels', workspaceId, all] as const,
   /** Authorized-wallet status of every workspace the viewer can open (markers). */
@@ -230,11 +233,11 @@ export function alertsConfigQueryOptions(
   workspaceId: string,
   includeVerifier = false,
   enabled = true,
-  fetchAlerts: (id: string) => Promise<AlertsConfig> = api.alerts.get,
+  fetchAlerts: (id: string, includeVerifier: boolean) => Promise<AlertsConfig> = api.alerts.get,
 ) {
   return queryOptions({
     queryKey: qk.alerts(workspaceId, includeVerifier),
-    queryFn: () => fetchAlerts(workspaceId),
+    queryFn: () => fetchAlerts(workspaceId, includeVerifier),
     enabled,
     refetchInterval: (query) => alertsRefetchInterval(query.state.data, query.state.error),
   })
@@ -243,11 +246,11 @@ export function alertsConfigQueryOptions(
 export function alertDeliveriesQueryOptions(
   workspaceId: string,
   includeVerifier = false,
-  fetchDeliveries: (id: string) => ReturnType<typeof api.alerts.deliveries> = api.alerts.deliveries,
+  fetchDeliveries: (id: string, includeVerifier: boolean) => ReturnType<typeof api.alerts.deliveries> = api.alerts.deliveries,
 ) {
   return queryOptions({
     queryKey: qk.alertDeliveries(workspaceId, includeVerifier),
-    queryFn: () => fetchDeliveries(workspaceId),
+    queryFn: () => fetchDeliveries(workspaceId, includeVerifier),
     refetchInterval: 30_000,
   })
 }
