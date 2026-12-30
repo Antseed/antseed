@@ -19,6 +19,10 @@ import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/pay
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { estimateRequestPromptTokens, parseResponseUsage, promptForChecks, requestSentPricing } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
+import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
+import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js';
+import type { MeteringStorage } from '../src/metering/storage.js';
+import type { UsageReceipt } from '../src/types/metering.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
@@ -239,8 +243,14 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   for (const [name, pricing, input, output, cost] of cases) {
     it(`bills ${name}, and the buyer prices and signs the same`, async () => {
       await openChannel(pricing);
-      const served = await serve(provider(pricing, anthropicStream(input, output)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+      const receipts: UsageReceipt[] = [];
+      const metering = { insertEvent() {}, insertReceipt(receipt: UsageReceipt) { receipts.push(receipt); }, upsertSession() {} } as unknown as MeteringStorage;
+      const sessionTracker = new SellerSessionTracker(SELLER, metering, new ReceiptGenerator({ peerId: SELLER.peerId, sign: () => 'f'.repeat(128) }), {}, { onSessionUpdated() {}, onSessionFinalized() {} });
+      const served = await serve(provider(pricing, anthropicStream(input, output)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, {}, null, { sessionTracker });
+      sessionTracker.clearTimers();
       expect(served.spent).toBe(cost);
+      // The seller's own record comes to the same, before its rounding to cents.
+      expect(receipts.map(({ unitPriceCentsPerThousandTokens, tokens }) => Math.round(unitPriceCentsPerThousandTokens * tokens.totalTokens * 10))).toEqual([Number(cost)]);
       expect(served.needAuth?.lastRequestCost).toBe(String(cost));
       // The cost the answer itself shows, in USD.
       const shown = [...served.response.body.toString().matchAll(/"estimated_cost":([^,}]+)/g)].at(-1)![1];
