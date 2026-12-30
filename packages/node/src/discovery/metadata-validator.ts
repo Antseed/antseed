@@ -461,6 +461,10 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
             errors.push({ field, message: "A cache-write price or context tiers must belong to a service listed in providers[].services" });
           }
           for (const message of extendedTokenPricingProblems(servicePricing, field)) errors.push({ field, message });
+          // A request names its provider in any case, so it would not say which of the two prices it takes.
+          if (metadata.providers.some((other) => other.provider !== p.provider && other.provider.toLowerCase() === p.provider.toLowerCase())) {
+            errors.push({ field, message: "A provider with a cache-write price or context tiers must not have the name of another one in other letter case" });
+          }
         }
       }
     }

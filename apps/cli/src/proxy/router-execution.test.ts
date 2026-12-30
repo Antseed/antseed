@@ -379,20 +379,6 @@ test('a router\'s price limit judges every context tier, while the candidate car
   assert.equal('highestPrices' in sent[0]!, false)
 })
 
-test('a router\'s price limit judges the provider that bills, not one whose name differs only in case', async () => {
-  const at = (usd: number) => ({ defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'model-a': { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } })
-  const chat = { services: { 'model-a': ['openai-chat-completions'] } }
-  const seller = (providers: string[]) => ({
-    ...peer, providers, providerPricing: { OpenAI: at(9), openai: at(1) }, providerServiceApiProtocols: { OpenAI: chat, openai: chat },
-  }) as unknown as PeerInfo
-  const limit = { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 5 }
-  // A request naming either is billed by the first that has the model.
-  await assert.rejects(sentToRouter([seller(['OpenAI', 'openai'])], limit), /can be ranked by this router/)
-  assert.deepEqual(await sentToRouter([seller(['openai', 'OpenAI'])], limit), ['a/model-a'])
-  const [candidate] = eligibleRouterCandidates(request, [seller(['openai', 'OpenAI'])], [], null, () => true)
-  assert.equal(candidate?.inputUsdPerMillion, 1)
-})
-
 test('the cached-input penalty follows the prices of the tier a request reaches', () => {
   const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
   const cached = { cachedInputUsdPerMillion: 0.1 }

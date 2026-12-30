@@ -82,6 +82,10 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     expect(fieldsOf(with_({ defaultPricing: { ...FLAT, cacheWriteUsdPerMillion: 1 } as never }))).toContain('providers[0].defaultPricing');
     expect(fieldsOf(with_({ services: ['flat'], serviceCategories: undefined }))).toContain('providers[0].servicePricing.long');
     expect(fieldsOf(with_({ servicePricing: { long: { ...EXTENDED, contextTiers: [] } } }))).toContain('providers[0].servicePricing.long');
+    // Beside a provider whose name differs only in case; several upstreams of one name are one provider.
+    const beside = (provider: string) => ({ ...seller(), providers: [...seller().providers, { ...seller().providers[0]!, provider, servicePricing: { flat: FLAT, long: FLAT } }] });
+    expect(fieldsOf(beside('OpenAI'))).toEqual(['providers[0].servicePricing.long']);
+    expect(fieldsOf(beside('openai'))).toEqual([]);
     // Signed like a service without a cached-input price, which bills cache hits at its input price.
     expect(fieldsOf(with_({ servicePricing: { long: { ...EXTENDED, cachedInputUsdPerMillion: 1e-46 } } }))).toContain('providers[0].servicePricing.long');
   });

@@ -3,7 +3,6 @@ import {
   compareNetworkServiceOfferPrice,
   isRouteFreeByPrice,
   isServiceHealthFailing,
-  namedProviderFor,
   providerServiceHealthFor,
   resolveServiceProtocol,
   serviceOfferType,
@@ -192,14 +191,6 @@ export function isRequestedServiceMatch(advertisedService: string, requestedServ
   return !CODING_ONLY_SERVICE_ID.test(advertisedService)
 }
 
-/**
- * Whether a request sent to this offer is billed at it. Of two provider names that differ only in case, the
- * buyer is billed by the first that has the service, so the other's price must pass no cap and win no ranking.
- */
-export function isBilledOffer(peer: PeerInfo, { provider, serviceId }: Pick<NetworkServiceOffer, 'provider' | 'serviceId'>): boolean {
-  return (namedProviderFor(peer, provider, serviceId) ?? provider) === provider
-}
-
 function findAdvertisedServiceOffers(
   peer: PeerInfo,
   provider: string,
@@ -216,8 +207,7 @@ function findAdvertisedServiceOffers(
     includeFailing,
     modelKey: requestedKey,
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
-      && (routerTakes ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService))
-      && isBilledOffer(peer, { provider: offerProvider, serviceId }),
+      && (routerTakes ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService)),
   })
   if (!routerTakes) return offers
   return offers.filter((offer) => {
@@ -280,8 +270,7 @@ export function findExactAdvertisedServiceOffer(
     includeFailing,
     modelKey,
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
-      && advertisedService.trim().toLowerCase() === wantedService
-      && isBilledOffer(peer, { provider: offerProvider, serviceId: advertisedService }),
+      && advertisedService.trim().toLowerCase() === wantedService,
   })
   // Two services can differ only in case: the exact one is sent and billed.
   return offers.find((offer) => offer.serviceId === serviceId) ?? offers[0] ?? null

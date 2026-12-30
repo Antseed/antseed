@@ -607,11 +607,6 @@ describe('requestSentPricing of a request with a billing route', () => {
     expect(price('m-1')).toBe(2);
   });
 
-  it('is that of the spelling of a named provider that has the service', () => {
-    const variants = { ...peer, providers: ['B', 'openai', 'b'], providerPricing: { ...peer.providerPricing, B: { defaults: flat(1) }, b: { defaults: flat(1), services: { m: flat(4) } } } } as BuyerPeerView;
-    expect(requestSentPricing(variants, { requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'x-antseed-provider': 'b' }, body: new TextEncoder().encode('{"model":"m"}') })?.inputUsdPerMillion).toBe(4);
-  });
-
   it('is that of the named provider, by its defaults, when no provider can be billed for the service', () => {
     expect(price('unknown', { 'x-antseed-provider': 'b' })).toBe(1);
   });

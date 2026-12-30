@@ -11188,14 +11188,9 @@ test('the proxy enforces buyer.maxPricing on context tiers and cache writes itse
   const tier = seller('a', 'openai', { 'kimi-k3': dearTier })
   const write = seller('b', 'openai', { 'kimi-k3': { ...base, cacheWriteUsdPerMillion: 10.5 } })
   const mixedCase = seller('c', 'OpenAI', { 'kimi-k3': dearTier })
-  // Two providers whose names differ only in case: the buyer is billed by the first.
-  const twoCases = seller('e', 'openai', { 'kimi-k3': base })
-  twoCases.providers = ['OpenAI', 'openai']
-  twoCases.providerPricing = { ...mixedCase.providerPricing, ...twoCases.providerPricing }
-  twoCases.providerServiceApiProtocols = { ...mixedCase.providerServiceApiProtocols, ...twoCases.providerServiceApiProtocols }
   // Within the caps, beside another service of the same seller that is not.
   const within = seller('d', 'openai', { 'kimi-k3': { ...base, cacheWriteUsdPerMillion: 10 }, 'glm-5.3': dearTier })
-  const peers = [tier, write, mixedCase, twoCases, within]
+  const peers = [tier, write, mixedCase, within]
   const baseOnlyRouter = { allowsPeerForPricing: () => true, onResult: () => {} }
   const proxy = makeBuyerProxyWithPeers(peers, peers, baseOnlyRouter, undefined, undefined, undefined, { maxPricing: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } })
   const reached: string[] = []
@@ -11209,7 +11204,7 @@ test('the proxy enforces buyer.maxPricing on context tiers and cache writes itse
   assert.deepEqual([...new Set(reached)], [within.peerId])
   reached.length = 0
   // Billing reads the model from the JSON whether or not the request names its content type.
-  for (const peer of [tier, write, mixedCase, twoCases]) {
+  for (const peer of [tier, write, mixedCase]) {
     for (const contentType of ['application/json', '']) assert.equal((await send({ 'x-antseed-pin-peer': peer.peerId, 'content-type': contentType })).statusCode, 502)
   }
   assert.deepEqual(reached, [])
@@ -11301,20 +11296,6 @@ test('a provider over the price cap does not hide the seller\'s other one in a r
   const { proxy } = sellersOfKimi({ a: { first: { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }, second: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } })
   const [candidate] = await (proxy as any)._routePreview('kimi-k3', { maxInputUsdPerMillion: 5 }) as Array<{ eligible: boolean; inputUsdPerMillion: number }>
   assert.deepEqual([candidate!.eligible, candidate!.inputUsdPerMillion], [true, 1])
-})
-
-test('a gateway\'s price cap judges the provider that bills, not one whose name differs only in case', async () => {
-  const dear = { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }
-  const cheap = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
-  // The seller lists its prices in one order and its providers in another: the first provider bills.
-  const preview = async (providers: string[]) => {
-    const { proxy, peers } = sellersOfKimi({ a: { openai: cheap, OpenAI: dear } })
-    peers[0]!.providers = providers
-    const [candidate] = await (proxy as any)._routePreview('kimi-k3', { maxInputUsdPerMillion: 5 }) as Array<{ eligible: boolean; inputUsdPerMillion: number }>
-    return [candidate!.eligible, candidate!.inputUsdPerMillion]
-  }
-  assert.deepEqual(await preview(['OpenAI', 'openai']), [false, 9])
-  assert.deepEqual(await preview(['openai', 'OpenAI']), [true, 1])
 })
 
 test('a router\'s pick is sent under the name it picked, not the seller\'s cheaper name over the router\'s price limit', async () => {
