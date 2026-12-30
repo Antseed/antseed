@@ -26,22 +26,42 @@ export function readImageDimensions(bytes: Uint8Array): ImageDimensions | null {
   return dimensions && dimensions.width > 0 && dimensions.height > 0 ? dimensions : null;
 }
 
-/** Base64 characters decoded first. Every format but JPEG has its size in the first 30 bytes. */
-const FIRST_BASE64_CHARS = 4 * 1024;
-/** A JPEG's size follows its metadata, which can be megabytes: decode up to this much, more than a seller plugin sends in one answer. */
-const MAX_BASE64_CHARS = 16 * 1024 * 1024;
+/** Base64 characters decoded at a time (a multiple of 4). Every format but JPEG has its size in the first 30 bytes. */
+const BASE64_CHARS = 4 * 1024;
 
 /** `readImageDimensions` for a base64 image, decoding only as much of it as its size needs. */
 export function readImageDimensionsFromBase64(text: string): ImageDimensions | null {
-  for (let limit = FIRST_BASE64_CHARS; ; limit *= 16) {
-    const { base64, whole } = base64Prefix(text, limit);
-    const bytes = base64Bytes(base64);
-    if (!bytes) return null;
-    const dimensions = readImageDimensions(bytes);
-    if (dimensions) return dimensions;
-    const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8;
-    if (!isJpeg || whole || limit >= MAX_BASE64_CHARS) return null;
-  }
+  const { base64, whole } = base64Prefix(text, BASE64_CHARS);
+  const bytes = base64Bytes(base64);
+  if (!bytes) return null;
+  const dimensions = readImageDimensions(bytes);
+  if (dimensions || whole || bytes[0] !== 0xff || bytes[1] !== 0xd8) return dimensions;
+  // A JPEG's size follows its metadata, however long that is.
+  const size = jpegDimensions(base64ByteReader(text.replace(/[\t\n\f\r ]+/g, '')));
+  return size && size.width > 0 && size.height > 0 ? size : null;
+}
+
+/** What `jpegDimensions` needs of a file's bytes. A `DataView` is one. */
+type ByteReader = Pick<DataView, 'byteLength' | 'getUint8' | 'getUint16'>;
+
+/** The bytes of `text` up to its first character that is not base64, decoded only where they are read. */
+function base64ByteReader(text: string): ByteReader {
+  const end = text.search(/[^A-Za-z0-9+/]/);
+  let chars = end === -1 ? text.length : end;
+  // One character over a group of four holds no whole byte, and does not decode.
+  if (chars % 4 === 1) chars -= 1;
+  let bytes: Uint8Array = new Uint8Array(0);
+  let start = 0;
+  const getUint8 = (offset: number): number => {
+    if (offset < start || offset >= start + bytes.length) {
+      // Three bytes are four characters: decode from the group that holds this one.
+      start = offset - (offset % 3);
+      const from = (start / 3) * 4;
+      bytes = base64Bytes(text.slice(from, Math.min(from + BASE64_CHARS, chars))) ?? new Uint8Array(0);
+    }
+    return bytes[offset - start] ?? 0;
+  };
+  return { byteLength: Math.floor((chars * 3) / 4), getUint8, getUint16: (offset) => (getUint8(offset) << 8) | getUint8(offset + 1) };
 }
 
 /**
@@ -104,11 +124,16 @@ function webpDimensions(view: DataView): ImageDimensions | null {
   return null;
 }
 
-function jpegDimensions(view: DataView): ImageDimensions | null {
+function jpegDimensions(view: ByteReader): ImageDimensions | null {
   if (view.byteLength < 2 || view.getUint16(0) !== 0xffd8) return null;
   let offset = 2;
   while (offset < view.byteLength) {
-    if (view.getUint8(offset) !== 0xff) return null;
+    if (view.getUint8(offset) !== 0xff) {
+      // A marker has to follow the start; after a later segment, decoders skip any other bytes before the next one.
+      if (offset === 2) return null;
+      offset += 1;
+      continue;
+    }
     // Any number of 0xFF fill bytes can come before the marker's code.
     while (offset < view.byteLength && view.getUint8(offset) === 0xff) offset += 1;
     if (offset >= view.byteLength) return null;

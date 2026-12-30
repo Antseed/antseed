@@ -52,6 +52,7 @@ describe('readImageDimensions', () => {
     ['a baseline JPEG', bytes(SOI, sof(0xc0, 1280, 720)), 1280, 720],
     ['a progressive JPEG', bytes(SOI, sof(0xc2, 1024, 1536)), 1024, 1536],
     ['a JPEG with metadata before its frame', bytes(SOI, segment(0xe0, ascii('JFIF\0')), segment(0xe1, [...SOI, ...sof(0xc0, 160, 120)]), sof(0xc0, 1536, 1024)), 1536, 1024],
+    ['a JPEG with extraneous bytes between segments', bytes(SOI, segment(0xe0, ascii('JFIF\0')), [0x00], sof(0xc0, 512, 512)), 512, 512],
     ['a JPEG with fill bytes before a marker', bytes(SOI, [0xff, 0xff, 0xff], sof(0xc0, 640, 480)), 640, 480],
     ['a JPEG with restart markers before its frame', bytes(SOI, [0xff, 0xd0, 0xff, 0x01], sof(0xc1, 640, 480)), 640, 480],
     ['a JPEG whose Huffman and arithmetic tables come first', bytes(SOI, sof(0xc4, 1, 2), sof(0xcc, 3, 4), sof(0xc8, 5, 6), sof(0xc0, 640, 480)), 640, 480],
@@ -122,6 +123,47 @@ describe('readImageDimensionsFromBase64', () => {
     const metadata = Array.from({ length: 4 }, () => segment(0xe2, Array<number>(65_000).fill(0)));
     const jpeg = bytes(SOI, ...metadata, sof(0xc2, 1536, 1024));
     expect(readImageDimensionsFromBase64(base64(jpeg))).toEqual({ width: 1536, height: 1024 });
+  });
+
+  it('finds the frame of a JPEG behind more than 12 MiB of comment segments', () => {
+    const comment = new Uint8Array(65_537);
+    comment[0] = 0xff;
+    comment[1] = 0xfe;
+    comment[2] = 0xff;
+    comment[3] = 0xff;
+    const frame = Uint8Array.from(sof(0xc0, 512, 512));
+    const jpeg = new Uint8Array(2 + 195 * comment.length + frame.length);
+    jpeg.set(SOI, 0);
+    for (let i = 0; i < 195; i += 1) jpeg.set(comment, 2 + i * comment.length);
+    jpeg.set(frame, 2 + 195 * comment.length);
+    expect(readImageDimensions(jpeg)).toEqual({ width: 512, height: 512 });
+    expect(readImageDimensionsFromBase64(base64(jpeg))).toEqual({ width: 512, height: 512 });
+  });
+
+  it('reads a JPEG frame wherever its header falls, with line breaks and extraneous bytes before it', () => {
+    for (let length = 9_190; length < 9_250; length += 1) {
+      const jpeg = bytes(SOI, segment(0xfe, Array<number>(length).fill(0)), [0x00, 0x11], sof(0xc0, 1280, 720), [0xff, 0xda], Array<number>(5_000).fill(0));
+      expect(readImageDimensionsFromBase64(base64(jpeg)), String(length)).toEqual({ width: 1280, height: 720 });
+      expect(readImageDimensionsFromBase64(base64(jpeg).replace(/(.{76})/g, '$1\r\n')), String(length)).toEqual({ width: 1280, height: 720 });
+    }
+  });
+
+  it('reads a large JPEG as far as it is base64', () => {
+    const text = base64(bytes(SOI, segment(0xfe, Array<number>(20_000).fill(0)), sof(0xc0, 1280, 720)));
+    for (const rest of ['', '=', 'A', 'AAAA', 'AAAAA', '!']) {
+      expect(readImageDimensionsFromBase64(text.replace(/=+$/, '') + rest), rest).toEqual({ width: 1280, height: 720 });
+    }
+    expect(readImageDimensionsFromBase64(`${text.slice(0, 10_000)}!${text.slice(10_000)}`)).toBeNull();
+    expect(readImageDimensionsFromBase64(text.slice(0, 20_000))).toBeNull();
+  });
+
+  it.each([['fill bytes', 0xff], ['extraneous bytes', 0x00]])('reads past 12 MiB of %s without stalling', (_name, value) => {
+    const jpeg = new Uint8Array(12 * 1024 * 1024 + 100).fill(value);
+    jpeg.set([...SOI, ...segment(0xe0, [0])]);
+    jpeg.set(sof(0xc0, 640, 480), jpeg.length - sof(0xc0, 640, 480).length);
+    const startedAt = performance.now();
+    expect(readImageDimensionsFromBase64(base64(jpeg))).toEqual({ width: 640, height: 480 });
+    expect(performance.now() - startedAt).toBeLessThan(3_000);
   });
 
   it('reads base64 with line breaks', () => {
