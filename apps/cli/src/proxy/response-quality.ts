@@ -137,8 +137,9 @@ class AnswerContent {
     if (reason === 'refusal' || reason === 'content_filter' || reason === 'stop_sequence' || reason === 'pause_turn') this.excused = true
   }
 
-  feed(event: Json): void {
-    if (protocolOf(event) === 'chat') {
+  /** `protocol`: the event's own (`protocolOf`), as for `endsStream` and `finishReasonOfEvent`. */
+  feed(event: Json, protocol: StreamProtocol | null): void {
+    if (protocol === 'chat') {
       for (const choice of event['choices'] as unknown[]) {
         const parsed = asObject(choice)
         if (!parsed) continue
@@ -202,8 +203,8 @@ function isStopReason(reason: unknown): boolean {
  * Responses API's last event (`response.failed` is an error, not an end). A chat stream ends choice by
  * choice (`ChatChoices`).
  */
-function endsStream(event: Json): boolean {
-  if (protocolOf(event) === 'chat') return false
+function endsStream(event: Json, protocol: StreamProtocol | null): boolean {
+  if (protocol === 'chat') return false
   const type = event['type']
   if (type === 'message_stop') return true
   if (type === 'message_delta') return isStopReason(asObject(event['delta'])?.['stop_reason'])
@@ -304,9 +305,9 @@ function isResponsesToolCall(item: unknown): boolean {
 }
 
 /** The finish reason one JSON body or stream event carries, if any (telemetry only). */
-function finishReasonOfEvent(event: Json): FinishReason | null {
+function finishReasonOfEvent(event: Json, protocol: StreamProtocol | null): FinishReason | null {
   // OpenAI chat and legacy completions: the last choice that says.
-  if (protocolOf(event) === 'chat') {
+  if (protocol === 'chat') {
     let found: FinishReason | null = null
     for (const choice of event['choices'] as unknown[]) {
       const reason = normalizeFinishReason(asObject(choice)?.['finish_reason'])
@@ -768,13 +769,14 @@ export class SseStreamTracker {
         this.feedEvent(pending.event, name)
       } else {
         const event = typedEvent(pending.event, name)
-        this.protocol ??= protocolOf(event)
+        const protocol = protocolOf(event)
+        this.protocol ??= protocol
         const part = new AnswerContent()
-        part.feed(event)
+        part.feed(event, protocol)
         // After a stream's end, a last event with only its usage, or one that ends it again, is no loss.
-        if (part.output && !endsStream(event)) this.lostEvent = true
+        if (part.output && !endsStream(event, protocol)) this.lostEvent = true
         this.content.merge(part)
-        this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
+        this.finishReason = finishReasonOfEvent(event, protocol) ?? this.finishReason
       }
       return
     }
@@ -862,11 +864,12 @@ export class SseStreamTracker {
     }
     lines.parsedAny = true
     if (isStreamError(event)) lines.error = true
+    const protocol = protocolOf(event)
     const part = new AnswerContent()
-    part.feed(event)
+    part.feed(event, protocol)
     lines.content.merge(part)
-    const reason = finishReasonOfEvent(event)
-    if (reason !== null || endsStream(event)) lines.open = false
+    const reason = finishReasonOfEvent(event, protocol)
+    if (reason !== null || endsStream(event, protocol)) lines.open = false
     else if (part.output) lines.open = true
     lines.finishReason = reason ?? lines.finishReason
     return true
@@ -879,13 +882,13 @@ export class SseStreamTracker {
     const protocol = protocolOf(event)
     this.protocol ??= protocol
     const part = new AnswerContent(this.choices)
-    part.feed(event)
+    part.feed(event, protocol)
     this.content.merge(part)
-    if (protocol === this.protocol && endsStream(event)) this.noteEnd(event['type'] !== 'message_delta')
+    if (protocol === this.protocol && endsStream(event, protocol)) this.noteEnd(event['type'] !== 'message_delta')
     else if (part.output) this.noteAnswer()
     // An adapter reads one choice, the first of each chunk, and ends at its first finish reason.
     if (protocol === 'chat' && isStopReason(asObject((event['choices'] as unknown[])[0])?.['finish_reason'])) this.endedOnce = true
-    const reason = finishReasonOfEvent(event)
+    const reason = finishReasonOfEvent(event, protocol)
     if (reason) this.finishReason = reason
     if (event['type'] === 'response.output_item.added' || event['type'] === 'response.output_item.done') {
       if (isResponsesToolCall(event['item'])) this.sawResponsesToolCall = true
@@ -912,7 +915,7 @@ export class SseStreamTracker {
       return
     }
     this.sawEvent = true
-    if (type !== null && protocol !== this.protocol && endsStream({ type })) return
+    if (type !== null && protocol !== this.protocol && endsStream({ type }, protocol)) return
     if (type === 'response.completed') {
       this.content.recognised = true
       this.content.output = true
@@ -972,9 +975,10 @@ type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishRea
 function readJsonBody(body: Uint8Array): AnswerReading {
   const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
   if (!parsed) return { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
+  const protocol = protocolOf(parsed)
   const content = new AnswerContent()
-  content.feed(parsed)
-  return { isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
+  content.feed(parsed, protocol)
+  return { isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed, protocol) ?? 'unknown' }
 }
 
 /** One whole body: a stream is read as one whatever its length, any other body as JSON. */
