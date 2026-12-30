@@ -1612,8 +1612,7 @@ function sentTokenPricing(
     : [];
   const defaults = entries.map(([, entry]) => entry.defaults).filter((price): price is TokenPricing => Boolean(price));
   return (service ? namedEntry?.services?.[service] : undefined)
-    // Of several, only flat ones: with a cache-write price or context tiers among them, `sendRequest` sends nothing.
-    ?? highestPricing(servicePrices.length > 1 ? servicePrices.filter((price) => !hasExtendedTokenPricing(price)) : servicePrices)
+    ?? highestPricing(servicePrices)
     ?? namedEntry?.defaults
     ?? peerDefaultPricing(peer)
     ?? highestPricing(defaults)
