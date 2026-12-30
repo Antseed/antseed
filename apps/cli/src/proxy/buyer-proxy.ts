@@ -1027,6 +1027,43 @@ function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo | null
   applyVerdictReads(merged, reads, now)
 }
 
+/** `peer` with the score its parts give at `now`. */
+function rescored(peer: PeerInfo, now: number): PeerInfo {
+  // Unscored until the chain has answered: identity points alone would be too low. A score saved without its parts stays as it is.
+  const bareScore = peer.onChainReputationScore !== undefined && !peer.trust
+  if (chainReadAt(peer) === null || bareScore) return peer
+  const trust = computeTrustScore(peer, now) ?? undefined
+  return { ...peer, trust, onChainReputationScore: trust?.score }
+}
+
+/**
+ * A cached `peer` as its verdicts count at `now`. Verdicts expire one by one while the peer carries one time for all
+ * of them, and its score still holds the multiplier of the time it was computed.
+ */
+function withLiveVerdicts(peer: PeerInfo, now: number): PeerInfo {
+  const scoreExpired = !!peer.trust?.verification && now - (peer.onChainVerificationFetchedAt ?? 0) >= VERIFICATION_STATUS_STALE_MAX_MS
+  if (!peer.onChainAgentVerdicts && !scoreExpired) return peer
+  const current = { ...peer }
+  if (peer.onChainAgentVerdicts) applyVerdictReads(current, peer.onChainAgentVerdicts, now)
+  return rescored(current, now)
+}
+
+/**
+ * The agent id behind each verdict `peer` shows, by service: a DIFF verdict can come from an agent id the seller used
+ * before. A verdict whose agent id is not known is left out.
+ */
+function verdictAgentIds(peer: PeerInfo, now: number): Record<string, number> {
+  // The read of the current agent comes first.
+  const reads = verdictReadsOf(peer).flatMap((read) => livePart(read, now) ?? [])
+  const agentOf = (services: readonly string[] | undefined, holds: (read: AgentVerdicts, service: string) => boolean | undefined) =>
+    (services ?? []).map((service) => [service, reads.find((read) => holds(read, service))?.agentId ?? 0] as const)
+  // A service on both lists counts as DIFF.
+  return Object.fromEntries([
+    ...agentOf(peer.onChainSameServices, (read, service) => read.sameServices?.includes(service)),
+    ...agentOf(peer.onChainDiffServices, (read, service) => read.diffs?.some((diff) => diff.service === service)),
+  ].filter(([, agentId]) => agentId > 0))
+}
+
 /** `prev` with what `peer`, a newer or an unsigned report of the same seller, announces. The buyer's own evidence stays that of `prev`. */
 function mergeAnnouncement(prev: PeerInfo, peer: PeerInfo): PeerInfo {
   const announced = peer.metadata
@@ -1092,11 +1129,7 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
     else delete merged.verificationResults
   }
 
-  // Unscored until the chain has answered: identity points alone would be too low. A score saved without its parts stays as it is.
-  const bareScore = merged.onChainReputationScore !== undefined && !merged.trust
-  if (chainReadAt(merged) === null || bareScore) return merged
-  const trust = computeTrustScore(merged, now) ?? undefined
-  return { ...merged, trust, onChainReputationScore: trust?.score }
+  return rescored(merged, now)
 }
 /**
  * How long a request stays in the spend-attribution map after it ended. Spend
@@ -3688,7 +3721,7 @@ export class BuyerProxy {
   private _peersStatePatch(): Record<string, unknown> {
     // Write discovered peers to buyer.state.json so the dashboard can read them
     // without running its own DHT node.
-    const peers = this._cachedPeers.map((p) => {
+    const peers = this._currentPeers().map((p) => {
       // Extract service names from providerPricing entries.
       const services: string[] = []
       if (p.providerPricing) {
@@ -4081,12 +4114,12 @@ export class BuyerProxy {
     signal: AbortSignal,
     deadline = Date.now() + this._initialDiscoveryWaitMs,
   ): Promise<PeerInfo[]> {
-    while (!found(this._cachedPeers) && this._initialDiscoveryRunning()) {
+    while (!found(this._currentPeers()) && this._initialDiscoveryRunning()) {
       const remainingMs = deadline - Date.now()
       if (remainingMs <= 0) break
       if (!await waitForRetry(Math.min(INITIAL_DISCOVERY_POLL_MS, remainingMs), signal)) break
     }
-    return this._cachedPeers
+    return this._currentPeers()
   }
 
   private _discoveryInProgressFailure(requestedService: string | null): DispatchFailure {
@@ -4105,6 +4138,12 @@ export class BuyerProxy {
     }))
   }
 
+  /** The cached sellers as their verdicts count now: no report has to come in for one to expire. */
+  private _currentPeers(): PeerInfo[] {
+    const now = Date.now()
+    return this._cachedPeers.map((peer) => withLiveVerdicts(peer, now))
+  }
+
   private async _getPeers(options?: { forceRefresh?: boolean }): Promise<PeerInfo[]> {
     const forceRefresh = options?.forceRefresh === true
     const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -4117,7 +4156,7 @@ export class BuyerProxy {
 
     if (this._cachedPeers.length > 0) {
       if (cacheFresh) {
-        return this._cachedPeers
+        return this._currentPeers()
       }
 
       const now = Date.now()
@@ -4125,7 +4164,7 @@ export class BuyerProxy {
         this._lastStaleCacheLogAtMs = now
         log(`Peer cache stale (${cacheAgeMs}ms old); routing from cached peers.`)
       }
-      return this._cachedPeers
+      return this._currentPeers()
     }
 
     // No cached peers yet — block on initial discovery.
@@ -4222,6 +4261,7 @@ export class BuyerProxy {
 
     if (path === '/_antseed/peers' && method === 'GET') {
       const peers = await this._getPeers()
+      const now = Date.now()
       const payload = peers.map((p) => ({
         peerId: p.peerId,
         displayName: p.displayName,
@@ -4250,6 +4290,7 @@ export class BuyerProxy {
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
+        onChainVerdictAgentIds: verdictAgentIds(p, now),
         maxConcurrency: p.maxConcurrency ?? null,
         currentLoad: p.currentLoad ?? null,
         onChainChannelCount: p.onChainChannelCount ?? null,
@@ -5538,18 +5579,28 @@ export class BuyerProxy {
     }
 
     let lastFailure: DispatchFailure | null = null
-    const ranked = { hasNext: true, passedOver: false }
-    for (const [index, recommendation] of recommendations.entries()) {
+    const ranked = { hasNext: true, passedOver: false, deferred: false }
+    const queue = recommendations.map((recommendation, index) => ({ recommendation, rank: index + 1, hasNext: index + 1 < recommendations.length }))
+    // The loop also reaches what is added to the queue on the way.
+    for (const entry of queue) {
+      const { recommendation, rank } = entry
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
+      res.setHeader(ROUTER_RANK_HEADER, String(rank))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      ranked.hasNext = index + 1 < recommendations.length
+      ranked.hasNext = entry.hasNext
+      ranked.deferred = false
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', ranked)
       if (result.done) return
+      if (ranked.deferred) {
+        // Discovery can fail while the seller is up: once the others refused, it is tried where it was last known.
+        log(`Recommendation ${recommendation.peerId?.slice(0, 12)}...@${recommendation.serviceId} not found by discovery; trying it after the others.`)
+        queue.push({ ...entry, hasNext: false })
+        continue
+      }
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
@@ -5792,8 +5843,11 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
-    /** For a recommendation: whether another one follows, and whether a lookup made for this request failed. The dispatch sets the latter. */
-    ranked: { hasNext: boolean; passedOver: boolean } = { hasNext: false, passedOver: false },
+    /**
+     * For a recommendation: whether another one follows. The dispatch sets `passedOver` once a lookup made for this
+     * request failed, and `deferred` when it sent nothing because discovery does not find this seller now.
+     */
+    ranked: { hasNext: boolean; passedOver: boolean; deferred: boolean } = { hasNext: false, passedOver: false, deferred: false },
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5876,7 +5930,7 @@ export class BuyerProxy {
     const awaitingInitialDiscovery = !explicitPeerId && this._initialDiscoveryRunning()
     // Both discovery waits below share this one budget.
     const discoveryDeadline = Date.now() + this._initialDiscoveryWaitMs
-    let peers = awaitingInitialDiscovery ? this._cachedPeers : await this._getPeers()
+    let peers = awaitingInitialDiscovery ? this._currentPeers() : await this._getPeers()
     // A pinned seller is still looked up on its own DHT topic below, even when discovery found no one.
     if (peers.length === 0 && !explicitPeerId && this._initialDiscoveryRunning()) {
       peers = await this._waitForInitialDiscovery((found) => found.length > 0, signal, discoveryDeadline)
@@ -6316,7 +6370,7 @@ export class BuyerProxy {
 
     const isPinnedDiscovered = (): boolean => discoveredPeers.some((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
     // A connection error at an old address would keep the request from the next recommendation, so a seller that no
-    // lookup finds is passed over while there is one. The last one, like a seller the user picked, is still tried.
+    // lookup finds is passed over while there is one, and tried after it. The last one, like a seller the user picked, is tried at once.
     const passOver = ranked.hasNext && this._missedState(pinnedPeerId) === 'lost'
 
     // Single refresh guard covers all three doubts about the cache: pin
@@ -6346,12 +6400,13 @@ export class BuyerProxy {
       }
       pinnedDiscovered = known !== undefined && (alive || !ranked.hasNext)
       if (pinnedDiscovered) {
-        discoveredPeers = this._cachedPeers
+        discoveredPeers = this._currentPeers()
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
       }
     }
 
     if (!pinnedDiscovered) {
+      ranked.deferred = ranked.hasNext && this._cachedPeers.some((peer) => peer.peerId === pinnedPeerId)
       const logSource = serializedReq.headers['x-antseed-pin-peer']
         ? 'x-antseed-pin-peer header'
         : bodyPinnedPeer

@@ -358,6 +358,38 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
+  it.each([
+    { newer: 'finds no agent id', answer: null },
+    { newer: 'finds another usage', answer: signals({ usageShareBps: 300 }) },
+  ])('a read that ends after a later one which $newer does not replace it', async ({ answer }) => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      let finishFirst = (): void => {};
+      const read = vi.fn()
+        .mockImplementationOnce((sellers: string[]) => new Promise((resolve) => { finishFirst = () => resolve(new Map([[sellers[0]!, signals()]])); }))
+        .mockImplementation(async (sellers: string[]) => new Map(answer ? [[sellers[0]!, answer]] : []));
+      node._trustSignalsClient = trustClient(read);
+      const [early, late, next] = [makePeer(), makePeer(), makePeer()];
+      const first = node._enrichPeersWithOnChainStats([early]);
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+      vi.setSystemTime(1_700_000_001_000);
+      await node._enrichPeersWithOnChainStats([late]);
+      finishFirst();
+      await first;
+      await node._enrichPeersWithOnChainStats([next]);
+
+      expect(read).toHaveBeenCalledTimes(2);
+      for (const peer of [early, late, next]) {
+        expect(peer.onChainStatsFetchedAt).toBe(1_700_000_001_000);
+        expect(peer.onChainUsageShareBps).toBe(answer?.usageShareBps);
+        expect(peer.onChainAgentId).toBe(answer?.agentId);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('evicts the least recently used read when the cache is full, without making a used one last longer', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
     const cache = node._onChainStatsCache;
@@ -678,7 +710,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(slow.onChainSameServices).toBeUndefined();
       // A DIFF verdict still runs until its read expires, so it keeps the time of that read.
       expect(slow.onChainVerificationFetchedAt).toBe(diff.length > 0 ? readAt : undefined);
-      expect(slow.onChainDiffServices).toEqual(diff);
+      expect(slow.onChainDiffServices ?? []).toEqual(diff);
     });
 
     it('keeps a proven wash trader at zero when it gives up its agent id', async () => {
@@ -843,6 +875,36 @@ describe('AntseedNode incremental discovery enrichment', () => {
       await (node as any)._enrichPeersWithOnChainStats([uncovered]);
       for (const field of ['onChainDiffServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt', 'onChainVerificationServices'] as const) {
         expect(uncovered[field]).toBeUndefined();
+      }
+    });
+
+    it('a verdict read that ends after a later one does not replace it, and still answers for the services only it covered', async () => {
+      vi.useFakeTimers({ now: 1_700_000_000_000 });
+      try {
+        const node = new AntseedNode({ role: 'buyer' }) as any;
+        let finishFirst = (): void => {};
+        const readServiceVerdicts = vi.fn()
+          .mockImplementationOnce(() => new Promise((resolve) => { finishFirst = () => resolve(new Map([[7, { diff: ['a', 'c'], same: [] }]])); }))
+          .mockResolvedValue(new Map([[7, { diff: [], same: ['a'] }]]));
+        node._verificationSignalsClient = { readServiceVerdicts };
+        const listing = (seed: string, ...services: string[]): PeerInfo => ({ ...pricedPeer(seed.repeat(40), services), onChainAgentId: 7 });
+        const [narrow, wide, late] = [listing('a', 'a'), listing('b', 'a', 'c'), listing('c', 'a')];
+        const first = node._enrichPeersWithVerificationStatus([narrow, wide]);
+        vi.setSystemTime(1_700_000_001_000);
+        await node._enrichPeersWithVerificationStatus([late]);
+        finishFirst();
+        await first;
+
+        expect(node._verificationStatusCache.get(7)).toMatchObject({ services: ['a'], fetchedAt: 1_700_000_001_000 });
+        expect(narrow).toMatchObject({ onChainDiffServices: [], onChainSameServices: ['a'], onChainVerificationFetchedAt: 1_700_000_001_000 });
+        expect(wide).toMatchObject({ onChainDiffServices: ['a', 'c'], onChainVerificationFetchedAt: 1_700_000_000_000 });
+
+        // After the clock was set back, the cached time is no order any more.
+        vi.setSystemTime(1_600_000_000_000);
+        await node._enrichPeersWithVerificationStatus([listing('b', 'a', 'c')]);
+        expect(node._verificationStatusCache.get(7).fetchedAt).toBe(1_600_000_000_000);
+      } finally {
+        vi.useRealTimers();
       }
     });
 

@@ -1227,17 +1227,17 @@ test('a pinned seller that an empty refresh missed is looked up, then tried at i
   }
 })
 
-/** Ranked routing from the real peer cache: the seller `offline` refuses connections, and only `findable` sellers have a DHT record of their own. */
+/** Ranked routing from the real peer cache: sellers in `offline` refuse connections, those in `refusing` answer 503, and only `findable` ones have a DHT record of their own. */
 function rankedRoutingWithOfflineSeller(recommendations?: RouteRecommendation[]) {
   const { proxy, peers, calls } = makeRankedRoutingFixture([], recommendations)
   const offline = peers[0]!
   const node = (proxy as any)._node
-  const state = { scan: [] as PeerInfo[], findable: new Set<string>(), offline: new Set([offline.peerId as string]), lookups: [] as string[] }
+  const state = { scan: [] as PeerInfo[], findable: new Set<string>(), offline: new Set([offline.peerId as string]), refusing: new Set<string>(), lookups: [] as string[] }
   const send = node.sendRequest
   node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     const response = await send(peer, request)
     if (state.offline.has(peer.peerId)) throw new Error('connect ECONNREFUSED')
-    return response
+    return state.refusing.has(peer.peerId) ? { ...response, statusCode: 503, body: Buffer.from('{"error":{"message":"upstream unavailable"}}') } : response
   }
   node.discoverPeers = async () => state.scan.map((peer) => ({ ...peer, lastSeen: Date.now() }))
   node.findPeer = async (peerId: string) => {
@@ -1307,6 +1307,30 @@ test('a late identity check of a seller seen before the miss does not count as f
 })
 
 const threeRecommendations = ['a', 'b', 'c'].map((seed) => ({ serviceId: 'model-a', peerId: seed.repeat(40) as PeerInfo['peerId'] }))
+
+for (const missed of ['by this request', 'by an earlier one'] as const) test(`a recommended seller that discovery missed ${missed} is tried at its last known address once the others refused`, async () => {
+  const { proxy, peers: [first, second], state, request } = rankedRoutingWithOfflineSeller()
+  if (missed === 'by an earlier one') await request()
+  state.offline.clear()
+  state.refusing.add(second.peerId)
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [second.peerId, first.peerId], lookups: missed === 'by this request' ? [first.peerId] : [] })
+  // It answered, so it has its own place again.
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [first.peerId], lookups: [] })
+  assert.equal(proxy._missedSellers.has(first.peerId), false)
+})
+
+test('sellers that discovery missed are tried in the order of the recommendations, and not after a seller that may have done the work', async () => {
+  const { peers: [first, second, third], state, request } = rankedRoutingWithOfflineSeller(threeRecommendations)
+  state.offline.add(second.peerId)
+  await request()
+  assert.deepEqual((await request()).sentTo, [third.peerId])
+  // Neither of the first two is found now.
+  state.offline = new Set([third.peerId])
+  assert.deepEqual(await request(), { statusCode: 502, sentTo: [third.peerId], lookups: [] })
+  state.offline.clear()
+  state.refusing = new Set([first.peerId, third.peerId])
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [third.peerId, first.peerId, second.peerId], lookups: [] })
+})
 
 test('skipping a seller missed earlier leaves the next recommended seller its own lookup', async (t) => {
   for (const second of ['moved', 'offline'] as const) {
@@ -7275,6 +7299,65 @@ test('the penalties of two earlier agent ids each run until their own read expir
       assert.equal(peer.onChainReputationScore === 0, multiplier === 0)
     }
   }
+})
+
+for (const [penalties, readings] of [
+  ['of one of two agent ids', [[7, 0, verdicts(0, NOW, ['model-a'])], [8, 14, verdicts(10_000, NOW + 14 * 60_000, ['model-b'])]]],
+  ['of its only agent id', [[7, 0, verdicts(0, NOW)]]],
+] as const) test(`requests go to a cached seller again once the penalty ${penalties} expired, without a new report or a restart`, async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const services = ['model-a', 'model-b']
+  const listing: Partial<PeerInfo> = {
+    providerPricing: { openai: { defaults: pricing, services: Object.fromEntries(services.map((service) => [service, pricing])) } },
+    providerServiceApiProtocols: { openai: { services: Object.fromEntries(services.map((service) => [service, ['openai-chat-completions' as const]])) } },
+  }
+  const fullScore = chainScored(announcedSeller(1_000, {}, listing)).onChainReputationScore!
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter(), undefined, { ...priceAndTrustPreferences, minTrustScore: fullScore / 2 }) as any
+  delete proxy._getPeers
+  proxy._mergeStateFile = async () => true
+  proxy._node.discoverPeers = async () => assert.fail('the cache is fresh')
+  let sent = 0
+  proxy._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => { sent += 1; return jsonResponse(request.requestId, 200, {}) }
+  const served = async (model: string): Promise<boolean> => {
+    sent = 0
+    await invokeProxy(proxy, makeProxyRequest({ body: { model, messages: [] } }))
+    return sent === 1
+  }
+  for (const [agentId, minute, read] of readings) {
+    t.mock.timers.setTime(NOW + minute * 60_000)
+    proxy._replacePeers([chainScored(announcedSeller(1_000 + minute, {}, listing), { onChainAgentId: agentId, ...read })])
+  }
+  proxy._cacheLastUpdatedAtMs = NOW + 14 * 60_000
+  t.mock.timers.setTime(NOW + VERIFICATION_STATUS_STALE_MAX_MS - 1)
+  assert.deepEqual([await served('model-a'), await served('model-b')], [false, false])
+  t.mock.timers.setTime(NOW + VERIFICATION_STATUS_STALE_MAX_MS)
+  assert.deepEqual([await served('model-a'), await served('model-b')], [true, readings.length === 1])
+  // Readers of the saved state see the same.
+  const [row] = proxy._peersStatePatch().discoveredPeers
+  assert.equal(row.onChainReputationScore, fullScore)
+  assert.deepEqual(row.onChainDiffServices, readings.length === 1 ? [] : ['model-b'])
+})
+
+test('the peers endpoint names the agent id behind each verdict of a seller that changed its agent id', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+  delete proxy._getPeers
+  proxy._mergeStateFile = async () => true
+  const shown = async () => {
+    const [peer] = JSON.parse((await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peers' }))).body).peers
+    return { agentId: peer.onChainAgentId, diff: [...peer.onChainDiffServices].sort(), same: peer.onChainSameServices, agents: peer.onChainVerdictAgentIds }
+  }
+  proxy._replacePeers([chainScored(announcedSeller(1_000, {}), verdicts(10_000, NOW, ['model-a', 'model-b']))])
+  assert.deepEqual(await shown(), { agentId: 7, diff: ['model-a', 'model-b'], same: [], agents: { 'model-a': 7, 'model-b': 7 } })
+  // The new agent has a verdict of its own on one of the two services.
+  t.mock.timers.setTime(NOW + 60_000)
+  const moved = { ...verdicts(12_000, NOW + 60_000, ['model-b']), onChainAgentId: 8 }
+  proxy._replacePeers([chainScored(announcedSeller(2_000, {}), moved)])
+  assert.deepEqual(await shown(), { agentId: 8, diff: ['model-a', 'model-b'], same: ['gpt-4o'], agents: { 'gpt-4o': 8, 'model-a': 7, 'model-b': 8 } })
+  // A verdict that came without an agent id has no known one.
+  proxy._cachedPeers = [{ ...announcedSeller(3_000, {}), ...verdicts(10_000, NOW, ['model-a']) }]
+  assert.deepEqual((await shown()).agents, {})
 })
 
 test('an expired SAME verdict does not count again because a penalty of an earlier agent id is newer', (t) => {

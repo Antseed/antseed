@@ -223,7 +223,9 @@ export function mapPeers(input: {
     const verdictsLive = verdictReadAt !== null && input.now - verdictReadAt < VERIFICATION_STATUS_STALE_MAX_MS
     const diffServices = verdictsLive ? strings(row['onChainDiffServices']) : []
     const sameServices = verdictsLive ? strings(row['onChainSameServices']).filter((service) => !diffServices.includes(service)) : []
-    const verificationUrls = verdictUrls(input.explorerUrl ?? null, agentId, [...diffServices, ...sameServices])
+    // A DIFF verdict can outlast the agent id it was given to. An older buyer names no agent per verdict: it lists only those of the current one.
+    const verdictAgents = row['onChainVerdictAgentIds'] === undefined ? null : asRecord(row['onChainVerdictAgentIds'])
+    const verificationUrls = verdictUrls(input.explorerUrl ?? null, (service) => (verdictAgents ? num(verdictAgents[service]) : agentId), [...diffServices, ...sameServices])
     const checks = { diffServices, sameServices, verificationUrls: verificationUrls ?? undefined }
     return [{
       peerId,
@@ -295,11 +297,11 @@ export function modelCheckField(
   return verdict ? { modelCheck: { verdict, auditUrl: peer?.verificationUrls?.[key] ?? null } } : {}
 }
 
-/** Antscan pages of each service's verdict history, keyed by service key; null when there are none. */
-function verdictUrls(explorerUrl: string | null, agentId: number | null, services: readonly string[]): Record<string, string> | null {
+/** Antscan pages of each service's verdict history with the agent that got the verdict, keyed by service key; null when there are none. */
+function verdictUrls(explorerUrl: string | null, agentIdOf: (service: string) => number | null, services: readonly string[]): Record<string, string> | null {
   const urls: Record<string, string> = {}
   for (const service of services) {
-    const url = verificationServiceUrl(explorerUrl, agentId, service)
+    const url = verificationServiceUrl(explorerUrl, agentIdOf(service), service)
     if (url) urls[service] = url
   }
   return Object.keys(urls).length > 0 ? urls : null
