@@ -121,9 +121,29 @@ export interface BaseEvmClientOptions {
   receiptWaitLimitMs?: number;
 }
 
+/** JSON-RPC's error code for a call that reverted (EIP-1474 extension used by geth, anvil and others). */
+const JSON_RPC_REVERT_CODE = 3;
+
+/**
+ * Whether a CALL_EXCEPTION is the contract reverting, rather than the request
+ * failing. ethers v6 reports every JSON-RPC error envelope on `eth_call` and
+ * `eth_estimateGas` as CALL_EXCEPTION, rate limits and "header not found"
+ * included, with the node's error under `info.error`: only revert data, the
+ * revert code or a revert message make one a revert.
+ */
+export function isContractRevert(err: unknown): boolean {
+  if (!isError(err, 'CALL_EXCEPTION')) return false;
+  const rpcError = (err.info as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+  // Not from a JSON-RPC error envelope: ethers raised the revert itself.
+  if (!rpcError) return true;
+  if (rpcError.code === JSON_RPC_REVERT_CODE) return true;
+  if (typeof err.data === 'string' && err.data !== '0x') return true;
+  return typeof rpcError.message === 'string' && /revert/i.test(rpcError.message);
+}
+
 /** An answer from the chain itself, which another backend would give too, rather than a failed request. */
 function isChainAnswer(err: unknown): boolean {
-  return isError(err, 'CALL_EXCEPTION')
+  return isContractRevert(err)
     || isError(err, 'INSUFFICIENT_FUNDS')
     || isError(err, 'NONCE_EXPIRED')
     || isError(err, 'REPLACEMENT_UNDERPRICED');
