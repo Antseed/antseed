@@ -47,7 +47,7 @@ function webRtcPluginsDir(t: TestContext): string {
   })
   write(join(root, 'node_modules', 'node-datachannel'), {
     'package.json': JSON.stringify({ name: 'node-datachannel', version: '0.7.0', type: 'module', exports: { './polyfill': './polyfill.js' } }),
-    'polyfill.js': "throw new Error('Cannot find module node_datachannel.node')\n",
+    'polyfill.js': "export const RTCPeerConnection = null\nthrow new Error('Cannot find module node_datachannel.node')\n",
   })
   return root
 }
@@ -91,8 +91,79 @@ test("a range the CLI's copy does not satisfy keeps the plugin's copy and warns 
 test('a Node without module hooks warns when the plugin copy does not load', (t) => {
   const lines = warnings(t)
   const root = pluginsDir(t, '^12.6.2')
-  useCliNativeModules(PLUGIN, root, null)
+  useCliNativeModules(PLUGIN, root, { registerHooks: null })
   assert.equal(lines.length, 1)
+})
+
+test("import, import(), require and their subpaths all get the CLI's copies, in ES modules and CommonJS", async (t) => {
+  const root = pluginsDir(t, '^12.6.2')
+  const stub = "throw new Error('the plugins dir copy')\n"
+  write(join(root, 'node_modules', 'node-datachannel'), {
+    'package.json': JSON.stringify({ name: 'node-datachannel', version: '0.7.0' }), 'index.js': stub,
+  })
+  write(join(root, 'node_modules', PLUGIN), {
+    'package.json': JSON.stringify({ name: PLUGIN, type: 'module', dependencies: { 'better-sqlite3': '^12.6.2', 'node-datachannel': '^0.7.0' } }),
+    'index.js': [
+      "import { createRequire } from 'node:module'",
+      "import Static from 'better-sqlite3'",
+      "import { PeerConnection } from 'node-datachannel'",
+      'const require = createRequire(import.meta.url)',
+      'export const loaded = async () => [',
+      "  Static, (await import('better-sqlite3')).default, require('better-sqlite3'), (await import('./dep.cjs')).default,",
+      "  PeerConnection, require('node-datachannel').PeerConnection,",
+      "  (await import('node-datachannel/polyfill')).RTCPeerConnection, require('node-datachannel/polyfill').RTCPeerConnection,",
+      ']',
+    ].join('\n'),
+    'dep.cjs': "module.exports = require('better-sqlite3')\n",
+  })
+  useCliNativeModules(PLUGIN, root)
+  const loaded = await (await importPlugin(root)).loaded()
+  assert.deepEqual(loaded.map((value: unknown) => typeof value), loaded.map(() => 'function'))
+  new loaded[2](':memory:').close()
+  new loaded[3](':memory:').close()
+})
+
+test("nothing from the plugins dir runs before the plugin asks for it", (t) => {
+  warnings(t)
+  const root = pluginsDir(t, '^99.0.0')
+  write(join(root, 'node_modules', 'better-sqlite3'), { 'index.js': 'globalThis.pluginCopyRan = true\n' })
+  useCliNativeModules(PLUGIN, root)
+  useCliNativeModules(PLUGIN, root, { registerHooks: null })
+  assert.equal((globalThis as { pluginCopyRan?: boolean }).pluginCopyRan, undefined)
+})
+
+/** A CLI install whose node-datachannel is `source`, in `hostNodeModules`. */
+function hostCopy(t: TestContext, source: string): string {
+  const host = mkdtempSync(join(tmpdir(), 'antseed-host-'))
+  t.after(() => rmSync(host, { recursive: true, force: true }))
+  write(join(host, 'node_modules', 'node-datachannel'), {
+    'package.json': JSON.stringify({ name: 'node-datachannel', version: '0.7.0', exports: { '.': './index.js', './polyfill': './polyfill.js' } }),
+    'index.js': source,
+    'polyfill.js': "exports.RTCPeerConnection = 'host'\n",
+  })
+  return host
+}
+
+const workingBinding = 'exports.PeerConnection = class { createDataChannel() { return { close() {} } } close() {} }\n'
+
+test("a CLI node-datachannel that crashes on load is never given to a plugin, and does not take the process down", async (t) => {
+  const root = webRtcPluginsDir(t)
+  useCliNativeModules(PLUGIN, root, { from: hostCopy(t, 'process.abort()\n') })
+  await assert.rejects(importPlugin(root), /Cannot find module node_datachannel/)
+})
+
+test("the desktop's copies on NODE_PATH, away from the CLI bundle, are found", async (t) => {
+  const root = webRtcPluginsDir(t)
+  const bundle = mkdtempSync(join(tmpdir(), 'antseed-bundle-'))
+  const before = process.env['NODE_PATH']
+  t.after(() => {
+    rmSync(bundle, { recursive: true, force: true })
+    if (before === undefined) delete process.env['NODE_PATH']
+    else process.env['NODE_PATH'] = before
+  })
+  process.env['NODE_PATH'] = join(hostCopy(t, workingBinding), 'node_modules')
+  useCliNativeModules(PLUGIN, root, { from: bundle })
+  assert.equal((await importPlugin(root)).RTCPeerConnection, 'host')
 })
 
 test('a caret range allows only what npm would', () => {
