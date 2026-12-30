@@ -27,8 +27,8 @@ import { verifyResponseAuth, createStreamingResponseHash } from './response-auth
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
-import { isServiceHealthFailing, providerServiceHealthFor, type PricingLevel } from '@antseed/protocol/peer-metadata';
-import { hasExtendedTokenPricing, pricingLevels, selectPricingLevel } from '@antseed/protocol/token-pricing';
+import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
+import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -336,17 +336,18 @@ export class BuyerRequestHandler {
         'invalid-request',
       );
     }
-    // The seller would serve it through another provider. At flat prices the bill is held to the highest of those that
-    // have the model (`sentTokenPricing`), but one with a cache-write price or context tiers could bill more.
+    // The seller would serve it through a provider the buyer can't tell. At flat prices the bill is held to the highest of those
+    // that have the model (`sentTokenPricing`), but one with a cache-write price or context tiers could bill more.
     // A pool stays as named, since it gains models as workers join, and video has its own check below.
-    if (!billingRoute && routedService && !videoRoute && !(explicitProvider && isWorkerE2EProvider(peer, explicitProvider))
-      && peer.providers?.some((provider) => providerOffersService(peer, provider, routedService)
-        && hasExtendedTokenPricing(peer.providerPricing?.[provider]?.services?.[routedService]))) {
-      throw buyerFault(
-        `Provider "${explicitProvider}" of ${peer.peerId.slice(0, 12)}... does not offer "${routedService}", but another provider of this seller does. `
-        + 'Leave out the x-antseed-provider header, or refresh the seller list if the model was only just added',
-        'invalid-request',
-      );
+    if (!billingRoute && routedService && !videoRoute && !(explicitProvider && isWorkerE2EProvider(peer, explicitProvider))) {
+      const prices = Object.values(peer.providerPricing ?? {}).flatMap((entry) => entry.services?.[routedService] ?? []);
+      if (prices.some(hasExtendedTokenPricing) && (peer.providers?.length || prices.length > 1)) {
+        throw buyerFault(
+          `${explicitProvider ? `Provider "${explicitProvider}" of ` : ''}${peer.peerId.slice(0, 12)}... does not offer "${routedService}", but another provider of this seller does. `
+          + 'Leave out the x-antseed-provider header, or refresh the seller list if the model was only just added',
+          'invalid-request',
+        );
+      }
     }
     // Any other request to a pool seller: its payment claims must name it. Also once the seller
     // stops announcing its pool: the buyer still pays it only for requests it can name.
@@ -1589,8 +1590,7 @@ type TokenPricing = NonNullable<SelectedBillingRoute['tokenPricing']>;
  * named provider's (in any letter case) for the service; the highest of the providers that price or
  * offer the service, each at its price for it or else its defaults; then the named provider's
  * defaults, the peer's, the highest defaults. Where several apply, the highest of each kind, so
- * the seller, whichever provider serves the request, is paid up to its own price (but see the limit
- * of `highestPricing`). Each kind is then
+ * the seller, whichever provider serves the request, is paid up to its own price. Each kind is then
  * at most the highest the peer announced for it, though together they can come to more than any one
  * provider's price. Null when the buyer holds none. Never a price from the seller's 402.
  */
@@ -1612,41 +1612,22 @@ function sentTokenPricing(
     : [];
   const defaults = entries.map(([, entry]) => entry.defaults).filter((price): price is TokenPricing => Boolean(price));
   return (service ? namedEntry?.services?.[service] : undefined)
-    ?? highestPricing(servicePrices)
+    // Of several, only flat ones: with a cache-write price or context tiers among them, `sendRequest` sends nothing.
+    ?? highestPricing(servicePrices.length > 1 ? servicePrices.filter((price) => !hasExtendedTokenPricing(price)) : servicePrices)
     ?? namedEntry?.defaults
     ?? peerDefaultPricing(peer)
     ?? highestPricing(defaults)
     ?? null;
 }
 
-/**
- * The highest of each kind of price among `announced`, whatever the request's input: a tier starts wherever
- * one of them has a tier, and holds the highest of what each of them asks from there on. The one price
- * itself when there is one. Flat prices and those with tiers or a cache-write price read a split stream
- * differently, so beside a flat price only the flat ones count.
- *
- * Known limit: beside a flat price, what a provider with tiers or a cache-write price bills beyond the flat prices is
- * paid only within the overdraft window.
- */
-function highestPricing(announced: TokenPricing[]): TokenPricing | undefined {
-  const flat = announced.filter((price) => !hasExtendedTokenPricing(price));
-  const prices = flat.length > 0 ? flat : announced;
+/** The highest of each kind of price among `prices`; the one price itself when there is one. */
+function highestPricing(prices: TokenPricing[]): TokenPricing | undefined {
   if (prices.length <= 1) return prices[0];
-  const writesPriced = prices.some((price) => pricingLevels(price).some((level) => level.cacheWriteUsdPerMillion !== undefined));
-  const highestAt = (inputTokens: number): PricingLevel => {
-    const levels = prices.map((price) => selectPricingLevel(price, inputTokens));
-    const highest = (field: (level: PricingLevel) => number): number => Math.max(...levels.map(field));
-    return {
-      inputUsdPerMillion: highest((level) => level.inputUsdPerMillion),
-      outputUsdPerMillion: highest((level) => level.outputUsdPerMillion),
-      cachedInputUsdPerMillion: highest((level) => level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion),
-      ...(writesPriced ? { cacheWriteUsdPerMillion: highest((level) => level.cacheWriteUsdPerMillion ?? level.inputUsdPerMillion) } : {}),
-    };
-  };
-  const thresholds = [...new Set(prices.flatMap((price) => (price.contextTiers ?? []).map((tier) => tier.aboveInputTokens)))].sort((a, b) => a - b);
+  const highest = (field: (price: TokenPricing) => number): number => Math.max(...prices.map(field));
   return {
-    ...highestAt(0),
-    ...(thresholds.length > 0 ? { contextTiers: thresholds.map((above) => ({ aboveInputTokens: above, ...highestAt(above + 1) })) } : {}),
+    inputUsdPerMillion: highest((price) => price.inputUsdPerMillion),
+    outputUsdPerMillion: highest((price) => price.outputUsdPerMillion),
+    cachedInputUsdPerMillion: highest((price) => price.cachedInputUsdPerMillion ?? price.inputUsdPerMillion),
   };
 }
 

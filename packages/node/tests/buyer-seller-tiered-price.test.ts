@@ -9,7 +9,7 @@ import { CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1 } from '@antseed/protocol/me
 import { PAYMENT_CODE_CHANNEL_EXHAUSTED } from '@antseed/protocol';
 import { setupBuyerSellerStack, type BuyerSellerStack, type BuyerSellerStackOptions } from './helpers/buyer-seller-stack.js';
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
-import { ANTSEED_STREAMING_RESPONSE_HEADER, type SerializedHttpRequest } from '../src/types/http.js';
+import type { SerializedHttpRequest } from '../src/types/http.js';
 
 const WINDOW = 300_000n;
 const FLAT = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
@@ -173,93 +173,6 @@ describe('a close when the deposit has no room for a top-up', () => {
     expect(stack.totalSigned()).toBe(signed);
     expect(stack.topUp).not.toHaveBeenCalled();
   });
-});
-
-describe('a price with tiers where several providers may serve a request', () => {
-  // The buyer can't tell which one serves it. One has the lower tier, the other dear cache writes above its own.
-  const early: ServiceTokenPricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 100_000, inputUsdPerMillion: 3, outputUsdPerMillion: 3 }] };
-  const writes: ServiceTokenPricing = { ...TIERED, contextTiers: [{ ...TIERED.contextTiers![0]!, cacheWriteUsdPerMillion: 5 }] };
-  // 250,100 tokens at $3, and as LONG_COST with the writes at $5.
-  for (const [name, serving, other, cost] of [['with the lower tier', early, writes, 750_300n], ['with dear cache writes', writes, early, 710_400n]] as const) {
-    for (const [position, first, second] of [['first', serving, other], ['last', other, serving]] as const) {
-      it(`pays the provider ${name} in full, listed ${position}`, async () => {
-        const stack = stackFor({
-          announced: { providers: undefined, providerPricing: { a: { defaults: FLAT, services: { 'chat-model': first } }, b: { defaults: FLAT, services: { 'chat-model': second } } } },
-          sellerPricing: { defaults: FLAT, services: { 'chat-model': serving } },
-          maxReserveAmountUsdc: 5_000_000n,
-        });
-        for (const id of ['either-1', 'either-2']) {
-          expect((await stack.send(longChat(stack, id))).statusCode).toBe(200);
-          await stack.settle();
-        }
-        expect(stack.buyerVerified()).toBe(2n * cost);
-        await close(stack);
-        expect(stack.totalSigned()).toBe(2n * cost);
-      }, 60_000);
-    }
-  }
-
-  // Beside a flat provider only flat prices count: they read the largest report of a split stream, the new prices its last.
-  const events = [
-    { type: 'message_start', message: { usage: { input_tokens: 250_000, output_tokens: 1 } } },
-    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 100 } },
-  ].map((event) => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
-  const besideFlat = (flat: ServiceTokenPricing, tiered: ServiceTokenPricing): Partial<BuyerSellerStackOptions> => ({
-    announced: { providers: undefined, providerPricing: { a: { defaults: FLAT, services: { 'chat-model': flat } }, b: { defaults: FLAT, services: { 'chat-model': tiered } } } },
-    maxReserveAmountUsdc: 5_000_000n,
-  });
-  /** Streams the split answer; `sent` runs once the buyer has all of it but its end. */
-  const splitStream = (sent: () => void = () => {}): BuyerSellerStackOptions['provider'] => ({
-    serviceApiProtocols: { 'chat-model': ['anthropic-messages'] },
-    handleRequestStream: async ({ requestId }, callbacks) => {
-      const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' }, body: new Uint8Array(0) };
-      callbacks.onResponseStart(start);
-      for (const data of events) await callbacks.onResponseChunk({ requestId, data, done: false });
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      sent();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      await callbacks.onResponseChunk({ requestId, data: new Uint8Array(0), done: true });
-      return { ...start, body: Buffer.concat(events) };
-    },
-  });
-  /** A request with an inline image as large as the input its answer reports. */
-  const imageMessage = (stack: BuyerSellerStack, requestId: string): SerializedHttpRequest => ({
-    ...stack.chat(requestId),
-    path: '/v1/messages',
-    body: Buffer.from(JSON.stringify({ model: 'chat-model', stream: true, max_tokens: 100, messages: [{ role: 'user', content: [
-      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.alloc(900_000, 'pixels').toString('base64') } },
-    ] }] })),
-  });
-
-  it.each(['whole', 'cancelled'])("pays a flat provider's split stream in full beside one with tiers: %s", async (ending) => {
-    const flat = { inputUsdPerMillion: 4, outputUsdPerMillion: 8 };
-    const abort = new AbortController();
-    const stack = stackFor({
-      ...besideFlat(flat, { ...flat, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 5, outputUsdPerMillion: 8 }] }),
-      sellerPricing: { defaults: flat },
-      provider: splitStream(() => { if (ending === 'cancelled') abort.abort(); }),
-    });
-    const answer = stack.send(imageMessage(stack, 'split'), { signal: abort.signal });
-    if (ending === 'cancelled') await expect(answer).rejects.toThrow('aborted');
-    else expect((await answer).statusCode).toBe(200);
-    await stack.settle();
-    await close(stack);
-    // 250,000 × $4 + 100 × $8.
-    expect(stack.totalSigned()).toBe(1_000_800n);
-  }, 60_000);
-
-  it('signs at most one window over the dearest bill of either provider, never the flat reading at a tier', async () => {
-    const stack = stackFor({
-      ...besideFlat(FLAT, { ...FLAT, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 3, outputUsdPerMillion: 2 }] }),
-      sellerPricing: { defaults: ASKED },
-      provider: splitStream(),
-    });
-    expect((await stack.send(imageMessage(stack, 'split'))).statusCode).toBe(200);
-    await stack.settle();
-    await close(stack);
-    // Flat: 250,000 × $1 + 100 × $2. With tiers: 5 × $1 + 100 × $2.
-    expect(stack.totalSigned()).toBeLessThanOrEqual(250_200n + WINDOW);
-  }, 60_000);
 });
 
 describe('a tiered seller and requests in flight', () => {

@@ -5,7 +5,7 @@ import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
-import { computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import { estimateTokensFromBytesSampled } from './pricing.js';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
@@ -272,6 +272,10 @@ describe('BuyerRequestHandler payment negotiation', () => {
     expect(await send(seller({ A: other, b: { k3: { ...pricing, cacheWriteUsdPerMillion: 2 } } }), 'a')).toMatch(refusal);
     expect(await send(seller({ A: other, b: { k3: pricing }, c: { k3: tiered } }), 'a')).toMatch(refusal);
     expect(await send(seller({ A: other, b: { k3: free }, c: { k3: tiered } }), 'a')).toMatch(refusal);
+    // Nor when a view names no providers and several have the model: only one of them can be meant.
+    const unnamed = (services: Record<string, Record<string, object>>) => ({ ...seller(services), providers: undefined });
+    expect(await send(unnamed({ a: { k3: pricing }, b: { k3: tiered } }))).toMatch(/does not offer "k3", but another provider/);
+    expect(await send(unnamed({ a: other, b: { k3: tiered } }))).toBeUndefined();
     // Sent as named, for the seller to place: flat prices, free models, and new prices of another model only.
     for (const services of [{ k3: pricing }, { k3: free }, { k3: pricing, k4: tiered }]) expect(await send(seller({ A: other, b: services }), 'a')).toBe('a');
     // A paid image costs nothing per token, but isn't free: without its provider's price per image it isn't sent.
@@ -1952,41 +1956,6 @@ describe('requestSentPricing', () => {
   it('takes the highest price of each kind when several providers apply and none is named', () => {
     expect(requestSentPricing({ peerId, providerPricing: { a: { defaults: one }, b: { defaults: five } } }, chat()))
       .toEqual({ inputUsdPerMillion: 5, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 });
-  });
-
-  it('keeps tiers and cache-write prices where several providers apply: at any input, the highest of what each asks', () => {
-    const early = { inputUsdPerMillion: 2, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 100, inputUsdPerMillion: 3, outputUsdPerMillion: 3 }] };
-    const writes = {
-      ...one, cachedInputUsdPerMillion: 0.1, cacheWriteUsdPerMillion: 1.25,
-      contextTiers: [{ aboveInputTokens: 200, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 5 }],
-    };
-    const sent = (...prices: object[]) => requestSentPricing({
-      peerId, providerPricing: Object.fromEntries(prices.map((price, i) => [`p${i}`, { defaults: one, services: { 'test-model': price } }])),
-    } as BuyerPeerView, chat());
-    const highest = {
-      inputUsdPerMillion: 2, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, cacheWriteUsdPerMillion: 2,
-      contextTiers: [
-        { aboveInputTokens: 100, inputUsdPerMillion: 3, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 3, cacheWriteUsdPerMillion: 3 },
-        { aboveInputTokens: 200, inputUsdPerMillion: 3, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 3, cacheWriteUsdPerMillion: 5 },
-      ],
-    };
-    expect(sent(early, writes)).toEqual(highest);
-    expect(sent(writes, early)).toEqual(highest);
-    expect(sent(writes)).toBe(writes);
-    // Beside a flat price only the flat ones count.
-    expect(sent(early, one, writes)).toBe(one);
-    expect(sent(one, { ...one, outputUsdPerMillion: 3 })).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 1 });
-    // Whichever provider serves the request, and whatever it reports, its own price is covered.
-    for (const input of [1, 100, 101, 200, 201, 5_000]) {
-      for (const [cached, cacheWrite] of [[0, 0], [input, 0], [0, input], [Math.floor(input / 3), Math.floor(input / 3)]] as const) {
-        const usage = { inputTokens: input * 1_000, cachedInputTokens: cached * 1_000, cacheWriteInputTokens: cacheWrite * 1_000, outputTokens: 7_000 };
-        // Thresholds in thousands of tokens, so that no price rounds away.
-        const scaled = (price: ServicePricing) => ({ ...price, contextTiers: price.contextTiers?.map((tier) => ({ ...tier, aboveInputTokens: tier.aboveInputTokens * 1_000 })) });
-        for (const own of [early, writes]) {
-          expect(computeUsageCostUsdc(usage, scaled(highest)), `${input} ${cached} ${cacheWrite}`).toBeGreaterThanOrEqual(computeUsageCostUsdc(usage, scaled(own)));
-        }
-      }
-    }
   });
 
   it('takes a price announced for the service before any provider\'s defaults', () => {
