@@ -26,6 +26,7 @@ import {
   type CheckedSellerConfig,
   type Obj,
   isObj,
+  usesPathRewrite,
 } from '../seller-config-rules.js'
 import { composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild } from '../image-provenance.js'
 
@@ -385,33 +386,57 @@ function approvedBuild(
 }
 
 /**
+ * The path segments a buyer is shown: versions and the words of public model APIs. Any other segment
+ * may be a key (some upstreams take one in the path), so it is shown as `…`.
+ */
+const PUBLIC_SEGMENT = new RegExp(`^(?:|\\.{1,2}|v\\d{1,2}(?:(?:alpha|beta)\\d?)?|${[
+  'api', 'openai', 'anthropic', 'inference', 'paas', 'coding', 'compatible-mode',
+  'chat', 'completions', 'responses', 'messages', 'count_tokens', 'models', 'embeddings', 'systemone',
+  'images', 'generations', 'edits', 'audio', 'speech', 'transcriptions', 'video', 'videos',
+].join('|')})$`)
+const publicPath = (path: string) => path.split('/').map((segment) => (PUBLIC_SEGMENT.test(segment) ? segment : '…')).join('/')
+
+/** A configured upstream address as buyers see it: its origin, and the path the relay puts before a request's own. */
+function shownAddress(url: string): string {
+  // Joined like the relay does and resolved like fetch does, so dot segments and repeated slashes come out as sent.
+  const { origin, pathname, search, hash } = new URL(`${url.trim().replace(/\/+$/, '')}/x`)
+  // After a query or fragment, the request's path is part of it.
+  if (search || hash) return `${origin}${publicPath(pathname)}${search ? '?…' : '#…'}`
+  return origin + publicPath(pathname.slice(0, -'/x'.length))
+}
+
+/** One side of a path rewrite as buyers see it. */
+function shownRewritePath(path: string): string {
+  const [shown = ''] = path.split(/[?#]/, 1)
+  return publicPath(shown) + (shown.length < path.length ? `${path[shown.length]}…` : '')
+}
+
+/**
  * The copy of a checked seller config that is returned: only the fields listed here, which say
  * where prompts go and as which model. Everything else is left out at every level, and so is a
- * listed field of another type. Addresses and path rewrites lose their query and fragment, which
- * may hold a key. Undefined when the copy is over the size cap, which fails the seller node: buyers
- * must be able to read where a passing seller sends prompts. The cap is in bytes, never fewer than
- * the characters the buyer's parser counts.
+ * listed field of another type. The parts of an address or path rewrite that may hold a key are
+ * marked, not shown. Undefined when the copy is over the size cap, which fails the seller node:
+ * buyers must be able to read where a passing seller sends prompts. The cap is in bytes, never
+ * fewer than the characters the buyer's parser counts.
  */
 function returnedConfigJson(configJson: string): string | undefined {
   // An undefined field or map item is not written.
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
-  // The relay appends the request path to the address, so what a cut part hides is marked, not dropped.
-  const path = (value: unknown) => (typeof value === 'string' ? value.replace(/([?#]).*$/s, '$1…') : undefined)
-  const address = (url: unknown) => (typeof url === 'string' ? path(new URL(url).href.replace(/\/+$/, '')) : undefined)
+  const address = (url: unknown) => (typeof url === 'string' ? shownAddress(url) : undefined)
   const each = (map: unknown, copy: (item: unknown) => unknown) => (isObj(map)
     ? Object.fromEntries(Object.entries(map).map(([name, item]) => [name, copy(item)]))
     : undefined)
   // As the seller node loads it: a `__proto__` key is dropped, and an empty map counts as none (a
-  // fallback with one uses the provider's rewrites).
+  // fallback with one uses the provider's rewrites). A list, since two rules may be shown alike.
   const rewrites = (map: unknown) => {
-    const entries = isObj(map) ? Object.entries(map).filter(([from]) => from !== '__proto__') : []
-    return entries.length > 0 ? each(Object.fromEntries(entries), path) : undefined
+    const rules = isObj(map) ? Object.entries(map).filter(([from]) => from !== '__proto__') : []
+    return rules.length > 0 ? rules.map(([from, to]) => ({ from: shownRewritePath(from), to: shownRewritePath(to as string) })) : undefined
   }
   const { seller } = JSON.parse(configJson) as { seller: Obj }
   const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
     plugin: provider['plugin'],
     baseUrl: address(provider['baseUrl']),
-    pathRewrite: rewrites(provider['pathRewrite']),
+    pathRewrite: usesPathRewrite(provider['plugin']) ? rewrites(provider['pathRewrite']) : undefined,
     fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
       baseUrl: address(fallback['baseUrl']),
       pathRewrite: rewrites(fallback['pathRewrite']),

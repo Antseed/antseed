@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
 import { runVerify } from './verifier.js'
+import teeProviderPlugins from './tee-provider-plugins.json' with { type: 'json' }
 import {
   ATTEST_PATH,
   VERIFIER_ID,
@@ -417,7 +419,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     return res
   }
 
-  async function runDstackWith(configJson: string, bodyInject?: string, providerEvidence?: Uint8Array) {
+  async function runDstackWith(configJson: string, { bodyInject, providerEvidence }: { bodyInject?: string; providerEvidence?: Uint8Array } = {}) {
     const compose = withSellerConfigContent(referenceCompose(), configJson)
     if (bodyInject !== undefined) {
       compose['services']['seller']['environment']['OPENAI_BODY_INJECT_JSON'] = bodyInject
@@ -441,7 +443,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     return acceptedByParser(await runVerify(ctx, verify))
   }
 
-  async function runConfidentialSpaceWith(configJson: string, bodyInject?: string, providerEvidence?: Uint8Array, gzipped = false) {
+  async function runConfidentialSpaceWith(configJson: string, { bodyInject, providerEvidence, gzipped = false }: { bodyInject?: string; providerEvidence?: Uint8Array; gzipped?: boolean } = {}) {
     const verifyToken: VerifyConfidentialSpaceTokenFn = async (token) => JSON.parse(token)
     const { ctx } = makeCtx(async (nonce) => {
       const roundNonce = confidentialSpaceNonce(computeReportData(nonce, PEER, BINDING))
@@ -488,7 +490,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     { label: 'unset', bodyInject: undefined },
     { label: 'set', bodyInject: ALLOWED_BODY_INJECT },
   ])('emits metadata.sellerConfig for passing dstack and Confidential Space nodes (bodyInject $label) and round-trips through parseAttestedSellerConfig', async ({ bodyInject }) => {
-    const dstackRes = await runDstackWith(sampleConfig, bodyInject)
+    const dstackRes = await runDstackWith(sampleConfig, { bodyInject })
     expect(dstackRes.ok).toBe(true)
     expect(dstackRes.metadata).toStrictEqual({
       sellerConfig: {
@@ -499,7 +501,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     })
     expect(parseAttestedSellerConfig(dstackRes.metadata?.['sellerConfig'])).toStrictEqual(dstackRes.metadata?.['sellerConfig'])
 
-    const csRes = await runConfidentialSpaceWith(sampleConfig, bodyInject)
+    const csRes = await runConfidentialSpaceWith(sampleConfig, { bodyInject })
     expect(csRes.ok).toBe(true)
     expect(csRes.metadata).toStrictEqual({
       sellerConfig: {
@@ -532,15 +534,22 @@ describe('runVerify — attested sellerConfig metadata', () => {
         providers: {
           primary: {
             plugin: '@antseed/provider-openai',
-            baseUrl: 'https://api.example.com/gateway/v1/?key=example-secret#example-secret',
+            baseUrl: 'https://api.example.com/example-secret/v1?key=example-secret#example-secret',
             apiKeyEnv: 'OPENAI_API_KEY',
-            pathRewrite: { '/v1/chat/completions': '/route-a/chat/completions', '/v1/responses': '/route-b?key=example-secret', '/v1/models': '/route-c#example-secret' },
+            pathRewrite: {
+              '/v1/chat/completions': '/example-secret/chat/completions',
+              '/v1/responses': '/v2/responses?key=example-secret',
+              '/v1/models': '/api/models#example-secret',
+              '/v1/messages?key=example-secret-1': '/v1/messages',
+              '/v1/messages?key=example-secret-2': '/v2/messages',
+              '/example-secret/v1/messages': '/v3/messages',
+            },
             defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...hidden },
             fallbackUpstreams: [
               {
-                baseUrl: 'https://fallback.example.com:8443/backup/',
+                baseUrl: 'https://fallback.example.com:8443/example-secret/',
                 apiKeyEnv: 'OPENAI_API_KEY',
-                pathRewrite: { '/v1/chat/completions': '/route-d' },
+                pathRewrite: { '/v1/chat/completions?key=example-secret': '/example-secret' },
                 services: { 'model-a': { upstreamModel: 'fallback/model-a', ...hidden }, 'model-b': {}, 'model-d': null, 'model-e': 'example-secret' },
               },
               { baseUrl: 'https://all.example.com' },
@@ -559,17 +568,25 @@ describe('runVerify — attested sellerConfig metadata', () => {
               'model-c': 'example-secret',
             },
           },
-          claude: { plugin: 'anthropic' },
+          claude: { plugin: 'anthropic', pathRewrite: { '/v1/messages': '/v2/messages' } },
         },
       },
     }
     const returned = { seller: { providers: {
       primary: {
         plugin: '@antseed/provider-openai',
-        baseUrl: 'https://api.example.com/gateway/v1/?…',
-        pathRewrite: { '/v1/chat/completions': '/route-a/chat/completions', '/v1/responses': '/route-b?…', '/v1/models': '/route-c#…' },
+        baseUrl: 'https://api.example.com/…/v1?…',
+        // Every rule is listed, also those that look alike once a query is cut.
+        pathRewrite: [
+          { from: '/v1/chat/completions', to: '/…/chat/completions' },
+          { from: '/v1/responses', to: '/v2/responses?…' },
+          { from: '/v1/models', to: '/api/models#…' },
+          { from: '/v1/messages?…', to: '/v1/messages' },
+          { from: '/v1/messages?…', to: '/v2/messages' },
+          { from: '/…/v1/messages', to: '/v3/messages' },
+        ],
         fallbackUpstreams: [
-          { baseUrl: 'https://fallback.example.com:8443/backup', pathRewrite: { '/v1/chat/completions': '/route-d' }, services: { 'model-a': { upstreamModel: 'fallback/model-a' }, 'model-b': {}, 'model-d': {}, 'model-e': {} } },
+          { baseUrl: 'https://fallback.example.com:8443/…', pathRewrite: [{ from: '/v1/chat/completions?…', to: '/…' }], services: { 'model-a': { upstreamModel: 'fallback/model-a' }, 'model-b': {}, 'model-d': {}, 'model-e': {} } },
           { baseUrl: 'https://all.example.com' },
         ],
         services: {
@@ -588,7 +605,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     // Also with repeated keys: the last one counts, and the earlier one is not returned either.
     const repeated = `{"seller":${JSON.stringify({ alerts, providers: hidden })},${JSON.stringify(complete).slice(1)}`
     for (const config of [JSON.stringify(complete, null, 2), repeated]) {
-      const res = await run(config, ALLOWED_BODY_INJECT)
+      const res = await run(config, { bodyInject: ALLOWED_BODY_INJECT })
       expect(findClaim(res, NODE)).toMatchObject({ ok: true })
       expect(res.ok).toBe(true)
       const { configJson, ...others } = res.metadata?.['sellerConfig'] as { configJson: string }
@@ -610,7 +627,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     { platform: 'confidential-space', run: runConfidentialSpaceWith },
   ])('fails a $platform seller node that sets OPENAI_BODY_INJECT_JSON to anything but the allowed setting', async ({ run }) => {
     for (const inject of REFUSED_BODY_INJECTS) {
-      const res = await run(sampleConfig, inject)
+      const res = await run(sampleConfig, { bodyInject: inject })
       expect(res.ok, inject).toBe(false)
       expect(findClaim(res, NODE), inject).toMatchObject({ ok: false, detail: expect.stringMatching(/environment OPENAI_BODY_INJECT_JSON /) })
       expect(res.metadata, inject).toBeUndefined()
@@ -624,16 +641,22 @@ describe('runVerify — attested sellerConfig metadata', () => {
     const services = { 'model-a': { upstreamModel: 'vendor/model-b' } }
     const primary = {
       plugin: 'openai',
-      baseUrl: 'https://api.example.com/route/v1',
-      pathRewrite: { '/v1/chat/completions': '/chat' },
-      fallbackUpstreams: [{ baseUrl: 'https://backup.example.com/backup', pathRewrite: { '/v1/chat/completions': '/other' }, services }],
+      baseUrl: 'https://api.example.com/api/v1',
+      fallbackUpstreams: [{ baseUrl: 'https://backup.example.com/openai/v1beta', services }],
       services,
     }
-    const res = await run(JSON.stringify({ seller: { providers: { primary: { ...primary, apiKeyEnv: 'OPENAI_API_KEY' } } } }))
+    const rewritten = (pathRewrite: unknown, fallbackRewrite: unknown) => ({
+      ...primary, pathRewrite, fallbackUpstreams: [{ ...primary.fallbackUpstreams[0], pathRewrite: fallbackRewrite }],
+    })
+    const configured = rewritten({ '/v1/chat/completions': '/chat/completions' }, { '/v1/chat/completions': '/v4/chat/completions' })
+    const res = await run(JSON.stringify({ seller: { providers: { primary: { ...configured, apiKeyEnv: 'OPENAI_API_KEY' } } } }))
     // A model served under another name is shown, not refused.
     expect(res.ok).toBe(true)
     const { configJson } = res.metadata?.['sellerConfig'] as { configJson: string }
-    expect(JSON.parse(configJson)).toStrictEqual({ seller: { providers: { primary } } })
+    expect(JSON.parse(configJson)).toStrictEqual({ seller: { providers: { primary: rewritten(
+      [{ from: '/v1/chat/completions', to: '/chat/completions' }],
+      [{ from: '/v1/chat/completions', to: '/v4/chat/completions' }],
+    ) } } })
     // The upstream hosts are still reported as origins.
     expect(findClaim(res, claimId('seller-node-upstreams'))?.detail).toBe('https://api.example.com, https://backup.example.com')
   })
@@ -647,7 +670,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     }
 
     const atLimit = makeInjectOfLength(MAX_ATTESTED_BODY_INJECT_LENGTH)
-    const atLimitRes = await runDstackWith(sampleConfig, atLimit)
+    const atLimitRes = await runDstackWith(sampleConfig, { bodyInject: atLimit })
     expect(atLimitRes.ok).toBe(true)
     expect(atLimitRes.metadata).toStrictEqual({
       sellerConfig: {
@@ -659,7 +682,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
 
     const overLimit = makeInjectOfLength(MAX_ATTESTED_BODY_INJECT_LENGTH + 1)
-    const overLimitRes = await runDstackWith(sampleConfig, overLimit)
+    const overLimitRes = await runDstackWith(sampleConfig, { bodyInject: overLimit })
     expect(overLimitRes.ok).toBe(true)
     expect(overLimitRes.metadata).toStrictEqual({
       sellerConfig: {
@@ -694,15 +717,15 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(res.metadata).toStrictEqual({ sellerConfig: { platform, configJson: returnedConfig(upstreamModel) } })
   })
 
-  // The URL parser writes each euro sign in a path as nine characters, so a short config has a long summary.
-  const longAddress = `https://api.example.com/${'€'.repeat(29_200)}`
+  // A one-letter path segment is shown as `…`, three bytes, so the summary is longer than the config.
+  const longAddress = `https://api.example.com${'/x'.repeat(70_000)}`
   it.each(platforms.flatMap((p) => [
     { ...p, label: 'one byte over', config: withModelName('x'.repeat(summaryRoom + 1)) },
     { ...p, label: 'over in bytes, not in characters', config: withModelName('€'.repeat(Math.ceil(summaryRoom / 3) + 1)) },
-    { ...p, label: 'long path in a 29,380-character config', config: configWith({ baseUrl: longAddress }).padEnd(29_380) },
+    { ...p, label: 'long path in a config under the cap', config: configWith({ baseUrl: longAddress }) },
     { ...p, label: 'long fallback path', config: configWith({ fallbackUpstreams: [{ baseUrl: longAddress }] }) },
   ]))('fails a $platform seller node whose config summary is over 262,144 bytes ($label)', async ({ label, config, run }) => {
-    if (label.includes('29,380')) expect(config).toHaveLength(29_380)
+    if (label.includes('under the cap')) expect(config.length).toBeLessThan(MAX_ATTESTED_CONFIG_JSON_LENGTH)
     const res = await run(config)
     expect(res.ok).toBe(false)
     expect(findClaim(res, NODE)).toMatchObject({ ok: false, detail: expect.stringMatching(/seller config summary is over 262144 bytes/) })
@@ -715,7 +738,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     const refused = { ok: false, detail: expect.stringMatching(/sends prompts to https:\/\/api\.example\.com, not only to the attested provider/) }
 
     it.each(platforms)('fails when the $platform config summary is too long', async ({ run }) => {
-      const res = await run(withModelName('x'.repeat(summaryRoom + 1)), undefined, evidence)
+      const res = await run(withModelName('x'.repeat(summaryRoom + 1)), { providerEvidence: evidence })
       expect(findClaim(res, NODE)?.ok).toBe(false)
       expect(findClaim(res, PROVIDER)).toMatchObject(refused)
     })
@@ -727,7 +750,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
         return byteLength(value, encoding)
       })
       try {
-        const res = await run(sampleConfig, undefined, evidence)
+        const res = await run(sampleConfig, { providerEvidence: evidence })
         expect(res.ok).toBe(false)
         expect(findClaim(res, NODE)).toMatchObject({ ok: false, detail: expect.stringMatching(/summary failed/) })
         expect(findClaim(res, PROVIDER)).toMatchObject(refused)
@@ -738,55 +761,73 @@ describe('runVerify — attested sellerConfig metadata', () => {
     })
   })
 
-  it.each(platforms)('leaves an empty path rewrite map out of the $platform config summary', async ({ run }) => {
-    const own = { '/v1/chat/completions': '/own' }
-    const res = await run(configWith({
-      pathRewrite: { '/v1/chat/completions': '/chat' },
-      fallbackUpstreams: [{ baseUrl: 'https://a.example.com', pathRewrite: {} }, { baseUrl: 'https://b.example.com', pathRewrite: own }],
-    }))
+  /** The passing provider's summary for a config with these fields. */
+  const summaryOf = async (run: typeof runDstackWith, fields: object) => {
+    const res = await run(configWith(fields))
     expect(res.ok).toBe(true)
     const { configJson } = res.metadata?.['sellerConfig'] as { configJson: string }
-    // The seller node uses the provider's rewrites for a fallback with an empty map, as for one with none.
-    expect(JSON.parse(configJson).seller.providers.primary.fallbackUpstreams).toStrictEqual([
-      { baseUrl: 'https://a.example.com' },
-      { baseUrl: 'https://b.example.com', pathRewrite: own },
-    ])
+    return JSON.parse(configJson).seller.providers.primary
+  }
+
+  it.each(platforms)('leaves a path rewrite map the seller node drops out of the $platform config summary', async ({ run }) => {
+    const own = { '/v1/chat/completions': '/v2/chat/completions' }
+    const shown = [{ from: '/v1/chat/completions', to: '/v2/chat/completions' }]
+    for (const dropped of [{}, { ['__proto__']: '/v9' }]) {
+      const summary = await summaryOf(run, {
+        pathRewrite: { ...own, ...dropped },
+        fallbackUpstreams: [{ baseUrl: 'https://a.example.com', pathRewrite: dropped }, { baseUrl: 'https://b.example.com', pathRewrite: { ...dropped, ...own } }],
+      })
+      expect(summary.pathRewrite).toStrictEqual(shown)
+      // With no rule left, the seller node uses the provider's rewrites for the fallback.
+      expect(summary.fallbackUpstreams).toStrictEqual([{ baseUrl: 'https://a.example.com' }, { baseUrl: 'https://b.example.com', pathRewrite: shown }])
+      expect(await summaryOf(run, { pathRewrite: dropped })).not.toHaveProperty('pathRewrite')
+    }
   })
 
-  it.each(platforms)('leaves a __proto__ path rewrite, which the seller node drops, out of the $platform config summary', async ({ run }) => {
-    const own = { '/v1/chat/completions': '/own' }
-    const dropped = { ['__proto__']: '/dropped' }
-    const summaryOf = async (fields: object) => {
-      const res = await run(configWith(fields))
-      expect(res.ok).toBe(true)
-      const { configJson } = res.metadata?.['sellerConfig'] as { configJson: string }
-      expect(configJson).not.toMatch(/__proto__|dropped/)
-      return JSON.parse(configJson).seller.providers.primary
+  it.each(platforms)('shows the path rewrites of a $platform config only for a plugin that applies them', async ({ run }) => {
+    const pathRewrite = { '/v1/messages': '/v2/messages' }
+    expect(await summaryOf(run, { plugin: 'anthropic', baseUrl: undefined, pathRewrite })).not.toHaveProperty('pathRewrite')
+    expect(await summaryOf(run, { plugin: '@antseed/provider-typesafe', pathRewrite })).not.toHaveProperty('pathRewrite')
+    const shown = [{ from: '/v1/messages', to: '/v2/messages' }]
+    expect(await summaryOf(run, { plugin: 'openai', pathRewrite })).toHaveProperty('pathRewrite', shown)
+    expect(await summaryOf(run, { plugin: '@antseed/provider-openai', pathRewrite })).toHaveProperty('pathRewrite', shown)
+  })
+
+  it('marks exactly the plugins that read OPENAI_PATH_REWRITE_JSON as applying path rewrites', () => {
+    for (const [plugin, { pathRewrite = false }] of Object.entries<{ pathRewrite?: boolean }>(teeProviderPlugins)) {
+      const source = readFileSync(new URL(`../../../plugins/provider-${plugin}/src/index.ts`, import.meta.url), 'utf8')
+      expect(source.includes("config['OPENAI_PATH_REWRITE_JSON']"), plugin).toBe(pathRewrite)
     }
-    const fallbacks = await summaryOf({
-      pathRewrite: { ...own, ...dropped },
-      fallbackUpstreams: [{ baseUrl: 'https://a.example.com', pathRewrite: dropped }, { baseUrl: 'https://b.example.com', pathRewrite: { ...dropped, ...own } }],
-    })
-    expect(fallbacks.pathRewrite).toStrictEqual(own)
-    // With no key left, the seller node uses the provider's rewrites for the fallback.
-    expect(fallbacks.fallbackUpstreams).toStrictEqual([
-      { baseUrl: 'https://a.example.com' },
-      { baseUrl: 'https://b.example.com', pathRewrite: own },
-    ])
-    expect(await summaryOf({ pathRewrite: dropped })).not.toHaveProperty('pathRewrite')
+  })
+
+  it.each(platforms)('shows the path a $platform seller node puts before each request path', async ({ run }) => {
+    for (const [baseUrl, shown] of [
+      ['https://api.example.com/api//.', 'https://api.example.com/api/'],
+      ['https://api.example.com/api//', 'https://api.example.com/api'],
+      ['https://api.example.com/api//v1', 'https://api.example.com/api//v1'],
+      ['https://api.example.com/key/../api/%2e/v1/', 'https://api.example.com/api/v1'],
+      ['https://api.example.com/api?', 'https://api.example.com/api?…'],
+      ['https://api.example.com/#key', 'https://api.example.com/#…'],
+      [' https://api.example.com/ ', 'https://api.example.com'],
+    ]) {
+      expect(await summaryOf(run, { baseUrl }), baseUrl).toHaveProperty('baseUrl', shown)
+      // What fetch sends for a request, when the address has no query or fragment.
+      const sent = new URL(`${baseUrl!.trim().replace(/\/+$/, '')}/v1/models`).href
+      if (!shown!.includes('…')) expect(sent, baseUrl).toBe(`${shown}/v1/models`)
+    }
   })
 
   it('returns the same for a gzipped Confidential Space config as for the plain one', async () => {
-    const inject = ALLOWED_BODY_INJECT
-    const plain = await runConfidentialSpaceWith(sampleConfig, inject)
-    const gzipped = await runConfidentialSpaceWith(sampleConfig, inject, undefined, true)
+    const bodyInject = ALLOWED_BODY_INJECT
+    const plain = await runConfidentialSpaceWith(sampleConfig, { bodyInject })
+    const gzipped = await runConfidentialSpaceWith(sampleConfig, { bodyInject, gzipped: true })
     expect(gzipped.ok).toBe(true)
-    expect(gzipped.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject: inject } })
+    expect(gzipped.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject } })
     expect(gzipped.metadata).toStrictEqual(plain.metadata)
   })
 
   it('returns the summary of a gzipped config up to the largest allowed', async () => {
-    const res = await runConfidentialSpaceWith(sampleConfig.padEnd(MAX_SELLER_CONFIG_BYTES), ALLOWED_BODY_INJECT, undefined, true)
+    const res = await runConfidentialSpaceWith(sampleConfig.padEnd(MAX_SELLER_CONFIG_BYTES), { bodyInject: ALLOWED_BODY_INJECT, gzipped: true })
     expect(res.ok).toBe(true)
     expect(res.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject: ALLOWED_BODY_INJECT } })
   })

@@ -1,5 +1,5 @@
 {
-  "openai": { "defaultUrl": "https://api.openai.com", "baseUrl": true, "fallbacks": true },
+  "openai": { "defaultUrl": "https://api.openai.com", "baseUrl": true, "fallbacks": true, "pathRewrite": true },
   "anthropic": { "defaultUrl": "https://api.anthropic.com", "baseUrl": false },
   "typesafe": { "defaultUrl": "https://api.typesafe.ai", "baseUrl": true },
   "venice-video": { "defaultUrl": "https://api.venice.ai", "baseUrl": true },

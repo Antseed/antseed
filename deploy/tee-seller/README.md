@@ -22,8 +22,9 @@ seller's Intel TDX quote:
 
 The seller sends its `app-compose.json` with the quote, so the buyer reads the seller config
 itself and reports the upstreams it sends prompts to (`seller-node-upstreams`). It can also read each
-configured upstream's path and path rewrites, and the upstream model name of each service
-(`sellerConfig`; `baseUrl` is absent there when the seller leaves it unset). A config whose
+configured upstream's path and path rewrites, with every part that isn't a common API word shown as
+`…`, and the upstream model name of each service (`sellerConfig`; `baseUrl` is absent there when the
+seller leaves it unset). A config whose
 `sellerConfig` summary is over 262,144 bytes fails. A pass does not prove which model answers behind
 those upstreams.
 

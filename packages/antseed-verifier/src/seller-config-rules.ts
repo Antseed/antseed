@@ -39,9 +39,11 @@ export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
   /**
    * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
-   * its `plugin`, `baseUrl` (origin and path, absent when the seller leaves it unset), `pathRewrite`, `fallbackUpstreams` (`baseUrl`,
-   * `pathRewrite` and `upstreamModel` per service; one shown without `pathRewrite` uses the provider's) and `services`
-   * (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`). A query or fragment is cut to `?…` or `#…`, since it may hold a key.
+   * its `plugin`, `baseUrl` (origin and path, absent when the seller leaves it unset), `pathRewrite` (a list of
+   * `from` and `to` paths, only for a plugin that applies it), `fallbackUpstreams` (`baseUrl`, `pathRewrite` and `upstreamModel`
+   * per service; one shown without `pathRewrite` uses the provider's) and `services` (`upstreamModel`, `imageEditModel`,
+   * `extraProtocols`, `enabled`). Paths show common API words, such as `v1`; any other part is `…`, a query `?…` and a
+   * fragment `#…`, since it may hold a key.
    * It shows what the seller node asks its upstreams for, not which model they answer with.
    */
   configJson: string
@@ -58,12 +60,15 @@ export interface CheckedSellerConfig {
 
 /**
  * The provider plugins a TEE seller may use (tee-provider-plugins.json, which also decides the
- * image's plugins): each one's default upstream, and whether the config's baseUrl (and
- * fallbackUpstreams) changes it. Each sends buyer content only to that upstream. fal-video is
+ * image's plugins): each one's default upstream, whether the config's baseUrl (and
+ * fallbackUpstreams) changes it, and whether it applies pathRewrite. Each sends buyer content only to that upstream. fal-video is
  * left out: it uploads buyer media to a storage host the storage service names at runtime, which
  * the config cannot show.
  */
-const PLUGINS: Readonly<Record<string, { defaultUrl: string; baseUrl: boolean; fallbacks?: boolean }>> = teeProviderPlugins
+const PLUGINS: Readonly<Record<string, { defaultUrl: string; baseUrl: boolean; fallbacks?: boolean; pathRewrite?: boolean }>> = teeProviderPlugins
+const pluginName = (plugin: string) => plugin.replace(/^@antseed\/provider-/, '')
+/** Whether a plugin sends requests to the paths its pathRewrite names; the others ignore the setting. */
+export const usesPathRewrite = (plugin: unknown): boolean => typeof plugin === 'string' && PLUGINS[pluginName(plugin)]?.pathRewrite === true
 
 const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
 
@@ -183,7 +188,7 @@ export function checkSellerConfig(config: unknown): { upstreams: SellerUpstream[
     check(isObj(cfg) && typeof cfg['plugin'] === 'string', `provider ${provider} has no plugin`)
     checkKeys(cfg, 'provider', `provider ${provider} `)
     keyEnv(cfg['apiKeyEnv'])
-    const plugin = cfg['plugin'].replace(/^@antseed\/provider-/, '')
+    const plugin = pluginName(cfg['plugin'])
     const spec = PLUGINS[plugin]
     check(spec, `provider ${provider} uses plugin "${cfg['plugin']}", which a TEE seller cannot use`)
     check(spec.baseUrl || cfg['baseUrl'] === undefined, `provider ${provider} sets a baseUrl its plugin ignores`)
