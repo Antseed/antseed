@@ -130,6 +130,40 @@ test('a protected run\'s requests always ask for its TEE level, whatever the she
   });
 });
 
+test('a run\'s TEE level is a minimum: a stricter request keeps its own, a looser one gets the run\'s', async () => {
+  await withGateway(async (origin, seen) => {
+    const ask = async (level: 'sealed' | 'private' | null, headers: Record<string, string>): Promise<string | undefined> => {
+      const grant = await grantShellGateway({ origin, apiKey: 'real-key', ...(level ? { requireTee: true, teeLevel: level } : {}) });
+      seen.length = 0;
+      await fetch(`${grant.url}/v1/images/generations`, { method: 'POST', headers: { authorization: `Bearer ${grant.token}`, ...headers }, body: 'a' });
+      grant.revoke();
+      return seen[0]?.tee;
+    };
+    assert.equal(await ask('sealed', { 'x-antseed-tee-level': 'private' }), '1 private');
+    assert.equal(await ask('sealed', { 'x-antseed-tee-level': ' Private ', 'x-antseed-require-tee': '0' }), '1 private');
+    assert.equal(await ask('private', { 'x-antseed-tee-level': 'sealed' }), '1 private');
+    assert.equal(await ask('private', { 'x-antseed-require-tee': '1' }), '1 private');
+    assert.equal(await ask('sealed', { 'x-antseed-require-tee': '0' }), '1 sealed');
+    // An Anonymous run has no level of its own: what the shell asks for passes as it is.
+    assert.equal(await ask(null, { 'x-antseed-require-tee': '1', 'x-antseed-tee-level': 'private' }), '1 private');
+  });
+});
+
+test('a TEE level the gateway would not understand is refused, never replaced by the run\'s', async () => {
+  await withGateway(async (origin, seen) => {
+    for (const teeLevel of ['sealed', 'private', undefined] as const) {
+      const grant = await grantShellGateway({ origin, apiKey: 'real-key', ...(teeLevel ? { requireTee: true, teeLevel } : {}) });
+      for (const level of ['platinum', '', 'none', 'sealed, private']) {
+        const answer = await fetch(`${grant.url}/v1/images/generations`, { method: 'POST', headers: { authorization: `Bearer ${grant.token}`, 'x-antseed-tee-level': level }, body: 'a' });
+        assert.equal(answer.status, 400, `${String(teeLevel)} run, level ${JSON.stringify(level)}`);
+        assert.match(await answer.text(), /x-antseed-tee-level must be/);
+      }
+      grant.revoke();
+    }
+    assert.equal(seen.length, 0);
+  });
+});
+
 test('a gateway that drops mid-answer ends the shell\'s request instead of leaving it waiting', async () => {
   const gateway = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });

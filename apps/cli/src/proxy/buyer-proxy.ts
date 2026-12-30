@@ -24,6 +24,7 @@ import {
   ANTSEED_TEE_LEVEL_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
+  TEE_POLICY_BLOCKED_CODE,
   adaptPeerFaultErrorResponse,
   describeServiceHealth,
   parseProviderServiceHealthMatrix,
@@ -989,8 +990,6 @@ function dispatchFailure(
 }
 
 const TEE_LEVEL_NAMES: Readonly<Record<Exclude<TeeRequirement, 'none'>, string>> = { sealed: 'Sealed (TEE)', private: 'Private (TEE)' }
-/** Error type and code of a request this buyer refused to send because no seller meets its TEE level. */
-export const TEE_POLICY_BLOCKED_CODE = 'tee_policy_blocked'
 
 /** A buyer-authored refusal under a TEE level: no seller got the request, and repeating it changes nothing. */
 function teeBlockedFailure(

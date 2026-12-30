@@ -14,7 +14,7 @@
  */
 
 import { canonicalModelKey } from '@antseed/node/model-identity'
-import { maxTeeRequirement, type TeeRequirement } from '@antseed/node/tee-status'
+import { maxTeeRequirement, requestedTeeLevel, type TeeRequirement } from '@antseed/node/tee-status'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Set by the gateway on `/v1/models` requests whose key has a $0 spend limit so video protocols/offers are excluded before grouping. */
@@ -572,12 +572,10 @@ export function requestedPolicy(
   requireTeeHeader: string | undefined,
   teeLevelHeader?: string | undefined,
 ): { requireTee: true; teeLevel?: TeeLevel } | null | 'invalid' {
-  if (teeLevelHeader !== undefined) {
-    const level = teeLevelHeader.trim().toLowerCase()
-    return level === 'sealed' || level === 'private' ? { requireTee: true, teeLevel: level } : 'invalid'
-  }
-  const value = requireTeeHeader?.trim().toLowerCase()
-  return value && value !== '0' && value !== 'false' ? { requireTee: true } : null
+  const level = requestedTeeLevel(requireTeeHeader, teeLevelHeader)
+  if (level === 'invalid') return level
+  if (level === 'none') return null
+  return teeLevelHeader === undefined ? { requireTee: true } : { requireTee: true, teeLevel: level }
 }
 
 function stripUndefined<T extends object>(value: T): T {

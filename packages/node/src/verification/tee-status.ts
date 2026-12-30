@@ -1,5 +1,8 @@
 import { parseStrictJson } from './strict-json.js'
 
+/** Here too for browser code, which can't load the package's main entry. */
+export { TEE_POLICY_BLOCKED_CODE } from '@antseed/protocol/http'
+
 export const TEE_VERIFIER_ID = 'antseed-verifier'
 export const TEE_MAX_AGE_MS = 5 * 60_000
 export const TEE_BADGE_MAX_AGE_MS = 24 * 60 * 60_000
@@ -214,6 +217,20 @@ export function isValidTeeRequirement(value: unknown): value is TeeRequirement {
 
 export function maxTeeRequirement(a: TeeRequirement, b: TeeRequirement): TeeRequirement {
   return TEE_ORDER[a] >= TEE_ORDER[b] ? a : b
+}
+
+/**
+ * The level a request asks for with its `x-antseed-require-tee` and `x-antseed-tee-level` headers.
+ * `'invalid'` when the level is anything but `sealed` or `private`: the request must be refused,
+ * since sending it on would ignore a protection it asked for.
+ */
+export function requestedTeeLevel(requireTeeHeader: string | undefined, teeLevelHeader: string | undefined): TeeRequirement | 'invalid' {
+  if (teeLevelHeader !== undefined) {
+    const level = teeLevelHeader.trim().toLowerCase()
+    return level === 'sealed' || level === 'private' ? level : 'invalid'
+  }
+  const value = requireTeeHeader?.trim().toLowerCase()
+  return value && value !== '0' && value !== 'false' ? 'sealed' : 'none'
 }
 
 export function teeTierSatisfies(tier: TeeTier, requirement: TeeRequirement): boolean {

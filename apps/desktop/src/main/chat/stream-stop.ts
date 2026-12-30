@@ -1,4 +1,4 @@
-import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node/types';
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, TEE_POLICY_BLOCKED_CODE } from '@antseed/node/types';
 import { PRIVACY_NAMES } from '../../shared/privacy-mode.js';
 import { FREE_TIER_EXHAUSTED_ERROR_ID, readFreeTierLimit, type FreeTierLimit } from '@antseed/node';
 import type { TeePolicyBlock, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
@@ -38,9 +38,6 @@ export type ChatStreamStopReason = {
   /** Set when no seller met the TEE level the request asked for: nothing was sent, and a retry changes nothing. */
   teeBlock?: TeePolicyBlock;
 };
-
-/** The buyer's code for a request it refused under a TEE level (`TEE_POLICY_BLOCKED_CODE` in `apps/cli/src/proxy/buyer-proxy.ts`). */
-export const TEE_POLICY_BLOCKED_CODE = 'tee_policy_blocked';
 
 /**
  * The refusal in a gateway error body, or null for any other body. Only the

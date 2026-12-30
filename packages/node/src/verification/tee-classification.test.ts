@@ -8,6 +8,7 @@ import {
   isValidTeeRequirement,
   maxTeeRequirement,
   parseAttestedTeeFacts,
+  requestedTeeLevel,
   resolveAttestedDestinations,
   teeProofRows,
   teeTierSatisfies,
@@ -365,4 +366,10 @@ describe('teeProofRows', () => {
     expect(value(teeProofRows({ tier: 'private', upstreamHosts: ['provider.example'] }), 'Model provider')).toMatch(/^Hardware attestation passed/);
     expect(teeProofRows({ tier: 'none', upstreamHosts: ['relay.example'] })).toEqual([]);
   });
+});
+
+it('reads the TEE level a request asks for, and refuses one it does not know', () => {
+  expect([requestedTeeLevel(undefined, undefined), requestedTeeLevel('0', undefined), requestedTeeLevel('1', undefined)]).toEqual(['none', 'none', 'sealed']);
+  expect([requestedTeeLevel('0', ' Private '), requestedTeeLevel('1', 'sealed')]).toEqual(['private', 'sealed']);
+  for (const level of ['', 'none', 'platinum', 'sealed, private']) expect(requestedTeeLevel('1', level)).toBe('invalid');
 });

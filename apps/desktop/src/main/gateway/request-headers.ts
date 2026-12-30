@@ -9,9 +9,6 @@ export function teeRequestLevel(mode: GatewayPrivacyMode | null): TeeRequestLeve
   return mode === 'sealed' || mode === 'private' ? { requireTee: true, teeLevel: mode } : {};
 }
 
-/** The headers `gatewayRequestHeaders` may set to ask for a level, for callers that must not let another value through. */
-export const TEE_REQUEST_HEADERS = [ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_LEVEL_HEADER] as const;
-
 /**
  * Headers every request to the gateway carries: the key as a bearer token,
  * and for a Sealed or Private run the TEE level. Sent with each request of the
