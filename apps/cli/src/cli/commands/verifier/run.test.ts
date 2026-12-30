@@ -46,12 +46,12 @@ function command(): Command {
   return program
 }
 
-test('verifier exposes run, assignment, exchange, logs, models, overview, status, submit, watch, rewards, epoch, v2-status, and check workflows', () => {
+test('verifier exposes run, assignment, exchange, logs, models, overview, status, submit, watch, rewards, v2-status, and check workflows', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')
   assert.ok(verifier)
   assert.deepEqual(
     verifier.commands.map((entry) => entry.name()).sort(),
-    ['assignment', 'check', 'epoch', 'exchange', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'v2-status', 'watch'],
+    ['assignment', 'check', 'exchange', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'v2-status', 'watch'],
   )
 })
 
