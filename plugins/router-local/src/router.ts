@@ -19,7 +19,7 @@ import {
 } from '@antseed/router-core';
 
 /** Missing on a CLI older than this plugin: importing it by name would keep the plugin from loading there. */
-const requestSentPricing: typeof antseedNode.requestSentPricing | undefined = antseedNode.requestSentPricing;
+const requestSentBilling: typeof antseedNode.requestSentBilling | undefined = antseedNode.requestSentBilling;
 
 export interface BuyerMaxPricingConfig {
   defaults: TokenPricingUsdPerMillion;
@@ -107,8 +107,7 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      const max = this._resolveBuyerMaxPrice(provider, requestedService);
-      if (this._capRejection(req, peer, offer, max) !== null) {
+      if (this._capRejection(req, peer, provider, requestedService, offer) !== null) {
         continue;
       }
 
@@ -180,7 +179,7 @@ export class LocalRouter implements Router {
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
-    return this._capRejection(req, peer, offer, this._resolveBuyerMaxPrice(provider, requestedService));
+    return this._capRejection(req, peer, provider, requestedService, offer);
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
@@ -328,17 +327,25 @@ export class LocalRouter implements Router {
   }
 
   /**
-   * Why the cap rejects a request: the provider's offer, or the price the buyer would be billed at.
-   * They differ when the provider only describes the service and another one offers it.
+   * Why the cap rejects a request. The price the buyer is billed at is held to the caps of the provider
+   * and service it is billed under. That is not always the provider chosen here: when that one only
+   * describes the service, the provider that offers it is billed. On a node that can't say what is
+   * billed, or without a price to bill, the offer of the provider chosen here counts.
    */
   private _capRejection(
     req: SerializedHttpRequest,
     peer: PeerInfo,
+    provider: string,
+    service: string | null,
     offer: TokenPricingUsdPerMillion,
-    max: TokenPricingUsdPerMillion,
   ): string | null {
-    const billed = requestSentPricing?.(peer, req);
-    return this._maxPriceRejection(offer, max) ?? (billed ? this._maxPriceRejection(billed, max) : null);
+    const billed = requestSentBilling?.(peer, req);
+    if (!billed) return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, service));
+    for (const name of billed.providers.length > 0 ? billed.providers : [provider]) {
+      const rejection = this._maxPriceRejection(billed.tokenPricing, this._resolveBuyerMaxPrice(name, billed.service ?? service));
+      if (rejection) return rejection;
+    }
+    return null;
   }
 
   /** Which of the offer's prices exceeds the buyer's cap, or null when none does. */

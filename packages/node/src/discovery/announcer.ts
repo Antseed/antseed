@@ -8,7 +8,8 @@ import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing"
 import { routingOffers, type RoutingProtocol } from "@antseed/protocol/routing";
 import { METADATA_VERSION } from "./peer-metadata.js";
 import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
-import { describeProvider, keepServices } from "./provider-announcement.js";
+import { keepServices } from "@antseed/protocol/listing";
+import { describeProvider } from "./provider-announcement.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -341,17 +342,34 @@ export class PeerAnnouncer {
     const seq = ++this._snapshotSeq;
     // What a provider offers can change while it runs: a bad name costs that service its place, not every provider the refresh.
     const dropped = new Set<string>();
-    const available = this.config.providers.filter((provider) => provider.isAvailable?.() !== false);
-    const described = available.map((p) => describeProvider(p, p.pricing ?? this.config.pricing.get(p.provider), this.loadMap.get(p.provider) ?? 0));
-    const refused = routingOffers(described).filter(({ provider, serviceId, protocol, addressable }) =>
-      !addressable || available[described.indexOf(provider)]!.offersRouting?.(serviceId, protocol) === false);
+    const described = this.config.providers
+      .filter((source) => source.isAvailable?.() !== false)
+      .map((source) => ({
+        source,
+        announcement: describeProvider(source, source.pricing ?? this.config.pricing.get(source.provider), this.loadMap.get(source.provider) ?? 0),
+      }));
+    const refused = routingOffers(described.map(({ source, announcement }) => ({ ...announcement, source, announcement })))
+      .filter(({ provider: { source }, serviceId, protocol, addressable }) => !addressable || source.offersRouting?.(serviceId, protocol) === false);
     for (const { protocol } of refused) {
       dropped.add(`${protocol} requests are refused: a seller can offer one such service, which it lists when it starts and keeps at the same price until it restarts`);
     }
-    const providers: ProviderAnnouncement[] = described.flatMap((announcement) => keepServices(announcement, (service) => {
+    // Buyers match provider names in any letter case, so of two spellings neither can be announced.
+    const spellings = new Map<string, Set<string>>();
+    for (const { source: { provider } } of described) {
+      const key = provider.trim().toLowerCase();
+      spellings.set(key, (spellings.get(key) ?? new Set()).add(provider));
+    }
+    const named = described.filter(({ source: { provider } }) => {
+      const problem = announcedNameProblem("Provider", provider);
+      const same = [...spellings.get(provider.trim().toLowerCase())!];
+      if (problem) dropped.add(problem);
+      if (same.length > 1) dropped.add(`Provider names ${same.map((name) => JSON.stringify(name)).join(", ")} differ only in letter case or whitespace; use one exact spelling`);
+      return !problem && same.length === 1;
+    });
+    const providers: ProviderAnnouncement[] = named.flatMap(({ announcement }) => keepServices(announcement, (service) => {
       const problem = announcedNameProblem("Service", service);
       if (problem) dropped.add(`${announcement.provider}: ${problem}`);
-      return !problem && !refused.some((offer) => offer.provider === announcement && offer.serviceId === service);
+      return !problem && !refused.some((offer) => offer.provider.announcement === announcement && offer.serviceId === service);
     }) ?? []);
 
     const droppedNames = [...dropped].join("; ");

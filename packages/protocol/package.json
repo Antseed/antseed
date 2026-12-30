@@ -65,6 +65,10 @@
       "import": "./dist/routing.js",
       "types": "./dist/routing.d.ts"
     },
+    "./listing": {
+      "import": "./dist/listing.js",
+      "types": "./dist/listing.d.ts"
+    },
     "./irp": {
       "import": "./dist/irp.js",
       "types": "./dist/irp.d.ts"

@@ -138,7 +138,7 @@ export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentS
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
 export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
 // A router's price cap judges the price the buyer pays.
-export { requestSentPricing } from '@antseed/buyer-core';
+export { requestSentBilling, requestSentPricing } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {

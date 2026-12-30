@@ -7,7 +7,7 @@
  */
 import { IRP_SUGGEST_WIRE } from './irp.js';
 import { isRoutableName, isRoutableProviderName } from './peer-metadata.js';
-import { isRoutingProtocol, ROUTING_PROTOCOLS, serviceApiProtocolsOf, type RoutingProtocol } from './service-api.js';
+import { isRoutingProtocol, normalizeServiceApiProtocols, ROUTING_PROTOCOLS, serviceApiProtocolsOf, type RoutingProtocol } from './service-api.js';
 
 export { ROUTING_PROTOCOLS, isRoutingProtocol, type RoutingProtocol };
 
@@ -61,7 +61,7 @@ export function routingRequestOf(method: string, path: string): { protocol: Rout
 
 /** The routing protocol a service advertises, or null when it is not a routing service. */
 export function routingProtocolOf(protocols: readonly string[] | undefined): RoutingProtocol | null {
-  return serviceApiProtocolsOf({ protocols }, 'protocols')?.find(isRoutingProtocol) ?? null;
+  return normalizeServiceApiProtocols(protocols)?.find(isRoutingProtocol) ?? null;
 }
 
 /** A routing service in a seller's listing. */

@@ -1,3 +1,4 @@
+import { SERVICE_MAPS } from "@antseed/protocol/listing";
 import type { DomainVerificationMethod, PeerMetadata, ProviderAnnouncement } from "./peer-metadata.js";
 import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
@@ -102,11 +103,6 @@ export function announcedNameProblem(kind: "Provider" | "Service", name: string)
   const quoted = JSON.stringify(name).replace(/[^\x20-\x7e]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
   return `${kind} name ${quoted} must not be empty, ${provider ? "" : `longer than ${MAX_SERVICE_NAME_LENGTH} characters, `}start or end with whitespace, or contain ${provider ? "a comma or " : ""}anything but printable ASCII`;
 }
-
-/** The announced maps keyed by service. Each key is an offer to buyers, also when `services` does not list it. */
-export const SERVICE_MAPS = [
-  "servicePricing", "serviceCategories", "serviceApiProtocols", "serviceUnitBillingModels", "serviceCapabilities", "serviceHealth", "servicePerformance",
-] as const;
 
 /**
  * The provider and service names a seller may not announce. Provider names are matched in any

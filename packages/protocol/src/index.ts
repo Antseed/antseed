@@ -10,6 +10,7 @@ export * from './connection-auth.js';
 export * from './signing.js';
 export * from './service-api.js';
 export * from './routing.js';
+export * from './listing.js';
 export * from './irp.js';
 export * from './billing.js';
 export * from './capability.js';

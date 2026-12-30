@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
 import plugin from './index.js';
-import { LocalRouter } from './router.js';
+import { LocalRouter, type BuyerMaxPricingConfig } from './router.js';
 
 function makePeer(overrides?: Partial<PeerInfo>): PeerInfo {
   return {
@@ -606,6 +606,33 @@ describe('LocalRouter', () => {
       expect(router.allowsPeerForPolicy(sent, seller(2))).toBe(true);
       expect(router.selectPeer(sent, [seller(2)])).not.toBeNull();
     }
+  });
+
+  it('holds the billed price to the caps of the provider and service it is billed under', () => {
+    const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+    const seller = withEstablishedHistory(makePeer({
+      providers: ['openai', 'other'],
+      providerPricing: { openai: { defaults: at(1) }, other: { defaults: at(20) } },
+      providerServiceCapabilities: { openai: { services: { 'model-a': { contextWindow: 1000 } } } },
+      providerServiceApiProtocols: { other: { services: { 'model-a': ['openai-chat-completions'] } } },
+    }));
+    const rejection = (providers: BuyerMaxPricingConfig['providers'], named?: string) => {
+      const router = new LocalRouter({ maxPricing: { defaults: at(100), providers } });
+      const request = { ...makeRequest('model-a'), path: '/v1/chat/completions' };
+      const sent = named ? { ...request, headers: { ...request.headers, 'x-antseed-provider': named } } : request;
+      const reason = router.explainPolicyRejection(sent, seller);
+      expect(router.selectPeer(sent, [seller]) === null).toBe(reason !== null);
+      return reason;
+    };
+    // `openai` only describes the model, so `other` is billed.
+    expect(rejection({ openai: { defaults: at(50) }, other: { defaults: at(10) } })).toBe('input price $20 over buyer cap $10');
+    expect(rejection({ other: { defaults: at(50), services: { 'model-a': at(10) } } })).toBe('input price $20 over buyer cap $10');
+    expect(rejection({ openai: { defaults: at(10) }, other: { defaults: at(50) } })).toBeNull();
+    expect(rejection({ openai: { defaults: at(0.5) } })).toBeNull();
+    // Named, `openai` keeps the request while the price is read from `other`: both caps count.
+    expect(rejection({ openai: { defaults: at(50) }, other: { defaults: at(10) } }, 'openai')).toBe('input price $20 over buyer cap $10');
+    expect(rejection({ openai: { defaults: at(10) }, other: { defaults: at(50) } }, 'openai')).toBe('input price $20 over buyer cap $10');
+    expect(rejection({ openai: { defaults: at(50) }, other: { defaults: at(50) } }, 'openai')).toBeNull();
   });
 
   it('keeps price caps for names like __proto__ from the JSON config', async () => {

@@ -1072,6 +1072,10 @@ importers:
         version: 2.1.9(@types/node@22.7.5)(lightningcss@1.32.0)(sass@1.97.3)(terser@5.46.0)
 
   packages/router-core:
+    dependencies:
+      '@antseed/protocol':
+        specifier: workspace:*
+        version: link:../protocol
     devDependencies:
       '@antseed/node':
         specifier: workspace:*

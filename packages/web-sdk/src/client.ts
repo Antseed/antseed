@@ -31,6 +31,7 @@ import {
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   MessageType,
   mergeProviderAnnouncements,
+  routableProviders,
   toPeerId,
   type CloseChannelResultPayload,
   type PeerMetadata,
@@ -795,8 +796,10 @@ function hasAnnouncedPrice(view: Partial<BuyerPeerView>): boolean {
 }
 
 export function sellerSummaryFromMetadata(metadata: PeerMetadata): SellerSummary {
-  const providers = metadata.providers.map((provider) => provider.provider);
-  const firstProvider = metadata.providers[0];
+  // The signed document stays as it is; only names a buyer can match are routed to.
+  const announcements = routableProviders(metadata.providers);
+  const providers = announcements.map((provider) => provider.provider);
+  const firstProvider = announcements[0];
   const {
     providerPricing,
     providerServiceCategories,
@@ -805,7 +808,7 @@ export function sellerSummaryFromMetadata(metadata: PeerMetadata): SellerSummary
     providerServiceCapabilities,
     providerServiceHealth,
     providerServicePerformance,
-  } = mergeProviderAnnouncements(metadata.providers);
+  } = mergeProviderAnnouncements(announcements);
 
   return {
     peerId: toPeerId(metadata.peerId.toLowerCase()),

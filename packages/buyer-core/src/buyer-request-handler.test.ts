@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, type BuyerRequestHandlerConfig, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, type BuyerRequestHandlerConfig, isRequestFreeByPrice, isRouteFreeByPrice, requestSentBilling, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
@@ -1925,6 +1925,21 @@ describe('requestSentPricing', () => {
     expect(requestSentPricing({
       peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: five } },
     }, chat('other'))).toEqual(one);
+  });
+
+  it('names the providers the price is one of, and the service', () => {
+    const billed = (peer: Partial<BuyerPeerView>, named?: string) => {
+      const { providers, service } = requestSentBilling({ peerId, ...peer }, chat(named))!;
+      return [providers, service];
+    };
+    const providerPricing = { a: { defaults: one }, b: { defaults: five } };
+    const offeredBy = (provider: string) => ({ providerServiceApiProtocols: { [provider]: { services: { 'test-model': ['openai-chat-completions' as const] } } } });
+    expect(billed({ providers: ['a', 'b'], providerPricing, ...offeredBy('b') })).toEqual([['b'], 'test-model']);
+    expect(billed({ providers: ['a', 'b'], providerPricing, ...offeredBy('b') }, 'a')).toEqual([['a', 'b'], 'test-model']);
+    expect(billed({ providers: ['a', 'b'], providerPricing }, 'A')).toEqual([['a'], 'test-model']);
+    expect(billed({ providerPricing })).toEqual([['a', 'b'], 'test-model']);
+    expect(billed({ defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 1 })).toEqual([[], 'test-model']);
+    expect(requestSentBilling({ peerId }, chat())).toBeNull();
   });
 
   it('holds no price for a peer that announces none', () => {

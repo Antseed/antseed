@@ -450,10 +450,26 @@ describe('PeerAnnouncer metadata limits', () => {
     expect(dropped).toHaveBeenCalledOnce();
   });
 
-  it('never signs a listing with provider names buyers could confuse', async () => {
-    for (const names of [['openai', 'OpenAI'], ['openai '], ['caf\u00e9']]) {
-      const announcer = new PeerAnnouncer({ ...makeBaseConfig(), providers: names.map((provider) => ({ provider, services: ['model-a'], maxConcurrency: 1 })) });
-      await expect(announcer.refreshMetadata()).rejects.toThrow(/Provider name/);
+  it('never signs a provider name buyers could confuse, and keeps refreshing the other providers', async () => {
+    const cases: Array<[names: string[], kept: string[], warning: RegExp | null]> = [
+      [['openai', 'OpenAI', 'honest'], ['honest'], /^Provider names "openai", "OpenAI" differ only in letter case or whitespace/],
+      [['openai', 'openai ', 'honest'], ['honest'], /"openai " must not/],
+      [['two,names', 'honest'], ['honest'], /^Provider name "two,names" must not/],
+      [['caf\u00e9'], [], /^Provider name "caf\\u00e9" must not/],
+      // Several upstreams may share one exact name.
+      [['openai', 'openai'], ['openai', 'openai'], null],
+    ];
+    for (const [names, kept, warning] of cases) {
+      const dropped = vi.fn();
+      const announcer = new PeerAnnouncer({
+        ...makeBaseConfig(), onNamesDropped: dropped, providers: names.map((provider) => ({ provider, services: ['model-a'], maxConcurrency: 1 })),
+      });
+      await announcer.refreshMetadata();
+      await announcer.refreshMetadata();
+      expect(announcer.getLatestMetadata()!.providers.map((p) => p.provider)).toEqual(kept);
+      expect(announcer.getLatestMetadata()!.version).toBe(METADATA_VERSION);
+      expect(dropped).toHaveBeenCalledTimes(warning ? 1 : 0);
+      if (warning) expect(dropped.mock.calls[0]![0]).toMatch(warning);
     }
   });
 

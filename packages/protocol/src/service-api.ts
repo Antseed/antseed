@@ -56,7 +56,11 @@ export function isAudioSpeechProtocol(value: unknown): value is AudioSpeechProto
  */
 export function serviceApiProtocolsOf(map: unknown, service: string): string[] | undefined {
   if (map === null || typeof map !== 'object' || !Object.hasOwn(map, service)) return undefined;
-  const protocols: unknown = (map as Record<string, unknown>)[service];
+  return normalizeServiceApiProtocols((map as Record<string, unknown>)[service]);
+}
+
+/** A copy of a list of protocols in Antseed's spelling; undefined for anything but a list. */
+export function normalizeServiceApiProtocols(protocols: unknown): string[] | undefined {
   if (!Array.isArray(protocols)) return undefined;
   return protocols.filter((protocol): protocol is string => typeof protocol === 'string').map((protocol) => protocol.trim().toLowerCase());
 }

@@ -21,7 +21,7 @@ Two parts. `ModelRoutingClient` is the live path: it buys rankings from routing 
 
 ## Connections
 
-- Peer-depends on `@antseed/node` (IRP wire types come from `packages/protocol/src/irp.ts` through it). Build tier 1. Imported by `apps/cli/src/proxy/` and `plugins/router-local`.
+- Pins `@antseed/protocol`, whose `routingOffers` reads a listing, and peer-depends on `@antseed/node` (IRP wire types come from `packages/protocol/src/irp.ts` through it). The node beside an installed plugin can be older than this package, so read new helpers from protocol. Build tier 1. Imported by `apps/cli/src/proxy/` and `plugins/router-local`.
 - Two release paths: the CLI pins it exactly, so a `ModelRoutingClient` fix needs router-core and the CLI bumped; `router-local` pins its own copy in `~/.antseed/plugins`, so a scorer fix reaches buyers only when the plugin refreshes.
 - A new routing protocol touches `ROUTING_PROTOCOLS` and `ROUTING_WIRES` in `packages/protocol/src/routing.ts`, an adapter here, and a seller plugin. `oneServicePerSeller` is read here and in `packages/node/src/seller-request-handler.ts`.
 

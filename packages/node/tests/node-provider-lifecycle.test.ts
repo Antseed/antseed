@@ -286,6 +286,22 @@ describe('seller providers', () => {
       expect([ask('new-model'), ask('late-model')]).toEqual(['honest', undefined]);
     });
 
+    it('leaves a provider renamed while it runs out of the listing, and keeps refreshing the others', async () => {
+      const services = ['good-model'];
+      const renamed = provider('openai') as { name: string } & Provider;
+      const node = await startSeller([provider('honest', { services }), renamed]);
+      expect(await published(node)).toEqual(['honest', 'openai']);
+      const refreshed = async (name: string) => {
+        renamed.name = name;
+        services.push(`beside-${name}`.trim());
+        await node.refreshSellerMetadata();
+        return (node as unknown as { _announcer: PeerAnnouncer })._announcer.getLatestMetadata()!.providers.map((p) => [p.provider, p.services.length]);
+      };
+      expect(await refreshed('open,ai')).toEqual([['honest', 2]]);
+      expect(await refreshed('Honest')).toEqual([]);
+      expect(await refreshed('OpenAI')).toEqual([['honest', 4], ['OpenAI', 1]]);
+    });
+
     it('classifies ended channels by the providers it started with', async () => {
       const contract = `0x${'44'.repeat(20)}`;
       const node = await startSeller([provider('openai')]);

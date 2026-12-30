@@ -283,7 +283,7 @@ export class BuyerRequestHandler {
     const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
     // The announced price the request is sent for, kept until it ends: what its answer is priced by,
     // whatever happens to its billing entry or the session meanwhile.
-    const sentPricing = sentTokenPricing(peer, req, routedService, billingRoute);
+    const sentPricing = sentTokenPricing(peer, req, routedService, billingRoute)?.tokenPricing ?? null;
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     // The first frame's body of an error the seller streamed: the response keeps only the chunks after
@@ -1587,7 +1587,9 @@ export function isRouteFreeByPrice(
 type TokenPricing = NonNullable<SelectedBillingRoute['tokenPricing']>;
 
 /**
- * The token price a request to `peer` is sent for, from the prices the buyer holds for the peer.
+ * The token price a request to `peer` is sent for, from the prices the buyer holds for the peer, and
+ * the providers it is a price of: the one the request is billed under, or without one, the named
+ * provider and those the price is read from. None when it is only the peer's default.
  * A price announced for the request's service comes before any default: its billing route's; the
  * named provider's (in any letter case) for the service; the highest of the providers that price or
  * offer the service, each at its price for it or else its defaults; then the named provider's
@@ -1601,24 +1603,30 @@ function sentTokenPricing(
   request: SerializedHttpRequest,
   service: string | undefined,
   billingRoute: SelectedBillingRoute | null,
-): TokenPricing | null {
-  if (billingRoute?.tokenPricing) return billingRoute.tokenPricing;
+): { providers: string[]; tokenPricing: TokenPricing } | null {
+  if (billingRoute?.tokenPricing) return { providers: [billingRoute.provider], tokenPricing: billingRoute.tokenPricing };
+  type Price = [provider: string, price: TokenPricing | undefined];
   const entries = Object.entries(peer.providerPricing ?? {});
   const named = extractRequestedProvider(request);
-  const namedEntry = named ? entries.find(([provider]) => provider.toLowerCase() === named)?.[1] : undefined;
+  const namedEntry = named ? entries.find(([provider]) => provider.toLowerCase() === named) : undefined;
+  const namedProvider = namedEntry?.[0] ?? peer.providers?.find((provider) => provider.toLowerCase() === named);
+  const from = (prices: Price[]): { providers: string[]; tokenPricing: TokenPricing } | null => {
+    const priced = prices.filter((entry): entry is [string, TokenPricing] => Boolean(entry[1]));
+    const tokenPricing = highestPricing(priced.map(([, price]) => price));
+    const billed = billingRoute?.provider ?? namedProvider;
+    return tokenPricing ? { providers: [...new Set([...(billed ? [billed] : []), ...priced.map(([provider]) => provider)])], tokenPricing } : null;
+  };
   const servicePrices = service
     ? entries
       .filter(([provider, entry]) => entry.services?.[service] || providerOffersService(peer, provider, service))
-      .map(([, entry]) => entry.services?.[service] ?? entry.defaults)
-      .filter((price): price is TokenPricing => Boolean(price))
+      .map(([provider, entry]): Price => [provider, entry.services?.[service] ?? entry.defaults])
     : [];
-  const defaults = entries.map(([, entry]) => entry.defaults).filter((price): price is TokenPricing => Boolean(price));
-  return (service ? namedEntry?.services?.[service] : undefined)
-    ?? highestPricing(servicePrices)
-    ?? namedEntry?.defaults
-    ?? peerDefaultPricing(peer)
-    ?? highestPricing(defaults)
-    ?? null;
+  const peerDefault = peerDefaultPricing(peer);
+  return (service && namedEntry ? from([[namedEntry[0], namedEntry[1].services?.[service]]]) : null)
+    ?? from(servicePrices)
+    ?? (namedEntry ? from([[namedEntry[0], namedEntry[1].defaults]]) : null)
+    ?? (peerDefault ? { providers: billingRoute ? [billingRoute.provider] : namedProvider ? [namedProvider] : [], tokenPricing: peerDefault } : null)
+    ?? from(entries.map(([provider, entry]): Price => [provider, entry.defaults]));
 }
 
 /** The highest of each kind of price among `prices`; the one price itself when there is one. */
@@ -1632,10 +1640,22 @@ function highestPricing(prices: TokenPricing[]): TokenPricing | undefined {
   };
 }
 
+/**
+ * What `request` would be sent to `peer` for: the token price, the providers it is a price of (see
+ * `sentTokenPricing`) and the service. Null when the buyer holds no price.
+ */
+export function requestSentBilling(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+): { providers: string[]; service?: string; tokenPricing: TokenPricing } | null {
+  const { routedService: service, billingRoute } = resolveRequestBilling(peer, request);
+  const sent = sentTokenPricing(peer, request, service, billingRoute);
+  return sent && { ...sent, ...(service ? { service } : {}) };
+}
+
 /** The token price `request` would be sent to `peer` for (see `sentTokenPricing`); null when the buyer holds none. */
 export function requestSentPricing(peer: BuyerPeerView, request: SerializedHttpRequest): TokenPricing | null {
-  const { routedService, billingRoute } = resolveRequestBilling(peer, request);
-  return sentTokenPricing(peer, request, routedService, billingRoute);
+  return requestSentBilling(peer, request)?.tokenPricing ?? null;
 }
 
 function resolveRequestBilling(

@@ -716,6 +716,25 @@ describe('sellerSummaryFromMetadata', () => {
     expect(seller.metadata).toBe(metadata);
   });
 
+  it('leaves out names a buyer cannot match, and keeps the signed document as it was', () => {
+    const provider = (name: string, services: string[], price: number) => ({
+      provider: name, services, defaultPricing: { inputUsdPerMillion: price, outputUsdPerMillion: price }, maxConcurrency: 1, currentLoad: 0,
+    });
+    const metadata: PeerMetadata = {
+      peerId: '55'.repeat(20) as PeerMetadata['peerId'], version: 12, region: 'global', timestamp: Date.now(), signature: '0xsig',
+      providers: [provider('openai', ['model-a'], 1), provider('OpenAI', ['model-a'], 50), provider('other', ['model-b', 'model-c '], 3)],
+    };
+    const signed = structuredClone(metadata);
+    const seller = sellerSummaryFromMetadata(metadata);
+    expect(seller.providers).toEqual(['other']);
+    expect(Object.keys(seller.providerPricing!)).toEqual(['other']);
+    expect(Object.keys(seller.providerPricing!.other!.services!)).toEqual(['model-b']);
+    expect([seller.defaultInputUsdPerMillion, seller.defaultOutputUsdPerMillion]).toEqual([3, 3]);
+    expect(seller.metadata).toBe(metadata);
+    expect(metadata).toEqual(signed);
+    expect(sellerSummaryFromMetadata({ ...metadata, providers: metadata.providers.slice(0, 2) })).toMatchObject({ providers: [], defaultInputUsdPerMillion: undefined });
+  });
+
   it('takes a service pricing from the healthy upstream among those sharing a provider name', () => {
     const upstream = (price: number, status: 'healthy' | 'failing') => ({
       provider: 'openai',

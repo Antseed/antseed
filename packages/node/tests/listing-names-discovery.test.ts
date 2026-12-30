@@ -6,6 +6,7 @@ import type { DHTNode } from '../src/discovery/dht-node.js';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning } from '../src/discovery/metadata-codec.js';
 import { DEFAULT_LOOKUP_CONFIG, PeerLookup, type LookupResult } from '../src/discovery/peer-lookup.js';
 import { METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
+import { routableSavedPeer } from '../src/discovery/provider-announcement.js';
 import { buildNetworkServiceOffers } from '../src/discovery/service-catalog.js';
 import { findRoutingService } from '@antseed/protocol/routing';
 import { signData } from '../src/p2p/identity.js';
@@ -129,4 +130,14 @@ describe.each([10, 12, METADATA_VERSION])('a buyer reading a v%i listing signed 
       expect(peers.map((peer) => peer.peerId)).toEqual(expect.arrayContaining([good!.peer.peerId, 'b'.repeat(40)]));
     }
   });
+});
+
+it('a saved peer keeps the load of its first provider only while that provider is kept', () => {
+  const saved = (first: string): PeerInfo => ({
+    peerId: toPeerId('ab'.repeat(20)), lastSeen: 1, providers: [first, 'other'], maxConcurrency: 4, currentLoad: 3,
+    providerPricing: { [first]: { defaults: price(1), services: { 'model-a': price(1) } }, other: { defaults: price(2), services: { 'model-b': price(2) } } },
+  });
+  const load = ({ providers, maxConcurrency, currentLoad }: PeerInfo) => [providers, maxConcurrency, currentLoad];
+  expect(load(routableSavedPeer(saved('openai')))).toEqual([['openai', 'other'], 4, 3]);
+  expect(load(routableSavedPeer(saved('openai ')))).toEqual([['other'], undefined, undefined]);
 });
