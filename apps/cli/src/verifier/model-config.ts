@@ -205,7 +205,7 @@ export function isOpenRouterUrl(value: string | undefined): boolean {
 
 /**
  * An `antseed` entry in `verifier.upstreams` is the same as a per-model `referenceRoute`:
- * reference requests go through the buyer proxy, pinned to that seller.
+ * reference requests go through the buyer proxy, pinned to that seller or to any attested one that qualifies.
  */
 export function withAntseedUpstreamRoute(
   config: VerifierCLIConfig,
@@ -220,7 +220,7 @@ export function withAntseedUpstreamRoute(
     referenceRoute: {
       type: 'antseed',
       service: (selected!.model ?? model.upstreamModel).trim(),
-      peerId: upstream.peerId,
+      ...(upstream.peerId ? { peerId: upstream.peerId } : {}),
       ...(upstream.requireTee ? { requireTee: true } : {}),
       pricing: selected!.pricing!,
     },

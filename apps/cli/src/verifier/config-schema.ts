@@ -42,14 +42,19 @@ export const VerifierModelPricingSchema = strictObject({
   outputUsdPerMillion: z.number().finite().min(0, 'must be a finite number >= 0'),
 })
 
+/** Only an attestation can tell which sellers qualify, so any other seller must be named. */
+const namesPeerUnlessAttested = ({ peerId, requireTee }: { peerId?: string; requireTee?: boolean }): boolean => peerId !== undefined || requireTee === true
+const PEER_REQUIRED = { path: ['peerId'], message: 'is required unless requireTee is true' }
+
 export const VerifierAntseedReferenceRouteSchema = strictObject({
   type: z.literal('antseed'),
   service: nonEmptyStringSchema,
-  peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id'),
+  peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id').optional(),
   /** Accept only answers a TEE attestation ties to this model on a trusted upstream (`tee-reference.ts`). */
   requireTee: z.boolean().optional(),
+  /** What the seller charges; without `peerId`, the most a seller may charge. */
   pricing: VerifierModelPricingSchema,
-})
+}).refine(namesPeerUnlessAttested, PEER_REQUIRED)
 
 /**
  * Pins the reference endpoint's upstream provider (OpenRouter `provider`
@@ -72,15 +77,16 @@ const VerifierApiUpstreamSchema = strictObject({
 })
 
 /**
- * One Antseed seller, reached through the local buyer proxy and pinned to its peer id.
- * Without `requireTee`, only use a seller you trust: if it serves a different model, the reference is
- * wrong too. With it, the seller's TEE attestation must prove the model and a trusted upstream.
+ * An Antseed seller, reached through the local buyer proxy.
+ * Without `requireTee`, name one you trust by its `peerId`: if it serves a different model, the reference is
+ * wrong too. With it, the seller's TEE attestation must prove the model and a trusted upstream, and without
+ * a `peerId` any seller that proves this is used.
  */
 const VerifierAntseedUpstreamSchema = strictObject({
   type: z.literal('antseed'),
-  peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id'),
+  peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id').optional(),
   requireTee: z.boolean().optional(),
-})
+}).refine(namesPeerUnlessAttested, PEER_REQUIRED)
 
 /**
  * A named source of reference answers: OpenRouter, any OpenAI-compatible Chat
@@ -96,7 +102,7 @@ export const VerifierModelUpstreamSchema = strictObject({
   name: nonEmptyStringSchema,
   /** Model id on that upstream (the seller's service for `antseed`); defaults to `upstreamModel`. */
   model: nonEmptyStringSchema.optional(),
-  /** What the seller charges; required for an `antseed` upstream. */
+  /** What the seller charges, or without a `peerId` the most it may charge; required for an `antseed` upstream. */
   pricing: VerifierModelPricingSchema.optional(),
 })
 

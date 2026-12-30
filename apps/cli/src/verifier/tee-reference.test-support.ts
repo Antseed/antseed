@@ -51,11 +51,20 @@ export function attestedVerdict(model: string, nonce: string, change: {
   }
 }
 
+/** One more TEE seller of `TEE_SERVICE` on the buyer's network. */
+export interface OtherSeller {
+  peerId: string
+  verdict: VerifyResult
+  pricing: { inputUsdPerMillion: number; outputUsdPerMillion: number }
+  /** Its answer to every chat request, instead of `answer`'s. */
+  statusCode?: number
+}
+
 export interface TeeBuyer {
   port: number
   dataDir: string
   /** Chat requests that reached the seller. */
-  asked: Array<{ headers: Record<string, string>; body: { model: string; max_tokens?: number; messages: Array<{ content: string }> } }>
+  asked: Array<{ peerId: string; headers: Record<string, string>; body: { model: string; max_tokens?: number; messages: Array<{ content: string }> } }>
   /** Attests the seller again, with this verdict from now on. */
   reattest(verdict: VerifyResult): Promise<void>
   /** The verdict from the next attestation on. */
@@ -65,13 +74,15 @@ export interface TeeBuyer {
 }
 
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
-export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number) => string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string }, options: { namesAttestation?: boolean; discovered?: boolean } = {}): Promise<TeeBuyer> {
+export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number) => string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string }, options: { others?: OtherSeller[]; namesAttestation?: boolean; discovered?: boolean } = {}): Promise<TeeBuyer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-tee-reference-'))
   const peer: PeerInfo = {
     peerId: TEE_PEER as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['openai'], capabilities: ['verifier.antseed-verifier'],
     providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
     providerServiceApiProtocols: { openai: { services: { [TEE_SERVICE]: ['openai-chat-completions'] } } },
   }
+  const others = options.others ?? []
+  const peers = [peer, ...others.map(({ peerId, pricing }) => ({ ...peer, peerId: peerId as PeerInfo['peerId'], providerPricing: { openai: { defaults: pricing } } }))]
   const asked: TeeBuyer['asked'] = []
   let current = verdict
   let connection = CONNECTION
@@ -81,9 +92,11 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
     findPeer: async (peerId: string) => peerId === TEE_PEER ? peer : null,
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [],
-    sendRequest: async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    sendRequest: async ({ peerId }: PeerInfo, request: SerializedHttpRequest) => {
       const body = JSON.parse(Buffer.from(request.body).toString('utf8')) as TeeBuyer['asked'][number]['body']
-      asked.push({ headers: request.headers, body })
+      asked.push({ peerId, headers: request.headers, body })
+      const statusCode = others.find((other) => other.peerId === peerId)?.statusCode
+      if (statusCode) return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"overloaded"}}') }
       const reply = answer(body.messages.at(-1)!.content, body.max_tokens ?? 0)
       const { content, provider, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2, provider: undefined } : reply
       return {
@@ -92,13 +105,14 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
       }
     },
   }
-  const run = (_peer: PeerInfo, policy: VerifierPolicy) => runVerifier(policy, peer.peerId, peer.capabilities,
+  const run = ({ peerId }: PeerInfo, policy: VerifierPolicy) => runVerifier(policy, peerId, peer.capabilities,
     () => async () => ({ statusCode: 200, headers: {}, body: new Uint8Array(), channelBinding: connection }), undefined,
     async () => ({
       name: 'antseed-verifier', type: 'verifier', version: '0.0.0', displayName: 'Test', description: 'Test',
       verify: async ({ fetchFromSeller, attestPath }) => {
         await fetchFromSeller({ method: 'GET', path: attestPath })
-        return current.attestation ? { ...current, attestation: { ...current.attestation, channelBinding: connection } } : current
+        const verdict = others.find((other) => other.peerId === peerId)?.verdict ?? current
+        return verdict.attestation ? { ...verdict, attestation: { ...verdict.attestation, channelBinding: connection } } : verdict
       },
     }))
   const proxy = new BuyerProxy({
@@ -106,7 +120,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
     verifier: { require: false, prefer: ['antseed-verifier'] },
   })
   const inside = proxy as unknown as { _cachedPeers: PeerInfo[]; _server: Server; _teeVerification: TeeVerification; _teeControl: TeeControl }
-  Object.assign(proxy, { _getPeers: async () => inside._cachedPeers, _cachedPeers: options.discovered === false ? [] : [peer], _cacheLastUpdatedAtMs: Date.now(), _mergeStateFile: async () => {}, _runVerifier: run })
+  Object.assign(proxy, { _getPeers: async () => inside._cachedPeers, _cachedPeers: options.discovered === false ? [] : peers, _cacheLastUpdatedAtMs: Date.now(), _mergeStateFile: async () => {}, _runVerifier: run })
   const { _server: server, _teeVerification: verification, _teeControl: control } = inside
   if (options.namesAttestation === false) {
     server.prependListener('request', (_req, res) => {

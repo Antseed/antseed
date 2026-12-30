@@ -675,13 +675,14 @@ A model without an `upstream` takes its genuine answers from `referenceEndpoint`
 verifier models` prints each model's source, model id, provider pin and contrast models.
 
 An upstream can also be an attested TEE seller on the network, asked through the
-local buyer proxy. Set `requireTee` and what the seller charges:
+local buyer proxy. Set `requireTee` and the most a seller may charge. No seller is named:
+any one qualifies whose attestation proves that it sends the model to a trusted upstream:
 
 ```json
 {
   "verifier": {
     "upstreams": {
-      "tee": { "type": "antseed", "peerId": "<peerId>", "requireTee": true }
+      "tee": { "type": "antseed", "requireTee": true }
     },
     "models": {
       "glm-5.3": {
@@ -696,10 +697,16 @@ local buyer proxy. Set `requireTee` and what the seller charges:
 }
 ```
 
+The cheapest seller that qualifies answers until it fails; the next question then goes to
+another one on the same upstream. The sellers the buyer has discovered are checked, so its
+own routing settings and price limits apply too. Set `peerId` next to `requireTee` to
+use only that seller; `pricing` is then what it charges.
+
 With `requireTee`, question sets, token counts and replies of that model are taken only
 from answers covered by a passing seller-node attestation whose config sends the model,
-under its exact id (no `-latest`, date or other path) and without a fallback, to a trusted upstream: the model makers' APIs or
-Venice (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
+under its exact id (no `-latest`, date or other path) and without a fallback, to a trusted upstream: the model makers' APIs,
+Venice, or an upstream that runs the model in a TEE itself (Phala, RedPill), while the seller's
+attestation carries that upstream's own TEE quote too (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
 system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
 Its `baseUrl` and `pathRewrite` must lead to a known chat API path without a query, which the attestation then names.
 Otherwise the reference is refused, also when the buyer runs with verifier settings

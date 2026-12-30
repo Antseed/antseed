@@ -643,7 +643,7 @@ const calibratedSet = (provenance: { sourceId: string; upstream?: unknown }) => 
 })
 const setAttestedOn = (baseUrl: string) => {
   const { protocol, url: endpoint } = chatEndpoint(baseUrl)
-  return calibratedSet({ sourceId: `trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:${endpoint}:model-a`, upstream: { attested: { protocol, endpoint, model: 'model-a' } } })
+  return calibratedSet({ sourceId: `trusted:antseed-tee:${endpoint}:model-a`, upstream: { attested: { protocol, endpoint, model: 'model-a' } } })
 }
 for (const [what, set, refusal] of [
   ['answered before requireTee was turned on is not audited', calibratedSet({ sourceId: `trusted:antseed:${TEE_PEER}:${TEE_SERVICE}` }), /this bank was enrolled on trusted:antseed:.* and records no attested upstream; it needs a new bank/],

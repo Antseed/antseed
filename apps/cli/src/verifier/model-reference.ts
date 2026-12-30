@@ -61,6 +61,9 @@ import {
   type AttestedUpstream,
   type TeeReferenceRequirement,
   type TeeReferenceRoute,
+  dropTeeSeller,
+  findTeeSeller,
+  type TeeReferenceSearch,
 } from './tee-reference.js'
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
@@ -287,7 +290,7 @@ interface ReferenceRequestRoute {
   peerId?: string
   /**
    * The peer is asked only as an attested TEE seller of `upstreamModel` on a trusted upstream (`tee-reference.ts`).
-   * Every question of a bank has its `upstream`: the attested one the bank is enrolled on.
+   * Without a `peerId`, any seller that qualifies is. Every question of a bank has its `upstream`: the attested one the bank is enrolled on.
    */
   tee?: TeeReferenceRequirement & { dataDir: string }
   pricing?: VerifierModelPricingConfig
@@ -992,7 +995,9 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   if (!tee) return route
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return pinnedToAttested(pinned, await currentAttestedUpstream(tee, options.fetchFn))
+      const seller = await teeSellerOf(tee, options.fetchFn)
+      const upstream = await currentAttestedUpstream(seller, options.fetchFn).catch(async (error: unknown) => { throw await afterSellerFailure(tee, seller, error) })
+      return pinnedToAttested(pinned, upstream)
     } catch (error) {
       if (!isRetryableReferenceError(error) || attempt > options.retryCount) throw error
       await sleep(retryDelayMs(error, options.retryBaseDelayMs, attempt))
@@ -1000,10 +1005,29 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   }
 }
 
-function teeRouteOf(route: ReferenceRequestRoute): TeeReferenceRoute | null {
+/** What an attested route asks for, and the one seller it names, if any. */
+function teeRouteOf(route: ReferenceRequestRoute): { search: TeeReferenceSearch; peerId?: string } | null {
   if (!route.tee) return null
-  if (!route.peerId) throw new Error('An attested reference route names no peer')
-  return { ...route.tee, baseUrl: route.baseUrl.replace(/\/+$/, ''), peerId: route.peerId, service: route.model }
+  if (!route.pricing) throw new Error('An attested reference route names no price')
+  const search = { ...route.tee, baseUrl: route.baseUrl.replace(/\/+$/, ''), service: route.model, maxPrice: route.pricing }
+  return { search, ...(route.peerId ? { peerId: route.peerId } : {}) }
+}
+
+/** The seller an attested route is asked on now: the one it names, or one that qualifies. */
+async function teeSellerOf({ search, peerId }: NonNullable<ReturnType<typeof teeRouteOf>>, fetchFn: typeof fetch, signal?: AbortSignal): Promise<TeeReferenceRoute> {
+  if (!peerId) return findTeeSeller(search, fetchFn, signal)
+  const { maxPrice: _named, ...route } = search
+  return { ...route, peerId }
+}
+
+/**
+ * The error to go on with after `seller` failed with `error`. When any seller on the upstream may answer, a retry looks
+ * for another one, unless the answer itself is at fault.
+ */
+async function afterSellerFailure(attested: NonNullable<ReturnType<typeof teeRouteOf>>, seller: TeeReferenceRoute, error: unknown): Promise<unknown> {
+  if (attested.peerId || !isSellerFailure(error)) return error
+  await dropTeeSeller(attested.search, seller.peerId)
+  return error instanceof TeeReferenceError ? new TeeReferenceError(error.message, true) : error
 }
 
 /** A bank's reference is asked only where the bank was enrolled: its answers are the reference's own only there. */
@@ -2805,7 +2829,9 @@ async function postChatCompletion(
   const url = anthropic ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`
   const routedBody = applyReferenceRouteToBody(route, body)
   const requestBody = JSON.stringify(anthropic ? toAnthropicMessagesBody(routedBody) : routedBody)
-  const tee = teeRouteOf(route)
+  const attested = teeRouteOf(route)
+  let tee: TeeReferenceRoute | null = null
+  let peerId = route.peerId
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   const limit = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
@@ -2814,7 +2840,11 @@ async function postChatCompletion(
     throw controller.signal.aborted ? new ReferenceTimeoutError(timeoutMs) : error
   })
   try {
-    if (tee) await inTime(attestReference(tee, fetchFn, limit))
+    if (attested) {
+      tee = await inTime(teeSellerOf(attested, fetchFn, limit))
+      peerId = tee.peerId
+      await inTime(attestReference(tee, fetchFn, limit))
+    }
     let response: Response
     try {
       response = await fetchFn(url, {
@@ -2826,7 +2856,7 @@ async function postChatCompletion(
               ? { 'x-api-key': route.apiKey, 'anthropic-version': ANTHROPIC_VERSION }
               : { authorization: `Bearer ${route.apiKey}` }
             : anthropic ? { 'anthropic-version': ANTHROPIC_VERSION } : {}),
-          ...(route.peerId ? { 'x-antseed-pin-peer': route.peerId } : {}),
+          ...(peerId ? { 'x-antseed-pin-peer': peerId } : {}),
           ...(tee ? {
             [ANTSEED_REQUIRE_TEE_HEADER]: '1',
             [ANTSEED_TEE_REFERENCE_HEADER]: JSON.stringify({ upstreamModel: tee.upstreamModel, upstream: tee.upstream } satisfies TeeReferenceRequirement),
@@ -2839,7 +2869,7 @@ async function postChatCompletion(
       if (controller.signal.aborted) throw new ReferenceTimeoutError(timeoutMs)
       if (route.type !== 'antseed') throw error
       throw new Error(
-        `Antseed reference route unavailable for peer ${route.peerId} service ${route.model}: ${asError(error).message}`,
+        `Antseed reference route unavailable for peer ${peerId} service ${route.model}: ${asError(error).message}`,
         { cause: error },
       )
     }
@@ -2860,7 +2890,7 @@ async function postChatCompletion(
         response.status,
         parseRetryAfterMs(response.headers.get('retry-after')),
         route.type === 'antseed'
-          ? `Antseed peer ${route.peerId} service ${route.model}: ${detail}`
+          ? `Antseed peer ${peerId} service ${route.model}: ${detail}`
           : detail,
       )
     }
@@ -2914,6 +2944,9 @@ async function postChatCompletion(
       finishReason: parsed.finishReason,
       exchange,
     }
+  } catch (error) {
+    // A caller that stopped says nothing about the seller.
+    throw attested && tee && !signal?.aborted ? await afterSellerFailure(attested, tee, error) : error
   } finally {
     clearTimeout(timeout)
   }
@@ -3266,7 +3299,7 @@ function resolveReferenceRequestRoute(input: {
       type: 'antseed',
       baseUrl: `http://127.0.0.1:${port}/v1`,
       model: input.referenceRoute.service.trim(),
-      peerId: normalized(input.referenceRoute.peerId),
+      ...(input.referenceRoute.peerId ? { peerId: normalized(input.referenceRoute.peerId) } : {}),
       ...(tee ? { tee } : {}),
       pricing: input.referenceRoute.pricing,
       requestOverrides: {},
@@ -3455,6 +3488,12 @@ function nonNegativeInteger(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
+/** Whether another seller of the same upstream may answer the question that failed with `error`. */
+function isSellerFailure(error: unknown): boolean {
+  if (error instanceof ReferenceEndpointError) return error.status !== 400
+  return !(error instanceof EmptyReferenceResponseError || error instanceof ReferenceUsageMissingError)
+}
+
 function isRetryableReferenceError(error: unknown): boolean {
   if (error instanceof ReferenceEndpointError) return error.status === 429 || error.status >= 500
   if (error instanceof EmptyReferenceResponseError) return !isTerminalEmptyReferenceError(error)
@@ -3564,7 +3603,8 @@ function referenceSourceId(endpoint: VerifierReferenceEndpointConfig, route: Ref
   if (route.tee) {
     if (!route.tee.upstream) throw new Error('An attested reference route names no upstream')
     const { endpoint: attestedEndpoint, model } = route.tee.upstream
-    return `${endpoint.sourceId}:antseed-tee:${route.peerId}:${route.model}:${attestedEndpoint}:${model}`
+    // Not the seller: whoever is attested to ask this upstream for this model gives the same reference.
+    return `${endpoint.sourceId}:antseed-tee:${attestedEndpoint}:${model}`
   }
   if (route.type === 'antseed') return `${endpoint.sourceId}:antseed:${route.peerId}:${route.model}`
   if (route.upstream) return `upstream:${route.upstream.name}:${route.upstream.type}:${route.model}`

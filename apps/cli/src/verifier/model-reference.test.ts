@@ -958,7 +958,7 @@ test('a question set is built on an attested seller, and every one of its answer
     const built = await buildModelReference({
       model: MODEL, referencesDir: directory, config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn,
     })
-    assert.equal(built.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:https://api.venice.ai/v1/chat/completions:upstream-test`)
+    assert.equal(built.reference.provenance?.sourceId, `test-source:antseed-tee:https://api.venice.ai/v1/chat/completions:upstream-test`)
     assert.ok(buyer.asked.length > 0)
     const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ url: string; attestation?: string }> }
     const attested = exchanges.filter((exchange) => exchange.url.startsWith('http://127.0.0.1:'))
@@ -1000,7 +1000,7 @@ test('a bank takes no more questions, and a build does not go on, once its attes
   // The first build after the restart is on the new upstream, not on the one attested before.
   const moved = await build('unfinished')
   assert.equal(logs.some((line) => /continu\w+ from (the|its) checkpoint/.test(line)), false, 'the answers of the other upstream are not used')
-  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:https://api.z.ai/v1/chat/completions:upstream-test`)
+  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:https://api.z.ai/v1/chat/completions:upstream-test`)
 
   const [asked, contrasts] = [buyer.asked.length, contrastsAsked]
   await assert.rejects(build('more', { settingsReference }), /but this question bank was enrolled on https:\/\/api\.venice\.ai\/v1\/chat\/completions as upstream-test; it needs a new bank/)
