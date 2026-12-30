@@ -571,7 +571,11 @@ describe('review probes: buyer NeedAuth accounting', () => {
       { peerId: sellerPeerId } as never,
       { requestId: 'image', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ usage })) },
       undefined, 'image', requestBody, 60_000, PRICING,
-      everyImage === undefined ? null : { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage },
+      {
+        imageCount: everyImage === false ? 2 : 1,
+        tokenUsage: { inputTokens: 1_000_000, freshInputTokens: 200_000, cachedInputTokens: 800_000, outputTokens: 50 },
+        sizeMismatch: everyImage === undefined ? null : { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage },
+      },
     );
     manager.endPaidRequest(sellerPeerId, 'image');
     const olderClaim = {

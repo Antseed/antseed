@@ -281,6 +281,23 @@ describe('readImageDimensionsFromBase64', () => {
       expect(readImageDimensionsFromBase64(insert(other, 40, '_'))).toBe('not-base64');
     });
 
+    // How many characters hold each format's size.
+    it.each<[string, Uint8Array, number]>([
+      ['a PNG', png(1280, 720), 32], ['a lossy WebP', lossy(1280, 720), 40], ['a lossless WebP', lossless(1280, 720), 34],
+      ['an extended WebP', extended(1280, 720), 40], ['a GIF', gif('GIF89a', 1280, 720), 14], ['a JPEG', bytes(SOI, sof(0xc0, 1280, 720)), 16],
+    ])('reads %s that breaks off right behind its size, and refuses it one character earlier', (_name, file, sizeEnd) => {
+      const text = base64(bytes([...file], Array<number>(30).fill(0)));
+      for (const stray of ['!', '%41', '%u0041', '\u0141', '%C5%A9', '=A', '\0']) {
+        const behind = insert(text, sizeEnd, stray);
+        expect(readImageDimensionsFromBase64(behind), stray).toEqual({ width: 1280, height: 720 });
+        // Whatever a decoder makes of the rest, it saw the same size.
+        for (const decoded of [behind, unescape(behind), behind.replace(/[^A-Za-z0-9+/]/g, '')]) {
+          expect(readImageDimensions(Buffer.from(decoded, 'base64')) ?? { width: 1280, height: 720 }).toEqual({ width: 1280, height: 720 });
+        }
+        expect(readImageDimensionsFromBase64(insert(text, sizeEnd - 1, stray)), stray).toBe('not-base64');
+      }
+    });
+
     it('takes only padding and whitespace for the end', () => {
       const text = base64(png(1280, 720).slice(0, 20)).replace(/=+$/, '');
       for (const end of ['', '=', '==', ' =\r\n=\t']) expect(readImageDimensionsFromBase64(text + end), end).toBeNull();
