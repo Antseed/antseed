@@ -958,7 +958,7 @@ test('a question set is built on an attested seller, and every one of its answer
     const built = await buildModelReference({
       model: MODEL, referencesDir: directory, config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn,
     })
-    assert.equal(built.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:https://api.venice.ai:upstream-test`)
+    assert.equal(built.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:https://api.venice.ai/v1/chat/completions:upstream-test`)
     assert.ok(buyer.asked.length > 0)
     const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ url: string; attestation?: string }> }
     const attested = exchanges.filter((exchange) => exchange.url.startsWith('http://127.0.0.1:'))
@@ -1000,12 +1000,39 @@ test('a bank takes no more questions, and a build does not go on, once its attes
   // The first build after the restart is on the new upstream, not on the one attested before.
   const moved = await build('unfinished')
   assert.equal(logs.some((line) => /continu\w+ from (the|its) checkpoint/.test(line)), false, 'the answers of the other upstream are not used')
-  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:https://api.z.ai:upstream-test`)
+  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:https://api.z.ai/v1/chat/completions:upstream-test`)
 
   const [asked, contrasts] = [buyer.asked.length, contrastsAsked]
-  await assert.rejects(build('more', { settingsReference }), /but this question bank was enrolled on https:\/\/api\.venice\.ai as upstream-test; it needs a new bank/)
+  await assert.rejects(build('more', { settingsReference }), /but this question bank was enrolled on https:\/\/api\.venice\.ai\/v1\/chat\/completions as upstream-test; it needs a new bank/)
   assert.deepEqual([buyer.asked.length, contrastsAsked], [asked, contrasts], 'no model was asked')
   await assert.rejects(appendModelReferenceToBank({ banksDir: join(directory, 'banks'), model: MODEL, epoch: '7', reference: moved.reference, cost: moved.cost }), /incompatible/)
+})
+
+test('a bank takes no more questions once its attested seller sends them to another API endpoint of the same upstream', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-endpoint-'))
+  context.after(() => rm(directory, { recursive: true, force: true }))
+  const value = config({ upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } } })
+  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 } }
+  // The verifier reports the origin as `baseUrl`, so only `endpoint` tells the two apart.
+  const on = (digit: string, path: string) => attestedVerdict('upstream-test', digit.repeat(64), {
+    provider: { baseUrl: 'https://api.z.ai', endpoint: { protocol: 'openai-chat-completions', url: `https://api.z.ai${path}/chat/completions` } },
+  })
+  const buyer = await startTeeBuyer(context, on('1', '/api/paas/v4'), (prompt) => successfulContent('upstream-test', prompt))
+  const build = (name: string, settingsReference?: KbfReferenceV1) => buildModelReference({
+    model: MODEL, referencesDir: join(directory, name), config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, ...(settingsReference ? { settingsReference } : {}),
+    fetchFn: async (url, init) => {
+      if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+      const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+      return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
+    },
+  })
+  const enrolled = await build('enrolled')
+  await appendModelReferenceToBank({ banksDir: join(directory, 'banks'), model: MODEL, epoch: '7', reference: enrolled.reference, cost: enrolled.cost })
+  const settings = await loadBankEnrollmentReference(join(directory, 'banks'), MODEL, '7')
+  const asked = buyer.asked.length
+  buyer.restart(on('2', '/api/coding/paas/v4'))
+  await assert.rejects(build('more', settings), /but this question bank was enrolled on https:\/\/api\.z\.ai\/api\/paas\/v4\/chat\/completions as upstream-test; it needs a new bank/)
+  assert.equal(buyer.asked.length, asked, 'the seller got no question')
 })
 
 test('Antseed reference route failures preserve cached work and never fall back', async () => {

@@ -452,13 +452,11 @@ export async function buildModelReference(input: {
     routesByModel.set(targetKey, await withListedProviders(routesByModel.get(targetKey)!, input.fetchFn ?? fetch, input.log))
   }
   const attestedTarget = routesByModel.get(normalized(modelConfig.upstreamModel))!
-  if (attestedTarget.tee) {
-    routesByModel.set(normalized(modelConfig.upstreamModel), await withAttestedUpstream(attestedTarget, settings, {
-      fetchFn: input.fetchFn ?? fetch,
-      retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
-      retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
-    }))
-  }
+  routesByModel.set(normalized(modelConfig.upstreamModel), await withAttestedUpstream(attestedTarget, settings, {
+    fetchFn: input.fetchFn ?? fetch,
+    retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
+    retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+  }))
   // The request timeout is part of the measurement (it decides which slow answers count), so a
   // bank keeps the one it was enrolled with.
   const timeoutMs = settings?.queryProfile.requestTimeoutMs ?? input.config?.probeRequestTimeoutMs ?? 120_000
@@ -973,7 +971,7 @@ function bankReferenceRoute(input: {
 /** The attested upstream that answered a bank's enrollment, or none when the bank records none. */
 function recordedAttestedUpstream(settings: KbfReferenceV1): AttestedUpstream | undefined {
   const attested = (settings.provenance?.upstream as Partial<ReferenceUpstreamProvenanceV1> | undefined)?.attested
-  return isAttestedUpstream(attested) ? { origin: attested.origin, model: attested.model } : undefined
+  return isAttestedUpstream(attested) ? { protocol: attested.protocol, endpoint: attested.endpoint, model: attested.model } : undefined
 }
 
 function pinnedToAttested(route: ReferenceRequestRoute, upstream: AttestedUpstream | undefined): ReferenceRequestRoute {
@@ -981,7 +979,7 @@ function pinnedToAttested(route: ReferenceRequestRoute, upstream: AttestedUpstre
 }
 
 /**
- * The attested route of a build, pinned to the one upstream every answer of its bank comes from: the bank's own for
+ * The route of a build; an attested one pinned to the one upstream every answer of its bank comes from: the bank's own for
  * more questions of it, else the one the seller is attested to use now. Rejects before any model is asked.
  */
 async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfReferenceV1 | undefined, options: {
@@ -990,9 +988,11 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   retryBaseDelayMs: number
 }): Promise<ReferenceRequestRoute> {
   const pinned = pinnedToAttested(route, settings && recordedAttestedUpstream(settings))
+  const tee = teeRouteOf(pinned)
+  if (!tee) return route
   for (let attempt = 1; ; attempt += 1) {
     try {
-      return pinnedToAttested(pinned, await currentAttestedUpstream(teeRouteOf(pinned)!, options.fetchFn))
+      return pinnedToAttested(pinned, await currentAttestedUpstream(tee, options.fetchFn))
     } catch (error) {
       if (!isRetryableReferenceError(error) || attempt > options.retryCount) throw error
       await sleep(retryDelayMs(error, options.retryBaseDelayMs, attempt))
@@ -1001,7 +1001,9 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
 }
 
 function teeRouteOf(route: ReferenceRequestRoute): TeeReferenceRoute | null {
-  return route.tee ? { ...route.tee, baseUrl: route.baseUrl.replace(/\/+$/, ''), peerId: route.peerId!, service: route.model } : null
+  if (!route.tee) return null
+  if (!route.peerId) throw new Error('An attested reference route names no peer')
+  return { ...route.tee, baseUrl: route.baseUrl.replace(/\/+$/, ''), peerId: route.peerId, service: route.model }
 }
 
 /** A bank's reference is asked only where the bank was enrolled: its answers are the reference's own only there. */
@@ -3533,8 +3535,8 @@ function referenceReasoningStrategy(route: ReferenceRequestRoute): ReferenceEndp
 function referenceSourceId(endpoint: VerifierReferenceEndpointConfig, route: ReferenceRequestRoute): string {
   if (route.tee) {
     if (!route.tee.upstream) throw new Error('An attested reference route names no upstream')
-    const { origin, model } = route.tee.upstream
-    return `${endpoint.sourceId}:antseed-tee:${route.peerId}:${route.model}:${origin}:${model}`
+    const { endpoint: attestedEndpoint, model } = route.tee.upstream
+    return `${endpoint.sourceId}:antseed-tee:${route.peerId}:${route.model}:${attestedEndpoint}:${model}`
   }
   if (route.type === 'antseed') return `${endpoint.sourceId}:antseed:${route.peerId}:${route.model}`
   if (route.upstream) return `upstream:${route.upstream.name}:${route.upstream.type}:${route.model}`

@@ -5148,14 +5148,15 @@ export class BuyerProxy {
       serializedReq = withRoutedModel(serializedReq, ROUTED_MODEL_ALIAS)
     }
     const teeReference = teeReferenceHeader === undefined ? null : parseTeeReferenceRequirement(teeReferenceHeader)
-    // Only a pinned question that a direct local caller sends TEE-only: on any other path nothing would judge the round.
-    if (teeReferenceHeader !== undefined && (!teeReference || useModelRouter || fromGateway || requestPolicy?.requireTee !== true
+    // Only a pinned question that a direct local caller sends TEE-only: elsewhere nothing would judge the round. And only on
+    // the path whose endpoint the seller is attested for: a query or another API could reach another one.
+    if (teeReferenceHeader !== undefined && (!teeReference || serializedReq.path !== '/v1/chat/completions' || useModelRouter || fromGateway || requestPolicy?.requireTee !== true
       || !getExplicitPeerIdOverride(serializedReq, undefined))) {
       sendJson(res, 400, {
         error: {
           type: 'invalid_request_error',
           code: 'invalid_tee_reference',
-          message: `${ANTSEED_TEE_REFERENCE_HEADER} must name an upstreamModel, on a direct request with a pinned seller and ${ANTSEED_REQUIRE_TEE_HEADER}.`,
+          message: `${ANTSEED_TEE_REFERENCE_HEADER} must name an upstreamModel, on a direct /v1/chat/completions request with a pinned seller and ${ANTSEED_REQUIRE_TEE_HEADER}.`,
           param: ANTSEED_TEE_REFERENCE_HEADER,
         },
       })
@@ -6212,10 +6213,13 @@ export class BuyerProxy {
         const judged = !round ? 'the installed TEE verifier returned no raw attestation; update it'
           : round.attestation?.channelBinding !== outcome.boundTo ? 'its attestation is not for this connection'
             : judgeTeeReference(round, { ...teeReference, service: pinnedServiceId ?? requestedService ?? '' })
-        if (typeof judged === 'string') {
-          log(`Pinned peer ${short}... is not the reference asked for: ${judged}`)
+        const targetProtocol = selectedPlan?.selection?.targetProtocol ?? requestProtocol
+        const problem = typeof judged === 'string' ? judged
+          : judged.protocol !== targetProtocol ? `it is attested for ${judged.protocol}, but would be asked in ${targetProtocol ?? 'an unknown protocol'}` : null
+        if (problem) {
+          log(`Pinned peer ${short}... is not the reference asked for: ${problem}`)
           return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
-            error: { type: 'permission_error', code: 'tee_reference_refused', message: `Seller ${short}... cannot be the reference: ${judged}.` },
+            error: { type: 'permission_error', code: 'tee_reference_refused', message: `Seller ${short}... cannot be the reference: ${problem}.` },
           }))
         }
       }

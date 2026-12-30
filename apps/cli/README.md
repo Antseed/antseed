@@ -701,6 +701,7 @@ from answers covered by a passing seller-node attestation whose config sends the
 under its exact id (no `-latest`, date or other path) and without a fallback, to a trusted upstream: the model makers' APIs or
 Venice (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
 system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
+Its `baseUrl` and `pathRewrite` must lead to a known chat API path without a query, which the attestation then names.
 Otherwise the reference is refused, also when the buyer runs with verifier settings
 that accept more than the published rules (`ANTSEED_VERIFIER_NODE_BUILDS`,
 `ANTSEED_VERIFIER_CS_JWKS_URL`, or `ANTSEED_VERIFIER_REQUIRED_CAPS` without a default
@@ -709,9 +710,9 @@ directory, which must be the running buyer's, up to 512 MB (the oldest go first)
 audit's records name the attestation of each reference answer. Contrast models still come from `referenceEndpoint`.
 
 The buyer proxy checks this on the connection it is about to use, so a seller that no
-longer qualifies is sent no question. A question bank belongs to the one attested upstream
-and model id that answered its enrollment: when the seller moves to another one, also a
-trusted one, the bank takes no more questions, calibrations or audits, and a new bank is needed.
+longer qualifies is sent no question. A question bank belongs to the one attested API
+endpoint and model id that answered its enrollment: when the seller moves to another one (also
+a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`), the bank takes no more questions, calibrations or audits, and a new bank is needed.
 
 `verifier.models.<model>` is optional and only accepts audited models. It can set
 `upstream`, `referenceProvider`, `contrastModels`, `excludedDomains`,

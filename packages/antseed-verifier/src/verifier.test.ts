@@ -452,9 +452,13 @@ describe('runVerify — attested sellerConfig metadata', () => {
     },
   })
 
-  /** What is returned for sampleConfig: the fixed list of fields, and addresses as their origin only. */
-  const returnedConfig = (upstreamModel = 'vendor/model-a') => JSON.stringify({
-    seller: { providers: { primary: { plugin: 'openai', baseUrl: 'https://api.example.com', services: { 'model-a': { upstreamModel } } } } },
+  /** What is returned for sampleConfig: the fixed list of fields, and addresses as their origin or known API endpoint only. */
+  const returnedConfig = (upstreamModel = 'vendor/model-a', withEndpoint = true) => JSON.stringify({
+    seller: { providers: { primary: {
+      plugin: 'openai', baseUrl: 'https://api.example.com',
+      ...(withEndpoint ? { endpoint: { protocol: 'openai-chat-completions', url: 'https://api.example.com/v1/v1/chat/completions' } } : {}),
+      services: { 'model-a': { upstreamModel } },
+    } } },
   })
 
   /** Every copy handed out must be one the buyer's parser accepts unchanged. */
@@ -626,7 +630,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
           'model-b': {},
         },
       },
-      claude: { plugin: 'anthropic' },
+      claude: { plugin: 'anthropic', endpoint: { protocol: 'anthropic-messages', url: 'https://api.anthropic.com/v1/messages' } },
     } } }
 
     // Also with repeated keys: the last one counts, and the earlier one is not returned either.
@@ -647,6 +651,40 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(refused.ok).toBe(false)
     expect(findClaim(refused, NODE)?.detail).toMatch(/seller\.alerts\.telegram\.botTokenEnv must be/)
     expect(refused.metadata).toBeUndefined()
+  })
+
+  it('reports the API endpoint a question reaches after the base path and path rewrite, and none it cannot name safely', async () => {
+    const chat = (url: string) => ({ protocol: 'openai-chat-completions', url })
+    const rewriteTo = (path: string) => ({ '/v1/chat/completions': path })
+    const cases: Array<[provider: Record<string, unknown>, endpoint: { protocol: string; url: string } | undefined]> = [
+      [{ plugin: 'openai' }, chat('https://api.openai.com/v1/chat/completions')],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com/api//' }, chat('https://api.example.com/api/v1/chat/completions')],
+      // The same origin and model on two API endpoints: by the base path, and by the path rewrite.
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com/api/paas/v4', pathRewrite: rewriteTo('/chat/completions') }, chat('https://api.example.com/api/paas/v4/chat/completions')],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com/api/coding/paas/v4', pathRewrite: rewriteTo('/chat/completions') }, chat('https://api.example.com/api/coding/paas/v4/chat/completions')],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com', pathRewrite: rewriteTo('/api/coding/paas/v4/chat/completions') }, chat('https://api.example.com/api/coding/paas/v4/chat/completions')],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com/api', pathRewrite: rewriteTo('/../beta/chat/completions') }, chat('https://api.example.com/beta/chat/completions')],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com', pathRewrite: { '/v1/responses': '/beta/responses' } }, chat('https://api.example.com/v1/chat/completions')],
+      // The plugin ignores a path rewrite.
+      [{ plugin: '@antseed/provider-anthropic', pathRewrite: { '/v1/messages': '/beta/messages' } }, { protocol: 'anthropic-messages', url: 'https://api.anthropic.com/v1/messages' }],
+      // A query, a fragment, an unknown path (it may hold a secret), another operation, a plugin that takes no chat.
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com/v1?key=example-secret' }, undefined],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com/v1#example-secret' }, undefined],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com', pathRewrite: rewriteTo('/v1/chat/completions?key=example-secret') }, undefined],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com/example-secret' }, undefined],
+      [{ plugin: 'openai', baseUrl: 'https://api.example.com', pathRewrite: rewriteTo('/v1/messages') }, undefined],
+      [{ plugin: 'typesafe' }, undefined],
+    ]
+    const providers = Object.fromEntries(cases.map(([provider], index) => [`p${index}`, { ...provider, apiKeyEnv: 'OPENAI_API_KEY', services: { 'model-a': {} } }]))
+    const config = JSON.stringify({ seller: { providers } })
+    for (const run of [runDstackWith, runConfidentialSpaceWith]) {
+      const res = await run(config)
+      expect(res.ok).toBe(true)
+      const { configJson } = res.metadata?.['sellerConfig'] as { configJson: string }
+      expect(configJson).not.toContain('example-secret')
+      const returned = JSON.parse(configJson).seller.providers as Record<string, { endpoint?: unknown }>
+      expect(cases.map((_case, index) => returned[`p${index}`]!.endpoint)).toEqual(cases.map(([, endpoint]) => endpoint))
+    }
   })
 
   it('enforces exact 8,192 / 8,193 bodyInject boundaries (setting bodyInjectOmitted: true above cap while preserving configJson)', async () => {
@@ -696,7 +734,8 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(atLimitRes.metadata).toStrictEqual({
       sellerConfig: {
         platform: 'dstack',
-        configJson: returnedConfig(JSON.parse(atLimit).seller.providers.primary.services['model-a'].upstreamModel),
+        // With the endpoint the copy would be over the cap, so it is left out.
+        configJson: returnedConfig(JSON.parse(atLimit).seller.providers.primary.services['model-a'].upstreamModel, false),
       },
     })
     expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])

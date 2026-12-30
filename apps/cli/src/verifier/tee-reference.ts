@@ -2,6 +2,7 @@ import { readFile, readdir, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { sameCanonicalModel } from '@antseed/node/model-identity'
 import {
+  isAttestationNonce,
   parseAttestationRound,
   passedSellerNodeClaims,
   teeControlFileName,
@@ -36,8 +37,6 @@ export const TRUSTED_REFERENCE_UPSTREAMS: ReadonlySet<string> = new Set([
 ])
 
 const VENICE = 'https://api.venice.ai'
-/** Upstream of a provider whose config names none, for the text plugins a TEE seller may run. */
-const DEFAULT_ORIGINS: Readonly<Record<string, string>> = { openai: 'https://api.openai.com', anthropic: 'https://api.anthropic.com' }
 /** Other names of a maker in front of its model ids, besides the audited id's own prefix. */
 const MAKER_NAMES: Readonly<Record<string, readonly string[]>> = { 'z-ai': ['zai', 'zai-org'] }
 const NODE_EVIDENCE = 'seller-node-tee-genuine'
@@ -49,9 +48,11 @@ const CHECK_INTERVAL_MS = 1_100
 /** The most the saved rounds may take on disk; the oldest go first. */
 export const TEE_ATTESTATIONS_MAX_BYTES = 512 * 1024 * 1024
 
-/** Where an attested config sends a service: the upstream's origin and the exact model id asked of it. */
+/** Where an attested config sends a question to a service: the upstream's API endpoint and protocol, and the exact model id asked of it. */
 export interface AttestedUpstream {
-  origin: string
+  protocol: string
+  /** The endpoint's URL, after the seller's base path and path rewrite. */
+  endpoint: string
   model: string
 }
 
@@ -82,8 +83,8 @@ export class TeeReferenceError extends Error {
 }
 
 export function isAttestedUpstream(value: unknown): value is AttestedUpstream {
-  const { origin, model } = (value ?? {}) as Partial<Record<string, unknown>>
-  return typeof origin === 'string' && typeof model === 'string'
+  const { protocol, endpoint, model } = (value ?? {}) as Partial<Record<string, unknown>>
+  return typeof protocol === 'string' && typeof endpoint === 'string' && typeof model === 'string'
 }
 
 /** The requirement a request names in `ANTSEED_TEE_REFERENCE_HEADER`; null when it is malformed. */
@@ -129,11 +130,13 @@ function isExactModel(attested: string, audited: string): boolean {
 }
 
 interface AttestedProvider {
-  plugin?: string
-  baseUrl?: string
+  endpoint?: { protocol?: string; url?: string }
   fallbackUpstreams?: unknown[]
   services?: Record<string, { upstreamModel?: string; enabled?: boolean }>
 }
+
+const sameUpstream = (left: AttestedUpstream, right: AttestedUpstream): boolean =>
+  left.protocol === right.protocol && left.endpoint === right.endpoint && left.model === right.model
 
 function attestedUpstream(config: AttestedSellerConfig, { service, upstreamModel, upstream }: TeeReferenceRequirement & { service: string }): AttestedUpstream | string {
   const { seller } = JSON.parse(config.configJson) as { seller?: { providers?: Record<string, AttestedProvider> } }
@@ -145,23 +148,28 @@ function attestedUpstream(config: AttestedSellerConfig, { service, upstreamModel
     const offered = services.filter(([name, settings]) => settings.enabled !== false
       && (name.trim().toLowerCase() === service.trim().toLowerCase() || sameCanonicalModel(name, service)))
     if (offered.length === 0) continue
-    const origin = provider.baseUrl ?? DEFAULT_ORIGINS[provider.plugin?.replace(/^@antseed\/provider-/, '') ?? '']
-    if (!origin || !TRUSTED_REFERENCE_UPSTREAMS.has(origin)) return `it sends ${service} to ${origin ?? 'an unnamed upstream'}, which is not a trusted reference upstream`
+    const { protocol, url: endpoint } = provider.endpoint ?? {}
+    if (!protocol || !endpoint) {
+      return `its attestation does not establish the API endpoint it sends ${service} to (an older TEE verifier, or a base URL or path rewrite that is not a known API path)`
+    }
+    const { origin } = new URL(endpoint)
+    if (!TRUSTED_REFERENCE_UPSTREAMS.has(origin)) return `it sends ${service} to ${origin}, which is not a trusted reference upstream`
     if (provider.fallbackUpstreams?.length) return `it may send ${service} to a fallback upstream`
     for (const [name, settings] of offered) {
       const model = settings.upstreamModel ?? name
       if (!isExactModel(model, upstreamModel)) return `it serves ${service} as ${model}, not ${upstreamModel}`
-      if (served && (served.origin !== origin || served.model !== model)) {
-        return `it may send ${service} to ${served.origin} as ${served.model} or to ${origin} as ${model}: a reference has one upstream`
+      const offer = { protocol, endpoint, model }
+      if (served && !sameUpstream(served, offer)) {
+        return `it may send ${service} to ${served.endpoint} as ${served.model} or to ${endpoint} as ${model}: a reference has one upstream`
       }
-      served = { origin, model }
+      served = offer
     }
     const injected = bodyInjectProblem(config, origin)
     if (injected) return injected
   }
   if (!served) return `its attested config does not offer ${service}`
-  return upstream && (upstream.origin !== served.origin || upstream.model !== served.model)
-    ? `it sends ${service} to ${served.origin} as ${served.model}, but this question bank was enrolled on ${upstream.origin} as ${upstream.model}; it needs a new bank`
+  return upstream && !sameUpstream(upstream, served)
+    ? `it sends ${service} to ${served.endpoint} as ${served.model}, but this question bank was enrolled on ${upstream.endpoint} as ${upstream.model}; it needs a new bank`
     : served
 }
 
@@ -230,7 +238,7 @@ export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn:
  */
 export async function assertAttestedAnswer(route: TeeReferenceRoute, nonce: string | null, fetchFn: typeof fetch, signal?: AbortSignal): Promise<string> {
   const gate = gateOf(route)
-  if (!nonce || !/^[0-9a-f]{64}$/.test(nonce)) {
+  if (!isAttestationNonce(nonce)) {
     throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: the buyer proxy did not name the attestation of its answer; update the buyer and its TEE verifier`)
   }
   if (gate.accepted.has(nonce)) return nonce
@@ -265,9 +273,13 @@ async function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidenc
   return judged
 }
 
-/** Removes the oldest files of `directory` until the rest fit in `maxBytes`. Another audit may be doing the same. */
+/**
+ * Removes the oldest saved rounds of `directory` until the rest fit in `maxBytes`. Another audit may be doing the same,
+ * or still be writing a round: only the finished `<nonce>.json` files count.
+ */
 export async function pruneAttestations(directory: string, maxBytes = TEE_ATTESTATIONS_MAX_BYTES): Promise<void> {
-  const files = (await Promise.all((await readdir(directory)).map(async (name) => {
+  const saved = (await readdir(directory)).filter((name) => name.endsWith('.json') && isAttestationNonce(name.slice(0, -'.json'.length)))
+  const files = (await Promise.all(saved.map(async (name) => {
     const path = join(directory, name)
     const found = await stat(path).catch(() => null)
     return found?.isFile() ? [{ path, size: found.size, writtenAt: found.mtimeMs }] : []

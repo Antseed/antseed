@@ -20,7 +20,7 @@ import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { measureTokenizerReference } from './methods/tokens/tokenizer-precheck.js'
 import { TEE_ATTESTATIONS_MAX_BYTES, judgeTeeReference, pruneAttestations, teeAttestationPath, type AttestedUpstream } from './tee-reference.js'
-import { TEE_PEER, TEE_SERVICE, attestedVerdict, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
+import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
 setAuditedModelsForTesting({ 'model-a': { upstreamModel: MODEL, contrastModels: [] } })
@@ -39,8 +39,12 @@ const Z_AI = 'https://api.z.ai'
 const enrolledOn = (sourceId: string, attested?: AttestedUpstream) => ({
   ...referenceFixture('model-a'), provenance: { sourceId, trust: 'trusted' as const, ...(attested ? { upstream: { attested } } : {}) },
 })
+const attestedOn = (baseUrl: string, model: string): AttestedUpstream => {
+  const { protocol, url } = chatEndpoint(baseUrl)
+  return { protocol, endpoint: url, model }
+}
 /** A question bank that the seller answered from this attested upstream. */
-const bankOn = (origin: string, model: string) => enrolledOn(`trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:${origin}:${model}`, { origin, model })
+const bankOn = (baseUrl: string, model: string) => enrolledOn(`trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:${chatEndpoint(baseUrl).url}:${model}`, attestedOn(baseUrl, model))
 const bank = bankOn(VENICE, 'glm-5.3')
 const nonce = (digit: string): string => digit.repeat(64)
 
@@ -59,7 +63,7 @@ test('an attested seller on a trusted upstream answers an audit\'s token counts 
 
   const counted = await oracle.inputTokens(bank, ['one', 'two'], { maxTokens: 16, limiter })
   assert.deepEqual(counted.results.map((result) => [result.inputTokens, result.attestation, result.failure]), [[7, nonce('1'), null], [7, nonce('1'), null]])
-  assert.deepEqual([counted.upstream.type, counted.upstream.attested, counted.upstream.peerId], ['antseed', { origin: VENICE, model: 'zai-org-glm-5-3' }, TEE_PEER])
+  assert.deepEqual([counted.upstream.type, counted.upstream.attested, counted.upstream.peerId], ['antseed', attestedOn(VENICE, 'zai-org-glm-5-3'), TEE_PEER])
   const replied = await oracle.replies(bank, { contents: ['three'], maxTokens: 16 }, { limiter })
   assert.equal(replied.results[0]!.attestation, nonce('1'))
   assert.match(new TextDecoder().decode(replied.results[0]!.response!.body), /echo three/)
@@ -85,11 +89,12 @@ async function refuses(context: TestContext, verdict: VerifyResult, reason: RegE
 const passing = TEE_REQUIRED_CLAIMS.map((claim) => ({ claim, ok: true }))
 for (const [name, change, reason] of [
   ['its upstream is not trusted', { provider: { baseUrl: 'https://upstream.example' } }, /sends reference-service to https:\/\/upstream\.example, which is not a trusted reference upstream/],
+  ['its API endpoint is not established', { provider: { endpoint: undefined } }, /does not establish the API endpoint it sends reference-service to/],
   ['a fallback upstream may answer', { provider: { fallbackUpstreams: [{ baseUrl: 'https://api.venice.ai' }] } }, /fallback upstream/],
   ['it serves another model', { service: { upstreamModel: 'glm-5.3-flash' } }, /as glm-5\.3-flash, not z-ai\/glm-5\.3/],
   ['its config does not offer the service', { service: { enabled: false } }, /does not offer reference-service/],
   ['a provider names no services', { provider: { services: {} } }, /lists no services/],
-  ['it may answer from two upstreams', { result: { metadata: { sellerConfig: { platform: 'dstack', bodyInject: '{"venice_parameters":{"include_venice_system_prompt":false}}', configJson: JSON.stringify({ seller: { providers: Object.fromEntries([VENICE, Z_AI].map((baseUrl) => [baseUrl, { plugin: 'openai', baseUrl, services: { [TEE_SERVICE]: { upstreamModel: 'glm-5.3' } } }])) } }) } } } }, /a reference has one upstream/],
+  ['it may answer from two upstreams', { result: { metadata: { sellerConfig: { platform: 'dstack', bodyInject: '{"venice_parameters":{"include_venice_system_prompt":false}}', configJson: JSON.stringify({ seller: { providers: Object.fromEntries([VENICE, Z_AI].map((baseUrl) => [baseUrl, { plugin: 'openai', baseUrl, endpoint: chatEndpoint(baseUrl), services: { [TEE_SERVICE]: { upstreamModel: 'glm-5.3' } } }])) } }) } } } }, /a reference has one upstream/],
   ['it swaps the model in each request', { bodyInject: '{"model":"glm-5.3-flash"}' }, /OPENAI_BODY_INJECT_JSON changes requests/],
   ['Venice adds its own system prompt', { bodyInject: null }, /adds its own system prompt/],
   ['a required claim fails', { result: { claims: [{ ...passing[0]!, ok: false }, passing[1]!] } }, /cannot be the reference/],
@@ -156,21 +161,21 @@ test('a bank is asked and calibrated only on the attested upstream that answered
   })
   assert.equal((await countTokens(oracleOn(buyer)))[0]!.inputTokens, 7)
   const { exchanges } = await calibrate('enrolled')
-  assert.deepEqual(exchanges.upstream.attested, { origin: VENICE, model: 'glm-5.3' })
+  assert.deepEqual(exchanges.upstream.attested, attestedOn(VENICE, 'glm-5.3'))
   const asked = buyer.asked.length
 
-  for (const [digit, model, origin] of [['d', 'glm-5.3', Z_AI], ['e', 'z-ai/glm-5.3', VENICE]] as const) {
-    await buyer.reattest(attestedVerdict(model, nonce(digit), { provider: { baseUrl: origin } }))
+  for (const [digit, model, baseUrl] of [['d', 'glm-5.3', Z_AI], ['e', 'z-ai/glm-5.3', VENICE], ['f', 'glm-5.3', `${VENICE}/api`]] as const) {
+    await buyer.reattest(attestedVerdict(model, nonce(digit), { provider: { baseUrl } }))
     const [refused] = await countTokens(oracleOn(buyer))
     assert.equal(refused!.inputTokens, null)
-    assert.match(refused!.failure!, /but this question bank was enrolled on https:\/\/api\.venice\.ai as glm-5\.3; it needs a new bank/)
+    assert.match(refused!.failure!, /but this question bank was enrolled on https:\/\/api\.venice\.ai\/v1\/chat\/completions as glm-5\.3; it needs a new bank/)
     await assert.rejects(calibrate(digit), /it needs a new bank/)
     assert.equal(buyer.asked.length, asked, 'no question reached the seller')
-    assert.equal((await countTokens(oracleOn(buyer), bankOn(origin, model)))[0]!.inputTokens, 7, 'a bank of its own is asked')
+    assert.equal((await countTokens(oracleOn(buyer), bankOn(baseUrl, model)))[0]!.inputTokens, 7, 'a bank of its own is asked')
     buyer.asked.length = asked
   }
   // A bank that does not say which attested upstream answered it is none of them, whatever its source id says.
-  for (const end of [':unknown:unknown', '', `:${VENICE}:z-ai/glm-5.3`]) {
+  for (const end of [':unknown:unknown', '', `:${chatEndpoint(`${VENICE}/api`).url}:glm-5.3`]) {
     const unnamed = enrolledOn(`trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}${end}`)
     await assert.rejects(countTokens(oracleOn(buyer), unnamed), /records no attested upstream/)
     await assert.rejects(calibrate('unnamed', unnamed), /records no attested upstream/)
@@ -251,7 +256,7 @@ function problemOf(upstreamModel: string, audited: string, configJson?: string):
     peerId: TEE_PEER, verifierId: 'antseed-verifier', fingerprint: '', checkedAt: 0, expiresAt: 0, sellerNodeVerified: true, claims, sellerConfig, attestation: attestation!,
   }, { service: TEE_SERVICE, upstreamModel: audited })
   if (typeof judged === 'string') return judged
-  assert.deepEqual(judged, { origin: VENICE, model: upstreamModel })
+  assert.deepEqual(judged, attestedOn(VENICE, upstreamModel))
   return null
 }
 
@@ -283,7 +288,7 @@ test('an attested config of an unexpected shape is a refusal, not an error', () 
   for (const configJson of [
     'not json', 'null', '{"seller":{"providers":{"main":null}}}',
     `{"seller":{"providers":{"main":{"services":{"${TEE_SERVICE}":null}}}}}`,
-    `{"seller":{"providers":{"main":{"plugin":7,"services":{"${TEE_SERVICE}":{}}}}}}`,
+    `{"seller":{"providers":{"main":{"endpoint":{"protocol":"p","url":"not a URL"},"services":{"${TEE_SERVICE}":{}}}}}}`,
   ]) {
     assert.equal(problemOf('glm-5.3', MODEL, configJson), 'its attested config has a shape this version cannot read', configJson)
   }
@@ -345,14 +350,17 @@ test('a seller the buyer attested before the audit is attested again, so that it
 test('the saved rounds stay within their size, the oldest removed first', async (context) => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-tee-rounds-'))
   context.after(() => rm(directory, { recursive: true, force: true }))
-  for (const [name, writtenAt] of [['new', 30], ['old', 10], ['middle', 20]] as const) {
-    await writeFile(join(directory, `${name}.json`), 'x'.repeat(100))
-    await utimes(join(directory, `${name}.json`), writtenAt, writtenAt)
+  const [newest, oldest, middle] = ['1', '2', '3'].map((digit) => `${nonce(digit)}.json`) as [string, string, string]
+  // Another audit is still writing a round (`writeTextAtomic`); it is not saved yet, however old and large it is.
+  const others = [`${nonce('4')}.json.tmp-7-00000000-0000-4000-8000-000000000000`, `${nonce('A')}.json`, 'notes.json']
+  for (const [name, writtenAt] of [[newest, 30], [oldest, 10], [middle, 20], ...others.map((name) => [name, 1] as const)] as const) {
+    await writeFile(join(directory, name), 'x'.repeat(100))
+    await utimes(join(directory, name), writtenAt, writtenAt)
   }
   await pruneAttestations(directory, 300)
-  assert.equal((await readdir(directory)).length, 3)
+  assert.equal((await readdir(directory)).length, 6)
   await pruneAttestations(directory, 250)
-  assert.deepEqual((await readdir(directory)).sort(), ['middle.json', 'new.json'])
+  assert.deepEqual((await readdir(directory)).sort(), [newest, middle, ...others].sort())
 })
 
 test('a new round removes the oldest saved ones once they are over the size limit', async (context) => {

@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
+import { isAttestationNonce, teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
 import type { TeeSnapshotOptions } from './tee-verification.js'
 
 export class TeeControl {
@@ -66,7 +66,7 @@ export class TeeControl {
         reply(400, { error: 'A known seller peerId is required' })
         return
       }
-      if (attestation !== null && !/^[a-f0-9]{64}$/.test(attestation)) {
+      if (attestation !== null && !isAttestationNonce(attestation)) {
         reply(400, { error: 'attestation must be the nonce of an attestation round' })
         return
       }

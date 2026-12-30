@@ -16,6 +16,9 @@ export const TEE_SERVICE = 'reference-service'
 /** The session hash of the buyer's first connection to the seller. */
 const CONNECTION = 'c'.repeat(64)
 
+/** The endpoint a chat question to `baseUrl` reaches, as a verdict reports it. */
+export const chatEndpoint = (baseUrl: string) => ({ protocol: 'openai-chat-completions', url: `${baseUrl}/v1/chat/completions` })
+
 /** The verdict of an attested seller that serves `TEE_SERVICE` as `model` from Venice; `change` edits it. */
 export function attestedVerdict(model: string, nonce: string, change: {
   provider?: Record<string, unknown>
@@ -24,6 +27,7 @@ export function attestedVerdict(model: string, nonce: string, change: {
   result?: Partial<VerifyResult>
   localOverrides?: string[]
 } = {}): VerifyResult {
+  const baseUrl = String(change.provider?.['baseUrl'] ?? 'https://api.venice.ai')
   const bodyInject = change.bodyInject === undefined ? '{"venice_parameters":{"include_venice_system_prompt":false}}' : change.bodyInject
   return {
     ok: true,
@@ -32,7 +36,7 @@ export function attestedVerdict(model: string, nonce: string, change: {
       sellerConfig: {
         platform: 'dstack',
         configJson: JSON.stringify({ seller: { providers: { main: {
-          plugin: 'openai', baseUrl: 'https://api.venice.ai', services: { [TEE_SERVICE]: { upstreamModel: model, ...change.service } }, ...change.provider,
+          plugin: 'openai', baseUrl, endpoint: chatEndpoint(baseUrl), services: { [TEE_SERVICE]: { upstreamModel: model, ...change.service } }, ...change.provider,
         } } } }),
         ...(bodyInject === null ? {} : { bodyInject }),
       },

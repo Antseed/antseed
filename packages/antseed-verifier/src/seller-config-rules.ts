@@ -32,8 +32,9 @@ export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
   /**
    * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
-   * its `plugin`, `baseUrl` (origin only, absent when not configured), `fallbackUpstreams` (`baseUrl` as origin, `upstreamModel`
-   * per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
+   * its `plugin`, `baseUrl` (origin only, absent when not configured), `endpoint` (`protocol` and `url` a Chat Completions
+   * question is sent on to, without a query; absent when it is not a known API path), `fallbackUpstreams` (`baseUrl` as origin,
+   * `upstreamModel` per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
    */
   configJson: string
   bodyInject?: string
@@ -145,6 +146,31 @@ function checkPathRewrite(rewrite: unknown, baseUrl: URL, where: string): void {
     check(typeof to === 'string' && to.startsWith('/') && !to.startsWith('//'), `${where} pathRewrite for ${from} must be a path starting with one "/"`)
     check(upstreamUrl(base + to, `${where} pathRewrite for ${from}`).origin === baseUrl.origin, `${where} pathRewrite for ${from} leaves the upstream`)
   }
+}
+
+/** How a text plugin sends a Chat Completions question on: in which protocol, on which path, and whether `pathRewrite` changes it. */
+const CHAT_ROUTES: Readonly<Record<string, { protocol: string; path: string; rewrites: boolean }>> = {
+  openai: { protocol: 'openai-chat-completions', path: '/v1/chat/completions', rewrites: true },
+  anthropic: { protocol: 'anthropic-messages', path: '/v1/messages', rewrites: false },
+}
+/** The words an API path is made of. Any other path is not returned: it may hold a secret. */
+const API_PATH = /^(?:\/(?:anthropic|api|apps|beta|coding|compatible-mode|openai|paas|v\d{1,2}(?:beta)?))*\/(chat\/completions|messages)$/
+
+/**
+ * Where a checked provider sends a Chat Completions question on to, built as the relay does (`HttpRelay`). Undefined for
+ * a plugin that takes none, and when the address has a query or a path that is not a known one of its protocol.
+ */
+export function chatEndpoint(provider: Obj): { protocol: string; url: string } | undefined {
+  const plugin = String(provider['plugin']).replace(/^@antseed\/provider-/, '')
+  const route = CHAT_ROUTES[plugin]
+  if (!route) return undefined
+  const rewrite = provider['pathRewrite']
+  const path = (route.rewrites && isObj(rewrite) ? rewrite[route.path] : undefined) ?? route.path
+  const base = String(provider['baseUrl'] ?? PLUGINS[plugin]!.defaultUrl).trim().replace(/\/+$/, '')
+  const url = new URL(`${base}${String(path)}`)
+  const operation = API_PATH.exec(url.pathname)?.[1]
+  if (url.search || url.hash || !operation || !route.path.endsWith(`/${operation}`)) return undefined
+  return { protocol: route.protocol, url: `${url.origin}${url.pathname}` }
 }
 
 /** Check a seller config; returns its upstreams and the API key variables it reads (apiKeyEnv). */
