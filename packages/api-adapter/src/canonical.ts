@@ -1094,9 +1094,10 @@ export function normalizeOpenAIChatResponseBody(
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const thinkCloser = createLeakedThinkCloserFilter();
+  const refusal = typeof message.refusal === 'string' ? message.refusal : '';
   // A refusal is the model's answer: it is carried as text, as a streamed one is.
-  const content = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
-  const text = thinkCloser.push(content, carriesChatReasoning(message)) + thinkCloser.flush(toolCalls.length > 0);
+  const text = thinkCloser.push(toStringContent(message.content), carriesChatReasoning(message))
+    + thinkCloser.flush(toolCalls.length > 0 || refusal.length > 0) + refusal;
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
     output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
@@ -2011,7 +2012,12 @@ function normalizeResponsesToolChoice(toolChoice: unknown, tools: CanonicalFunct
   if (!toolChoice || typeof toolChoice !== 'object' || Array.isArray(toolChoice)) return undefined;
   const choice = toolChoice as Record<string, unknown>;
   if (choice.type === 'function' && typeof choice.name === 'string') {
-    return { type: 'function', name: toolNamed(tools, choice)?.name ?? choice.name };
+    const tool = toolNamed(tools, choice);
+    if (tool) return { type: 'function', name: tool.name };
+    // The function is not in the request. Its bare name may be how another namespace's function is sent, so the
+    // choice is left out rather than forced onto that one.
+    if (choice.namespace || tools?.some(({ name }) => name === choice.name)) return undefined;
+    return { type: 'function', name: choice.name };
   }
   return undefined;
 }

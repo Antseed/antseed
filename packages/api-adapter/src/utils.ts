@@ -1045,7 +1045,10 @@ export interface ChatStreamFinishInfo {
 export interface ChatStreamCallbacks {
   /** `reasoned`: the seller has sent reasoning, apart from the text, by now. */
   onText(delta: string, reasoned: boolean): void;
+  /** The model's refusal, which a seller sends apart from the text. */
+  onRefusal(delta: string): void;
   onReasoning?(delta: string): void;
+  /** Called once the call's whole `name` is known: when its arguments begin, or at the end. Calls start in order. */
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
@@ -1060,18 +1063,20 @@ const LEAKED_THINK_CLOSERS = ['</mm:think>', '</think>'];
  * Removes a closing think tag that opens a Chat Completions answer: some sellers send the model's reasoning
  * apart but leave the tag that ended it in `content`. Without reasoning (`reasoned`) the tag is the model's own
  * text and stays, as does one that a sentence goes on after (`</think> closes a block.`): a leaked tag has the
- * answer or a line break right behind it. A tag nothing follows is the answer itself, so `push` holds it back
- * until more text comes. `flush` gives up what is held: without the tag beside a tool call, else as it came.
+ * answer or a line break right behind it. `push` takes the content alone and holds a tag back until more of it
+ * comes. `flush`, when none will, gives up what is held: a tag nothing followed is the answer itself, unless the
+ * answer has more than its content (`hasMore`: a tool call or a refusal).
  */
 export function createLeakedThinkCloserFilter(): {
   push(delta: string, reasoned: boolean): string;
-  flush(toolCalled: boolean): string;
+  flush(hasMore: boolean): string;
 } {
   let held = '';
   let settled = false;
   const closerOf = (text: string): string | undefined => LEAKED_THINK_CLOSERS.find((tag) => text.startsWith(tag));
   return {
     push(delta, reasoned) {
+      if (!reasoned) settled = true;
       if (settled) return delta;
       const text = held + delta;
       const closer = closerOf(text);
@@ -1085,13 +1090,13 @@ export function createLeakedThinkCloserFilter(): {
       settled = true;
       held = '';
       const rest = text.slice(closer?.length ?? 0);
-      return reasoned && !/^[ \t]+\S/.test(rest) ? rest : text;
+      return !/^[ \t]+\S/.test(rest) ? rest : text;
     },
-    flush(toolCalled) {
+    flush(hasMore) {
       const text = held;
       held = '';
-      if (text.length > 0) settled = true;
-      return toolCalled && closerOf(text) ? '' : text;
+      settled = true;
+      return hasMore && closerOf(text) ? '' : text;
     },
   };
 }
@@ -1114,7 +1119,16 @@ export function createChatStreamParser(
   let finishReason: string | null = null;
   let sawDoneMarker = false;
   let reasoned = false;
-  const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
+  // `named`: the call's arguments have begun, so its name is whole. Some sellers send the name after the id, or in parts.
+  const toolCalls = new Map<number, { id: string; name: string; arguments: string; named: boolean }>();
+  // The first call the client has not been told of: all before it have started.
+  let nextCall = 0;
+  const startCalls = (all: boolean) => {
+    for (let call = toolCalls.get(nextCall); call && (all || call.named); call = toolCalls.get(++nextCall)) {
+      callbacks.onToolCallStart(nextCall, call.id, call.name);
+      if (call.arguments.length > 0) callbacks.onToolCallDelta(nextCall, call.id, call.arguments);
+    }
+  };
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
   // `id`: an id seen before resumes its call, a new one starts a new call
@@ -1198,14 +1212,14 @@ export function createChatStreamParser(
           onReasoningDelta(delta, chatReasoningField(delta));
         }
 
-        // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
-        const textDelta = (typeof delta?.content === 'string' ? delta.content : '')
-          + (typeof delta?.refusal === 'string' ? delta.refusal : '');
+        const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        const refusalDelta = typeof delta?.refusal === 'string' ? delta.refusal : '';
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
+        if (textDelta.length > 0 || refusalDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta, reasoned);
         }
+        if (refusalDelta.length > 0) callbacks.onRefusal(refusalDelta);
 
         for (const tcRaw of deltaToolCalls) {
           if (!tcRaw || typeof tcRaw !== 'object') continue;
@@ -1226,34 +1240,31 @@ export function createChatStreamParser(
           if (incomingId) slotById.set(incomingId, idx);
           if (rawIdx !== null) slotByIndex.set(rawIdx, idx);
           lastSlot = idx;
-          const existing = toolCalls.get(idx);
-          const tcId = incomingId || (existing?.id ?? '');
-          const tcName = typeof fn.name === 'string' && fn.name.length > 0
-            ? fn.name : (existing?.name ?? '');
+          const call = toolCalls.get(idx) ?? { id: '', name: '', arguments: '', named: false };
+          toolCalls.set(idx, call);
+          if (incomingId) call.id = incomingId;
+          if (!call.named && typeof fn.name === 'string') {
+            // The next part of the name, or the name so far once more.
+            call.name = fn.name.startsWith(call.name) ? fn.name : call.name + fn.name;
+          }
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
-
-          if (!existing) {
-            callbacks.onToolCallStart(idx, tcId, tcName);
-          }
-
-          toolCalls.set(idx, {
-            id: tcId,
-            name: tcName,
-            arguments: (existing?.arguments ?? '') + argsDelta,
-          });
-
           if (argsDelta.length > 0) {
-            callbacks.onToolCallDelta(idx, tcId, argsDelta);
+            call.arguments += argsDelta;
+            if (call.name.length > 0) call.named = true;
+            if (idx < nextCall) callbacks.onToolCallDelta(idx, call.id, argsDelta);
           }
+          startCalls(false);
         }
+        if (finishReason !== null) startCalls(true);
       }
 
       if (done) {
         flushHeldReasoning();
         if (finishReason !== null || sawDoneMarker) {
+          startCalls(true);
           const sorted = [...toolCalls.entries()]
             .sort((a, b) => a[0] - b[0])
-            .map(([index, tc]) => ({ index, ...tc }));
+            .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name, arguments: args }));
           callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
         }
       }

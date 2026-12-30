@@ -222,12 +222,16 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     onText(delta, reasoned) {
       emitText(thinkCloser.push(delta, reasoned));
     },
+    // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
+    onRefusal(delta) {
+      emitText(thinkCloser.flush(true));
+      emitText(delta);
+    },
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
-      emitText(thinkCloser.flush(true));
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'tool_call_start', index, id, name });
     },
@@ -1019,7 +1023,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           type: 'function_call',
           id: openAIResponsesFunctionCallId(toolCall.id),
           call_id: toolCall.id,
-          ...responsesToolNameFields(toolCall.name, options.namespacedTools),
+          ...clientTool(toolCall.name),
           arguments: toolCall.arguments,
           status: openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
         },
@@ -1027,6 +1031,10 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     }
     return items.sort((a, b) => a.index - b.index);
   };
+
+  // A call the seller never named gets a stand-in, which must not be taken for a function of that name.
+  const clientTool = (name: string): { name: string; namespace?: string } =>
+    (name ? responsesToolNameFields(name, options.namespacedTools) : { name: 'tool' });
 
   const startedResponse = (usage: ReportedUsage): Record<string, unknown> => ({
     id: getResponseId(),
@@ -1161,7 +1169,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const toolCall = {
             index: event.index,
             id: event.id || `call_${event.index + 1}`,
-            name: event.name || 'tool',
+            name: event.name,
             arguments: '',
           };
           toolCalls.set(event.index, toolCall);
@@ -1174,7 +1182,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               type: 'function_call',
               id: itemId,
               call_id: toolCall.id,
-              ...responsesToolNameFields(toolCall.name, options.namespacedTools),
+              ...clientTool(toolCall.name),
               arguments: '',
               status: 'in_progress',
             },
@@ -1186,7 +1194,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const existing = toolCalls.get(event.index) ?? {
             index: event.index,
             id: `call_${event.index + 1}`,
-            name: 'tool',
+            name: '',
             arguments: '',
           };
           const toolCall = { ...existing, arguments: existing.arguments + event.argumentsDelta };

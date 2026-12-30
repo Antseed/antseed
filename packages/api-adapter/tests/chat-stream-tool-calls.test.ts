@@ -101,6 +101,7 @@ describe('chat stream parallel tool calls', () => {
     const starts: string[] = [];
     const parser = createChatStreamParser({
       onText: () => undefined,
+      onRefusal: () => undefined,
       onToolCallStart: (_index, id) => { starts.push(id); },
       onToolCallDelta: () => undefined,
       onFinish: (info) => { finished.push(...info.toolCalls); },
