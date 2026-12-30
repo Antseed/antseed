@@ -6,7 +6,7 @@ import type { DHTNode } from '../src/discovery/dht-node.js';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning } from '../src/discovery/metadata-codec.js';
 import { DEFAULT_LOOKUP_CONFIG, PeerLookup, type LookupResult } from '../src/discovery/peer-lookup.js';
 import { METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
-import { routableSavedPeer } from '../src/discovery/provider-announcement.js';
+import { routableSavedPeer } from '../src/index.js';
 import { buildNetworkServiceOffers } from '../src/discovery/service-catalog.js';
 import { findRoutingService } from '@antseed/protocol/routing';
 import { signData } from '../src/p2p/identity.js';
