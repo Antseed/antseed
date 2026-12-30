@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import { modelHash, serviceHash } from '@antseed/node/payments'
 import { checkVerifier } from '../gateway/alerts/verifier.js'
-import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
+import { acquirePidFileLock, LockHeldError, writeJsonAtomic } from './atomic-files.js'
 import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
 import {
   addModelAuditProblems, clearSubmittedModels, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError,
@@ -549,13 +549,13 @@ test('a submit that records no health of its own clears the models it sent, but 
   await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '7', endsAt: 1_000, unsubmittedModels: ['model-a', 'model-b'] }) }))
 
   await recordSubmittedRuns(dir, '7', [first])
-  await clearSubmittedModels(dir, '7', ['model-a', 'model-b'])
+  await clearSubmittedModels(dir, { epoch: '7', unsubmittedModels: ['model-a', 'model-b'] })
   assert.deepEqual(await pending(), ['model-a', 'model-b'], 'another run is still unsent')
 
   await recordSubmittedRuns(dir, '7', [second])
-  await clearSubmittedModels(dir, '6', ['model-a', 'model-b'])
+  await clearSubmittedModels(dir, { epoch: '6', unsubmittedModels: ['model-a', 'model-b'] })
   assert.deepEqual(await pending(), ['model-a', 'model-b'], 'another epoch changes nothing')
-  await clearSubmittedModels(dir, '7', ['model-a'])
+  await clearSubmittedModels(dir, { epoch: '7', unsubmittedModels: ['model-a'] })
   assert.deepEqual(await pending(), ['model-b'], 'a model audited during the submit stays listed')
 })
 
@@ -635,12 +635,12 @@ test('a submit of one run clears the models it finished, though an older run of 
   const pending = async () => (await readVerifierHealth(dir))!.epoch!.unsubmittedModels
   await list()
   await recordSubmittedRuns(dir, '7', [latest])
-  await clearSubmittedModels(dir, '7', ['model-a', 'model-b'], { runIds: [latest], unsubmittedModels: [] })
+  await clearSubmittedModels(dir, { epoch: '7', unsubmittedModels: ['model-a', 'model-b'] }, { runIds: [latest], unsubmittedModels: [] })
   assert.deepEqual(await pending(), ['model-b'])
   await list()
-  await clearSubmittedModels(dir, '7', ['model-a', 'model-b'], { runIds: [latest], unsubmittedModels: ['model-a'] })
+  await clearSubmittedModels(dir, { epoch: '7', unsubmittedModels: ['model-a', 'model-b'] }, { runIds: [latest], unsubmittedModels: ['model-a'] })
   assert.deepEqual(await pending(), ['model-a', 'model-b'], 'a result this submit could not send keeps its model listed')
-  await clearSubmittedModels(dir, '7', ['model-a', 'model-b'], { runIds: [older], unsubmittedModels: [] })
+  await clearSubmittedModels(dir, { epoch: '7', unsubmittedModels: ['model-a', 'model-b'] }, { runIds: [older], unsubmittedModels: [] })
   assert.deepEqual(await pending(), [], 'nothing is left once both are on-chain')
 })
 
@@ -657,4 +657,46 @@ test('the snapshot repeats no field of a reference response: not the provider th
   assert.deepEqual(checked.issues.map((issue) => issue.message), [`model-a: ${alerted}.`])
   assert.doesNotMatch(await readFile(verifierHealthPath(dir), 'utf8') + JSON.stringify(checked), /PRIVATE/)
   assert.equal(healthMessage('reference endpoint returned no text content: {"finishReason":"PRIVATE"}'), 'reference endpoint returned no text content')
+})
+
+test('a run and a submit that scan side by side keep the later scan, whichever writes last', async () => {
+  const epoch = { epoch: '7', endsAt: 10_000 }
+  const older = { confirmations: [{ id: 'a', endsAt: 9_000 }], confirmationCheckedAt: 100_000, confirmationChainNow: 100 }
+  const newer = { confirmations: [{ id: 'b', endsAt: 9_500 }], confirmationCheckedAt: 200_000, confirmationChainNow: 200 }
+  const scans = async () => {
+    const { confirmations, confirmationCheckedAt, confirmationChainNow, unsubmittedModels } = (await readVerifierHealth(dir))!.epoch!
+    return [confirmations, confirmationCheckedAt, confirmationChainNow, unsubmittedModels]
+  }
+  const byRun = (scan: typeof older) => updateVerifierHealth(dir, (current) => ({ epoch: epochHealth(current.epoch, { ...epoch, ...scan, addUnsubmittedModels: ['model-run'] }, 300_000) }))
+  const bySubmit = (scan: typeof older) => recordSubmitHealth(dir, { errors: [], epoch, ...scan, unsubmittedModels: ['model-submit'] }, 300_000)
+  for (const [write, models] of [[byRun, ['model-submit', 'model-run']], [bySubmit, ['model-submit']]] as const) {
+    await updateVerifierHealth(dir, () => ({ epoch: undefined }))
+    await (write === byRun ? bySubmit : byRun)(newer)
+    await write(older)
+    assert.deepEqual(await scans(), [newer.confirmations, 200_000, 200, models], 'the older scan is dropped, the rest of its write is kept')
+  }
+  await updateVerifierHealth(dir, () => ({ epoch: undefined }))
+  await byRun(older)
+  await bySubmit(newer)
+  assert.deepEqual((await scans()).slice(0, 3), [[...newer.confirmations, { ...older.confirmations[0], over: 'settled' }], 200_000, 200])
+  // Another epoch's scan is no measure for this one.
+  await updateVerifierHealth(dir, (current) => ({ epoch: epochHealth(current.epoch, { epoch: '8', endsAt: 20_000, ...older }) }))
+  assert.deepEqual((await scans()).slice(0, 2), [older.confirmations, 100_000])
+})
+
+test('a newer result listed while a scoped submit clears its models stays listed', async () => {
+  const epoch = { epoch: '7', endsAt: 10_000 }
+  const list = (current: Parameters<typeof epochHealth>[0], models: string[], at: number) => epochHealth(current, { ...epoch, addUnsubmittedModels: models }, at)
+  await updateVerifierHealth(dir, () => ({ epoch: list(undefined, ['model-a', 'model-b'], 100) }))
+  const before = (await readVerifierHealth(dir))!
+  // Held here, so the clear has checked what is covered (everything: no run is recorded) and waits to write.
+  const lock = await acquirePidFileLock(join(dir, '.health.lock'))
+  const clearing = clearSubmittedModels(dir, before.epoch!)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  await writeJsonAtomic(verifierHealthPath(dir), { ...before, epoch: list(before.epoch, ['Model-A'], 200) })
+  await lock.release()
+  await clearing
+  assert.deepEqual((await readVerifierHealth(dir))!.epoch!.unsubmittedModels, ['model-a'])
+  await clearSubmittedModels(dir, (await readVerifierHealth(dir))!.epoch!)
+  assert.deepEqual((await readVerifierHealth(dir))!.epoch!.unsubmittedModels, [], 'cleared by the submit that saw it')
 })

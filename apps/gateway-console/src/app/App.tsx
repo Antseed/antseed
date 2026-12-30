@@ -84,7 +84,9 @@ function MemberConsole({ me, page }: { me: Me; page: string }) {
   const [workspaceId, setWorkspaceId] = useState<string | null>(() => pickWorkspace(me, rememberedWorkspace())?.id ?? null)
   const queryClientInstance = useQueryClient()
   const location = useLocation()
-  const linked = linkedWorkspace(me, location.query)
+  const link = linkedWorkspace(me, location.query)
+  const unavailable = link === 'unavailable'
+  const linked = link !== null && link !== 'unavailable' ? link.id : null
   const workspace = pickWorkspace(me, linked ?? workspaceId)
   // Single sign-on comes back to the start page; the link that asked for it opens from there.
   const moved = movedPagePath(location.page, location.rest) ?? (location.page === '' ? rememberedReturnPath() : null)
@@ -95,13 +97,13 @@ function MemberConsole({ me, page }: { me: Me; page: string }) {
   }, [moved])
   // A link's workspace becomes the open one; without the parameter, the switcher works as usual again.
   useEffect(() => {
-    if (moved || !location.query.has('workspace')) return
+    if (moved || unavailable || !location.query.has('workspace')) return
     if (linked) {
       rememberWorkspace(linked)
       setWorkspaceId(linked)
     }
     navigate(pathWithoutParam(location, 'workspace'), { replace: true })
-  }, [moved, linked, location])
+  }, [moved, unavailable, linked, location])
 
   const value = useMemo<ConsoleContextValue | null>(() => {
     if (!workspace) return null
@@ -122,6 +124,14 @@ function MemberConsole({ me, page }: { me: Me; page: string }) {
   if (moved) return <div className="gc-centered"><LoadingRows rows={3} /></div>
   if (!value) {
     return <div className="gc-centered"><Alert tone="warning" title="No workspace">You are not a member of any workspace yet. Ask an admin to add you.</Alert></div>
+  }
+  if (unavailable) {
+    return (
+      <div className="gc-centered gc-stack">
+        <Alert tone="warning" title="Workspace not available">This link opens a workspace you do not have access to, or that no longer exists. Ask an admin to add you.</Alert>
+        <Button variant="ghost" onClick={() => navigate(pathWithoutParam(location, 'workspace'), { replace: true })}>Open {value.workspace.name} instead</Button>
+      </div>
+    )
   }
   const pageId: PageId = isPageId(page) ? page : 'overview'
   const allowed = canOpen(pageId, value.viewer)

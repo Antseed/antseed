@@ -49,7 +49,7 @@ import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from
 import { resolveAuditorAddress, resolveAuditorSigner, signerAddressWithoutUnlock, type AuditorSigner, type AuditorSource } from './auditor-identity.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
-import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
+import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest, type EpochCell } from '../../../verifier/epoch-plan.js'
 import {
   clearSubmittedModels, isVerifierWatchChild, readVerifierHealth, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath,
   warnUnsentPreviousEpoch,
@@ -71,7 +71,7 @@ import { verifierVerdict } from '@antseed/node/payments'
 import { approvedAuditorsAt, loadAuditorSetEvents, revokedSinceEpochStart } from '../../../verifier/auditor-set.js'
 import { configuredVerifierModels, verifierModelServices } from '../../../verifier/model-config.js'
 import {
-  dryRunPreparedPath, markDryRunPreparing, recordSubmitOutcome, writeDryRunPrepared,
+  dryRunPreparedPath, markDryRunPreparing, recordSubmitOutcome, writeDryRunPrepared, type UnsentItem, type UnsentReason,
 } from '../../../verifier/epoch-submission-record.js'
 
 interface SubmitOptions {
@@ -194,7 +194,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       let manifest: VerifierRunManifestV1 | null
       let sourceRunIds: string[]
       // Results the merged epoch leaves out for now (a DIFF confirmation held for its re-check).
-      let heldInEpoch: string[] = []
+      let heldInEpoch: UnsentItem[] = []
       if (options.runId) {
         manifest = await readVerifierRunManifest(evidenceDir, options.runId)
         sourceRunIds = [options.runId]
@@ -538,7 +538,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       }
       if (toSubmit.length === 0) {
         await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...heldBack, ...heldInEpoch])
-        applyNothingToSend(report, { minedNow, onChain: everythingOnChain([...heldModels, ...heldInEpoch], pending.length, alreadyOnChain.length) })
+        applyNothingToSend(report, { minedNow, onChain: everythingOnChain([...heldModels, ...heldInEpoch.map((item) => item.model)], pending.length, alreadyOnChain.length) })
         await recheckStuckSubmit()
         console.log(chalk.dim('Nothing to submit.'))
         return
@@ -815,7 +815,7 @@ function withSubmitHealth(
       const outOfScope = !recordsHealth && !options.dryRun && !options.publishOnly
       const before = outOfScope ? (await readVerifierHealth(evidenceDir))?.epoch : undefined
       await submit(options, { globalOptions, config, evidenceDir, report })
-      if (before) await clearSubmittedModels(evidenceDir, before.epoch, before.unsubmittedModels, report)
+      if (before) await clearSubmittedModels(evidenceDir, before, report)
     } catch (error) {
       recordSubmitCatch(report, error)
       throw error
@@ -832,7 +832,7 @@ function withSubmitHealth(
  */
 async function epochSubmissionManifest(
   evidenceDir: string, epoch: bigint, testTiming: TestTimingConfig | null,
-): Promise<{ manifest: VerifierRunManifestV1; runIds: string[]; held: string[] } | null> {
+): Promise<{ manifest: VerifierRunManifestV1; runIds: string[]; held: UnsentItem[] } | null> {
   const state = await loadEpochState(evidenceDir, epoch.toString(), testTiming)
   if (state.manifests.length === 0) return null
   const manifest = await writeEpochSubmissionManifest(evidenceDir, state)
@@ -840,11 +840,14 @@ async function epochSubmissionManifest(
     `Epoch ${epoch}: merging ${state.manifests.length} run(s) (${state.manifests.map((run) => run.runId.slice(0, 10)).join(', ')}); `
     + 'the latest result per model and seller is submitted.',
   ))
-  // A DIFF confirmation that ended UNDETERMINED is held for its re-check (`heldForConfirmationRecheck`), not submitted yet.
-  const held = [...state.cells.values()]
-    .filter((cell) => heldForConfirmationRecheck(cell))
-    .map((cell) => `${cell.model} ${cell.peerId.slice(0, 12)}: confirmation held for its re-check`)
-  return { manifest, runIds: state.manifests.map((run) => run.runId), held }
+  return { manifest, runIds: state.manifests.map((run) => run.runId), held: confirmationsHeldForRecheck(state.cells.values()) }
+}
+
+/** The DIFF confirmations that ended UNDETERMINED and wait for their re-check (`heldForConfirmationRecheck`), so are not submitted yet. */
+export function confirmationsHeldForRecheck(cells: Iterable<Pick<EpochCell, 'model' | 'peerId' | 'state' | 'action' | 'result' | 'attempts'>>): UnsentItem[] {
+  return [...cells].filter(heldForConfirmationRecheck).map(({ model, peerId }) => ({
+    model, reason: 'confirmation-recheck', detail: `${model} ${peerId.slice(0, 12)}: confirmation held for its re-check`,
+  }))
 }
 
 /**
@@ -1404,7 +1407,7 @@ export interface SendLoopTally {
   held: number
   heldForRun: number
   /** What this submit did not send (`recordSubmitOutcome`). */
-  unsent: string[]
+  unsent: UnsentItem[]
   /** Why each model that failed or needs another submit did, tagged with the stage (`publish`, `transaction`, `other`). */
   failures: SubmitStageError[]
 }
@@ -1423,11 +1426,12 @@ export async function sendModelAudits(
     submitted: 0, recovered: 0, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [], failures: [],
   }
   for (const { audit, previous } of items) {
+    const unsent = (reason: UnsentReason, text: string) => tally.unsent.push({ model: audit.model, reason, detail: `${audit.key}: ${text}` })
     if (tally.notMined > 0) {
       // The nonce after an unmined transaction would not mine before it either.
       tally.deferred += 1
       tally.failed += 1
-      tally.unsent.push(`${audit.key}: not sent after an unmined transaction`)
+      unsent('after-unmined', 'not sent after an unmined transaction')
       continue
     }
     let publication = reusablePublication(previous, audit.evidenceHash)
@@ -1447,7 +1451,7 @@ export async function sendModelAudits(
           await deps.writeLedger(ledger)
           tally.recovered += 1
           tally.rerun += 1
-          tally.unsent.push(`${audit.key}: not sent: an earlier attempt's evidence is on-chain; the next submit prepares it again`)
+          unsent('earlier-attempt', 'not sent: an earlier attempt\'s evidence is on-chain; the next submit prepares it again')
           tally.failures.push({ stage: 'other', error: new Error(`${audit.model}: an earlier submission is on-chain, and it has results left to send; run ${deps.submitAgain} again`) })
           // Its other results are not lost, but they go out only with the next submit: say so, and exit 1, so a
           // submit run by hand is run again (on the last submit of an epoch they are otherwise lost).
@@ -1472,7 +1476,7 @@ export async function sendModelAudits(
         delete ledger.models[audit.key]
         await deps.writeLedger(ledger)
         tally.held += 1
-        tally.unsent.push(`${audit.key}: not sent: its DIFF has no publication of this evidence`)
+        unsent('no-publication', 'not sent: its DIFF has no publication of this evidence')
         deps.warn((`${audit.key}: not sent: a DIFF goes out only with its evidence published to IPFS, and this evidence is not. `
           + 'Submit again with publication on; the DIFF is otherwise lost this epoch.'))
         continue
@@ -1509,9 +1513,11 @@ export async function sendModelAudits(
         tally.held += 1
         // Its other rows are still unsent: say what to run, and exit non-zero so a submit run by hand is run again.
         tally.rerun += 1
-        tally.unsent.push(`${audit.key}: held for a new check (${changed})`)
-        // The read's own error as cause, so an RPC error is alerted as one.
-        tally.failures.push({ stage: 'other', error: new Error(`${audit.model}: not sent: ${changed}`, { cause: unread }) })
+        unsent('changed', `held for a new check (${changed})`)
+        // The read's own error as cause, so an RPC error is alerted as one. What changed names a seller, so only the line below says it.
+        tally.failures.push({ stage: 'other', error: unread
+          ? new Error(`${audit.model}: not sent: ${changed}`, { cause: unread })
+          : new Error(`${audit.model}: not sent: some of its results changed since it was prepared`) })
         deps.warn((`${audit.key}: not sent: ${changed}. Its other results are prepared again by \`${deps.submitAgain}\` `
           + '(or the next watch tick).'))
         continue
@@ -1534,7 +1540,7 @@ export async function sendModelAudits(
       if (error instanceof RunInProgressError) {
         // Held, not failed: nothing was published or sent, and the ledger is as it was.
         tally.heldForRun += 1
-        tally.unsent.push(`${audit.key}: held while a verifier run is in progress`)
+        unsent('run-in-progress', 'held while a verifier run is in progress')
         deps.warn((`${audit.key}: ${error.message}`))
         continue
       }
@@ -1551,7 +1557,8 @@ export async function sendModelAudits(
       tally.failed += 1
       tally.failures.push({ stage, error })
       if (unmined) tally.notMined += 1
-      tally.unsent.push(`${audit.key}: ${unmined ? 'sent but not mined' : `failed (${message.slice(0, 160)})`}`)
+      if (unmined) unsent('not-mined', 'sent but not mined')
+      else unsent('failed', `failed (${message.slice(0, 160)})`)
       deps.warn((`${audit.key}: ${describeSubmissionFailure(error)}`))
     }
   }

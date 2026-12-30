@@ -4,7 +4,8 @@ import { ConsoleApiError, createApiClient } from '../api/client'
 import type { AlertsConfig, Me } from '../api/types'
 import { linkedWorkspace, pickWorkspace } from '../app/context'
 import {
-  alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationReady, EMPTY_DESTINATION, newDestinationInput,
+  alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationLocked, destinationReady, EMPTY_DESTINATION, newDestinationInput,
+  openDestination, permittedDraft,
   verifierAttention, verifierStatusText,
 } from './alerts'
 import { canManageVerifierAlerts } from './nav'
@@ -281,14 +282,16 @@ describe('verifier alerts', () => {
     }
   })
 
-  it('open the workspace their link names, when the member can open it', () => {
+  it('open the workspace their link names, and never another one in its place', () => {
     const workspace = (id: string, isDefault: boolean) => ({ workspace: { id, name: id, isDefault }, role: 'admin' })
     const me = { workspaces: [workspace('ws_default', true), workspace('ws_team', false)] } as unknown as Me
     const link = parseLocation('/console/alerts', '?workspace=ws_default&tab=a%20b', '#top')
     // The member used another workspace last.
-    expect(pickWorkspace(me, linkedWorkspace(me, link.query) ?? 'ws_team')?.id).toBe('ws_default')
-    expect(linkedWorkspace(me, new URLSearchParams('workspace=ws_gone'))).toBeNull()
+    expect(pickWorkspace(me, 'ws_team')?.id).toBe('ws_team')
+    expect(linkedWorkspace(me, link.query)).toEqual({ id: 'ws_default' })
+    expect(linkedWorkspace(me, new URLSearchParams('workspace=ws_gone'))).toBe('unavailable')
     expect(linkedWorkspace(me, new URLSearchParams())).toBeNull()
+    expect(linkedWorkspace(me, new URLSearchParams('workspace='))).toBeNull()
     expect(pathWithoutParam(link, 'workspace')).toBe('alerts?tab=a+b#top')
     expect(pathWithoutParam(parseLocation('/console/alerts', '?workspace=ws_default'), 'workspace')).toBe('alerts')
   })
@@ -343,5 +346,30 @@ describe('verifier alerts', () => {
     } finally {
       client.clear()
     }
+  })
+})
+
+describe('an open destination dialog', () => {
+  const ordinary = { id: 'ad_1', events: ['balance' as const] }
+  const verifiers = { id: 'ad_2', events: ['balance' as const, 'verifier' as const] }
+
+  it('closes once its destination is gone or belongs to whoever manages verifier alerts', () => {
+    const rows = [ordinary, verifiers]
+    expect(openDestination(verifiers, rows, true)).toBe(verifiers)
+    expect(openDestination(verifiers, rows, false), 'access lost').toBeNull()
+    expect(openDestination(ordinary, rows, false)).toBe(ordinary)
+    expect(openDestination(ordinary, [{ ...ordinary, events: ['balance', 'verifier'] }], false), 'verifier alerts added meanwhile').toBeNull()
+    expect(openDestination(ordinary, [verifiers], true), 'removed meanwhile').toBeNull()
+    expect(openDestination(null, rows, true)).toBeNull()
+    expect([destinationLocked(verifiers, false), destinationLocked(verifiers, true), destinationLocked(ordinary, false)]).toEqual([true, false, false])
+  })
+
+  it('drops the verifier from a draft once access is lost, and changes nothing else', () => {
+    const draft = { ...EMPTY_DESTINATION, label: 'Ops', target: 'https://hooks.example.com', events: ['balance' as const, 'verifier' as const] }
+    expect(permittedDraft(draft, true)).toBe(draft)
+    expect(newDestinationInput(permittedDraft(draft, false))).toEqual({ kind: 'webhook', label: 'Ops', target: 'https://hooks.example.com', events: ['balance'] })
+    const only = permittedDraft({ ...draft, events: ['verifier'] }, false)
+    expect(destinationReady(only, false), 'nothing left to send').toBe(false)
+    expect(permittedDraft(only, false)).toBe(only)
   })
 })

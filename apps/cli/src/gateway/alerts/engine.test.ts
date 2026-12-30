@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import {
-  epochHealth, readVerifierHealth, recordDepositSufficient, recordRunHealth, recordSubmitHealth, updateVerifierHealth, verifierHealthPath, type ConfirmationTurn, type SubmitReport, type VerifierHealthV1,
+  epochHealth, readVerifierHealth, recordDepositSufficient, recordRunHealth, recordSubmitHealth, updateVerifierHealth, verifierHealthPath, warnUnsentPreviousEpoch, type ConfirmationTurn, type SubmitReport, type VerifierHealthV1,
 } from '../../verifier/health.js'
-import { recheckStuckSubmitOnIdle } from '../../cli/commands/verifier/submit.js'
+import { confirmationsHeldForRecheck, recheckStuckSubmitOnIdle } from '../../cli/commands/verifier/submit.js'
 import { resolveAuditPriceCaps } from '../../verifier/audit-price.js'
 import { loadVerifierModelCatalog } from '../../verifier/openrouter-catalog.js'
+import { recordSubmitOutcome } from '../../verifier/epoch-submission-record.js'
 import { ChainUnreadableError } from '../../verifier/errors.js'
+import type { ModelVerificationTargetResult } from '../../verifier/model-run.js'
 import { PreRunError } from '../../verifier/pre-run-checks.js'
 import type { SpendFeedState } from '../spend-feed.js'
 import { GatewayStore, type AlertDestinationRecord, type AlertEventGroup } from '../store.js'
@@ -966,24 +969,47 @@ test('verifier: a confirmation that becomes due alerts while a submission warnin
   assert.deepEqual([await tick(), store.listAlertIncidents(workspaceId()).length], [[], 1], 'the other one\'s turn passed')
 })
 
-test('verifier: settling one confirmation keeps the resend of the alert that also covers another', async () => {
+test('verifier: a resend about several confirmations says only what is still due, with the attempts it had left', async () => {
   const chainNow = Math.floor(now / 1_000)
-  const turns = ['a', 'b'].map((id) => ({ id, endsAt: chainNow + 3_600 }))
+  const turns = [{ id: 'a', endsAt: chainNow + 3_600 }, { id: 'b', endsAt: chainNow + 2 * 3_600 }]
   const scan = (confirmations: ConfirmationTurn[], known?: VerifierHealthV1['epoch']) => epochHealth(known, { epoch: '7', endsAt: chainNow + 100 * 3_600, confirmations }, now)
   // Kept in memory, so both checks are over long before the resend.
   let epoch = scan(turns)
-  alerts = makeAlerts({ verifier: async () => ({ health: { version: 1, updatedAt: now, epoch }, watchAlive: true }), retryDelaysMs: [250] })
+  alerts = makeAlerts({ verifier: async () => ({ health: { version: 1, updatedAt: now, epoch }, watchAlive: true }), retryDelaysMs: [250, DAY] })
   destination(['verifier'])
+  const attempts = () => store.listAlertDeliveries(workspaceId()).filter(({ eventType }) => eventType === 'verifier.deadline_risk')
   failures = 1
   await alerts.tick()
   await settle()
   assert.deepEqual([types(), failures], [[], 0], 'the first attempt failed')
+  now += 60_000
   epoch = scan(turns.slice(1), epoch)
   await alerts.tick()
   await settle()
   assert.deepEqual(types(), ['verifier.deadline_ok'])
+  failures = 1
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  assert.deepEqual([types(), attempts().length], [['verifier.deadline_ok'], 2], 'the resend was the second attempt, and the third waits a day')
+
+  // The same with a resend that arrives.
+  store.closeAlertIncident(workspaceId(), store.listAlertIncidents(workspaceId())[0]!.incident)
+  sent = []
+  await alerts.stop()
+  alerts = makeAlerts({ verifier: async () => ({ health: { version: 1, updatedAt: now, epoch }, watchAlive: true }), retryDelaysMs: [250] })
+  epoch = scan(turns)
+  failures = 1
+  await alerts.tick()
+  await settle()
+  now += 60_000
+  epoch = scan(turns.slice(1), epoch)
+  await alerts.tick()
+  await settle()
   await new Promise((resolve) => setTimeout(resolve, 400))
   assert.deepEqual(types(), ['verifier.deadline_ok', 'verifier.deadline_risk'])
+  const { event } = sent[1]!
+  assert.match(event.message, /^A DIFF waits for this auditor’s confirmation, due in 1 h 58 min\. /)
+  assert.equal(event.data['confirmation_remaining_seconds'], 2 * 3_600 - 120)
+  assert.deepEqual(attempts().slice(0, 2).map(({ ok, eventId }) => [ok, eventId === event.id]), [[true, true], [false, true]], 'one event for the receiver')
 })
 
 test('verifier: a deadline read as slightly further away by an RPC behind the chain is not alerted twice', async () => {
@@ -1020,4 +1046,33 @@ test('verifier: reminders follow their own setting, whatever the workspace\'s sa
   save(60, null)
   now += 61 * 60_000
   assert.deepEqual(await tick(), ['balance.low'])
+})
+
+test('verifier: a confirmation held at the end of an epoch is alerted without its seller, who is named only on this host', async () => {
+  const peerId = 'c0ffee123456'.padEnd(40, 'd')
+  const held = confirmationsHeldForRecheck([
+    { model: 'model-a', peerId, state: 'undetermined', action: 'retry', attempts: 1, result: { confirmsDiff: true } as ModelVerificationTargetResult },
+  ])
+  await mkdir(join(dir, 'runs'), { recursive: true })
+  await writeFile(join(dir, 'runs', 'r1.json'), JSON.stringify({
+    kind: 'antseed-verifier-run-manifest', runId: `0x${'c'.repeat(64)}`, epoch: '7', completedAt: '2026-11-01T23:50:00.000Z', models: [],
+  }))
+  await recordSubmitOutcome(dir, '7', [`0x${'c'.repeat(64)}`], [
+    ...held, { model: 'model-b', reason: 'window-open', detail: 'model-b 4242: its audit window is still open' },
+  ])
+  const printed: string[] = []
+  const notice = await warnUnsentPreviousEpoch(dir, 8n, (text) => printed.push(text))
+  assert.match(printed.join(), /model-a c0ffee123456: confirmation held for its re-check; model-b 4242: /, 'the operator can look it up')
+  assert.equal(notice!.summary, 'model-a: confirmation held for its re-check; model-b: held while its audit window was open')
+
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['verifier.submit_failed'])
+  const { event } = sent[0]!
+  assert.match(event.message, /model-a: confirmation held for its re-check; model-b: held while its audit window was open\. /)
+  for (const text of [webhookBody(event), JSON.stringify(event), JSON.stringify(await alerts.verifierSummary()), readFileSync(verifierHealthPath(dir), 'utf8')]) {
+    assert.doesNotMatch(text, /c0ffee|4242/)
+  }
 })

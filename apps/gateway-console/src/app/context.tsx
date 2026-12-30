@@ -34,10 +34,14 @@ export function pickWorkspace(me: Me, remembered: string | null): WorkspaceSumma
   return entries.find((ws) => ws.id === remembered) ?? entries.find((ws) => ws.isDefault) ?? entries[0] ?? null
 }
 
-/** The workspace a link asks for (`?workspace=<id>`, as verifier alerts do); null without one the member can open. */
-export function linkedWorkspace(me: Me, query: URLSearchParams): string | null {
+/**
+ * The workspace a link asks for (`?workspace=<id>`, as verifier alerts do): its id, null when it names none, or
+ * `unavailable` when the member cannot open it, so the page never shows another workspace in its place.
+ */
+export function linkedWorkspace(me: Me, query: URLSearchParams): { id: string } | 'unavailable' | null {
   const id = query.get('workspace')
-  return me.workspaces.find((entry) => entry.workspace.id === id)?.workspace.id ?? null
+  if (!id) return null
+  return me.workspaces.some((entry) => entry.workspace.id === id) ? { id } : 'unavailable'
 }
 
 /** Usage/log filter for the current scope: the open workspace, narrowed to the member unless they administer it. */

@@ -78,6 +78,8 @@ export function limitIncident(kind: 'near' | 'reached', level: BudgetLevel, id: 
  */
 interface Dispatch {
   keys: string[]
+  /** What the next attempt sends. */
+  event: AlertEvent
   current: boolean
   /** Destinations whose delivery has not finished, resends included. */
   pending: number
@@ -334,6 +336,7 @@ export class GatewayAlerts {
       // Lost results cannot be recovered, so they are never repeated.
       await this._raise(workspace, issue.incidents, verifierIssueEvent(workspace, issue, consoleUrl, this._now()), {
         repeat: !issue.incidents.some((incident) => incident.startsWith(VERIFIER_EPOCH_UNSENT)),
+        refresh: true,
       })
     }
     for (const incident of superseded) this._close(workspace.id, incident)
@@ -377,13 +380,14 @@ export class GatewayAlerts {
   /**
    * Opens `incidents` and alerts them together when any was not open, or, while they stay open and `repeat` is true,
    * alerts them again once a reminder is due. Nothing opens without a destination for it, so one added
-   * later still hears of a condition that is still there.
+   * later still hears of a condition that is still there. With `refresh`, a resend still waiting says what `event` does
+   * now: one about several confirmations leaves out those settled since.
    */
   private async _raise(
     workspace: WorkspaceRecord,
     incidents: string[],
     event: AlertEvent,
-    options: { repeat?: boolean } = {},
+    options: { repeat?: boolean; refresh?: boolean } = {},
   ): Promise<void> {
     const destinations = this._destinations(workspace.id, event.group ?? undefined)
     if (destinations.length === 0) return
@@ -401,7 +405,12 @@ export class GatewayAlerts {
         const open = this._store.getAlertIncident(workspace.id, incident)
         return open !== null && this._reminderDue(workspace.id, open)
       })
-      if (!due) return
+      if (!due) {
+        const waiting = options.refresh ? this._dispatches.get(incidentKey(workspace.id, incidents[0]!)) : undefined
+        // The same event for the receiver, with the attempts it has left.
+        if (waiting) waiting.event = { ...event, id: waiting.event.id }
+        return
+      }
     }
     for (const incident of incidents) this._store.touchAlertIncident(workspace.id, incident)
     this._dispatch(destinations, event, incidents)
@@ -463,21 +472,21 @@ export class GatewayAlerts {
   /** Delivers `event` about `incidents` to each destination, after the `attempts` it had; it supersedes what was sent about them before. */
   private _dispatch(destinations: AlertDestinationRecord[], event: AlertEvent, incidents: string[], attempts: (destinationId: string) => number = () => 0): void {
     if (destinations.length === 0) return
-    const dispatch: Dispatch = { keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)), current: true, pending: destinations.length }
+    const dispatch: Dispatch = { keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)), event, current: true, pending: destinations.length }
     for (const key of dispatch.keys) {
       const previous = this._dispatches.get(key)
       if (previous) previous.current = false
       this._dispatches.set(key, dispatch)
     }
-    for (const destination of destinations) void this._deliverWithRetry(destination.id, event, dispatch, attempts(destination.id))
+    for (const destination of destinations) void this._deliverWithRetry(destination.id, dispatch, attempts(destination.id))
   }
 
-  private async _deliverWithRetry(destinationId: string, event: AlertEvent, dispatch: Dispatch, attempt: number): Promise<void> {
-    const done = await this._attempt(destinationId, event, dispatch)
+  private async _deliverWithRetry(destinationId: string, dispatch: Dispatch, attempt: number): Promise<void> {
+    const done = await this._attempt(destinationId, dispatch)
     if (!done && attempt < this._retryDelays.length && !this._stopped) {
       const timer = setTimeout(() => {
         this._retries.delete(timer)
-        void this._deliverWithRetry(destinationId, event, dispatch, attempt + 1)
+        void this._deliverWithRetry(destinationId, dispatch, attempt + 1)
       }, this._retryDelays[attempt])
       timer.unref?.()
       this._retries.add(timer)
@@ -491,8 +500,9 @@ export class GatewayAlerts {
   }
 
   /** One delivery attempt; true when nothing is left to resend (delivered, superseded, or the destination no longer takes it). */
-  private async _attempt(destinationId: string, event: AlertEvent, dispatch: Dispatch): Promise<boolean> {
+  private async _attempt(destinationId: string, dispatch: Dispatch): Promise<boolean> {
     if (this._stopped || !dispatch.current) return true
+    const { event } = dispatch
     // Read again on every attempt: a destination edited, disabled or deleted since gets the change.
     const destination = this._store.getAlertDestination(destinationId)
     if (!destination || !takes(destination, event.group ?? undefined)) return true

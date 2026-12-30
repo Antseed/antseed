@@ -15,13 +15,47 @@ import { modelAuditsDirectory, type PreparedRowDecisionV1 } from './model-audit.
  * Two things are kept: the runs a submit covered completely (everything sent or already on-chain,
  * nothing failed, nothing held back for later in the epoch), and what the latest submit left unsent.
  */
+/** Why a submit did not send something: codes, so an alert can say it without the local text, which names the seller. */
+const UNSENT_REASONS = {
+  'window-open': 'held while its audit window was open',
+  'confirmation-waiting': 'held for confirmations waiting to be audited again',
+  'confirmation-reaudit': 'confirmation waiting to be audited again on new questions',
+  'confirmation-hold': 'confirmation held',
+  'confirmation-recheck': 'confirmation held for its re-check',
+  'close-call-waiting': 'close call waiting for its extra questions',
+  superseded: 'held: older than this auditor’s own report',
+  'earlier-attempt': 'not sent: an earlier attempt was on-chain',
+  'no-publication': 'not sent: its evidence was not published',
+  changed: 'held for a new check',
+  'run-in-progress': 'held while a verifier run was in progress',
+  'not-mined': 'sent but not mined',
+  'after-unmined': 'not sent after an unmined transaction',
+  failed: 'failed to send',
+} as const
+
+export type UnsentReason = keyof typeof UNSENT_REASONS
+
+export interface UnsentItem {
+  model: string
+  reason: UnsentReason
+  /** What the operator reads on this host. It can name a seller, so it stays in the record and the local output. */
+  detail: string
+}
+
+interface UnsentOutstanding {
+  at: string
+  items: string[]
+  /** The model and reason of each item; absent in a record an earlier CLI wrote. */
+  causes?: Array<Pick<UnsentItem, 'model' | 'reason'>>
+}
+
 interface SubmittedRunsV1 {
   version: 1
   epoch: string
   /** Runs whose results a complete submit covered. */
   runIds: string[]
   /** What the latest submit did not send (failed, held for a re-check, or held back for later in the epoch); absent once a submit sends everything. */
-  outstanding?: { at: string; items: string[] }
+  outstanding?: UnsentOutstanding
   /** Set once the next epoch has warned, so the warning is printed once. */
   unsentReportedAt?: string
 }
@@ -35,7 +69,7 @@ function recordPath(evidenceDir: string, epoch: string): string {
  * submit's unsent items replace the previous ones and the runs are not covered.
  */
 export async function recordSubmitOutcome(
-  evidenceDir: string, epoch: string, runIds: readonly string[], outstanding: readonly string[], now = new Date(),
+  evidenceDir: string, epoch: string, runIds: readonly string[], outstanding: readonly UnsentItem[], now = new Date(),
 ): Promise<void> {
   const path = recordPath(evidenceDir, epoch)
   const current = await readJsonIfExists<SubmittedRunsV1>(path).catch(() => null)
@@ -45,7 +79,13 @@ export async function recordSubmitOutcome(
     version: 1,
     epoch,
     runIds: [...covered].sort(),
-    ...(outstanding.length > 0 ? { outstanding: { at: now.toISOString(), items: [...outstanding] } } : {}),
+    ...(outstanding.length > 0 ? {
+      outstanding: {
+        at: now.toISOString(),
+        items: outstanding.map(({ detail }) => detail),
+        causes: outstanding.map(({ model, reason }) => ({ model, reason })),
+      },
+    } : {}),
     ...(current?.unsentReportedAt ? { unsentReportedAt: current.unsentReportedAt } : {}),
   }
   if (JSON.stringify(next) === JSON.stringify(current)) return
@@ -63,7 +103,7 @@ export interface UnsentEpochRuns {
   runIds: string[]
   lastCompletedAt: string | null
   /** What the epoch's latest submit left unsent, when it left something. */
-  outstanding: { at: string; items: string[] } | null
+  outstanding: UnsentOutstanding | null
 }
 
 /**
@@ -112,6 +152,19 @@ export function unsentEpochRunsMessage(unsent: UnsentEpochRuns): string {
   }
   parts.push('Keep `verifier watch` running through the end of an epoch, or run `verifier submit` before it ends. This is reported once.')
   return parts.join(' ')
+}
+
+/** The same in a few words for an alert, from model names, counts and reason codes only: the items' own text can name a seller. */
+export function unsentEpochRunsSummary({ runIds, outstanding }: UnsentEpochRuns): string {
+  if (!outstanding) return `${runIds.length} run(s) were never submitted in full`
+  if (!outstanding.causes?.length) return `${outstanding.items.length} item(s) of its last submit were not sent`
+  const counts = new Map<string, number>()
+  for (const { model, reason } of outstanding.causes) {
+    const line = `${model}: ${UNSENT_REASONS[reason] ?? 'not sent'}`
+    counts.set(line, (counts.get(line) ?? 0) + 1)
+  }
+  const lines = [...counts].map(([line, count]) => (count > 1 ? `${line} (${count})` : line))
+  return `${lines.slice(0, 2).join('; ')}${lines.length > 2 ? `; and ${lines.length - 2} more` : ''}`
 }
 
 async function mergedSubmissionComplete(evidenceDir: string, epoch: string, runIds: readonly string[]): Promise<boolean> {

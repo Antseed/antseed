@@ -742,7 +742,7 @@ test('an open audit window submits nothing; a closed one submits its sellers, op
     assert.deepEqual(prepared.audits.map((entry) => entry.key), ['model-b'])
     assert.equal(prepared.excluded.filter((entry) => /audit window is still open/.test(entry.reason)).length, 3)
     // Held for later this epoch, so a submit that sends nothing does not count the run as submitted.
-    assert.equal(prepared.heldBack.filter((entry) => /^model-a .*: its audit window is still open$/.test(entry)).length, 3)
+    assert.equal(prepared.heldBack.filter(({ detail }) => /^model-a .*: its audit window is still open$/.test(detail)).length, 3)
   }, { auditWindow: window('open') })
   // A confirmation on the model waits for the window too: its evidence would publish the window's questions.
   await withRun([{ ...audit('1', sellers[0]!, 'model-a', 'DIFF'), confirmsDiff: true }], async ({ prepared }) => {
@@ -974,7 +974,7 @@ test('a close call asked on a set a submit has since published is submitted UNDE
     const held = await prepare(confirmation)
     assert.deepEqual(held.audits, [])
     assert.match(held.excluded[0]!.reason, /^a confirmation whose extra questions were published before they could be asked: the seller is audited again/)
-    assert.deepEqual(held.heldBack, ['model-a 3: confirmation audited again on new questions'])
+    assert.deepEqual(held.heldBack, [{ model: 'model-a', reason: 'confirmation-reaudit', detail: 'model-a 3: confirmation audited again on new questions' }])
     // Its last attempt, as the merged epoch hands it on once the attempts are used up, is submitted UNDETERMINED.
     const summaryPath = confirmation.models[0]!.summaryPath
     const summary = JSON.parse(await readFile(summaryPath, 'utf8')) as { results: Array<Record<string, unknown>> }
@@ -1020,7 +1020,7 @@ test('an UNDETERMINED first look already sent does not hold back the resumed ret
     assert.deepEqual(prepared.audits, [])
     assert.deepEqual(prepared.alreadyOnChain, [])
     assert.ok(prepared.excluded.some((entry) => /held: older than your own report/.test(entry.reason)))
-    assert.ok(prepared.heldBack.some((line) => /a newer audit of this seller is needed/.test(line)))
+    assert.ok(prepared.heldBack.some(({ detail }) => /a newer audit of this seller is needed/.test(detail)))
   }, { alreadyOnChain: filterWith((retryFinished) => retryFinished + 600) })
   // No ledger knows the report: its block time stands in, and the retry that finished before it is held.
   await withRun([audit('1', sellers[0]!, 'model-a', 'DIFF')], async ({ prepared }) => {

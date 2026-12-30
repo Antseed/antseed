@@ -11,7 +11,7 @@ import { redactUrlsIn } from '../proxy/chain-rpc.js'
 import { acquirePidFileLock, isPidFileLockHeld, LockHeldError, writeJsonAtomic, type FileLock } from './atomic-files.js'
 import { readVerifierRunManifest, readVerifierStatus, writeVerifierStatus, type VerifierStatusV1 } from './audit-artifacts.js'
 import { heldForConfirmationRecheck, loadEpochState } from './epoch-plan.js'
-import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage } from './epoch-submission-record.js'
+import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage, unsentEpochRunsSummary } from './epoch-submission-record.js'
 import { failureBlame } from './failure-blame.js'
 import {
   isVerifierWatchChild, isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
@@ -69,7 +69,8 @@ export function createWatchProgressReporter(evidenceDir: string, minIntervalMs =
   }
 }
 
-async function writeVerifierHealthUpdate(
+/** Merges the sections `change` returns into the snapshot, or skips writing when `change` returns null. Never throws; false when it could not write. */
+export async function updateVerifierHealth(
   evidenceDir: string,
   change: (current: VerifierHealthV1) => Partial<Omit<VerifierHealthV1, 'version' | 'updatedAt'>> | null,
   now = Date.now(),
@@ -91,20 +92,13 @@ async function writeVerifierHealthUpdate(
   }
 }
 
-/** Merges the sections `change` returns into the snapshot, or skips writing when `change` returns null. Never throws; false when it could not write. */
-export async function updateVerifierHealth(
-  evidenceDir: string, change: (current: VerifierHealthV1) => Partial<Omit<VerifierHealthV1, 'version' | 'updatedAt'>> | null, now = Date.now(),
-): Promise<boolean> {
-  return writeVerifierHealthUpdate(evidenceDir, change, now)
-}
-
 /** Records a missed-previous-epoch notice into `submit.unsentPreviousEpoch` (used on epoch rollover). */
 export async function recordUnsentPreviousEpoch(
   evidenceDir: string,
   notice: NonNullable<SubmitHealth['unsentPreviousEpoch']>,
   now = Date.now(),
 ): Promise<boolean> {
-  return writeVerifierHealthUpdate(evidenceDir, (current) => ({
+  return updateVerifierHealth(evidenceDir, (current) => ({
     submit: { ...(current.submit ?? IDLE_SUBMIT), unsentPreviousEpoch: notice },
   }), now)
 }
@@ -126,13 +120,7 @@ export async function warnUnsentPreviousEpoch(
     const unsent = await unsentEpochRuns(evidenceDir, previousEpoch)
     if (!unsent) return null
     warn(unsentEpochRunsMessage(unsent))
-    const items = unsent.outstanding?.items ?? []
-    const notice = {
-      epoch: previousEpoch,
-      summary: items.length > 0
-        ? `${items.slice(0, 2).map((item) => healthMessage(item)).join('; ')}${items.length > 2 ? `; and ${items.length - 2} more` : ''}`
-        : `${unsent.runIds.length} run(s) were never submitted in full`,
-    }
+    const notice = { epoch: previousEpoch, summary: healthMessage(unsentEpochRunsSummary(unsent)) }
     if (await persistNotice(evidenceDir, notice)) await markUnsentReported(evidenceDir, previousEpoch)
     return notice
   } catch {
@@ -241,7 +229,7 @@ export function epochHealth(
     /** Unix ms when the submit that reports `unsubmittedModels` read the epoch's runs: models a run added since are kept. */
     runsReadAt?: number
     addUnsubmittedModels?: readonly string[]
-    /** Every confirmation a scan found waiting for this auditor; omitted without a scan. */
+    /** Every confirmation a scan found waiting for this auditor; omitted without a scan, ignored when a later one is recorded. */
     confirmations?: readonly ConfirmationTurn[]
     /** Unix ms of that scan; defaults to `now`. */
     confirmationCheckedAt?: number
@@ -268,12 +256,14 @@ export function epochHealth(
   }))
   const checkedAt = next.confirmationCheckedAt ?? now
   const chainNow = next.confirmationChainNow ?? Math.floor(checkedAt / 1_000)
+  // A run and a submit scan side by side: the one that looked first may write last, and knows less.
+  const olderScan = known?.confirmationCheckedAt != null && checkedAt < known.confirmationCheckedAt
   return {
     epoch: next.epoch,
     endsAt: next.endsAt,
     unsubmittedModels,
     ...(Object.keys(unsubmittedAddedAt).length > 0 ? { unsubmittedAddedAt } : {}),
-    ...(next.confirmations === undefined
+    ...(next.confirmations === undefined || olderScan
       ? {
         ...(known?.confirmations ? { confirmations: known.confirmations } : {}),
         confirmationCheckedAt: known?.confirmationCheckedAt ?? null,
@@ -640,14 +630,16 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
 }
 
 /**
- * After a submit that records no health of its own (`--run-id`, `--keystore`): drops `models`, the ones listed before
- * it, that have no result left to send, so what it sent is not still reported as unsubmitted. That is every one once the
+ * After a submit that records no health of its own (`--run-id`, `--keystore`): drops the models listed `before`
+ * it that have no result left to send, so what it sent is not still reported as unsubmitted. That is every one once the
  * epoch's submission record covers every run. Otherwise it is each model whose results are all from covered runs or
  * from those `sent` prepared, and none of them is left: an older run whose results a newer one replaced holds nothing back.
+ * A model a run listed again since `before` has a newer result, so it stays.
  */
 export async function clearSubmittedModels(
-  evidenceDir: string, epoch: string, models: readonly string[], sent: Pick<SubmitReport, 'runIds' | 'unsubmittedModels'> = {},
+  evidenceDir: string, before: Pick<EpochHealth, 'epoch' | 'unsubmittedModels' | 'unsubmittedAddedAt'>, sent: Pick<SubmitReport, 'runIds' | 'unsubmittedModels'> = {},
 ): Promise<void> {
+  const { epoch, unsubmittedModels: models } = before
   if (models.length === 0) return
   let left: ReadonlySet<string>
   try {
@@ -655,10 +647,16 @@ export async function clearSubmittedModels(
   } catch {
     return
   }
-  const cleared = models.filter((model) => !left.has(model.toLowerCase()))
-  if (cleared.length === 0) return
-  await updateVerifierHealth(evidenceDir, (current) => (current.epoch?.epoch === epoch ? {
-    epoch: { ...current.epoch, unsubmittedModels: current.epoch.unsubmittedModels.filter((model) => !cleared.includes(model)) },
+  const cleared = new Set(models.map((model) => model.toLowerCase()).filter((model) => !left.has(model)))
+  if (cleared.size === 0) return
+  const addedAt = (health: typeof before, model: string) => health.unsubmittedAddedAt?.[model.toLowerCase()] ?? 0
+  await updateVerifierHealth(evidenceDir, ({ epoch: current }) => (current?.epoch === epoch ? {
+    epoch: {
+      ...current,
+      unsubmittedModels: current.unsubmittedModels.filter((model) => (
+        !cleared.has(model.toLowerCase()) || addedAt(current, model) > addedAt(before, model)
+      )),
+    },
   } : null))
 }
 

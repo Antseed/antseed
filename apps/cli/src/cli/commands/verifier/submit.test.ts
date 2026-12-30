@@ -517,7 +517,7 @@ test('send loop: when the chain cannot be read for an earlier attempt, nothing i
   assert.match(entry.error!, /RPC unavailable/)
   assert.equal(tally.failed, 1)
   assert.equal(tally.submitted, 0)
-  assert.match(tally.unsent[0]!, /RPC unavailable/)
+  assert.match(tally.unsent[0]!.detail, /RPC unavailable/)
 })
 
 test('this auditor\'s own submissions are read from the epoch\'s first block, not from the contract\'s deployment', async () => {
@@ -668,9 +668,9 @@ test('an audit held right before its send is reported as what happened, and an R
       assert.deepEqual((await submitWith(unreadable))[1], ['verifier.submit_failed'])
     }
 
-    const [held] = await submitWith(async () => '1 of its 1 result(s) changed since it was prepared (x)')
+    const [held] = await submitWith(async () => '1 of its 1 result(s) changed since it was prepared (agent 4242: the waiting DIFF it answers changed)')
     assert.equal(held.kind, 'failed')
-    assert.match(held.message!, /model-a: not sent: 1 of its 1 result\(s\) changed since it was prepared/)
+    assert.match(held.message!, /^model-a: not sent: some of its results changed since it was prepared$/, 'which seller it is stays in the local output')
     assert.doesNotMatch(held.message!, /earlier submission/)
   } finally {
     await rm(dir, { recursive: true, force: true })

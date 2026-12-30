@@ -119,13 +119,12 @@ function duration(seconds: number): string {
 
 interface VerifierCheckHelpers {
   add: (issue: Omit<VerifierIssue, 'incidents'> & { incidents?: string[] }) => void
-  over: (type: VerifierRecoveryType, ...incidents: string[]) => void
-  recovered: (entry: VerifierCheck['recovered'][number]) => void
+  recovered: (type: VerifierRecoveryType, incidents: string[], text?: VerifierRecoveryText) => void
   supersede: (incident: string) => void
   waiting: (incident: string) => void
 }
 
-function checkWatch(watch: WatchHealth, watchAlive: boolean, now: number, { add, over }: VerifierCheckHelpers): void {
+function checkWatch(watch: WatchHealth, watchAlive: boolean, now: number, { add, recovered }: VerifierCheckHelpers): void {
   if (watch.once) return
   const reason = stoppedReason(watch, watchAlive, now)
   if (reason) {
@@ -134,17 +133,17 @@ function checkWatch(watch: WatchHealth, watchAlive: boolean, now: number, { add,
       message: `${reason} ${watchAlive ? 'Restart antseed verifier watch.' : 'Start antseed verifier watch again.'}`,
       data: { last_tick_at: watch.lastTickFinishedAt === null ? null : new Date(watch.lastTickFinishedAt).toISOString() },
     })
-  } else over('verifier.running', 'verifier.stopped')
+  } else recovered('verifier.running', ['verifier.stopped'])
 }
 
-function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over, supersede }: VerifierCheckHelpers): void {
+function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, recovered, supersede }: VerifierCheckHelpers): void {
   const reason = sentence(run.message ?? 'The verifier recorded no reason')
   if (run.depositShortfall) {
     add({
       type: 'verifier.deposit_shortfall', severity: 'critical', title: 'Verifier buyer needs USDC',
       message: `Audits stopped for lack of buyer deposits: ${sentence(run.depositShortfall)}`, data: { reason: run.depositShortfall },
     })
-  } else over('verifier.deposit_ok', 'verifier.deposit_shortfall')
+  } else recovered('verifier.deposit_ok', ['verifier.deposit_shortfall'])
   if (run.kind === 'failed' || (run.kind === 'rpc_error' && run.consecutiveRpcErrors >= 2)) {
     add({
       type: 'verifier.run_failed', severity: 'critical',
@@ -152,10 +151,10 @@ function checkRun(run: NonNullable<VerifierHealthV1['run']>, { add, over, supers
       message: reason, data: { reason: run.message, failed_models: run.failedModels },
     })
   } else if (run.ok && run.endedUnproven) supersede('verifier.run_failed')
-  else if (run.ok) over('verifier.run_ok', 'verifier.run_failed')
+  else if (run.ok) recovered('verifier.run_ok', ['verifier.run_failed'])
 }
 
-function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, over, supersede }: VerifierCheckHelpers): void {
+function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, recovered, supersede }: VerifierCheckHelpers): void {
   const balance = /^\d+$/.test(submit.ethBalanceWei ?? '') ? BigInt(submit.ethBalanceWei!) : null
   const gasData = { eth_balance: balance === null ? null : formatEther(balance) }
   // No address: the keystore may hold a buyer's wallet by mistake, and the verifier does not know every buyer identity.
@@ -180,13 +179,13 @@ function checkGas(submit: NonNullable<VerifierHealthV1['submit']>, { add, over, 
     })
     supersede('verifier.gas_out')
   } else if (balance !== null && !submit.ethBalanceBeforeSend && (freshBalance || submit.ok)) {
-    over('verifier.gas_ok', 'verifier.gas_low', 'verifier.gas_out')
+    recovered('verifier.gas_ok', ['verifier.gas_low', 'verifier.gas_out'])
   }
 }
 
 function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: VerifierCheckHelpers): void {
   checkGas(submit, helpers)
-  const { add, over, supersede } = helpers
+  const { add, recovered, supersede } = helpers
   const reason = sentence(submit.message ?? 'The verifier recorded no reason')
   if (submit.kind === 'failed' || (submit.kind === 'stuck_tx' && submit.consecutiveStuckTicks >= 2)
     || (submit.kind === 'rpc_error' && submit.consecutiveRpcErrors >= 2)) {
@@ -196,7 +195,7 @@ function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: V
       message: reason.charAt(0).toUpperCase() + reason.slice(1), data: { reason: submit.message, pending_tx_count: submit.pendingTxCount },
     })
   } else if (submit.ok && submit.endedUnproven) supersede('verifier.submit_failed')
-  else if (submit.ok) over('verifier.submit_ok', 'verifier.submit_failed')
+  else if (submit.ok) recovered('verifier.submit_ok', ['verifier.submit_failed'])
   const lost = submit.unsentPreviousEpoch
   if (lost) {
     add({
@@ -215,7 +214,7 @@ function checkResultsDeadline(epoch: NonNullable<VerifierHealthV1['epoch']>, now
   const { unsubmittedModels: models } = epoch
   // The end of the epoch alone proves nothing was sent, so it closes the warning silently.
   if (untilEnd <= 0) supersede(incident)
-  else if (models.length === 0 || untilEnd > EPOCH_END_WARNING_SECONDS) recovered({ type: 'verifier.deadline_ok', incidents: [incident] })
+  else if (models.length === 0 || untilEnd > EPOCH_END_WARNING_SECONDS) recovered('verifier.deadline_ok', [incident])
   else {
     add({
       type: 'verifier.deadline_risk', incidents: [incident], severity: 'warning', title: 'Verifier deadline is close',
@@ -246,7 +245,7 @@ function checkConfirmations(epoch: NonNullable<VerifierHealthV1['epoch']>, now: 
     else if (left <= CONFIRMATION_WARNING_SECONDS) due.push({ incident, left })
     else waiting(incident)
   }
-  if (settled.length > 0) recovered({ type: 'verifier.deadline_ok', incidents: settled, text: CONFIRMATION_SETTLED })
+  if (settled.length > 0) recovered('verifier.deadline_ok', settled, CONFIRMATION_SETTLED)
   if (due.length === 0) return
   const first = Math.min(...due.map(({ left }) => left))
   add({
@@ -262,12 +261,11 @@ export function checkVerifier({ health, watchAlive, unmonitored }: VerifierSnaps
   const check: VerifierCheck = { issues: [], superseded: [], recovered: [], waiting: [] }
   const helpers: VerifierCheckHelpers = {
     add: (issue) => check.issues.push({ incidents: [issue.type], ...issue }),
-    over: (type, ...incidents) => check.recovered.push({ type, incidents }),
-    recovered: (entry) => check.recovered.push(entry),
+    recovered: (type, incidents, text) => check.recovered.push({ type, incidents, ...(text ? { text } : {}) }),
     supersede: (incident) => check.superseded.push(incident),
     waiting: (incident) => check.waiting.push(incident),
   }
-  if (unmonitored) helpers.over('verifier.running', 'verifier.stopped')
+  if (unmonitored) helpers.recovered('verifier.running', ['verifier.stopped'])
   if (!health) return check
   if (health.watch) checkWatch(health.watch, watchAlive, now, helpers)
   if (health.run) checkRun(health.run, helpers)
