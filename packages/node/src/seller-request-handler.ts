@@ -77,12 +77,14 @@ import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestS
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
-import { announcedProviderId } from './discovery/provider-id.js';
-import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
+import { announcedProviderId, serviceProtocolsOf } from './discovery/provider-id.js';
+import { isNativeVideoProtocol, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
+  isResponsesCompactPath,
   selectTargetProtocolForRequest,
+  serviceApiEndpointProtocol,
 } from '@antseed/api-adapter';
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
@@ -198,8 +200,46 @@ function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
  * Set a header the seller controls. Header names are case-insensitive, so any
  * buyer-sent copy (in any letter case) is removed first and only ours remains.
  */
+/** A held answer goes out in chunks of this size once it is larger than one. */
+const HELD_ANSWER_CHUNK_BYTES = 64 * 1024;
+
+/** The refusals `_executeRequest` returns in place of a held answer that grew past its bound. */
+const HELD_ANSWER_TOO_LARGE = new WeakSet<SerializedHttpResponse>();
+
+/**
+ * Sends a whole answer as a stream: a start with no body, its body in chunks the connection takes
+ * as it drains, and an end. False when the connection had closed.
+ */
+async function sendInChunks(mux: ProxyMux, response: SerializedHttpResponse): Promise<boolean> {
+  const { requestId, body } = response;
+  if (!mux.sendProxyResponse({ ...response, headers: { ...response.headers, [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' }, body: new Uint8Array(0) })) return false;
+  for (let offset = 0; offset < body.length; offset += HELD_ANSWER_CHUNK_BYTES) {
+    if (!mux.sendProxyChunk({ requestId, data: body.subarray(offset, offset + HELD_ANSWER_CHUNK_BYTES), done: false })) return false;
+    await mux.whenWritable();
+  }
+  return mux.sendProxyChunk({ requestId, data: new Uint8Array(0), done: true });
+}
+
+/** The operator notices about an upstream that sends no usage figure (see `_reportUsageWarning`). */
+type UsageWarningEvent = 'provider:usage-missing' | 'provider:compaction-withheld';
+
 /** What a buyer is told when the provider throws; the exception itself stays in the seller's log. */
 const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
+
+function jsonErrorResponse(
+  requestId: string,
+  statusCode: number,
+  code: string,
+  message: string,
+  extraHeaders: Record<string, string> = {},
+): SerializedHttpResponse {
+  return {
+    requestId,
+    statusCode,
+    headers: { 'content-type': 'application/json', ...extraHeaders },
+    body: new TextEncoder().encode(JSON.stringify({ error: { code, message } })),
+  };
+}
 
 /**
  * The service a request is priced and billed as, or why it names none: as read from the body, with
@@ -341,7 +381,10 @@ export class SellerRequestHandler {
   private readonly _attestLimiter = new FreeRouteLimiter({ maxPerPeer: ATTEST_RATE_MAX_PER_WINDOW });
   private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
-  private readonly _usageMissingReported = new Set<string>();
+  private readonly _reportedUsageWarnings: Record<UsageWarningEvent, Set<string>> = {
+    'provider:usage-missing': new Set(),
+    'provider:compaction-withheld': new Set(),
+  };
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
@@ -589,6 +632,13 @@ export class SellerRequestHandler {
         if (requestBilling && priceUpFront && unitBillingModel) this._estimateUnitRequestCostUsdc(requestBilling, unitBillingModel);
       } catch (error) {
         this._sendJsonError(mux, request.requestId, 400, 'invalid_billing_request', error instanceof Error ? error.message : String(error));
+        return;
+      }
+      // The provider forwards to its upstream with the seller's credentials: only the endpoints of
+      // the protocols the service is billed as reach it, never the rest of the upstream account's API.
+      if (requestBilling && !this._isServiceEndpoint(provider, requestBilling.context.service, request)) {
+        debugWarn(`[SellerHandler] Rejecting ${request.method} on a path that is not an endpoint of "${requestBilling.context.service}"`);
+        this._sendJsonError(mux, request.requestId, 404, 'endpoint_not_served', `Service "${requestBilling.context.service}" is not served on this endpoint.`);
         return;
       }
       const speechFacts = requestBilling?.requestFacts.kind === 'speech' ? requestBilling.requestFacts.speech : null;
@@ -1219,9 +1269,14 @@ export class SellerRequestHandler {
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
-          let response = await this._executeRequest(provider, request, sellerCost, {
-            // A worker's slot is held only while its buyer can still take the answer.
-            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
+          // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
+          const isCompaction = isResponsesCompactPath(request.path);
+          // A worker's slot is held only while its buyer can still take the answer.
+          const signal = isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined;
+          // A compaction's answer is held up to the largest request this seller takes: one past that is refused, never buffered on.
+          const maxHeldBytes = this._deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES;
+          let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {
+            signal,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
@@ -1252,6 +1307,11 @@ export class SellerRequestHandler {
             },
           }, isDownload);
           providerAnswered = true;
+          if (isCompaction && HELD_ANSWER_TOO_LARGE.has(response)) {
+            // Its answer was dropped unread, so it never reaches the buyer and nothing is charged for it.
+            debugWarn(`[SellerHandler] Compaction answer from provider="${provider.name}" model="${requestedModel}" is over ${maxHeldBytes} bytes: refusing it`);
+            reportDelivery(false);
+          }
           // Before the answer's end reaches the buyer, which may then credit its worker.
           if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
             const worker = sealedResponseWorker(response.body);
@@ -1313,18 +1373,32 @@ export class SellerRequestHandler {
             billingUsageReport = unitBilling.billingUsage;
             unitCostUsdc = unitBilling.costUsdc;
           } else {
-            // An answer delivered without a usage figure is still paid for: it is billed by
-            // estimate, the same one the buyer makes from the same bytes.
+            // An eligible answer delivered without a usage figure is still paid for: it is billed by
+            // estimate, the same one the buyer makes from the same bytes. A paid compaction has no
+            // estimate, so one without a usage figure is withheld.
             const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response);
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);
-              this._reportUsageMissing(provider.name, requestedModel);
+              this._reportUsageWarning('provider:usage-missing', provider.name, requestedModel);
+            } else if (!isServedFree && statusCode < 400 && isCompaction && responseUsage.inputTokens + responseUsage.outputTokens === 0) {
+              // No estimate reads a compaction's encrypted output: without a usage figure it is withheld, never served free.
+              debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}" for a compaction: refusing it`);
+              this._reportUsageWarning('provider:compaction-withheld', provider.name, requestedModel);
+              // The provider's answer never reaches the buyer: the seller's 502 goes out in its place.
+              reportDelivery(false);
+              response = jsonErrorResponse(request.requestId, 502, 'usage_missing', 'The upstream reported no usage for this compaction, so it cannot be billed.');
+              statusCode = response.statusCode;
+              responseBody = response.body;
+              responseForAuth = response;
             }
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
-            reportDelivery(mux.sendProxyResponse(response));
+            // A held compaction can be larger than one frame: it goes out in chunks, as a stream does.
+            reportDelivery(isCompaction && response.body.length > HELD_ANSWER_CHUNK_BYTES
+              ? await sendInChunks(mux, response)
+              : mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
             // A download's end never overtakes chunks the buyer has not acknowledged yet.
             if (isDownload) await mux.drainDownload(request.requestId);
@@ -1778,14 +1852,16 @@ export class SellerRequestHandler {
   }
 
   /**
-   * Tell the operator, once per provider and service, that the upstream sends
-   * no usage figure: its answers are billed by estimate from then on.
+   * Tell the operator, once per provider and service, about an upstream that sends no usage figure:
+   * `provider:usage-missing` when its answers are billed by estimate from then on,
+   * `provider:compaction-withheld` when a compaction without one is withheld and not charged.
    */
-  private _reportUsageMissing(provider: string, service: string): void {
+  private _reportUsageWarning(event: UsageWarningEvent, provider: string, service: string): void {
+    const reported = this._reportedUsageWarnings[event];
     const key = `${provider}\u0000${service}`;
-    if (this._usageMissingReported.has(key)) return;
-    this._usageMissingReported.add(key);
-    this._deps.emit('provider:usage-missing', { provider, service });
+    if (reported.has(key)) return;
+    reported.add(key);
+    this._deps.emit(event, { provider, service });
   }
 
   /**
@@ -1842,12 +1918,7 @@ export class SellerRequestHandler {
     message: string,
     extraHeaders: Record<string, string> = {},
   ): void {
-    mux.sendProxyResponse({
-      requestId,
-      statusCode,
-      headers: { 'content-type': 'application/json', ...extraHeaders },
-      body: new TextEncoder().encode(JSON.stringify({ error: { code, message } })),
-    });
+    mux.sendProxyResponse(jsonErrorResponse(requestId, statusCode, code, message, extraHeaders));
   }
 
   // -- Local /v1/models handler --
@@ -2056,6 +2127,20 @@ export class SellerRequestHandler {
     return providers[0] ?? null;
   }
 
+  /**
+   * Whether the request's method and path are an endpoint of a protocol the service is offered
+   * through. The seller never translates: the buyer rewrites a request to the seller's protocol
+   * before sending it, so a request on another protocol's endpoint would reach the upstream as
+   * sent. The service's protocols are the ones the seller announces (`serviceProtocolsOf`); one
+   * it can say nothing about takes any protocol Antseed carries, so still only their endpoints.
+   */
+  private _isServiceEndpoint(provider: Provider, service: string, request: SerializedHttpRequest): boolean {
+    const endpointProtocol = serviceApiEndpointProtocol(request.method, request.path);
+    if (!endpointProtocol) return false;
+    const protocols = serviceProtocolsOf(provider, service);
+    return (protocols.length > 0 ? protocols : WELL_KNOWN_SERVICE_API_PROTOCOLS).includes(endpointProtocol);
+  }
+
   private _captureSellerBillingContext(provider: Provider, request: SerializedHttpRequest): SellerBillingContext | null {
     const service = this._extractRequestedService(request);
     if (!service) return null;
@@ -2203,17 +2288,47 @@ export class SellerRequestHandler {
     return body ? requestedMaxOutputTokens(body) : null;
   }
 
+  /**
+   * Runs `request` on `provider` and returns its answer as the buyer may see it. With stream
+   * callbacks, a streaming provider's answer is forwarded as it comes. With `holdWhole`, nothing is
+   * forwarded: the provider still streams and hears the buyer's `signal` (a colony pool drops a
+   * cancelled request), but its answer is returned whole for the seller to check before sending.
+   */
   private async _executeRequest(
     provider: Provider,
     request: SerializedHttpRequest,
     sellerCost?: SellerCost,
-    streamCallbacks?: ProviderStreamCallbacks,
+    streamCallbacks?: ProviderStreamCallbacks | { signal: AbortSignal | undefined; holdWhole: true; maxBytes: number },
     isDownload = false,
   ): Promise<SerializedHttpResponse> {
     // Every provider's response goes through here, so no plugin can expose its
     // upstream's own headers or costs: the body's cost is the seller's price.
     const withHeaders = (response: SerializedHttpResponse): SerializedHttpResponse =>
       ({ ...response, headers: exposedResponseHeaders(response.headers) });
+    if (streamCallbacks && 'holdWhole' in streamCallbacks) {
+      const { maxBytes } = streamCallbacks;
+      // Past `maxBytes` the provider is told to stop (it hears this as the buyer leaving) and its answer is dropped.
+      const tooLarge = new AbortController();
+      let heldBytes = 0;
+      const count = (bytes: number): void => {
+        heldBytes += bytes;
+        if (heldBytes > maxBytes) tooLarge.abort();
+      };
+      const signal = streamCallbacks.signal ? AbortSignal.any([streamCallbacks.signal, tooLarge.signal]) : tooLarge.signal;
+      const held = provider.handleRequestStream
+        ? await provider.handleRequestStream(request, {
+          signal,
+          onResponseStart: (start) => count(start.body?.length ?? 0),
+          onResponseChunk: (chunk) => count(chunk.data.length),
+        })
+        : await provider.handleRequest(request);
+      if (tooLarge.signal.aborted || held.body.length > maxBytes) {
+        const refused = jsonErrorResponse(request.requestId, 502, 'answer_too_large', `The upstream's answer is over ${maxBytes} bytes, more than this seller holds.`);
+        HELD_ANSWER_TOO_LARGE.add(refused);
+        return refused;
+      }
+      return withExposedBody(request, withHeaders(withoutStreamingMarker(held)), sellerCost);
+    }
     // A video download (a retrieval the router recognized, not just the buyer's header)
     // is the provider's own bytes, hashed as they pass; it carries no usage.
     if (streamCallbacks && provider.handleRequestStream) {

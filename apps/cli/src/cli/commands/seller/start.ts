@@ -1507,6 +1507,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       node.on('provider:usage-missing', ({ provider, service }: { provider: string; service: string }) => {
         console.log(chalk.yellow(`Upstream ${provider}/${service} sent an answer with no usage figure; such answers are billed by an estimate of their tokens.`))
       })
+      // A compaction cannot be estimated: one without a usage figure is withheld and nothing is charged for it.
+      node.on('provider:compaction-withheld', ({ provider, service }: { provider: string; service: string }) => {
+        console.log(chalk.yellow(`Upstream ${provider}/${service} answered a compaction with no usage figure; such compactions are withheld from the buyer and not charged.`))
+      })
       // A buyer whose opening reserve fails is never told; without this line a stalled chain write looks like a healthy seller.
       node.on('payment:reserve-failed', ({ buyerPeerId, channelId, error }: ReserveFailure) => {
         const reason = redactUrlsIn(error).replace(/\s+/g, ' ').slice(0, 300)
