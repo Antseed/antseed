@@ -117,7 +117,6 @@ import {
   SYSTEM_ROUTED_MODEL_HEADER,
   BUYER_IDENTITY_HEADER,
   MAX_VIDEO_COST_HEADER,
-  STREAM_HEARTBEAT,
   normalizePeerId,
   takeRoutingOptions,
   type RequestRoutingOptions,
@@ -361,6 +360,9 @@ export interface BuyerBalances {
 export const BUYER_RESTART_EXIT_CODE = 75
 /** The ways a chat request can arrive, whichever the seller speaks natively. */
 const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages']
+
+/** What keeps a translated stream alive while the client's protocol has no event to send: an SSE comment, which clients skip. */
+const STREAM_HEARTBEAT = Buffer.from(': antseed keep-alive\n\n')
 
 const MIN_RESTART_INTERVAL_MS = 30_000
 const BALANCE_CACHE_TTL_MS = 15_000
