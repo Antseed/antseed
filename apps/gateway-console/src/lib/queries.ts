@@ -9,6 +9,9 @@ import { isDepositPending } from './channels'
  * them), the second names the shape. Never cache a projection (e.g. only a
  * workspace's routing policy) under a full object's key: select it instead.
  */
+const alertsScope = (workspaceId: string) => ['alerts', workspaceId] as const
+const alertsKey = (workspaceId: string, includeVerifier = false) => [...alertsScope(workspaceId), includeVerifier ? 'verifier' : 'workspace'] as const
+
 export const qk = {
   /** Every query of one resource group, for invalidation. */
   group: (name: 'workspaces' | 'members' | 'keys' | 'requests' | 'routing' | 'presets' | 'channels' | 'invites') => [name] as const,
@@ -34,8 +37,9 @@ export const qk = {
   deposits: (workspaceId: string) => ['deposits', workspaceId] as const,
   billingProfile: (workspaceId: string) => ['billing-profile', workspaceId] as const,
   statements: (workspaceId: string) => ['statements', workspaceId] as const,
-  alerts: (workspaceId: string) => ['alerts', workspaceId] as const,
-  alertDeliveries: (workspaceId: string) => ['alerts', workspaceId, 'deliveries'] as const,
+  alertsScope,
+  alerts: alertsKey,
+  alertDeliveries: (workspaceId: string, includeVerifier = false) => [...alertsKey(workspaceId, includeVerifier), 'deliveries'] as const,
   statement: (workspaceId: string, period: string) => ['statements', workspaceId, period] as const,
   channels: (workspaceId: string, all: boolean) => ['channels', workspaceId, all] as const,
   /** Authorized-wallet status of every workspace the viewer can open (markers). */
@@ -198,6 +202,21 @@ export function useBranding() {
 
 export function useStatus() {
   return useQuery({ queryKey: qk.status, queryFn: api.settings.status, refetchInterval: 30_000 })
+}
+
+/** A workspace's alert setup (workspace admins), read again every minute where a verifier runs. */
+export function useAlertsConfig(workspaceId: string, includeVerifier = false, enabled = true) {
+  return useQuery({
+    queryKey: qk.alerts(workspaceId, includeVerifier),
+    queryFn: () => api.alerts.get(workspaceId),
+    enabled,
+    refetchInterval: (query) => (query.state.data?.verifierAvailable ? 60_000 : false),
+  })
+}
+
+/** A workspace's recent alert deliveries, kept apart by whether the viewer may see the verifier's. */
+export function useAlertDeliveries(workspaceId: string, includeVerifier = false) {
+  return useQuery({ queryKey: qk.alertDeliveries(workspaceId, includeVerifier), queryFn: () => api.alerts.deliveries(workspaceId), refetchInterval: 30_000 })
 }
 
 /** Antseed updates (org admins): polls fast while an update runs, so the console notices the restart. */
