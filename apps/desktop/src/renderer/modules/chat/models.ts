@@ -3,7 +3,7 @@
  */
 import type { ChatModel, GatewayPrivacyMode } from '../../types/bridge';
 import { compareDefaultModels, listedModels } from '../../../shared/chat-model-ranking.js';
-import { findListedModel, normalizeSellerId, splitPinnedModel } from '../../../shared/pinned-model.js';
+import { findListedModel, joinPinnedModel, normalizeSellerId, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { isFreeOffer, type OfferPrices } from '../../../shared/offer-prices.js';
 
 export { isFreeOffer };
@@ -44,10 +44,21 @@ export function findChatModel(models: ChatModel[], modelId: string | null | unde
 export function listedSelection(models: ChatModel[], modelId: string): string | null {
   const listed = findChatModel(models, modelId);
   if (!listed) return null;
-  const { peerId } = splitPinnedModel(modelId);
   // A router's own id reads like a pin.
-  if (!peerId || listed.id === modelId || listed.sellerIds?.includes(normalizeSellerId(peerId))) return modelId;
+  if (listed.id === modelId || pinQualifies(listed, modelId)) return modelId;
   return listed.id;
+}
+
+/** Whether `modelId` pins no seller of `listed`, or one listed for it. */
+function pinQualifies(listed: ChatModel, modelId: string): boolean {
+  const { peerId } = splitPinnedModel(modelId);
+  return !peerId || listed.sellerIds?.includes(normalizeSellerId(peerId)) === true;
+}
+
+/** Whether two selections are the same model on the same pinned seller (or on none), however the pin is written. */
+export function sameSelection(left: string, right: string): boolean {
+  const [a, b] = [left, right].map((id) => joinPinnedModel(id, splitPinnedModel(id).peerId));
+  return a === b;
 }
 
 /**
@@ -138,15 +149,17 @@ export function fundsNoticeAction(canAddFunds: boolean, gatewayMode: 'local' | '
  * stay. A model's Free badge can come from a seller the mode leaves out, so without
  * funds only a model still free here will answer. With funds the user's model
  * stays while it is listed, and a replacement isn't a free tier with a daily limit.
- * A pin goes too: the seller it names may not be one the mode allows.
+ * A pin stays while its seller is listed under the mode, unless only another
+ * seller is free to a user without funds.
  */
 export function chooseModelForTeeMode(listed: ChatModel[], selectedId: string, hasFunds: boolean): string | null {
   // A router the gateway still lists under the mode stays: the user chose it, and its pick is priced alone.
   if (listed.some((model) => model.router && model.id === selectedId)) return null;
-  const { modelId: listedId, peerId } = splitPinnedModel(selectedId);
+  const { modelId: listedId } = splitPinnedModel(selectedId);
   const text = listed.filter((model) => model.type === 'text' && !model.router);
   const selected = findChatModel(text, listedId) ?? undefined;
-  if (selected && (hasFunds || selected.free)) return peerId ? selected.id : null;
+  const qualifies = selected !== undefined && pinQualifies(selected, selectedId);
+  if (selected && (hasFunds || selected.free)) return qualifies && (hasFunds || selectionIsFree(selected, selectedId)) ? null : selected.id;
   // A stand-in shouldn't cost much: the user didn't choose it.
   const price = (model: ChatModel) => (model.inputUsdPerMillion ?? Infinity) + (model.outputUsdPerMillion ?? Infinity);
   // Priced $0 for stakers only, a model looks cheapest and then refuses anyone else.
@@ -161,7 +174,7 @@ export function chooseModelForTeeMode(listed: ChatModel[], selectedId: string, h
     || right.sellers - left.sellers);
   const best = ranked[0];
   // Nothing free to move to: the note about funds says more than a silent switch.
-  if (!best || (selected && !best.free)) return peerId && selected ? selected.id : null;
+  if (!best || (selected && !best.free)) return selected && !qualifies ? selected.id : null;
   return best.id === selectedId ? null : best.id;
 }
 

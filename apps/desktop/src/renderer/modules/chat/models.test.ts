@@ -124,6 +124,23 @@ test('a pin is dropped in Private, since its seller may not be allowed', () => {
   assert.equal(chooseModelForTeeMode([{ ...model('glm-5.2'), free: false, toolUse: true, sellers: 1 }], `${peer}@glm-5.2`, true), 'glm-5.2');
 });
 
+test('a pin stays while its seller is listed for the mode, unless only another seller is free to a user without funds', () => {
+  const peer = 'cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34';
+  const glm = { ...model('glm-5.2'), free: false, freeSellerId: null, toolUse: true, sellers: 1, sellerIds: [peer] };
+  const freeHere = { ...glm, free: true, freeSellerId: `0x${peer.toUpperCase()}` };
+  const freeElsewhere = { ...glm, free: true, freeSellerId: 'ab'.repeat(20) };
+  const flash = { ...model('flash'), free: true, freeSellerId: null, toolUse: true, sellers: 1 };
+  for (const pinned of [`${peer}@glm-5.2`, `0x${peer.toUpperCase()}@glm-5.2`]) {
+    assert.equal(chooseModelForTeeMode([glm], pinned, true), null);
+    assert.equal(chooseModelForTeeMode([{ ...glm, sellerIds: ['ab'.repeat(20)] }], pinned, true), 'glm-5.2');
+    assert.equal(chooseModelForTeeMode([freeHere], pinned, false), null);
+    assert.equal(chooseModelForTeeMode([freeElsewhere], pinned, false), 'glm-5.2');
+    assert.equal(chooseModelForTeeMode([glm, flash], pinned, false), 'flash');
+    // Nothing free to move to: leaving the seller would gain nothing.
+    assert.equal(chooseModelForTeeMode([glm], pinned, false), null);
+  }
+});
+
 test('with funds the stand-in is the cheapest paid model with tools', () => {
   const costly = { ...model('sol'), free: false, toolUse: true, sellers: 9, inputUsdPerMillion: 10, outputUsdPerMillion: 40 };
   const cheap = { ...model('flash'), free: false, toolUse: true, sellers: 1, inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.4 };

@@ -41,6 +41,7 @@ import {
   fundsNoticeFromStopReason,
   listedSelection,
   loadLastChatModel,
+  sameSelection,
   saveLastChatModel,
   shouldWaitForFreeModel,
 } from './models';
@@ -142,7 +143,8 @@ const historyRefusal = (history: GatewayPrivacyMode, mode: GatewayPrivacyMode): 
 /** Why a chat's last request stopped, when the user can do something about it and send it again. */
 type StopNotice =
   | { funds: { message: string; canAddFunds: boolean } }
-  | { tee: NonNullable<RendererUiState['chatTeeNotice']> };
+  /** `refusedId`: the selection it was refused on, its pin included. */
+  | { tee: NonNullable<RendererUiState['chatTeeNotice']>; refusedId: string };
 
 type ImageRequest = { prompt: string; model: string; sourceImageAttachmentId?: string };
 
@@ -248,12 +250,16 @@ export function initChatModule({
 
   /**
    * The chat moves to model `id`. A text prompt refused for its TEE level stays
-   * one to try again, on that model; any other stop is over.
+   * one to try again, on that model; any other stop is over. Back on the
+   * selection it was refused on, it reads as it did then.
    */
   function carryStopNotice(convId: string, id: string): void {
     const notice = stopNoticeByConversation.get(convId);
     if (!notice || !('tee' in notice) || imageRetryByConversation.has(convId)) forgetStopNotice(convId);
-    else if (findConversationSummary(convId)?.service !== id) stopNoticeByConversation.set(convId, { tee: { ...notice.tee, modelChanged: true } });
+    else {
+      const { modelChanged: _changed, ...tee } = notice.tee;
+      stopNoticeByConversation.set(convId, { ...notice, tee: sameSelection(id, notice.refusedId) ? tee : { ...tee, modelChanged: true } });
+    }
     if (convId === uiState.chatActiveConversation) displayStopNotice(stopNoticeByConversation.get(convId));
   }
 
@@ -299,6 +305,8 @@ export function initChatModule({
   const sealedOnlySeen = new Set<string>();
   /** Picks the default once a mode switch settles, when a list read meanwhile couldn't be used for it. */
   let defaultAfterSwitch: Promise<void> | null = null;
+  /** Sealed landed but its list couldn't be read: chats Private moved go back once a list read under Sealed arrives. */
+  let sealedRestorePending = false;
   /** Stop presses per conversation: a request checks its count is unchanged after every wait. */
   /**
    * Which request owns each conversation's "sending" state. Only the owner may
@@ -349,6 +357,11 @@ export function initChatModule({
   /** The list was read under another mode than the one on screen: nothing may be chosen by its prices. */
   function catalogStale(): boolean {
     return catalogIsStale(uiState.chatModelsPrivacyMode, privacyResource.getSnapshot().data?.mode);
+  }
+
+  /** `mode` is the one on screen, and the list was read under it. */
+  function listReadFor(mode: GatewayPrivacyMode): boolean {
+    return privacyResource.getSnapshot().data?.mode === mode && !catalogStale();
   }
 
   function applyDefaultModel(): void {
@@ -433,6 +446,10 @@ export function initChatModule({
           else scheduleModelRetry({ force: true });
           uiState.chatModelsError = null;
           applyDefaultModel();
+          if (sealedRestorePending && listReadFor('sealed')) {
+            sealedRestorePending = false;
+            if (restoreForSealed()) judgeForTeeMode(uiState.chatSelectedModelId);
+          }
           if (uiState.chatImageModelId && !findChatModel(uiState.chatModels, uiState.chatImageModelId)) {
             uiState.chatImageModelId = null;
           }
@@ -508,6 +525,25 @@ export function initChatModule({
     notifyUiStateChanged();
   }
 
+  /**
+   * From Private to Sealed: a chat Private moved goes back if Sealed lists its
+   * own model, on its pinned seller only if Sealed lists that one. Returns
+   * whether the chat on screen (or the draft) was one of them.
+   */
+  function restoreForSealed(): boolean {
+    const key = uiState.chatActiveConversation ?? DRAFT;
+    const moved = privateMoves.get(key);
+    restorePrivateMoves((id) => listedSelection(uiState.chatModels, id));
+    return moved !== undefined && privateMoves.get(key) !== moved;
+  }
+
+  /** Moves the chat on screen off `own` when the mode's list says it wouldn't answer there. */
+  function judgeForTeeMode(own: string): void {
+    const next = chooseModelForTeeMode(uiState.chatModels, own, selectHasFunds(uiState));
+    if (!next || next === uiState.chatSelectedModelId) return;
+    uiState.chatSelectedModelId = own;
+    moveModelForMode(next);
+  }
 
   /**
    * Applies the user's new-chat or private-history choice when the toggle is
@@ -531,6 +567,7 @@ export function initChatModule({
   /** Once the gateway has switched: its list now says what each model costs under this mode. */
   async function privacySwitchLanded(mode: GatewayPrivacyMode): Promise<void> {
     keptSealedOnly = null;
+    sealedRestorePending = false;
     if (mode === 'anonymous') {
       restorePrivateMoves();
       await refreshChatModels({ force: true });
@@ -548,18 +585,16 @@ export function initChatModule({
     await refreshChatModels({ force: true });
     const movedOn = uiState.chatActiveConversation !== chatAtStart
       || (chatAtStart ? modelChoices.get(chatAtStart)?.revision : draftSelectionRevision) !== revisionAtStart;
-    // From Private to Sealed: a chat Private moved goes back if Sealed lists its own model, on its pinned seller only if Sealed lists that one.
-    const moved = privateMoves.get(chatAtStart ?? DRAFT);
-    if (mode === 'sealed') restorePrivateMoves((id) => listedSelection(uiState.chatModels, id));
-    // A read that failed leaves the old mode's list, whose prices say nothing about this one.
-    if (movedOn || keptSealedOnly || catalogStale()) return;
-    // Judged from the model it had, not the refresh's own default for one no longer listed, which prefers free.
-    const own = moved && privateMoves.get(chatAtStart ?? DRAFT) !== moved ? uiState.chatSelectedModelId : before;
-    const next = chooseModelForTeeMode(uiState.chatModels, own, selectHasFunds(uiState));
-    if (next && next !== uiState.chatSelectedModelId) {
-      uiState.chatSelectedModelId = own;
-      moveModelForMode(next);
+    // A read that failed leaves the old mode's list, and a newer switch may have brought its own:
+    // neither's sellers and prices say anything about this mode.
+    if (!listReadFor(mode)) {
+      sealedRestorePending = mode === 'sealed';
+      return;
     }
+    const restored = mode === 'sealed' && restoreForSealed();
+    if (movedOn || keptSealedOnly) return;
+    // Judged from the model it had, not the refresh's own default for one no longer listed, which prefers free.
+    judgeForTeeMode(restored ? uiState.chatSelectedModelId : before);
   }
 
 
@@ -1511,12 +1546,8 @@ export function initChatModule({
         return;
       }
 
-      const modelId = findConversationSummary(convId)?.service || uiState.chatSelectedModelId;
-      const hasReadyImage = preparedAttachments.some((attachment) => attachment.kind === 'image' && attachment.status === 'ready');
-      const model = findChatModel(uiState.chatModels, modelId);
-      if (hasReadyImage && model && !modelAcceptsImages(model, modelId)) {
-        showChatError(`${model.label} doesn't accept images. Sending without image input for this turn.`);
-      }
+      const textOnly = modelWithoutImages(convId, preparedAttachments);
+      if (textOnly) showChatError(sendingWithoutImages(textOnly));
 
       const localMessages = await conversationHistory(convId);
       // Stopped while the history loaded: nothing is sent.
@@ -1528,20 +1559,29 @@ export function initChatModule({
     })();
   }
 
+  /** The model the chat's next message goes out on when it would lose an image among `attachments`; null when it loses none. */
+  function modelWithoutImages(convId: string, attachments: PreparedChatAttachment[]): ChatModel | null {
+    if (!attachments.some((attachment) => attachment.kind === 'image' && attachment.status === 'ready')) return null;
+    const modelId = chatModelId(convId);
+    const model = findChatModel(uiState.chatModels, modelId);
+    return model && !modelAcceptsImages(model, modelId) ? model : null;
+  }
+  const sendingWithoutImages = (model: ChatModel): string => `${model.label} doesn't accept images. Sending without image input for this turn.`;
+
   type RequestStop = { kind: string; message: string; errorCode?: string; teeBlock?: TeePolicyBlock };
 
   /** A stop the user can fix and send again: neither kind is retried on its own. */
-  function stopNoticeFor(stopReason: RequestStop | undefined, model: string): StopNotice | null {
-    if (stopReason?.teeBlock) return { tee: { model, block: stopReason.teeBlock } };
+  function stopNoticeFor(stopReason: RequestStop | undefined, modelId: string): StopNotice | null {
+    if (stopReason?.teeBlock) return { tee: { model: modelLabel(modelId), block: stopReason.teeBlock }, refusedId: modelId };
     const funds = fundsNoticeFromStopReason(stopReason);
     return funds ? { funds } : null;
   }
 
   const modelLabel = (modelId: string): string => findChatModel(uiState.chatModels, modelId)?.label ?? splitPinnedModel(modelId).modelId;
-  const sentModelLabel = (convId: string): string => modelLabel(findConversationSummary(convId)?.service || uiState.chatSelectedModelId);
+  const chatModelId = (convId: string): string => findConversationSummary(convId)?.service || uiState.chatSelectedModelId;
 
   function handleSendFailure(convId: string, result: { error?: string; stopReason?: RequestStop }): void {
-    const notice = stopNoticeFor(result.stopReason, sentModelLabel(convId));
+    const notice = stopNoticeFor(result.stopReason, chatModelId(convId));
     if (notice) {
       showStopNotice(convId, notice);
       return;
@@ -1715,6 +1755,8 @@ export function initChatModule({
     const convId = uiState.chatActiveConversation;
     const notice = convId ? stopNoticeByConversation.get(convId) : undefined;
     if (!convId || !notice || isConversationSending(convId)) return;
+    // As for Send: what the screen showed at the click, so a switch that then fails can't loosen it.
+    const privacyAtSubmit = privacyResource.getSnapshot().data?.mode;
     const imageRequest = imageRetryByConversation.get(convId);
     // Refused by the privacy check (or stopped before it), the request stays
     // one to try again: its notice comes back, next to the refusal.
@@ -1731,15 +1773,22 @@ export function initChatModule({
       imageRetryByConversation.delete(convId);
       stopNoticeByConversation.delete(convId);
       clearChatNotices();
-      void runImageRequest(convId, imageRequest, undefined, undefined, keepRetry);
+      void runImageRequest(convId, imageRequest, privacyAtSubmit, undefined, keepRetry);
       return;
     }
     const last = lastUserMessage(convId);
     if (!last) return;
+    const textOnly = modelWithoutImages(convId, last.attachments);
+    // The model picked since would answer without the image: the user picks another, or writes anew.
+    if (textOnly && 'tee' in notice && notice.tee.modelChanged) {
+      showChatError(`${textOnly.label} doesn't accept images, so this message wasn't sent. Pick a model that does, then try again.`);
+      return;
+    }
     stopNoticeByConversation.delete(convId);
     clearChatNotices();
+    if (textOnly) showChatError(sendingWithoutImages(textOnly));
     const token = beginSend(convId);
-    void dispatchChatRequest(convId, token, last.content, last.attachments.length > 0 ? last.attachments : undefined, undefined, keepRetry);
+    void dispatchChatRequest(convId, token, last.content, last.attachments.length > 0 ? last.attachments : undefined, privacyAtSubmit, keepRetry);
   }
 
   function dismissFundsNotice(): void {
@@ -1797,7 +1846,7 @@ export function initChatModule({
       // a retry) belongs to no send on screen now.
       if (!ownsSend(convId, token)) return;
       privacy.unmarkRefused(result.stopReason);
-      const notice = stopNoticeFor(result.stopReason, modelLabel(request.model));
+      const notice = stopNoticeFor(result.stopReason, request.model);
       if (notice) {
         imageRetryByConversation.set(convId, request);
         showStopNotice(convId, notice);
