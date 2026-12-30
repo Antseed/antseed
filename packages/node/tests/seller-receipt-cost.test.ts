@@ -4,11 +4,11 @@ import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
 import type { MeteringStorage } from '../src/metering/storage.js';
 import type { Identity } from '../src/p2p/identity.js';
 import type { ServiceTokenPricing } from '../src/interfaces/seller-provider.js';
-import type { UsageReceipt } from '../src/types/metering.js';
+import type { MeteringEvent, UsageReceipt } from '../src/types/metering.js';
 
-function track(receipts: UsageReceipt[]): SellerSessionTracker {
+function track(receipts: UsageReceipt[], events: MeteringEvent[] = []): SellerSessionTracker {
   const metering = {
-    insertEvent() {},
+    insertEvent(event: MeteringEvent) { events.push(event); },
     insertReceipt(receipt: UsageReceipt) { receipts.push(receipt); },
     upsertSession() {},
   } as unknown as MeteringStorage;
@@ -122,5 +122,55 @@ describe('seller receipt for a request without a usage report', () => {
     // Ten 1 MB images by bytes would be about 2.5M tokens.
     expect(receipt.tokens.inputTokens).toBeGreaterThan(10 * 1_000);
     expect(receipt.tokens.inputTokens).toBeLessThan(20_000);
+  });
+});
+
+describe('seller record of an answer the channel billed nothing for', () => {
+  const pricing = { inputUsdPerMillion: 5, outputUsdPerMillion: 25 };
+  const encoder = new TextEncoder();
+  const requestBody = encoder.encode(JSON.stringify({ model: 'test-model', input: 'Write a long story.', stream: true }));
+  // A Responses stream that ended without its usage event: 25,000 small deltas, each wrapped in ~150 bytes of SSE framing.
+  const delta = (i: number) => `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', sequence_number: i, item_id: 'msg_0123456789abcdef', output_index: 0, content_index: 0, delta: ' word' })}\n\n`;
+  const responseBody = encoder.encode(Array.from({ length: 25_000 }, (_, i) => delta(i)).join(''));
+
+  const zeroUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+
+  async function record(usage: { billedUsage?: typeof zeroUsage; providerUsage?: typeof zeroUsage }) {
+    const receipts: UsageReceipt[] = [];
+    const events: MeteringEvent[] = [];
+    const tracker = track(receipts, events);
+    await tracker.recordMetering({
+      buyerPeerId: 'buyer',
+      providerName: 'p',
+      pricing,
+      request: { requestId: 'r1', method: 'POST', path: '/v1/responses', headers: { accept: 'text/event-stream' }, body: requestBody },
+      statusCode: 200,
+      latencyMs: 120_000,
+      inputBytes: requestBody.length,
+      outputBytes: responseBody.length,
+      responseBody,
+      ...usage,
+    });
+    tracker.clearTimers();
+    expect(events).toHaveLength(1);
+    expect(receipts).toHaveLength(1);
+    return { event: events[0]!, receipt: receipts[0]! };
+  }
+
+  it('records the usage the channel billed (none), not the stream bytes divided by four', async () => {
+    // What the seller handler passes: the usage the channel charge was computed from.
+    const { event, receipt } = await record({ billedUsage: zeroUsage });
+    // By bytes this answer would be over 1M output tokens, about $30 at this price.
+    expect(responseBody.length / 4).toBeGreaterThan(1_000_000);
+    expect(event.tokens.outputTokens).toBe(0);
+    expect(event.tokens.totalTokens).toBe(0);
+    expect(receipt.tokens.totalTokens).toBe(0);
+    expect(receipt.costCents).toBe(0);
+  });
+
+  it('still estimates from the bytes when a caller passes only a pre-parsed usage with no figure', async () => {
+    const { event } = await record({ providerUsage: zeroUsage });
+    expect(event.tokens.method).toBe('content-length');
+    expect(event.tokens.outputTokens).toBe(Math.round(responseBody.length / 4));
   });
 });

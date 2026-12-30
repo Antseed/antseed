@@ -164,6 +164,12 @@ export class SellerSessionTracker {
     responseBody: Uint8Array;
     /** Pre-computed usage from parseResponseUsage — avoids re-parsing the same body. */
     providerUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number; cacheWriteInputTokens?: number };
+    /**
+     * The usage the channel charge was computed from, in place of `providerUsage`. The record follows
+     * it, even when it is zero: an answer the channel billed nothing for is recorded as nothing, never
+     * estimated from its bytes.
+     */
+    billedUsage?: { inputTokens: number; outputTokens: number; freshInputTokens?: number; cachedInputTokens?: number; cacheWriteInputTokens?: number };
     /** Service (model id) the buyer asked for, recorded for the seller's request log. */
     service?: string;
     /** Why the request failed, when the status code does not carry it (the provider call threw). */
@@ -173,7 +179,7 @@ export class SellerSessionTracker {
     const sellerPeerId = this._identity.peerId;
     const isSSE = request.headers['accept']?.includes('text/event-stream') ?? false;
 
-    const providerUsage = input.providerUsage ?? parseResponseUsage(responseBody, providerPricingUsdPerMillion);
+    const providerUsage = input.billedUsage ?? input.providerUsage ?? parseResponseUsage(responseBody, providerPricingUsdPerMillion);
     let tokens: TokenCount;
     if (providerUsage.inputTokens > 0 || providerUsage.outputTokens > 0) {
       const totalTokens = providerUsage.inputTokens + providerUsage.outputTokens;
@@ -185,10 +191,12 @@ export class SellerSessionTracker {
         confidence: 'high',
       };
       debugLog(`[SessionTracker] Metering: provider-usage tokens=${totalTokens} (in=${providerUsage.inputTokens} out=${providerUsage.outputTokens})`);
-    } else if (statusCode >= 400 || input.error) {
-      // A failed request is not charged, so it is not priced either.
+    } else if (statusCode >= 400 || input.error || input.billedUsage) {
+      // A failed request is not charged, so it is not priced either. Nor is an answer the channel
+      // billed nothing for: its bytes, stream framing included, would count hundreds of thousands
+      // of tokens that were never charged.
       tokens = { inputTokens: 0, outputTokens: 0, totalTokens: 0, method: 'fallback', confidence: 'low' };
-      debugLog(`[SessionTracker] Metering: failed request (status=${statusCode}), no tokens counted`);
+      debugLog(`[SessionTracker] Metering: no billed usage (status=${statusCode}), no tokens counted`);
     } else {
       tokens = this.estimateTokens(request.body, outputBytes);
       debugLog(`[SessionTracker] Metering: estimated tokens=${tokens.totalTokens} from ${inputBytes}+${outputBytes} bytes`);
