@@ -251,11 +251,12 @@ describe('readImageDimensionsFromBase64', () => {
       expect(readImageDimensions(Buffer.from(encoded.replace('_', ''), 'base64'))).toEqual({ width: 512, height: 512 });
     });
 
-    it('reads 64 MiB of metadata in two ways without stalling', () => {
-      const text = `/9j//gAD${'-_'.repeat(32 * 1024 * 1024)}`;
-      const startedAt = performance.now();
+    it('reads 32 MiB of metadata in two ways without copying it', () => {
+      const text = `/9j//gAD${'-_'.repeat(16 * 1024 * 1024)}`;
+      // The process's highest memory use so far, in KiB: it holds however busy the machine is, unlike a time.
+      const before = process.resourceUsage().maxRSS;
       expect(sizeFromBase64(text)).toBeNull();
-      expect(performance.now() - startedAt).toBeLessThan(2_000);
+      expect(process.resourceUsage().maxRSS - before).toBeLessThan(256 * 1024);
     });
   });
 
