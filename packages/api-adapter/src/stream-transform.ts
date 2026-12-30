@@ -31,9 +31,11 @@ import {
   responsesEndTurn,
   textFromResponsesContent,
   type ReportedUsage,
+  type SellerToolNames,
 } from './utils.js';
 
-export interface ServiceApiStreamTransformOptions {
+/** `toolNames` and `forcedToolName`: see transformRequest. Without them a tool name streamed in parts is a guess. */
+export interface ServiceApiStreamTransformOptions extends SellerToolNames {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   fallbackModel?: string | null;
@@ -76,7 +78,7 @@ type CanonicalStreamEvent =
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
 type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolStreamRenderer;
 
-interface StreamTransformInternals {
+interface StreamTransformInternals extends SellerToolNames {
   fallbackModel: string | null;
   includeReasoning: boolean;
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
@@ -129,6 +131,8 @@ export function createStreamingAdapter(
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
     namespacedTools: options.namespacedTools,
+    toolNames: options.toolNames,
+    forcedToolName: options.forcedToolName,
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
@@ -258,7 +262,7 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     id: '',
     // Empty until the seller names one: `emitStart` falls back to the requested model.
     model: '',
-  });
+  }, options);
 
   return {
     feed(chunk) {

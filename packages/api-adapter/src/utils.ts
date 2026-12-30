@@ -1048,12 +1048,15 @@ export interface ChatStreamCallbacks {
   /** The model's refusal, which a seller sends apart from the text. */
   onRefusal(delta: string): void;
   onReasoning?(delta: string): void;
-  /** Called once the call's whole `name` is known: when its arguments begin, or at the end. Calls start in order. */
+  /** Called once the call's whole `name` is known (see `createStreamedToolName`), or at the end. Calls start in order. */
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
   onFinish(info: ChatStreamFinishInfo): void;
-  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
+  /**
+   * The stream reported a failure before saying it finished, or named a call in a way that can't be told from
+   * another. `failure` is the event's parsed data, or a message. Nothing is reported after the latter.
+   */
   onError(failure: unknown): void;
 }
 
@@ -1101,6 +1104,54 @@ export function createLeakedThinkCloserFilter(): {
   };
 }
 
+/** The functions a seller was sent, by the names it was sent them under. */
+export interface SellerToolNames {
+  toolNames?: ReadonlySet<string>;
+  /** The one the client forced with `tool_choice`. */
+  forcedToolName?: string;
+}
+
+/**
+ * The name of a tool call that a seller may stream in parts. A part that begins with all of the name so far can
+ * be the next part or the name so far sent again, so each reading that begins a name in `toolNames` is kept.
+ */
+function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames): {
+  add(part: string): void;
+  /** Whether the name is one of `toolNames` and no more of it can make it another. */
+  isWhole(): boolean;
+  /** The name as far as it came, or null when it can be read as two of `toolNames` and neither was forced. */
+  read(): string | null;
+} {
+  let readings = new Set(['']);
+  // The name when it is none of `toolNames`.
+  let unknown = '';
+  let whole = false;
+  const read = (): string | null => {
+    if (forcedToolName && readings.has(forcedToolName)) return forcedToolName;
+    const known = [...readings].filter((name) => toolNames?.has(name));
+    return known.length > 1 ? null : known[0] ?? unknown;
+  };
+  return {
+    read,
+    isWhole: () => whole,
+    add(part) {
+      if (part.length === 0) return;
+      unknown = part.startsWith(unknown) ? part : unknown + part;
+      if (!toolNames) {
+        whole = true;
+        return;
+      }
+      const names = [...toolNames];
+      readings = new Set([...readings]
+        .flatMap((name) => (part.startsWith(name) ? [part, name + part] : [name + part]))
+        .filter((name) => names.some((known) => known.startsWith(name))));
+      const name = read();
+      whole = name !== null && toolNames.has(name) && (name === forcedToolName
+        || !names.some((known) => known !== name && [...readings].some((reading) => known.startsWith(reading))));
+    },
+  };
+}
+
 export interface ChatStreamParser {
   getId(): string;
   getModel(): string;
@@ -1110,6 +1161,7 @@ export interface ChatStreamParser {
 export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
+  sellerTools: SellerToolNames = {},
 ): ChatStreamParser {
   const sseBlocks = new SseBlockScanner();
   const streamDecoder = new TextDecoder();
@@ -1119,13 +1171,23 @@ export function createChatStreamParser(
   let finishReason: string | null = null;
   let sawDoneMarker = false;
   let reasoned = false;
-  // `named`: the call's arguments have begun, so its name is whole. Some sellers send the name after the id, or in parts.
-  const toolCalls = new Map<number, { id: string; name: string; arguments: string; named: boolean }>();
+  // Some sellers send a call's name after its id, or in parts. `name` is set when the call starts.
+  const toolCalls = new Map<number, { id: string; name: string; streamedName: ReturnType<typeof createStreamedToolName>; arguments: string }>();
   // The first call the client has not been told of: all before it have started.
   let nextCall = 0;
-  const startCalls = (all: boolean) => {
-    for (let call = toolCalls.get(nextCall); call && (all || call.named); call = toolCalls.get(++nextCall)) {
-      callbacks.onToolCallStart(nextCall, call.id, call.name);
+  // A call that could be to either of two tools: the client is told of no more, so it runs neither.
+  let ambiguous = false;
+  const failAmbiguous = () => {
+    ambiguous = true;
+    callbacks.onError('The upstream streamed a tool name that can be read as more than one tool');
+  };
+  const startCalls = (atEnd: boolean) => {
+    for (let call = toolCalls.get(nextCall); call && !ambiguous; call = toolCalls.get(++nextCall)) {
+      if (!atEnd && (call.arguments.length === 0 || !call.streamedName.isWhole())) return;
+      const name = call.streamedName.read();
+      if (name === null) return failAmbiguous();
+      call.name = name;
+      callbacks.onToolCallStart(nextCall, call.id, name);
       if (call.arguments.length > 0) callbacks.onToolCallDelta(nextCall, call.id, call.arguments);
     }
   };
@@ -1172,6 +1234,7 @@ export function createChatStreamParser(
       const decoded = data.length > 0 ? streamDecoder.decode(data, { stream: !done }) : '';
 
       for (const block of sseBlocks.push(decoded)) {
+        if (ambiguous) return;
         const event = parseSseBlock(block);
         if (!event) continue;
         // [DONE] is the stream's last word: nothing after it is part of the answer.
@@ -1240,28 +1303,27 @@ export function createChatStreamParser(
           if (incomingId) slotById.set(incomingId, idx);
           if (rawIdx !== null) slotByIndex.set(rawIdx, idx);
           lastSlot = idx;
-          const call = toolCalls.get(idx) ?? { id: '', name: '', arguments: '', named: false };
+          const call = toolCalls.get(idx) ?? { id: '', name: '', streamedName: createStreamedToolName(sellerTools), arguments: '' };
           toolCalls.set(idx, call);
           if (incomingId) call.id = incomingId;
-          if (!call.named && typeof fn.name === 'string') {
-            // The next part of the name, or the name so far once more.
-            call.name = fn.name.startsWith(call.name) ? fn.name : call.name + fn.name;
+          const started = idx < nextCall;
+          if (typeof fn.name === 'string' && fn.name.length > 0) {
+            // More of a name the client already has: the call is to another tool than it was told.
+            if (started && fn.name !== call.name) return failAmbiguous();
+            call.streamedName.add(fn.name);
           }
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
-          if (argsDelta.length > 0) {
-            call.arguments += argsDelta;
-            if (call.name.length > 0) call.named = true;
-            if (idx < nextCall) callbacks.onToolCallDelta(idx, call.id, argsDelta);
-          }
+          call.arguments += argsDelta;
+          if (started && argsDelta.length > 0) callbacks.onToolCallDelta(idx, call.id, argsDelta);
           startCalls(false);
         }
-        if (finishReason !== null) startCalls(true);
       }
 
-      if (done) {
+      if (done && !ambiguous) {
         flushHeldReasoning();
         if (finishReason !== null || sawDoneMarker) {
           startCalls(true);
+          if (ambiguous) return;
           const sorted = [...toolCalls.entries()]
             .sort((a, b) => a[0] - b[0])
             .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name, arguments: args }));

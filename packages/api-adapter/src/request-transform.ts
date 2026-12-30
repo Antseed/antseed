@@ -37,6 +37,10 @@ export interface ServiceApiRequestTransformResult {
    * to `createStreamingAdapter` and `transformResponse`, which then name a call to one as the client defined it.
    */
   namespacedTools?: ReadonlyMap<string, NamespacedTool>;
+  /** Every function in the request, by the name the seller sees: `createStreamingAdapter` reads a call's name by them. */
+  toolNames?: ReadonlySet<string>;
+  /** The one of them the request forces with its tool choice. */
+  forcedToolName?: string;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -155,6 +159,8 @@ export function transformRequest(
     transformedHeaders[CLIENT_STREAM_REQUESTED_HEADER] = streamRequested ? 'true' : 'false';
   }
 
+  const { toolChoice } = normalized;
+  const toolNames = new Set(normalized.tools?.map(({ name }) => name));
   return {
     request: {
       ...request,
@@ -166,6 +172,8 @@ export function transformRequest(
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
     namespacedTools: new Map((normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : []))),
+    toolNames,
+    ...(typeof toolChoice === 'object' && toolNames.has(toolChoice.name) ? { forcedToolName: toolChoice.name } : {}),
   };
 }
 

@@ -165,9 +165,11 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
       expect(JSON.parse(buffered(RESPONSES, { role: 'assistant', reasoning_content: 'Hm.', content: text })).output_text).toBe(text);
     });
 
-  it('text held as a possible tag comes out before the tool call that follows it', () => {
-    const out = stream(RESPONSES, [chunk({ content: '<' }), chunk(toolStart('run', '{}')), chunk({}, 'tool_calls')]);
-    expect(itemTypes(out.at(-1)!.response)).toEqual(['message', 'function_call']);
+  it.each(['<', '</thi', '</think> closes.'])('text held as a possible tag after reasoning is kept whole, behind the tool call that came before the rest: %j', (text) => {
+    const [held, rest] = [text.slice(0, 8), text.slice(8)];
+    const out = stream(RESPONSES, [thoughts, chunk({ content: held }), chunk(toolStart('run', '{}')), chunk({ content: rest }), chunk({}, 'tool_calls')]);
+    expect(itemTypes(out.at(-1)!.response)).toEqual(['function_call', 'message']);
+    expect([streamedText(out), out.at(-1)!.response.output_text]).toEqual([text, text]);
   });
 });
 
@@ -349,11 +351,11 @@ describe('the functions of a Responses namespace tool, for a seller of another p
     const tools = [fn('search'), namespace('other', [fn('tool')]), namespace('plain', [fn('docs')]), namespace('docs', [fn('search')])];
     const part = (name?: string, args?: string, index = 0): Json => ({ index, function: { ...(name !== undefined ? { name } : {}), ...(args !== undefined ? { arguments: args } : {}) } });
     const first = (index = 0): Json => ({ index, id: `call_${index}`, type: 'function' });
-    const calls = (deltas: Json[][], to: ServiceApiProtocol = RESPONSES): Json[] => {
-      const { namespacedTools } = send(tools);
-      expect([...namespacedTools!.keys()]).toEqual(['tool', 'docs', 'docs__search']);
-      return stream(to, [...deltas.map((toolCalls) => chunk({ tool_calls: toolCalls })), chunk({}, 'tool_calls')], { namespacedTools });
+    const calls = (deltas: Json[][], to: ServiceApiProtocol = RESPONSES, declared = tools, forced?: Json): Json[] => {
+      const { namespacedTools, toolNames, forcedToolName } = send(declared, 'hi', CHAT, forced && { type: 'function', ...forced });
+      return stream(to, [...deltas.map((toolCalls) => chunk({ tool_calls: toolCalls })), chunk({}, 'tool_calls')], { namespacedTools, toolNames, forcedToolName });
     };
+    const added = (out: Json[]): Json[] => out.filter((event) => event.type === 'response.output_item.added').map((event) => event.item);
 
     it.each<[string, Json[][], string]>([
       ['the name comes after the id', [[first()], [part('docs__search', '{}')]], '{}'],
@@ -362,14 +364,63 @@ describe('the functions of a Responses namespace tool, for a seller of another p
       ['the second part brings the arguments', [[{ ...first(), ...part('docs') }], [part('__search', '{}')]], '{}'],
       ['the parts bring no arguments', [[{ ...first(), ...part('docs') }], [part('__search')]], ''],
       ['the name is sent again', [[{ ...first(), ...part('docs__search', '') }], [part('docs__search', '{"q":')], [part('docs__search', '1}')]], '{"q":1}'],
+      ['arguments begin with the first part', [[{ ...first(), ...part('docs', '{') }], [part('__search', '}')]], '{}'],
+      ['all arguments come with the first part', [[{ ...first(), ...part('docs', '{}') }], [part('__search')]], '{}'],
       ['each delta sends the name so far', [[{ ...first(), ...part('docs') }], [part('docs__search')], [part('docs__search', '{}')]], '{}'],
     ])('get the call the seller made: %s', (_case, deltas, args) => {
       const expected = { type: 'function_call', call_id: 'call_0', name: 'search', namespace: 'docs' };
       const out = calls(deltas);
-      expect(out.filter((event) => event.type === 'response.output_item.added').map((event) => event.item)).toEqual([expect.objectContaining(expected)]);
+      expect(added(out)).toEqual([expect.objectContaining(expected)]);
       expect(out.at(-1)!.response.output).toEqual([expect.objectContaining({ ...expected, arguments: args })]);
       const blocks = calls(deltas, MESSAGES).filter((event) => event.type === 'content_block_start').map((event) => event.content_block);
       expect(blocks).toEqual([expect.objectContaining({ type: 'tool_use', name: 'docs__search' })]);
+    });
+
+    // Each second part could also be the name so far, sent again: then it names the other function.
+    const twoReadings: Array<[string, string, Json[], Json, Json]> = [
+      ['re', 'register', [namespace('devices', [fn('reregister')]), namespace('users', [fn('register')])], { namespace: 'devices', name: 'reregister' }, { namespace: 'users', name: 'register' }],
+      ['go', 'go', [namespace('one', [fn('gogo')]), namespace('two', [fn('go')])], { namespace: 'one', name: 'gogo' }, { namespace: 'two', name: 'go' }],
+      ['s', 'sh_exec', [fn('sh_exec'), fn('ssh_exec')], { name: 'ssh_exec' }, { name: 'sh_exec' }],
+    ];
+
+    it.each(twoReadings)('get the forced one when the parts can be read as two of them: %s + %s', (one, two, declared, ...choices) => {
+      for (const forced of choices) {
+        for (const deltas of [[[{ ...first(), ...part(one, '') }], [part(two, '')], [part(undefined, '{}')]], [[{ ...first(), ...part(one, '{') }], [part(two, '}')]]]) {
+          const out = calls(deltas, RESPONSES, declared, forced);
+          for (const items of [added(out), out.at(-1)!.response.output]) expect(items).toEqual([expect.objectContaining({ type: 'function_call', ...forced })]);
+        }
+      }
+    });
+
+    it.each(twoReadings)('get no call at all when nothing says which of two the parts name: %s + %s', (one, two, declared) => {
+      const deltas = [[{ ...first(), ...part(one, '') }], [part(two, '{}')]];
+      const out = calls(deltas, RESPONSES, declared);
+      expect(added(out)).toEqual([]);
+      expect(out.at(-1)).toMatchObject({ type: 'response.failed', response: { error: { code: 'server_error' }, output: [] } });
+      const messages = calls(deltas, MESSAGES, declared);
+      expect(messages.some((event) => event.type === 'content_block_start')).toBe(false);
+      expect(messages.at(-1)!.type).toBe('error');
+    });
+
+    it('get no finished call when more of the name comes after a name no longer one was declared for', () => {
+      const out = calls([[{ ...first(), ...part('docs__search', '{') }], [part('_all', '}')]]);
+      expect(out.some((event) => event.type === 'response.output_item.done')).toBe(false);
+      expect(out.at(-1)!.type).toBe('response.failed');
+    });
+
+    it('get the call whose name begins another one, once no more can come', () => {
+      const out = calls([[{ ...first(), ...part('docs', '{"q":') }], [part(undefined, '1}')]]);
+      expect(out.at(-1)!.response.output).toEqual([expect.objectContaining({ namespace: 'plain', name: 'docs', arguments: '{"q":1}' })]);
+      // A name nothing longer begins with starts with its first arguments, as they stream.
+      const { namespacedTools, toolNames } = send(tools);
+      const { feed } = open({ to: RESPONSES, namespacedTools, toolNames });
+      expect(added(feed(chunk({ tool_calls: [{ ...first(), ...part('search', '{') }] })))).toHaveLength(1);
+    });
+
+    it('get a split call behind one that is still held', () => {
+      const out = calls([[{ ...first(0), ...part('search', '', 0) }], [{ ...first(1), ...part('docs', '{', 1) }], [part('__search', '}', 1)]]);
+      expect(out.at(-1)!.response.output.map((item: Json) => [item.call_id, item.namespace, item.name, item.arguments]))
+        .toEqual([['call_0', undefined, 'search', ''], ['call_1', 'docs', 'search', '{}']]);
     });
 
     it('keep parallel calls apart and in order while their names are coming', () => {
