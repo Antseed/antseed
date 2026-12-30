@@ -72,7 +72,7 @@ import { verifierVerdict } from '@antseed/node/payments'
 import { approvedAuditorsAt, loadAuditorSetEvents, revokedSinceEpochStart } from '../../../verifier/auditor-set.js'
 import { configuredVerifierModels, verifierModelServices } from '../../../verifier/model-config.js'
 import {
-  dryRunPreparedPath, markDryRunPreparing, recordSubmitOutcome, writeDryRunPrepared, type UnsentItem,
+  dryRunPreparedPath, markDryRunPreparing, recordSubmitOutcome, writeDryRunPrepared, type CoveredRun, type UnsentItem,
 } from '../../../verifier/epoch-submission-record.js'
 
 interface SubmitOptions {
@@ -189,21 +189,25 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         if (report.skipped) return
         const health = await readVerifierHealth(evidenceDir)
         await recheckStuckSubmitOnIdle({ health, report, checkPending: (auditor) => pendingTransactionCount(verifierClient, auditor) })
-        if (health?.submit?.pendingTxCount && !report.stuckCleared) context.readBalance = undefined
       }
       const signsAs = ({ address, source }: { address: string; source: string }): void => {
         if (report.skipped) return
         report.auditorAddress = address
         report.auditorUsesBuyerIdentity = source === 'data-dir'
-        context.readBalance = () => verifierClient.provider.getBalance(address)
+        // Whatever ends this submit, and whatever an earlier one left: a transaction that is not mined has not paid its gas yet.
+        context.readBalance = async () => (await pendingTransactionCount(verifierClient, address, 0) === 0
+          ? verifierClient.provider.getBalance(address) : null)
       }
       let manifest: VerifierRunManifestV1 | null
       let sourceRunIds: string[]
+      // The runs as this submit read them: a run that is going on adds models to its manifest.
+      let sourceRuns: CoveredRun[]
       // Results the merged epoch leaves out for now (a DIFF confirmation held for its re-check).
       let heldInEpoch: UnsentItem[] = []
       if (options.runId) {
         manifest = await readVerifierRunManifest(evidenceDir, options.runId)
         sourceRunIds = [options.runId]
+        sourceRuns = [manifest]
       } else {
         const { epoch: currentEpoch, endsAt } = await verifierClient.currentEpochWindow()
         report.epoch = { epoch: currentEpoch.toString(), endsAt }
@@ -216,7 +220,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         report.runsReadAt = Date.now()
         const merged = await epochSubmissionManifest(evidenceDir, currentEpoch, testTiming)
         manifest = merged?.manifest ?? null
-        sourceRunIds = merged?.runIds ?? []
+        sourceRuns = merged?.runs ?? []
+        sourceRunIds = sourceRuns.map((run) => run.runId)
         heldInEpoch = merged?.held ?? []
       }
       if (!manifest) {
@@ -534,7 +539,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         return
       }
       if (toSubmit.length === 0) {
-        await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, outstanding)
+        await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, outstanding, { runs: sourceRuns })
         applyNothingToSend(report, { minedNow, onChain: everythingOnChain(heldModels, pending.length, alreadyOnChain.length) })
         await recheckStuckSubmit()
         console.log(chalk.dim('Nothing to submit.'))
@@ -589,7 +594,6 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       // send the same audit twice. Wait for it instead; the next submit or watch tick checks again.
       const stillPending = await pendingTransactionCount(verifierClient, address)
       if (stillPending !== 0) {
-        context.readBalance = undefined
         console.warn(chalk.yellow(stillPending === null
           ? `Could not read whether ${address} has a transaction still pending, so nothing is sent this time, `
             + 'to be sure no audit goes out twice. The next `antseed verifier submit` or watch tick tries again.'
@@ -641,7 +645,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       if (deferred > 0) {
         console.warn(chalk.yellow(`${deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
       }
-      await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...unsent, ...outstanding])
+      await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...unsent, ...outstanding], { runs: sourceRuns })
 
       const postEvents = await readEpochEvents().catch((error) => {
         console.warn(chalk.yellow(`Could not read confirmations: ${asError(error).message}`))
@@ -740,8 +744,8 @@ interface SubmitHealthContext {
   config: Awaited<ReturnType<typeof loadConfig>>
   evidenceDir: string
   report: SubmitReport
-  /** Set once the signer is known; unset while one of its transactions may not be mined yet. */
-  readBalance?: () => Promise<bigint>
+  /** Set once the signer is known; unset or null while one of its transactions may not be mined yet. */
+  readBalance?: () => Promise<bigint | null>
 }
 
 /** How long a balance reading that only feeds alerts may hold up a submit. */
@@ -824,7 +828,7 @@ function withSubmitHealth(
       // A manual submit that did nothing leaves `submit.at` alone: a newer one would hide a crash of the watch's submit.
       if (recordsHealth && (!report.skipped || isVerifierWatchChild())) {
         const readBalance = context?.readBalance
-        if (readBalance) report.ethBalanceWei = await withDeadlineFallback(() => readBalance().catch(() => null), BALANCE_READ_TIMEOUT_MS, null)
+        if (readBalance && !report.pendingTxCount) report.ethBalanceWei = await withDeadlineFallback(() => readBalance().catch(() => null), BALANCE_READ_TIMEOUT_MS, null)
         await recordSubmitHealth(evidenceDir, report)
       }
     }
@@ -837,7 +841,7 @@ function withSubmitHealth(
  */
 async function epochSubmissionManifest(
   evidenceDir: string, epoch: bigint, testTiming: TestTimingConfig | null,
-): Promise<{ manifest: VerifierRunManifestV1; runIds: string[]; held: UnsentItem[] } | null> {
+): Promise<{ manifest: VerifierRunManifestV1; runs: CoveredRun[]; held: UnsentItem[] } | null> {
   const state = await loadEpochState(evidenceDir, epoch.toString(), testTiming)
   if (state.manifests.length === 0) return null
   const manifest = await writeEpochSubmissionManifest(evidenceDir, state)
@@ -845,7 +849,7 @@ async function epochSubmissionManifest(
     `Epoch ${epoch}: merging ${state.manifests.length} run(s) (${state.manifests.map((run) => run.runId.slice(0, 10)).join(', ')}); `
     + 'the latest result per model and seller is submitted.',
   ))
-  return { manifest, runIds: state.manifests.map((run) => run.runId), held: confirmationsHeldForRecheck(state.cells.values()) }
+  return { manifest, runs: state.manifests, held: confirmationsHeldForRecheck(state.cells.values()) }
 }
 
 /** The DIFF confirmations that ended UNDETERMINED and wait for their re-check (`heldForConfirmationRecheck`), so are not submitted yet. */

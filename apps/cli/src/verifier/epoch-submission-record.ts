@@ -1,7 +1,7 @@
 import { readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
-import { epochDirectory } from './audit-artifacts.js'
+import { epochDirectory, type VerifierRunManifestV1 } from './audit-artifacts.js'
 import { epochRunManifests } from './epoch-overview.js'
 import { epochSubmissionRunId } from './epoch-plan.js'
 import { modelAuditsDirectory, type PreparedRowDecisionV1 } from './model-audit.js'
@@ -11,6 +11,9 @@ export interface UnsentItem {
   /** What the operator reads on this host. It can name a seller, so it stays in the record and the local output. */
   detail: string
 }
+
+/** A run as a submit read it. */
+export type CoveredRun = Pick<VerifierRunManifestV1, 'runId' | 'models'>
 
 interface UnsentOutstanding {
   at: string
@@ -33,6 +36,11 @@ interface SubmittedRunsV1 {
   epoch: string
   /** Runs whose results a complete submit covered. */
   runIds: string[]
+  /**
+   * The models those runs had when they were covered, by run ID: a run that goes on adds more. A run without an entry (a
+   * record of an earlier CLI) counts as covered whole.
+   */
+  models?: Record<string, string[]>
   /** What the latest submit did not send (failed, held for a re-check, or held back for later in the epoch); absent once a submit sends everything. */
   outstanding?: UnsentOutstanding
   /** Set once the next epoch has warned, so the warning is printed once. */
@@ -45,19 +53,30 @@ function recordPath(evidenceDir: string, epoch: string): string {
 
 /**
  * Records a submit of `runIds`. With nothing `outstanding` the runs are covered; otherwise the
- * submit's unsent items replace the previous ones and the runs are not covered.
+ * submit's unsent items replace the previous ones and the runs are not covered. `runs` are the runs as the
+ * submit read them; without them, as they are on disk now.
  */
 export async function recordSubmitOutcome(
-  evidenceDir: string, epoch: string, runIds: readonly string[], outstanding: readonly UnsentItem[], now = new Date(),
+  evidenceDir: string, epoch: string, runIds: readonly string[], outstanding: readonly UnsentItem[],
+  { runs, now = new Date() }: { runs?: readonly CoveredRun[]; now?: Date } = {},
 ): Promise<void> {
   const path = recordPath(evidenceDir, epoch)
   const current = await readJsonIfExists<SubmittedRunsV1>(path).catch(() => null)
   const covered = new Set(current?.runIds ?? [])
-  if (outstanding.length === 0) for (const runId of runIds) covered.add(runId)
+  const models = { ...current?.models }
+  if (outstanding.length === 0) {
+    const read = runs ?? await epochRunManifests(evidenceDir, epoch)
+    for (const runId of runIds) {
+      covered.add(runId)
+      const run = read.find((entry) => entry.runId === runId)
+      if (run) models[runId] = [...new Set([...models[runId] ?? [], ...run.models.map(({ model }) => model)])].sort()
+    }
+  }
   const next: SubmittedRunsV1 = {
     version: 1,
     epoch,
     runIds: [...covered].sort(),
+    ...(Object.keys(models).length > 0 ? { models } : {}),
     ...(outstanding.length > 0 ? {
       outstanding: {
         at: now.toISOString(),
@@ -78,7 +97,7 @@ export async function recordSubmittedRuns(evidenceDir: string, epoch: string, ru
 
 export interface UnsentEpochRuns {
   epoch: string
-  /** Completed runs of the epoch that no complete submit covered. */
+  /** Runs of the epoch that no complete submit covered, or that finished more models after it. */
   runIds: string[]
   lastCompletedAt: string | null
   /** What the epoch's latest submit left unsent, when it left something. */
@@ -96,7 +115,11 @@ export async function unsentEpochRuns(evidenceDir: string, epoch: string): Promi
   const record = await readJsonIfExists<SubmittedRunsV1>(recordPath(evidenceDir, epoch)).catch(() => null)
   if (record?.unsentReportedAt) return null
   const covered = new Set(record?.runIds ?? [])
-  const missing = manifests.filter((manifest) => !covered.has(manifest.runId))
+  const missing = manifests.filter(({ runId, models }) => {
+    const known = record?.models?.[runId]
+    // A model added later without a result has nothing to lose.
+    return !covered.has(runId) || (known !== undefined && models.some(({ model, resultCount }) => resultCount !== 0 && !known.includes(model)))
+  })
   const outstanding = record?.outstanding && record.outstanding.items.length > 0 ? record.outstanding : null
   if (missing.length === 0 && !outstanding) return null
   if (!record && await mergedSubmissionComplete(evidenceDir, epoch, manifests.map((manifest) => manifest.runId))) return null

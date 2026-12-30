@@ -18,11 +18,11 @@ async function withEvidenceDir(body: (dir: string) => Promise<void>): Promise<vo
   }
 }
 
-async function writeRun(dir: string, epoch: string, runId: string, completedAt: string): Promise<void> {
+async function writeRun(dir: string, epoch: string, runId: string, completedAt: string, models: Array<{ model: string; resultCount?: number }> = []): Promise<void> {
   await mkdir(join(dir, 'runs'), { recursive: true })
   await writeFile(join(dir, 'runs', `${runId}.json`), JSON.stringify({
     version: 1, kind: 'antseed-verifier-run-manifest', runId, state: 'completed', epoch, epochSource: 'onchain',
-    startedAt: completedAt, completedAt, models: [], modelOrder: [],
+    startedAt: completedAt, completedAt, models, modelOrder: [],
   }))
 }
 
@@ -55,6 +55,27 @@ test('a run that finished after the last successful submit is reported as unsent
   assert.equal(await unsentEpochRuns(dir, '7'), null, 'recording again keeps the reported mark')
 }))
 
+test('a model a run finishes after a submit covered the run is unsent until a submit read it too', () => withEvidenceDir(async (dir) => {
+  const at = '2026-11-01T10:00:00.000Z'
+  const [a, b] = [{ model: 'model-a', resultCount: 1 }, { model: 'model-b', resultCount: 1 }]
+  const unsent = async () => (await unsentEpochRuns(dir, '7'))?.runIds ?? null
+  await writeRun(dir, '7', A, at, [a])
+  await recordSubmittedRuns(dir, '7', [A])
+  assert.equal(await unsent(), null)
+  await writeRun(dir, '7', A, at, [a, { model: 'model-c', resultCount: 0 }])
+  assert.equal(await unsent(), null, 'a model without a result has nothing to lose')
+  await writeRun(dir, '7', A, at, [a, b])
+  assert.deepEqual(await unsent(), [A])
+  await recordSubmitOutcome(dir, '7', [A], [], { runs: [{ runId: A, models: [a] as never }] })
+  assert.deepEqual(await unsent(), [A], 'the submit read the run before model-b')
+  await recordSubmitOutcome(dir, '7', [A], [], { runs: [{ runId: A, models: [a, b] as never }] })
+  assert.equal(await unsent(), null)
+
+  // A record of an earlier CLI names no models, so its runs stay covered.
+  await writeFile(join(dir, 'epochs', '7', 'submission', 'submitted-runs.json'), JSON.stringify({ version: 1, epoch: '7', runIds: [A] }))
+  assert.equal(await unsent(), null)
+}))
+
 test('an epoch with no submit at all reports every run, and one with no runs reports nothing', () => withEvidenceDir(async (dir) => {
   await writeRun(dir, '7', A, '2026-11-01T10:00:00.000Z')
   assert.deepEqual((await unsentEpochRuns(dir, '7'))?.runIds, [A])
@@ -77,7 +98,7 @@ test('a data dir from before the record counts as submitted when the merged subm
 test('what the last submit left unsent is named, and held-back results do not count as submitted', () => withEvidenceDir(async (dir) => {
   await writeRun(dir, '7', A, '2026-11-01T10:00:00.000Z')
   // A submit with nothing to send while the window is still open: the run is not covered.
-  await recordSubmitOutcome(dir, '7', [A], [{ model: 'claude-opus-5.5', detail: 'claude-opus-5.5 12: its audit window is still open' }], new Date('2026-11-01T11:00:00.000Z'))
+  await recordSubmitOutcome(dir, '7', [A], [{ model: 'claude-opus-5.5', detail: 'claude-opus-5.5 12: its audit window is still open' }], { now: new Date('2026-11-01T11:00:00.000Z') })
   const held = await unsentEpochRuns(dir, '7')
   assert.deepEqual(held?.runIds, [A])
   assert.deepEqual(held?.outstanding, {

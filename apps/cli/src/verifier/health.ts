@@ -159,7 +159,7 @@ export function isRpcError(error: unknown): boolean {
   return errorCodes(error).some((code) => RPC_CODES.has(code))
 }
 
-/** Records the current epoch; what is known about its submissions and confirmations is kept within the epoch. */
+/** Records the current epoch; what is known about its submissions and confirmations is kept within the epoch. A late write of an older epoch changes nothing. */
 export function epochHealth(
   current: EpochHealth | undefined,
   next: Pick<EpochHealth, 'epoch' | 'endsAt'> & {
@@ -172,6 +172,8 @@ export function epochHealth(
   },
   now = Date.now(),
 ): EpochHealth {
+  // A submit that began in an earlier epoch can end after a run recorded this one.
+  if (current && epochsApart(next.epoch, current.epoch) > 0n) return current
   const known = current?.epoch === next.epoch ? current : undefined
   const unsubmittedAddedAt = { ...known?.unsubmittedAddedAt }
   const { runsReadAt = Infinity, addUnsubmittedModels = [] } = next
@@ -411,7 +413,8 @@ function nextSubmitGasState(
   const over = (report.sent === true && (kind === 'ok' || enough))
     || (enough && gasOut?.balanceWei != null && fresh > BigInt(gasOut.balanceWei))
   return {
-    ethBalanceWei: fresh?.toString() ?? (sameAuditor ? previous.ethBalanceWei : null),
+    // A send spent some of the last balance, so without a new reading it is not known.
+    ethBalanceWei: fresh?.toString() ?? (sameAuditor && report.sent !== true ? previous.ethBalanceWei : null),
     auditorAddress,
     ...(usesBuyerIdentity ? { usesBuyerIdentity: true } : {}),
     gasOut: kind === 'gas_out' ? { balanceWei: fresh?.toString() ?? null } : over ? null : gasOut,
@@ -421,7 +424,10 @@ function nextSubmitGasState(
 export async function recordSubmitHealth(evidenceDir: string, report: SubmitReport, now = Date.now()): Promise<void> {
   await updateVerifierHealth(evidenceDir, (current) => {
     const previous = current.submit ?? IDLE_SUBMIT
-    const lost = report.unsentPreviousEpoch ?? previous.unsentPreviousEpoch
+    const known = previous.unsentPreviousEpoch
+    const reported = report.unsentPreviousEpoch
+    // As in `epochHealth`: a late submit does not bring back the notice of an earlier epoch.
+    const lost = reported && known && epochsApart(reported.epoch, known.epoch) > 0n ? known : reported ?? known
     if (report.skipped) {
       if (!current.submit && !report.unsentPreviousEpoch) return null
       return { submit: { ...previous, at: now, unsentPreviousEpoch: lost } }
@@ -430,7 +436,9 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
     const kind = worst?.kind ?? (report.pendingTxCount ? 'stuck_tx' : 'ok')
     const expired = !report.unsentPreviousEpoch && lost !== null
       && report.epoch !== undefined && lostEpochNoticeExpired(lost.epoch, report.epoch.epoch)
-    const settled = !report.unsentPreviousEpoch && lost !== null && kind === 'ok' && (report.sent === true || report.epochOnChain === true)
+    const settled = !report.unsentPreviousEpoch && lost !== null
+      && report.epoch !== undefined && epochsApart(lost.epoch, report.epoch.epoch) > 0n
+      && kind === 'ok' && (report.sent === true || report.epochOnChain === true)
     const gas = nextSubmitGasState(previous, report, kind)
     // An RPC error hides no open failure.
     const stands = (kind === 'rpc_error' && previous.kind === 'failed')

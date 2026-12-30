@@ -8,7 +8,7 @@ import { checkVerifier } from '../gateway/alerts/verifier.js'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import {
   addModelAuditProblems, epochHealth, healthReason, isAuditorCausedUndecided, isRpcError, readVerifierHealth, readVerifierHealthFile, recordDepositSufficient,
-  recordRunHealth, recordStepExit, recordSubmitHealth, recordWatchProgress, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type ConfirmationScan, type RunAuditProblems,
+  recordRunHealth, recordStepExit, recordSubmitHealth, recordUnsentPreviousEpoch, recordWatchProgress, updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type ConfirmationScan, type RunAuditProblems,
 } from './health.js'
 import { ChainUnreadableError, PinnedProviderMismatchError } from './errors.js'
 import { ReferenceEndpointError } from './model-reference.js'
@@ -239,6 +239,22 @@ test('lost results are settled once this epoch\'s are sent, and kept until the e
   assert.equal((await submit()).unsentPreviousEpoch, null)
 })
 
+test('a submit that ends in a later epoch than it began takes nothing from what is known of that one', async () => {
+  const old = { epoch: '7', endsAt: 1_000 }
+  const confirmation: ConfirmationScan = { endsAt: 1_900, checkedAt: 1_100_000, chainNow: 1_100 }
+  await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '8', endsAt: 2_000, addUnsubmittedModels: ['model-c'], confirmation }) }))
+  const before = (await readVerifierHealth(dir))!.epoch
+  const lost = { epoch: '7', summary: 'x' }
+  await recordUnsentPreviousEpoch(dir, lost)
+  await recordSubmitHealth(dir, { errors: [], epoch: old, unsubmittedModels: [], runsReadAt: 1, sent: true, unsentPreviousEpoch: { epoch: '6', summary: 'y' } })
+  assert.deepEqual((await readVerifierHealth(dir))!.epoch, before)
+  assert.deepEqual((await submit()).unsentPreviousEpoch, lost, 'nor its notice')
+  await recordSubmitHealth(dir, { errors: [], epoch: old, unsubmittedModels: [], sent: true })
+  assert.deepEqual((await submit()).unsentPreviousEpoch, lost, 'a submit of the lost epoch itself does not settle it')
+  // Epochs are numbers, not text.
+  assert.equal(epochHealth({ ...before!, epoch: '9' }, { epoch: '10', endsAt: 3_000 }).epoch, '10')
+})
+
 test('what is known of an epoch is kept within it and dropped with it', () => {
   const confirmation: ConfirmationScan = { endsAt: 61, checkedAt: 1_000, chainNow: 1 }
   const first = epochHealth(undefined, { epoch: '7', endsAt: 100, addUnsubmittedModels: ['model-a'], confirmation }, 5)
@@ -353,6 +369,17 @@ test('out of gas stands across other errors until a send went through or more ET
     await after({ errors: [outOfGas], ...wallet })
     assert.deepEqual(await after({ errors: [failure], ...wallet, ethBalanceWei: left, sent: true }), expected)
   }
+
+  // Sent, but the balance after it could not be read: the last one is spent, so it says nothing about the ETH that is left.
+  await after({ errors: [outOfGas], ...wallet })
+  assert.equal(await after({ errors: [], ...wallet, ethBalanceWei: null, sent: true }), null)
+  const gas = async () => {
+    const { issues, recovered, closed } = checkVerifier({ health: await readVerifierHealth(dir), watchAlive: true }, Date.now())
+    return JSON.stringify([issues, recovered, closed]).includes('gas_')
+  }
+  assert.deepEqual([(await submit()).ethBalanceWei, await gas()], [null, false], 'the open alert stays as it is')
+  await after({ errors: [], ...wallet, idle: true })
+  assert.equal(await gas(), true, 'over with the next reading')
 
   // Out of gas while the balance could not be read: a later reading alone is no proof of a top-up.
   await after({ errors: [outOfGas], auditorAddress: '0xb' })

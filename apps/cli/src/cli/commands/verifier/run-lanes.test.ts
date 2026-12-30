@@ -62,7 +62,7 @@ const { prepareModelAudits } = await import(`${sourceRoot}verifier/model-audit.j
 const { resultTimeKey } = await import('../../../verifier/model-audit.js')
 const { setAuditedModelsForTesting } = await import('../../../verifier/audited-models.js')
 const { registerVerifierRunCommand, runVerifierRound, updateRetryGiveUps } = await import('./run.js')
-const { isRpcError, readVerifierHealth, recordRunHealth, recordSubmitHealth, updateVerifierHealth } = await import('../../../verifier/health.js')
+const { epochHealth, isRpcError, readVerifierHealth, recordRunHealth, recordSubmitHealth, updateVerifierHealth, warnUnsentPreviousEpoch } = await import('../../../verifier/health.js')
 const { unsentEpochRuns } = await import('../../../verifier/epoch-submission-record.js')
 const { checkVerifier } = await import('../../../gateway/alerts/verifier.js')
 const { registerVerifierSubmitCommand } = await import('./submit.js')
@@ -2067,13 +2067,17 @@ test('a submit without a run reads the auditor\'s balance: a low one is recorded
   }
   fakeHolder.laneFakes['resolveAuditorSigner'] = () => { throw new Error('nothing to sign') }
   let balance = 1n
+  let pending = 0
   let whileReading: () => Promise<unknown> = async () => undefined
   fakeHolder.laneFakes['createVerifierClient'] = () => ({
-    provider: { getBalance: async (address: string) => {
-      assert.equal(address, AUDITOR)
-      await whileReading()
-      return balance
-    } },
+    provider: {
+      getBalance: async (address: string) => {
+        assert.equal(address, AUDITOR)
+        await whileReading()
+        return balance
+      },
+      getTransactionCount: async (_address: string, block: string) => (block === 'pending' ? 5 + pending : 5),
+    },
     currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), endsAt: scenario.window.endsAt }),
   })
   const submit = async () => {
@@ -2095,7 +2099,8 @@ test('a submit without a run reads the auditor\'s balance: a low one is recorded
 
   // An earlier submit's transaction may not be mined yet, so its gas is still in the balance.
   await recordSubmitHealth(scenario.evidenceDir, { errors: [], auditorAddress: AUDITOR, ethBalanceWei: 1n, pendingTxCount: 1 })
-  assert.deepEqual(await submit(), [['verifier.gas_low'], false])
+  pending = 1
+  assert.deepEqual(await submit(), [['verifier.gas_low', 'verifier.submit_failed'], false], 'and stuck for the second submit')
 }))
 
 test('a submit whose results are all held reads the balance once and rechecks a stuck transaction before it reports it gone', async () => withScenario(async (scenario) => {
@@ -2169,7 +2174,8 @@ test('a submit whose results are all held reads the balance once and rechecks a 
   assert.equal(await saved(), String(10n ** 18n))
 }))
 
-test('a submit that sends never saves a balance from before its transactions', async () => withScenario(async (scenario) => {
+/** A scenario whose `submit` really sends one prepared audit, to a chain the test controls. `submit` returns the gas alerts and recoveries after it. */
+async function sendingSubmits(scenario: Scenario) {
   scenario.clientAvailable = true
   scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
   scenario.questionSets = new Set(['model-a'])
@@ -2182,26 +2188,31 @@ test('a submit that sends never saves a balance from before its transactions', a
     references: [], auditEvidencePaths: [], referenceEvidence: [], auditedAt: { [resultTimeKey(7n, `0x${'bb'.repeat(32)}`)]: scenario.window.startedAt + 1 },
   }
   fakeHolder.laneFakes['prepareModelAudits'] = async () => ({ audits: [audit], excluded: [], decisions: [], alreadyOnChain: [], heldBack: [] })
-  let send: () => Promise<string> = async () => { throw new ReceiptWaitTimeoutError([`0x${'01'.repeat(32)}`], 1) }
-  let sends = 0
-  let pending = 0
-  let receipt: { blockNumber: number } | null = null
-  const reads: unknown[] = []
+  const chain = {
+    audit,
+    send: async (): Promise<string> => `0x${'02'.repeat(32)}`,
+    sends: 0,
+    pending: 0,
+    receipt: null as { blockNumber: number } | null,
+    /** The block of every balance read. */
+    reads: [] as unknown[],
+    approved: async () => true,
+  }
   const { loadConfig } = fakeHolder.laneFakes
   fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
   fakeHolder.laneFakes['resolveAuditorSigner'] = async () => ({ wallet: {}, address: AUDITOR, source: 'keystore' })
   fakeHolder.laneFakes['createVerifierClient'] = () => ({
     provider: {
       getBlock: async () => null,
-      getBalance: async (_address: string, block?: number) => { reads.push(block); return 10n ** 18n },
+      getBalance: async (_address: string, block?: number) => { chain.reads.push(block); return 10n ** 18n },
       getNetwork: async () => ({ chainId: 31_337n }),
-      getTransactionCount: async (_address: string, block: string) => (block === 'pending' ? 5 + pending : 5),
-      getTransactionReceipt: async () => receipt,
+      getTransactionCount: async (_address: string, block: string) => (block === 'pending' ? 5 + chain.pending : 5),
+      getTransactionReceipt: async () => chain.receipt,
     },
     contractAddress: `0x${'22'.repeat(20)}`,
     deploymentBlock: 0,
     currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), startedAt: scenario.window.startedAt, endsAt: scenario.window.endsAt }),
-    approvedAuditor: async () => true,
+    approvedAuditor: () => chain.approved(),
     creditLimits: async () => ({ perModel: 1n, perAuditor: 1n }),
     auditCredits: async () => ({ auditor: 0n }),
     agentOwner: async () => AUDITOR,
@@ -2209,7 +2220,7 @@ test('a submit that sends never saves a balance from before its transactions', a
     queryModelAudits: async () => [],
     creditedAudits: async () => 0n,
     creditsFor: async () => 1n,
-    submitModelAudit: async () => { sends += 1; return send() },
+    submitModelAudit: async () => { chain.sends += 1; return chain.send() },
   })
   fakeHolder.laneFakes['loadAuditorSetEvents'] = async () => []
   fakeHolder.laneFakes['loadEpochAuditEvents'] = async () => []
@@ -2219,23 +2230,61 @@ test('a submit that sends never saves a balance from before its transactions', a
     const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
     registerVerifierSubmitCommand(program.command('verifier'))
     await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--no-publish-ipfs', '--skip-version-check'], { from: 'user' })
-    return checkVerifier({ health: await readVerifierHealth(scenario.evidenceDir), watchAlive: true }, Date.now()).issues.map(({ type }) => type)
-      .filter((type) => type.startsWith('verifier.gas_'))
+    const { issues, recovered } = checkVerifier({ health: await readVerifierHealth(scenario.evidenceDir), watchAlive: true }, Date.now())
+    return [...issues, ...recovered].map(({ type }) => type as string).filter((type) => type.startsWith('verifier.gas_'))
   }
+  return { chain, submit }
+}
+
+test('a submit that sends never saves a balance from before its transactions', async () => withScenario(async (scenario) => {
+  const { chain, submit } = await sendingSubmits(scenario)
   await recordSubmitHealth(scenario.evidenceDir, { errors: [], auditorAddress: AUDITOR, ethBalanceWei: 1n })
-  assert.deepEqual([await submit(), sends, reads], [['verifier.gas_low'], 1, []], 'sent, but not mined in time')
-  send = async () => { throw new Error('the connection was lost') }
-  assert.deepEqual([await submit(), sends, reads], [['verifier.gas_low'], 2, []], 'perhaps sent')
-  pending = 1
-  assert.deepEqual([await submit(), sends, reads], [['verifier.gas_low'], 2, []], 'still not mined')
-  pending = 0
-  send = async () => { throw new Error('insufficient funds for gas * price + value') }
-  assert.deepEqual([await submit(), sends, reads.splice(0)], [['verifier.gas_out'], 3, [undefined]], 'refused, so nothing was sent')
-  send = async () => `0x${'02'.repeat(32)}`
-  assert.deepEqual([await submit(), sends, reads], [[], 4, []], 'mined, but the RPC does not know its block yet')
-  receipt = { blockNumber: 42 }
-  audit.evidenceHash = `0x${'11'.repeat(32)}`
-  assert.deepEqual([await submit(), sends, reads], [[], 5, [42]], 'mined: the balance at its block')
+  chain.send = async () => { throw new ReceiptWaitTimeoutError([`0x${'01'.repeat(32)}`], 1) }
+  assert.deepEqual([await submit(), chain.sends, chain.reads], [['verifier.gas_low'], 1, []], 'sent, but not mined in time')
+  chain.send = async () => { throw new Error('the connection was lost') }
+  assert.deepEqual([await submit(), chain.sends, chain.reads], [['verifier.gas_low'], 2, []], 'perhaps sent')
+  chain.pending = 1
+  assert.deepEqual([await submit(), chain.sends, chain.reads], [['verifier.gas_low'], 2, []], 'still not mined')
+  // Stopped before it looks for pending transactions itself, also when the snapshot knows of none.
+  chain.approved = async () => { throw Object.assign(new Error('late'), { code: 'TIMEOUT' }) }
+  for (const pendingTxCount of [1, 0]) {
+    await updateVerifierHealth(scenario.evidenceDir, ({ submit: last }) => ({ submit: { ...last!, pendingTxCount } }))
+    await assert.rejects(submit(), /late/)
+    assert.deepEqual([(await readVerifierHealth(scenario.evidenceDir))!.submit!.ethBalanceWei, chain.reads], ['1', []])
+  }
+  chain.approved = async () => true
+  chain.pending = 0
+  chain.send = async () => { throw new Error('insufficient funds for gas * price + value') }
+  assert.deepEqual([await submit(), chain.sends, chain.reads.splice(0)], [['verifier.gas_out'], 3, [undefined]], 'refused, so nothing was sent')
+  chain.send = async () => `0x${'02'.repeat(32)}`
+  assert.deepEqual([await submit(), chain.sends, chain.reads], [[], 4, []], 'mined, but the RPC does not know its block yet')
+  chain.receipt = { blockNumber: 42 }
+  chain.audit.evidenceHash = `0x${'11'.repeat(32)}`
+  assert.deepEqual([await submit(), chain.sends, chain.reads], [['verifier.gas_ok'], 5, [42]], 'mined: the balance at its block')
+}))
+
+test('a model a run finishes while a submit sends the others is reported lost when the epoch ends first', async () => withScenario(async (scenario) => {
+  const { chain, submit } = await sendingSubmits(scenario)
+  const [manifest] = await runManifests(scenario)
+  const path = join(scenario.evidenceDir, 'runs', `${manifest!.runId}.json`)
+  chain.send = async () => {
+    await writeFile(path, JSON.stringify({ ...manifest!, models: [...manifest!.models, { ...manifest!.models[0]!, model: 'model-late', resultCount: 1 }] }))
+    await updateVerifierHealth(scenario.evidenceDir, (current) => ({
+      epoch: epochHealth(current.epoch, { epoch: EPOCH, endsAt: scenario.window.endsAt, addUnsubmittedModels: ['model-late'] }),
+    }))
+    return `0x${'02'.repeat(32)}`
+  }
+  await submit()
+  assert.equal(chain.sends, 1)
+  assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.epoch!.unsubmittedModels, ['model-late'])
+  const notice = await warnUnsentPreviousEpoch(scenario.evidenceDir, BigInt(EPOCH) + 1n, () => undefined, async () => false)
+  assert.deepEqual(notice, { epoch: EPOCH, summary: '1 run(s) were never submitted in full' })
+
+  // The next submit of the epoch reads the run with the model.
+  chain.audit.evidenceHash = `0x${'11'.repeat(32)}`
+  chain.send = async () => `0x${'03'.repeat(32)}`
+  await submit()
+  assert.equal(await warnUnsentPreviousEpoch(scenario.evidenceDir, BigInt(EPOCH) + 1n, () => undefined, async () => false), null)
 }))
 
 test('only a run that read a deposit covering a new channel ends an earlier shortfall', async () => {

@@ -63,3 +63,24 @@ test('the address submit would sign with is found without unlocking or creating 
   await new FileIdentityStore(dataDir).save(wallet.privateKey.slice(2))
   assert.deepEqual(await signerAddressWithoutUnlock({ config: undefined, dataDir }), { address: wallet.address, source: 'data-dir' })
 }))
+
+test('a key handed over in the environment gives its address without the data dir, and a malformed one gives none', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-injected-'))
+  const wallet = Wallet.createRandom()
+  const before = process.env['ANTSEED_IDENTITY_HEX']
+  try {
+    for (const value of [wallet.privateKey, ` ${wallet.privateKey.slice(2)} `]) {
+      process.env['ANTSEED_IDENTITY_HEX'] = value
+      assert.deepEqual(await signerAddressWithoutUnlock({ config: undefined, dataDir }), { address: wallet.address, source: 'data-dir' })
+    }
+    for (const value of ['short', 'z'.repeat(64), '0'.repeat(64), wallet.privateKey.slice(0, -2)]) {
+      process.env['ANTSEED_IDENTITY_HEX'] = value
+      assert.equal(await signerAddressWithoutUnlock({ config: undefined, dataDir }), null, value.slice(0, 5))
+    }
+    assert.deepEqual(await readdir(dataDir), [], 'no identity is created')
+  } finally {
+    if (before === undefined) delete process.env['ANTSEED_IDENTITY_HEX']
+    else process.env['ANTSEED_IDENTITY_HEX'] = before
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})

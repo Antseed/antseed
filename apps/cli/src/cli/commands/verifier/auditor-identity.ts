@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { getAddress, Wallet, type AbstractSigner } from 'ethers'
-import { FileIdentityStore } from '@antseed/node'
+import { FileIdentityStore, identityFromPrivateKeyHex } from '@antseed/node'
 import type { VerifierCLIConfig } from '../../../config/types.js'
 import { loadCryptoContext } from '../../payment-utils.js'
 import { promptHidden } from '../../prompt-hidden.js'
@@ -71,6 +71,17 @@ export async function resolveAuditorAddress(input: {
   return { address: (await loadCryptoContext(input.dataDir)).address, source: 'data-dir' }
 }
 
+/** The address of a key given as `ANTSEED_IDENTITY_HEX`; null when it is no key, which `loadCryptoContext` would replace with one from disk or a new one. */
+function injectedAddress(value: string): string | null {
+  const hex = value.replace(/^0x/, '')
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) return null
+  try {
+    return identityFromPrivateKeyHex(hex).wallet.address
+  } catch {
+    return null
+  }
+}
+
 /**
  * The address `submit` would sign with, for a submit that has nothing to sign: `resolveAuditorSigner`'s order, but a
  * keystore or an identity is never unlocked, and no identity is created. Null when only that would tell.
@@ -88,8 +99,8 @@ export async function signerAddressWithoutUnlock(input: {
     return address ? { address, source: flag ? 'flag-keystore' : 'keystore' } : null
   }
   // A key a parent process handed over is in the clear already, and comes before the data dir's.
-  const address = configured ?? (process.env['ANTSEED_IDENTITY_HEX']?.trim()
-    ? (await loadCryptoContext(input.dataDir)).address : await new FileIdentityStore(input.dataDir).address())
+  const injected = process.env['ANTSEED_IDENTITY_HEX']?.trim()
+  const address = configured ?? (injected ? injectedAddress(injected) : await new FileIdentityStore(input.dataDir).address())
   return address ? { address, source: 'data-dir' } : null
 }
 
