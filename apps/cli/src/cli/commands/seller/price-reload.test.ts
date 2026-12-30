@@ -143,6 +143,21 @@ test('an edit the node refuses is reported once, and the next edit is still read
   assert.deepEqual(provider.pricing.defaults, rates(20))
 })
 
+test('an edit that fails to apply is tried again without another edit', async (t) => {
+  const options: SetupOptions = { refuse: 'the new listing could not be signed' }
+  const provider = makeProvider({ defaults: rates(1) })
+  const h = await setup(t, { a: openai(rates(1)) }, { a: provider }, options)
+  h.save({ a: openai(rates(2)) })
+  await h.reload.check()
+  await h.reload.check()
+  assert.deepEqual(h.warnings, ['Keeping the current prices: the new listing could not be signed'])
+  assert.deepEqual(provider.pricing.defaults, rates(1))
+  delete options.refuse
+  await h.reload.check()
+  await h.reload.check()
+  assert.deepEqual(h.applied, [[{ defaults: rates(2) }]])
+})
+
 test('a file that changes while it is read is not applied, and is read again', async (t) => {
   const provider = makeProvider({ defaults: rates(9) })
   const h = await setup(t, { a: openai(rates(1)) }, { a: provider }, { overrides: { seller: { providers: { a: { defaults: rates(9) } } } } })

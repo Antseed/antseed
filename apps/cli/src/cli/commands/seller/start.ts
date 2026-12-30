@@ -768,8 +768,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       )
       await ensurePluginsUpToDate(selectedProviderPackages)
 
-      const started: { name: string; provider: Provider; ready: boolean }[] = []
-      const priceSources: Omit<PriceReloadProvider, 'provider'>[] = []
+      const started: (PriceReloadProvider & { ready: boolean })[] = []
       for (const providerName of selectedProviderNames) {
         const providerCfg = effectiveSellerConfig.providers[providerName]!
         const packageName = resolvePluginPackage(providerCfg.plugin)
@@ -802,8 +801,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
               spinner.warn(chalk.yellow(`Provider "${providerName}" OAuth unavailable; services hidden until health checks recover`))
             }
           }
-          started.push({ name: providerName, provider, ready })
-          priceSources.push({ name: providerName, configFields, basePluginConfig })
+          started.push({ name: providerName, provider, ready, configFields, basePluginConfig })
           spinner.succeed(chalk.green(`Provider "${providerName}" loaded via ${packageName}`))
         } catch (err) {
           spinner.fail(chalk.red(`Failed to load provider "${providerName}": ${(err as Error).message}`))
@@ -1624,7 +1622,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         started: effectiveSellerConfig,
         runtimeOverrides,
         pluginConfig: (seller, { name, basePluginConfig }) => mergeSellerRuntimeEnv(basePluginConfig, buildSellerPluginRuntimeEnv(seller, name), { forcePricingOverride }),
-        providers: priceSources.map((source, index) => ({ ...source, provider: registeredProviders[index]! })),
+        providers: started.map((source, index) => ({ ...source, provider: registeredProviders[index]! })),
         apply: (updates) => {
           node.updateProviderPricing(updates)
           scheduleDaemonStateWrite()

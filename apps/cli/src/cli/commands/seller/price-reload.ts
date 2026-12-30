@@ -46,7 +46,10 @@ export interface PriceReloadOptions {
 /** A provider's token prices as `seller start` and the plugin resolve them: config, environment and flags, for the prices the plugin takes. */
 function configuredPricing(env: Record<string, string>, { configFields }: PriceReloadProvider): ProviderPricing {
   const field = (key: string) => configFields.find((candidate) => candidate.key === key)
-  const price = (key: string) => (field(key) ? parseNonNegativeNumber(env[key], key, Number(field(key)!.default ?? 0)) : 0)
+  const price = (key: string) => {
+    const declared = field(key)
+    return declared ? parseNonNegativeNumber(env[key], key, Number(declared.default ?? 0)) : 0
+  }
   const services = field(SERVICES) && parseServicePricingJson(env[SERVICES])
   return {
     defaults: {
@@ -102,9 +105,8 @@ export class SellerPriceReload {
     let warning = ''
     try {
       const { config } = await loadSellerConfig(configPath, dataDir)
-      // Edited while it was read: the next check reads it again. So it does after a failed read.
+      // Edited while it was read: the next check reads it again. So it does after a failed read or apply.
       if (this._stopped || readStamp() !== stamp) return
-      this._stamp = stamp
       const seller = resolveEffectiveSellerConfig({ config, sellerOverrides: runtimeOverrides })
       dropDisabledServices(seller, this._targets.map(({ target }) => target.name))
       const { updates, needRestart } = this._changedPrices(seller)
@@ -113,6 +115,7 @@ export class SellerPriceReload {
         apply(new Map([...updates].map(([target, pricing]) => [target.provider, pricing])))
         log(`New prices applied for ${[...updates.keys()].map((target) => target.name).join(', ')}. Cuts apply now, raises in 10 minutes.`)
       }
+      this._stamp = stamp
     } catch (error) {
       warning = `Keeping the current prices: ${(error as Error).message}`
     } finally {
