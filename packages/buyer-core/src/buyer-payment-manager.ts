@@ -786,14 +786,15 @@ export class BuyerPaymentManager {
   /**
    * Whether storing `external` would undo something newer: its seller's channel was replaced since it came in, its own
    * channel is stored but no longer the live one, or that channel has more signed, more credited to a worker, or more
-   * counted at the same amount.
+   * counted at the same amount. Also one that credits its workers more than it signs: nothing could be signed after it.
    */
   private _isStaleExternal(external: StoredChannel, stored: StoredChannel | null, activeBefore: string | null): boolean {
     const active = this.getActiveSession(external.peerId)?.sessionId ?? null;
     if (active !== null && active !== activeBefore && active !== external.sessionId) return true;
+    const amount = BigInt(external.authMax);
+    if (amount < 0n || losesWorkerCredit(null, external.latestMetadata, amount)) return true;
     if (!stored) return false;
     if (active !== stored.sessionId) return true;
-    const amount = BigInt(external.authMax);
     const inMemory = this._stateChannel.get(external.peerId) === stored.sessionId ? this.getCumulativeAmount(external.peerId) : 0n;
     const signed = BigInt(stored.authMax) > inMemory ? BigInt(stored.authMax) : inMemory;
     return amount < signed

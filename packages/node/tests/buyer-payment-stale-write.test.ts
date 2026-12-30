@@ -1306,6 +1306,20 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         await expect(manager.commitExternalAuthorization(foreign)).rejects.toMatchObject(refused);
         expect(store.getChannel(sessionId)).toBeNull();
       });
+
+      it('stores no new channel whose worker credit exceeds the amount signed', async () => {
+        const { apply, sent } = await withSigned1000();
+        manager.retireSession(SELLER, CHANNEL_STATUS.SETTLED, 1_000n);
+        const sessionId = hexlify(randomBytes(32));
+        await expect(apply(sessionId, {
+          cumulativeAmount: '1000',
+          metadata: credited(1_001n, 0n),
+          spendingAuthSig: '0x' + '33'.repeat(65),
+        })).rejects.toMatchObject(refused);
+        expect(store.getChannel(sessionId)).toBeNull();
+        expect(manager.getActiveSession(SELLER)).toBeNull();
+        expect(sent).toEqual([]);
+      });
     });
 
     it('402 catch-up held at the on-chain read of the channel', async () => {
