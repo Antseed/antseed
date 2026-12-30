@@ -1265,6 +1265,33 @@ test('gateway-policy automatic routing falls back to a free seller when a paid o
   assert.equal((h2.proxy as any)._conversations.get('antseed-chat:thread-2')?.pinnedModel ?? null, null)
 })
 
+test('gateway-policy automatic routing without deposits still retries a free seller that asked to retry shortly', async (t) => {
+  const free = makePeer('e', { input: 0, output: 0, trust: 95 })
+  const paid = makePeer('a', { input: 1, output: 1, trust: 90 })
+  const h = await startHarness(t, [free, paid])
+  let freeTurns = 0
+  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    h.dispatched.push({ peerId: peer.peerId, headers: request.headers })
+    if (peer.peerId === paid.peerId) {
+      return {
+        requestId: request.requestId, statusCode: 402,
+        headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': 'buyer' },
+        body: Buffer.from('{"error":"payment_required","code":"insufficient_deposits"}'),
+      }
+    }
+    // The free seller is busy for a moment, then answers.
+    freeTurns += 1
+    if (freeTurns === 1) {
+      return { requestId: request.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from('{"error":"rate_limited"}') }
+    }
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+  }
+  const res = await chat(h, withPolicy({ sort: 'trust' }))
+  // The paid seller could not be funded, but the free one queued for a retry is still worth asking.
+  assert.equal(res.status, 200)
+  assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [free.peerId, paid.peerId, free.peerId])
+})
+
 test('gateway-policy automatic routing without deposits also tries a paid seller whose model has a free allowance', async (t) => {
   const paid = makePeer('a', { input: 1, output: 1, trust: 95 })
   const plain = makePeer('b', { input: 2, output: 2, trust: 90 })
