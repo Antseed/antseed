@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, type BuyerRequestHandlerConfig, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
@@ -10,7 +10,7 @@ import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { faultAttributionOf, faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
-import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
+import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
 
 const VIDEO_MODEL = {
@@ -61,7 +61,7 @@ const ACCEPTED = response(200, { queue_id: 'new-job' });
 
 type ProxyAnswer = Parameters<ProxyMux['sendProxyRequest']>[1];
 
-function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null) {
+function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null, config: BuyerRequestHandlerConfig = {}) {
   const queue = [...responses];
   const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
     onResponse(queue.shift() ?? responses.at(-1)!, { streamingStart: false });
@@ -78,7 +78,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
   const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding };
-  const handler = new BuyerRequestHandler({}, {
+  const handler = new BuyerRequestHandler(config, {
     localPeerId: toPeerId('4'.repeat(40)),
     negotiator: negotiator as never,
     verificationStorage: null,
@@ -103,6 +103,33 @@ const chatRequest = (requestId = 'chat-request'): SerializedHttpRequest => ({
   path: '/v1/chat/completions',
   headers: { 'content-type': 'application/json' },
   body: Buffer.from(JSON.stringify({ model: 'k3', messages: [] })),
+});
+
+describe('BuyerRequestHandler reserve retries after a slow channel open', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('starts the retry budget at the first reserve 429, not before the 402 that opened the channel', async () => {
+    vi.useFakeTimers();
+    const reserveInFlight: SerializedHttpResponse = {
+      requestId: 'chat-request',
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'retry-after': '1' },
+      body: Buffer.from(JSON.stringify({ error: { code: CHANNEL_RESERVE_IN_FLIGHT_CODE, message: 'retry shortly' } })),
+    };
+    const answered = response(200, { choices: [] });
+    const { handler, handle402, sendProxyRequest } = makeHandler(
+      [response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' }), reserveInFlight, answered],
+      undefined,
+      null,
+      { requestTimeoutMs: 20_000 },
+    );
+    // Opening the channel takes longer than the whole request timeout.
+    handle402.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ action: 'retry' as const }), 30_000)));
+    const answer = handler.sendRequest(chatPeer(), chatRequest());
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect((await answer).statusCode).toBe(200);
+    expect(sendProxyRequest).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('BuyerRequestHandler TEE connection binding', () => {
