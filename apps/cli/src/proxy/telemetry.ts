@@ -116,15 +116,15 @@ export function computeResponseTelemetry(
   // The seller bills the same figure from the same bytes.
   const { usage: billed, estimated } = usageForBilling(request.body, response, advertised)
   const totalTokens = billed.inputTokens + billed.outputTokens
-  // The prices this request is billed at: those of its context tier, when it reaches one.
-  const pricing = resolvedPricing(advertised && !usageCut ? selectPricingLevel(advertised, billed.inputTokens) : null)
+  // The prices this request is billed at: those of its context tier, when it reaches one. Its base prices while that isn't known.
+  const pricing = resolvedPricing(advertised && !usageCut ? selectPricingLevel(advertised, billed.inputTokens) : advertised)
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
   let estimatedCostUsd: number | null = null
   if (response.statusCode >= 400 || coveredByFreeAllowance(response.headers)) {
     // Nothing is signed for an error reply, nor charged for one the seller's free allowance covered.
     estimatedCostUsd = 0
-  } else if (advertised && pricing.inputUsdPerMillion !== null && pricing.outputUsdPerMillion !== null) {
+  } else if (advertised && !usageCut && pricing.inputUsdPerMillion !== null && pricing.outputUsdPerMillion !== null) {
     // Priced and rounded to base units as the buyer signs: a seller that advertises
     // no cached rate charges cache hits as fresh input.
     estimatedCostUsd = Number(computeUsageCostUsdc(billed, advertised)) / 1_000_000
@@ -158,8 +158,8 @@ export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 export const COST_HEADER = 'x-antseed-estimated-cost-usd'
 
 /**
- * On every answer of a service with cache-write or long-context prices: its usage is read by their rules. The price
- * headers of a stream are its base prices, which can't give its cost. A whole answer carries its cost too, when it is known.
+ * On every answer of a service with cache-write or long-context prices: its usage is read by their rules. Unless the
+ * answer carries its cost, the price headers are the base prices, which can't give it.
  */
 export const EXTENDED_PRICING_HEADER = 'x-antseed-extended-pricing'
 
@@ -188,10 +188,6 @@ export function attachAntseedTelemetryHeaders(
   latencyMs: number,
 ): Record<string, string> {
   const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
-  // The buyer names no prices for usage it cut (`usageCut`), so it passes on none the answer came with either.
-  if (telemetry.extendedPricing && telemetry.pricing.inputUsdPerMillion === null) {
-    for (const name of Object.keys(headers)) if (/^x-antseed-(input|output|cached-input)-usd-per-million$/i.test(name)) delete headers[name]
-  }
   headers['x-antseed-request-id'] = requestId
   headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)

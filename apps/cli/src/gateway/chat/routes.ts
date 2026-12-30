@@ -39,7 +39,7 @@ import { createHmac } from 'node:crypto'
 import { join } from 'node:path'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { convertToModelMessages, createIdGenerator, isToolUIPart, stepCountIs, streamText, type UIMessage } from 'ai'
-import { COST_HEADER, coveredByFreeAllowance, EXTENDED_PRICING_HEADER } from '../../proxy/telemetry.js'
+import { coveredByFreeAllowance, EXTENDED_PRICING_HEADER } from '../../proxy/telemetry.js'
 import { GATEWAY_CONTROL_HEADER } from '../../routing-policy/policy.js'
 import { isOrgAdmin, requestActor, requireWorkspaceAccess } from '../console-api/access.js'
 import type { ConsoleDeps } from '../console-api/deps.js'
@@ -304,8 +304,8 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
           // The seller's free allowance covered this step: nothing was charged.
           const headers = part.response.headers ?? {}
           const covered = coveredByFreeAllowance(headers)
-          // An answer the seller sent whole carries its cost, when it is known. The buyer says when the list's prices can't give it.
-          const stepCost = covered ? 0 : headers[COST_HEADER] ? Number(headers[COST_HEADER]) : headers[EXTENDED_PRICING_HEADER] ? null : estimateCost(step, known?.peers.find((peer) => peer.peerId === peerId))
+          // The model list has base prices only, which can't give the cost of a service with cache-write or long-context prices.
+          const stepCost = covered ? 0 : headers[EXTENDED_PRICING_HEADER] ? null : estimateCost(step, known?.peers.find((peer) => peer.peerId === peerId))
           costUsd = costUsd === null || stepCost === null ? null : costUsd + stepCost
           return metadata()
         },

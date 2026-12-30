@@ -206,7 +206,8 @@ describe('cache-write prices and context tiers over the real path, from the sell
     });
     expect(response.status, await response.text()).toBe(200);
     const shown = ['extended-pricing', 'estimated-cost-usd', 'input-usd-per-million'].map((name) => response.headers.get(`x-antseed-${name}`));
-    expect(shown).toEqual(['1', null, null]);
+    // The base price, marked as not the whole story.
+    expect(shown).toEqual(['1', null, '1']);
     // It is signed later: 60,000 × 3 + 100 × 12.
     await vi.waitFor(() => expect(network.buyerNode!.buyerPaymentManager!.getCumulativeAmount(discoveredSeller.peerId)).toBe(181_200n), { timeout: 5_000, interval: 10 });
   }, 120_000);
