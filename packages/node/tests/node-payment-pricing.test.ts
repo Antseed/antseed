@@ -490,12 +490,13 @@ function makeSellerRequestHandler(
 
 describe('the price a stream shows after an early estimate', () => {
   const sse = (events: unknown[]) => events.map((data) => `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`).join('');
-  const ESTIMATE = { input_tokens: 50_000, output_tokens: 1, estimated: true };
+  // Below what a buyer counts for an answer this fast, so an agent does not cut it.
+  const ESTIMATE = { input_tokens: 30_000, output_tokens: 1, estimated: true };
   const REAL = { input_tokens: 1000, output_tokens: 20 };
   const chat = (delta: unknown, finish: string) => {
     const chunk = (choices: unknown[], usage: unknown = null) => ({ id: 'c', object: 'chat.completion.chunk', choices, usage });
     return sse([
-      chunk([{ index: 0, delta: { role: 'assistant' }, finish_reason: null }], { prompt_tokens: 50_000, completion_tokens: 1, estimated: true }),
+      chunk([{ index: 0, delta: { role: 'assistant' }, finish_reason: null }], { prompt_tokens: 30_000, completion_tokens: 1, estimated: true }),
       chunk([{ index: 0, delta, finish_reason: null }]), chunk([{ index: 0, delta: {}, finish_reason: finish }]),
       chunk([], { prompt_tokens: 1000, completion_tokens: 20 }), '[DONE]',
     ]);
@@ -552,7 +553,7 @@ describe('the price a stream shows after an early estimate', () => {
     expect(recordSpend.mock.calls.map(([channel, amount]) => [channel, amount])).toEqual([['session-1', BigInt(billed)]]);
     expect(shown.at(-1)).toBe(billed / 1e6);
     // While only the estimate was there, the price is the estimate's.
-    expect(shown[0]).toBe((50_000 * 3 + 15) / 1e6);
+    expect(shown[0]).toBe((30_000 * 3 + 15) / 1e6);
   });
 });
 
