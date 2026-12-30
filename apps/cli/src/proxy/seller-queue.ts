@@ -7,6 +7,13 @@ export interface QueuedSeller<T> {
   tries: number
   /** `Date.now()` before which it is not asked again. */
   notBefore: number
+  /** Waits behind every other retry. */
+  lastResort?: true
+}
+
+function goesBefore(a: QueuedSeller<unknown>, b: QueuedSeller<unknown>): boolean {
+  if (a.lastResort !== b.lastResort) return !a.lastResort
+  return a.notBefore < b.notBefore || (a.notBefore === b.notBefore && a.index < b.index)
 }
 
 /**
@@ -37,12 +44,16 @@ export class SellerQueue<T> {
     return this.untried.find((seller) => this.canServe(seller))
   }
 
-  /** The retry that is due first; the better rank goes first among equals. */
+  /** Whether a busy seller waits for its retry and may still be asked. */
+  hasRetry(): boolean {
+    return this.waiting.some((seller) => this.canServe(seller))
+  }
+
+  /** The retry that is due first, a last resort after all others; the better rank goes first among equals. */
   nextRetry(): QueuedSeller<T> | undefined {
     let next: QueuedSeller<T> | undefined
     for (const seller of this.waiting) {
-      if (!this.canServe(seller)) continue
-      if (!next || seller.notBefore < next.notBefore || (seller.notBefore === next.notBefore && seller.index < next.index)) next = seller
+      if (this.canServe(seller) && (!next || goesBefore(seller, next))) next = seller
     }
     return next
   }
@@ -50,6 +61,11 @@ export class SellerQueue<T> {
   /** Asks a busy seller again later, with one more try behind it. */
   retryLater(seller: QueuedSeller<T>, tries: number, notBefore: number): void {
     this.waiting.push({ ...seller, tries, notBefore })
+  }
+
+  /** Asks a busy seller again only after every other retry. */
+  retryLast(seller: QueuedSeller<T>, tries: number): void {
+    this.waiting.push({ ...seller, tries, notBefore: 0, lastResort: true })
   }
 
   /**
@@ -63,7 +79,7 @@ export class SellerQueue<T> {
       onPassedOver(next.selected)
     }
     const retry = this.nextRetry()
-    if (!retry || untriedFirst) return this.untried.shift()
+    if (!retry || (untriedFirst && this.untried.length > 0)) return this.untried.shift()
     this.waiting.splice(this.waiting.indexOf(retry), 1)
     return retry
   }

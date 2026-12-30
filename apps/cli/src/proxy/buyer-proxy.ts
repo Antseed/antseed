@@ -472,8 +472,10 @@ function retryableStatusCodesFor(gatewayAutoRoute: boolean): Set<number> {
  * model accept) or the request's, and only another seller can
  * tell which. A 402 the buyer wrote itself (it cannot pay this seller, e.g.
  * no deposits) also moves on: the routing loop then tries only sellers that
- * need no deposits, and returns that 402 when none is left. A pinned request
- * keeps the pinned seller's answer.
+ * need no deposits, and returns that 402 when none is left. A seller's own 402
+ * moves on only while a busy seller waits for its retry (`retryWaiting`): it may
+ * still take the payment the client sent. A pinned request keeps the pinned
+ * seller's answer.
  */
 function shouldTryNextPeer(
   statusCode: number,
@@ -483,17 +485,19 @@ function shouldTryNextPeer(
     gatewayAutoRoute,
     extraAttempt = false,
     buyerFault = false,
+    retryWaiting = false,
   }: {
     modelNotFound: boolean
     pinned: boolean
     gatewayAutoRoute: boolean
     extraAttempt?: boolean
     buyerFault?: boolean
+    retryWaiting?: boolean
   },
 ): boolean {
   return retryableStatusCodesFor(gatewayAutoRoute).has(statusCode)
     || (modelNotFound && !pinned)
-    || (statusCode === 402 && buyerFault && !pinned)
+    || (statusCode === 402 && (buyerFault || retryWaiting) && !pinned)
     || (extraAttempt && !pinned && statusCode >= 400 && statusCode < 500 && statusCode !== 402)
 }
 
@@ -5798,6 +5802,9 @@ export class BuyerProxy {
       // and busy ones whose retry a payment session already open can pay for.
       let unfunded = false
       let sessionPeers: Set<string> | null = null
+      // Set once a seller asked a client that pays for itself for payment while
+      // a busy one waited: only such retries go before that 402.
+      let retriesOnly = false
       // Sellers that failed this request, whatever the failure: an error
       // status, a dropped request, an empty answer. If a later seller serves
       // the same request, they could have too, and each failure counts
@@ -5845,7 +5852,8 @@ export class BuyerProxy {
       // pause) waits for its retry while the next one is asked.
       const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
       const queue = new SellerQueue(candidates, ({ selected, tries }) =>
-        !unfunded || servesUnfunded(selected) || (tries > 0 && sessionPeers?.has(selected.peerId.toLowerCase()) === true))
+        (!retriesOnly || tries > 0)
+        && (!unfunded || servesUnfunded(selected) || (tries > 0 && sessionPeers?.has(selected.peerId.toLowerCase()) === true)))
       const rateLimitKeyOf = (seller: (typeof candidates)[number]): string =>
         rateLimitedSellerKey(buyerIdentity, seller.peerId, seller.offer.provider, seller.serviceId)
       const isRateLimited = ({ selected }: QueuedSeller<(typeof candidates)[number]>): boolean =>
@@ -5861,8 +5869,10 @@ export class BuyerProxy {
         const health = selections.get(next.selected)
         return !health?.failing && !health?.coolingDown && !isRateLimited(next)
       }
-      const takeNext = () => queue.take(untriedFirst(), ({ peerId }) => {
-        if (trace && peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
+      // A last resort waits for the sellers not asked yet, also a failing one,
+      // but is the comparison itself once that is used.
+      const takeNext = () => queue.take(untriedFirst() || (!comparisonUsed && queue.nextRetry()?.lastResort === true), ({ peerId }) => {
+        if (trace && unfunded && peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
       })
       // The seller that holds this conversation's prompt cache. A short pause
       // there costs less than the whole prompt uncached elsewhere.
@@ -5871,7 +5881,7 @@ export class BuyerProxy {
       /** Whether a 429 of this seller sends the request to a new one at once, instead of being retried in place. */
       const failsOverAtOnce = (seller: QueuedSeller<(typeof candidates)[number]>): boolean => !holdsConversation(seller) && untriedFirst()
       const dispatchedTo = new Set<string>()
-      // A client error or empty answer that came while a busy seller waited for
+      // A client error, empty answer or payment request that came while a busy seller waited for
       // its retry: the client's answer if that seller does not serve either and
       // no other seller is asked after it.
       let heldReply: DispatchFailure | null = null
@@ -5937,6 +5947,9 @@ export class BuyerProxy {
             trace.candidates = candidates.length
             trace.rank = index + 1
           }
+          // A seller the buyer would only ask again on a 429 keeps its own retries: they cover more time.
+          // So does a video seller, as a video is never sent to another one.
+          const handlesRateLimit = !nativeVideo && failsOverAtOnce(queued)
           const result = await this._dispatchToPeer(
             res,
             serializedReq,
@@ -5956,10 +5969,8 @@ export class BuyerProxy {
               failedReply,
               mayBeCharged,
               holdsReply: heldReply !== null,
-              retryWaiting: queue.nextRetry() !== undefined,
-              // A seller the buyer would only ask again on a 429 keeps its own retries: they cover more time.
-              // So does a video seller, as a video is never sent to another one.
-              handlesRateLimit: !nativeVideo && failsOverAtOnce(queued),
+              retryWaiting: queue.hasRetry(),
+              handlesRateLimit,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -6010,7 +6021,7 @@ export class BuyerProxy {
           else if (mayBeCharged) result.mayBeCharged = true
           if (heldReply && result.emptyAnswer) {
             recordFailure(selected, result)
-            if (queue.nextRetry()) {
+            if (queue.hasRetry()) {
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... answered nothing on its retry; asking the next busy seller again.`)
               break
             }
@@ -6026,7 +6037,7 @@ export class BuyerProxy {
             const failure = recordFailure(selected, result)
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
-              if ((result.emptyAnswer || result.statusCode < 500) && queue.nextRetry()) heldReply = result
+              if ((result.emptyAnswer || result.statusCode < 500) && queue.hasRetry()) heldReply = result
               log(`Peer ${selected.peer.peerId.slice(0, 12)}... ${failure.description}; asking one more seller.`)
               break
             }
@@ -6045,18 +6056,26 @@ export class BuyerProxy {
             countFailures(null)
             return result
           }
-          // A seller that asks for longer than the buyer waits goes last for
-          // later requests until then. One that asks for more than 10 seconds
-          // is not asked again for this request.
+          // A seller's own 402 to a client that pays for itself: its answer, unless the busy seller serves.
+          if (result.statusCode === 402 && !gatewayRouted) {
+            log(`Peer ${selected.peer.peerId.slice(0, 12)}... asked for payment; asking the busy seller again first.`)
+            heldReply = result
+            retriesOnly = true
+            break
+          }
           if (result.statusCode !== 429) break
           // The buyer already retried a reserve 429 on this seller for as long as was worth it.
           if (result.reserveInFlight) break
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
-          // Other requests try it last until then, whether or not this one asks it again.
-          if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) this._rememberRateLimited(rateLimitKey, askedMs)
+          // Longer than the buyer waits between two tries: other requests try
+          // it last until then, whether or not this one asks it again.
+          const remembersLimit = askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS
+          // Too long for this request to retry it.
+          const tooLongToRetry = askedMs !== null && askedMs > MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS
+          if (remembersLimit) this._rememberRateLimited(rateLimitKey, askedMs)
           if (peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER
-            && (askedMs === null || askedMs <= MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS)
-            && (failsOverAtOnce(queued) || (!holdsConversation(queued) && queue.nextRetry()))) {
+            && !tooLongToRetry
+            && (failsOverAtOnce(queued) || (!holdsConversation(queued) && queue.hasRetry()))) {
             const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
             log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; trying another model peer now and this one again in ${delayMs}ms at the earliest.`)
             // With tries left, its 429 does not count against its health.
@@ -6064,14 +6083,15 @@ export class BuyerProxy {
             failedSellers.delete(selected.peer.peerId)
             break
           }
-          if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
-            const tooLong = askedMs > MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS
-            log(
-              `Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; `
-              + `${tooLong ? 'not asking it again for this request, and ' : ''}trying it after other sellers until then.`,
-            )
-            if (tooLong) break
+          // It skipped its own upstream retries for this buyer: it gets one try
+          // with them if nobody else serves.
+          const retriesLast = tooLongToRetry && handlesRateLimit
+          if (retriesLast) queue.retryLast(queued, MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER - 1)
+          if (remembersLimit) {
+            const thisRequest = retriesLast ? 'asking it again for this request only if no other seller serves, and ' : tooLongToRetry ? 'not asking it again for this request, and ' : ''
+            log(`Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; ${thisRequest}trying it after other sellers until then.`)
           }
+          if (tooLongToRetry) break
           if (peerAttempt + 1 >= MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) break
           const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
@@ -6606,6 +6626,7 @@ export class BuyerProxy {
         gatewayAutoRoute,
         extraAttempt: anotherSeller && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
+        retryWaiting,
       })) {
         return {
           ...dispatchFailure(response.statusCode, responseHeaders, response.body),
@@ -6624,12 +6645,16 @@ export class BuyerProxy {
       // earlier seller's error ends the request, and nobody is asked after it.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
       const noAnswer = emptyAutoRoutedAnswer || bodiless
-      if (response.statusCode < 300 && (failedReply && (noAnswer || untranslatedClientEmpty) || (holdsReply || retryWaiting) && noAnswer)) {
+      // Nothing for the client, while a busy seller can still answer or another seller's reply is kept.
+      const yieldsToOthers = noAnswer && (holdsReply || retryWaiting)
+      // Nothing the client can use, after a 2xx that said it failed: that error
+      // ends the request, unless a busy seller can still answer it instead of one that sent nothing.
+      const endsWithFailedReply = failedReply !== null && (noAnswer ? !retryWaiting : untranslatedClientEmpty === true)
+      if (response.statusCode < 300 && (yieldsToOthers || endsWithFailedReply)) {
         // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
         const trace = traceFor(res)
         if (trace) trace.firstByteAtMs = null
-        // A failed reply ends the request, unless a busy seller can still answer it instead of one that sent nothing.
-        if (failedReply && !(retryWaiting && noAnswer)) return failedReply
+        if (endsWithFailedReply) return failedReply
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true, uncounted: !emptyAutoRoutedAnswer }
       }
       if (mayBeCharged && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'

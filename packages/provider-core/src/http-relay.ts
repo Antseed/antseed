@@ -10,8 +10,8 @@ import { serviceAliasKey } from './service-alias.js';
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
 /**
- * Sent by a buyer that acts on a 429 itself: the relay then returns an upstream
- * 429 at once. Mirrors `RATE_LIMIT_HANDLED_BY_HEADER` and its value in
+ * Sent by a buyer that acts on a 429 itself: the relay then does not retry an
+ * upstream that answers 429, but still tries its `fallbackUpstreams`. Mirrors `RATE_LIMIT_HANDLED_BY_HEADER` and its value in
  * `@antseed/node` (`@antseed/protocol`), so this package still loads under an
  * older node.
  */
@@ -78,7 +78,7 @@ export interface RelayConfig {
   retryOn5xx?: number;
   /** Base delay in ms for 5xx retries. Default: 1000. */
   retryBaseDelayMs?: number;
-  /** Additional status codes eligible for retry. A 429 is not retried for a buyer that sends `RATE_LIMIT_HANDLED_BY_HEADER`. */
+  /** Additional status codes eligible for retry. A 429 is not retried on the same upstream for a buyer that sends `RATE_LIMIT_HANDLED_BY_HEADER`. */
   retryStatusCodes?: number[];
   /**
    * Rewrite request paths before forwarding upstream.
@@ -660,7 +660,7 @@ export class HttpRelay {
     const maxRetries = this._config.retryOn5xx ?? 0;
     const baseDelay = this._config.retryBaseDelayMs ?? 1000;
     const retryableStatusCodes = new Set(this._config.retryStatusCodes ?? []);
-    if (request.headers[RATE_LIMIT_HANDLED_BY_HEADER] === RATE_LIMIT_HANDLED_BY_BUYER) retryableStatusCodes.delete(429);
+    if (getHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER) retryableStatusCodes.delete(429);
 
     const runFetch = this._limiter
       ? (headers: Record<string, string>) => this._limiter!.schedule(() => doFetch(headers))

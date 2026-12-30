@@ -11,10 +11,12 @@ export const ANTSEED_STREAMING_RESPONSE_HEADER = 'x-antseed-streaming';
 export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
 /**
  * Request header of a buyer that acts on an ordinary 429 itself, by asking
- * another healthy seller at once. With the value `buyer`, the seller returns an
- * upstream 429 at once; without it (a pinned request, the last seller, the seller
- * that holds the conversation, an older buyer), the seller may retry the upstream
- * first. Only the buyer sets it, never its client.
+ * another healthy seller at once. With the value `buyer`, the seller does not
+ * retry an upstream that answers 429; it still tries its backup upstreams, if it
+ * has any, and returns the 429 when none of them serves. Without it (a pinned
+ * request, the last seller, the seller that holds the conversation, an older
+ * buyer), the seller may retry the same upstream first. Only the buyer sets it,
+ * never its client.
  */
 export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
 export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';

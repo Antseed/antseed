@@ -662,6 +662,7 @@ describe('HttpRelay', () => {
   it.each([
     ['is retried for a buyer that says nothing', {}, 429, 200, 2],
     ['goes back at once to a buyer that retries it itself', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }, 429, 429, 1],
+    ['goes back at once whatever the case of the header', { 'X-Antseed-Rate-Limit-Handled-By': RATE_LIMIT_HANDLED_BY_BUYER }, 429, 429, 1],
     ['of another kind (503) is retried for that buyer too', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }, 503, 200, 2],
   ])('an upstream refusal listed for retries %s', async (_name, headers, firstStatus, expectedStatus, fetches) => {
     fetchMock
@@ -678,7 +679,7 @@ describe('HttpRelay', () => {
     expect(responses.map(({ statusCode }) => statusCode)).toEqual([expectedStatus]);
     expect(fetchMock).toHaveBeenCalledTimes(fetches);
     const sent = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
-    expect(sent[RATE_LIMIT_HANDLED_BY_HEADER]).toBeUndefined();
+    expect(Object.keys(sent).filter((name) => name.toLowerCase() === RATE_LIMIT_HANDLED_BY_HEADER)).toEqual([]);
   });
 
   it('never sends an Antseed-named auth header on the retry after a 401 refresh', async () => {

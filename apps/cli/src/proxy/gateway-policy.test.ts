@@ -1304,13 +1304,7 @@ test('gateway-policy automatic routing without deposits still retries a free sel
   let freeTurns = 0
   ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     h.dispatched.push({ peerId: peer.peerId, headers: request.headers })
-    if (peer.peerId === paid.peerId) {
-      return {
-        requestId: request.requestId, statusCode: 402,
-        headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': 'buyer' },
-        body: Buffer.from('{"error":"payment_required","code":"insufficient_deposits"}'),
-      }
-    }
+    if (peer.peerId === paid.peerId) return unfunded402(request)
     // The free seller is busy for a moment, then answers.
     freeTurns += 1
     if (freeTurns === 1) {

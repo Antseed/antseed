@@ -22,6 +22,16 @@ test('the retry due first is taken first, and the better rank among equals', () 
   assert.deepEqual([0, 1, 2].map(() => queue.take(false, () => {})?.selected), ['b', 'c', 'a'])
 })
 
+test('a last resort is taken after every other retry, and after untried sellers when they go first', () => {
+  const queue = new SellerQueue(['a', 'b', 'c'], () => true)
+  assert.equal(queue.hasRetry(), false)
+  queue.retryLast(queue.take(true, () => {})!, 2)
+  assert.equal(queue.hasRetry(), true)
+  queue.retryLater(queue.take(true, () => {})!, 1, 5_000)
+  assert.deepEqual([true, true, true].map((untriedFirst) => queue.take(untriedFirst, () => {})?.selected), ['c', 'b', 'a'])
+  assert.equal(queue.take(true, () => {}), undefined)
+})
+
 test('a seller that can no longer serve is passed over, waiting or not, and reported once', () => {
   let unfunded = false
   const queue = new SellerQueue(['paid-1', 'paid-2', 'free'], ({ selected }) => !unfunded || selected === 'free')
@@ -33,6 +43,7 @@ test('a seller that can no longer serve is passed over, waiting or not, and repo
   assert.equal(queue.hasUntried(({ selected }) => selected === 'paid-2'), false)
   assert.equal(queue.hasUntried(() => true), true)
   assert.equal(queue.nextRetry(), undefined)
+  assert.equal(queue.hasRetry(), false)
   assert.equal(queue.nextUntried()?.selected, 'free')
   const passedOver: string[] = []
   assert.equal(queue.take(false, (seller) => passedOver.push(seller))?.selected, 'free')
