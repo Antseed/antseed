@@ -447,7 +447,7 @@ for (const [what, price] of [['input', { inputUsdPerMillion: 1.5, outputUsdPerMi
 
 test('a calibration goes on with another seller when one refuses to serve, or raises its price over the maximum', async (context) => {
   const pricing = { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 }
-  for (const [what, statusCode] of [['refuses payment', 402], ['forbids it', 403], ['does not know the model', 400], ['is not found', 404], ['raises its price', undefined]] as const) {
+  for (const [what, statusCode] of [['has no valid key', 401], ['refuses payment', 402], ['forbids it', 403], ['does not know the model', 400], ['is not found', 404], ['raises its price', undefined]] as const) {
     const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => {
       if (!statusCode) buyer.reprice({ inputUsdPerMillion: 5, outputUsdPerMillion: 5 })
       return 'answer'
@@ -603,6 +603,68 @@ test('a seller that fails while a new search runs is not chosen by it, and no fa
   assert.equal(old.peerId, TEE_PEER)
   dropTeeSeller(search, old)
   assert.equal((await findTeeSeller(search, fetch)).peerId, backup)
+})
+
+test('a search that ends after a newer one leaves the newer one\'s seller droppable', async (context) => {
+  const backup = 'f'.repeat(40)
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
+    { peerId: backup, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+  ] })
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  let release = (): void => {}
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const slow = findTeeSeller(search, fetchBut(async (path) => { if (path === '/_antseed/peers') await held; return null }))
+  const newer = await findTeeSeller(search, fetch, undefined, true)
+  release()
+  assert.deepEqual([(await slow).peerId, newer.peerId], [TEE_PEER, TEE_PEER])
+  dropTeeSeller(search, newer)
+  assert.equal((await findTeeSeller(search, fetch)).peerId, backup)
+})
+
+test('a search ends although sellers keep failing while it runs', { timeout: 10_000 }, async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  let reads = 0
+  const failing = fetchBut((path) => {
+    if (path.startsWith('/_antseed/verification')) { reads += 1; dropTeeSeller(search, { ...search, peerId: TEE_PEER }) }
+    return null
+  })
+  assert.equal((await findTeeSeller(search, failing)).peerId, TEE_PEER)
+  assert.ok(reads > 0 && reads < 10)
+})
+
+test('a seller that failed is preferred again after a while', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [other('1', 0.5, attestedVerdict('glm-5.3', nonce('b')))] })
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  const cheap = await findTeeSeller(search, fetch)
+  assert.equal(cheap.peerId, '1'.repeat(40))
+  dropTeeSeller(search, cheap)
+  assert.equal((await findTeeSeller(search, fetch, undefined, true)).peerId, TEE_PEER)
+  const now = performance.now.bind(performance)
+  context.mock.method(performance, 'now', () => now() + 31 * 60_000)
+  assert.equal((await findTeeSeller(search, fetch, undefined, true)).peerId, '1'.repeat(40))
+})
+
+test('a request the buyer proxy itself refuses drops no seller and is not repeated', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
+    { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+  ] })
+  const pins: string[] = []
+  await assert.rejects(calibrateOn(buyer, fetchBut((path, init) => {
+    if (!path.endsWith('/chat/completions')) return null
+    pins.push(new Headers(init?.headers).get('x-antseed-pin-peer')!)
+    return new Response('{"error":{"code":"invalid_tee_reference"}}', { status: 400 })
+  })), /invalid_tee_reference/)
+  assert.deepEqual([...new Set(pins)], [TEE_PEER])
+  assert.equal((JSON.parse(await readFile(join(buyer.dataDir, 'run.json'), 'utf8')) as { requestsUsed: number }).requestsUsed, pins.length)
+})
+
+test('an answer on a round whose file was removed meanwhile keeps the round again', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  await countTokens(oracleOn(buyer))
+  await rm(teeAttestationPath(buyer.dataDir, nonce('a')))
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('a'))
+  assert.equal((JSON.parse(await readFile(teeAttestationPath(buyer.dataDir, nonce('a')), 'utf8')) as TeeEvidence).attestation!.nonce, nonce('a'))
 })
 
 for (const status of [503, 504]) {

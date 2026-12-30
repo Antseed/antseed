@@ -2920,8 +2920,8 @@ async function postChatCompletion(
           : detail,
         tee !== null && response.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER)?.toLowerCase() === 'buyer',
       )
-      if (!tee || nonce || failure.buyerFault || failure.status === 429) throw failure
-      // Without a round's nonce the buyer proxy refused before it sent the question: the seller does not qualify now.
+      if (!tee || nonce || !isSellerFailure(failure) || failure.status === 429) throw failure
+      // Without a round's nonce the buyer proxy refused the seller before it sent the question: it does not qualify now.
       recheckReference(tee)
       throw new TeeReferenceError(failure.message, isRetryableReferenceError(failure))
     }

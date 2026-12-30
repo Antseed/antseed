@@ -58,6 +58,8 @@ const NODE_EVIDENCE = 'seller-node-tee-genuine'
 const CONTROL_TIMEOUT_MS = 40_000
 /** The most the check before the first question may take, whoever still waits for it. */
 const PREFLIGHT_TIMEOUT_MS = 90_000
+/** How long a seller that failed is asked only after the others. */
+const FAILED_LAST_MS = 30 * 60_000
 const EVIDENCE_TRIES = 4
 const EVIDENCE_RETRY_MS = 250
 /** The buyer starts at most one check a second. */
@@ -302,7 +304,8 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, nonce: stri
   if (!isAttestationNonce(nonce)) {
     throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: the buyer proxy did not name the attestation of its answer; update the buyer and its TEE verifier`)
   }
-  if (gate.accepted.has(nonce)) return nonce
+  // A round whose file was pruned meanwhile is read and kept again: each answer's evidence is there when it is recorded.
+  if (gate.accepted.has(nonce) && await stat(teeAttestationPath(route.dataDir, nonce)).catch(() => null)) return nonce
   const evidence = await readEvidence(route, fetchFn, signal, nonce)
   if (evidence?.attestation?.nonce !== nonce) {
     gate.ready = null
@@ -379,16 +382,16 @@ interface Choice {
   search: Promise<TeeReferenceRoute> | null
   /** The seller in use, once found. */
   seller: TeeReferenceRoute | null
-  /** The route last given out for each seller: a failure of an earlier one says nothing about it. */
-  given: Map<string, TeeReferenceRoute>
-  /** Sellers that failed as this reference, the latest last: they are tried again only after the others. Replaced, never changed. */
-  failed: readonly string[]
+  /** When each seller last failed as this reference (`performance.now()`): for a while it is tried only after the others. */
+  failed: Map<string, number>
 }
+/** Routes that failed: each search gives a new one, so a late failure of an earlier choice says nothing about a later one. */
+const dropped = new WeakSet<TeeReferenceRoute>()
 const choices = new Map<string, Choice>()
 
 function choiceOf({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice }: TeeReferenceSearch): Choice {
   const key = JSON.stringify([baseUrl, service, upstreamModel, upstream ?? null, dataDir, maxPrice])
-  const choice = choices.get(key) ?? { search: null, seller: null, given: new Map(), failed: [] }
+  const choice = choices.get(key) ?? { search: null, seller: null, failed: new Map() }
   choices.set(key, choice)
   return choice
 }
@@ -416,44 +419,42 @@ export async function findTeeSeller(search: TeeReferenceSearch, fetchFn: typeof 
 export function dropTeeSeller(search: TeeReferenceSearch, seller: TeeReferenceRoute): void {
   const choice = choiceOf(search)
   // Several questions may fail on one seller: only the first drops it, and none drops its successor or its own later choice.
-  if (choice.given.get(seller.peerId) !== seller) return
-  choice.given.delete(seller.peerId)
-  if (choice.seller === seller) {
-    choice.search = null
-    choice.seller = null
-  }
-  // Also while a new search runs: it takes the failure into account.
-  choice.failed = [...choice.failed.filter((failed) => failed !== seller.peerId), seller.peerId]
+  if (dropped.has(seller)) return
+  dropped.add(seller)
+  choice.failed.set(seller.peerId, performance.now())
+  if (choice.seller !== seller) return
+  choice.search = null
+  choice.seller = null
 }
 
 async function searchTeeSeller(search: TeeReferenceSearch, choice: Choice, fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
-  for (;;) {
-    const { failed } = choice
-    const seller = await qualifyingSeller(search, failed, fetchFn)
-    // A seller that failed meanwhile goes after the others.
-    if (choice.failed !== failed) continue
-    choice.given.set(seller.peerId, seller)
-    return seller
-  }
-}
-
-async function qualifyingSeller(search: TeeReferenceSearch, failed: readonly string[], fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
   const { maxPrice, ...wanted } = search
+  const started = performance.now()
+  const failedAt = (peerId: string): number => {
+    const at = choice.failed.get(peerId) ?? -Infinity
+    return started - at < FAILED_LAST_MS ? at : -Infinity
+  }
   const sellers = await teeSellers(search, fetchFn)
-  sellers.sort((left, right) => failed.indexOf(left.peerId) - failed.indexOf(right.peerId) || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
   const refused: string[] = []
   let retryable = sellers.length === 0
-  for (const { peerId } of sellers) {
+  let failedMeanwhile: TeeReferenceRoute | null = null
+  while (sellers.length > 0) {
+    // Ordered at each step: a seller may fail while this search runs.
+    sellers.sort((left, right) => Number(failedAt(left.peerId) > failedAt(right.peerId)) - Number(failedAt(left.peerId) < failedAt(right.peerId))
+      || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
+    const { peerId } = sellers.shift()!
     const route = { ...wanted, peerId }
     try {
       await currentAttestedUpstream(route, fetchFn)
-      return route
+      if (failedAt(peerId) < started) return route
+      failedMeanwhile ??= route
     } catch (error) {
       if (!(error instanceof TeeReferenceError)) throw error
       refused.push(error.message)
       retryable ||= error.retryable
     }
   }
+  if (failedMeanwhile) return failedMeanwhile
   throw new TeeReferenceError(`no TEE seller can be the reference for ${search.upstreamModel}: ${refused.join('; ')
     || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens`}`, retryable)
 }
