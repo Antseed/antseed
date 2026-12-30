@@ -41,11 +41,19 @@ export function separateEvents(event: string): string[] {
   return events.map((each, index) => (index < events.length - 1 ? each + eol : each));
 }
 
-/** The payloads of a stream, read as the metering reads them: the data lines of an event are one payload, or one each if they only parse alone. */
-const payloadsOf = (text: string): Item[] => text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).flatMap((event) => {
+/** The payloads of an event, read as the metering reads them: its data lines are one payload, or one each if they only parse alone. */
+export function payloadsIn(event: string): Item[] {
   const payload = payloadOf(event);
   return payload ? [payload] : fields(event, 'data').map((line) => payloadOf(event, line)).filter(isItem);
-});
+}
+
+const payloadsOf = (text: string): Item[] => text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).flatMap(payloadsIn);
+
+/** What `payloadsIn` leaves out of an event: data that is not JSON, or a text that is no event at all. */
+export const unreadableIn = (event: string): string => (payloadOf(event) ? '' : event.replace(/^data:([^\r\n]*)/gm, (line, data: string) => (parseObject(data) ? '' : line)));
+
+/** Whether a body is an event stream, not JSON or plain text. */
+export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && fields(decoder.decode(body), 'data').length > 0;
 
 /**
  * Parse OpenAI SSE format into a non-streaming response object.
@@ -299,7 +307,8 @@ export function parseSSEResponse(
   return format === 'openai' ? parseOpenAISSE(text) : parseAnthropicSSE(text);
 }
 
-const eventText = (type: string | null, data: Item): string => `${type ? `event: ${type}\n` : ''}data: ${JSON.stringify(type ? { type, ...data } : data)}\n\n`;
+/** An event with its type and payload, as the streams of every format write it. A chat event has no type. */
+export const eventText = (type: string | null, data: Item): string => `${type ? `event: ${type}\n` : ''}data: ${JSON.stringify(type ? { type, ...data } : data)}\n\n`;
 
 /** The event that ends a stream of the format with a failure. It does not say what the upstream answered. */
 export function failureEvent(format: RequestFormat): string {
@@ -326,10 +335,11 @@ function chatAnswerEvents({ id, created, model, service_tier, system_fingerprint
   ].join('');
 }
 
-function responsesAnswerEvents({ id, created_at, model, status = 'completed', incomplete_details, service_tier, output: items, usage }: Item): string {
+function responsesAnswerEvents({ id, created_at, model, status = 'completed', incomplete_details, service_tier, output: items, usage }: Item, opens: boolean): string {
   let events = '';
   let sequence_number = 0;
   const add = (type: string, data: Item): void => { events += eventText(type, { sequence_number: sequence_number++, ...data }); };
+  if (opens) add('response.created', { response: { id, object: 'response', created_at, model, status: 'in_progress', output: [] } });
   const output = listOf(items);
   output.forEach((item, output_index) => {
     const at = { item_id: item.id, output_index };
@@ -353,9 +363,10 @@ function responsesAnswerEvents({ id, created_at, model, status = 'completed', in
   return events;
 }
 
-function messagesAnswerEvents({ content, stop_reason, stop_sequence, usage }: Item): string {
+function messagesAnswerEvents({ id, model, content, stop_reason, stop_sequence, usage }: Item, opens: boolean): string {
   let events = '';
   const add = (type: string, data: Item): void => { events += eventText(type, data); };
+  if (opens) add('message_start', { message: { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, ...(isItem(usage) ? usage : {}), output_tokens: 0 } } });
   listOf(content).forEach((block, index) => {
     const empty: Item = block.type === 'tool_use' ? { input: {} } : block.type === 'text' ? { text: '' } : block.type === 'thinking' ? { thinking: '', signature: '' } : {};
     add('content_block_start', { index, content_block: { ...block, ...empty } });
@@ -371,10 +382,11 @@ function messagesAnswerEvents({ content, stop_reason, stop_sequence, usage }: It
 }
 
 /**
- * A JSON answer as the events of a stream that has already begun: `message_start` and `response.created` are left out.
- * Of the answer itself only named fields are taken, because it can repeat the request.
+ * A JSON answer as the events of a stream whose headers were sent. `opens` adds the event a Messages or Responses stream
+ * starts with, for a buyer that did not get one yet. Of the answer itself only named fields are taken, because it can
+ * repeat the request.
  */
-export function answerEvents(answer: Item, format: RequestFormat): string {
+export function answerEvents(answer: Item, format: RequestFormat, opens: boolean): string {
   if (format === 'openai') return chatAnswerEvents(answer);
-  return format === 'openai-responses' ? responsesAnswerEvents(answer) : messagesAnswerEvents(answer);
+  return format === 'openai-responses' ? responsesAnswerEvents(answer, opens) : messagesAnswerEvents(answer, opens);
 }

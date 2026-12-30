@@ -324,6 +324,11 @@ describe('ant-agent usage and framing regressions', () => {
   const jsonRound = jsonOf({ role: 'assistant', content: null, tool_calls: [chatTool] }, 'tool_calls');
   const jsonAnswer = jsonOf({ role: 'assistant', content: 'It is 42.' }, 'stop');
   const SSE = 'text/event-stream';
+  const jsonRoundOf = {
+    chat: jsonRound,
+    messages: JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'antseed_load_knowledge', input: { name: 'facts' } }], stop_reason: 'tool_use', usage: { input_tokens: 1000, output_tokens: 20 } }),
+    responses: JSON.stringify({ status: 'completed', output: [{ type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' }], usage: { input_tokens: 1000, output_tokens: 20 } }),
+  };
 
   it.each([
     ['JSON, then JSON', [{ body: jsonRound }, { body: jsonAnswer }], 'application/json'],
@@ -349,14 +354,99 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
-  it('a stream the provider returns without sending it stays whole', async () => {
-    for (const [path, round, answer] of [[PATHS.chat, chatRound, chatAnswer], [PATHS.messages, messagesRound, messagesAnswer]] as const) {
-      const bodies = [round, answer];
-      const inner: Provider = { ...scripted([]), handleRequestStream: async (req) => ({ requestId: req.requestId, statusCode: 200, headers: {}, body: encoder.encode(bodies.shift()!) }) };
-      const { returned, text } = await run(inner, path);
-      expect(text).toBe('');
-      expect(decoder.decode(returned.body)).toBe(answer);
+  /** A provider that returns the events of its calls, and sends none of them but those of the first `sent` calls. */
+  function returning(bodies: readonly string[], sent = 0): Provider {
+    let call = 0;
+    const respond = (req: SerializedHttpRequest): SerializedHttpResponse => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': SSE }, body: encoder.encode(bodies[call++]!) });
+    return {
+      ...scripted([]),
+      handleRequest: async (req) => respond(req),
+      handleRequestStream: async (req, callbacks) => {
+        const response = respond(req);
+        if (call > sent) return response;
+        callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
+        callbacks.onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
+        return response;
+      },
+    };
+  }
+
+  it.each([['chat', chatRound, chatAnswer], ['messages', messagesRound, messagesAnswer], ['responses', responsesRound, responsesAnswer]] as const)('a stream the provider returns without sending it costs every call (%s)', async (format, round, answer) => {
+    const path = PATHS[format];
+    for (const eol of ['\n', '\r\n']) {
+      const bodies = [round, answer].map((body) => body.replaceAll('\n', eol));
+      for (const maxIterations of [5, 1]) {
+        const { req, returned, text } = await run(returning(bodies), path, maxIterations);
+        const buffered = await new AntAgentProvider(returning([jsonRoundOf[format], bodies[1]!]), agent, { maxIterations }).handleRequest(req);
+        expect(text).toBe('');
+        for (const { body } of [returned, buffered]) {
+          expect(cost(req.body, body)).toBe(6600);
+          // Only the last usage report is another one.
+          const [was, is] = [bodies[1]!, decoder.decode(body)].map((each) => each.split(eol + eol));
+          expect(is).toHaveLength(was!.length);
+          expect(is!.filter((event, index) => event !== was![index])).toEqual([expect.stringMatching(/2000/)]);
+        }
+      }
+      // One call: as it came.
+      expect(decoder.decode((await run(returning([bodies[1]!]), path)).returned.body)).toBe(bodies[1]);
     }
+  });
+
+  it('a returned stream reports no more than a buyer counts, also for one call', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1);
+    const large = (body: string) => body.replace(/"(prompt|input)_tokens":1000/, '"$1_tokens":750000');
+    for (const [format, round, answer] of [['chat', chatRound, chatAnswer], ['messages', messagesRound, messagesAnswer], ['responses', responsesRound, responsesAnswer]] as const) {
+      for (const bodies of [[large(answer)], [large(round), large(answer)]]) {
+        const { req, returned } = await run(returning(bodies), PATHS[format]);
+        expect(usageForBilling(req.body, { statusCode: 200, body: returned.body }).usage.inputTokens).toBe(req.body.length + 32_768);
+      }
+    }
+  });
+
+  it.each([['chat', chatRound, chatAnswer], ['messages', messagesRound, messagesAnswer], ['responses', responsesRound, responsesAnswer]] as const)('after a round that was sent, events the provider only returns reach the buyer and cost every call (%s)', async (format, round, answer) => {
+    for (const [bodies, price] of [[[round, answer], 6600], [[round, round, answer], 9900]] as const) {
+      for (const maxIterations of [5, bodies.length - 1]) {
+        const { req, returned, received, text, ends } = await run(returning(bodies, 1), PATHS[format], maxIterations);
+        expect(text).toContain('It is 42.');
+        expect(text).not.toMatch(/antseed_|SECRET/);
+        expect(text.match(/^event: (message_start|response\.created)$/gm) ?? []).toHaveLength(format === 'chat' ? 0 : 1);
+        expect(cost(req.body, received)).toBe(price);
+        expect(decoder.decode(returned.body)).toBe(text);
+        expect(ends).toBe(1);
+      }
+    }
+  });
+
+  // The loop runs a tool call from a data line of its own, so the same reading has to hide it.
+  it.each([
+    ['chat', chatRound, chatAnswer], ['messages', messagesRound, messagesAnswer], ['responses', responsesRound, responsesAnswer],
+  ] as const)('an agent tool call next to a data line that is not JSON stays hidden (%s)', async (format, round, answer) => {
+    for (const noise of [(line: string) => `data: garbage\n${line}`, (line: string) => `${line}\ndata: garbage`]) {
+      const noisy = round.replace(/^data: \{.*antseed_.*$/m, noise).replaceAll('"name":"antseed_', '"name" : "antseed_');
+      expect(noisy).toContain('garbage');
+      const { req, received, text, returned, ends } = await run(scripted([{ body: noisy }, { body: answer }]), PATHS[format]);
+      expect(text).not.toContain('antseed_');
+      expect(text).toContain('It is 42.');
+      expect(cost(req.body, received)).toBe(6600);
+      expect(decoder.decode(returned.body)).toBe(text);
+      expect(ends).toBe(1);
+    }
+  });
+
+  it('a second opening and the agent\'s prompt next to a data line that is not JSON do not reach the buyer', async () => {
+    const noisy = responsesAnswer.replace('event: response.created\n', 'data: garbage\n');
+    const { text } = await run(scripted([{ body: responsesRound }, { body: noisy }]), PATHS.responses);
+    expect(text.match(/"type":"response\.created"/g)).toHaveLength(1);
+    const { text: single } = await run(scripted([{ body: noisy }]), PATHS.responses);
+    expect(single).toContain('garbage');
+    expect(single).not.toContain('SECRET');
+  });
+
+  it('a chat tool round sent as JSON without a content type stays hidden, and the answer arrives', async () => {
+    const { text, ends } = await run(streamingJson([{ body: jsonRound, type: '' }, { body: jsonAnswer, type: '' }]), PATHS.chat);
+    expect(text).toContain('It is 42.');
+    expect(text).not.toContain('antseed_');
+    expect(ends).toBe(1);
   });
 
   it('a chat end next to its `[DONE]` arrives as an event of its own', async () => {
@@ -534,7 +624,7 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
-  it('a stream that starts but sends nothing is returned whole', async () => {
+  it('a stream that starts but sends nothing is returned whole, and sent', async () => {
     const inner: Provider = {
       ...scripted([]),
       handleRequestStream: async (req, callbacks) => {
@@ -543,7 +633,10 @@ describe('ant-agent usage and framing regressions', () => {
         return { ...start, body: encoder.encode(chatAnswer) };
       },
     };
-    expect(decoder.decode((await run(inner, PATHS.chat)).returned.body)).toBe(chatAnswer);
+    const { returned, text, ends } = await run(inner, PATHS.chat);
+    expect(decoder.decode(returned.body)).toBe(chatAnswer);
+    expect(text).toBe(chatAnswer);
+    expect(ends).toBe(1);
   });
 
   it.each([
@@ -606,14 +699,15 @@ describe('ant-agent usage and framing regressions', () => {
   });
 
   /** What call N sends before its stream breaks. The JSON answers go to the calls without a stream. */
-  function breaking(streams: { body: string; breaks?: boolean }[], answers: { body: string; statusCode?: number }[]): Provider {
+  function breaking(streams: { body: string; breaks?: boolean; hasHeaders?: boolean }[], answers: { body: string; statusCode?: number }[]): Provider {
     const inner = scripted([]);
     const start = (requestId: string, type: string) => ({ requestId, statusCode: 200, headers: { 'content-type': type }, body: new Uint8Array(0) });
     return {
       ...inner,
-      handleRequest: async (req) => { const { body, statusCode = 200 } = answers.shift()!; return { ...start(req.requestId, 'application/json'), statusCode, body: encoder.encode(body) }; },
+      handleRequest: async (req) => { const { body, statusCode = 200 } = answers.shift()!; return { ...start(req.requestId, body.startsWith('{') ? 'application/json' : SSE), statusCode, body: encoder.encode(body) }; },
       handleRequestStream: async (req, callbacks) => {
-        const { body, breaks } = streams.shift()!;
+        const { body, breaks, hasHeaders } = streams.shift()!;
+        if (hasHeaders) callbacks.onResponseStart(start(req.requestId, SSE));
         const isJson = body.startsWith('{');
         if (body && !isJson) {
           callbacks.onResponseStart(start(req.requestId, SSE));
@@ -675,6 +769,29 @@ describe('ant-agent usage and framing regressions', () => {
       expect(text).not.toMatch(/^\{/m);
       expect(ends).toBe(1);
       expect(decoder.decode(returned.body)).toBe(text);
+    });
+
+    it.each([0, 1])('with only its headers sent, after %s returned rounds: the retry arrives as one whole stream', async (rounds) => {
+      const events = opening + round.replace(/antseed_load_knowledge/g, 'get_weather');
+      for (const again of [answer, events]) {
+        const streams = [...(rounds ? [{ body: jsonRoundOf[format] }] : []), { body: '', breaks: true, hasHeaders: true }];
+        const { text, ends, returned } = await run(breaking(streams, [{ body: again }]), path);
+        expect(text).toContain(again === answer ? 'WHOLE' : 'get_weather');
+        expect(cost(makeReq(path).body, encoder.encode(text))).toBe(3300 * (rounds + 1));
+        // The opening comes first, once.
+        const names = [...text.matchAll(/^event: (.*)$/gm)].map((line) => line[1]);
+        const start = { chat: undefined, responses: 'response.created', messages: 'message_start' }[format];
+        expect(names[0]).toBe(start);
+        if (start) expect(names.filter((name) => name === start)).toHaveLength(1);
+        expect(ends).toBe(1);
+        expect(decoder.decode(returned.body)).toBe(text);
+      }
+    });
+
+    it('and the retry only returns events with a call of the agent\'s tool: the stream still ends, without them', async () => {
+      const { text, ends } = await run(breaking([{ body: '', breaks: true, hasHeaders: true }], [{ body: opening + round }]), path);
+      expect(text).not.toContain('antseed_');
+      expect(ends).toBe(1);
     });
 
     it.each([0, 1])('with a part of its answer sent, after %s streamed rounds: a failure follows, and nothing is asked again', async (rounds) => {

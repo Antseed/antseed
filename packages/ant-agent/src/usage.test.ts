@@ -932,15 +932,11 @@ describe('agent loop usage of an irregular loop', () => {
   const messagesCall = anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
   const messagesAnswer = anthropicSse(true, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 });
 
-  it.each<[name: string, format: Format, bodies: string[], price: number | null]>([
-['one of two chat choices is cut off', 'chat', [chatCall, sse([[null, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: chatUsage }], [null, { choices: [{ index: 1, delta: { content: 'cut' }, finish_reason: null }], usage: null }]])], 3300],
+  it.each<[name: string, format: Format, bodies: string[], price: number]>([
+    ['one of two chat choices is cut off', 'chat', [chatCall, sse([[null, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: chatUsage }], [null, { choices: [{ index: 1, delta: { content: 'cut' }, finish_reason: null }], usage: null }]])], 3300],
     ['an event after the last readable usage report is not valid JSON', 'chat', [chatCall, chatAnswer.replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`).replace('"choices":[],"usage":{', '"choices":[],"usage":\ndata: garbage{')], 3300],
-    ['the answer reports no usage (chat)', 'chat', [chatCall, chatSse(true, null)], null],
-    ['the answer reports empty usage (responses)', 'responses', [responsesCall, responsesSse(true, {})], 0],
     ['the answer ends in a flat event, without a response object', 'responses', [responsesCall, responsesSse(true, usage).replace(/(event: response\.completed\ndata: \{"type":"response\.completed"),"response":\{(.*)\}\}/, '$1,$2}')], 3300],
     ['a tool round only estimates', 'chat', [chatSse(false, estimate), chatAnswer], 3300],
-    ['the answer only estimates, after a visible estimate', 'chat', [chatSse(false, chatUsage, estimate), estimatedAnswer], 30_000 * 3 + 20 * 15],
-    ['the answer only estimates, after a visible real report', 'chat', [chatSse(false, chatUsage, chatUsage), estimatedAnswer], 3300],
     ['the answer is cut inside its usage event', 'chat', [chatCall, chatEnd.replace(/\n$/, '')], 3300],
     ['a tool round is cut inside its usage event', 'chat', [chatCall.replace(/\n\ndata: \[DONE\]\n\n$/, '\n'), chatAnswer], 3300],
     ['the finish reason is a number', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":1')], 3300],
@@ -952,8 +948,49 @@ describe('agent loop usage of an irregular loop', () => {
     for (const maxIterations of [5, bodies.length - 1]) {
       const { received, text } = await stream(scriptedProvider(bodies), format, maxIterations);
       expect(text).toBe(untotalled(bodies));
-      if (price !== null) expect(cost(received, format)).toBe(price);
+      expect(cost(received, format)).toBe(price);
     }
+  });
+
+  // What buyer and seller bill a chat answer without usage: an estimate from the buyer's request and the answer's text.
+  const estimated = cost(encoder.encode(chatSse(true, null)), 'chat');
+
+  it.each<[name: string, format: Format, bodies: string[], price: number]>([
+    ['none (chat)', 'chat', [chatCall, chatSse(true, null)], 3300 + estimated],
+    ['none (chat, no [DONE])', 'chat', [chatCall, chatSse(true, null).replace('data: [DONE]\n\n', '')], 3300 + estimated],
+    ['zeros (chat)', 'chat', [chatCall, chatSse(true, { prompt_tokens: 0, completion_tokens: 0 })], 3300 + estimated],
+    ['none (responses)', 'responses', [responsesCall, responsesSse(true, {}).replace(',"usage":{}', '')], 3300],
+    ['empty usage (responses)', 'responses', [responsesCall, responsesSse(true, {})], 3300],
+    ['empty usage (anthropic)', 'anthropic', [messagesCall, anthropicSse(true, {}, {})], 3300],
+    ['none (anthropic)', 'anthropic', [messagesCall, anthropicSse(true, {}, {}).replaceAll(/,"usage":\{\}/g, '')], 3300],
+    ['none, as the third call', 'anthropic', [messagesCall, messagesCall, anthropicSse(true, {}, {})], 6600],
+    ['an estimate, after a visible estimate', 'chat', [chatSse(false, chatUsage, estimate), estimatedAnswer], 6600],
+    ['an estimate, after a visible real report', 'chat', [chatSse(false, chatUsage, chatUsage), estimatedAnswer], 6600],
+  ])('a complete answer whose own usage is %s costs the calls before it too', async (_name, format, bodies, price) => {
+    expect(estimated).toBeGreaterThan(0);
+    for (const maxIterations of [5, bodies.length - 1]) {
+      const { received, returned, ends } = await stream(scriptedProvider(bodies), format, maxIterations);
+      expectPaid(received, format, price);
+      expect(decoder.decode(returned)).toBe(decoder.decode(received));
+      expect(ends).toBe(1);
+    }
+  });
+
+  it.each<[format: Format, round: unknown, answer: Usage, price: number]>([
+    ['chat', { choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] }, finish_reason: 'tool_calls' }], usage: chatUsage },
+      { choices: [{ index: 0, message: { role: 'assistant', content: ANSWER }, finish_reason: 'stop' }] }, 3300 + estimated],
+    ['responses', { status: 'completed', output: [toolItem], usage }, { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] }] }, 3300],
+    ['anthropic', JSON.parse(anthropicJson(false, usage)), { ...JSON.parse(anthropicJson(true, {})), usage: undefined }, 3300],
+  ])('a JSON answer (%s) without usage costs the call before it too', async (format, round, answer, price) => {
+    const streamed = { chat: chatCall, responses: responsesCall, anthropic: messagesCall }[format];
+    const bodies = [JSON.stringify(round), JSON.stringify(answer)];
+    const buffered = await new AntAgentProvider(scriptedProvider(bodies), agent).handleRequest(makeReq(format));
+    for (const body of [buffered.body, (await stream(scriptedProvider(bodies), format)).returned, (await stream(scriptedProvider([streamed, bodies[1]!]), format)).received]) expectPaid(body, format, price);
+    // A body that is no answer costs nothing.
+    const none = [JSON.stringify(round), '{"detail":"not an answer"}'];
+    expect(decoder.decode((await new AntAgentProvider(scriptedProvider(none), agent).handleRequest(makeReq(format))).body)).toBe(none[1]);
+    const late = await stream(scriptedProvider([streamed, none[1]!]), format);
+    expect(late.text.trimEnd().split('\n\n').at(-1)).toContain('"error":');
   });
 
   it.each<[format: Format, bodies: string[]]>([

@@ -374,6 +374,78 @@ describe('agent loop billing and framing regressions', () => {
     expect(h.responseAuths).toEqual(Array(3).fill({ verified: true, verificationError: null }));
   }, 20_000);
 
+  // $3 input and $15 output: 3,300 for each call that reports its usage.
+  it.each((Object.keys(OPENING) as (keyof typeof OPENING)[]).flatMap((protocol) => (['sent', 'returned'] as const).flatMap((kind) => [[protocol, kind, true], [protocol, kind, false]] as const)))('an agent answer (%s) whose stream is %s, with usage of its own: %s, is charged with the round before it', async (protocol, kind, isMetered) => {
+    const { path, call } = OPENING[protocol];
+    const textOf = (isLast: boolean) => {
+      const text = call(isLast).replaceAll(String(LARGE), '1000');
+      return isLast && !isMetered ? text.replace(/,"usage":\{[^}]*\}/g, '') : text;
+    };
+    let calls = 0;
+    const pricing = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+    const h = setupStack({
+      pricing,
+      protocol,
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        calls += 1;
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', ...(kind === 'sent' ? { 'x-antseed-streaming': '1' } : {}) }, body: encoder.encode(textOf(calls % 2 === 0)) };
+        if (kind === 'returned') return res;
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: res.body, done: true });
+        return res;
+      },
+    });
+    const question = [{ role: 'user', content: 'hi' }];
+    const body = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }) }));
+    const { usage } = usageForBilling(body, { statusCode: 200, body: encoder.encode(textOf(true)) });
+    const price = 3300n + computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens);
+    // Without a usage report only a chat answer has a price of its own, by estimate.
+    expect(price > 3300n).toBe(isMetered || protocol === 'openai-chat-completions');
+    for (let i = 1; i <= 2; i++) {
+      const res = await h.buyerHandler.sendRequest(
+        h.peer,
+        { requestId: `req-${i}`, method: 'POST', path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' }, body },
+        { onResponseStart() {}, onResponseChunk() {} },
+      );
+      expect(res.statusCode).toBe(200);
+      expect(decoder.decode(res.body)).toContain('It is 42.');
+      await h.settle();
+      expect(h.seller.getCumulativeSpend(h.channelId()), `request ${i}`).toBe(price * BigInt(i));
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId), `request ${i}`).toBe(price * BigInt(i));
+    }
+    expect(h.responseAuths).toEqual(Array(2).fill({ verified: true, verificationError: null }));
+  }, 20_000);
+
+  it('a Messages request whose stream breaks after its headers gets one whole stream from the retry, at the price of one call', async () => {
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      protocol: 'anthropic-messages',
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        if (!cb) return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', model: 'test-model', content: [{ type: 'text', text: 'It is 42.' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } })) };
+        cb.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) });
+        throw new Error('upstream closed the connection');
+      },
+    });
+    const res = await h.buyerHandler.sendRequest(
+      h.peer,
+      {
+        requestId: 'req-opener',
+        method: 'POST',
+        path: '/v1/messages',
+        headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' },
+        body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] })),
+      },
+      { onResponseStart() {}, onResponseChunk() {} },
+    );
+    await h.settle();
+    expect([...decoder.decode(res.body).matchAll(/^event: (.*)$/gm)].map((line) => line[1])).toEqual(['message_start', 'content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
+    expect(h.responseAuths).toEqual([{ verified: true, verificationError: null }]);
+    expect(h.seller.getCumulativeSpend(h.channelId())).toBe(3300n);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(3300n);
+  });
+
   it('preserves text for translated clients when a late chat JSON answer uses array content', async () => {
     const answer = 'The answer is 42.';
     const round1 = sse([

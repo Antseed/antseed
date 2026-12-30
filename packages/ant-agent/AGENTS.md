@@ -30,9 +30,10 @@
 
 - Discovery fields were dropped twice (`serviceCapabilities`, `serviceUnitBillingModels`), so agent sellers announced no capabilities or unit billing. Forward every new `Provider` field.
 - After `maxIterations` the streaming loop makes one more call with the `antseed_*` tools still in the body and forwards every chunk unfiltered.
-- If `handleRequestStream` throws before the buyer has a part of the answer, the loop retries through `inner.handleRequest` and ends like any other answer: as events if the stream began, else as JSON. After a part of the answer it sends a failure event and does not retry. The call after `maxIterations` has no retry: it throws.
+- If `handleRequestStream` throws before the buyer has a part of the answer, the loop retries through `inner.handleRequest` and ends like any other answer: as events if the stream began, with the opening event if the buyer has the headers only, else as the retry returned it. After a part of the answer it sends a failure event and does not retry. The call after `maxIterations` has no retry: it throws.
 - No answer of an agent reports more input or output than a buyer counts for one request (`boundedUsage` in `packages/buyer-core/src/estimated-usage.ts`, called in `src/usage.ts`), not even in an early event such as `message_start`: buyer and seller bill by the largest report of a stream. Raising that bound raises what agents claim, and buyers already released would refuse it: raise it only for buyers that say they accept more.
-- Stream suppression is substring matching on chunk text; a tool name split across chunks leaks.
+- Streams are read event by event. What the loop runs a tool from and what it hides from the buyer has to come from the same reading (`payloadsIn` in `src/sse-parser.ts`): a second way to read an event shows the buyer calls that the loop runs.
+- An answer that completes without a usage report still ends the sum of the calls before it. It adds what `usageForBilling` counts for it alone, which for a chat answer is an estimate. A tool round without a report adds nothing.
 - In OpenAI format the system `content` is assumed to be a string; a content-parts array becomes `[object Object]`.
 - Manifest tools run seller-supplied code in the seller process via `import()`.
 
