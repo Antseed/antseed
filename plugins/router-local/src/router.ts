@@ -111,14 +111,6 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      // A request that names its provider is billed there: the cache-write price and context tiers of that one count too.
-      const named = this._namedProvider(req, peer);
-      const namedPrice = named && requestedService ? peer.providerPricing?.[named]?.services?.[requestedService] : undefined;
-      if (named && namedPrice && (namedPrice.contextTiers ?? namedPrice.cacheWriteUsdPerMillion) !== undefined
-        && this._maxPriceRejection(namedPrice, this._resolveBuyerMaxPrice(named, requestedService)) !== null) {
-        continue;
-      }
-
       candidates.push({ peer, provider, offer });
     }
 

@@ -103,17 +103,6 @@ describe('LocalRouter', () => {
     expect(router.allowsPeerForPolicy(named('B'), peer)).toBe(false);
   });
 
-  it('caps the cache-write price and context tiers of the provider a request names, which bills it', () => {
-    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } });
-    const price = (usd: number, extra: object = {}) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'model-x': { inputUsdPerMillion: usd, outputUsdPerMillion: usd, ...extra } } });
-    const chosen = (provider: string, dear: object): boolean => {
-      const peer = makePeer({ providers: ['flat', 'dear'], providerPricing: { flat: price(2), dear: price(1, dear) } });
-      return router.selectPeer({ ...makeRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': provider }, body: new TextEncoder().encode(JSON.stringify({ model: 'model-x' })) }, [peer]) === peer;
-    };
-    const tiers = { contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
-    expect([chosen('flat', tiers), chosen('Dear', tiers), chosen('dear', { cacheWriteUsdPerMillion: 11 }), chosen('dear', { cacheWriteUsdPerMillion: 10 })]).toEqual([true, false, false, true]);
-  });
-
   it('caps the prices of every context tier, and cache writes at a multiple of the input cap', () => {
     expect(CACHE_WRITE_CAP_INPUT_MULTIPLE).toBe(NODE_CACHE_WRITE_CAP_INPUT_MULTIPLE);
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 1 } } });
