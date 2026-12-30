@@ -3,17 +3,20 @@ import { parseJsonObject, extractUsage, type TokenUsage } from '@antseed/api-ada
 export type { TokenUsage };
 export type ResponseUsage = TokenUsage;
 
+/** Reads one usage object: `extractUsage`, or an older release's reading of it. */
+export type UsageReader = (parsed: Record<string, unknown>) => TokenUsage;
+
 /**
  * Parse actual token usage from an LLM provider response body.
  * Handles both JSON and SSE (streaming) responses. Returns zeros
  * if usage data is not found.
  */
-export function parseResponseUsage(body: Uint8Array): ResponseUsage {
+export function parseResponseUsage(body: Uint8Array, read: UsageReader = extractUsage): ResponseUsage {
   const parsed = parseJsonObject(body);
   if (parsed) {
-    return extractUsage(parsed);
+    return read(parsed);
   }
-  return streamUsage(readStreamEvents(new TextDecoder().decode(body)));
+  return streamUsage(readStreamEvents(new TextDecoder().decode(body)), read);
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -33,8 +36,8 @@ function isEstimatedUsage(value: Record<string, unknown>): boolean {
  * `message_delta` that repeats less. Output is the largest count any event reports. A report marked
  * `estimated` counts only when the stream reports nothing else.
  */
-export function streamUsage(events: Iterable<StreamEvent>): ResponseUsage {
-  const tally = new UsageTally();
+export function streamUsage(events: Iterable<StreamEvent>, read: UsageReader = extractUsage): ResponseUsage {
+  const tally = new UsageTally(read);
   for (const event of events) {
     for (const value of event.values) tally.add(value);
   }
@@ -54,10 +57,12 @@ export class UsageTally {
   private finalReported = false;
   private reportedAny = false;
 
+  constructor(private readonly read: UsageReader = extractUsage) {}
+
   /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
   add(value: unknown): void {
     if (!isObject(value)) return;
-    const usage = extractUsage(value);
+    const usage = this.read(value);
     if (usage.inputTokens <= 0 && usage.outputTokens <= 0) return;
     const estimated = isEstimatedUsage(value);
     const total = estimated ? this.estimated : this.final;
