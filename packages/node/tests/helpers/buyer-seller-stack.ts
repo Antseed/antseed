@@ -112,7 +112,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     dataDir: join(directory, 'buyer'),
   }, buyerStore);
   buyer.setSigner(buyerIdentity.wallet);
-  const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore);
+  const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore, () => sellerPayment);
 
   const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,

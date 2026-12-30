@@ -228,6 +228,31 @@ describe('BuyerPaymentNegotiator', () => {
 
       expect(bpm.topUpReserve).toHaveBeenCalledOnce();
     });
+
+    it('tops up after a response, but not when the same signing is for a close', async () => {
+      const channelId = '0x' + 'cc'.repeat(32);
+      (bpm.signPerRequestAuth as ReturnType<typeof vi.fn>).mockResolvedValue({
+        payload: { channelId, cumulativeAmount: '90000', metadataHash: '0x' + 'aa'.repeat(32), metadata: '0x00', spendingAuthSig: '0x' + 'bb'.repeat(65) },
+        topUpNeeded: true,
+      });
+      (bpm as Record<string, unknown>).buildCloseChannelRequest = vi.fn().mockResolvedValue({ version: 1, channelId });
+      await simulateSuccessfulNegotiation(negotiator, bpm, peer, conn);
+      (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue({ sessionId: channelId });
+      const answered = (requestId: string) => negotiator.estimateCostFromResponse(peer, {
+        requestId, statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 50 } })),
+      });
+
+      answered('req-1');
+      await negotiator.sendPostResponseAuth(peer, conn);
+      expect(bpm.topUpReserve).toHaveBeenCalledOnce();
+
+      answered('req-2');
+      await expect(negotiator.requestChannelClose(peer.peerId, conn, { timeoutMs: 50 })).rejects.toThrow(/did not answer/);
+      expect(bpm.signPerRequestAuth).toHaveBeenCalledTimes(2);
+      expect(bpm.topUpReserve).toHaveBeenCalledOnce();
+    });
   });
 
   describe('recoverPendingReserveBeforeRequest', () => {
