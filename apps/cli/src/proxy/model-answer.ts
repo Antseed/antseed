@@ -4,7 +4,7 @@ import { MAX_INSPECTED_ANSWER_BYTES } from './response-quality.js'
 type Json = Record<string, unknown>
 
 /** What a tool call or an item counts besides its text, so many empty ones reach the limit too. */
-const ITEM_CHARS = 128
+const ITEM_BYTES = 128
 
 export function asObject(value: unknown): Json | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
@@ -30,15 +30,15 @@ function inputJson(input: unknown): string {
   return canonicalJson(value)
 }
 
-/** How much may still be read, in characters: as much as the quality check reads of a body. Answers that share one share the limit. */
+/** How much may still be read, in UTF-8 bytes: as much as the quality check reads of a body. Answers that share one share the limit. */
 export class ReadLimit {
   /** Something was left out, so what was read is not the whole answer. */
   exceeded = false
   private left = MAX_INSPECTED_ANSWER_BYTES
 
-  /** Counts `chars` more; false once they no longer fit. */
-  take(chars: number): boolean {
-    this.left -= chars
+  /** Counts `bytes` more; false once they no longer fit. */
+  take(bytes: number): boolean {
+    this.left -= bytes
     if (this.left < 0) this.exceeded = true
     return !this.exceeded
   }
@@ -55,13 +55,13 @@ export class Answer {
 
   addText(text: unknown): void {
     const added = asText(text)
-    if (this.reads(added.length)) this.text += added
+    if (this.reads(Buffer.byteLength(added))) this.text += added
   }
 
   /** Adds to the tool call under `key`; a streamed one comes in parts. */
   addCall(key: unknown, { id, name, input }: { id?: unknown; name?: unknown; input?: unknown }): void {
     const call = this.calls.get(key)
-    if (!this.reads((call ? 0 : ITEM_CHARS) + asText(id).length + asText(name).length + inputChars(input))) return
+    if (!this.reads((call ? 0 : ITEM_BYTES) + Buffer.byteLength(asText(id)) + Buffer.byteLength(asText(name)) + inputBytes(input))) return
     this.calls.set(key, {
       id: call?.id ?? id,
       name: call?.name ?? name,
@@ -94,7 +94,7 @@ export class Answer {
     } else if (callId !== undefined) {
       this.addCall(item, { id: callId, name, input: item['arguments'] ?? item['input'] ?? item['action'] })
     } else if (type !== 'reasoning' && typeof id === 'string') {
-      if (this.reads(ITEM_CHARS + id.length)) this.otherIds.push(id)
+      if (this.reads(ITEM_BYTES + Buffer.byteLength(id))) this.otherIds.push(id)
     }
   }
 
@@ -113,9 +113,9 @@ export class Answer {
     }
   }
 
-  /** Whether `chars` more still fit. When they don't, what was read is of no use and is let go. */
-  private reads(chars: number): boolean {
-    if (this.limit.take(chars)) return true
+  /** Whether `bytes` more still fit. When they don't, what was read is of no use and is let go. */
+  private reads(bytes: number): boolean {
+    if (this.limit.take(bytes)) return true
     this.text = ''
     this.calls.clear()
     this.otherIds.length = 0
@@ -123,11 +123,11 @@ export class Answer {
   }
 }
 
-function inputChars(input: unknown): number {
-  if (typeof input === 'string') return input.length
+function inputBytes(input: unknown): number {
+  if (typeof input === 'string') return Buffer.byteLength(input)
   if (!input) return 0
   try {
-    return JSON.stringify(input).length
+    return Buffer.byteLength(JSON.stringify(input))
   } catch {
     // Nested too deep to serialize.
     return Infinity

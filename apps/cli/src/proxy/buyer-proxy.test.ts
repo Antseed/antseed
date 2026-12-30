@@ -9803,6 +9803,30 @@ test('a router is not asked to rank a request that no seller can continue from i
   assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
 })
 
+test('a stored response no allowed model can continue is refused alike, whichever of the router\'s lists leaves none', async () => {
+  for (const [name, options] of Object.entries({
+    'the allowed models': { allowedModels: [{ provider: 'openai', serviceId: 'model-a' }] },
+    'the models the router lists': { listed: ['model-a'] },
+  }) as Array<[string, { allowedModels?: Array<{ provider: string; serviceId: string }>; listed?: string[] }]>) {
+    for (const [field, value] of [['previous_response_id', 'resp_1'], ['conversation', { id: 'conv_1' }]] as const) {
+      for (const headers of [SDK_HEADERS, { ...SDK_HEADERS, session_id: 'chat-1' }]) {
+        const { proxy, peers, calls, client } = makeRankedRoutingFixture([200])
+        // Only model-b is served through the Responses API.
+        for (const peer of peers) peer.providerServiceApiProtocols!['openai']!.services['model-b'] = ['openai-responses']
+        if (options.listed) client.listModels = async () => options.listed!.map(id => ({ id }))
+        setRouter(proxy, { ...(proxy as any)._defaultRouter, ...(options.allowedModels ? { allowedModels: options.allowedModels } : {}) })
+        const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers, body: { model: 'antseed', input: 'Go on.', [field]: value } }))
+        const { error } = JSON.parse(response.body)
+        assert.deepEqual([response.statusCode, error.code, error.param], [400, 'unsupported_parameter', field], name)
+        assert.deepEqual([calls.routing, calls.requests.length], [0, 0])
+        // A request that carries its whole conversation keeps the router's own answer.
+        const whole = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers, body: { model: 'antseed', input: 'Go on.' } }))
+        assert.equal(whole.statusCode, 200, whole.body)
+      }
+    }
+  }
+})
+
 test('a chained Responses request goes back to the seller that stored the response it names', async () => {
   for (const stream of [false, true]) {
     const { cheap, pricier } = makeModelSellers('openai-responses')

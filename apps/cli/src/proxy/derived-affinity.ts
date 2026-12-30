@@ -22,6 +22,9 @@ const MAX_STORED_RESPONSES = 10_000
 /** How much of a buffered stream is decoded at a time. */
 const STREAM_SLICE_BYTES = 64 * 1024
 
+/** A Responses event about a part of the answer (`response.output_item.done`). The others carry the response itself, which says whether it is stored. */
+const PART_EVENT = /^response\.\w+\.\w/
+
 /** A request from a client that named no session. */
 export type AnonymousTurn = {
   session: DerivedSession | null
@@ -137,6 +140,8 @@ export class ReplyReader {
   private id: string | null = null
   /** The seller said it did not store the response. */
   private notStored = false
+  /** It may have said so in an event too long to read. The last event says it again. */
+  private storageUnread = false
   private sawOutputItem = false
   private readonly limit = new ReadLimit()
   /** By choice index, up to as many as are remembered; only a chat reply can have several. */
@@ -144,7 +149,7 @@ export class ReplyReader {
 
   /** The response its seller may have stored. */
   get responseId(): string | null {
-    return this.translated || this.notStored ? null : this.id
+    return this.translated || this.notStored || this.storageUnread ? null : this.id
   }
 
   /** One for each different answer. None when the reply was too long to read whole. */
@@ -168,10 +173,11 @@ export class ReplyReader {
     } else this.choice(0)?.add({ role: 'assistant', content: reply['content'] })
   }
 
-  /** One event of a streamed reply; null for one too long to read. */
-  readonly readEvent = (event: Json | null): void => {
+  /** One event of a streamed reply; null for one too long to read, with its type when known. */
+  readonly readEvent = (event: Json | null, unreadType: string | null = null): void => {
     if (!event) {
       this.limit.exceeded = true
+      if (!PART_EVENT.test(unreadType ?? '')) this.storageUnread = true
       return
     }
     const type = asText(event['type'])
@@ -182,6 +188,7 @@ export class ReplyReader {
       }
       // The last event repeats the items, for a seller that sent no event for each.
       const ended = type === 'response.completed' || type === 'response.incomplete'
+      if (ended) this.storageUnread = false
       this.readResponse(asObject(event['response']), ended && !this.sawOutputItem)
     } else if (type === 'content_block_start') {
       const block = asObject(event['content_block'])

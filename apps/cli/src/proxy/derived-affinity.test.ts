@@ -21,7 +21,7 @@ function replyOf(body: Body | unknown[]): ReplyReader {
 
 function streamOf(...events: Body[]): ReplyReader {
   const reply = new ReplyReader()
-  reply.readBody('text/event-stream', Buffer.from(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('')))
+  reply.readBody('text/event-stream', Buffer.from(events.map(event => `${event['type'] ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')))
   return reply
 }
 
@@ -262,4 +262,47 @@ test('an answer of more than 4 MiB is not read for affinity, however it comes; t
     { type: 'response.output_item.done', item: { ...long, content: [{ type: 'output_text', text: 'Short.' }] } }, { type: 'response.output_item.done', item: long }), routeTo('seller'))
   assert.equal(affinity.routeFor(turnOf({ input: [user('Hi'), assistant('Short.'), user('Go')] })), null)
   assert.equal(affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: 'resp_1' }))?.peerId, 'seller')
+})
+
+test('a stored response is not remembered when the event that says whether it was is too long to read', () => {
+  const long = 'x'.repeat(5 * 1024 * 1024)
+  const response = (type: string, more: Body = {}) => ({ type, response: { id: 'resp_1', output: [], ...more } })
+  const item = { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: long }] } }
+  const whole = { output: [item.item] }
+  const cases: Array<[string, Body[], boolean]> = [
+    ['a long completion', [response('response.created'), response('response.completed', { ...whole, store: false })], false],
+    ['a long incomplete end', [response('response.created'), response('response.incomplete', { ...whole, store: false })], false],
+    ['a long item, no end', [response('response.created'), item], true],
+    ['a long item, then a readable end', [response('response.created'), item, response('response.completed')], true],
+    ['a long item, then a readable veto', [response('response.created'), item, response('response.completed', { store: false })], false],
+    ['a long start, then a readable end', [response('response.created', { instructions: long }), response('response.completed')], true],
+  ]
+  for (const [name, events, stored] of cases) {
+    for (const named of [true, false]) {
+      // With no event name nothing tells a long item from a long end; a readable end after it does.
+      if (!named && name === 'a long item, no end') continue
+      const reply = new ReplyReader()
+      reply.readBody('text/event-stream', Buffer.from(events.map(event => `${named ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')))
+      const affinity = new DerivedAffinity()
+      affinity.record(turnOf({ input: 'Hi' }), reply, routeTo('seller'))
+      assert.equal(affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: 'resp_1' })) !== null, stored, `${name}, ${named ? 'named' : 'unnamed'}`)
+    }
+  }
+})
+
+test('the 4 MiB read for affinity are bytes, whatever the script', () => {
+  const hi = { messages: [user('Hi')] }
+  // 3 bytes a character, so 6 MiB in 2 Mi characters.
+  for (const [parts, read] of [[32, false], [16, true]] as const) {
+    const part = '界'.repeat(65_536)
+    const long = part.repeat(parts)
+    const text = streamOf(...Array.from({ length: parts }, () => ({ choices: [{ index: 0, delta: { content: part } }] })))
+    const call = streamOf({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'write', input: {} } },
+      ...['{"text":"', ...Array.from({ length: parts }, () => part), '"}'].map(partial => ({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: partial } })))
+    assert.equal(text.answerDigests().length, read ? 1 : 0, `${parts} parts of text`)
+    assert.equal(call.answerDigests().length, read ? 1 : 0, `${parts} parts of tool input`)
+    assert.equal(continues({ messages: [user('Hi'), assistant(long), user('Go')] }, hi, text), read)
+  }
+  const item = { type: 'function_call', call_id: 'call_1', name: 'write', arguments: { text: '界'.repeat(2 * 1024 * 1024) } }
+  assert.equal(streamOf({ type: 'response.output_item.done', item }).answerDigests().length, 0, 'input that is no string')
 })

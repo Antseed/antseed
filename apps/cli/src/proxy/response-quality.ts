@@ -444,8 +444,8 @@ export class SseStreamTracker {
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  /** `onEvent` gets each complete event it could parse, with its type, and null for one too long to read. */
-  constructor(contentType: string | undefined, private readonly onEvent?: (event: Json | null) => void) {
+  /** `onEvent` gets each complete event it could parse, with its type, and for one too long to read null and the type its `event:` line gives it, if any. */
+  constructor(contentType: string | undefined, private readonly onEvent?: (event: Json | null, unreadType?: string | null) => void) {
     this.sse = isSseContentType(contentType)
   }
 
@@ -726,7 +726,7 @@ export class SseStreamTracker {
    * never falsely blames its seller.
    */
   private dispatchOverflow(eventName: string): void {
-    this.onEvent?.(null)
+    this.onEvent?.(null, typeFromEventName(eventName))
     if (isStreamErrorType(eventName)) {
       this.hasError = true
       this.sawEvent = true
