@@ -1027,7 +1027,10 @@ async function teeSellerOf({ search, peerId }: NonNullable<ReturnType<typeof tee
 async function afterSellerFailure(attested: NonNullable<ReturnType<typeof teeRouteOf>>, seller: TeeReferenceRoute, error: unknown): Promise<unknown> {
   if (attested.peerId || !isSellerFailure(error)) return error
   await dropTeeSeller(attested.search, seller.peerId)
-  return error instanceof TeeReferenceError ? new TeeReferenceError(error.message, true) : error
+  // This seller's refusal is final only for it.
+  return error instanceof TeeReferenceError || (error instanceof ReferenceEndpointError && !isRetryableReferenceError(error))
+    ? new TeeReferenceError(error.message, true)
+    : error
 }
 
 /** A bank's reference is asked only where the bank was enrolled: its answers are the reference's own only there. */
@@ -2859,7 +2862,11 @@ async function postChatCompletion(
           ...(peerId ? { 'x-antseed-pin-peer': peerId } : {}),
           ...(tee ? {
             [ANTSEED_REQUIRE_TEE_HEADER]: '1',
-            [ANTSEED_TEE_REFERENCE_HEADER]: JSON.stringify({ upstreamModel: tee.upstreamModel, upstream: tee.upstream } satisfies TeeReferenceRequirement),
+            [ANTSEED_TEE_REFERENCE_HEADER]: JSON.stringify({
+              upstreamModel: tee.upstreamModel, upstream: tee.upstream,
+              // A named seller's price is what it was agreed to charge, not a limit.
+              ...(attested && !attested.peerId ? { maxPrice: attested.search.maxPrice } : {}),
+            } satisfies TeeReferenceRequirement),
           } : {}),
         },
         body: requestBody,

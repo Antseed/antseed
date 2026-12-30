@@ -16,7 +16,7 @@ export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
 export const ANTSEED_TEE_ATTESTATION_HEADER = 'x-antseed-tee-attestation';
 /**
  * Request header of a local audit, with a pinned seller and `x-antseed-require-tee`: what the seller must be attested
- * to serve, as JSON. The buyer proxy sends the request only on a connection whose attestation proves it, and never
+ * to serve, and the most it may charge, as JSON. The buyer proxy sends the request only on a connection whose attestation proves it, and never
  * passes the header on.
  */
 export const ANTSEED_TEE_REFERENCE_HEADER = 'x-antseed-tee-reference';

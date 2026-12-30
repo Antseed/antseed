@@ -77,9 +77,11 @@ export interface TeeReferenceRequirement {
   upstreamModel: string
   /** The one upstream that may answer: the one a question bank was enrolled on. Any trusted one without it. */
   upstream?: AttestedUpstream
+  /** The most the seller may charge when the question is sent: it can raise its price after it was chosen. */
+  maxPrice?: VerifierModelPricingConfig
 }
 
-export interface TeeReferenceRoute extends TeeReferenceRequirement {
+export interface TeeReferenceRoute extends Omit<TeeReferenceRequirement, 'maxPrice'> {
   /** The buyer proxy's API, `http://127.0.0.1:<port>/v1`. */
   baseUrl: string
   peerId: string
@@ -107,12 +109,18 @@ export function isAttestedUpstream(value: unknown): value is AttestedUpstream {
   return typeof protocol === 'string' && typeof endpoint === 'string' && typeof model === 'string'
 }
 
+function isPrice(value: unknown): value is VerifierModelPricingConfig {
+  const { inputUsdPerMillion, outputUsdPerMillion } = (value ?? {}) as Partial<Record<string, unknown>>
+  return [inputUsdPerMillion, outputUsdPerMillion].every((price) => typeof price === 'number' && Number.isFinite(price) && price >= 0)
+}
+
 /** The requirement a request names in `ANTSEED_TEE_REFERENCE_HEADER`; null when it is malformed. */
 export function parseTeeReferenceRequirement(header: string): TeeReferenceRequirement | null {
   try {
-    const { upstreamModel, upstream } = JSON.parse(header) as Partial<Record<string, unknown>>
+    const { upstreamModel, upstream, maxPrice } = JSON.parse(header) as Partial<Record<string, unknown>>
     if (typeof upstreamModel !== 'string' || !upstreamModel || (upstream !== undefined && !isAttestedUpstream(upstream))) return null
-    return { upstreamModel, ...(upstream ? { upstream } : {}) }
+    if (maxPrice !== undefined && !isPrice(maxPrice)) return null
+    return { upstreamModel, ...(upstream ? { upstream } : {}), ...(maxPrice ? { maxPrice } : {}) }
   } catch {
     return null
   }
@@ -388,10 +396,12 @@ async function searchTeeSeller(search: TeeReferenceSearch, failed: readonly stri
     || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens`}`, retryable)
 }
 
+type ListedPrice = Partial<VerifierModelPricingConfig & { cachedInputUsdPerMillion: number }>
+
 interface ListedPeer {
   peerId: string
   capabilities?: string[]
-  providerPricing?: Record<string, { defaults?: Partial<VerifierModelPricingConfig>; services?: Record<string, Partial<VerifierModelPricingConfig>> }>
+  providerPricing?: Record<string, { defaults?: ListedPrice; services?: Record<string, ListedPrice> }>
   providerServiceApiProtocols?: Record<string, { services?: Record<string, unknown> }>
 }
 
@@ -413,8 +423,8 @@ async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fe
       return [...names].filter((name) => isRequestedServiceMatch(name, service)).map((name) => ({ ...defaults, ...services[name] }))
     })
     // Every offer must fit: the buyer proxy picks among them.
-    const fits = prices.length > 0 && prices.every(({ inputUsdPerMillion: input, outputUsdPerMillion: output }) =>
-      input !== undefined && output !== undefined && input <= maxPrice.inputUsdPerMillion && output <= maxPrice.outputUsdPerMillion)
+    const fits = prices.length > 0 && prices.every(({ inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: cached = 0 }) =>
+      input !== undefined && output !== undefined && Math.max(input, cached) <= maxPrice.inputUsdPerMillion && output <= maxPrice.outputUsdPerMillion)
     return fits ? [{ peerId, price: Math.max(...prices.map((price) => price.inputUsdPerMillion! + price.outputUsdPerMillion!)) }] : []
   })
 }

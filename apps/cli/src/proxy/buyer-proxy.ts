@@ -5194,7 +5194,11 @@ export class BuyerProxy {
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
     const context: BuyerDispatchContext = {
-      request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, teeReference, signal: clientAbortController.signal,
+      request: serializedReq, requiredParameters, gatewayRouted: fromGateway, teeReference, signal: clientAbortController.signal,
+      requestPolicy: requestPolicy && teeReference?.maxPrice ? narrowPolicy(requestPolicy, {
+        maxInputUsdPerMillion: teeReference.maxPrice.inputUsdPerMillion,
+        maxOutputUsdPerMillion: teeReference.maxPrice.outputUsdPerMillion,
+      }) : requestPolicy,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
       preferredConversationPeerId,

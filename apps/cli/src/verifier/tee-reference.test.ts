@@ -428,6 +428,38 @@ test('when the seller in use fails, another one on the same upstream answers the
   assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), ['1'.repeat(40), TEE_PEER])
 })
 
+for (const [what, price] of [['input', { inputUsdPerMillion: 1.5, outputUsdPerMillion: 2 }], ['output', { inputUsdPerMillion: 1, outputUsdPerMillion: 50 }]] as const) {
+  test(`a seller that raises its ${what} price over the maximum after it was chosen is asked nothing more, and another one takes over`, async (context) => {
+    const next = 'f'.repeat(40)
+    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
+      { peerId: next, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+    ] })
+    assert.equal((await countTokens(anyOracle(buyer)))[0]!.attestation, nonce('a'))
+    buyer.reprice(price)
+    assert.equal((await countTokens(anyOracle(buyer)))[0]!.attestation, nonce('b'))
+    assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER, next])
+  })
+}
+
+test('a calibration goes on with another seller when one refuses to serve, or raises its price over the maximum', async (context) => {
+  const pricing = { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 }
+  for (const [what, statusCode] of [['refuses payment', 402], ['forbids it', 403], ['does not know the model', 404], ['raises its price', undefined]] as const) {
+    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => {
+      if (!statusCode) buyer.reprice({ inputUsdPerMillion: 5, outputUsdPerMillion: 5 })
+      return 'answer'
+    }, { others: [
+      statusCode
+        ? { peerId: '1'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing, statusCode }
+        : { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+    ] })
+    await calibrateReferenceSets({
+      model: 'model-a', references: [bank], passes: 1, config: anySeller, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+      checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+    })
+    assert.equal(new Set(buyer.asked.map(({ peerId }) => peerId)).size, 2, what)
+  }
+})
+
 test('the check before an audit goes on to another seller when the one in use has moved to another upstream', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
     { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },

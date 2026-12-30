@@ -69,6 +69,8 @@ export interface TeeBuyer {
   reattest(verdict: VerifyResult): Promise<void>
   /** The verdict from the next attestation on. */
   next(verdict: VerifyResult): void
+  /** The seller charges this from now on. */
+  reprice(pricing: OtherSeller['pricing']): void
   /** The seller restarts with this verdict: the buyer has a new connection to it, not attested yet. */
   restart(verdict: VerifyResult): void
 }
@@ -141,6 +143,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
   return {
     port, dataDir, asked,
     next: (verdict) => { current = verdict },
+    reprice: (pricing) => { peer.providerPricing = { openai: { defaults: pricing } } },
     restart: (verdict) => {
       current = verdict
       connection = String(restarts += 1).padStart(64, 'd')

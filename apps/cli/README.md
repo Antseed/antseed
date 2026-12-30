@@ -698,7 +698,8 @@ any one qualifies whose attestation proves that it sends the model to a trusted 
 ```
 
 The cheapest seller that qualifies answers until it fails; the next question then goes to
-another one on the same upstream. The sellers the buyer has discovered are checked, so its
+another one on the same upstream. A seller that raises its price above `pricing` is asked
+no further question. The sellers the buyer has discovered are checked, so its
 own routing settings and price limits apply too. Set `peerId` next to `requireTee` to
 use only that seller; `pricing` is then what it charges.
 
