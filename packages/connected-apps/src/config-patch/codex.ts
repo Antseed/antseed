@@ -26,6 +26,7 @@ import {
   expandTilde,
   forgetSelection,
   pickModel,
+  readConfigText,
   readSelection,
   rememberSelection,
   writeTextFile,
@@ -115,7 +116,7 @@ function removeTomlTopLevelKey(lines: readonly string[], key: string): string[] 
 
 export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPatchDef, baseURL: string, t: ResolvedTarget): void {
   backupConfigFile(filePath);
-  const raw = existsSync(filePath) ? readFileSync(filePath, 'utf8') : '';
+  const raw = existsSync(filePath) ? readConfigText(filePath) : '';
   let lines = raw.length > 0 ? raw.split('\n') : [];
   // Only a model selected under our provider counts as the user's pick;
   // a model chosen for another provider is replaced along with the provider.
@@ -255,7 +256,7 @@ function withoutManagedCodexCatalog(filePath: string, lines: string[]): string[]
 
 export function removeCodexProviderFromFile(filePath: string, patch: CodexConfigPatchDef): boolean {
   if (!existsSync(filePath)) return false;
-  const raw = readFileSync(filePath, 'utf8');
+  const raw = readConfigText(filePath);
   const removal = removeCodexProviderTable(raw.split('\n'), patch.providerKey);
   let lines = removal.lines;
   let changed = removal.changed;

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { createRequire } from 'node:module';
-import { CLI_EVENT_STREAM_LIMIT, cliCommandEnv, cliEventData, createCliRunner, parseCliJson, runCli } from '../lib/cli-run.mjs';
+import { CLI_EVENT_STREAM_LIMIT, SECRET_STDOUT, cliCommandEnv, cliEventData, createCliRunner, parseCliJson, runCli } from '../lib/cli-run.mjs';
 import {
   alignChainClock, assertContractLayout, chainContracts, copyContract, expectedRegistryPointers, FULL_NONCES, FULL_ONLY_CHAIN_KEYS,
   LAYOUT_END_NONCE, LOCAL_CLOCK_LEAD_SECONDS, LOCAL_DEPLOYER, localChainConfig, localGenesisTimestamp, localLayout, MAINNET_ANTS_TOKEN,
@@ -215,6 +215,14 @@ else setInterval(() => {}, 1000);
     assert.equal(data.stdoutLength, 5000);
     assert.deepEqual(data.args, ['buyer', '1']);
     assert.equal(data.json, false);
+  });
+
+  it('leaves the stdout of a command that prints a secret out of its event', () => {
+    const result = { code: 0, signal: null, stdout: '{"apiKey":"antseed_secret"}', stderr: 'warn', json: { apiKey: 'antseed_secret' }, durationMs: 5, timedOut: false };
+    const data = cliEventData('buyer', ['gateway', 'key', 'create'], result, { secret: true });
+    assert.equal(data.stdout, SECRET_STDOUT);
+    assert.equal(data.stderr, 'warn');
+    assert.ok(!JSON.stringify(data).includes('antseed_secret'));
   });
 
   it('each side runs its own tree: its CLI, its HOME and its bootstrap list', async () => {

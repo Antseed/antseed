@@ -73,7 +73,7 @@ describe('ReplacedPrices', () => {
 });
 
 describe('billing after a price change', () => {
-  function harness(options: { blocked?: boolean; session?: boolean; reserveMax?: bigint } = {}) {
+  function harness(options: { blocked?: boolean; session?: boolean; reserveMax?: bigint; body?: Record<string, unknown> } = {}) {
     const provider = makeProvider({ defaults: rates(2) });
     const replacedPrices = new ReplacedPrices();
     const recordSpend = vi.fn();
@@ -99,27 +99,28 @@ describe('billing after a price change', () => {
     const { mux } = handler.handleConnection({ send: () => {}, hasRemoteCapability: () => false } as any, 'b'.repeat(40), { sendNeedAuth, sendPaymentRequired: vi.fn() } as any);
     const send = () => mux.handleFrame({
       type: MessageType.HttpRequest, messageId: 1,
-      payload: encodeHttpRequest({ requestId: 'r1', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'svc', max_tokens: 100_000 })) }),
+      payload: encodeHttpRequest({ requestId: 'r1', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'svc', ...(options.body ?? { max_tokens: 100_000 }) })) }),
     });
-    return { provider, replacedPrices, recordSpend, sendNeedAuth, quoted, send };
+    const held = () => (handler as unknown as { _inFlightEstimates: Map<string, bigint> })._inFlightEstimates.get('ch');
+    return { provider, replacedPrices, recordSpend, sendNeedAuth, quoted, send, held };
   }
 
   it('bills a raise 10 minutes after the change', async () => {
     const h = harness();
     h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(9) }]]));
     await h.send();
-    expect(h.recordSpend).toHaveBeenLastCalledWith('ch', 2_000_000n);
+    expect(h.recordSpend).toHaveBeenLastCalledWith('ch', 2_000_000n, expect.anything());
     expect(h.sendNeedAuth).toHaveBeenLastCalledWith(expect.objectContaining({ lastRequestCost: '2000000' }));
     vi.useFakeTimers({ now: Date.now() + 10 * MINUTE, toFake: ['Date'] });
     try { await h.send(); } finally { vi.useRealTimers(); }
-    expect(h.recordSpend).toHaveBeenLastCalledWith('ch', 9_000_000n);
+    expect(h.recordSpend).toHaveBeenLastCalledWith('ch', 9_000_000n, expect.anything());
   });
 
   it('bills a cut at once', async () => {
     const h = harness();
     h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(1) }]]));
     await h.send();
-    expect(h.recordSpend).toHaveBeenCalledWith('ch', 1_000_000n);
+    expect(h.recordSpend).toHaveBeenCalledWith('ch', 1_000_000n, expect.anything());
   });
 
   it('checks the reserve against the cost it will bill', async () => {
@@ -127,6 +128,24 @@ describe('billing after a price change', () => {
     h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: rates(9) }]]));
     await h.send();
     expect(h.provider.handleRequest).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a raise', rates(0, 2), rates(0, 9), 2n * 8_192n],
+    ['a cut', rates(0, 9), rates(0, 2), 2n * 8_192n],
+    ['a switch from output to input', rates(0, 5), rates(50_000, 0), 5n * 8_192n],
+  ])('holds a request without an output limit at one whole valid price after %s', async (_case, before, after, expected) => {
+    const h = harness({ body: { messages: [{ role: 'user', content: 'hi' }] } });
+    h.provider.pricing.defaults = before;
+    h.replacedPrices.replace(new Map([[h.provider.pricing, { defaults: after }]]));
+    const answer = h.provider.handleRequest;
+    const holds: (bigint | undefined)[] = [];
+    h.provider.handleRequest = async (request) => {
+      holds.push(h.held());
+      return answer(request);
+    };
+    await h.send();
+    expect(holds).toEqual([expected]);
   });
 
   it('bills a request already running the price it started with', async () => {
@@ -137,7 +156,7 @@ describe('billing after a price change', () => {
       return answer(request);
     };
     await h.send();
-    expect(h.recordSpend).toHaveBeenCalledWith('ch', 2_000_000n);
+    expect(h.recordSpend).toHaveBeenCalledWith('ch', 2_000_000n, expect.anything());
   });
 
   it.each([['has no channel', { session: false }], ['has an exhausted one', { blocked: true }]])('quotes the new price to a buyer that %s', async (_case, options) => {
@@ -179,6 +198,7 @@ describe('a real buyer and seller across a price change', () => {
     }, buyerStore);
     const spm = new SellerPaymentManager(sellerId, { ...common, dataDir: join(dir, 'seller'), minBudgetPerRequest: '10000' }, sellerStore);
     vi.spyOn(spm.channelsClient, 'reserve').mockResolvedValue('0xreserve');
+    vi.spyOn(spm.channelsClient, 'resolveReadAddress').mockResolvedValue({ address: common.channelsContractAddress, resolved: true });
     const deposits = { getBuyerBalance: async () => ({ available: 10_000_000n, reserved: 0n, lastActivityAt: 0n }) } as any;
     const negotiator = new BuyerPaymentNegotiator(buyerId, bpm, deposits, spm.channelsClient, buyerStore, {}, { emit: () => true });
 
