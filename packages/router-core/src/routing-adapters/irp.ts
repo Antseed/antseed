@@ -76,13 +76,15 @@ function cheapestOfEachModel<T extends RouteCandidate>(candidates: readonly T[],
   if (candidates.length <= limit) return candidates
   const offersOfModel = new Map<string, number>()
   return candidates
-    .map(candidate => ({ candidate, pricing: candidatePricing(candidate) }))
+    .map((candidate) => {
+      const pricing = candidatePricing(candidate)
+      return { candidate, price: pricing.inputUsdPerMillion + pricing.outputUsdPerMillion, cachePrice: pricing.cachedInputUsdPerMillion }
+    })
     // Cache reads break a tie, so an offer that is free throughout comes before one that bills them.
-    .sort(({ pricing: a }, { pricing: b }) => a.inputUsdPerMillion + a.outputUsdPerMillion - b.inputUsdPerMillion - b.outputUsdPerMillion
-      || a.cachedInputUsdPerMillion - b.cachedInputUsdPerMillion)
+    .sort((a, b) => a.price - b.price || a.cachePrice - b.cachePrice)
     .map(({ candidate }) => {
-      const name = candidate.routerModel ?? candidate.serviceId
-      const model = canonicalModelKey(name) || name
+      // Each name the router lists is its own model, also two dated releases; other names are matched by spelling.
+      const model = candidate.routerModel ?? (canonicalModelKey(candidate.serviceId) || candidate.serviceId)
       const place = offersOfModel.get(model) ?? 0
       offersOfModel.set(model, place + 1)
       return { candidate, place }

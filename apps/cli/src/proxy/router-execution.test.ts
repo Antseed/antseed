@@ -142,6 +142,21 @@ test('seller model names are sent under the router\'s own name for that model', 
   assert.deepEqual(sent, [['claude-opus-5', 'anthropic/claude-opus-5'], ['openai/gpt-5', 'openai/gpt-5']])
 })
 
+test('only a model the router lists by name gets the router\'s name, not one that * matches', async () => {
+  const sent: Array<[string, string | undefined]> = []
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*' }, { id: 'vendor/model-b' }],
+    async selectRoute(_request, _peers, context) {
+      for (const candidate of context.candidates) sent.push([candidate.serviceId, candidate.routerModel])
+      return [{ serviceId: 'model-a' }]
+    },
+  }
+  const base = candidates()[0]!
+  await executeRouterSelection({ node: unusedNode, client, request, peers: [peer], candidates: [base, { ...base, serviceId: 'model-b' }],
+    conversationKey: null, signal: new AbortController().signal, selection: routerSelection })
+  assert.deepEqual(sent, [['model-a', undefined], ['model-b', 'vendor/model-b']])
+})
+
 test('concurrent model lists share one request and refresh after invalidation or expiry', async () => {
   let calls = 0
   let release!: () => void
