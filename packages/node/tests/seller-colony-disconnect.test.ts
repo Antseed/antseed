@@ -20,7 +20,7 @@ import { VerificationMux } from '../src/verification/index.js';
 
 const encoder = new TextEncoder();
 
-function serve(capabilities: string[]) {
+function serve(capabilities: string[], path = '/v1/chat/completions') {
   const conn = Object.assign(new EventEmitter(), {
     state: ConnectionState.Open as ConnectionState,
     send: vi.fn(),
@@ -64,7 +64,7 @@ function serve(capabilities: string[]) {
     payload: encodeHttpRequest({
       requestId: 'queued',
       method: 'POST',
-      path: '/v1/chat/completions',
+      path,
       headers: { 'content-type': 'application/json' },
       body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
     }),
@@ -88,6 +88,17 @@ describe('colony pool requests when the buyer leaves', () => {
       await done;
     });
   }
+
+  // A compaction is held whole before it reaches the buyer, but the pool still streams it and hears the buyer leave.
+  it("aborts the pool's compaction once the buyer's connection is closed", async () => {
+    const { done, received, close } = serve([WORKER_E2E_CAPABILITY], '/v1/responses/compact');
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    const signal = received[0]!.signal!;
+    expect(signal.aborted).toBe(false);
+    close(ConnectionState.Closed);
+    expect(signal.aborted).toBe(true);
+    await done;
+  });
 
   it('hands other providers no such signal', async () => {
     const { received } = serve([]);
