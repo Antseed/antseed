@@ -193,7 +193,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { OutageRecovery } from './outage-recovery.js'
+import { OutageRecovery, PROBE_MAX_FAILURE_MS } from './outage-recovery.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -507,6 +507,8 @@ type FailedAttempt = {
    * count only when another seller then serves it.
    */
   sellerOnly: boolean
+  /** The seller took the request and hung or broke its stream: no outage, so an answer does not take it back. */
+  keep?: boolean
   weight: number
 }
 
@@ -538,7 +540,7 @@ export function healthStatusFor(response: { statusCode: number; body: Uint8Array
 /** @internal Exported for tests. */
 export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
   if (result.emptyAnswer) return { description: 'answered with no text or tool call', sellerOnly: false, weight: 1 }
-  if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, weight: 0.5 }
+  if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, keep: true, weight: 0.5 }
   if (result.errorMessage) return { description: `request failed (${result.errorMessage.split('\n')[0]!.slice(0, 120)})`, sellerOnly: true, weight: 1 }
   // Busy is not broken: it costs the seller less, and only when another seller served.
   if (result.statusCode === 429) return { description: 'HTTP 429 (busy)', sellerOnly: false, weight: 0.5 }
@@ -2200,8 +2202,12 @@ export class BuyerProxy {
 
   /** Whether the buyer can pay the seller on the channel it is using with it now: a stored row alone may be an old one, or used up. */
   private _hasUsableChannel(buyerIdentity: string | undefined, peerId: string): boolean {
-    return this._sessionChannels(buyerIdentity)?.some((channel) => channel.live && channel.peerId.toLowerCase() === peerId.toLowerCase()
-      && (channel.reserveCeiling === null || BigInt(channel.cumulativeSigned) < BigInt(channel.reserveCeiling))) ?? false
+    return this._sessionChannels(buyerIdentity)?.some((channel) => {
+      if (!channel.live || channel.peerId.toLowerCase() !== peerId.toLowerCase()) return false
+      // A top-up still on its way does not count: what is locked now must do.
+      const reserve = channel.confirmedReserve ?? channel.reserveCeiling
+      return reserve === null || BigInt(channel.cumulativeSigned) < BigInt(reserve)
+    }) ?? false
   }
 
   private _attemptTimeoutMs(
@@ -2226,8 +2232,8 @@ export class BuyerProxy {
   }
 
   /**
-   * A seller failed a request: count it against that seller and model. `outage`: a dropped request, a timeout or a
-   * seller error, which an answer of the same model takes back once the seller was set aside.
+   * A seller failed a request: count it against that seller and model. `outage`: a dropped request or a seller error,
+   * which an answer of the same model takes back once the seller was set aside. A hang or a broken stream is none.
    */
   private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage = false): void {
     const service = this._healthServiceKey(serviceId)
@@ -3593,6 +3599,8 @@ export class BuyerProxy {
       this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', forgiveOutageFailures)
     }
 
+    // Also below the cooldown threshold: quick failures after it must not bring an early retry.
+    if (verdict.escalate && tookMs > PROBE_MAX_FAILURE_MS) this._outages.stopProbes(peerId)
     if (verdict.escalate && isCoolingDown(entry, now)) {
       this._outages.setAside(peerId, entry.failureStreak, tookMs, now)
       const seconds = Math.round((entry.cooldownUntil - now) / 1000)
@@ -5919,7 +5927,7 @@ export class BuyerProxy {
           if (peerId === servedBy) continue
           if (servedBy === null && (!failure.sellerOnly || !buyerHealthy)) continue
           const detail = servedBy ? `${failure.description} (peer ${servedBy.slice(0, 12)}... served it)` : failure.description
-          this._recordSellerFailure(peerId, serviceId, detail, failure.weight, failure.sellerOnly)
+          this._recordSellerFailure(peerId, serviceId, detail, failure.weight, failure.sellerOnly && !failure.keep)
           log(`Peer ${peerId.slice(0, 12)}... ${detail}; counted against its ${serviceId} health.`)
         }
       }
@@ -6036,7 +6044,7 @@ export class BuyerProxy {
             if (result.outcome === 'seller-interrupted') {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
-                failure: { description: streamFailureDescription(result.reason), sellerOnly: true, weight: 1 },
+                failure: { description: streamFailureDescription(result.reason), sellerOnly: true, keep: true, weight: 1 },
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6365,7 +6373,7 @@ export class BuyerProxy {
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
       const failure = classifyFailedAttempt(result)
-      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, true)
+      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, !failure.keep)
     }
     return result
   }
@@ -7033,7 +7041,7 @@ export class BuyerProxy {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason), 1, true)
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
           } else if (streamedOk && !requestSignal.aborted) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.

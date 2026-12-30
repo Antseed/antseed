@@ -235,6 +235,8 @@ export type BuyerChannelSummary = {
   buyer: string;
   /** Live session reserve or persisted confirmed one-off reserve. Null when unavailable. */
   reserveCeiling: string | null;
+  /** What the live session has locked on-chain while a reserve or top-up is still unconfirmed; null otherwise. */
+  confirmedReserve: string | null;
   /** Latest cumulative SpendingAuth amount persisted in the channel store. */
   cumulativeSigned: string;
   /** Final locally observed settlement amount, when the channel is finished. */
@@ -1980,6 +1982,7 @@ export class AntseedNode extends EventEmitter {
       seller: c.sellerEvmAddr,
       buyer: c.buyerEvmAddr,
       reserveCeiling: liveReserve != null && liveReserve > 0n ? liveReserve.toString() : null,
+      confirmedReserve: live && c.reserveAuthPending ? c.confirmedReserveAmount ?? '0' : null,
       cumulativeSigned: c.authMax,
       settledAmount: c.settledAmount,
       deadline: c.deadline,

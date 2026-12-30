@@ -51,10 +51,25 @@ test('one probe is out at a time, and only a quick failure brings the next', () 
   outages.setAside(A, 4, 50, T)
   assert.equal(outages.isProbeDue(A, T + 20_000), false, 'an ended claim ends no other')
   second()
-  outages.stopProbes(A)
-  assert.equal(outages.isProbeDue(A, T + 24 * 60 * 60_000), false)
-  outages.setAside(A, 4, 50, T)
   assert.equal(outages.isProbeDue(A, T + 20_000), true)
+})
+
+test('after a slow failure or a broken stream no quick failure brings a probe until the seller answers', () => {
+  const spoil: Array<(outages: OutageRecovery) => void> = [
+    (outages) => outages.setAside(A, 3, 30_000, T),
+    // Before it was ever set aside.
+    (outages) => outages.stopProbes(A),
+  ]
+  for (const slow of spoil) {
+    const outages = new OutageRecovery()
+    slow(outages)
+    outages.setAside(A, 4, 50, T)
+    outages.setAside(A, 5, 50, T)
+    assert.equal(outages.isProbeDue(A, T + 24 * 60 * 60_000), false)
+    outages.answered(A, 'model-x', T)
+    outages.setAside(A, 3, 50, T)
+    assert.equal(outages.isProbeDue(A, T + 10_000), true)
+  }
 })
 
 test('an answer takes back the failures of its model in an outage, not those of another or of a seller never set aside', () => {

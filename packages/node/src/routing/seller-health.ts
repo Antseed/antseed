@@ -458,17 +458,20 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
 }
 
 /**
- * The speed of the seller's crawling short streams after one more stream. One too short to prove a speed that takes
- * long all the same (`MIN_SLOW_DRIP_MS`) crawled; a quicker one counts as the default speed, so a few of them end the
- * slowdown. So does a stream long enough to measure, and one of a few tokens says nothing.
+ * The speed of the seller's crawling short streams after one more stream. A slowdown starts with a stream too short to
+ * prove a speed that takes long all the same (`MIN_SLOW_DRIP_MS`). Every further stream then counts at its own speed,
+ * at most the default, so a few quick ones end it, and one that is quick and long enough to measure ends it at once.
+ * A stream of a few tokens says nothing.
  */
 function nextShortStreamSpeed(previous: number | null, outputTokens: number, streamMs: number | null): number | null {
   if (streamMs === null || outputTokens < MIN_SLOW_DRIP_TOKENS) return previous
-  if (throughputSample(outputTokens, streamMs) !== null) return null
-  if (streamMs >= MIN_SLOW_DRIP_MS) return ema(previous, outputTokens / (streamMs / 1000))
-  if (previous === null) return null
-  const speed = ema(previous, DEFAULT_TOKENS_PER_SECOND)
-  return speed < SHORT_STREAM_RECOVERED_SHARE * DEFAULT_TOKENS_PER_SECOND ? speed : null
+  const measured = throughputSample(outputTokens, streamMs)
+  const speed = streamMs > 0 ? Math.min(DEFAULT_TOKENS_PER_SECOND, outputTokens / (streamMs / 1000)) : DEFAULT_TOKENS_PER_SECOND
+  const recovered = SHORT_STREAM_RECOVERED_SHARE * DEFAULT_TOKENS_PER_SECOND
+  if (previous === null) return measured === null && streamMs >= MIN_SLOW_DRIP_MS ? speed : null
+  if (measured !== null && speed >= recovered) return null
+  const next = ema(previous, speed)
+  return next < recovered ? next : null
 }
 
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */

@@ -51,7 +51,7 @@ import {
   extractUnitResponseUsage,
   type FinalUnitBillingResult,
 } from './unit-billing.js';
-import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
+import { AntseedRequestError, buyerFault, newReserveRefused, peerFault } from './errors.js';
 
 export interface BuyerNegotiatorConfig {
   /**
@@ -869,10 +869,6 @@ export class BuyerPaymentNegotiator {
     req: SerializedHttpRequest,
     noNewReserve: boolean,
   ): Promise<Handle402Result> {
-    const newReserveRefused = (): Error => buyerFault(
-      `Seller ${peer.peerId.slice(0, 12)}... needs a new payment reserve, which this request may not open`,
-      'buyer-session-state',
-    );
     const hadLockedSession = this._lockedPeers.has(peer.peerId);
     const directPaymentBody = parsePaymentRequiredBody(response.body);
     const responseAlreadyHasRequirements = Boolean(directPaymentBody?.minBudgetPerRequest);
@@ -978,7 +974,7 @@ export class BuyerPaymentNegotiator {
         ? buffered.oneOffPlan ?? null
         : null;
     if (oneOffPlan) {
-      if (noNewReserve) throw newReserveRefused();
+      if (noNewReserve) throw newReserveRefused(peer.peerId);
       // A video create is paid from its own channel; the session channel (if
       // any) is left exactly as it is.
       if (!this._channelsClient || !this._depositsClient) {
@@ -1086,7 +1082,7 @@ export class BuyerPaymentNegotiator {
     if (noNewReserve && (
       session == null || !this._channelsClient || (channelExhausted && !aboutOtherChannel)
       || (liveTarget != null && liveTarget > this._bpm.getReserveCeiling(peer.peerId))
-    )) throw newReserveRefused();
+    )) throw newReserveRefused(peer.peerId);
 
     if (channelExhausted && hasActiveSession && !aboutOtherChannel) {
       debugLog(
@@ -1126,7 +1122,7 @@ export class BuyerPaymentNegotiator {
       if (recovered) {
         return { action: 'retry' };
       }
-      if (noNewReserve) throw newReserveRefused();
+      if (noNewReserve) throw newReserveRefused(peer.peerId);
 
       // Older stored sessions for this seller (e.g. from a reserve that never
       // locked) would each block a fresh reserve; check every one on-chain.
@@ -1919,7 +1915,7 @@ export class BuyerPaymentNegotiator {
     targetCumulative: bigint | null = null,
     requireFreshAck = false,
     requestId?: string,
-    /** Give up where recovery would replay a ReserveAuth that never locked, or close or drop an open channel to replace it. */
+    /** Give up where recovery would need more locked on-chain than is now, or would close or drop an open channel to replace it. */
     noNewReserve = false,
   ): Promise<boolean> {
     if (!session) {
@@ -1967,6 +1963,7 @@ export class BuyerPaymentNegotiator {
     if (this._retireIfNotOpenOnChain(peer.peerId, onChain)) {
       return false;
     }
+    if (noNewReserve && targetCumulative != null && targetCumulative > onChain.channel.deposit) return false;
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
     await this._bpm.reconcileReserveAmount(peer.peerId, onChain.channel.deposit);
@@ -1988,7 +1985,7 @@ export class BuyerPaymentNegotiator {
         recoveredBeforeTopUp = true;
       }
     }
-    if (hasPendingReserve) {
+    if (hasPendingReserve && !noNewReserve) {
       await this._bpm.resendPendingReserveAuth(peer.peerId, pmux);
       this._assertLiveChannel(peer.peerId, session.sessionId);
     }
@@ -2059,6 +2056,7 @@ export class BuyerPaymentNegotiator {
         pmux,
         targetCumulative,
         requestId,
+        noNewReserve,
       );
       // A higher SpendingAuth committed while the catch-up was signed counts
       // too, though its writer may not have adopted it in memory yet.
@@ -2068,7 +2066,7 @@ export class BuyerPaymentNegotiator {
         return this._bpm.getHighestSignedAmount(session);
       };
       let cumulativeAfter = await signedAfterExtend();
-      if (cumulativeAfter <= cumulativeBefore && this._bpm.hasPendingReserveAuth(peer.peerId)) {
+      if (cumulativeAfter <= cumulativeBefore && !noNewReserve && this._bpm.hasPendingReserveAuth(peer.peerId)) {
         // Stopped at the old ceiling and sent a top-up for it: sign against the
         // new ceiling. The seller holds that authorization until the topUp()
         // lands, instead of the channel being retired with a top-up on its way.

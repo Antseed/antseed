@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { Wallet } from 'ethers';
 import { toPeerId } from '@antseed/protocol';
+import { ConnectionState } from '@antseed/protocol/connection-state';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
+import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
 import { CHANNEL_STATUS, type BuyerChannelStore, type StoredChannel } from './channel-store-types.js';
+import type { BuyerConnection } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
 
 const SELLER = toPeerId('5e'.repeat(20));
@@ -104,5 +107,127 @@ describe('BuyerPaymentManager opening reserve', () => {
     expect(manager.isOpeningReservePending(SELLER)).toBe(true);
     await manager.handleAuthAck(SELLER, { channelId });
     expect(manager.isOpeningReservePending(SELLER)).toBe(false);
+  });
+});
+
+describe('BuyerPaymentNegotiator noNewReserve recovery', () => {
+  it('does not sign or resend a reserve top-up during a noNewReserve 402 recovery', async () => {
+    const setup = async (spendUsdc: bigint, withExpiredPendingTopUp: boolean) => {
+      const store = memoryChannelStore();
+      const wallet = Wallet.createRandom();
+      const identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), wallet };
+      const manager = new BuyerPaymentManager(
+        identity,
+        {
+          rpcUrl: 'http://127.0.0.1:8545',
+          depositsContractAddress: `0x${'dd'.repeat(20)}`,
+          channelsContractAddress: `0x${'cc'.repeat(20)}`,
+          usdcAddress: `0x${'ee'.repeat(20)}`,
+          identityRegistryAddress: `0x${'ff'.repeat(20)}`,
+          chainId: 31337,
+          defaultAuthDurationSecs: 3600,
+          maxPerRequestUsdc: 500_000n,
+          maxReserveAmountUsdc: 1_000_000n,
+          dataDir: '/nonexistent',
+        },
+        store,
+      );
+      const depositsClient = {
+        getBuyerBalance: async () => ({ available: 5_000_000n, reserved: 1_000_000n, lastActivityAt: 0n }),
+      };
+      (manager as unknown as { _depositsClient: typeof depositsClient })._depositsClient = depositsClient;
+      const channelsClient = {
+        getSession: async () => ({
+          buyer: wallet.address,
+          seller: `0x${SELLER}`,
+          deposit: 1_000_000n,
+          settled: 0n,
+          metadataHash: `0x${'00'.repeat(32)}`,
+          deadline: BigInt(Math.floor(Date.now() / 1000) + 3600),
+          settledAt: 0n,
+          closeRequestedAt: 0n,
+          status: 1,
+        }),
+      };
+      const negotiator = new BuyerPaymentNegotiator(
+        identity,
+        manager,
+        depositsClient as never,
+        channelsClient as never,
+        store,
+        {},
+        { emit: () => true },
+      );
+      const sent: SpendingAuthPayload[] = [];
+      const mux = {
+        sendsOver: () => true,
+        sendSpendingAuth: (payload: SpendingAuthPayload) => {
+          sent.push(payload);
+          if (!payload.reserveMaxAmount) {
+            queueMicrotask(() => { void manager.handleAuthAck(SELLER, { channelId: payload.channelId }); });
+          }
+        },
+        sendCloseChannelRequest: () => {},
+        onAuthAck: () => {},
+        onFreeUsageAck: () => {},
+        onNeedFreeUsageAuth: () => {},
+        onNeedAuth: () => {},
+        onCloseChannelResult: () => {},
+        onPaymentRequired: () => {},
+      } as unknown as PaymentMux;
+      (negotiator as unknown as { _muxes: Map<string, PaymentMux> })._muxes.set(SELLER, mux);
+      const channelId = await manager.authorizeSpending(SELLER, mux, 10_000n, 1_000_000n);
+      await manager.handleAuthAck(SELLER, { channelId });
+      manager.recordDeliveredResponse(SELLER, 'prev-1', { costUsdc: spendUsdc });
+      await manager.handleNeedAuth(SELLER, {
+        channelId,
+        requiredCumulativeAmount: spendUsdc.toString(),
+        currentAcceptedCumulative: '0',
+        deposit: '1000000',
+        requestId: 'prev-1',
+        lastRequestCost: spendUsdc.toString(),
+      }, mux);
+      if (withExpiredPendingTopUp) {
+        if (!manager.hasPendingReserveAuth(SELLER)) await manager.topUpReserve(SELLER, mux);
+        const pendingMap = (manager as unknown as { _pendingReserveAuth: Map<string, { deadline: number }> })._pendingReserveAuth;
+        const pending = pendingMap.get(SELLER);
+        if (pending) pending.deadline = Math.floor(Date.now() / 1000) - 60;
+      }
+      sent.length = 0;
+      const conn: BuyerConnection = { state: ConnectionState.Open, send: () => {}, on: () => {}, off: () => {} };
+      return { manager, negotiator, sent, conn };
+    };
+
+    const encoder = new TextEncoder();
+    const make402 = (body: Record<string, unknown>) => ({
+      requestId: 'probe-req',
+      statusCode: 402,
+      headers: { 'content-type': 'application/json' },
+      body: encoder.encode(JSON.stringify(body)),
+    });
+    const req = { requestId: 'probe-req', method: 'POST', path: '/v1/chat/completions', headers: {}, body: new Uint8Array(0) };
+
+    // Catch-up within the existing $1.00 reserve must not sign a top-up ReserveAuth.
+    const catchUp = await setup(600_000n, false);
+    await catchUp.negotiator.handle402(
+      make402({ error: 'payment_required', minBudgetPerRequest: '500000', suggestedAmount: '1000000', requiredCumulativeAmount: '700000', reserveMaxAmount: '1000000' }),
+      { peerId: SELLER },
+      catchUp.conn,
+      req,
+      true,
+    ).catch(() => undefined);
+    expect(catchUp.sent.filter((frame) => frame.reserveMaxAmount != null)).toEqual([]);
+    expect(catchUp.manager.getReserveCeiling(SELLER)).toBe(1_000_000n);
+
+    // An unmined pending top-up on an exhausted confirmed deposit must not be re-signed or resent.
+    const pendingTopUp = await setup(1_000_000n, true);
+    await pendingTopUp.negotiator.handle402(
+      make402({ error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' }),
+      { peerId: SELLER },
+      pendingTopUp.conn,
+      req,
+      true,
+    ).catch(() => undefined);
+    expect(pendingTopUp.sent.filter((frame) => frame.reserveMaxAmount != null)).toEqual([]);
   });
 });

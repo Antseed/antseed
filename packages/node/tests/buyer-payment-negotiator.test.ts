@@ -393,6 +393,7 @@ describe('BuyerPaymentNegotiator', () => {
         expect.anything(),
         85119n, // <— the catch-up target the seller asked for
         req.requestId,
+        false,
       );
       expect(result.action).toBe('retry');
     });
@@ -667,6 +668,11 @@ describe('BuyerPaymentNegotiator', () => {
         ['there is no channel', base, () => {}],
         ['the channel is exhausted', { ...catchUp, code: 'channel_exhausted' }, () => { hasChannel(); }],
         ['the seller asks for more than the reserve', { ...catchUp, requiredCumulativeAmount: '1000001', reserveMaxAmount: undefined }, () => { hasChannel(); }],
+        ['the seller asks for more than is locked while a top-up is on its way', { ...catchUp, requiredCumulativeAmount: '1000001', reserveMaxAmount: undefined }, () => {
+          hasChannel();
+          (bpm.getReserveCeiling as ReturnType<typeof vi.fn>).mockReturnValue(2_000_000n);
+          (bpm.hasPendingReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        }],
         ['the channel was never opened on-chain', base, () => {
           hasChannel();
           (bpm.canReplayReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
@@ -697,6 +703,17 @@ describe('BuyerPaymentNegotiator', () => {
         expect(close).not.toHaveBeenCalled();
         expect(bpm.retireSession).not.toHaveBeenCalled();
         expect(bpm.authorizeSpending).not.toHaveBeenCalled();
+      });
+
+      it('sends no top-up again, and asks for none while catching up', async () => {
+        hasChannel();
+        (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        (bpm.hasPendingReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        expect((await ask(base)).action).toBe('retry');
+        (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(500_000n);
+        await expect(ask(catchUp)).rejects.toMatchObject({ code: 'buyer-session-state' });
+        expect((bpm.extendCurrentSpendingAuth as ReturnType<typeof vi.fn>).mock.calls.map((args) => args.at(-1))).toEqual([true]);
+        expect(bpm.resendPendingReserveAuth).not.toHaveBeenCalled();
       });
 
       it('still shows a restarted seller the open channel again', async () => {

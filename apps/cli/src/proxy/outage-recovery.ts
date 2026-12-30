@@ -13,7 +13,9 @@ import { PEER_HEALTH_COOLDOWN_STREAK } from './peer-health.js'
  * Only a seller that failed quickly is probed: a refused connection or a fast
  * 5xx costs the request next to nothing. One that accepts requests and then
  * hangs would hold a real request until its deadline, and one that breaks its
- * streams would cost the client an answer, so both wait out their cooldown.
+ * streams would cost the client an answer, so both wait out their cooldowns
+ * until they answer again, also when quick failures follow. Hangs and broken
+ * streams are no outage either: the failures they earn are never taken back.
  */
 
 /** A probe goes out this long after the failure that set the seller aside, twice as long after each further one... */
@@ -29,9 +31,11 @@ const MAX_SELLERS = 512
 type Outage = {
   /** When the next probe may go out; null while the seller is not to be probed. */
   probeAt: number | null
+  /** It failed slowly or broke a stream since it last answered: no probe until it answers, whatever fails next. */
+  probeBlocked: boolean
   /** It was set aside since it last answered. */
   setAside: boolean
-  /** Failures counted against each of its models since it last answered, fading like those in its health record. */
+  /** Outage failures counted against each of its models since it last answered, fading like those in its health record. */
   failures: Map<string | null, { count: number; at: number }>
   forgivenAt: number | null
 }
@@ -52,12 +56,13 @@ export class OutageRecovery {
   setAside(peerId: string, failureStreak: number, tookMs: number, now: number): void {
     const outage = this._outage(peerId)
     outage.setAside = true
-    outage.probeAt = tookMs <= PROBE_MAX_FAILURE_MS
+    if (tookMs > PROBE_MAX_FAILURE_MS) outage.probeBlocked = true
+    outage.probeAt = !outage.probeBlocked
       ? now + Math.min(PROBE_MAX_DELAY_MS, PROBE_BASE_DELAY_MS * 2 ** Math.max(0, failureStreak - PEER_HEALTH_COOLDOWN_STREAK))
       : null
   }
 
-  /** A failure was counted against the health of one of the seller's models. */
+  /** An outage's failure was counted against the health of one of the seller's models. */
   countFailure(peerId: string, serviceId: string | null, weight: number, now: number): void {
     const { failures } = this._outage(peerId)
     failures.set(serviceId, { count: fadedCount(failures.get(serviceId), now) + weight, at: now })
@@ -75,14 +80,16 @@ export class OutageRecovery {
   claimProbe(peerId: string): () => void {
     const claim = Symbol(peerId)
     this._probing.set(peerId, claim)
-    this.stopProbes(peerId)
+    const outage = this._outages.get(peerId)
+    if (outage) outage.probeAt = null
     return () => { if (this._probing.get(peerId) === claim) this._probing.delete(peerId) }
   }
 
-  /** A stream broke: no probe until the seller next fails quickly (`setAside`). */
+  /** The seller failed slowly or broke a stream, set aside or not: no probe until it answers. */
   stopProbes(peerId: string): void {
-    const outage = this._outages.get(peerId)
-    if (outage) outage.probeAt = null
+    const outage = this._outage(peerId)
+    outage.probeAt = null
+    outage.probeBlocked = true
   }
 
   /** How many of a model's failures an answer would take back now: none unless the seller was set aside. */
@@ -104,6 +111,7 @@ export class OutageRecovery {
     const count = this.forgivable(peerId, serviceId, now)
     if (count > 0) outage.forgivenAt = now
     outage.probeAt = null
+    outage.probeBlocked = false
     outage.setAside = false
     outage.failures = new Map()
     return count
@@ -114,7 +122,7 @@ export class OutageRecovery {
   }
 
   private _outage(peerId: string): Outage {
-    const outage = this._outages.get(peerId) ?? { probeAt: null, setAside: false, failures: new Map(), forgivenAt: null }
+    const outage = this._outages.get(peerId) ?? { probeAt: null, probeBlocked: false, setAside: false, failures: new Map(), forgivenAt: null }
     // Set again at the end, so the bound drops the seller that failed longest ago.
     this._outages.delete(peerId)
     this._outages.set(peerId, outage)

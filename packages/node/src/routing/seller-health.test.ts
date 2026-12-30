@@ -128,6 +128,29 @@ describe('hanging and dripping sellers', () => {
     expect(book.stats(recovers.peerId, recovers.serviceId, NOW)).toMatchObject({ tokensPerSecond: 50, shortStreamTokensPerSecond: null });
   });
 
+  it.each<[string, number, number, number]>([
+    ['one crawl long enough to measure', 1, 20, 40_000],
+    ['crawls just under the slow-drip time', 5, 5, 4_999],
+  ])('keeps the slowdown of a crawling seller through %s', (_name, times, tokens, ms) => {
+    const crawls = seller('a', 1, 1);
+    const steady = seller('b', 1.1, 1.1);
+    const book = new SellerHealthBook();
+    // Once fast, so its measured speed alone would put it back.
+    stream(book, crawls, 500, 1, NOW, 160, 2_000);
+    stream(book, crawls, 500, 3, NOW, 10, 20_000);
+    stream(book, steady, 500, 6);
+    stream(book, crawls, 500, times, NOW, tokens, ms);
+    expect(book.stats(crawls.peerId, crawls.serviceId, NOW)!.shortStreamTokensPerSecond).toBeLessThanOrEqual(1);
+    expect(order([crawls, steady], book, {}, STREAMED).pool).toEqual([steady]);
+  });
+
+  it('starts no slowdown from a slow stream long enough to measure', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 1, 1);
+    stream(book, a, 500, 1, NOW, 20, 40_000);
+    expect(book.stats(a.peerId, a.serviceId, NOW)).toMatchObject({ tokensPerSecond: 0.5, shortStreamTokensPerSecond: null });
+  });
+
   it('never reads a speed from a short answer that was quick or tiny', () => {
     const book = new SellerHealthBook();
     const a = seller('a', 1, 1);

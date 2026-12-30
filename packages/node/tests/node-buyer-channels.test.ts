@@ -94,6 +94,15 @@ describe('buyer payment channel summaries', () => {
     }
   });
 
+  it('tells what a live session has locked while its top-up is on its way', () => {
+    const confirmed = () => node.getActiveBuyerChannels().find((channel) => channel.channelId === 'chat')?.confirmedReserve;
+    expect(confirmed()).toBeNull();
+    store.upsertChannel(makeChannel('chat', { reserveAuthPending: true, confirmedReserveAmount: '400000' }));
+    expect(confirmed()).toBe('400000');
+    store.upsertChannel(makeChannel('chat', { reserveAuthPending: false, confirmedReserveAmount: '1000000' }));
+    expect(confirmed()).toBeNull();
+  });
+
   it('marks only the live session live and gives older active rows no reserve', () => {
     store.upsertChannel(makeChannel('older-chat', { reservedAt: 0 }));
     const active = node.getActiveBuyerChannels();

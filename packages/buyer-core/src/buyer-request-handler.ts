@@ -37,7 +37,7 @@ import {
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
-import { buyerFault, peerFault } from './errors.js';
+import { buyerFault, newReserveRefused, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 import {
   WORKER_ASSIGN_PATH,
@@ -124,9 +124,10 @@ export interface RequestExecutionOptions {
    */
   onPaymentWait?: () => void;
   /**
-   * Pay on the seller's open channel only. When its 402 can only be answered by opening a reserve (there is no
-   * channel, or it is exhausted, was never opened on-chain or cannot catch up), the request is rejected with a buyer
-   * fault: no reserve is signed, and an open channel is neither closed nor dropped.
+   * Pay on the seller's open channel only, with what is locked in it now. When the request can only be paid with a
+   * new or larger reserve (there is no channel, or it is exhausted, was never opened on-chain, cannot catch up or can
+   * credit no more workers), it is rejected with a buyer fault. No reserve or top-up is signed or sent again, and an
+   * open channel is neither closed nor dropped.
    */
   noNewReserve?: boolean;
 }
@@ -889,6 +890,7 @@ export class BuyerRequestHandler {
           // The channel credits as many workers as one can, and the pool now assigns others: settle
           // and close it (its workers are paid with it), then take them on a new channel.
           if ((error as { code?: unknown })?.code !== WORKER_SLOTS_FULL_CODE || !negotiator) throw error;
+          if (options?.noNewReserve) throw newReserveRefused(peer.peerId);
           const bpm = negotiator.bpm;
           const channelId = bpm?.getActiveSession(peer.peerId)?.sessionId;
           if (!channelId || !bpm?.workerSlotsFull(peer.peerId)) throw error;

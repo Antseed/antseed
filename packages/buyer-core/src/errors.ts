@@ -40,6 +40,14 @@ export function buyerFault(
   return new AntseedRequestError(message, code, 'buyer', options);
 }
 
+/** Paying the seller would take a new or larger reserve, which the request may not lock (`noNewReserve`). */
+export function newReserveRefused(sellerPeerId: string): AntseedRequestError {
+  return buyerFault(
+    `Seller ${sellerPeerId.slice(0, 12)}... needs a new payment reserve, which this request may not open`,
+    'buyer-session-state',
+  );
+}
+
 export function peerFault(
   message: string,
   code: AntseedErrorCode,

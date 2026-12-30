@@ -7674,6 +7674,37 @@ test('a seller that hung before failing waits out its cooldown', async (t) => {
   assert.deepEqual(await send(), [pricier.peerId])
 })
 
+test('quick failures after a hang bring no early request, also when the hang did not set the seller aside', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const { clock, cheap, pricier, state, send, goDown, proxy } = makeRestartingSeller()
+  let failures = 0
+  state.whileFailing = () => { if (++failures === 1) t.mock.timers.setTime(Date.now() + 30_000) }
+  await goDown()
+  state.down = false
+  clock.advance(29_000)
+  assert.ok(healthOf(proxy, cheap)?.cooldownUntil > clock.now())
+  assert.deepEqual(await send(), [pricier.peerId])
+})
+
+test('an answer after an outage takes back no failure of a request that hung', async () => {
+  const { clock, proxy, cheap, send, ask } = makeRestartingSeller()
+  await send()
+  await ask(cheap)
+  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+  let hangs = true
+  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => hangs && (args[2] as PeerInfo).peerId === cheap.peerId
+    ? { done: false, statusCode: 502, responseHeaders: {}, responseBody: Buffer.alloc(0), errorMessage: 'no answer within 60s', timedOut: true }
+    : dispatch(...args)
+  await send()
+  assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 0.4, 'moved on to the other seller')
+  await ask(cheap)
+  assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 0.9, 'asked by name')
+  hangs = false
+  ;(proxy as any)._outages.setAside(cheap.peerId, 3, 50, clock.now())
+  await ask(cheap)
+  assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 0.9)
+})
+
 test('a turn with a prompt cache to lose, or one that needs a new channel, does not try a cooling seller early', async () => {
   const { clock, proxy, cheap, pricier, send, goDown } = makeRestartingSeller()
   await goDown()
@@ -7691,6 +7722,8 @@ test('a turn with a prompt cache to lose, or one that needs a new channel, does 
   assert.deepEqual(await send(), [pricier.peerId], 'nor is an old one the buyer moved on from')
   channels.push({ ...live, cumulativeSigned: '1000000' })
   assert.deepEqual(await send(), [pricier.peerId], 'nor one that is used up')
+  channels.push({ ...live, reserveCeiling: '2000000', confirmedReserve: '1000000', cumulativeSigned: '1000000' })
+  assert.deepEqual(await send(), [pricier.peerId], 'nor one that is used up until its top-up arrives')
   channels.push(live)
   assert.deepEqual(await send(), [cheap.peerId, pricier.peerId])
 })
@@ -7758,6 +7791,9 @@ test('a seller that breaks its streams after the headers gets one early request 
       callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
       return { ...head, body }
     }
+    const forgivable = () => (proxy as any)._outages.forgivable(cheap.peerId, (proxy as any)._healthServiceKey('gpt-5'), clock.now())
+    const outage = forgivable()
+    assert.ok(outage > 4, name)
     const asked: string[][] = []
     for (const step of [40_000, 10_000, 20_000, 40_000]) {
       clock.advance(step)
@@ -7766,7 +7802,53 @@ test('a seller that breaks its streams after the headers gets one early request 
       asked.push([...attempts])
     }
     assert.deepEqual(asked, [[cheap.peerId], [pricier.peerId], [pricier.peerId], [pricier.peerId]], name)
+    assert.ok(forgivable() <= outage, `${name}: a broken stream is no part of the outage`)
   }
+})
+
+test('a seller that broke streams keeps those failures and does not regain early retries after quick errors', async () => {
+  const { clock, proxy, cheap, pricier, attempts } = makeRestartingSeller()
+  let mode: 'ok' | 'broken-stream' | '500' = 'ok'
+  const text = (content: string) => Buffer.from(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
+  const okStream = Buffer.concat([text('ok'), Buffer.from('data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":10}}\n\ndata: [DONE]\n\n')])
+  const brokenStream = Buffer.concat([text('par'), Buffer.from('event: error\ndata: upstream failed\n\n')])
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    attempts.push(peer.peerId)
+    if (peer.peerId === cheap.peerId && mode === '500') {
+      return { requestId: request.requestId, statusCode: 500, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":"boom"}') }
+    }
+    const head = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+    const body = peer.peerId === cheap.peerId && mode === 'broken-stream' ? brokenStream : okStream
+    callbacks.onResponseStart?.(head, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: true })
+    return { ...head, body }
+  }
+  const askStream = (peer: PeerInfo) => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  for (let i = 0; i < 10; i += 1) {
+    await askStream(pricier)
+    await askStream(cheap)
+  }
+  mode = 'broken-stream'
+  for (let i = 0; i < 9; i += 1) {
+    clock.advance(1_000)
+    await askStream(cheap)
+  }
+  mode = '500'
+  for (let i = 0; i < 3; i += 1) {
+    clock.advance(2_000)
+    await askStream(cheap)
+  }
+  assert.ok(healthOf(proxy, cheap)?.cooldownUntil > clock.now())
+  mode = 'ok'
+  clock.advance(10_000)
+  attempts.length = 0
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'probe' }] } }))).statusCode, 200)
+  assert.deepEqual(attempts, [pricier.peerId], 'quick 500s after broken streams must not re-arm early retries')
+  await askStream(cheap)
+  assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 8, 'broken-stream failures must not be forgiven')
 })
 
 test('a slow answer without a stream is waited for when the buyer has too little data on the seller', async (t) => {
