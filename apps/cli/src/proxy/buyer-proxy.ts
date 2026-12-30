@@ -6803,11 +6803,9 @@ export class BuyerProxy {
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
             } else {
-              const dropped = chunk.done && adapterDroppedAnswer()
-              for (const adaptedChunk of streamResponseAdapter.adaptChunk(dropped ? { ...chunk, done: false } : chunk)) {
-                writeToClient(adaptedChunk.data)
-              }
-              if (dropped) for (const failure of failDroppedAnswer()) writeToClient(failure.data)
+              // The adapter would end the client's stream on a last chunk that has the seller's end in it.
+              const adapted = chunk.done && adapterDroppedAnswer() ? failDroppedAnswer() : streamResponseAdapter.adaptChunk(chunk)
+              for (const adaptedChunk of adapted) writeToClient(adaptedChunk.data)
             }
           },
         }, nodeRequestOptions)
