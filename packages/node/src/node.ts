@@ -1982,7 +1982,8 @@ export class AntseedNode extends EventEmitter {
       seller: c.sellerEvmAddr,
       buyer: c.buyerEvmAddr,
       reserveCeiling: liveReserve != null && liveReserve > 0n ? liveReserve.toString() : null,
-      confirmedReserve: live && c.reserveAuthPending ? c.confirmedReserveAmount ?? '0' : null,
+      // From memory like the ceiling: a stored row can miss a top-up that was on its way when it was written.
+      confirmedReserve: live ? paymentManager?.getConfirmedReserve(c.peerId)?.toString() ?? null : null,
       cumulativeSigned: c.authMax,
       settledAmount: c.settledAmount,
       deadline: c.deadline,

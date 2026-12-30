@@ -193,7 +193,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { OutageRecovery, PROBE_MAX_FAILURE_MS } from './outage-recovery.js'
+import { OutageRecovery, PROBE_MAX_FAILURE_MS, type ProbeBlock } from './outage-recovery.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -507,9 +507,18 @@ type FailedAttempt = {
    * count only when another seller then serves it.
    */
   sellerOnly: boolean
-  /** The seller took the request and hung or broke its stream: no outage, so an answer does not take it back. */
-  keep?: boolean
+  /**
+   * It took long to fail, or broke its stream: no outage, so an answer does not take it back. `seller` when the seller
+   * was reached; `connection` when nothing came, which an outage on the buyer's side explains as well.
+   */
+  keep?: ProbeBlock
   weight: number
+}
+
+/** Whether a failure is an outage's (`_recordSellerFailure`). `buyerAtFault`: an outage on the buyer's side is already suspected. */
+function outageOf(failure: FailedAttempt, buyerAtFault = false): boolean | 'doubtful' {
+  if (!failure.sellerOnly || failure.keep === 'seller') return false
+  return failure.keep === undefined || buyerAtFault || 'doubtful'
 }
 
 /** A buyer-authored payment negotiation failure, flat or adapted to a model API's error shape. */
@@ -540,8 +549,8 @@ export function healthStatusFor(response: { statusCode: number; body: Uint8Array
 /** @internal Exported for tests. */
 export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
   if (result.emptyAnswer) return { description: 'answered with no text or tool call', sellerOnly: false, weight: 1 }
-  if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, keep: true, weight: 0.5 }
-  if (result.errorMessage) return { description: `request failed (${result.errorMessage.split('\n')[0]!.slice(0, 120)})`, sellerOnly: true, weight: 1 }
+  if (result.timedOut) return { description: result.errorMessage ?? 'no answer in time', sellerOnly: true, keep: 'connection', weight: 0.5 }
+  if (result.errorMessage) return { description: `request failed (${result.errorMessage.split('\n')[0]!.slice(0, 120)})`, sellerOnly: true, ...(result.slow ? { keep: 'connection' } : {}), weight: 1 }
   // Busy is not broken: it costs the seller less, and only when another seller served.
   if (result.statusCode === 429) return { description: 'HTTP 429 (busy)', sellerOnly: false, weight: 0.5 }
   // The buyer's own payment state with the seller (a catch-up still short, a
@@ -549,7 +558,7 @@ export function classifyFailedAttempt(result: DispatchFailure): FailedAttempt {
   // like busy, not as a broken seller.
   if (isBuyerPaymentNegotiationError(result.responseBody)) return { description: `HTTP ${result.statusCode} (payment catch-up pending)`, sellerOnly: false, weight: 0.5 }
   const sellerOnly = result.statusCode >= 500 || result.statusCode === 401 || result.statusCode === 403 || result.statusCode === 408
-  return { description: `HTTP ${result.statusCode}`, sellerOnly, weight: 1 }
+  return { description: `HTTP ${result.statusCode}`, sellerOnly, ...(sellerOnly && (result.slow || result.statusCode === 408) ? { keep: 'seller' } : {}), weight: 1 }
 }
 
 /**
@@ -947,6 +956,8 @@ type PeerDispatchResult =
     mayBeCharged?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** It took too long to fail for an outage (`PROBE_MAX_FAILURE_MS`). */
+    slow?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
     /**
@@ -962,7 +973,7 @@ function dispatchFailure(
   statusCode: number,
   responseHeaders: Record<string, string>,
   body: string | Uint8Array,
-  extras?: { errorMessage?: string | null; timedOut?: boolean; buyerFault?: boolean },
+  extras?: { errorMessage?: string | null; timedOut?: boolean; slow?: boolean; buyerFault?: boolean },
 ): DispatchFailure {
   return {
     done: false,
@@ -971,6 +982,7 @@ function dispatchFailure(
     responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body),
     errorMessage: extras?.errorMessage ?? null,
     ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
+    ...(extras?.slow ? { slow: true } : {}),
     ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
   }
 }
@@ -2233,15 +2245,17 @@ export class BuyerProxy {
 
   /**
    * A seller failed a request: count it against that seller and model. `outage`: a dropped request or a seller error,
-   * which an answer of the same model takes back once the seller was set aside. A hang or a broken stream is none.
+   * which an answer of the same model takes back once the seller was set aside. A hang or a broken stream is none;
+   * `doubtful` when it becomes one should the buyer's side turn out to be at fault.
    */
-  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage = false): void {
+  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage: boolean | 'doubtful' = false): void {
     const service = this._healthServiceKey(serviceId)
     const now = this._now()
     // The health book drops its oldest records: the failures an answer would take back went with this one.
     if (!this._sellerHealth.hasRecord(peerId, service)) this._outages.dropFailures(peerId, service)
     this._sellerHealth.recordFailure(peerId, service, now, reason, weight)
-    if (outage) this._outages.countFailure(peerId, service, weight, now)
+    if (outage === 'doubtful') this._outages.countDoubtful(peerId, service, weight, now)
+    else if (outage) this._outages.countFailure(peerId, service, weight, now)
     this._schedulePeerStatePersist()
   }
 
@@ -3596,11 +3610,11 @@ export class BuyerProxy {
     this._peerHealth.set(peerId, entry)
 
     if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', forgiveOutageFailures)
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', true)
     }
 
     // Also below the cooldown threshold: quick failures after it must not bring an early retry.
-    if (verdict.escalate && tookMs > PROBE_MAX_FAILURE_MS) this._outages.stopProbes(peerId)
+    if (verdict.escalate && tookMs > PROBE_MAX_FAILURE_MS) this._outages.stopProbes(peerId, fault === 'peer' ? 'seller' : 'connection')
     if (verdict.escalate && isCoolingDown(entry, now)) {
       this._outages.setAside(peerId, entry.failureStreak, tookMs, now)
       const seconds = Math.round((entry.cooldownUntil - now) / 1000)
@@ -3638,7 +3652,7 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
-        this._outages.stopProbes(peerId)
+        this._outages.stopProbes(peerId, 'seller')
         this._rememberPeerAnswerWithoutRecovery(peerId)
         this._schedulePeerStatePersist()
         return
@@ -3675,19 +3689,21 @@ export class BuyerProxy {
   /**
    * Undo failures that turned out not to be the sellers' fault.
    *
-   * After a suspend or a manual clear, `rollback` winds the streaks back to
-   * zero. After a buyer-side outage, a seller keeps what its own failures earned.
+   * After a suspend or a manual clear, the streaks go back to zero. After a
+   * buyer-side outage (`keepSellerOnly`), a seller keeps what its own failures
+   * earned. What stopped its early retries goes the same way.
    */
   private _rollbackPeerHealth(
     peerIds: readonly string[],
     why: string,
-    rollback: (entry: PeerHealthEntry) => PeerHealthEntry = resetPeerFailureStreak,
+    keepSellerOnly = false,
   ): void {
     let changed = false
     for (const peerId of peerIds) {
+      this._outages.rollBack(peerId, keepSellerOnly, this._now())
       const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, rollback(entry))
+      this._peerHealth.set(peerId, keepSellerOnly ? forgiveOutageFailures(entry) : resetPeerFailureStreak(entry))
       changed = true
     }
     if (changed) {
@@ -5927,7 +5943,10 @@ export class BuyerProxy {
           if (peerId === servedBy) continue
           if (servedBy === null && (!failure.sellerOnly || !buyerHealthy)) continue
           const detail = servedBy ? `${failure.description} (peer ${servedBy.slice(0, 12)}... served it)` : failure.description
-          this._recordSellerFailure(peerId, serviceId, detail, failure.weight, failure.sellerOnly && !failure.keep)
+          this._recordSellerFailure(peerId, serviceId, detail, failure.weight, outageOf(failure, !buyerHealthy))
+          // Another seller served it, so this one is to blame, also where nothing showed that when it failed. While
+          // an outage on the buyer's side is suspected it is not.
+          if (servedBy !== null && failure.keep && buyerHealthy) this._outages.stopProbes(peerId, failure.keep)
           log(`Peer ${peerId.slice(0, 12)}... ${detail}; counted against its ${serviceId} health.`)
         }
       }
@@ -6044,7 +6063,7 @@ export class BuyerProxy {
             if (result.outcome === 'seller-interrupted') {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
-                failure: { description: streamFailureDescription(result.reason), sellerOnly: true, keep: true, weight: 1 },
+                failure: { description: streamFailureDescription(result.reason), sellerOnly: true, keep: 'seller', weight: 1 },
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6373,7 +6392,7 @@ export class BuyerProxy {
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
       const failure = classifyFailedAttempt(result)
-      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, !failure.keep)
+      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, outageOf(failure))
     }
     return result
   }
@@ -6637,7 +6656,7 @@ export class BuyerProxy {
         buyerFault: responseFault === 'buyer' || noNewReserve,
       })) {
         return {
-          ...dispatchFailure(response.statusCode, responseHeaders, response.body),
+          ...dispatchFailure(response.statusCode, responseHeaders, response.body, { slow: latencyMs > PROBE_MAX_FAILURE_MS }),
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
@@ -7314,7 +7333,7 @@ export class BuyerProxy {
         failureResponse.body,
         fault === 'buyer'
           ? { errorMessage: message, buyerFault: true }
-          : { errorMessage: message, timedOut },
+          : { errorMessage: message, timedOut, slow: latencyMs > PROBE_MAX_FAILURE_MS },
       )
 
       // Once the seller started streaming, never fall back to another seller even if native

@@ -58,7 +58,8 @@ test('after a slow failure or a broken stream no quick failure brings a probe un
   const spoil: Array<(outages: OutageRecovery) => void> = [
     (outages) => outages.setAside(A, 3, 30_000, T),
     // Before it was ever set aside.
-    (outages) => outages.stopProbes(A),
+    (outages) => outages.stopProbes(A, 'seller'),
+    (outages) => outages.stopProbes(A, 'connection'),
   ]
   for (const slow of spoil) {
     const outages = new OutageRecovery()
@@ -70,6 +71,35 @@ test('after a slow failure or a broken stream no quick failure brings a probe un
     outages.setAside(A, 3, 50, T)
     assert.equal(outages.isProbeDue(A, T + 10_000), true)
   }
+})
+
+test('an outage on the buyer side takes back what stopped the probes, except what only the seller can cause', () => {
+  const probedAfter = (blocks: Array<'seller' | 'connection'>, keepSellerOnly: boolean): boolean => {
+    const outages = new OutageRecovery()
+    for (const why of blocks) outages.stopProbes(A, why)
+    outages.rollBack(A, keepSellerOnly, T)
+    outages.setAside(A, 3, 50, T)
+    return outages.isProbeDue(A, T + 10_000)
+  }
+  assert.equal(probedAfter(['connection'], true), true)
+  assert.equal(probedAfter(['seller', 'connection'], true), false)
+  assert.equal(probedAfter(['connection', 'seller'], true), false)
+  assert.equal(probedAfter(['seller'], false), true, 'the machine slept')
+})
+
+test('a doubtful failure is taken back only when the buyer side turns out to be at fault soon after', () => {
+  const takenBack = (rollBackAfter: number | null): number => {
+    const outages = new OutageRecovery()
+    outages.countDoubtful(A, 'model-x', 1, T - 10 * 60_000)
+    outages.countDoubtful(A, 'model-x', 0.5, T)
+    outages.countDoubtful(A, 'model-y', 1, T)
+    if (rollBackAfter !== null) outages.rollBack(A, true, T + rollBackAfter)
+    outages.setAside(A, 3, 50, T)
+    return outages.answered(A, 'model-x', T)
+  }
+  assert.equal(takenBack(null), 0)
+  assert.equal(takenBack(55_000), 0.5, 'the older hang stays')
+  assert.equal(takenBack(10 * 60_000), 0)
 })
 
 test('an answer takes back the failures of its model in an outage, not those of another or of a seller never set aside', () => {

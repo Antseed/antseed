@@ -105,8 +105,10 @@ describe('BuyerPaymentManager opening reserve', () => {
     expect(manager.isOpeningReservePending(SELLER)).toBe(false);
     const channelId = await manager.authorizeSpending(SELLER, mux, 10_000n);
     expect(manager.isOpeningReservePending(SELLER)).toBe(true);
+    expect(manager.getConfirmedReserve(SELLER)).toBe(0n);
     await manager.handleAuthAck(SELLER, { channelId });
     expect(manager.isOpeningReservePending(SELLER)).toBe(false);
+    expect(manager.getConfirmedReserve(SELLER)).toBeNull();
   });
 });
 
@@ -189,6 +191,7 @@ describe('BuyerPaymentNegotiator noNewReserve recovery', () => {
       }, mux);
       if (withExpiredPendingTopUp) {
         if (!manager.hasPendingReserveAuth(SELLER)) await manager.topUpReserve(SELLER, mux);
+        expect(manager.getConfirmedReserve(SELLER)).toBe(1_000_000n);
         const pendingMap = (manager as unknown as { _pendingReserveAuth: Map<string, { deadline: number }> })._pendingReserveAuth;
         const pending = pendingMap.get(SELLER);
         if (pending) pending.deadline = Math.floor(Date.now() / 1000) - 60;

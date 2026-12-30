@@ -7851,6 +7851,171 @@ test('a seller that broke streams keeps those failures and does not regain early
   assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 8, 'broken-stream failures must not be forgiven')
 })
 
+test('an answer after cooldown keeps failures of pinned timeouts and slow errors', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), () => Date.now(), priceAndTrustPreferences)
+  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', confirmedReserve: null, cumulativeSigned: '0' }))
+  let mode: 'ok' | 'pinned-timeout' | 'slow-500' = 'ok'
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === cheap.peerId && mode === 'pinned-timeout') {
+      t.mock.timers.setTime(Date.now() + 60_000)
+      throw new Error(`Request ${request.requestId} timed out`)
+    }
+    if (peer.peerId === cheap.peerId && mode === 'slow-500') {
+      t.mock.timers.setTime(Date.now() + 29_000)
+      return jsonResponse(request.requestId, 500, { error: 'upstream slow error' })
+    }
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const ask = (peer: PeerInfo) => invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'gpt-5', messages: [] } }))
+  for (let i = 0; i < 5; i += 1) {
+    await ask(pricier)
+    await ask(cheap)
+  }
+  mode = 'pinned-timeout'
+  for (let i = 0; i < 4; i += 1) {
+    t.mock.timers.setTime(Date.now() + 2_000)
+    await ask(cheap)
+  }
+  mode = 'slow-500'
+  for (let i = 0; i < 4; i += 1) {
+    t.mock.timers.setTime(Date.now() + 2_000)
+    await ask(cheap)
+  }
+  assert.ok(healthOf(proxy, cheap)?.cooldownUntil > Date.now())
+  const before = sellerHealthOf(proxy, cheap, Date.now()).failures
+  assert.ok(before > 5)
+  mode = 'ok'
+  t.mock.timers.setTime(Date.now() + 481_000)
+  assert.equal((await ask(cheap)).statusCode, 200)
+  assert.ok(sellerHealthOf(proxy, cheap, Date.now()).failures > 2, 'slow failures and pinned timeouts must not be forgiven')
+})
+
+test('an answer keeps the failures of automatic requests that took long to fail, whatever they ended in', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const ends: Array<[string, (requestId: string) => unknown]> = [
+    ['HTTP 500', (id) => jsonResponse(id, 500, { error: 'upstream' })],
+    ['HTTP 504', (id) => jsonResponse(id, 504, { error: 'upstream' })],
+    ['a dropped connection', () => { throw new Error('socket hang up') }],
+  ]
+  for (const [name, end] of ends) {
+    const { clock, proxy, cheap, pricier, send, ask } = makeRestartingSeller()
+    const node = (proxy as any)._node
+    const whole = node.sendRequest
+    let slow = true
+    node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      const response = await whole(peer, request)
+      if (!slow || peer.peerId !== cheap.peerId) return response
+      t.mock.timers.setTime(Date.now() + 4_000)
+      return end(request.requestId)
+    }
+    assert.deepEqual(await send(), [cheap.peerId, pricier.peerId], name)
+    slow = false
+    ;(proxy as any)._outages.setAside(cheap.peerId, 3, 50, clock.now())
+    await ask(cheap)
+    assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures > 0.9, name)
+  }
+})
+
+test('a hang that another seller made up for stops early requests, also before the buyer knew any seller', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  for (const suspected of [false, true]) {
+    const { clock, proxy, cheap, pricier, ask, send, state } = makeRestartingSeller()
+    state.down = true
+    state.whileFailing = () => { t.mock.timers.setTime(Date.now() + 60_000) }
+    if (suspected) {
+      // The buyer's own connection is in doubt: the hang shows nothing about the seller.
+      ;(proxy as any)._attribution._suppressedUntil = clock.now() + 1_000
+      ;(proxy as any)._attribution._lastSuppressedBy = 'correlated-failure'
+    }
+    assert.deepEqual(await send(), [cheap.peerId, pricier.peerId])
+    clock.advance(1_000)
+    for (let i = 0; i < 5; i += 1) await ask(pricier)
+    state.whileFailing = () => {}
+    for (let i = 0; i < 3; i += 1) {
+      clock.advance(2_000)
+      await ask(cheap)
+    }
+    assert.ok(healthOf(proxy, cheap)?.cooldownUntil > clock.now())
+    clock.advance(10_000)
+    assert.equal((proxy as any)._outages.isProbeDue(cheap.peerId, clock.now()), suspected)
+    const forgivable = (proxy as any)._outages.forgivable(cheap.peerId, (proxy as any)._healthServiceKey('gpt-5'), clock.now())
+    assert.ok(suspected ? forgivable > 3.9 : forgivable < 3.1, 'the hang is taken back only when the buyer was in doubt')
+  }
+})
+
+test('when the buyer loses its connection, a seller it could not reach is tried early after its next outage, one that answered late is not', async () => {
+  for (const reached of [false, true]) {
+    const { clock, proxy, cheap, pricier, ask } = makeRestartingSeller()
+    await ask(pricier)
+    await ask(cheap)
+    clock.advance(1_000)
+    if (reached) (proxy as any)._recordPeerFailure(cheap.peerId, 'seller-5xx', 'peer', 5_000)
+    for (const peerId of [cheap.peerId, pricier.peerId, 'c'.repeat(40)]) {
+      ;(proxy as any)._recordPeerFailure(peerId, 'request-failed', 'unknown', 5_000)
+    }
+    assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'correlated-failure')
+    ;(proxy as any)._outages.setAside(cheap.peerId, 3, 50, clock.now())
+    assert.equal((proxy as any)._outages.isProbeDue(cheap.peerId, clock.now() + 10_000), !reached)
+  }
+})
+
+test('a busy seller or one that refuses a request is no hanging one, however long it takes', () => {
+  const attempt = (statusCode: number, slow: boolean) =>
+    classifyFailedAttempt({ done: false, statusCode, responseBody: Buffer.from('{"error":"x"}'), responseHeaders: {}, errorMessage: null, slow }).keep
+  assert.deepEqual([429, 400, 500, 408].map((status) => attempt(status, true)), [undefined, undefined, 'seller', 'seller'])
+  assert.deepEqual([500, 408].map((status) => attempt(status, false)), [undefined, 'seller'])
+})
+
+test('a rolled-back buyer-side outage or sleep does not block early retries on a later quick outage', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const { cheap, pricier, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier, extra], [cheap, pricier, extra], permissiveRouter(), () => Date.now(), priceAndTrustPreferences)
+  ;(proxy as any)._node.getActiveBuyerChannels = () => [cheap, pricier, extra].map(({ peerId }) => ({ peerId, live: true, reserveCeiling: '1000000', confirmedReserve: null, cumulativeSigned: '0' }))
+  let mode: 'ok' | 'wake-timeout' | 'quick-500' = 'ok'
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    if (peer.peerId === cheap.peerId && mode === 'wake-timeout') {
+      t.mock.timers.setTime(Date.now() + 45_000)
+      throw new Error('socket hang up')
+    }
+    if (peer.peerId === cheap.peerId && mode === 'quick-500') {
+      t.mock.timers.setTime(Date.now() + 20)
+      return jsonResponse(request.requestId, 500, { error: 'restarting' })
+    }
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const ask = (peer: PeerInfo) => invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'gpt-5', messages: [] } }))
+  for (let i = 0; i < 5; i += 1) {
+    await ask(pricier)
+    await ask(cheap)
+  }
+  ;(proxy as any)._attribution.onHeartbeat(Date.now())
+  mode = 'wake-timeout'
+  await ask(cheap)
+  mode = 'ok'
+  t.mock.timers.setTime(Date.now() + 1_000)
+  const hb = (proxy as any)._attribution.onHeartbeat(Date.now())
+  assert.ok(hb?.rollbackPeerIds.includes(cheap.peerId))
+  ;(proxy as any)._rollbackPeerHealth(hb.rollbackPeerIds, 'machine resumed from sleep')
+
+  t.mock.timers.setTime(Date.now() + 65_000)
+  await ask(pricier)
+  mode = 'quick-500'
+  for (let i = 0; i < 3; i += 1) {
+    t.mock.timers.setTime(Date.now() + 2_000)
+    await ask(cheap)
+  }
+  assert.ok(healthOf(proxy, cheap)?.cooldownUntil > Date.now())
+  mode = 'ok'
+  t.mock.timers.setTime(Date.now() + 10_000)
+  attempts.length = 0
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.deepEqual(attempts, [cheap.peerId], 'a later quick outage still gets its early retry')
+})
+
 test('a slow answer without a stream is waited for when the buyer has too little data on the seller', async (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
   const { cheap, pricier } = makeModelSellers()

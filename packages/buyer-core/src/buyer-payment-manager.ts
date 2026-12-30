@@ -1087,6 +1087,11 @@ export class BuyerPaymentManager {
     return this._pendingReserveAuth.has(sellerPeerId);
   }
 
+  /** What the live channel has locked on-chain while a reserve or top-up is still unconfirmed; null when none is. */
+  getConfirmedReserve(sellerPeerId: string): bigint | null {
+    return this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? null;
+  }
+
   /** Whether the live channel's opening reserve is still unconfirmed: no AuthAck and no on-chain read has shown it. */
   isOpeningReservePending(sellerPeerId: string): boolean {
     return this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount === 0n;

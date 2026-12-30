@@ -44,6 +44,7 @@ describe('buyer payment channel summaries', () => {
   let store: ChannelStore;
   let node: AntseedNode;
   const getReserveCeiling = vi.fn(() => 1_000_000n);
+  const getConfirmedReserve = vi.fn((): bigint | null => null);
   // The live session with the seller is 'chat'.
   const getActiveSession = vi.fn(() => ({ sessionId: 'chat' }));
 
@@ -51,11 +52,12 @@ describe('buyer payment channel summaries', () => {
     dataDir = mkdtempSync(join(tmpdir(), 'antseed-buyer-channels-'));
     store = new ChannelStore(dataDir);
     node = new AntseedNode({ role: 'buyer' });
-    getReserveCeiling.mockClear();
+    getReserveCeiling.mockReset().mockReturnValue(1_000_000n);
+    getConfirmedReserve.mockReset().mockReturnValue(null);
     Object.assign(node, {
       _identity: { wallet: { address: buyerAddress } },
       _channelStore: store,
-      _buyerPaymentManager: { getReserveCeiling, getActiveSession },
+      _buyerPaymentManager: { getReserveCeiling, getConfirmedReserve, getActiveSession },
     });
     for (const channel of [
       makeChannel('chat'),
@@ -94,13 +96,14 @@ describe('buyer payment channel summaries', () => {
     }
   });
 
-  it('tells what a live session has locked while its top-up is on its way', () => {
-    const confirmed = () => node.getActiveBuyerChannels().find((channel) => channel.channelId === 'chat')?.confirmedReserve;
-    expect(confirmed()).toBeNull();
-    store.upsertChannel(makeChannel('chat', { reserveAuthPending: true, confirmedReserveAmount: '400000' }));
-    expect(confirmed()).toBe('400000');
+  it('tells what a live session has locked while its top-up is on its way, also when the stored row missed the top-up', () => {
+    const channel = (id: string) => node.getActiveBuyerChannels().find(({ channelId }) => channelId === id);
+    expect(channel('chat')?.confirmedReserve).toBeNull();
+    getReserveCeiling.mockReturnValue(2_000_000n);
+    getConfirmedReserve.mockReturnValue(1_000_000n);
     store.upsertChannel(makeChannel('chat', { reserveAuthPending: false, confirmedReserveAmount: '1000000' }));
-    expect(confirmed()).toBeNull();
+    expect(channel('chat')).toMatchObject({ reserveCeiling: '2000000', confirmedReserve: '1000000' });
+    expect(channel('video')?.confirmedReserve).toBeNull();
   });
 
   it('marks only the live session live and gives older active rows no reserve', () => {
