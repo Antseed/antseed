@@ -691,7 +691,7 @@ function postStreamOverHttp10(port: number, secret: string, body: string): Promi
     socket.setEncoding('utf8')
     socket.setTimeout(3_000, () => socket.destroy(new Error('no whole reply in time')))
     socket.on('data', (chunk) => { reply += chunk })
-    socket.once('error', reject)
+    socket.once('error', (error) => reject(Object.assign(error, { reply })))
     socket.once('end', () => resolve(reply))
   })
 }
@@ -771,6 +771,43 @@ test('how a stream ended reaches the client, also one that takes it up again', {
         assert.equal(recorded.status, failed ? 502 : 200)
       } finally {
         release()
+        await gateway.stop()
+        await buyer.close()
+        accounting.dispose()
+        cleanup()
+      }
+    })
+  }
+})
+
+test('a stream that breaks off is a failed transfer for an HTTP/1.0 client too', { timeout: 30_000 }, async (t) => {
+  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+  for (const resumable of [false, true]) {
+    await t.test(resumable ? 'kept for a retry' : 'passed on', async () => {
+      const { store, dir, cleanup } = tempDataDir()
+      const buyer = await fakeBuyer((res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write(partial)
+        setTimeout(() => res.destroy(), 50)
+      })
+      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
+      streamResume.prepare()
+      const gateway = new GatewayServer({
+        store,
+        accounting,
+        buyerPort: buyer.port,
+        identityAddress: async () => null,
+        spendFeedState: () => 'reporting' as const,
+        refreshSpendFeed: async () => {},
+        ...(resumable ? { streamResume } : {}),
+      })
+      try {
+        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+        const port = await gateway.start()
+        const reply = postStreamOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+        await assert.rejects(reply, (error: NodeJS.ErrnoException & { reply: string }) => error.code === 'ECONNRESET' && error.reply.endsWith(partial))
+      } finally {
         await gateway.stop()
         await buyer.close()
         accounting.dispose()

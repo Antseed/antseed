@@ -10961,6 +10961,8 @@ async function streamOverHttp(options: {
   statusCode?: number
   sellerHeaders?: Record<string, string>
   method?: string
+  /** Headers the client sends beside its usual ones. */
+  clientHeaders?: Record<string, string>
   /** How the seller's chunks split `frames`: as one, by the byte, or as one that is also the last. */
   chunks?: 'one' | 'bytes' | 'last'
   /** The chunks the seller sends after `frames`; when it closes, the last of them ends the stream. */
@@ -10980,8 +10982,10 @@ async function streamOverHttp(options: {
   const recordPeerFailure = (proxy as any)._recordPeerFailure.bind(proxy)
   ;(proxy as any)._recordPeerFailure = (...args: unknown[]) => { peerFailed = true; recordPeerFailure(...args) }
   let signal: AbortSignal | undefined
+  let sentHeaders: Record<string, string> = {}
   ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks, requestOptions: NodeRequestOptions) => {
     signal = requestOptions.signal
+    sentHeaders = sent.headers
     const start = { requestId: sent.requestId, statusCode, headers: options.sellerHeaders ?? { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
     callbacks.onResponseStart?.(start, { streaming: true })
     const { chunks = 'one' } = options
@@ -11006,7 +11010,7 @@ async function streamOverHttp(options: {
   try {
     const { port } = server.address() as AddressInfo
     const outcome = await (options.request ?? ((toPort, toPath, toBody) => collectStreamingHttpOutcome(
-      (onResponse) => httpRequest({ hostname: '127.0.0.1', port: toPort, path: toPath, method: options.method ?? 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': Buffer.byteLength(toBody) } }, onResponse),
+      (onResponse) => httpRequest({ hostname: '127.0.0.1', port: toPort, path: toPath, method: options.method ?? 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': Buffer.byteLength(toBody), ...options.clientHeaders } }, onResponse),
       { body: toBody },
     )))(port, path, body, replyClosed)
     assert.equal(outcome.timedOut, false)
@@ -11022,6 +11026,7 @@ async function streamOverHttp(options: {
       failureReason: finished?.['failure_reason'],
       peerFailed,
       routerResults,
+      sentHeaders,
     }
   } finally {
     server.closeAllConnections()
@@ -11235,6 +11240,92 @@ test('the error trailer is announced only on a reply that can carry it', { timeo
   assert.ok(raw.endsWith(frames))
 })
 
+test('a client that asks for it gets the end of a stream only once it is known how the stream ended', async (t) => {
+  const clientHeaders = { 'x-antseed-hold-stream-end': '1' }
+  const messagesWhole = MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop')
+  const responsesEnd = (status: string) => namedEvent(`response.${status}`, { response: { id: 'r1', status, output: [] } })
+  const stops = /\[DONE\]|"finish_reason":"|message_stop|"stop_reason":"|response\.(?:completed|incomplete)/
+  const failures: Array<[label: string, options: Parameters<typeof streamOverHttp>[0], error: RegExp]> = [
+    ['Chat, held open until the timeout', { frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE + DONE, end: 'timeout' }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['Chat with no [DONE], held open until the timeout', { frames: CHAT_HALF + CHAT_STOP, end: 'timeout' }, /\ndata: \{"error":\{/],
+    ['Chat, one byte at a time', { frames: CHAT_HALF + CHAT_STOP + DONE, end: 'timeout', chunks: 'bytes' }, /\ndata: \{"error":\{/],
+    ['Messages, held open until the timeout', { ...NATIVE_MESSAGES, frames: messagesWhole, end: 'timeout' }, /event: error\ndata: \{"type":"error","error":\{"type":"api_error","message":"The seller did not finish the answer"/],
+    ['Responses, held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + responsesEnd('completed'), end: 'timeout' }, /event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted","message":"The seller did not finish the answer"/],
+    ['Responses incomplete, held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + responsesEnd('incomplete'), end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
+    ['translated, held open until the timeout', { path: '/v1/messages', frames: CHAT_HALF + CHAT_STOP + DONE, end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
+    ['an error event after [DONE], which clients no longer read', { frames: CHAT_HALF + CHAT_STOP + DONE + ERROR_EVENT }, /\ndata: \{"error":\{/],
+    ['more text after the finish reason', { frames: CHAT_HALF + CHAT_STOP + CHAT_HALF }, /\ndata: \{"error":\{/],
+  ]
+  for (const [label, options, error] of failures) {
+    await t.test(label, async () => {
+      const run = await streamOverHttp({ ...options, clientHeaders })
+      assert.equal(run.ended, 'told')
+      assert.match(run.outcome.body, /half/)
+      assert.match(run.outcome.body, error)
+      assert.doesNotMatch(run.outcome.body, stops, 'never both an error and an end')
+      assert.equal(run.outcome.body.split(/data: \{(?:"type":"error"|"error")/).length - 1, 1, 'one error')
+      assert.equal(run.telemetry, 'failed')
+      assert.ok(!run.routerResults.includes(true), 'no success for the seller')
+      assert.equal(run.sentHeaders['x-antseed-hold-stream-end'], undefined, 'the seller does not get the header')
+    })
+  }
+
+  const wholes: Array<[label: string, options: Parameters<typeof streamOverHttp>[0]]> = [
+    ['Chat', { frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE + DONE }],
+    ['Chat with the usage cut after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + CHAT_USAGE.slice(0, -10) }],
+    ['Chat, connection lost', { frames: CHAT_HALF + CHAT_STOP + DONE, end: LOST }],
+    ['Messages', { ...NATIVE_MESSAGES, frames: messagesWhole }],
+    ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + responsesEnd('completed') }],
+    ['another format', { frames: namedEvent('image_generation.partial_image', { b64_json: 'AAAA' }) }],
+  ]
+  for (const [label, options] of wholes) {
+    for (const chunks of ['one', 'bytes'] as const) {
+      await t.test(`${label}, whole, seller chunks: ${chunks}`, async () => {
+        const run = await streamOverHttp({ ...options, chunks, clientHeaders })
+        assert.equal(run.outcome.body, options.frames)
+        assert.equal(run.ended, 'whole')
+        assert.equal(run.telemetry, 'success')
+      })
+    }
+  }
+
+  await t.test('half, connection lost: broken off as without it, with all the seller sent', async () => {
+    const frames = CHAT_HALF + CHAT_HALF.slice(0, -10)
+    const run = await streamOverHttp({ frames, end: LOST, clientHeaders })
+    assert.equal(run.ended, 'broken off')
+    assert.equal(run.outcome.body, frames)
+  })
+})
+
+test('an HTTP/1.0 client sees a stream that did not finish as a failed transfer', async (t) => {
+  for (const [label, frames, end, failed] of [
+    ['half, closes', CHAT_HALF, 'closes', true],
+    ['half, connection lost', CHAT_HALF, LOST, true],
+    ['half, timeout', CHAT_HALF, 'timeout', true],
+    ['whole', CHAT_HALF + CHAT_STOP + DONE, 'closes', false],
+  ] as const) {
+    await t.test(label, async () => {
+      let raw = ''
+      let seen = ''
+      await streamOverHttp({
+        frames,
+        end,
+        request: (port, path, body) => new Promise((resolve) => {
+          const socket = connect(port, '127.0.0.1', () => {
+            socket.write(`POST ${path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
+          })
+          socket.on('data', (chunk) => { raw += chunk.toString() })
+          socket.once('end', () => { seen ||= 'end' })
+          socket.once('error', (error: NodeJS.ErrnoException) => { seen ||= error.code ?? 'error' })
+          socket.once('close', () => resolve({ statusCode: 200, headers: {}, trailers: {}, body: raw, endedCleanly: !failed, complete: !failed, failed, timedOut: false }))
+        }),
+      })
+      assert.ok(raw.endsWith(frames), 'the client gets all the seller sent')
+      assert.equal(seen, failed ? 'ECONNRESET' : 'end')
+    })
+  }
+})
+
 test('a translated stream whose end came before the last of its text is never a whole one', async (t) => {
   const responsesEnd = namedEvent('response.completed', { response: { id: 'r1', status: 'completed', output: [] } })
   const sellers = {
@@ -11377,7 +11468,7 @@ test('a broken stream that cannot be flushed is destroyed at once', async (t) =>
   assert.equal(run.ended, 'broken off')
   assert.doesNotMatch(run.outcome.body, /Proxy error/)
   assert.equal(flushes, 1)
-  const flushLimits = timeouts.mock.calls.filter((call) => call.arguments[1] === 5_000 && String(call.arguments[0]).includes('socket.destroy'))
+  const flushLimits = timeouts.mock.calls.filter((call) => call.arguments[1] === 5_000 && String(call.arguments[0]).includes('abortReply'))
   assert.deepEqual(flushLimits.map((call) => (call.result as unknown as { _destroyed: boolean })._destroyed), [true])
 })
 
@@ -11486,7 +11577,7 @@ test('a slow reader gets all that was sent before a stream is broken off', async
   })
   assert.equal(run.outcome.body.length, frames.length)
   assert.equal(run.ended, 'broken off')
-  const flushLimits = timeouts.mock.calls.filter((call) => call.arguments[1] === 5_000 && String(call.arguments[0]).includes('socket.destroy'))
+  const flushLimits = timeouts.mock.calls.filter((call) => call.arguments[1] === 5_000 && String(call.arguments[0]).includes('abortReply'))
   assert.equal(flushLimits.length, 1)
   assert.equal((flushLimits[0]!.result as unknown as { _destroyed: boolean })._destroyed, true, 'its time limit ends with it')
   assert.equal(run.clientLeft, false)

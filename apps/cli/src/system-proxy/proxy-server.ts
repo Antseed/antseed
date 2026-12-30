@@ -15,7 +15,7 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
-import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer } from '../http/stream-interruption.js'
+import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, streamErrorEvent, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -507,7 +507,7 @@ export class SystemProxyServer {
       if (res.destroyed || res.writableEnded) return
       const streamError = readStreamErrorTrailer(proxyRes)
       if (streamError) log(`responses sse error: ${streamError.message}`)
-      for (const out of [...adapter.feed(Buffer.alloc(0), true), ...(streamError ? adapter.error(streamError) : [])]) {
+      for (const out of adapter.feed(Buffer.alloc(0), true, streamError)) {
         res.write(out)
       }
       res.end()
@@ -849,6 +849,8 @@ export class ConversationSseAdapter {
   private readonly scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
   private text = ''
+  /** The answer is whole: the client is told once the buyer's reply has ended, which can still say it failed. */
+  private answered = false
   private done = false
   private readonly createdAt: number
 
@@ -888,7 +890,8 @@ export class ConversationSseAdapter {
     }
     if (!data) return []
     if (data.trim() === '[DONE]') {
-      return [this.finish()]
+      this.answered = true
+      return []
     }
     const parsed = parseJsonObject(data)
     if (!parsed) return []
@@ -896,15 +899,14 @@ export class ConversationSseAdapter {
     if (errorMessage !== null) {
       return this.error(errorMessage)
     }
+    if (this.answered) return []
     const out: Buffer[] = []
     const delta = extractChatTextDelta(parsed)
     if (delta.length > 0) {
       this.text += delta
       out.push(this.event('in_progress', false))
     }
-    if (chatFinished(parsed)) {
-      out.push(this.finish())
-    }
+    if (chatFinished(parsed)) this.answered = true
     return out
   }
 
@@ -986,36 +988,38 @@ export class ResponsesSseNormalizer {
   private readonly decoder = new TextDecoder()
   private responseId: string | null = null
   private messageItemId: string | null = null
-  /** Its last event, or an error, was passed on in a form clients can read. */
+  /** An error was passed on in a form clients can read. */
+  private failed = false
+  /** Its last event came: that and all after it is held until the buyer's reply has ended, which can still say it failed. */
   private ended = false
+  private held: Buffer[] = []
 
   constructor(
     private readonly options: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
   ) {}
 
-  feed(chunk: Buffer, done: boolean): Buffer[] {
-    const out: Buffer[] = []
+  /** `failure`: how the buyer says the reply failed once it is `done`; the client gets it unless an event already told it. */
+  feed(chunk: Buffer, done: boolean, failure: StreamError | null = null): Buffer[] {
     const text = this.decoder.decode(chunk, { stream: !done })
+    const out = this.scanner.push(text).flatMap((block) => this.pass(block))
+    if (!done) return out
 
-    for (const block of this.scanner.push(text)) {
-      out.push(Buffer.from(this.normalizeBlock(block), 'utf8'))
-    }
-
-    if (done) {
-      const trailing = this.scanner.flush()
-      if (trailing && trailing.trim().length > 0) {
-        out.push(Buffer.from(this.normalizeBlock(trailing), 'utf8'))
-      }
-    }
-
-    return out
+    const trailing = this.scanner.flush()
+    if (trailing && trailing.trim().length > 0) out.push(...this.pass(trailing))
+    if (failure && !this.failed) out.push(...this.pass(streamErrorEvent('openai-responses', failure).trimEnd()))
+    return [...out, ...this.held]
   }
 
-  /** Tells the client the stream failed, unless its last event already said how it ended. */
-  error(failure: { code: string; message: string }): Buffer[] {
-    if (this.ended) return []
-    const data = JSON.stringify({ type: 'error', code: failure.code, message: failure.message, param: null })
-    return [Buffer.from(this.normalizeBlock(`event: error\ndata: ${data}`), 'utf8')]
+  /** What passes on now that `block` came: a failure takes the place of what is held. */
+  private pass(block: string): Buffer[] {
+    const event = Buffer.from(this.normalizeBlock(block), 'utf8')
+    if (this.failed) {
+      this.held = []
+      return [event]
+    }
+    if (!this.ended) return [event]
+    this.held.push(event)
+    return []
   }
 
   private normalizeBlock(block: string): string {
@@ -1023,7 +1027,8 @@ export class ResponsesSseNormalizer {
     const event = frame?.event?.trim()
     const parsed = frame ? parseJsonObject(frame.data) : null
     const type = parsed && (event || parsed['type'])
-    if (type === 'error' || type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') this.ended = true
+    if (type === 'error' || type === 'response.failed') this.failed = true
+    if (type === 'response.completed' || type === 'response.incomplete') this.ended = true
     if (!frame || !event) {
       return `${block}\n\n`
     }

@@ -3,7 +3,7 @@ import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
-import { addStreamErrorTrailer, STREAM_ERROR_TRAILER_HEADER } from '../http/stream-interruption.js'
+import { abortReply, addStreamErrorTrailer, STREAM_ERROR_TRAILER_HEADER, streamErrorEvent } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService, routingServiceFreeStatus } from './routing-services.js'
@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
+  ANTSEED_HOLD_STREAM_END_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
@@ -186,7 +187,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, isSseContentType, readAnswerBody, SseStreamTracker, StreamEndHold, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -957,7 +958,10 @@ const brokenOffByProxy = new WeakSet<ServerResponse>()
 /** How long a reader that is slow, or has stopped reading, may keep a reply open that is being broken off. */
 const BROKEN_REPLY_FLUSH_MS = 5_000
 
-/** Breaks a reply off without a clean end, once what was written has gone out: a slow reader still gets it, within `BROKEN_REPLY_FLUSH_MS`. */
+/**
+ * Breaks a reply off without a clean end, once what was written has gone out: a slow reader still gets it, within
+ * `BROKEN_REPLY_FLUSH_MS`. A reply that is not sent in chunks is reset (`abortReply`).
+ */
 function breakOffReply(res: ServerResponse): void {
   brokenOffByProxy.add(res)
   const { socket } = res
@@ -965,10 +969,10 @@ function breakOffReply(res: ServerResponse): void {
     res.destroy()
     return
   }
-  const giveUp = setTimeout(() => socket.destroy(), BROKEN_REPLY_FLUSH_MS)
+  const giveUp = setTimeout(() => abortReply(res), BROKEN_REPLY_FLUSH_MS)
   socket.once('close', () => clearTimeout(giveUp))
   try {
-    res.write('', () => socket.destroySoon())
+    res.write('', () => (res.chunkedEncoding ? socket.destroySoon() : abortReply(res)))
   } catch {
     clearTimeout(giveUp)
     socket.destroy()
@@ -6440,6 +6444,7 @@ export class BuyerProxy {
       // Legacy desktop builds (pre AntStation → VPR rename) still send this.
       'x-antstation-session-id': _antstationSession,
       'x-antseed-capture-response-auth-preimages': captureResponseAuthPreimages,
+      [ANTSEED_HOLD_STREAM_END_HEADER]: holdStreamEnd,
       ...headersForPeer
     } = serializedReq.headers
     const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
@@ -6710,6 +6715,8 @@ export class BuyerProxy {
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
+    // Set when the client asked for the stream's end to wait until it is known how it ended (`ANTSEED_HOLD_STREAM_END_HEADER`).
+    let endHold = null as StreamEndHold | null
     // Asked once the seller's stream has ended, before the adapter ends the client's; answered once.
     let droppedAnswer: boolean | undefined
     const adapterDroppedAnswer = (): boolean =>
@@ -6719,6 +6726,14 @@ export class BuyerProxy {
     // Ends a started stream that failed. A client that was `told` in the stream gets a normal end, with a
     // trailer, which the gateway and the system proxy pass on; any other must not take what it got for a whole answer.
     const endFailedStream = (told: boolean, code: string, message: string): void => {
+      if (endHold?.holding) {
+        // Never a timeout's own message: apps repeat a request on one, and this answer may be charged for already.
+        const reason = code === 'upstream_stream_interrupted' ? 'The seller did not finish the answer' : message
+        res.write(streamErrorEvent(requestProtocol, { code, message: reason }))
+        told = true
+      } else if (endHold) {
+        res.write(endHold.release())
+      }
       if (!told) {
         breakOffReply(res)
         return
@@ -6742,7 +6757,7 @@ export class BuyerProxy {
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       flushStreamHead()
-      res.write(Buffer.from(bytes))
+      res.write(endHold ? endHold.push(bytes) : Buffer.from(bytes))
       clientTracker?.feed(bytes)
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
@@ -6784,6 +6799,7 @@ export class BuyerProxy {
             // Transfer-Encoding and Trailer are never passed on (`withoutRouterHeaders`).
             advertisedStreamErrorTrailer = streamsAnswer && res.useChunkedEncodingByDefault !== false
             if (advertisedStreamErrorTrailer) streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
+            if (holdStreamEnd?.trim() === '1' && streamsAnswer && isSseContentType(streamingHeaders['content-type'])) endHold = new StreamEndHold()
             if (streamResponseAdapter) {
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
               traceFor(res)?.noteFirstByte(at)
@@ -6940,7 +6956,7 @@ export class BuyerProxy {
               if (trace && interruptionReason) trace.interrupted ??= 'seller'
               endFailedStream(clientEnding === 'failed', 'upstream_stream_interrupted', 'The seller did not finish the answer')
             } else {
-              res.end()
+              res.end(endHold?.release())
             }
           }
           // Auto-routing logs it with the other attempts' failures.
@@ -7122,7 +7138,7 @@ export class BuyerProxy {
           // A reply with no body, or with an error status, already said all it can: only the local limit cuts an error's body short.
           const saidAll = !streamsAnswer && streamedStatusCode >= 200 && (streamedStatusCode < 300 || !hitBufferLimit)
           if (saidAll || (finishedAnswer !== null && clientEnding !== 'failed')) {
-            res.end()
+            res.end(endHold?.release())
           } else {
             // A client with a whole answer needs no abort, only the trailer: except at the local
             // limit, where what came after that answer was dropped.

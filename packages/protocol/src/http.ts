@@ -9,6 +9,12 @@ export const ANTSEED_STREAMING_RESPONSE_HEADER = 'x-antseed-streaming';
  * change mid-run (the desktop's Private chat) sends it on every request.
  */
 export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
+/**
+ * `1` holds back the last events of a streamed answer until the buyer knows how the stream ended: a failure
+ * after them then comes as an error event in their place. For clients that cannot read the reply's trailers,
+ * such as Fetch, and read it to its end. The buyer reads it; no seller gets it.
+ */
+export const ANTSEED_HOLD_STREAM_END_HEADER = 'x-antseed-hold-stream-end';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
 export const VIDEO_DOWNLOAD_STREAM_VERSION = 'video-stream-v1';
 /** Default maximum size (bytes) for a streamed native-video download (512 MiB). */

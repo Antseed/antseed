@@ -6,3 +6,7 @@
   - A stream that ends in an error is recorded by the gateway as failed, and a retry asks again instead of getting the same broken answer back.
   - An error with nothing in it, such as `{"error":null}` on its own, counts as an error everywhere. A normal event that says `"error":null` stays a normal event.
   - A seller that finishes an answer but holds the stream open until the timeout no longer gets credit for it.
+  - An HTTP/1.0 client, whose answer ends when the connection closes, gets a connection reset for one that broke off.
+  - The system proxy tells an app that an answer failed also when it fails after its last event. Before, the app got that event and a normal end.
+  - A client that cannot read trailers can send `x-antseed-hold-stream-end: 1`: a streamed answer that fails after its last event then ends with an error event instead of that last event.
+- Desktop: a chat reply whose seller finishes the answer but holds the stream open until the timeout ends with an error, not as a finished reply.

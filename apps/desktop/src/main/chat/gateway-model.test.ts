@@ -313,6 +313,12 @@ test('each desktop chat sends its own session id, so chats that open alike stay 
   assert.equal(two.headers?.['x-vpr-session-id'], 'conv-2');
 });
 
+test('a chat asks for the end of a stream to wait until it is known how it ended, on every protocol', () => {
+  for (const protocol of ['openai-chat-completions', 'openai-responses', 'anthropic-messages'] as const) {
+    assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol, supportsImages: false }).headers?.['x-antseed-hold-stream-end'], '1', protocol);
+  }
+});
+
 test('a seller that only advertises the TEE verifier, unchecked, doesn\'t make a model TEE', () => {
   const advertised = { peerId: 'a', inputUsdPerMillion: 1, outputUsdPerMillion: 2, advertisedVerifierIds: ['antseed-verifier'] };
   assert.equal(toChatModel({ id: 'm', peers: [advertised] }).tee, false);

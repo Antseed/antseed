@@ -1,4 +1,5 @@
 import type * as http from 'node:http'
+import type { ServiceApiProtocol } from '@antseed/api-adapter'
 
 export const STREAM_ERROR_CODE_TRAILER = 'x-antseed-stream-error'
 export const STREAM_ERROR_MESSAGE_TRAILER = 'x-antseed-stream-error-message'
@@ -16,6 +17,23 @@ export function sanitizeStreamErrorTrailerValue(value: string, fallback: string)
 export interface StreamError {
   code: string
   message: string
+}
+
+/** The error event that tells a client of `protocol` its stream failed. */
+export function streamErrorEvent(protocol: ServiceApiProtocol | null, { code, message }: StreamError): string {
+  if (protocol === 'openai-responses') return `event: error\ndata: ${JSON.stringify({ type: 'error', code, message, param: null })}\n\n`
+  if (protocol === 'anthropic-messages') return `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message } })}\n\n`
+  return `data: ${JSON.stringify({ error: { message, type: code } })}\n\n`
+}
+
+/**
+ * Closes the connection of a reply that failed, so its client sees a failed transfer. A reply that is not sent in
+ * chunks (HTTP/1.0) also ends when its connection closes: only a reset tells the two apart.
+ */
+export function abortReply(res: http.ServerResponse): void {
+  const { socket } = res
+  if (res.headersSent && !res.chunkedEncoding && socket && !socket.destroyed) socket.resetAndDestroy()
+  else res.destroy()
 }
 
 /** Whether `res`, sent with `status` and `headers`, goes out in chunks: Node refuses a `Trailer` header on any other reply. */

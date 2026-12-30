@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { classifySellerStream, isEmptyAnswer, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, SseStreamTracker, StreamEndHold, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
 import { repeatSseFrameBeyondInspectionLimit } from './proxy-test-support.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
@@ -777,4 +777,26 @@ test('an unclosed trailing event after an empty stream does not mark streamState
   ] as const) {
     assert.equal(summarize(body).streamState, state, label)
   }
+})
+
+test('a held stream passes its text on at once, and its end when released', () => {
+  const crlf = (text: string) => text.replaceAll('\n', '\r\n')
+  const half = chatFrame({ content: 'half' })
+  const end = `${chatFrame({}, 'stop')}data: [DONE]\n\n`
+  for (const [label, body] of [['LF', half + end], ['CRLF', crlf(half + end)]] as const) {
+    for (const size of [1, 7, body.length]) {
+      const hold = new StreamEndHold()
+      let passed = ''
+      for (let at = 0; at < body.length; at += size) passed += hold.push(Buffer.from(body.slice(at, at + size)))
+      assert.equal(passed, half, `${label}, ${size} bytes at a time`)
+      assert.equal(hold.holding, true)
+      assert.equal(hold.release(), end)
+      assert.equal(hold.holding, false)
+    }
+  }
+  const quoting = chatFrame({ content: 'data: [DONE]' })
+  const hold = new StreamEndHold()
+  assert.equal(hold.push(Buffer.from(`${quoting}: keepalive\n\ndata: {"cut`)), `${quoting}: keepalive\n\n`)
+  assert.equal(hold.holding, false)
+  assert.equal(hold.release(), 'data: {"cut')
 })

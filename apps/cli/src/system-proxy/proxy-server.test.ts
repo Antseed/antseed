@@ -377,7 +377,7 @@ test('ConversationSseAdapter: converts chat completions SSE into conversation ev
     '',
   ].join('\n')
 
-  const output = adapter.feed(Buffer.from(input), false).map((chunk) => chunk.toString('utf8')).join('')
+  const output = adapter.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
   assert.ok(output.includes('"conversation_id":"conv-1"'))
   assert.ok(output.includes('"id":"assistant-1"'))
   assert.ok(output.includes('"parts":["hi"]'))
@@ -573,7 +573,7 @@ test('ConversationSseAdapter: finishes once at [DONE] with no space after the co
   })
 
   const output = adapter
-    .feed(Buffer.from('data:{"choices":[{"delta":{"content":"hi"}}]}\n\ndata:[DONE]\n\n'), false)
+    .feed(Buffer.from('data:{"choices":[{"delta":{"content":"hi"}}]}\n\ndata:[DONE]\n\n'), true)
     .map((chunk) => chunk.toString('utf8'))
     .join('')
   assert.equal(output.split('"status":"finished_successfully"').length - 1, 1, output)
@@ -1358,6 +1358,7 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
   const partial = 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
     + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"partial"}\n\n'
   const failed = 'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_1","status":"failed"}}\n\n'
+  const last = (status: 'completed' | 'incomplete') => `event: response.${status}\ndata: {"type":"response.${status}","response":{"id":"resp_1","status":"${status}"}}\n\n`
   let frames = ''
   let trailer = true
   const buyer = await startFakeBuyerProxy((_req, res) => {
@@ -1369,8 +1370,14 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
   })
   const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
   try {
-    for (const [label, body, withTrailer, errors, failures] of [
+    for (const [label, body, withTrailer, errors, failures, ends = 0] of [
       ['the stream itself says nothing', partial, true, 1, 0],
+      ['the answer completed first', partial + last('completed'), true, 1, 0],
+      ['the answer completed first, with [DONE]', partial + last('completed') + 'data: [DONE]\n\n', true, 1, 0],
+      ['the answer stopped at its limit first', partial + last('incomplete'), true, 1, 0],
+      ['the answer completed first, and the stream then said it failed', partial + last('completed') + failed, true, 0, 1],
+      ['no trailer, the answer completed', partial + last('completed'), false, 0, 0, 1],
+      ['no trailer, the answer stopped at its limit', partial + last('incomplete'), false, 0, 0, 1],
       ['the stream already said it', partial + failed, true, 0, 1],
       ['an error event whose data loses its name', partial + 'event: error\ndata: [DONE]\n\n', true, 1, 0],
       ['a failure event whose data loses its name', partial + 'event: response.failed\ndata: [DONE]\n\n', true, 1, 0],
@@ -1391,6 +1398,53 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       assert.equal(outcome.body.split('event: error\n').length - 1, errors, label)
       assert.equal(outcome.body.split('event: response.failed\n').length - 1, failures, label)
       assert.equal(outcome.body.includes('The seller did not finish'), errors === 1, label)
+      assert.equal(outcome.body.split(/"status":"(?:completed|incomplete)"/).length - 1, ends, label)
+    }
+  } finally {
+    await proxy.stop()
+    await buyer.close()
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('ResponsesSseNormalizer: passes text on at once, and the last event once the stream has ended', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse' })
+  const delta = 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+  const completed = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1"}}\n\n'
+  assert.equal(normalizer.feed(Buffer.from(delta), false).join(''), delta)
+  assert.equal(normalizer.feed(Buffer.from(completed), false).join(''), '')
+  assert.equal(normalizer.feed(Buffer.alloc(0), true).join(''), completed)
+})
+
+test('Proxy: tells a conversation client its answer failed when the buyer says so after the last chunk', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  let failed = true
+  const buyer = await startFakeBuyerProxy((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close', trailer: STREAM_ERROR_TRAILER_HEADER })
+    res.write('data: {"choices":[{"delta":{"content":"whole"},"finish_reason":null}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+    if (failed) res.addTrailers({ [STREAM_ERROR_CODE_TRAILER]: 'upstream_stream_interrupted', [STREAM_ERROR_MESSAGE_TRAILER]: 'The seller did not finish' })
+    res.end()
+    return true
+  })
+  const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+  try {
+    for (failed of [true, false]) {
+      const outcome = await httpsStreamRequest({
+        port: proxy.innerTlsPort,
+        servername: 'conversation.com',
+        caCert: caKeys.certPem,
+        path: '/profile-api/conversation',
+        body: Buffer.from(JSON.stringify({
+          model: 'model-default',
+          conversation_id: 'conv-late-1',
+          parent_message_id: 'parent-1',
+          messages: [{ id: 'user-1', author: { role: 'user' }, content: { parts: ['hi'] } }],
+        })),
+      })
+      assert.equal(outcome.endedCleanly, true)
+      assert.match(outcome.body, /"parts":\["whole"\]/)
+      assert.equal(outcome.body.includes('"error":"The seller did not finish"'), failed)
+      assert.equal(outcome.body.includes('"status":"finished_successfully"'), !failed)
     }
   } finally {
     await proxy.stop()

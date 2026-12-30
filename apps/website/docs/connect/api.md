@@ -223,6 +223,8 @@ Non-streaming responses carry telemetry headers:
 
 Streaming responses carry only the request id, seller identity, price and route-selection headers, plus `x-antseed-first-token-ms`, because token counts are not known when headers are sent. For authoritative per-channel totals, run `antseed buyer metering`.
 
+A streaming response that fails after it started says so in the `x-antseed-stream-error` and `x-antseed-stream-error-message` trailers, when it ends normally. Clients that cannot read trailers, such as `fetch`, can send `x-antseed-hold-stream-end: 1`: the buyer then holds back the stream's last events until it knows how the stream ended, and sends an error event in their place if it failed. Use it with a client that reads the response to its end.
+
 ## Errors
 
 | Status | Code | Meaning |
