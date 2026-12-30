@@ -22,6 +22,7 @@ import { AntseedBillingAudits, BillingCodes } from "../../verification/modules/A
 import { AntseedVerificationRewards } from "../../verification/AntseedVerificationRewards.sol";
 import { AntseedKbfAuditsV2 } from "../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../verification/modules/AntseedTeeAttestationAudits.sol";
+import { BillingPenalties } from "./modules/BillingPenalties.sol";
 import { MockERC8004Registry } from "../mocks/MockERC8004Registry.sol";
 import { MockUSDC } from "../mocks/MockUSDC.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
@@ -113,6 +114,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         billing = new AntseedBillingAudits(
             address(registry), address(rewards), address(pools), address(identity), address(this)
         );
+        BillingPenalties.enable(billing);
         _setBillingSlot(true);
         rewards.setAudit(address(billing), true);
         for (uint256 i; i < billingAuditors.length; ++i) {
