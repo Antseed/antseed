@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder'
-import { extractUsage, UsageTally } from '@antseed/api-adapter'
+import { extractUsage } from '@antseed/api-adapter'
 
 /**
  * Token counts a response reported about itself. `inputTokens` is the total
@@ -34,11 +34,8 @@ export class ResponseUsageReader {
   private _line = ''
   private _skippingLine = false
   private _usage: ResponseTokens | null = null
-  private readonly _tally: UsageTally | null
 
-  /** `extendedPricing`: the service has cache-write or long-context prices, so its streams are billed by the shared tally. */
-  constructor(contentType: string | undefined, extendedPricing = false) {
-    this._tally = extendedPricing ? new UsageTally(true) : null
+  constructor(contentType: string | undefined) {
     const type = contentType?.toLowerCase() ?? ''
     this._mode = type.includes('text/event-stream') ? 'sse' : type.includes('json') ? 'json' : null
   }
@@ -110,12 +107,6 @@ export class ResponseUsageReader {
     const event = parseObject(line.slice(5).trim())
     const usage = event && usageOf(event)
     if (!usage) return
-    if (this._tally) {
-      this._tally.add(event)
-      const { inputTokens, cachedInputTokens, outputTokens } = this._tally.usage
-      this._usage = { inputTokens, cachedInputTokens, outputTokens }
-      return
-    }
     // Anthropic splits usage over message_start (input) and message_delta
     // (output, cumulative); OpenAI sends one final usage. Keep the largest.
     const current = this._usage ?? { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }

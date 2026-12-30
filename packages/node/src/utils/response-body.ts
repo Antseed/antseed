@@ -11,8 +11,8 @@ import { UsageTally } from './response-usage.js';
  */
 const UPSTREAM_USAGE_FIELDS = ['estimated_cost', 'cost', 'cost_details', 'is_byok', 'upstream_inference_cost'];
 
-/** What the seller charges for a request's tokens, in USD; absent when the price is not per token. `mergeSplit`: how it counts them (`UsageTally`). */
-export type SellerCost = ((usage: TokenUsage) => number) & { mergeSplit?: boolean };
+/** What the seller charges for a request's tokens, in USD; absent when the price is not per token. */
+export type SellerCost = (usage: TokenUsage) => number;
 
 const encoder = new TextEncoder();
 
@@ -99,11 +99,9 @@ export class ExposedSseStream {
   // Each stream decodes on its own, since a character split across chunks
   // leaves partial bytes in the decoder until the next chunk.
   private readonly _decoder = new TextDecoder();
-  private readonly _totals: UsageTally;
+  private readonly _totals = new UsageTally();
 
-  constructor(private readonly _cost?: SellerCost) {
-    this._totals = new UsageTally(_cost?.mergeSplit);
-  }
+  constructor(private readonly _cost?: SellerCost) {}
 
   push(data: Uint8Array): Uint8Array {
     let text = this._pending + this._decoder.decode(data, { stream: true });

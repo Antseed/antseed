@@ -1331,7 +1331,7 @@ export class BuyerPaymentNegotiator {
       ? sentPricing
       : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
     const reportedUsage = unitBilling?.tokenUsage
-      ?? (requestBody ? usageForBilling(requestBody, response, pricing).usage : parseResponseUsage(response.body, pricing));
+      ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const parsedRequest = requestBody ? tryParseJsonObject(requestBody) : null;
     const inputLimit = requestBody && hasExtendedTokenPricing(pricing) ? requestInputLimit(requestBody, parsedRequest) : null;
     const maxOutputTokens = requestedMaxOutputTokens(parsedRequest);
@@ -1363,7 +1363,7 @@ export class BuyerPaymentNegotiator {
     let olderSellerCostUsdc: bigint | undefined;
     if (pricing && !hasExtendedTokenPricing(pricing) && !unitBilling && requestBody) {
       const olderUsage = boundedUsage(
-        usageForBilling(requestBody, response, pricing, extractUsageBeforeDetailsSubset).usage,
+        usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage,
         requestBody.length,
         elapsedMs,
         maxOutputTokens,

@@ -319,7 +319,7 @@ describe('different requests on one channel', () => {
   const ROUND_COST = 3n * (SIZES.below.cost + SIZES.above.cost);
   const protocols = { 'chat-model': ['openai-chat-completions', 'anthropic-messages', 'openai-responses'] as const };
 
-  /** What the upstream answers a request whose id starts with its kind: a Messages stream names its cache writes at the end only. */
+  /** What the upstream answers a request whose id starts with its kind. */
   function answerTo({ requestId }: SerializedHttpRequest) {
     const [api, size] = requestId.split(' ') as [keyof typeof APIS, keyof typeof SIZES];
     const { plain, read, written } = SIZES[size];
@@ -327,8 +327,8 @@ describe('different requests on one channel', () => {
     const body = {
       chat: { choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: plain + read + written, completion_tokens: 101, prompt_tokens_details: details } },
       messages: [
-        { type: 'message_start', message: { usage: { input_tokens: plain, cache_read_input_tokens: read, output_tokens: 1 } } },
-        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { cache_creation_input_tokens: written, output_tokens: 101 } },
+        { type: 'message_start', message: { usage: { input_tokens: plain, cache_read_input_tokens: read, cache_creation_input_tokens: written, output_tokens: 1 } } },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 101 } },
       ],
       responses: { status: 'completed', output: [], usage: { input_tokens: plain + read + written, output_tokens: 101, input_tokens_details: details } },
     }[api];

@@ -5,7 +5,7 @@ import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
-import { coveredByFreeAllowance, EXTENDED_PRICING_HEADER, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
+import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
@@ -1695,7 +1695,7 @@ function collectPrefix(stream: http.IncomingMessage, maxBytes: number): Buffer[]
 
 /** Feeds a successful model response to a usage reader as it streams; a reader error only stops reading. */
 function readUsage(stream: http.IncomingMessage, log: (message: string) => void): ResponseUsageReader {
-  const reader = new ResponseUsageReader(firstHeader(stream.headers['content-type']), firstHeader(stream.headers[EXTENDED_PRICING_HEADER]) === '1')
+  const reader = new ResponseUsageReader(firstHeader(stream.headers['content-type']))
   const onData = (chunk: Buffer): void => {
     try {
       reader.push(chunk)

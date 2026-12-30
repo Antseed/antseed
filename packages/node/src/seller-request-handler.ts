@@ -91,7 +91,7 @@ import {
   selectTargetProtocolForRequest,
   serviceApiEndpointProtocol,
 } from '@antseed/api-adapter';
-import { parseResponseUsage, type TokenUsage } from './utils/response-usage.js';
+import { parseResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
@@ -1412,10 +1412,7 @@ export class SellerRequestHandler {
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
-            : isServedFree ? () => 0 : Object.assign(
-              (usage: TokenUsage) => Number(computeUsageCostUsdc(usage, requestPricing)) / 1_000_000,
-              { mergeSplit: hasExtendedTokenPricing(requestPricing) },
-            );
+            : isServedFree ? () => 0 : (usage) => Number(computeUsageCostUsdc(usage, requestPricing)) / 1_000_000;
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);
           // A worker's slot is held only while its buyer can still take the answer.
@@ -1523,7 +1520,7 @@ export class SellerRequestHandler {
             // An eligible answer delivered without a usage figure is still paid for: it is billed by
             // estimate, the same one the buyer makes from the same bytes. A paid compaction has no
             // estimate, so one without a usage figure is withheld.
-            const billed = isServedFree ? { usage: parseResponseUsage(response.body, requestPricing), estimated: false } : usageForBilling(request.body, response, requestPricing);
+            const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response);
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);

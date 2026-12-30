@@ -94,12 +94,21 @@ describe('parseResponseUsage and cache writes', () => {
     }
   });
 
-  it('keeps a write count that a later report of the same input leaves out, but not one it reports as 0 or for other input', () => {
-    const first = chunk({ prompt_tokens: 100, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 10, cache_write_tokens: 30 } }, 'Blue');
-    const writesAfter = (details: Record<string, unknown>) => parseResponseUsage(stream(first, chunk({ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: details }))).cacheWriteInputTokens;
-    expect(writesAfter({ cached_tokens: 10 })).toBe(30);
-    expect(writesAfter({ cached_tokens: 10, cache_write_tokens: 0 })).toBeFalsy();
-    expect(writesAfter({ cached_tokens: 20 })).toBeUndefined();
+  // The order each API documents: Messages counts add up, so the last one is whole; Chat and Responses report once, at the end.
+  const none = { input_tokens: null, cache_creation_input_tokens: null, cache_read_input_tokens: null };
+  const messages = { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30 };
+  const details = { cached_tokens: 50, cache_write_tokens: 30 };
+  const opening = (usage: object) => ({ type: 'message_start', message: { usage } });
+  const closing = (usage: object) => ({ type: 'message_delta', usage });
+  it.each<[string, unknown[]]>([
+    ['Messages with its input at the start', [opening({ ...messages, output_tokens: 1 }), closing({ output_tokens: 10 })]],
+    ['Messages with null for it at the end', [opening({ ...messages, output_tokens: 1 }), closing({ ...none, output_tokens: 10 })]],
+    ['Messages with more input at the end, after a web search', [opening({ ...messages, input_tokens: 20, cache_read_input_tokens: 0, output_tokens: 1 }), closing({ ...messages, output_tokens: 10 })]],
+    ['Messages with its input only at the end', [opening({ ...none, input_tokens: 0, output_tokens: 0 }), closing({ ...messages, output_tokens: 10 })]],
+    ['Chat', [chunk(null, 'Blue'), chunk({ prompt_tokens: 180, completion_tokens: 10, prompt_tokens_details: details })]],
+    ['Responses', [{ type: 'response.created', response: { usage: null } }, { type: 'response.completed', response: { usage: { input_tokens: 180, output_tokens: 10, input_tokens_details: details } } }]],
+  ])('counts a whole stream of %s', (_name, events) => {
+    expect(parseResponseUsage(encode(events))).toEqual({ inputTokens: 180, freshInputTokens: 130, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 10 });
   });
 
   it('takes it from the report the input comes from', () => {

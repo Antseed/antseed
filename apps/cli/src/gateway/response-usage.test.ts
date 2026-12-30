@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import { ResponseUsageReader } from './response-usage.js'
 
 /** Feeds `body` in chunks of `size` bytes (splitting lines and multi-byte characters). */
-function read(contentType: string | undefined, body: string, size = 7, extendedPricing = false) {
-  const reader = new ResponseUsageReader(contentType, extendedPricing)
+function read(contentType: string | undefined, body: string, size = 7) {
+  const reader = new ResponseUsageReader(contentType)
   const bytes = Buffer.from(body, 'utf8')
   for (let offset = 0; offset < bytes.length; offset += size) reader.push(bytes.subarray(offset, offset + size))
   return reader.result()
@@ -77,11 +77,6 @@ test('Anthropic messages SSE with cumulative input in both message_start and mes
     { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 32, output_tokens: 7, cache_read_input_tokens: 10 } } },
   ])
   assert.deepEqual(read('text/event-stream', body), { inputTokens: 42, cachedInputTokens: 10, outputTokens: 7 })
-})
-
-test('an SSE answer without usage has none at cache-write or long-context prices either', () => {
-  const unreported = sse([{ data: { choices: [{ delta: { content: 'hi' } }] } }, { data: '[DONE]' }])
-  assert.equal(read('text/event-stream', unreported, 7, true), null)
 })
 
 test('Anthropic messages JSON', () => {

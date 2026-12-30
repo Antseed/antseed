@@ -21,11 +21,11 @@ const sse = (usage: Record<string, unknown>): Uint8Array => encoder.encode([
 ].join(''));
 
 function sellerCharge(body: Uint8Array, pricing: ServicePricing = PRICING): bigint {
-  return computeUsageCostUsdc(usageForBilling(requestBody, { statusCode: 200, body }, pricing).usage, pricing);
+  return computeUsageCostUsdc(usageForBilling(requestBody, { statusCode: 200, body }).usage, pricing);
 }
 
 function buyerCharge(body: Uint8Array, pricing: ServicePricing = PRICING): bigint {
-  const reported = usageForBilling(requestBody, { statusCode: 200, body }, pricing).usage;
+  const reported = usageForBilling(requestBody, { statusCode: 200, body }).usage;
   const usage = boundedUsage(reported, requestBody.length, ELAPSED_MS);
   return computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens, usage.cacheWriteInputTokens);
 }

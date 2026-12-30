@@ -114,7 +114,7 @@ export function computeResponseTelemetry(
   const service = extractRequestedService(request)
   const advertised = requestSentPricing(selectedPeer, request)
   // The seller bills the same figure from the same bytes.
-  const { usage: billed, estimated } = usageForBilling(request.body, response, advertised)
+  const { usage: billed, estimated } = usageForBilling(request.body, response)
   const totalTokens = billed.inputTokens + billed.outputTokens
   // The prices this request is billed at: those of its context tier, when it reaches one. Its base prices while that isn't known.
   const pricing = resolvedPricing(advertised && !usageCut ? selectPricingLevel(advertised, billed.inputTokens) : advertised)
@@ -158,8 +158,8 @@ export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 export const COST_HEADER = 'x-antseed-estimated-cost-usd'
 
 /**
- * On every answer of a service with cache-write or long-context prices: its usage is read by their rules. Unless the
- * answer carries its cost, the price headers are the base prices, which can't give it.
+ * On every answer of a service with cache-write or long-context prices. Unless the answer carries its cost, the
+ * price headers are the base prices, which can't give it.
  */
 export const EXTENDED_PRICING_HEADER = 'x-antseed-extended-pricing'
 

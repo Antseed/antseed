@@ -16,7 +16,7 @@ import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
-import { estimateRequestPromptTokens, parseResponseUsage, promptForChecks, requestSentPricing } from '@antseed/buyer-core';
+import { estimateRequestPromptTokens, promptForChecks, requestSentPricing } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
 import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js';
@@ -50,13 +50,13 @@ const TIERED: ServiceTokenPricing = {
 };
 const FLAT: ServiceTokenPricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
 
-/** An Anthropic stream: the input is reported when it starts, the output when it ends, with any input counts named only then. */
-function anthropicStream(input: Record<string, number>, outputTokens: number, lateInput: Record<string, number> = {}): string[] {
+/** An Anthropic stream: the input is reported when it starts, the output when it ends. */
+function anthropicStream(input: Record<string, number>, outputTokens: number): string[] {
   const event = (data: Record<string, unknown>) => `event: ${String(data['type'])}\ndata: ${JSON.stringify(data)}\n\n`;
   return [
     event({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: SERVICE, content: [], usage: { ...input, output_tokens: Math.min(1, outputTokens) } } }),
     event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello.' } }),
-    event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { ...lateInput, output_tokens: outputTokens } }),
+    event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: outputTokens } }),
     event({ type: 'message_stop' }),
   ];
 }
@@ -236,25 +236,8 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
-  it('counts a split Messages stream whole at its context tier, in the bill and the buyer\'s check, and a flat price as every buyer reads it', async () => {
-    // 100 + 50 when it starts and 30 writes when it ends: only the whole 180 reach the tier.
-    const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 });
-    const tiered: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 160, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 3 }] };
-    await openChannel(tiered);
-    const served = await serve(provider(tiered, events), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
-    // (100 fresh + 50 hits) × $2 + 30 writes × $3 + 10 out × $4.
-    expect(served.spent).toBe(430n);
-    expect(await settle(tiered, served)).toEqual({ owed: 430n, verified: 430n, signed: 430n });
-    expect([...served.response.body.toString().matchAll(/"estimated_cost":([^,}]+)/g)].at(-1)![1]).toBe('0.00043');
-
-    // At a flat price an older buyer counts 150, so that stays the bill.
-    for (const capabilities of [[], [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1]]) {
-      expect((await serve(provider(FLAT, events), capabilities)).spent).toBe(160n);
-    }
-  });
-
-  it('counts the same tokens of a split stream whether the buyer pays or a free allowance covers it', async () => {
-    const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 });
+  it('counts the same tokens of an answer whether the buyer pays or a free allowance covers it', async () => {
+    const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30 }, 10);
     const counted: number[] = [];
     const metered: unknown[] = [];
     for (const allowed of [false, true]) {
@@ -268,16 +251,6 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     // 130 fresh, writes included, and 10 out; cache hits don't count towards the buyer's limit.
     expect(counted).toEqual([140, 140]);
     expect(metered[1]).toEqual(metered[0]);
-  });
-
-  it('bills a split flat-price stream to a buyer and a seller of any age by its first counts', async () => {
-    // An older buyer reads 150 in; the 30 writes named at the end are in neither the bill nor the check.
-    const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 });
-    await openChannel(FLAT);
-    const served = await serve(provider(FLAT, events), [], channelId);
-    // An older seller's bill has no cache-write count.
-    delete served.needAuth!.cacheWriteInputTokens;
-    expect(await settle(FLAT, served)).toEqual({ owed: 160n, verified: 160n, signed: 160n });
   });
 
   it('signs the token counts of a request whose cache writes cost less than its input, on both ways to sign for it', async () => {
@@ -402,20 +375,6 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect([served.spent, buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)]).toEqual([400_000n, 400_000n, 400_000n]);
   });
 
-  const openaiReports: Array<[string, (usage: Record<string, unknown>) => string]> = [
-    ['Responses', (usage) => `event: response.in_progress\ndata: ${JSON.stringify({ type: 'response.in_progress', response: { usage } })}\n\n`],
-    ['Chat', ({ input_tokens, output_tokens, input_tokens_details }) => `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: input_tokens, completion_tokens: output_tokens, prompt_tokens_details: input_tokens_details } })}\n\n`],
-  ];
-  it.each(openaiReports)('bills the input a %s stream corrects its count to at the new prices, and the largest at flat ones', async (_name, report) => {
-    const corrected = (first: number, last: number) => report({ input_tokens: first, output_tokens: 1 })
-      + report({ input_tokens: last, output_tokens: 10, input_tokens_details: { cache_write_tokens: 30 } });
-    // 70 × $1 + 30 × $2 + 10 × $1; flat, 120 + 10, as every released peer counts.
-    for (const [pricing, first, last, cost] of [[WRITES, 120, 100, 140n], [FLAT, 120, 100, 130n], [TIERED, 210_000, 190_000, 190_010n]] as const) {
-      const usage = parseResponseUsage(encoder.encode(corrected(first, last)), pricing);
-      expect(computeUsageCostUsdc(usage, pricing)).toBe(cost);
-    }
-  });
-
   // Inline, all its bytes count too, about 67,000 tokens, but only at the base price of $1.
   for (const [name, url, least, most] of [['as a link', 'https://example.com/seed.png', 20_048n, 21_000n], ['inline', `data:image/png;base64,${'A'.repeat(400_000)}`, 90_000n, 100_000n]] as const) {
     it(`counts an image sent ${name} as an image when it bounds what a cancelled request may still be billed`, async () => {
@@ -477,7 +436,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     const event = (type: string, reported: object) => `event: ${type}\ndata: ${JSON.stringify({ type, response: { usage: reported } })}\n\n`;
     it.each([
       ['whole, in chunks', 'application/json', JSON.stringify({ object: 'response.compaction', output: [{ type: 'compaction', encrypted_content: 'a'.repeat(100 * 1024) }], usage })],
-      ['as a stream that corrects its input count', 'text/event-stream', event('response.in_progress', { ...usage, input_tokens: 250_000 }) + event('response.completed', usage)],
+      ['as a stream', 'text/event-stream', event('response.completed', usage)],
     ])('bills a compaction answered %s at its cache-write and tier prices, and the buyer signs the same, up to what its request comes to', async (_name, contentType, answer) => {
       const compaction = (text: string) => ({ model: SERVICE, input: [{ role: 'user', content: [{ type: 'input_text', text }] }] });
       const body = encoder.encode(JSON.stringify(compaction('word '.repeat(40_000))));
