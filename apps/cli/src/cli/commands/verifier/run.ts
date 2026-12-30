@@ -65,6 +65,7 @@ import { acquirePidFileLock, DamagedFileError, moveDamagedAside, readJsonIfExist
 import { findAdvertisedService } from '../../../verifier/service-discovery.js'
 import { configuredVerifierModels, resolveVerifierCommandModels, verifierModelServices } from '../../../verifier/model-config.js'
 import { describeAuditorSource, resolveAuditorAddress } from './auditor-identity.js'
+import { parseIpfsGateway } from './ipfs-gateway.js'
 import { alreadyJudgedByOther, type OtherOpinion } from '../../../verifier/third-opinion.js'
 import { loadPlannerOtherOpinions } from '../../../verifier/module-reports.js'
 import { attachFirstFlags, createPublishedFlagReader, isFreshConfirmation } from '../../../verifier/same-check.js'
@@ -193,6 +194,7 @@ export interface RunOptions {
   maxEnrollmentRequests?: string
   ignorePreRunChecks?: boolean
   fresh?: boolean
+  ipfsGateway?: string
   skipVersionCheck?: boolean
   maxRounds?: string
   /** `--no-confirm` sets this to false. */
@@ -497,6 +499,7 @@ export async function loadRunConfirmations(input: {
   config: AntseedConfig
   dataDir: string
   auditorFlag?: string
+  ipfsGateway?: string
   epochWindow: AuditEpochWindow
   /** Models whose waiting reports this run may confirm. */
   models: readonly string[]
@@ -567,7 +570,7 @@ export async function loadRunConfirmations(input: {
       now: input.now ?? Math.floor(Date.now() / 1_000),
       // A dry run on a local fork reads the publication from this machine (`verifier.testPublication`, refused off a local RPC).
       reader: createPublishedFlagReader(
-        client, (cidPath) => fetchIpfsText(cidPath, testPublication ? { ipfsGateway: testPublication.gatewayUrl } : {}),
+        client, (cidPath) => fetchIpfsText(cidPath, { ipfsGateway: testPublication?.gatewayUrl ?? input.ipfsGateway }),
       ),
       log: (line) => console.log(chalk.yellow(line)),
       timing: input.testTiming,
@@ -759,6 +762,7 @@ export function registerVerifierRunCommand(verifier: Command): void {
     .option('--peer <peerId>', 'verify only this discovered seller peer')
     .option('--resume-run <runId>', 'repair only undetermined sellers from a compatible run')
     .option('--fresh', 'ignore this epoch\'s earlier runs and audit the sellers of every open audit window again (a closed window stays closed: its questions may already be public)')
+    .option('--ipfs-gateway <url>', 'read other auditors\' evidence only through this HTTP(S) IPFS gateway (default: try ipfs.io, then other public gateways)', parseIpfsGateway)
     .option('--skip-version-check', 'run even if the latest release audits differently from this CLI (its results may not match other auditors)')
   for (const option of RUN_TUNING_OPTIONS) run.option(option.flags, option.description)
   run
@@ -1082,6 +1086,7 @@ export async function runVerifierRound(
         ? new Map<string, Map<string, ConfirmationTarget>>()
         : await loadRunConfirmations({
           config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, now: await clock(), testTiming,
+          ipfsGateway: options.ipfsGateway,
           // An explicit model run confirms only that model's reports; the assigned run confirms
           // every audited model's it is responsible for.
           models: assignedModels ? configuredVerifierModels(config.verifier) : requestedModels,

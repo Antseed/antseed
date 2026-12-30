@@ -20,7 +20,8 @@ export interface ExchangeContext {
   evidenceDir: string
   banksDir: string
   target: PublicationTarget | null
-  testGatewayUrl?: string
+  /** The only gateway other auditors' evidence is read from; the public ones when unset. */
+  ipfsGateway?: string | undefined
   rpcUrl?: string
   testTiming: TestTimingConfig | null
   /** Once aborted, no further audit is prepared or sent. */

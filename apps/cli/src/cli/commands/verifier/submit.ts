@@ -12,6 +12,7 @@ import { verifierTestTiming } from './run.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
 import { prepareV2Submission, submitV2 } from './submit-v2.js'
 import { resolveAuditorSigner } from './auditor-identity.js'
+import { parseIpfsGateway } from './ipfs-gateway.js'
 import { getGlobalOptions } from '../types.js'
 import {
   waitForSubmitLock,
@@ -39,6 +40,7 @@ export {
 interface SubmitOptions {
   runId?: string
   publishIpfs?: boolean
+  ipfsGateway?: string
   dryRun?: boolean
   auditor?: string
   yes?: boolean
@@ -53,6 +55,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
     .description('Submit one audit per model for the current epoch, merging every run of the epoch (approved auditors only)')
     .option('--run-id <run-id>', 'submit only this completed run instead of the whole epoch')
     .option('--no-publish-ipfs', 'do not publish the audit evidence to IPFS (by default each model audit\'s public evidence is pinned to Pinata and its ipfs:// URI recorded; needs PINATA_JWT)')
+    .option('--ipfs-gateway <url>', 'read other auditors\' evidence only through this HTTP(S) IPFS gateway (default: try ipfs.io, then other public gateways)', parseIpfsGateway)
     .option('--dry-run', 'preview the audits without publishing or broadcasting')
     .option('--auditor <address>', 'with --dry-run: auditor address the audits are previewed for, so no signer is needed')
     .option('--yes', 'submit without an interactive confirmation prompt')
@@ -121,7 +124,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         // A run submitted by itself is sent as it is.
         channel: options.runId ? null : await loadChannelView({ suite, config: config.verifier, dataDir: globalOptions.dataDir, epoch: window.epoch, auditor: address }),
         ...(rpcOverride ? { rpcUrl: rpcOverride } : {}),
-        ...(testPublication ? { testGatewayUrl: testPublication.gatewayUrl } : {}),
+        ipfsGateway: testPublication?.gatewayUrl ?? options.ipfsGateway,
         dryRun: options.dryRun === true,
         ...(options.runId ? { runId: options.runId } : {}),
         ...(!options.dryRun && !options.yes ? { confirm: confirmSubmission } : {}),

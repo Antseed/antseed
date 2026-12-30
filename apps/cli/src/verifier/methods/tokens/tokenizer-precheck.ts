@@ -1,7 +1,7 @@
 import { randomInt } from 'node:crypto'
 import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { encodeHttpResponse } from '@antseed/node'
-import { PROBE_GUARD_RANGES, isSafeProbe, signedResponseInputUsage } from '@antseed/node/payments'
+import { PROBE_GUARD_RANGES, isSafeProbe, signedResponseInputTokensBeforeDetailsSubset, signedResponseInputUsage } from '@antseed/node/payments'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import {
   costOfRequests,
@@ -1008,6 +1008,25 @@ export function describeTokenizerMismatch(record: TokenizerPrecheckV1): string {
  * `auditedPeerId` is the seller the evidence is about: no other seller's pair may be its own.
  */
 export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPeerId?: string): void {
+  // Evidence holds no record of which reader counted it. A CLI from before `prompt_tokens_details.cached_tokens`
+  // beside `input_tokens` was read as part of the input counted every response the older way, so a record holds
+  // when it follows wholly from one reading: counts from both in one record could make a difference neither run
+  // would have signed.
+  try {
+    validateTokenizerPrecheckAs(record, auditedPeerId, 'current')
+  } catch (error) {
+    try {
+      validateTokenizerPrecheckAs(record, auditedPeerId, 'beforeDetailsSubset')
+    } catch {
+      throw error
+    }
+  }
+}
+
+/** How a stored count is read from its signed response: as this CLI reads it, or as a CLI from before the details subset did. */
+type SignedCountReading = 'current' | 'beforeDetailsSubset'
+
+function validateTokenizerPrecheckAs(record: TokenizerPrecheckV1, auditedPeerId: string | undefined, reading: SignedCountReading): void {
   const rule = tokenizerPrecheckRuleById(record.rule?.id)
   // Stored evidence is canonical JSON, so its keys are not in the rule's order.
   if (!rule || canonicalJsonStringify(rule) !== canonicalJsonStringify(record.rule)) throw new Error('tokenizer pre-check uses an unknown rule')
@@ -1023,7 +1042,7 @@ export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPe
     if (round.seller.length > rule.sellerAsks) throw new Error(`${where}: the seller was asked more often than the rule allows`)
     for (const ask of round.seller) {
       for (const [request, content] of askedTexts(ask, round)) {
-        const problem = checkSignedInput(request, content)
+        const problem = checkSignedInput(request, content, reading)
         if (problem === 'usage') throw new Error(`${where}: the seller's input tokens are not the ones in its signed responses`)
         if (problem === 'mismatch') throw new Error(`${where}: the seller's signed request is not the round's text`)
       }
@@ -1071,7 +1090,7 @@ export function validateTokenizerPrecheck(record: TokenizerPrecheckV1, auditedPe
     const tallied = tokenizerCrowd(crowd.deltas, firstRound, rule, crowd.requests, crowd.backers)
     if (canonicalJsonStringify(tallied) !== canonicalJsonStringify(crowd)) throw new Error('tokenizer pre-check crowd does not follow from its differences')
     if (!crowd.deltas.includes(record.rounds[0]!.seller[0]!.delta)) throw new Error('tokenizer pre-check crowd leaves out the seller\'s own difference')
-    validateTokenizerBackers(crowd, record.rounds[0]!, firstRound, rule, new Set(requestIds), auditedPeerId)
+    validateTokenizerBackers(crowd, record.rounds[0]!, firstRound, rule, new Set(requestIds), auditedPeerId, reading)
   }
   // A seller off in every round is a mismatch only when the model's other sellers back the reference.
   const outcome = judgedOutcome === 'mismatch' && tokenizerCrowdObjection(crowd, judged[0]!.referenceDelta, rule) !== null ? 'inconclusive' : judgedOutcome
@@ -1096,10 +1115,12 @@ function signedRequestMatches(request: TokenizerSellerRequestV1, content: string
  * usage was taken from a signed request that does not match `content`, `'usage'` when the stored count/cache does not
  * match the signed response, or `null` when it holds. A verified exchange whose signed request does not match `content`
  * (for example, an encrypted or rewritten request) carries no usable count and is valid only when stored unmeasured.
+ * The count is read by `reading` (the whole record is checked under one reading).
  */
-function checkSignedInput(request: TokenizerSellerRequestV1, content: string): 'usage' | 'mismatch' | null {
+function checkSignedInput(request: TokenizerSellerRequestV1, content: string, reading: SignedCountReading): 'usage' | 'mismatch' | null {
   const matches = signedRequestMatches(request, content)
-  const usage = matches ? signedUsage(request) : EMPTY_SIGNED_USAGE
+  const usage = !matches ? EMPTY_SIGNED_USAGE
+    : reading === 'current' ? signedUsage(request) : { ...signedUsage(request), inputTokens: olderSignedInputTokens(request) }
   if (signedAsStored(request, usage)) return null
   const hasVerifiedPreimages = request.responseAuth?.status === 'verified' && request.responseAuth.signedPreimages != null
   if (!matches && hasVerifiedPreimages && (request.signedInputTokens !== null || request.cachedInput || request.cache !== undefined)) {
@@ -1115,6 +1136,12 @@ function signedAsStored(request: TokenizerSellerRequestV1, signed: ReturnType<ty
   return signed.inputTokens === request.signedInputTokens && signed.cachedInput === request.cachedInput && cacheAsSigned
 }
 
+/** A stored request's signed input tokens as a CLI from before the details subset read them; null with no verified response. */
+function olderSignedInputTokens(request: TokenizerSellerRequestV1): number | null {
+  const preimages = request.responseAuth?.status === 'verified' ? request.responseAuth.signedPreimages : null
+  return preimages ? signedResponseInputTokensBeforeDetailsSubset(Buffer.from(preimages.responseBase64, 'base64')) : null
+}
+
 /**
  * The crowd's backing sellers, against its tallies: one stored pair for every seller counted on the reference's
  * count, each from another peer than the audited seller and than each other, signed under a verified ResponseAuth
@@ -1128,6 +1155,7 @@ function validateTokenizerBackers(
   rule: TokenizerPrecheckRule,
   requestIds: Set<string>,
   auditedPeerId: string | undefined,
+  reading: SignedCountReading,
 ): void {
   const backers = Array.isArray(crowd.backers) ? crowd.backers : []
   if (backers.length !== crowd.agree) {
@@ -1145,7 +1173,7 @@ function validateTokenizerBackers(
     if (!ask?.probed) throw new Error(`${where} has no signed pair`)
     if (cacheBlocks(ask, rule)) throw new Error(`${where}: its response reports cached input`)
     for (const [request, content] of askedTexts(ask, probe)) {
-      const problem = checkSignedInput(request, content)
+      const problem = checkSignedInput(request, content, reading)
       if (problem === 'usage') throw new Error(`${where}: its input tokens are not the ones in its signed responses`)
       if (problem === 'mismatch') throw new Error(`${where}: its signed request is not the first round's text`)
       const signer = request.responseAuth?.record?.sellerPeerId
@@ -1410,6 +1438,8 @@ const SAMPLE_USAGE_BODIES: readonly string[] = [
   '{"usage":{"prompt_tokens":1e3}}',
   '{"usage":{"prompt_tokens":0,"completion_tokens":0}}',
   '{"usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":108}}}',
+  // Fresh-only input_tokens beside prompt_tokens_details: the cached tokens are part of the input, not added to it.
+  '{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30},"cache_read_input_tokens":20}}',
   '{"usage":{"prompt_tokens":802,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":770}}}',
   '{"choices":[]}',
   '{"usage":{"prompt_tokens":0,"prompt_tokens_details":{"cached_tokens":12}}}',

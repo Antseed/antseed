@@ -60,7 +60,8 @@ export interface SubmitV2Input {
   testTiming: TestTimingConfig | null
   /** IPFS publication; null when off (a DIFF is then held). */
   target: PublicationTarget | null
-  testGatewayUrl?: string
+  /** The only gateway other auditors' evidence is read from; the public ones when unset. */
+  ipfsGateway?: string | undefined
   dryRun: boolean
   runId?: string
   /** Pre-resolved epoch window and submission source (when `submit.ts` checked for completed runs before unlocking credentials). */
@@ -281,7 +282,7 @@ export async function prepareV2Audits(
   // Read once for the preparation; every send reads them again (`recheckKbfV2`), incrementally via the event cache.
   let firstReports: ModuleReports | null = null
   const reportsOnce = async (): Promise<ModuleReports> => { firstReports ??= await readReports(); return firstReports }
-  const fetchText = (cidPath: string) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})
+  const fetchText = (cidPath: string) => fetchIpfsText(cidPath, { ipfsGateway: input.ipfsGateway })
   const guardsOver = (reports: ModuleReports, queryModelAudits = source.queryModelAudits): Promise<ModuleGuards> => moduleGuards({
     source, reports, auditor: address, epoch, evidenceDir,
     reader: createPublishedFlagReader({ provider: source.provider, reportRound: source.reportRound, queryModelAudits }, fetchText),

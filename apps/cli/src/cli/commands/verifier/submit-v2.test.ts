@@ -594,7 +594,7 @@ test('a confirmation of a waiting DIFF goes out while another alias of the selle
   })
   const published = join(root, 'published')
   const fixture = { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
-  await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
+  await submitFixture(fixture, mock.suite, { runId: 'run-1', ipfsGateway: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
   assert.deepEqual(
     mock.calls.map((call) => call.serviceResults.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict])),
     [[[2n, lowerHash, VERIFIER_VERDICT.SAME], [2n, confirmHash, VERIFIER_VERDICT.SAME]]],
@@ -656,7 +656,7 @@ test('a confirmation offered beside the seller\'s latest result is sent for the 
     const mock = mockV2Suite({
       epoch: 7n, roster: [first.auditor.address, auditor.address], serviceEvents: () => events, modelEvents: [first.modelEvent], blockTime: first.blockTime,
     })
-    const outcome = await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
+    const outcome = await submitFixture(fixture, mock.suite, { runId: 'run-1', ipfsGateway: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
     return { ...outcome, calls: mock.calls }
   }
   const sent = await submit([first.event])
@@ -699,7 +699,7 @@ test('two submits that send different sellers of one model are two audits, each 
       epoch: 7n, roster: [first.auditor.address, auditor.address], serviceEvents: () => chain.services, modelEvents: chain.models, blockTime: first.blockTime,
       kbfSubmit: async () => ({ hash: transactionHash, blockNumber: 20, logs: [] }),
     })
-    const outcome = await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
+    const outcome = await submitFixture(fixture, mock.suite, { runId: 'run-1', ipfsGateway: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
     const added = (await readdir(published)).filter((name) => !before.has(name))
     const files = (await Promise.all(added.map((name) => readdir(join(published, name), { recursive: true, withFileTypes: true })))).flat().filter((entry) => entry.isFile())
     const text = (await Promise.all(files.map((entry) => readFile(join(entry.parentPath, entry.name), 'utf8')))).join('\n')

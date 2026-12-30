@@ -36,7 +36,7 @@ permissions:
 jobs:
   swift-test:
     name: Swift tests
-    runs-on: macos-15
+    runs-on: macos-15-intel  # arm64 runners are often unavailable
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -48,7 +48,7 @@ jobs:
 
   build-app:
     name: Build app (unsigned)
-    runs-on: macos-15
+    runs-on: macos-15-intel  # arm64 runners are often unavailable; the app build cross-compiles to arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
