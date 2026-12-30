@@ -10948,6 +10948,7 @@ const EMPTY_ANSWER = { choices: [{ index: 0, message: { role: 'assistant', conte
 const RELAY_ERROR = 'event: error\ndata: upstream failed\n\n'
 /** An Anthropic stream's first frame. */
 const messageStart = (message: object): string => `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'first', type: 'message', role: 'assistant', model: 'gpt-5', content: [], stop_reason: null, stop_sequence: null, ...message } })}\n\n`
+const PING = 'event: ping\ndata: {"type": "ping"}\n\n'
 const OVERLOADED = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
 const streamReset = (): never => { throw new Error('connection reset by peer') }
 
@@ -10987,6 +10988,9 @@ test('a stream that fails before any content goes to the next seller, under its 
     ['an Anthropic opening with zero usage', [messageStart({ usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 } }), OVERLOADED], anthropic],
     ['an Anthropic opening without usage', [messageStart({}), OVERLOADED], anthropic],
     ['an Anthropic opening, translated', [messageStart({ usage: { input_tokens: 0, output_tokens: 0 } }), OVERLOADED], { protocol: 'anthropic-messages' }],
+    ['an Anthropic heartbeat', [messageStart({}), PING, OVERLOADED], anthropic],
+    ['an Anthropic heartbeat before the opening and after the error', [PING, messageStart({}), OVERLOADED, PING], anthropic],
+    ['an Anthropic heartbeat, translated', [messageStart({}), PING, OVERLOADED], { protocol: 'anthropic-messages' }],
   ]
   for (const [name, chunks, options] of cases) await t.test(name, async () => {
     const { res, sent, proxy, cheap, pricier } = await askTwoSellers(chunks, options)
@@ -11006,10 +11010,13 @@ test('a stream that fails before any content goes to the next seller, under its 
   })
 })
 
+/** A paid seller's refusal of a buyer that has no deposits. */
+const NO_DEPOSITS = { ...jsonResponse('r', 402, { error: 'payment_required', code: 'insufficient_deposits' }), headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' } }
+
 // The seller tried first does not serve the request, the second one's stream breaks; the last one is asked only if it can be paid, and the first one is not.
 for (const [name, first, lastIsAsked] of [
   ['a refused request does not stop a later broken stream from moving on', jsonResponse('r', 400, { error: { type: 'invalid_request_error', message: 'unsupported parameter' } }), true],
-  ['without deposits, a free seller with only paid sellers after it is the last one and keeps its stream', { ...jsonResponse('r', 402, { error: 'payment_required', code: 'insufficient_deposits' }), headers: { 'content-type': 'application/json', [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' } }, false],
+  ['without deposits, a free seller with only paid sellers after it is the last one and keeps its stream', NO_DEPOSITS, false],
   ['a broken stream stays with its seller after an empty answer another seller may charge for', jsonResponse('r', 200, EMPTY_ANSWER), false],
   ['a broken stream stays with its seller after a request that got no answer, which its seller may charge for', null, false],
 ] as const) test(name, async () => {
@@ -11073,23 +11080,35 @@ test('a stream that fails before any content goes to the router\'s next recommen
   const broken = [OPENING_FRAME, RELAY_ERROR]
   const second = [textChatStream('second')]
   const unavailable = jsonResponse('r', 503, { error: { message: 'upstream unavailable' } })
-  // The sellers' answers in order, how many are asked, and the stream the client gets.
-  const cases: Array<[string, RouteRecommendation[], Answer[], number, string, ('session' | 'header')?]> = [
-    ['an exact recommendation', exact, [broken, second], 2, second.join('')],
-    ['the last seller of a model-only recommendation', [{ serviceId: 'model-a' }, exact[1]!], [unavailable, unavailable, broken, second], 4, second.join('')],
-    ['a model-only recommendation, after a clear refusal', [{ serviceId: 'model-a' }, exact[1]!], [unavailable, unavailable, unavailable, second], 4, second.join('')],
-    ['the last recommendation keeps its stream', exact, [broken, broken], 2, broken.join('')],
-    ['usage was reported', exact, [[OPENING_FRAME, usage, RELAY_ERROR], second], 1, OPENING_FRAME + usage + RELAY_ERROR],
-    ['usage only billing reads', exact, [[OPENING_FRAME, ` ${usage}`, RELAY_ERROR], second], 1, `${OPENING_FRAME} ${usage}${RELAY_ERROR}`],
-    ['a dropped connection', exact, ['drop', second], 1, OPENING_FRAME],
-    ['an earlier recommendation answered empty', [{ serviceId: 'model-a' }, ...exact], [jsonResponse('r', 200, EMPTY_ANSWER), unavailable, unavailable, broken, second], 4, broken.join('')],
-    ['a session pin, exact recommendations', exact, [broken, second], 1, broken.join(''), 'session'],
-    ['a session pin, a model-only recommendation', [{ serviceId: 'model-a' }, exact[1]!], [broken, second], 1, broken.join(''), 'session'],
-    ['a header pin, exact recommendations', exact, [broken, second], 1, broken.join(''), 'header'],
-    ['a header pin, a model-only recommendation', [{ serviceId: 'model-a' }, exact[1]!], [broken, second], 1, broken.join(''), 'header'],
-    ['a header pin, after a clear refusal', exact, [unavailable, second], 2, second.join(''), 'header'],
+  type Case = {
+    name: string
+    recommendations?: RouteRecommendation[]
+    /** The sellers' answers, in order. */
+    answers: Answer[]
+    /** How many sellers are asked. */
+    asked: number
+    /** The stream the client gets. */
+    body: string
+    pin?: 'session' | 'header'
+  }
+  const modelOnly = [{ serviceId: 'model-a' }, exact[1]!]
+  const [brokenBody, secondBody] = [broken.join(''), second.join('')]
+  const cases: Case[] = [
+    { name: 'an exact recommendation', answers: [broken, second], asked: 2, body: secondBody },
+    { name: 'the last seller of a model-only recommendation', recommendations: modelOnly, answers: [unavailable, unavailable, broken, second], asked: 4, body: secondBody },
+    { name: 'a model-only recommendation, after a clear refusal', recommendations: modelOnly, answers: [unavailable, unavailable, unavailable, second], asked: 4, body: secondBody },
+    { name: 'the last recommendation keeps its stream', answers: [broken, broken], asked: 2, body: brokenBody },
+    { name: 'usage was reported', answers: [[OPENING_FRAME, usage, RELAY_ERROR], second], asked: 1, body: OPENING_FRAME + usage + RELAY_ERROR },
+    { name: 'usage only billing reads', answers: [[OPENING_FRAME, ` ${usage}`, RELAY_ERROR], second], asked: 1, body: `${OPENING_FRAME} ${usage}${RELAY_ERROR}` },
+    { name: 'a dropped connection', answers: ['drop', second], asked: 1, body: OPENING_FRAME },
+    { name: 'an earlier recommendation answered empty', recommendations: [{ serviceId: 'model-a' }, ...exact], answers: [jsonResponse('r', 200, EMPTY_ANSWER), unavailable, unavailable, broken, second], asked: 4, body: brokenBody },
+    { name: 'a session pin, exact recommendations', answers: [broken, second], asked: 1, body: brokenBody, pin: 'session' },
+    { name: 'a session pin, a model-only recommendation', recommendations: modelOnly, answers: [broken, second], asked: 1, body: brokenBody, pin: 'session' },
+    { name: 'a header pin, exact recommendations', answers: [broken, second], asked: 1, body: brokenBody, pin: 'header' },
+    { name: 'a header pin, a model-only recommendation', recommendations: modelOnly, answers: [broken, second], asked: 1, body: brokenBody, pin: 'header' },
+    { name: 'a header pin, after a clear refusal', answers: [unavailable, second], asked: 2, body: secondBody, pin: 'header' },
   ]
-  for (const [name, recommendations, answers, asked, body, pin] of cases) await t.test(name, async () => {
+  for (const { name, recommendations = exact, answers, asked, body, pin } of cases) await t.test(name, async () => {
     // With a user pin the default route is the router itself, so the router is asked although the user pins a seller.
     const pinned = pin ? makePinnedRouterFixture(recommendations) : null
     const { proxy, calls } = pinned ?? makeRankedRoutingFixture([], recommendations)
@@ -11113,15 +11132,48 @@ test('a stream that fails before any content goes to the router\'s next recommen
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, body)
     const [last, previous] = calls.requests.slice(-2).reverse()
-    if (body === second.join('')) {
+    if (body === secondBody) {
       assert.deepEqual([last!.peer.peerId, res.headers['x-antseed-router-rank']], [b, '2'])
       // Why the failed seller was picked, and its price, says nothing about this one.
       assert.equal(res.headers['x-antseed-route-selection'], undefined)
       assert.notEqual(last!.request.requestId, previous!.request.requestId)
-      // Three sellers that refuse in a row may be the buyer's own fault: none is blamed.
-      const blamed = answers.filter((answer) => answer === unavailable).length < 3 ? 1 : 0
-      assert.equal(sellerHealthOf(proxy, previous!.peer, now(), 'model-a')?.failures ?? 0, blamed)
+      assert.equal(sellerHealthOf(proxy, previous!.peer, now(), 'model-a')?.failures, 1)
     }
+  })
+})
+
+test('without deposits, a stream that fails before any content goes on only to a recommendation that is free', async (t) => {
+  const [a, b, c] = ['a', 'b', 'c'].map((seed) => seed.repeat(40)) as [string, string, string]
+  const paid = { serviceId: 'model-b', peerId: a }
+  const free = { serviceId: 'model-b', peerId: c }
+  const cases: Array<{ name: string; later: RouteRecommendation[]; asked: string[]; rank: string }> = [
+    { name: 'the next recommendation is free', later: [free], asked: [a, b, c], rank: '2' },
+    { name: 'a paid recommendation before the free one is skipped', later: [paid, free], asked: [a, b, c], rank: '3' },
+    { name: 'a model-only recommendation with a free seller', later: [{ serviceId: 'model-b' }], asked: [a, b, c], rank: '2' },
+    { name: 'only paid recommendations are left', later: [paid], asked: [a, b], rank: '1' },
+  ]
+  for (const { name, later, asked, rank } of cases) await t.test(name, async () => {
+    const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a' }, ...later])
+    const nothing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+    peers[1]!.providerPricing!['openai']!.services!['model-a'] = nothing
+    peers[2]!.providerPricing!['openai']!.services!['model-b'] = nothing
+    // The paid seller is asked first, so the buyer learns that it has no deposits.
+    const plan = (proxy as any)._planModelRoutes.bind(proxy)
+    ;(proxy as any)._planModelRoutes = (input: unknown) => {
+      const planned = plan(input)
+      planned.candidates.sort((x: { peerId: string }, y: { peerId: string }) => x.peerId.localeCompare(y.peerId))
+      return planned
+    }
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      calls.requests.push({ peer, request })
+      if (peer.peerId === a) return { ...NO_DEPOSITS, requestId: request.requestId }
+      return streamingSellerStub(peer.peerId === b ? [OPENING_FRAME, RELAY_ERROR] : [textChatStream('second')])(peer, request, callbacks)
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], stream: true } }))
+    assert.deepEqual(calls.requests.map(({ peer }) => peer.peerId), asked)
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.body, asked.includes(c) ? textChatStream('second') : OPENING_FRAME + RELAY_ERROR)
+    assert.equal(res.headers['x-antseed-router-rank'], rank)
   })
 })
 
@@ -11133,6 +11185,8 @@ test('a stream stays with its seller once anything but a known opening frame cam
     ['usage', [OPENING_FRAME, chunk({}, { usage: { prompt_tokens: 9 } }), RELAY_ERROR]],
     ['a finish reason', [OPENING_FRAME, FINISH_FRAME, RELAY_ERROR]],
     ['an unknown frame', [OPENING_FRAME, 'data: {"type":"vendor.note"}\n\n', RELAY_ERROR]],
+    ['a ping that says more', [OPENING_FRAME, 'event: ping\ndata: {"type":"ping","text":"hi"}\n\n', RELAY_ERROR]],
+    ['a ping with no event name', [OPENING_FRAME, 'data: {"type":"ping"}\n\n', RELAY_ERROR]],
     ['malformed JSON', [OPENING_FRAME, 'data: {"choices":[{"delta":{"con\n\n', RELAY_ERROR]],
     // The seller finishes a dropped answer and charges for it, so another seller would be paid twice.
     ['a dropped connection', [OPENING_FRAME], { drop: true }],

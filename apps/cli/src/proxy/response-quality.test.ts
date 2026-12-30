@@ -487,6 +487,21 @@ test('an empty chunk between a carriage return and its line feed keeps them one 
   assert.equal(bare.streamState, 'answered')
 })
 
+test('what comes before the content is read only when asked for, and an Anthropic heartbeat does not change it', () => {
+  const start = namedFrame({ type: 'message_start', message: { id: 'm', type: 'message', role: 'assistant', content: [] } })
+  const overloaded = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'
+  const ping = 'event: ping\ndata: {"type": "ping"}\n\n'
+  const states = (frames: string[], options?: { watchPreContent: boolean }) => {
+    const tracker = new SseStreamTracker(SSE_TYPE, options)
+    return frames.map((frame) => {
+      tracker.feed(Buffer.from(frame))
+      return tracker.preContent
+    })
+  }
+  assert.deepEqual(states([ping, start, ping, overloaded, ping], { watchPreContent: true }), ['opening', 'opening', 'opening', 'failed', 'failed'])
+  assert.deepEqual(states([start, overloaded]), ['content', 'content'])
+})
+
 const chatLine = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n`
 
 test('a line-delimited stream, with no blank line between its JSON objects, is still judged on its text and finish reason', () => {

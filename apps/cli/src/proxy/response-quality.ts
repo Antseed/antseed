@@ -75,7 +75,11 @@ const SELLER_ERROR_IDS = new Set<unknown>([
 
 const isBlank = (value: unknown): boolean => value === undefined || value === null || value === ''
 
-/** An Anthropic `message_start` that only names the message: no content, no stop reason, and no usage as billing reads it. */
+/** Whether a usage object holds any count above zero, also one billing no longer reads: a seller on an older release may charge for it. */
+const hasCount = (value: unknown): boolean => typeof value === 'number' ? value > 0
+  : typeof value === 'object' && value !== null && Object.values(value).some(hasCount)
+
+/** An Anthropic `message_start` that only names the message: no content, no stop reason, and no usage. */
 function isBareMessageStart(event: Json): boolean {
   const message = asObject(event['message'])
   const content = message?.['content']
@@ -83,8 +87,11 @@ function isBareMessageStart(event: Json): boolean {
     && Object.entries(event).every(([key, value]) => key === 'type' || key === 'message' || isBlank(value))
     && Object.entries(message).every(([key, value]) => isBlank(value) || key === 'content'
       || (key === 'usage' ? asObject(value) !== null : ['id', 'type', 'role', 'model'].includes(key) && typeof value === 'string'))
-    && Object.values(extractUsage(event)).every((tokens) => tokens === 0)
+    && !hasCount(message['usage']) && Object.values(extractUsage(event)).every((tokens) => tokens === 0)
 }
+
+/** Anthropic's heartbeat, `event: ping` with `{"type":"ping"}`: like a comment, it says nothing about the answer. */
+const isPing = (event: Json, name: string): boolean => name === 'ping' && event['type'] === 'ping' && Object.keys(event).length === 1
 
 /** Reads one frame of a stream that has had no content: anything not known to carry none counts as content. */
 function preContentFrame(event: Json, name: string): 'opening' | 'failed' | 'content' {
@@ -464,8 +471,8 @@ export class SseStreamTracker {
   /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
   private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
-  /** Whether content came yet, and if not, whether a seller's error event did. */
-  preContent: 'opening' | 'failed' | 'content' = 'opening'
+  /** Whether content came yet, and if not, whether a seller's error event did; always `content` unless asked for (`watchPreContent`). */
+  preContent: 'opening' | 'failed' | 'content'
   private sawEvent = false
   private anthropicStream = false
   private ended = false
@@ -487,9 +494,9 @@ export class SseStreamTracker {
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  constructor(contentType: string | undefined) {
+  constructor(contentType: string | undefined, { watchPreContent = false } = {}) {
     this.sse = isSseContentType(contentType)
-    if (!this.sse) this.preContent = 'content'
+    this.preContent = this.sse && watchPreContent ? 'opening' : 'content'
   }
 
   feed(chunk: Uint8Array): void {
@@ -681,6 +688,7 @@ export class SseStreamTracker {
 
   private readPreContent(pending: PendingData, name: string, closed: boolean): void {
     if (this.dataLineCount === 0 && name === '' && this.fieldName === '') return // A comment, or nothing.
+    if (closed && pending?.kind === 'json' && isPing(pending.event, name)) return
     if (closed && pending?.kind === 'json') this.preContent = preContentFrame(typedEvent(pending.event, name), name)
     // The plain-text error frame a seller sends when its provider throws.
     else if (closed && pending === null && name === 'error' && this.dataLineCount === 1 && !this.data.text.startsWith('{')) this.preContent = 'failed'
