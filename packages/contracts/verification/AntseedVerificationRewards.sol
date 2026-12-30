@@ -147,6 +147,7 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     //                        CLAIMS
     // ═══════════════════════════════════════════════════════════════════
 
+    /// @dev Marks the claim, then mints the caller's part and the part above the cap to the reserve.
     function claimAuditorReward(uint256 epoch)
         external
         override
@@ -154,17 +155,28 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
         whenNotPaused
         returns (uint256 claimedAmount)
     {
-        return _claim(epoch, msg.sender);
-    }
-
-    function claimAuditorRewardFor(uint256 epoch, address recipient)
-        external
-        override
-        nonReentrant
-        whenNotPaused
-        returns (uint256 claimedAmount)
-    {
-        return _claim(epoch, recipient);
+        if (!isClaimable(epoch)) revert EpochNotClaimable();
+        if (claimed[epoch][msg.sender]) revert AlreadyClaimed();
+        uint256 gross;
+        uint256 reserve;
+        (gross, claimedAmount, reserve) = _amounts(epoch, msg.sender);
+        if (gross == 0) revert NothingToClaim();
+        claimed[epoch][msg.sender] = true;
+        if (claimedAmount != 0) emissionsGate.claim(epoch, msg.sender, claimedAmount);
+        if (reserve != 0) {
+            address reserveRecipient = emissionsGate.emissionsReserve();
+            if (reserveRecipient == address(0)) revert InvalidAddress();
+            emissionsGate.claim(epoch, reserveRecipient, reserve);
+        }
+        emit AuditorRewardClaimed(
+            epoch,
+            msg.sender,
+            recipientCredits[epoch][msg.sender],
+            epochTotalCredits[epoch],
+            gross,
+            claimedAmount,
+            reserve
+        );
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -206,26 +218,6 @@ contract AntseedVerificationRewards is IAntseedVerificationRewards, Ownable2Step
     // ═══════════════════════════════════════════════════════════════════
     //                        INTERNAL
     // ═══════════════════════════════════════════════════════════════════
-
-    /// @dev Marks the claim, then mints the recipient's part and the part above the cap to the reserve.
-    function _claim(uint256 epoch, address recipient) private returns (uint256) {
-        if (recipient == address(0)) revert InvalidAddress();
-        if (!isClaimable(epoch)) revert EpochNotClaimable();
-        if (claimed[epoch][recipient]) revert AlreadyClaimed();
-        (uint256 gross, uint256 claimable, uint256 reserve) = _amounts(epoch, recipient);
-        if (gross == 0) revert NothingToClaim();
-        claimed[epoch][recipient] = true;
-        if (claimable != 0) emissionsGate.claim(epoch, recipient, claimable);
-        if (reserve != 0) {
-            address reserveRecipient = emissionsGate.emissionsReserve();
-            if (reserveRecipient == address(0)) revert InvalidAddress();
-            emissionsGate.claim(epoch, reserveRecipient, reserve);
-        }
-        emit AuditorRewardClaimed(
-            epoch, recipient, recipientCredits[epoch][recipient], epochTotalCredits[epoch], gross, claimable, reserve
-        );
-        return claimable;
-    }
 
     function _amounts(uint256 epoch, address recipient)
         private

@@ -7,8 +7,8 @@ pragma solidity ^0.8.24;
 ///         Every approved audit credits recipients into one shared pool per epoch, and each
 ///         recipient's share of the epoch budget follows its credits across all audits. Credits for
 ///         epoch `e` arrive only while `e` is the current epoch; `e` closes the second `e + 1` starts
-///         and is claimable from then on. Anyone may claim for a recipient: the reward always goes to the
-///         recipient. Budget of an epoch nobody earned credits in simply stays unminted.
+///         and is claimable from then on, by the recipient itself. Budget of an epoch nobody earned
+///         credits in simply stays unminted.
 interface IAntseedVerificationRewards {
     event AuditSet(address indexed audit, bool allowed);
     event RewardsStartEpochSet(uint64 epoch);
@@ -59,7 +59,4 @@ interface IAntseedVerificationRewards {
 
     /// @notice Pays the caller's reward for `epoch` to the caller.
     function claimAuditorReward(uint256 epoch) external returns (uint256 claimedAmount);
-
-    /// @notice Pays `recipient`'s reward for `epoch` to `recipient`. Anyone may call it.
-    function claimAuditorRewardFor(uint256 epoch, address recipient) external returns (uint256 claimedAmount);
 }

@@ -340,29 +340,24 @@ contract AntseedVerificationRewardsTest is Test {
         _toClaimable();
         vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
         _claimAs(bob);
-        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
-        rewards.claimAuditorRewardFor(EPOCH, bob);
         assertFalse(rewards.claimed(EPOCH, bob));
     }
 
-    /// @dev Anyone may trigger a claim for a recipient (a cold payout wallet); the reward only ever goes
-    ///      to the recipient.
-    function test_claimFor_permissionlessToRecipient() public {
+    /// @dev Only the credited recipient (here a cold payout wallet) can claim, and it is paid once.
+    function test_claim_onlyByTheRecipient() public {
         kbf.credit(EPOCH, cold, 1);
         _capNow(10_000);
         _toClaimable();
         vm.prank(address(0xBAD));
-        assertEq(rewards.claimAuditorRewardFor(EPOCH, cold), BUDGET);
+        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
+        rewards.claimAuditorReward(EPOCH);
+        assertEq(_claimAs(cold), BUDGET);
         assertEq(gate.minted(cold), BUDGET);
         assertEq(gate.minted(address(0xBAD)), 0);
         assertTrue(rewards.claimed(EPOCH, cold));
-        vm.expectRevert(AntseedVerificationRewards.AlreadyClaimed.selector);
-        rewards.claimAuditorRewardFor(EPOCH, cold);
         vm.prank(cold);
         vm.expectRevert(AntseedVerificationRewards.AlreadyClaimed.selector);
         rewards.claimAuditorReward(EPOCH);
-        vm.expectRevert(AntseedVerificationRewards.InvalidAddress.selector);
-        rewards.claimAuditorRewardFor(EPOCH, address(0));
     }
 
     /// @dev Each epoch is claimed on its own.
@@ -411,8 +406,6 @@ contract AntseedVerificationRewardsTest is Test {
         vm.prank(alice);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         rewards.claimAuditorReward(EPOCH);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        rewards.claimAuditorRewardFor(EPOCH, alice);
         rewards.unpause();
         assertEq(_claimAs(alice), 2_000e18);
     }
@@ -428,7 +421,7 @@ contract AntseedVerificationRewardsTest is Test {
         address[3] memory who = [alice, bob, carol];
         for (uint256 i; i < 3; ++i) {
             if (rewards.recipientCredits(EPOCH, who[i]) == 0) continue;
-            rewards.claimAuditorRewardFor(EPOCH, who[i]);
+            _claimAs(who[i]);
         }
         uint256 paid = gate.minted(alice) + gate.minted(bob) + gate.minted(carol) + gate.minted(reserve);
         assertLe(paid, BUDGET);
