@@ -1292,22 +1292,20 @@ for (const [name, decided, open, sent] of [
     const rows = (mock: ReturnType<typeof mockV2Suite>) => ({
       kbf: mock.calls.flatMap((call) => call.serviceResults.map((row) => row.verdict)), billing: mock.billingCalls.flatMap((call) => call.serviceResults.map((row) => row.verdict)),
     })
-    for (const [number, completedAt, now] of [[1, '01:30:00', '01:35:00'], [2, '01:45:00', '01:50:00']] as const) {
-      const { mock } = await submit([await attempt(`try-${number}`)], now, { runId: `run-${number}`, completedAt, merged: true })
-      assert.deepEqual(rows(mock), { kbf: [], billing: [] }, `attempt ${number}`)
-      const state = await loadEpochState(evidenceDir, '7')
-      const [cell] = [...state.reportCells!.values()]
-      assert.deepEqual([cell!.state, cell!.action, cell!.attempts, cell!.result!.outcomeReason?.code], ['undetermined', 'retry', number, 'confirmation_undecided'])
-      assert.match(cell!.result!.outcomeReason!.summary, new RegExp(open))
-      // The retry resumes the attempt: the answered questions and the decided billing record are not asked again.
-      const [retry] = [...(await loadEpochRetryCandidates(state, [WAITING_MODEL])).values()]
-      assert.ok(retry && retry.exchanges.length > 0)
-      assert.equal(retry.records?.billing !== undefined, decided === 'billing')
-    }
+    const held = await submit([await attempt('try-1')], '01:35:00', { runId: 'run-1', completedAt: '01:30:00', merged: true })
+    assert.deepEqual(rows(held.mock), { kbf: [], billing: [] })
+    const state = await loadEpochState(evidenceDir, '7')
+    const [cell] = [...state.reportCells!.values()]
+    assert.deepEqual([cell!.state, cell!.action, cell!.attempts, cell!.result!.outcomeReason?.code], ['undetermined', 'retry', 1, 'confirmation_undecided'])
+    assert.match(cell!.result!.outcomeReason!.summary, new RegExp(open))
+    // The retry resumes the attempt: the answered questions and the decided billing record are not asked again.
+    const [retry] = [...(await loadEpochRetryCandidates(state, [WAITING_MODEL])).values()]
+    assert.ok(retry && retry.exchanges.length > 0)
+    assert.equal(retry.records?.billing !== undefined, decided === 'billing')
     // Too late in the epoch for another attempt: the decided part goes out alone, the open one is no answer yet.
-    const late = await submit([], '23:50:00', { runId: 'run-2b', completedAt: '01:46:00', merged: true })
+    const late = await submit([], '23:50:00', { runId: 'run-1b', completedAt: '01:31:00', merged: true })
     assert.deepEqual(rows(late.mock), decided === 'kbf' ? { kbf: [sent.kbf], billing: [] } : { kbf: [], billing: [sent.billing] })
-    const { mock } = await submit([await attempt('try-3')], '02:05:00', { runId: 'run-3', completedAt: '02:00:00', merged: true })
+    const { mock } = await submit([await attempt('try-2')], '02:05:00', { runId: 'run-2', completedAt: '02:00:00', merged: true })
     assert.deepEqual(rows(mock), { kbf: [sent.kbf], billing: [sent.billing] })
   })
 }

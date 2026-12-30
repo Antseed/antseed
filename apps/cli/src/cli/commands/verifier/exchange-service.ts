@@ -76,7 +76,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
 
   /**
    * Notes the held audits that are on-chain in the submit ledger, whoever sent them, and stops holding them. So it does with
-   * third opinions, lapsed audits and answers to a lapsed DIFF: what may still go out of them is prepared again.
+   * third opinions, lapsed audits and answers to a DIFF that is never sent: what may still go out of them is prepared again.
    */
   async function settle(context: ExchangeContext): Promise<void> {
     const held = heldAudits(context)
@@ -107,12 +107,15 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
       await writeModelAuditLedger(path, ledger)
       console.log(chalk.green(`${entry.key}: on-chain (${event.transactionHash})`))
     }
-    const reports = await reportsOf(context, await context.view())
+    const view = await context.view()
+    const reports = await reportsOf(context, view)
     const now = await context.now()
     const isLapsed = (audit: SignedServiceAudit) => hasLapsed(audit, now, context.window.endsAt)
-    const lapsed = await openAudits(chain, (await context.view()).reports.audits.filter((audit) => audit.kind === kind && isLapsed(audit)), from)
+    const sendable = view.usable ? await sendableAudits(context, view, chain, reports) : null
+    // While the channel does not work, nothing says what became of the DIFF.
+    const maySend = (hash: string) => !sendable || sendable.isSent(hash) || sendable.audits.some((audit) => audit.evidenceHash === hash)
     const open = new Set<SignedServiceAudit>(withoutUnsentDiffs(
-      (await openAudits(chain, held.map(({ audit }) => audit), from)).filter((audit) => !isThirdOpinion(audit, reports) && !isLapsed(audit)), lapsed,
+      (await openAudits(chain, held.map(({ audit }) => audit), from)).filter((audit) => !isThirdOpinion(audit, reports) && !isLapsed(audit)), maySend,
     ))
     await dropHeld(context, ({ audit }) => isOfKind(audit) && (events.has(audit.evidenceHash) || (!isSending && !open.has(audit))))
   }
@@ -184,6 +187,15 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
         to: getAddress(leavesOpen.auditor), verdict: VERIFIER_VERDICT.UNDETERMINED, checks: 0,
       }] : [])),
     }
+  }
+
+  /** The channel's audits that this one answers with an UNDETERMINED (`undecidedOn`). */
+  function undecidedAnswers({ audit, results }: Item): { undecidedOn?: string[] } {
+    const undecided = new Set(results.filter((row) => row.verdict === VERIFIER_VERDICT.UNDETERMINED).map((row) => resultTimeKey(row.agentId, row.serviceHash)))
+    const hashes = audit.evidence.results.flatMap((row) => (
+      undecided.has(resultTimeKey(BigInt(row.agentId), row.serviceHash)) && answersChannel(row) ? [normalized(row.confirmation!.evidenceHash)] : []
+    ))
+    return hashes.length > 0 ? { undecidedOn: [...new Set(hashes)] } : {}
   }
 
   async function holdItems(context: ExchangeContext, runId: string, items: readonly Item[]): Promise<void> {
@@ -285,6 +297,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
         ...(row.verdict === VERIFIER_VERDICT.DIFF ? { raised: raisedByTest(audit.readings![resultTimeKey(BigInt(row.agentId), row.serviceHash)]!, raisedFlags) } : {}),
       })),
       ...(shared ? { evidence: shared } : {}),
+      ...undecidedAnswers(item),
     })
     if (!isSignedByAuditor(domain, signedAudit)) throw new Error('its signature is not valid, so no other auditor could send it')
     if (packed) await writeBytesAtomic(packagePath!, packed, 0o600)
@@ -337,31 +350,41 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   }
 
   /**
-   * This contract's part of the bundles that this auditor may send now. A model waits for the answers on both contracts.
-   * Third opinions, lapsed audits and those of an auditor that lost its role are never sent, and nothing waits for them.
+   * The channel's audits on the contract of `chain` that may go out. Third opinions, lapsed audits and those of an auditor
+   * that lost its role never do, and nothing waits for them.
    */
+  async function sendableAudits(
+    context: ExchangeContext, view: ChannelView, chain: V2ReportSource, reports: ModuleReports,
+  ): Promise<{ audits: SignedServiceAudit[]; isSent: (evidenceHash: string) => boolean }> {
+    const { window } = context
+    const from = await epochStartBlock(context, chain)
+    const now = await context.now()
+    const audits = (await openAudits(chain, view.reports.audits.filter((audit) => audit.kind === auditKind(chain)), from)).filter((audit) => (
+      audit.epoch === Number(window.epoch) && reports.auditors.includes(audit.auditor)
+      && !hasLapsed(audit, now, window.endsAt) && !isThirdOpinion(audit, reports)
+    ))
+    const onChain = new Set((await chain.queryModelAudits({}, from)).map((event) => normalized(event.evidenceHash)))
+    return { audits, isSent: (hash) => onChain.has(hash) }
+  }
+
+  /** This contract's part of the bundles that this auditor may send now. A model waits for the answers on both contracts. */
   async function readyBundles(context: ExchangeContext, view: ChannelView): Promise<Bundle[]> {
     const { suite, window, auditor } = context
     await suite.refreshAuditorRegistry?.()
     if (await suite.registry.currentEpoch() !== window.epoch) throw new Error('the epoch is over')
     const now = await context.now()
     const audits: SignedServiceAudit[] = []
-    const unsent: SignedServiceAudit[] = []
     const reports: Partial<Record<ServiceAuditKind, ModuleReports>> = {}
     let online: string[] = []
     for (const chain of await attachedSources(context)) {
-      const ofChain = view.reports.audits.filter((audit) => audit.kind === auditKind(chain))
-      if (ofChain.length === 0) continue
+      if (!view.reports.audits.some((audit) => audit.kind === auditKind(chain))) continue
       const read = await reportsOf(context, view, chain)
       reports[auditKind(chain)] = read
       if (auditKind(chain) === kind) online = read.auditors.filter((entry) => isOnline(view.reports.lastPostAt.get(entry), now))
-      for (const audit of await openAudits(chain, ofChain, await epochStartBlock(context, chain))) {
-        const isDue = audit.epoch === Number(window.epoch) && read.auditors.includes(audit.auditor)
-          && !hasLapsed(audit, now, window.endsAt) && !isThirdOpinion(audit, read)
-        ;(isDue ? audits : unsent).push(audit)
-      }
+      const sendable = await sendableAudits(context, view, chain, read)
+      audits.push(...withoutUnsentDiffs(sendable.audits, sendable.isSent))
     }
-    return auditsToSend(withoutUnsentDiffs(audits, unsent), reports, now, window.endsAt)
+    return auditsToSend(audits, reports, now, window.endsAt)
       .filter((bundle) => mayAuditorSend(bundle, auditor, online, now))
       .map((bundle) => ({ ...bundle, audits: bundle.audits.filter(isOfKind) }))
       .filter((bundle) => bundle.audits.length > 0)
@@ -393,10 +416,9 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
         fail(audit, asError(error).message)
       }
     }
-    const isFailed = ({ evidenceHash }: SignedServiceAudit) => failed.has(evidenceHash)
-    const ready = bundle.audits.filter((audit) => !isFailed(audit))
-    const sendable = new Set<SignedServiceAudit>(withoutUnsentDiffs(ready, bundle.audits.filter(isFailed)))
-    for (const audit of ready.filter((entry) => !sendable.has(entry))) {
+    const ready = bundle.audits.filter(({ evidenceHash }) => !failed.has(evidenceHash))
+    const sendable = withoutUnsentDiffs(ready, (hash) => !bundle.audits.some((audit) => audit.evidenceHash === hash))
+    for (const audit of ready.filter((entry) => !sendable.includes(entry))) {
       fail(audit, `the ${verdictLabel(kind, 'DIFF')} it answers is not sent`)
       evidence.delete(audit.evidenceHash)
     }
