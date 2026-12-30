@@ -138,8 +138,10 @@ export type Integration = {
   links?: { label: string; href: string }[];
   /** Agent-friendly machine summary used by /llms-connect.txt. */
   agentSummary?: string;
-  /** Command that installs this tool's Antseed skill. Defaults to the generic `join-buyer` skill. */
+  /** Command that installs this tool's Antseed skill. Defaults to the setup skill paste line. */
   agentSkill?: string;
+  /** 'tool-specific' when the setup skill connects this tool by name; otherwise the skill sets up the gateway and the guide's own steps connect the tool. */
+  setupSkillMode?: 'tool-specific';
 };
 
 const ANT_PORT = 8377;
@@ -183,6 +185,7 @@ export const integrations: Integration[] = [
   /* ---------------- Coding agents ---------------- */
   {
     slug: 'claude-code',
+    setupSkillMode: 'tool-specific',
     name: 'Claude Code',
     logo: 'anthropic.png',
     category: 'coding-agent',
@@ -313,6 +316,7 @@ export const integrations: Integration[] = [
   },
   {
     slug: 'codex',
+    setupSkillMode: 'tool-specific',
     name: 'OpenAI Codex CLI',
     logo: 'openai.png',
     category: 'coding-agent',
@@ -653,6 +657,7 @@ Deposits reserved:           0 USDC → 1 USDC`,
   /* ---------------- Autonomous agents ---------------- */
   {
     slug: 'openclaw',
+    setupSkillMode: 'tool-specific',
     name: 'OpenClaw',
     logo: 'openclaw.svg',
     category: 'agent-platform',
@@ -831,6 +836,7 @@ openclaw gateway restart`,
   },
   {
     slug: 'hermes',
+    setupSkillMode: 'tool-specific',
     name: 'Hermes',
     logo: 'nousresearch.svg',
     category: 'agent-platform',
@@ -1509,6 +1515,7 @@ print(llm.invoke("hi").content)`,
   /* ---------------- Raw HTTP ---------------- */
   {
     slug: 'curl',
+    setupSkillMode: 'tool-specific',
     name: 'curl / raw HTTP',
     glyph: '$',
     category: 'cli',
