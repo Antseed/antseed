@@ -409,8 +409,8 @@ test('GET channels shows no reserve that never landed once its deadline passed, 
   assert.deepEqual(await list(), [[['active', '1.000000']], { 'x-antseed-channels-balance': 'unknown' }])
 })
 
-/** A chain with one channel, whose latest block and what it holds the test sets. Each block's hash is `hashes[number]`. */
-async function startChain(context: TestContext, latest: { number: number; time: number; settled: bigint; deposit: bigint }) {
+/** A chain whose latest block, and what each channel but the `closed` one holds, the test sets. Each block's hash is `hashes[number]`. */
+async function startChain(context: TestContext, latest: { number: number; time: number; settled: bigint; deposit: bigint; closed?: string }) {
   const abi = new Interface([
     'function registry() view returns (address)',
     'function channels() view returns (address)',
@@ -421,13 +421,13 @@ async function startChain(context: TestContext, latest: { number: number; time: 
     'function getBlockNumber() view returns (uint256)',
     'function getLastBlockHash() view returns (bytes32)',
   ])
-  const state = { latest, hashes: {} as Record<number, string>, blocksFail: false }
+  const state = { latest, hashes: {} as Record<number, string>, blocksFail: false, byHashFails: false }
   const hashOf = (number: number): string => state.hashes[number] ?? `0x${number.toString(16).padStart(64, 'a')}`
   const answer = (data: string): string => {
     const { name, inputs } = abi.parseTransaction({ data })!.fragment
     if (name === 'aggregate3') return abi.encodeFunctionResult(name, [[...abi.decodeFunctionData(name, data)[0] as Array<{ callData: string }>].map(({ callData }) => [true, answer(callData)])])
-    const { number, time, settled, deposit } = state.latest
-    if (name === 'channels' && inputs.length > 0) return abi.encodeFunctionResult('channels(bytes32)', [OPERATOR, OPERATOR, deposit, settled, `0x${'00'.repeat(32)}`, 0n, 0n, 0n, 1])
+    const { number, time, settled, deposit, closed } = state.latest
+    if (name === 'channels' && inputs.length > 0) return abi.encodeFunctionResult('channels(bytes32)', [OPERATOR, OPERATOR, deposit, settled, `0x${'00'.repeat(32)}`, 0n, 0n, 0n, abi.decodeFunctionData('channels(bytes32)', data)[0] === closed ? 2 : 1])
     const values: Record<string, unknown[]> = { getBuyerBalance: [2_000_000n, 1_000_000n, 1_000n], getCurrentBlockTimestamp: [time], getBlockNumber: [number], getLastBlockHash: [hashOf(number - 1)] }
     return abi.encodeFunctionResult(name === 'channels' ? 'channels()' : name, values[name] ?? [OPERATOR])
   }
@@ -438,7 +438,7 @@ async function startChain(context: TestContext, latest: { number: number; time: 
       if (method === 'eth_getCode') return { result: '0x01' }
       if (method === 'eth_call') {
         // Asked by hash, only that very block answers.
-        if (params[1] !== 'latest' && params[1] !== hashOf(state.latest.number)) return { error: { code: -32000, message: 'header not found' } }
+        if (params[1] !== 'latest' && (state.byHashFails || params[1] !== hashOf(state.latest.number))) return { error: { code: -32000, message: 'header not found' } }
         return { result: answer((params[0] as { data: string }).data) }
       }
       const number = Number(params[0])
@@ -475,7 +475,7 @@ test('GET channels names the balance its list goes with only while the block it 
     // The chain goes on, and the list is still the one read before.
     state.latest = { ...state.latest, number: 105, time: 1_010 }
     assert.deepEqual(await list(), ['0.000000', named])
-    state.hashes[100] = `0x${'bb'.repeat(32)}`
+    for (const replaced of [100, number]) state.hashes[replaced] = `0x${'bb'.repeat(31)}${replaced}`
     Object.assign(state.latest, replacement)
     assert.deepEqual(await list(), ['0.000000', 'unknown'])
     now += 30_001
@@ -484,6 +484,32 @@ test('GET channels names the balance its list goes with only while the block it 
     state.blocksFail = true
     assert.deepEqual(await list(), ['0.900000', 'unknown'])
   }
+})
+
+test('GET channels does not take a block for another one after the same parent, with as much reserved in other channels', async (context) => {
+  // A close that settles nothing more changes what is reserved, but not when the deposits last changed.
+  const [first, second] = [`0x${'0a'.repeat(32)}`, `0x${'0b'.repeat(32)}`]
+  const { state, chain } = await startChain(context, { number: 101, time: 1_002, settled: 0n, deposit: 1_000_000n, closed: second })
+  let now = 1_700_000_000_000
+  const rows = [[first, '900000'], [second, '100000']].map(([channelId, cumulativeSigned]) => ({ channelId, peerId: PEER_A, seller: OPERATOR, status: 'active', cumulativeSigned, deadline: 1_800_000_000 }))
+  const router = setup({ buyer: async () => new Response(JSON.stringify({ channels: rows })), resolveChain: async () => chain, readChannelStates: undefined }, () => now)
+  const list = async () => {
+    // ethers answers the same question from memory for 250 ms.
+    await new Promise((resolve) => setTimeout(resolve, 260))
+    const { body, headers } = await listChannels(router, '/workspaces/ws_team/channels')
+    return [body.map(({ spent }) => spent), headers?.['x-antseed-channels-balance']]
+  }
+  const named = '2000000 1000000 1000'
+  assert.deepEqual(await list(), [['0.900000'], named])
+  state.hashes[101] = `0x${'bb'.repeat(32)}`
+  Object.assign(state.latest, { number: 105, closed: first })
+  assert.deepEqual(await list(), [['0.900000'], 'unknown'])
+  now += 30_001
+  assert.deepEqual(await list(), [['0.100000'], named])
+  // An RPC that cannot read a block by its hash: the channels as of its latest block, not claimed to go with a balance.
+  state.byHashFails = true
+  now += 30_001
+  assert.deepEqual(await list(), [['0.100000'], 'unknown'])
 })
 
 test('applyChannelChainState lists a retired row only while the chain holds something for it', () => {

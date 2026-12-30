@@ -69,7 +69,7 @@ const CHANNELS_READ_IFACE = new Interface([
 
 const SELLER_FACADE_IFACE = new Interface(['function channelsAddress() view returns (address)'])
 
-const BLOCK_READ_IFACE = new Interface(['function getBlockNumber() view returns (uint256)', 'function getLastBlockHash() view returns (bytes32)'])
+const BLOCK_READ_IFACE = new Interface(['function getBlockNumber() view returns (uint256)'])
 
 const BLOCK_TIME = { target: MULTICALL3_ADDRESS, iface: new Interface(['function getCurrentBlockTimestamp() view returns (uint256)']), method: 'getCurrentBlockTimestamp' }
 
@@ -89,7 +89,6 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
   const balance = wallet && batched ? [
     { target: wallet.deposits, iface: DEPOSITS_READ_IFACE, method: 'getBuyerBalance', args: [wallet.buyer] },
     { target: MULTICALL3_ADDRESS, iface: BLOCK_READ_IFACE, method: 'getBlockNumber' },
-    { target: MULTICALL3_ADDRESS, iface: BLOCK_READ_IFACE, method: 'getLastBlockHash' },
   ] : []
   // Between two reads of its block's time: where an RPC makes the batch split, one of them still shares the channel's
   // block (while three calls fit in one), so the earlier one is never later than that block.
@@ -103,18 +102,18 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
   let inOneCall = calls.length <= chunkSize
   const results = await multicallRead(provider, calls, { chunkSize, assumeDeployed: batched, onSplit: () => { inOneCall = false }, ...at })
   const beside = balance.length > 0 && inOneCall ? results[0]?.join(' ') : undefined
-  let block: ChannelChainState['block']
-  if (beside) {
-    const [changedAt, readAt, number] = [results[0]![2], results[balance.length]?.[0], Number(results[1]?.[0])]
-    if (blockTag !== 'latest') block = { number, hash: blockTag }
-    // The block before the one read has the last change, so its hash stands for it.
-    else if (readAt && (changedAt as bigint) < (readAt as bigint)) block = { number: number - 1, hash: String(results[2]?.[0]) }
-    else {
-      // The last change is in the very block read, which does not know its own hash: read that block again by it.
-      const again = await provider.getBlock(number).then((own) => own?.hash ? readChannelsAt(provider, address, channelIds, { blockTag: own.hash, wallet }) : undefined).catch(() => undefined)
-      if (again) return again
+  const number = Number(results[1]?.[0])
+  if (beside && blockTag === 'latest' && channelIds.some((_, index) => Number(results[balance.length + clock.length + index * (1 + clock.length)]?.[8]) === 1)) {
+    // A block does not know its own hash, and another one after the same parent can have the same balance with other channels
+    // open: read again by the hash, so that both come from the very block that is named.
+    const pinned = async (): Promise<Map<string, ChannelChainState> | undefined> => {
+      const own = await provider.getBlock(number)
+      return own?.hash ? readChannelsAt(provider, address, channelIds, { blockTag: own.hash, wallet }) : undefined
     }
+    const again = await pinned().catch(() => undefined)
+    if (again) return again
   }
+  const block = beside && blockTag !== 'latest' ? { number, hash: blockTag } : undefined
   const states = new Map<string, ChannelChainState>()
   channelIds.forEach((channelId, index) => {
     const position = balance.length + clock.length + index * (1 + clock.length)

@@ -143,7 +143,7 @@ export interface ChannelChainState {
   missingAt?: number
   /** What its buyer had in the deposits when it was read: available, reserved and the time of the last change. Absent when not known. */
   balance?: string
-  /** A block that balance and all before it depend on, by its hash: another one with the same balance does not have it. Absent when not known. */
+  /** The block it and that balance were read at. Absent when not known. */
   block?: { number: number; hash: string }
 }
 
