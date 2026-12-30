@@ -50,6 +50,7 @@ import {
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
+  SELLER_SPREAD_TOLERANCE,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -235,6 +236,7 @@ import {
   rankingPreferences,
   secretsMatch,
   routingServicePolicy,
+  type PolicyOrderingAccessors,
   type PolicyPeerFacts,
 } from './route-policy.js'
 
@@ -2167,14 +2169,17 @@ export class BuyerProxy {
 
   /**
    * Sellers the paying identity already has an open payment channel with, so
-   * routing can spread traffic without reserving funds on new sellers. Null
-   * when the node cannot say.
+   * routing can spread traffic without reserving funds on new sellers. A
+   * one-off channel pays for a single request, so it does not count. Null when
+   * the node cannot say.
    */
   private _openChannelPeers(buyerIdentity: string | undefined): Set<string> | null {
     const node = this._node as Partial<Pick<AntseedNode, 'getActiveBuyerChannels'>>
     if (typeof node.getActiveBuyerChannels !== 'function') return null
     try {
-      return new Set(node.getActiveBuyerChannels(buyerIdentity).map((channel) => channel.peerId.toLowerCase()))
+      return new Set(node.getActiveBuyerChannels(buyerIdentity)
+        .filter((channel) => channel.channelKind !== 'one_off')
+        .map((channel) => channel.peerId.toLowerCase()))
     } catch {
       return null
     }
@@ -2437,15 +2442,16 @@ export class BuyerProxy {
     // merged policy).
     const orderingPolicy: RoutingPolicy | null = effectivePolicy
       ?? (routingPreferences?.preferFreePeers ? { preferFreePeers: true } : null)
+    const orderingFacts: PolicyOrderingAccessors<(typeof ranked)[number]> = {
+      peerId: (candidate) => candidate.peerId,
+      totalPrice: (candidate) => modelRouteTotalPrice(candidate),
+      trustScore: (candidate) => this._modelTrust(candidate.peer, candidate.serviceId).trust,
+      latencyMs: (candidate) => healthOf(candidate).observedFirstTokenMs,
+      coolingDown: isCooling,
+      unhealthy: (candidate) => healthOf(candidate).unhealthy,
+    }
     if (orderingPolicy) {
-      const ordering = orderByPolicy(candidates, orderingPolicy, requestedService, {
-        peerId: (candidate) => candidate.peerId,
-        totalPrice: (candidate) => modelRouteTotalPrice(candidate),
-        trustScore: (candidate) => this._modelTrust(candidate.peer, candidate.serviceId).trust,
-        latencyMs: (candidate) => healthOf(candidate).observedFirstTokenMs,
-        coolingDown: isCooling,
-        unhealthy: (candidate) => healthOf(candidate).unhealthy,
-      })
+      const ordering = orderByPolicy(candidates, orderingPolicy, requestedService, orderingFacts)
       for (const candidate of candidates) {
         const reason = ordering.excluded.get(normalizePolicyPeerId(candidate.peerId))
         if (reason) verdicts.get(candidate.peerId)?.reasons.push(reason)
@@ -2555,7 +2561,21 @@ export class BuyerProxy {
       else if (conversationFirst || (input.affinityKey && pool.length > 1 && pool.includes(first) && first === adaptive.ordered[0])) firstPick = 'conversation'
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
-    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
+    // Whether a seller that is set aside may go before `usual` for one request: never under a route for the
+    // model or a sort by trust or latency, never against free sellers first or a sort by price, and otherwise
+    // only if it is no dearer, and not so slow that it would get no traffic if it were up.
+    const mayGoEarly = (candidate: (typeof ranked)[number], usual: (typeof ranked)[number]): boolean => {
+      if (findModelRoute(effectivePolicy, requestedService) || policySort === 'trust' || policySort === 'latency') return false
+      if (orderingPolicy && orderByPolicy([candidate, usual], orderingPolicy, requestedService, {
+        ...orderingFacts, coolingDown: () => false, unhealthy: () => false,
+      }).ordered[0] !== candidate) return false
+      if (policySort) return true
+      const [own, other] = [healthOf(candidate), healthOf(usual)]
+      if ((own.expectedPriceUsd ?? Infinity) > (other.expectedPriceUsd ?? Infinity)) return false
+      // Its score without the failures that set it aside.
+      return own.score * own.successProbability <= other.score * (1 + (this._adaptiveRouting.spreadTolerance ?? SELLER_SPREAD_TOLERANCE))
+    }
+    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, mayGoEarly }
   }
 
   /**
@@ -5793,18 +5813,19 @@ export class BuyerProxy {
       }
 
       // One request may try a cooling seller early, to notice that it is back. The usual first seller
-      // is right behind it. Never a turn that has a seller's prompt cache to lose, a route chain, a
-      // request that needs a new channel or has no deadline to move on at, or a video or image, which
-      // is not tried on two sellers.
+      // is right behind it. Never against the routing policy or on a dearer seller (`mayGoEarly`): a new
+      // conversation stays on the seller that answers it. Never a turn that has a seller's prompt cache
+      // to lose, a request that needs a new channel or has no deadline to move on at, or a video or
+      // image, which is not tried on two sellers.
       const usual = candidates[0]!
-      if (!preferredConversationPeerId && !(affinityKey && !routingConversationKey) && !nativeVideo && requestProtocol !== 'openai-images' && !requireTee && !requireVerified
+      if (usual !== explored && !preferredConversationPeerId && !(affinityKey && !routingConversationKey) && !nativeVideo && requestProtocol !== 'openai-images' && !requireTee && !requireVerified
         && !isCoolingDown(this._peerHealth.get(usual.peer.peerId), this._now())) {
         const now = this._now()
         const probe = candidates.find((candidate) => isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
           && this._outages.isProbeDue(candidate.peer.peerId, now)
           && selections.get(candidate)?.channel !== 'new'
-          && selections.get(candidate)?.routeChainPosition == null
-          && !this._isRateLimited(serializedReq.headers[BUYER_IDENTITY_HEADER], candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+          && !this._isRateLimited(serializedReq.headers[BUYER_IDENTITY_HEADER], candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
+          && plan.mayGoEarly(candidate, usual))
         if (probe && this._attemptTimeoutMs(usual, shape, UNKNOWN_FIRST_TOKEN_MS) !== null) {
           this._outages.stopProbes(probe.peer.peerId)
           candidates.splice(candidates.indexOf(probe), 1)

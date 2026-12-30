@@ -7609,10 +7609,12 @@ test('a turn with a prompt cache to lose, or one that needs a new channel, does 
   const body = { model: 'gpt-5', messages: [] }
   assert.deepEqual(await send(makeProxyRequest({ headers: { 'x-antseed-prefer-peer': pricier.peerId }, body })), [pricier.peerId])
   assert.deepEqual(await send(makeProxyRequest({ body: { ...body, prompt_cache_key: 'cache-1' } })), [pricier.peerId])
-  const channels = [{ peerId: pricier.peerId }]
+  const channels: Array<{ peerId: string; channelKind?: string }> = [{ peerId: pricier.peerId }]
   ;(proxy as any)._node.getActiveBuyerChannels = () => channels
   assert.deepEqual(await send(), [pricier.peerId])
-  channels.push({ peerId: cheap.peerId })
+  channels.push({ peerId: cheap.peerId, channelKind: 'one_off' })
+  assert.deepEqual(await send(), [pricier.peerId], 'a channel that pays for one request is not an open one')
+  channels.push({ peerId: cheap.peerId, channelKind: 'paid' })
   assert.deepEqual(await send(), [cheap.peerId, pricier.peerId])
 })
 

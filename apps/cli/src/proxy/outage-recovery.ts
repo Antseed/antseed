@@ -1,4 +1,5 @@
 import { SELLER_HEALTH_HALF_LIFE_MS } from '@antseed/node'
+import { PEER_HEALTH_COOLDOWN_STREAK } from './peer-health.js'
 
 /**
  * How a seller that was set aside comes back soon after it is up again.
@@ -50,7 +51,7 @@ export class OutageRecovery {
     const outage = this._outage(peerId)
     outage.setAside = true
     outage.probeAt = tookMs <= PROBE_MAX_FAILURE_MS
-      ? now + Math.min(PROBE_MAX_DELAY_MS, PROBE_BASE_DELAY_MS * 2 ** Math.max(0, failureStreak - 3))
+      ? now + Math.min(PROBE_MAX_DELAY_MS, PROBE_BASE_DELAY_MS * 2 ** Math.max(0, failureStreak - PEER_HEALTH_COOLDOWN_STREAK))
       : null
   }
 
@@ -94,7 +95,10 @@ export class OutageRecovery {
     // Set again at the end, so the bound drops the seller that failed longest ago.
     this._outages.delete(peerId)
     this._outages.set(peerId, outage)
-    if (this._outages.size > MAX_SELLERS) this._outages.delete(this._outages.keys().next().value!)
+    if (this._outages.size > MAX_SELLERS) {
+      const oldest = this._outages.keys().next()
+      if (!oldest.done) this._outages.delete(oldest.value)
+    }
     return outage
   }
 }

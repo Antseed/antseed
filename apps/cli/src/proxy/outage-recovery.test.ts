@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SELLER_HEALTH_HALF_LIFE_MS } from '@antseed/node'
 import { FORGIVE_INTERVAL_MS, OutageRecovery } from './outage-recovery.js'
+import { computeCooldownMs, PEER_HEALTH_COOLDOWN_STREAK } from './peer-health.js'
 
 const A = 'a'.repeat(40)
 const T = 1_000_000
@@ -9,7 +10,9 @@ const T = 1_000_000
 test('a seller that failed quickly is probed after 10 s, and later after each further failure, up to a minute', () => {
   const outages = new OutageRecovery()
   assert.equal(outages.isProbeDue(A, T), false)
-  for (const [streak, delay] of [[3, 10_000], [4, 20_000], [5, 40_000], [6, 60_000], [20, 60_000]] as const) {
+  for (const [further, delay] of [[0, 10_000], [1, 20_000], [2, 40_000], [3, 60_000], [17, 60_000]] as const) {
+    const streak = PEER_HEALTH_COOLDOWN_STREAK + further
+    assert.ok(computeCooldownMs(streak) > 0)
     outages.setAside(A, streak, 50, T)
     assert.equal(outages.isProbeDue(A, T + delay - 1), false)
     assert.equal(outages.isProbeDue(A, T + delay), true)

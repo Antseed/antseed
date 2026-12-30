@@ -532,6 +532,7 @@ export {
   MIN_REPORTED_REQUESTS,
   DEFAULT_TIME_VALUE_USD_PER_SECOND,
   SELLER_HEALTH_HALF_LIFE_MS,
+  SELLER_SPREAD_TOLERANCE,
   type SellerHealthStats,
   type SellerSuccessTiming,
   type SellerSuccessSample,

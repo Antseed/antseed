@@ -2405,3 +2405,103 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
   assert.equal(refused.status, 409)
   assert.deepEqual(await refused.json(), { ok: false, code: 'credit-limit', maxBaseUnits: '3050000' })
 })
+
+/** `usual` answers; `down` was set aside after three quick failures, answers again, and is due for one early request. */
+async function startWithRestartedSeller(t: TestContext, usual: PeerInfo, down: PeerInfo, preferFreePeers = false, unknown: PeerInfo[] = []) {
+  let now = 1_700_000_000_000
+  const h = await startHarness(t, [usual, down, ...unknown], {
+    now: () => now,
+    routingPreferences: { ...DEFAULT_MODEL_ROUTING_PREFERENCES, preferFreePeers },
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: unknown.length },
+  })
+  const asked: string[] = []
+  let failing = false
+  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    asked.push(peer.peerId)
+    if (failing && peer.peerId === down.peerId) throw new Error('connect ECONNREFUSED')
+    return {
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })),
+    }
+  }
+  const ask = (peer: PeerInfo) => chat(h, { 'x-antseed-pin-peer': peer.peerId })
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal((await ask(down)).status, 200)
+    assert.equal((await ask(usual)).status, 200)
+  }
+  failing = true
+  for (let i = 0; i < 3; i += 1) {
+    now += 5_000
+    await ask(down)
+  }
+  failing = false
+  now += 10_000
+  assert.ok((h.proxy as any)._peerHealth.get(down.peerId).cooldownUntil > now)
+  /** The sellers asked by the first three turns of a new conversation. */
+  const firstTurns = async (headers: Record<string, string>): Promise<string[]> => {
+    asked.length = 0
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal((await chat(h, { 'x-session-id': 'new-conversation', ...headers })).status, 200)
+      now += 1_000
+    }
+    return [...asked]
+  }
+  return { h, asked, firstTurns }
+}
+
+test('a cooling seller is not tried early ahead of a seller the routing policy puts first, and a new conversation stays there', async (t) => {
+  const seller = (seed: string, price: number, trust = 90) => makePeer(seed, { input: price, output: price, trust })
+  const route = (...seeds: string[]): RoutingPolicy => ({ modelRoutes: { 'gpt-5': { peerIds: seeds.map((seed) => seed.repeat(40)) } } })
+  const cases: Array<{ name: string; usual: PeerInfo; down: PeerInfo; policy?: RoutingPolicy; preferFreePeers?: boolean; slow?: boolean }> = [
+    { name: 'outside a route that is not strict', usual: seller('a', 1), down: seller('b', 0.5), policy: route('a') },
+    { name: 'a route in which it comes first', usual: seller('a', 1), down: seller('b', 0.5), policy: route('b', 'a') },
+    { name: 'a route of sellers that are gone', usual: seller('a', 1), down: seller('b', 0.5), policy: route('c') },
+    { name: 'paid, policy prefers free sellers', usual: seller('a', 0), down: seller('b', 0.01), policy: { preferFreePeers: true } },
+    { name: 'paid, the buyer prefers free sellers', usual: seller('a', 0), down: seller('b', 0.01), preferFreePeers: true },
+    { name: 'dearer, sorted by price', usual: seller('a', 1), down: seller('b', 1.01), policy: { sort: 'price' } },
+    { name: 'sorted by trust', usual: seller('a', 1), down: seller('b', 0.5, 95), policy: { sort: 'trust' } },
+    { name: 'sorted by latency', usual: seller('a', 1), down: seller('b', 0.5), policy: { sort: 'latency' } },
+    { name: 'far dearer, in the default order', usual: seller('a', 1), down: seller('b', 24) },
+    { name: 'slightly dearer, in the default order', usual: seller('a', 1), down: seller('b', 1.01) },
+    { name: 'cheaper but far slower, in the default order', usual: seller('a', 1), down: seller('b', 0.99), slow: true },
+  ]
+  for (const { name, usual, down, policy, preferFreePeers, slow } of cases) {
+    await t.test(name, async (t) => {
+      const { h, firstTurns } = await startWithRestartedSeller(t, usual, down, preferFreePeers)
+      if (slow) for (let i = 0; i < 50; i += 1) (h.proxy as any)._sellerHealth.recordSuccess(down.peerId, (h.proxy as any)._healthServiceKey('gpt-5'), 1_700_000_025_000, { firstTokenMs: 90_000, outputTokens: 10, streamed: false })
+      assert.deepEqual(await firstTurns(policy ? withPolicy(policy) : {}), [usual.peerId, usual.peerId, usual.peerId])
+    })
+  }
+})
+
+test('a cooling seller that is no dearer is tried early where the routing policy allows it', async (t) => {
+  const seller = (seed: string, price: number) => makePeer(seed, { input: price, output: price, trust: 90 })
+  const cases: Array<{ name: string; usual: PeerInfo; down: PeerInfo; policy: RoutingPolicy }> = [
+    { name: 'a route of another model', usual: seller('a', 1), down: seller('b', 0.5), policy: { modelRoutes: { 'gpt-4': { peerIds: ['a'.repeat(40)] } } } },
+    { name: 'free like the usual one', usual: seller('a', 0), down: seller('b', 0), policy: { preferFreePeers: true } },
+    { name: 'cheaper, sorted by price', usual: seller('a', 1), down: seller('b', 0.5), policy: { sort: 'price' } },
+    { name: 'as dear, in the default order', usual: seller('a', 1), down: seller('b', 1), policy: {} },
+  ]
+  for (const { name, usual, down, policy } of cases) {
+    await t.test(name, async (t) => {
+      const { firstTurns } = await startWithRestartedSeller(t, usual, down)
+      assert.equal((await firstTurns(withPolicy(policy)))[0], down.peerId)
+    })
+  }
+})
+
+test('a request that tries an unknown seller does not try a cooling one as well', async (t) => {
+  const seller = (seed: string, price: number) => makePeer(seed, { input: price, output: price, trust: 90 })
+  const unknown = seller('c', 24)
+  const { h, asked } = await startWithRestartedSeller(t, seller('a', 1), seller('b', 24), false, [unknown])
+  // Streamed: only then does the unknown seller have a deadline, without which nothing is tried early.
+  ;(h.proxy as any)._node.sendRequestStream = (h.proxy as any)._node.sendRequest
+  asked.length = 0
+  await (await fetch(`${h.url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gpt-5', messages: [], stream: true }),
+  })).text()
+  assert.equal(asked[0], unknown.peerId)
+  assert.ok(!asked.includes('b'.repeat(40)))
+})
