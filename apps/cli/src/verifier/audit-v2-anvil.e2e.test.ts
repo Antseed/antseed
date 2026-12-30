@@ -210,8 +210,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     const channelScenario = (name: string, body: (world: World, disconnect: Disconnect) => Promise<void>) => scenario(`auditor channel: ${name}`, connected(body))
     await channelScenario('a second auditor that agrees sends both audits at once, and nothing shows before', agreeScenario)
     await channelScenario('a second auditor that disagrees sends both audits, and the SAME stands', disagreeScenario)
-    await channelScenario('a second auditor that stays undecided answers in the channel, and the third one is asked', undecidedScenario)
-    await channelScenario('undecided with nobody else in reach: the first audit goes out alone at once, unconfirmed', undecidedAloneScenario)
+    await channelScenario('a second auditor that stays undecided sends both audits, and the third one confirms the DIFF on-chain', undecidedScenario)
     await channelScenario('a second auditor that goes offline is passed over, and the third one confirms', secondOfflineScenario)
     await channelScenario('without an answer the first audit goes out alone after a day and is confirmed on-chain', nobodyAnswersScenario)
     await channelScenario('an audit whose auditor went offline is sent by another one', senderOfflineScenario)
@@ -265,6 +264,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await billingScenario('a billing FAULT among more than 40 sellers goes out in one transaction with its confirmation', faultPartsScenario)
     await billingScenario('a billing FAULT the second auditor neither confirms nor clears goes out alone when nobody else is in reach', (channel) => faultUndecidedScenario(channel, false))
     await billingScenario('a billing FAULT that two auditors neither confirm nor clear goes out alone after the second of them', (channel) => faultUndecidedScenario(channel, true))
+    await billingScenario('a second auditor that stays undecided on a billing FAULT sends both audits, and the FAULT keeps waiting', faultUnsureScenario)
     await billingScenario('a tokenizer mismatch counts with one auditor and is not shared first', tokenizerAloneScenario)
     await billingScenario('a tokenizer mismatch that only the second auditor finds is sent with its confirmation of a DIFF', tokenizerSecondScenario)
     await billingScenario('a billing FAULT signed before the owner changed its check is not sent, and prepared again', checkChangedScenario)
@@ -1034,43 +1034,32 @@ async function stayUndecided(world: World, second: Auditor, seller: Seller, shar
   await exchange(world, second)
   await warpBy(world, CONFIRMATION_SECONDS)
   // An undecided confirmation is audited again before it counts as an answer.
-  for (const attempt of [1, 2, 3]) {
+  for (const attempt of [1, 2]) {
     await writeRun(world, second, `second-${attempt}`, { UNDETERMINED: [seller] }, EPOCH, { checks: ['kbf'], reportedAt: sharedAt })
     await warpBy(world, 2 * 3_600)
   }
 }
 
-async function undecidedAloneScenario(world: World): Promise<void> {
-  const { first, second, swapped, sharedAt } = await shareDiff(world)
+async function undecidedScenario(world: World): Promise<void> {
+  const { first, second, third, swapped, sharedAt } = await shareDiff(world)
   await stayUndecided(world, second, swapped, sharedAt)
   await exchange(world, first)
   assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [], 'no answer yet')
   await exchange(world, second)
-  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [], 'its author sends it')
-  await exchange(world, first)
-  await assertSentTogether(world, [first])
-  assert.deepEqual(await waitingReports(world, swapped), [[first.wallet.address, 1, 2]], 'one of two reports')
-  assert.notEqual(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
-
+  await assertSentTogether(world, [first, second])
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.UNDETERMINED)
+  // The DIFF still has one of its two reports, so only the third auditor is asked. Neither audit goes out a second time.
   assert.deepEqual(await askedToConfirm(world, second), [])
-  await exchange(world, second)
-  submit(world, second)
-  assert.deepEqual(await waitingReports(world, swapped), [[first.wallet.address, 1, 2]], 'the undecided one says nothing on-chain')
-}
+  assert.equal((await askedToConfirm(world, third)).length, 1)
+  for (const auditor of [first, second]) {
+    await exchange(world, auditor)
+    submit(world, auditor)
+  }
+  assert.equal((await eventsOf(world, MODEL_AUDITED)).length, 2)
 
-async function undecidedScenario(world: World): Promise<void> {
-  const { first, second, third, swapped, sharedAt } = await shareDiff(world)
-  await stayUndecided(world, second, swapped, sharedAt)
-  await exchange(world, third)
-  await exchange(world, second)
-  submit(world, second)
-  await exchange(world, first)
-  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [], 'the answer stays in the channel, and the third one is waited for')
-
-  await exchange(world, third)
   await writeRun(world, third, 'third', { DIFF: [swapped] })
   await exchange(world, third)
-  await assertSentTogether(world, [first, third])
+  submit(world, third)
   assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
 }
 
@@ -2066,6 +2055,29 @@ async function faultUndecidedScenario({ world, step, own }: LocalChannel, thirdI
   assert.notEqual(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
 }
 
+async function faultUnsureScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second, third] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, 'input')])
+  await step(first, 'hold')
+  const reportedAt = own(first).audits[0]!.audit.finishedAt
+  await warpBy(world, CONFIRMATION_SECONDS)
+  for (const attempt of [1, 2]) {
+    // The seller gave no answer to the billing test.
+    const { billing: _, ...audit } = await billedAudit(second, seller, false, { checks: ['billing'], reportedAt })
+    await writeAudits(world, second, `second-${attempt}`, [audit])
+    if (attempt === 1) await step(second, 'hold')
+    if (attempt === 1) assert.deepEqual(own(second).audits, [], 'it is asked again first')
+    await warpBy(world, 2 * 3_600)
+  }
+  await step(second, 'hold')
+  await step(second, 'send')
+  assert.deepEqual((await auditsOn(world, 'billing')).map(({ auditor }) => auditor), [first, second].map(({ wallet }) => wallet.address))
+  const reports = await world.suite.billing!.queryServiceBillingAudits({ agentId: seller.agentId }, world.deployBlock)
+  assert.deepEqual(reports.map(({ verdict, reports: count, required }) => [verdict, count, required]), [[BILLING_VERDICT.FAULT, 1, 2], [BILLING_VERDICT.UNDETERMINED, 1, 1]])
+  assert.equal(await confirmerOf(world, [first, second, third], seller, EPOCH, 'billing'), third, 'the next one is asked')
+}
+
 async function tokenizerAloneScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
   const [first] = rotationOf(world)
   const seller = world.sellers[1]!
@@ -2092,9 +2104,13 @@ async function tokenizerSecondScenario({ step, own }: LocalChannel, world: Modul
   await step(second, 'send')
   assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
   const reports = await world.suite.billing!.queryServiceBillingAudits({ agentId: seller.agentId }, world.deployBlock)
-  assert.deepEqual(reports.map(({ auditor, verdict }) => [auditor, verdict]), [
-    [first.wallet.address, BILLING_VERDICT.CLEAN], [second.wallet.address, BILLING_VERDICT.FAULT],
+  assert.deepEqual(reports.filter(({ verdict }) => verdict === BILLING_VERDICT.FAULT).map(({ auditor, reports, required }) => [auditor, reports, required]), [
+    [second.wallet.address, 1, 1],
   ])
+  assert.equal(await verdictOf(world, seller), VERIFIER_VERDICT.DIFF)
+  await assertSentTogether(world, [first, second])
+  submit(world, first)
+  assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT, 'the first auditor found the billing CLEAN, which alone clears nothing')
 }
 
 async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
@@ -2443,8 +2459,9 @@ async function billingFaultScenario(world: ModulesWorld): Promise<void> {
   assert.equal(status.status, 0, status.output)
   assert.match(status.output, /billing slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
   assert.match(status.output, /this auditor holds the billing role/)
-  assert.match(status.output, /reports needed CLEAN 1, FAULT 2 per check/)
-  assert.match(status.output, /bit 0 INPUT_OVERBILL: 10%/)
+  assert.match(status.output, /reports needed CLEAN 1, UNDETERMINED 1, to replace a FAULT 2, for a FAULT per check as listed/)
+  assert.match(status.output, /bit 0 INPUT_OVERBILL: 10%, 2 auditor\(s\)/)
+  assert.match(status.output, /bit 4 TOKENIZER: 50%, 1 auditor\(s\)/)
   assert.match(status.output, /bit 3 CLAIM_OVERCHARGE: observe/)
 
   const reportedAt = await writeAudits(world, first, 'first', [await billedAudit(first, honest), await billedAudit(first, overbilling, true)])

@@ -221,7 +221,7 @@ test('confirming a tokenizer FAULT, another billing flag neither stands for it n
 test('a tokenizer FAULT is marked as needing no second auditor', async () => {
   const mismatch = (agentId: string, billing: CheckReading['outcome']) => ({ agentId, readings: [billed('billing', billing), billed('input-overhead', 'pass'), billed('tokens', 'flag')] })
   const prepared = await prepare([fault('7'), mismatch('8', 'pass'), mismatch('9', 'flag')])
-  assert.deepEqual([...prepared.provenAlone], ['8', '9'].map((agentId) => resultTimeKey(BigInt(agentId), SERVICE_HASH)))
+  assert.deepEqual([...prepared.provenAlone], [resultTimeKey(8n, SERVICE_HASH)], 'the billing flag of 9 still needs one')
 })
 
 test('a repeat of the billing test answers a waiting FAULT only on the bit it names', async () => {

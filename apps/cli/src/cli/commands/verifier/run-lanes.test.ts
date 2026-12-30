@@ -1472,12 +1472,11 @@ test('a confirmation close call carried pending through later runs is one attemp
   for (let carry = 0; carry < 2; carry += 1) assert.deepEqual((await run()).audits, ['audit model-a aa extension'])
   let cell = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey('model-a', peer))!
   assert.equal(cell.attempts, 1, 'one audit so far, written into three summaries')
-  // A submit then publishes its set: the seller still gets fresh audits, attempts 2 and 3.
+  // A submit then publishes its set: the seller still gets a fresh audit, attempt 2.
   scenario.retiredReferenceIds.add('first-reference:first-audit-model-a-aaaaaaaa.json')
   const afterRetire = await run()
-  assert.ok(afterRetire.printed.some((line) => /audited again on new questions \(attempt 1 of 3 used\)/.test(line)), afterRetire.printed.join('\n'))
+  assert.ok(afterRetire.printed.some((line) => /audited again on new questions \(attempt 1 of 2 used\)/.test(line)), afterRetire.printed.join('\n'))
   assert.deepEqual(afterRetire.audits, ['audit model-a aa', 'audit model-a aa extension'])
-  assert.deepEqual((await run()).audits, ['audit model-a aa', 'audit model-a aa extension'])
   assert.deepEqual((await run()).audits, [])
   cell = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey('model-a', peer))!
   assert.equal(cell.attempts, CONFIRMATION_ATTEMPTS)
@@ -1946,20 +1945,18 @@ test('reports A, B, A: each report keeps its own result, attempts and spacing; f
     const third = await run({ report: A, at: step })
     assert.deepEqual(third, ['audit model-a aa resume'], 'A\'s own attempt is resumed')
     assert.deepEqual(scenario.voided, [], 'B\'s reservation is B\'s: nothing is closed')
-    assert.equal(await attempts(A), 2)
-    assert.equal(await attempts(B), 1)
-    await run({ report: A, at: 2 * step })
     assert.equal(await attempts(A), CONFIRMATION_ATTEMPTS)
+    assert.equal(await attempts(B), 1)
     // A's attempts are used up: the seller is held for A, although B has attempts left.
-    assert.deepEqual(await run({ report: A, at: 3 * step }), [])
+    assert.deepEqual(await run({ report: A, at: 2 * step }), [])
     assert.equal(await attempts(B), 1)
   })
   // A report whose every attempt failed stops at the confirmation limit too.
   await scenarioWith(async ({ scenario, run, attempts }) => {
     scenario.audit = async () => { throw new Error('connection reset by the seller') }
-    for (const index of [0, 1, 2]) await run({ report: A, at: index * step })
+    for (const index of [0, 1]) await run({ report: A, at: index * step })
     assert.equal(await attempts(A), CONFIRMATION_ATTEMPTS, 'each failure counts on A')
-    assert.deepEqual(await run({ report: A, at: 3 * step }), [], 'and then the seller is not audited for A again')
+    assert.deepEqual(await run({ report: A, at: 2 * step }), [], 'and then the seller is not audited for A again')
   })
   // B's decided result never answers A; A's own decided, fresh result does, with no new audit.
   await scenarioWith(async ({ scenario, run }) => {
@@ -1988,9 +1985,8 @@ test('reports A, B, A: each report keeps its own result, attempts and spacing; f
     assert.deepEqual(await run({ report: A, at: 30 }), [], 'not again before its spacing')
     scenario.audit = async () => { throw new Error('connection reset by the seller') }
     assert.equal((await run({ report: A, at: step })).length > 0, true, 'reopened: the unreadable result answers nothing')
-    assert.equal((await run({ report: A, at: 2 * step })).length > 0, true)
-    assert.equal(await attempts(A), CONFIRMATION_ATTEMPTS, 'the later failures count on A')
-    assert.deepEqual(await run({ report: A, at: 3 * step }), [], 'A is finished: the seller is not audited for it again')
+    assert.equal(await attempts(A), CONFIRMATION_ATTEMPTS, 'the later failure counts on A')
+    assert.deepEqual(await run({ report: A, at: 2 * step }), [], 'A is finished: the seller is not audited for it again')
   })
   // A's UNDETERMINED of the auditor's own making whose evidence cannot be read: the plan keeps it 'retry' (only the
   // seller's attempts finish a report), so the auditor's own cap ends it: three auditor attempts, then not again.

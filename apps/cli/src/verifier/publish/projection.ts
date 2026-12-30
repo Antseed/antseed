@@ -109,7 +109,7 @@ export interface BillingProjection {
   raised: number
   /** The raised bits whose check has a penalty: the ones that make the FAULT. */
   fault: number
-  /** Whether one of those checks needs no second auditor (`provenAlone`): the FAULT is recorded with this report. */
+  /** Whether none of those checks needs a second auditor (`provenAlone`): the FAULT is recorded with this report. */
   provenAlone: boolean
   /** Bits no test here judged (one this CLI does not know too), so a CLEAN never counts against a report or live FAULT that names one. */
   unjudged: number
@@ -137,9 +137,9 @@ export function raisedBillingBits(input: Pick<ResultReadings, 'readings' | 'bill
   return bits
 }
 
-/** Whether `fault` names a check that one auditor confirms: a FAULT then counts at once and waits for nobody. */
+/** Whether one auditor confirms every check in `fault`: the FAULT then counts at once and waits for nobody. */
 export function provenAlone(fault: number, checks: readonly BillingCheckConfig[]): boolean {
-  return checks.some((config, bit) => (fault & (1 << bit)) !== 0 && config.requiredReports === 1)
+  return fault !== 0 && checks.every((config, bit) => (fault & (1 << bit)) === 0 || config.requiredReports === 1)
 }
 
 /**
