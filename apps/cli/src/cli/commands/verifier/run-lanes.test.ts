@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import nodeModule from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -8,6 +8,8 @@ import { Command } from 'commander'
 import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
 import { DEFAULT_IPFS_GATEWAYS } from '@antseed/model-verifier'
 import type { PeerInfo } from '@antseed/node'
+import { teeControlFileName } from '@antseed/node/tee-status'
+import type { VerifierCLIConfig } from '../../../config/types.js'
 import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import type { PublishedFlagReader } from '../../../verifier/same-check.js'
 import type { RunOptions, VerifierRoundOutcome } from './run.js'
@@ -65,6 +67,8 @@ const {
   AUDITOR_FAILURE_ATTEMPTS, CONFIRMATION_ATTEMPTS, CONFIRMATION_RECHECK_SPACING_SECONDS, SELLER_RETRY_SPACING_SECONDS, epochCellKey, loadEpochState, readRetryGiveUps,
   reportCellKey, reportKey,
 } = await import('../../../verifier/epoch-plan.js')
+const { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer } = await import('../../../verifier/tee-reference.test-support.js')
+const { referenceFixture } = await import('../../../verifier/model-audit-fixtures.test-support.js')
 const { FLIPS_AUDITOR_FAILURE, FLIPS_WAITING_FOR_REFERENCE } = await import('../../../verifier/methods/flips/flips.js')
 
 setAuditedModelsForTesting({
@@ -129,6 +133,11 @@ interface Scenario {
   reservation?: (call: number) => { reference: unknown; retired: boolean }
   reservationReads: number
   questionSets: Set<string>
+  /** What a model's question set holds. */
+  questionSet: (model: string) => unknown
+  /** More of the config's `verifier` section. */
+  verifier: Partial<VerifierCLIConfig>
+  proxyPort: number
   maxConcurrentModels?: number
   /** Models whose summary can't be written. */
   brokenModels: Set<string>
@@ -166,6 +175,9 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     audit: async () => undefined,
     lastAuditorAttempts: [],
     questionSets: new Set(['model-a', 'model-b']),
+    questionSet: () => ({}),
+    verifier: {},
+    proxyPort: 1,
     brokenModels: new Set(),
     confirmations: [],
     assigned: false,
@@ -235,11 +247,12 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       return targets
     },
     loadConfig: () => ({
-      buyer: { proxyPort: 1 },
+      buyer: { proxyPort: scenario.proxyPort },
       verifier: {
         evidenceDir, banksDir: join(dir, 'banks'), referencesDir: join(dir, 'references'),
         auditMaxConcurrentModels: scenario.maxConcurrentModels,
         testPublication: scenario.testPublication,
+        ...scenario.verifier,
       },
     }),
     resolveEffectiveBuyerConfig: () => ({ minPeerReputation: 0, maxPricing: { defaults: {} } }),
@@ -294,7 +307,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       }
     },
     epochSetCalibrationProblem: () => null,
-    loadEpochQuestionSet: (input: { model: string }) => (scenario.questionSets.has(input.model) ? {} : null),
+    loadEpochQuestionSet: (input: { model: string }) => (scenario.questionSets.has(input.model) ? scenario.questionSet(input.model) : null),
     missingBankReferenceExchanges: () => [],
     reserveExtensionReference: (input: { model: string; sellerPeerId: string; extensionIndex: number; firstReferenceId: string }) => {
       scenario.extensionReservations.push(`${input.model} ${input.sellerPeerId.slice(0, 2)}`)
@@ -624,6 +637,42 @@ test('--no-enroll never builds; a missing set stops that model, not the run', LA
   const [manifest] = await runManifests(scenario)
   assert.deepEqual(manifest!.modelOrder, ['model-b'])
 }))
+
+const calibratedSet = (provenance: { sourceId: string; upstream?: unknown }) => ({
+  reference: { ...referenceFixture('model-a'), provenance: { trust: 'trusted', ...provenance } }, extensions: [], calibration: { status: 'passed' },
+})
+const setAttestedOn = (baseUrl: string) => {
+  const { protocol, url: endpoint } = chatEndpoint(baseUrl)
+  return calibratedSet({ sourceId: `trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:${endpoint}:model-a`, upstream: { attested: { protocol, endpoint, model: 'model-a' } } })
+}
+for (const [what, set, refusal] of [
+  ['answered before requireTee was turned on is not audited', calibratedSet({ sourceId: `trusted:antseed:${TEE_PEER}:${TEE_SERVICE}` }), /this bank was enrolled on trusted:antseed:.* and records no attested upstream; it needs a new bank/],
+  ['whose attested seller moved to another upstream is not audited', setAttestedOn('https://api.z.ai'), /enrolled on https:\/\/api\.z\.ai\/v1\/chat\/completions as model-a; it needs a new bank/],
+  ['of the upstream the seller is attested to use is audited', setAttestedOn('https://api.venice.ai'), null],
+] as const) {
+  for (const enroll of [true, false]) {
+    test(`a calibrated question set ${what} (${enroll ? 'with' : 'without'} enrollment)`, LANE_TIMEOUT, (context) => withScenario(async (scenario) => {
+      const buyer = await startTeeBuyer(context, attestedVerdict('model-a', '1'.repeat(64)), () => 'answer')
+      await copyFile(join(buyer.dataDir, teeControlFileName(buyer.port)), join(scenario.dir, teeControlFileName(buyer.port)))
+      const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+      scenario.proxyPort = buyer.port
+      scenario.questionSet = () => set
+      scenario.verifier = {
+        referenceEndpoint: { baseUrl: 'https://reference.test/v1', sourceId: 'trusted', trust: 'trusted', contrastModelBank: {} },
+        upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } },
+        models: {
+          'model-a': { pricing, contrastModels: ['contrast-a'], upstream: { name: 'attested', model: TEE_SERVICE, pricing } },
+          'model-b': { pricing, contrastModels: ['contrast-a'] },
+        },
+      }
+      // The reference's source is not a check the auditor can choose to ignore.
+      const outcome = await scenario.run({ enroll, ignorePreRunChecks: true })
+      if (refusal) assert.match(outcome.enrollmentFailures?.get('model-a') ?? '', refusal)
+      assert.deepEqual([scenario.log.includes('audited model-a aa'), scenario.log.includes('audited model-b aa')], [refusal === null, true])
+      assert.equal(buyer.asked.length, 0)
+    }))
+  }
+}
 
 test('--ignore-pre-run-checks still continues into the audit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   scenario.questionSets = new Set(['model-b'])

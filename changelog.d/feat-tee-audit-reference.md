@@ -1,7 +1,7 @@
 ### Added
 
 - CLI: `antseed verifier` can take a model's genuine answers from an attested TEE seller instead of OpenRouter: an `antseed` entry in `verifier.upstreams` with `requireTee: true`.
-  - The buyer proxy sends a reference question only on a connection whose attestation qualifies the seller, and a question bank stays with the one attested API endpoint (after the seller's base path and path rewrite) and model id that answered its enrollment.
+  - The buyer proxy sends a reference question only on a connection whose attestation qualifies the seller, and a question bank stays with the one attested API endpoint (after the seller's base path and path rewrite) and model id that answered its enrollment. `verifier run` checks this right before a model's audits, also for a question set that is already calibrated, and skips the model when it does not hold.
   - An answer counts only when the seller's attestation passes and its attested config sends the model to a trusted upstream (the model makers' APIs or Venice). Local verifier settings that accept more than the published rules refuse the reference.
   - The attestation does not prove that one deployment answers at the upstream, so the tokenizer pre-check and the cap, echo and randomness checks decide nothing when the reference's answers name no provider.
   - The raw attestations are kept in `verifier/tee-attestations/` in the data directory (up to 512 MB, the oldest go first), and question sets, token counts and the other checks' records name the attestation of each reference answer.

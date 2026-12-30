@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import type { VerifyResult } from '@antseed/node'
-import { TEE_REQUIRED_CLAIMS, type TeeEvidence } from '@antseed/node/tee-status'
+import { TEE_REQUIRED_CLAIMS, teeControlFileName, type TeeEvidence } from '@antseed/node/tee-status'
 import type { VerifierCLIConfig } from '../config/types.js'
 import { setAuditedModelsForTesting } from './audited-models.js'
 import { referenceFixture } from './model-audit-fixtures.test-support.js'
@@ -19,7 +19,7 @@ import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, measureTokenizerReference, runTokenizerPrecheck } from './methods/tokens/tokenizer-precheck.js'
-import { TEE_ATTESTATIONS_MAX_BYTES, judgeTeeReference, pruneAttestations, teeAttestationPath, type AttestedUpstream } from './tee-reference.js'
+import { TEE_ATTESTATIONS_MAX_BYTES, currentAttestedUpstream, judgeTeeReference, pruneAttestations, teeAttestationPath, type AttestedUpstream } from './tee-reference.js'
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
@@ -144,6 +144,28 @@ test('a refused seller is asked again as soon as it is fixed and restarted, on a
   buyer.restart(attestedVerdict('glm-5.3', nonce('4')))
   assert.deepEqual(await ask(), [7, nonce('4'), null])
   assert.equal(buyer.asked.length, 2)
+})
+
+test('a pinned reference seller that discovery missed is looked up and attested', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer', { discovered: false })
+  assert.deepEqual((await countTokens(oracleOn(buyer))).map((result) => [result.inputTokens, result.attestation, result.failure]), [[7, nonce('1'), null]])
+  const kept = JSON.parse(await readFile(teeAttestationPath(buyer.dataDir, nonce('1')), 'utf8')) as TeeEvidence
+  assert.equal(kept.attestation?.nonce, nonce('1'))
+})
+
+test('the control token of a buyer proxy on port 80, which a URL leaves out, is found', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
+  await copyFile(join(buyer.dataDir, teeControlFileName(buyer.port)), join(buyer.dataDir, teeControlFileName(80)))
+  const asked: string[] = []
+  const onPort80 = (async (url, init) => {
+    asked.push(new URL(String(url)).origin)
+    return fetch(String(url).replace('http://127.0.0.1/', `http://127.0.0.1:${buyer.port}/`), init)
+  }) as typeof fetch
+  const upstream = await currentAttestedUpstream({
+    baseUrl: 'http://127.0.0.1:80/v1', peerId: TEE_PEER, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir,
+  }, onPort80)
+  assert.deepEqual(upstream, attestedOn(VENICE, 'glm-5.3'))
+  assert.ok(asked.length > 0 && asked.every((origin) => origin === 'http://127.0.0.1'))
 })
 
 test('a bank enrolled on the same seller without attestation is not asked as an attested one', async (context) => {
@@ -282,6 +304,25 @@ test('only the audited model\'s exact id is the reference: no other path, alias 
   ] as const) {
     assert.equal(problemOf(attested, audited), null, attested)
   }
+})
+
+test('a coding-only alias counts only for a request that names it, as when the buyer picks a service', () => {
+  const service = 'claude-opus-5.5'
+  const judge = (services: Record<string, string>, asked = service) => {
+    const { claims, metadata, attestation } = attestedVerdict('claude-opus-5-5', nonce('8'), {
+      provider: { services: Object.fromEntries(Object.entries(services).map(([name, upstreamModel]) => [name, { upstreamModel }])) },
+    })
+    return judgeTeeReference({
+      peerId: TEE_PEER, verifierId: 'antseed-verifier', fingerprint: '', checkedAt: 0, expiresAt: 0, sellerNodeVerified: true, claims,
+      sellerConfig: metadata!['sellerConfig'] as NonNullable<TeeEvidence['sellerConfig']>,
+    }, attestation, { service: asked, upstreamModel: 'anthropic/claude-opus-5.5' })
+  }
+  const both = { [service]: 'claude-opus-5-5', [`${service}-coding-only`]: 'another-model' }
+  assert.deepEqual(judge(both), attestedOn(VENICE, 'claude-opus-5-5'))
+  assert.equal(judge(both, `${service}-coding-only`), `it serves ${service}-coding-only as another-model, not anthropic/claude-opus-5.5`)
+  assert.equal(judge({ [`${service}-coding-only`]: 'claude-opus-5-5' }), `its attested config does not offer ${service}`)
+  // Another unrestricted name of the model may be picked for the request, so it counts.
+  assert.equal(judge({ [service]: 'claude-opus-5-5', 'anthropic/claude-opus-5-5': 'another-model' }), `it serves ${service} as another-model, not anthropic/claude-opus-5.5`)
 })
 
 test('an attested config of an unexpected shape is a refusal, not an error', () => {

@@ -59,7 +59,7 @@ import {
 } from '../../../verifier/audit-concurrency.js'
 import { acquirePidFileLock, readJsonIfExists, writeJsonAtomic } from '../../../verifier/atomic-files.js'
 import { findAdvertisedService } from '../../../verifier/service-discovery.js'
-import { configuredVerifierModels, resolveVerifierCommandModels, verifierModelServices } from '../../../verifier/model-config.js'
+import { configuredVerifierModels, resolveVerifierCommandModels, usesAttestedReference, verifierModelServices } from '../../../verifier/model-config.js'
 import { describeAuditorSource, resolveAuditorAddress } from './auditor-identity.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
 import { alreadyJudgedByOther, otherOpinions, type OtherOpinion } from '../../../verifier/third-opinion.js'
@@ -144,7 +144,7 @@ import {
   windowIncludesSeller,
   type AuditWindowV1,
 } from '../../../verifier/audit-window.js'
-import { createReferenceRequestLimiter, referenceConcurrencyWarning } from '../../../verifier/model-reference.js'
+import { assertAttestedBankSource, createReferenceRequestLimiter, referenceConcurrencyWarning } from '../../../verifier/model-reference.js'
 import { runExtensionRounds, type ExtensionRoundStats } from '../../../verifier/extension-round.js'
 import { auditDecision, closeCallRuleForExtensions, earliestSetTime, extensionSets, latestExtension, settleAuditVerdict } from '../../../verifier/close-call.js'
 import {
@@ -2351,6 +2351,8 @@ export async function runVerifierRound(
             const ready = await applyEpochCutoff(lane)
             if (!ready) return null
             lane = ready
+            // Not a pre-run check that can be ignored: a set answered elsewhere is not this reference's.
+            if (lane.targets.length > 0) await assertQuestionSetSource({ config, dataDir: globalOptions.dataDir, banksDir, epoch, model })
             // The first run of a model this epoch opens its window with the sellers it audits now.
             if (windowsOpenable && !lateInEpoch && auditWindows.get(model) === null && lane.targets.length > 0) {
               const opened = await openAuditWindow({
@@ -2732,6 +2734,27 @@ async function collectQuestionSetProblems(input: {
     return [`${model}: the probe bank for epoch ${input.epoch} can't be used (${asError(error).message}); `
       + `move ${dirname(epochQuestionSetPath(input.banksDir, model, input.epoch))} aside and run again to build a new one`]
   }
+}
+
+/**
+ * Rejects when `model` has an attested reference now and this epoch's question set was not answered by it: `requireTee`
+ * was turned on after the set was made, or the seller moved to another upstream. A calibrated set is otherwise used as it is.
+ */
+async function assertQuestionSetSource(input: {
+  config: AntseedConfig
+  dataDir: string
+  banksDir: string
+  epoch: string
+  model: string
+}): Promise<void> {
+  const { model, epoch, banksDir, config: { verifier: config, buyer } } = input
+  if (!usesAttestedReference(config, model)) return
+  const set = await loadEpochQuestionSet({ banksDir, model, epoch, config })
+  if (!set) return
+  await assertAttestedBankSource({
+    model, references: [set.reference, ...set.extensions], config, catalog: await loadConfiguredVerifierModelCatalog(config),
+    buyerProxyPort: buyer.proxyPort, buyerDataDir: input.dataDir,
+  })
 }
 
 function epochTimestamp(value: number): string {

@@ -227,6 +227,12 @@ export function withAntseedUpstreamRoute(
   }
 }
 
+/** Whether the model's reference is an attested TEE seller (`tee-reference.ts`). */
+export function usesAttestedReference(config: VerifierCLIConfig | undefined, service: string): boolean {
+  const model = findVerifierModel(config, service)?.[1]
+  return config !== undefined && model !== undefined && withAntseedUpstreamRoute(config, model).referenceRoute?.requireTee === true
+}
+
 export function blendedModelPrice(
   pricing: VerifierModelPricingConfig,
   inputWeight: number = DEFAULT_CONTRAST_INPUT_WEIGHT,

@@ -717,6 +717,8 @@ The buyer proxy checks this on the connection it is about to use, so a seller th
 longer qualifies is sent no question. A question bank belongs to the one attested API
 endpoint and model id that answered its enrollment: when the seller moves to another one (also
 a trusted one, or another path of the same API through `baseUrl` or `pathRewrite`), the bank takes no more questions, calibrations or audits, and a new bank is needed.
+Turning on `requireTee` during an epoch needs one too. `verifier run` checks both right before a
+model's audits, also with `--no-enroll` and `--ignore-pre-run-checks`, and skips the model with the reason.
 
 `verifier.models.<model>` is optional and only accepts audited models. It can set
 `upstream`, `referenceProvider`, `contrastModels`, `excludedDomains`,

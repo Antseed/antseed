@@ -3350,6 +3350,23 @@ export class BuyerProxy {
     }, this._bgRefreshIntervalMs)
   }
 
+  /**
+   * Asks a peer's own DHT topic for it and caches it: a network refresh only walks a few DHT shards. It also picks up a
+   * seller that moved to a new address. Null when it is not found.
+   */
+  private async _lookUpPeer(peerId: string): Promise<PeerInfo | null> {
+    if (typeof this._node.findPeer !== 'function') return null
+    const found = await this._node.findPeer(peerId).catch(() => null)
+    if (found) this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+    return found
+  }
+
+  /** The cached peer with this id, else the one its own lookup finds. */
+  private async _knownPeer(peerId: string): Promise<PeerInfo | null> {
+    const wanted = normalizePolicyPeerId(peerId)
+    return this._cachedPeers.find((peer) => normalizePolicyPeerId(peer.peerId) === wanted) ?? await this._lookUpPeer(wanted)
+  }
+
   private _replacePeers(incoming: PeerInfo[]): void {
     const incomingById = new Map(incoming.map((p) => [p.peerId, p]))
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
@@ -3882,10 +3899,13 @@ export class BuyerProxy {
   ): Promise<void> {
     if (path.startsWith('/_antseed/verification')) {
       await this._teeControl.handle(req, res, method, path,
-        (options) => this._teeVerification.snapshot(this._cachedPeers, { ...options, connectionOf: (peerId) => this._node.getChannelBinding(peerId as PeerInfo['peerId']) }),
+        async (options) => {
+          // An audit's first read of its reference seller, which discovery may have missed.
+          if (options?.peerId && options.attestation === undefined) await this._knownPeer(options.peerId)
+          return this._teeVerification.snapshot(this._cachedPeers, { ...options, connectionOf: (peerId) => this._node.getChannelBinding(peerId as PeerInfo['peerId']) })
+        },
         async (peerId) => {
-          const wanted = normalizePolicyPeerId(peerId)
-          const peer = this._cachedPeers.find((candidate) => normalizePolicyPeerId(candidate.peerId) === wanted)
+          const peer = await this._knownPeer(peerId)
           if (!peer || !parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) {
             throw new Error('Seller is unknown or does not advertise TEE support')
           }
@@ -6061,12 +6081,9 @@ export class BuyerProxy {
       await refreshPeerSelection('pinned-peer routing preflight')
       pinnedDiscovered = isPinnedDiscovered()
     }
-    if (!pinnedDiscovered && typeof this._node.findPeer === 'function') {
-      // The network refresh only walks a few DHT shards; ask the pinned peer's
-      // own topic, which also picks up a seller that moved to a new address.
-      const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
+    if (!pinnedDiscovered) {
+      const found = await this._lookUpPeer(pinnedPeerId)
       if (found) {
-        this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
         discoveredPeers = [found, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true

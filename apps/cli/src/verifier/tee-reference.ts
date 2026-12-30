@@ -1,7 +1,6 @@
 import { readFile, readdir, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { AttestationRound } from '@antseed/node'
-import { sameCanonicalModel } from '@antseed/node/model-identity'
 import {
   isAttestationNonce,
   parseAttestationRound,
@@ -11,6 +10,7 @@ import {
   type TeeEvidence,
   type TeeSnapshot,
 } from '@antseed/node/tee-status'
+import { isRequestedServiceMatch } from '../proxy/routing.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { sleep, untilAborted } from './utils.js'
 
@@ -149,8 +149,8 @@ function attestedUpstream(config: AttestedSellerConfig, { service, upstreamModel
   for (const provider of Object.values(seller?.providers ?? {})) {
     const services = Object.entries(provider.services ?? {})
     if (services.length === 0) return 'its attested config has a provider that lists no services'
-    const offered = services.filter(([name, settings]) => settings.enabled !== false
-      && (name.trim().toLowerCase() === service.trim().toLowerCase() || sameCanonicalModel(name, service)))
+    // The services the buyer proxy may choose for this name.
+    const offered = services.filter(([name, settings]) => settings.enabled !== false && isRequestedServiceMatch(name, service))
     if (offered.length === 0) continue
     const { protocol, url: endpoint } = provider.endpoint ?? {}
     if (!protocol || !endpoint) {
@@ -296,9 +296,11 @@ export async function pruneAttestations(directory: string, maxBytes = TEE_ATTEST
 }
 
 async function control(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal | undefined, path: string, init: RequestInit = {}): Promise<Response> {
-  const { origin, port } = new URL(route.baseUrl)
+  const { origin, protocol, port } = new URL(route.baseUrl)
+  // A URL leaves out its protocol's own port.
+  const listensOn = Number(port || (protocol === 'https:' ? 443 : 80))
   try {
-    const { token } = JSON.parse(await readFile(join(route.dataDir, teeControlFileName(Number(port))), 'utf8')) as { token: string }
+    const { token } = JSON.parse(await readFile(join(route.dataDir, teeControlFileName(listensOn)), 'utf8')) as { token: string }
     return await fetchFn(`${origin}/_antseed/verification${path}`, {
       ...init, headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.any([AbortSignal.timeout(CONTROL_TIMEOUT_MS), ...(signal ? [signal] : [])]),

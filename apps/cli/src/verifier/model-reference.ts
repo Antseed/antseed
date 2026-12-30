@@ -1010,10 +1010,38 @@ function teeRouteOf(route: ReferenceRequestRoute): TeeReferenceRoute | null {
 function assertEnrolledRoute(asker: string, settings: KbfReferenceV1, endpoint: VerifierReferenceEndpointConfig, route: ReferenceRequestRoute): void {
   const enrolledOn = settings.provenance?.sourceId
   if (route.tee && !route.tee.upstream) {
-    throw new Error(`${asker} would ask an attested seller, but this bank was enrolled on ${String(enrolledOn)} and records no attested upstream`)
+    throw new Error(`${asker} would ask an attested seller, but this bank was enrolled on ${String(enrolledOn)} and records no attested upstream; it needs a new bank`)
   }
   if ((settings.provenance || route.tee) && enrolledOn !== referenceSourceId(endpoint, route)) {
     throw new Error(`${asker} would ask ${referenceSourceId(endpoint, route)}, but this bank was enrolled on ${String(enrolledOn)}`)
+  }
+}
+
+/**
+ * Rejects unless `references`, a bank's question sets, were answered by the attested seller the model is configured to
+ * ask, and that seller is attested now to use the upstream they record. No question is asked. Only for a model whose
+ * reference is attested (`usesAttestedReference`).
+ */
+export async function assertAttestedBankSource(input: {
+  model: string
+  references: readonly KbfReferenceV1[]
+  config: VerifierCLIConfig | undefined
+  catalog: VerifierModelCatalog | null
+  buyerProxyPort?: number
+  buyerDataDir?: string
+  fetchFn?: typeof fetch
+}): Promise<void> {
+  const endpoint = input.config?.referenceEndpoint
+  if (!endpoint) throw new Error('verifier.referenceEndpoint is required')
+  const modelConfig = resolveVerifierModelConfig(input.config, input.model, input.catalog)
+  for (const settings of input.references) {
+    const { route } = bankReferenceRoute({ ...input, endpoint, modelConfig, settings })
+    assertEnrolledRoute('the audit', settings, endpoint, route)
+    await withAttestedUpstream(route, settings, {
+      fetchFn: input.fetchFn ?? fetch,
+      retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
+      retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+    })
   }
 }
 
@@ -1096,18 +1124,21 @@ export async function askReferenceInputTokens(input: {
     }
     return result
   }))
-  return { upstream: referenceUpstreamProvenance(endpoint, route), oneProvider: routeServesOneProvider(route), results }
+  return { upstream: referenceUpstreamProvenance(endpoint, route), oneProvider: routeProviders(route) !== 'several', results }
 }
 
 /**
- * Whether a reference route serves one provider: a pinned peer, a provider pin of one, or an endpoint that is not a
- * router. A router that may serve several and names none in its answers leaves a measurement's host unknown. So does an
- * attested seller: its attestation proves which API it asks, not that one deployment answers there.
+ * What is known of the providers behind a reference route.
+ * - `one`: a pinned Antseed peer, or OpenRouter pinned to one provider.
+ * - `assumed-one`: an endpoint not known as a router. It may still be one.
+ * - `several`: a router that may serve several and, naming none in its answers, leaves a measurement's host unknown. So
+ *   does an attested seller: its attestation proves which API it asks, not that one deployment answers there.
  */
-function routeServesOneProvider(route: ReferenceRequestRoute): boolean {
-  if (route.type === 'antseed') return !route.tee
+function routeProviders(route: ReferenceRequestRoute): 'one' | 'assumed-one' | 'several' {
+  if (route.type === 'antseed') return route.tee ? 'several' : 'one'
   const router = route.upstream?.type === 'openrouter' || /openrouter\.ai/i.test(route.baseUrl)
-  return (route.providerRouting?.order.length ?? 0) === 1 || !router
+  if (!router) return 'assumed-one'
+  return route.providerRouting?.order.length === 1 ? 'one' : 'several'
 }
 
 /**
@@ -1278,17 +1309,10 @@ export async function askReferenceReplies(input: {
   }))
   return {
     upstream: referenceUpstreamProvenance(endpoint, route),
-    oneProvider: routeServesOneProvider(route),
-    provenOneProvider: routeProvenOneProvider(route),
+    oneProvider: routeProviders(route) !== 'several',
+    provenOneProvider: routeProviders(route) === 'one',
     results,
   }
-}
-
-/** A pinned Antseed peer (unless its attested upstream may hand on), or OpenRouter pinned to one provider: any other endpoint may itself be a router. */
-function routeProvenOneProvider(route: ReferenceRequestRoute): boolean {
-  if (route.type === 'antseed') return !route.tee
-  const openRouter = route.upstream?.type === 'openrouter' || /openrouter\.ai/i.test(route.baseUrl)
-  return openRouter && (route.providerRouting?.order.length ?? 0) === 1
 }
 
 /** The provider an OpenRouter-style answer names; null when it names none. */
@@ -3229,19 +3253,21 @@ function resolveReferenceRequestRoute(input: {
     }
   }
   if (input.referenceRoute?.type === 'antseed') {
-    const port = input.buyerProxyPort
-    if (!Number.isInteger(port) || port! < 1 || port! > 65_535) {
+    const { buyerProxyPort: port, buyerDataDir: dataDir } = input
+    if (port === undefined || !Number.isInteger(port) || port < 1 || port > 65_535) {
       throw new Error('buyer.proxyPort must be configured to use an Antseed reference route')
     }
-    if (input.referenceRoute.requireTee && !input.buyerDataDir) {
-      throw new Error('an attested Antseed reference route needs the data directory of the buyer proxy')
+    let tee: ReferenceRequestRoute['tee']
+    if (input.referenceRoute.requireTee) {
+      if (!dataDir) throw new Error('an attested Antseed reference route needs the data directory of the buyer proxy')
+      tee = { upstreamModel: input.model, dataDir }
     }
     return {
       type: 'antseed',
       baseUrl: `http://127.0.0.1:${port}/v1`,
       model: input.referenceRoute.service.trim(),
       peerId: normalized(input.referenceRoute.peerId),
-      ...(input.referenceRoute.requireTee ? { tee: { upstreamModel: input.model, dataDir: input.buyerDataDir! } } : {}),
+      ...(tee ? { tee } : {}),
       pricing: input.referenceRoute.pricing,
       requestOverrides: {},
       requestOmissions: ['temperature', 'top_p'],
