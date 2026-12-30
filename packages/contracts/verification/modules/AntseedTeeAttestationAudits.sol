@@ -96,18 +96,18 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     uint16 public fullStackSellerBonusBps = 2_500;
     uint8 public validityEpochs = 2;
     uint8 public quorum = 2;
-    /// @notice Bumped by every quorum change; part of `currentRound`.
-    uint48 public quorumRound;
+    /// @dev Bumped by every quorum change; part of `currentRound`.
+    uint48 private quorumRound;
 
-    /// @notice Bumped by every confirmed revocation and owner clear; reports of older rounds stop counting.
-    mapping(uint256 agentId => uint256 round) public revocationRound;
+    /// @dev Bumped by every confirmed revocation and owner clear; reports of older rounds stop counting.
+    mapping(uint256 agentId => uint256 round) private revocationRound;
     /// @notice Distinct reporters whose current report is this key; see `reportKey`. It drops when a reporter
     ///         replaces its report, also below the quorum of a key that is already `confirmed`.
     mapping(bytes32 reportKey => uint256 reports) public reportCount;
-    /// @notice Whether a report key reached its quorum. A quorum that changes nothing (the same or a
-    ///         lower level of this epoch and owner) is recorded here too, but emits no
-    ///         `TeeAttestationConfirmed`, which marks only applied live-state updates.
-    mapping(bytes32 reportKey => bool confirmed) public confirmed;
+    /// @dev Whether a report key reached its quorum. A quorum that changes nothing (the same or a
+    ///      lower level of this epoch and owner) is recorded here too, but emits no
+    ///      `TeeAttestationConfirmed`, which marks only applied live-state updates.
+    mapping(bytes32 reportKey => bool confirmed) private confirmed;
     // Per position (epoch, agent, owner, round, revoke): the report key a reporter (payout address) stands behind.
     mapping(bytes32 position => mapping(address reporter => bytes32 reportKey)) private _reportOf;
     mapping(uint256 agentId => TeeAttestation attestation) private _latest;

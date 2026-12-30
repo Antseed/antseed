@@ -15,6 +15,8 @@ library BillingPenalties {
         configs[0] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 1_000, requiredReports: 2 });
         configs[1] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 5_000, requiredReports: 2 });
         configs[2] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 5_000, requiredReports: 2 });
-        billing.setChecks(bits, configs);
+        for (uint256 i; i < bits.length; ++i) {
+            billing.setCheck(bits[i], configs[i]);
+        }
     }
 }

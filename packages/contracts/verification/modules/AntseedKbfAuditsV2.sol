@@ -351,7 +351,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
                 ipfsEvidenceValidated = true;
             }
             if (i == 0 || result.agentId != previousAgent) {
-                (skipAgent, stakedAgent) = _checkBatchAgent(auditor, result.agentId, epoch, modelHash, payout);
+                (skipAgent, stakedAgent) = _checkBatchAgent(auditor, result.agentId, epoch, payout);
                 if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
@@ -423,17 +423,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         return _reportChecks[key][reporter];
     }
 
-    /// @notice Distinct reporters flagging check bit `checkBit` under `key`.
-    function checkReports(bytes32 key, uint8 checkBit) external view returns (uint256) {
-        if (checkBit >= CHECK_COUNT) revert InvalidValue();
-        CheckCounts storage counts = _checkCounts[key];
-        return checkBit == ModelCheckCodes.CHECK_QUESTIONS ? counts.questions : counts.randomness;
-    }
-
-    function reportCount(bytes32 key, ModelVerdict verdict) external view returns (uint256) {
-        return _reportCounts[key][verdict];
-    }
-
     function serviceStatus(uint256 agentId, bytes32 serviceHash) external view returns (ModelServiceStatus memory) {
         return _services[agentId][serviceHash];
     }
@@ -446,12 +435,6 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     function modelStatus(uint256 agentId) public view returns (uint32 sameCount, uint32 diffCount) {
         if (_lastModelExpiry[agentId] == 0) return (0, 0);
         (sameCount, diffCount) = _modelCountsAt(agentId, currentEpoch());
-    }
-
-    /// @notice Whether the agent has a live SAME and no live DIFF.
-    function isModelVerified(uint256 agentId) external view returns (bool) {
-        (uint32 same, uint32 diff) = modelStatus(agentId);
-        return same > 0 && diff == 0;
     }
 
     // ═══════════════════════════════════════════════════════════════════

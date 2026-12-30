@@ -35,23 +35,11 @@ library VerificationEffects {
         return IVerificationModule.Effect(BPS, BPS, 0, 0, 0);
     }
 
-    function bonus(uint16 sellerBonusBps, uint16 buyerBonusBps)
-        internal
-        pure
-        returns (IVerificationModule.Effect memory)
-    {
-        return IVerificationModule.Effect(BPS, BPS, sellerBonusBps, buyerBonusBps, 0);
-    }
-
     function symmetricBonus(uint16 bonusBps) internal pure returns (IVerificationModule.Effect memory) {
         return IVerificationModule.Effect(BPS, BPS, bonusBps, bonusBps, 0);
     }
 
-    function fault(uint16 sellerCapBps, uint16 buyerCapBps, uint8 flags)
-        internal
-        pure
-        returns (IVerificationModule.Effect memory)
-    {
-        return IVerificationModule.Effect(sellerCapBps, buyerCapBps, 0, 0, flags | FLAG_FAULT);
+    function fault(uint16 sellerCapBps, uint16 buyerCapBps) internal pure returns (IVerificationModule.Effect memory) {
+        return IVerificationModule.Effect(sellerCapBps, buyerCapBps, 0, 0, FLAG_FAULT);
     }
 }

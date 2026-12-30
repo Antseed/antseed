@@ -56,7 +56,12 @@ abstract contract ActivityTestBase is Test {
         vm.mockCall(
             address(registry), abi.encodeWithSelector(registry.payoutOfAt.selector, auditor), abi.encode(recipient)
         );
-        vm.mockCall(address(registry), abi.encodeCall(registry.payoutOf, (auditor)), abi.encode(recipient));
+    }
+
+    /// @notice Bit `i` is set while slot `i` of `hub` holds an enabled module, the ones a settlement asks.
+    /// @dev Slot 1: the pending owner, `policyActive`, then this mask.
+    function _enabledSlotsMask(AntseedVerificationRegistry hub) internal view returns (uint16) {
+        return uint16(uint256(vm.load(address(hub), bytes32(uint256(1)))) >> 168);
     }
 
     /// @notice Gives `auditor` `roleMask` on the auditor registry, at once.
