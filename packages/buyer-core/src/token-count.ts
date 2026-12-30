@@ -80,6 +80,6 @@ export function countTokensFast(text: string): number {
 
 function codePoints(text: string, start: number, end: number): number {
   let count = 0;
-  for (let at = start; at < end; at += text.codePointAt(at)! > 0xffff ? 2 : 1) count += 1;
+  for (let at = start; at < end; at += (text.codePointAt(at) ?? 0) > 0xffff ? 2 : 1) count += 1;
   return count;
 }
