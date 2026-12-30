@@ -10,6 +10,7 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { PaymentRequiredPayload } from '../src/types/protocol.js';
+import { buyerFault } from '@antseed/buyer-core/errors';
 import { estimateTokensFromBytesFast, estimateTokensFromText } from '../src/payments/pricing.js';
 
 const enc = new TextEncoder();
@@ -227,6 +228,53 @@ describe('BuyerPaymentNegotiator', () => {
       await negotiator.preparePreRequestAuth(peer, conn);
 
       expect(bpm.topUpReserve).toHaveBeenCalledOnce();
+    });
+
+    describe('when a top-up after the last response fails', () => {
+      const channelId = '0x' + 'cc'.repeat(32);
+      const noDeposit = buyerFault('Insufficient buyer deposits for reserve top-up', 'buyer-deposits-insufficient');
+
+      beforeEach(async () => {
+        (bpm.signPerRequestAuth as ReturnType<typeof vi.fn>).mockResolvedValue({
+          payload: { channelId, cumulativeAmount: '90000', metadataHash: '0x' + 'aa'.repeat(32), metadata: '0x00', spendingAuthSig: '0x' + 'bb'.repeat(65) },
+          topUpNeeded: true,
+        });
+        (bpm as Record<string, unknown>).buildCloseChannelRequest = vi.fn().mockResolvedValue({ version: 1, channelId });
+        await simulateSuccessfulNegotiation(negotiator, bpm, peer, conn);
+        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue({ sessionId: channelId });
+        negotiator.estimateCostFromResponse(peer, {
+          requestId: 'req-1', statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 50 } })),
+        });
+      });
+
+      const close = () => negotiator.requestChannelClose(peer.peerId, conn, { timeoutMs: 50 });
+      const closeSent = () => (bpm as unknown as { buildCloseChannelRequest: ReturnType<typeof vi.fn> }).buildCloseChannelRequest.mock.calls.length > 0;
+
+      it('a close goes on without it when the deposits are too low', async () => {
+        (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(noDeposit);
+        await expect(close()).rejects.toThrow(/did not answer/);
+        expect(bpm.topUpReserve).toHaveBeenCalledOnce();
+        expect(closeSent()).toBe(true);
+      });
+
+      it('a close stops on any other top-up failure', async () => {
+        (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('persistence failed'));
+        await expect(close()).rejects.toThrow('persistence failed');
+        expect(closeSent()).toBe(false);
+      });
+
+      it('a close stops when the signing itself reports too low deposits', async () => {
+        (bpm.signPerRequestAuth as ReturnType<typeof vi.fn>).mockRejectedValue(noDeposit);
+        await expect(close()).rejects.toThrow(noDeposit.message);
+        expect(closeSent()).toBe(false);
+      });
+
+      it('signing outside a close still reports too low deposits', async () => {
+        (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(noDeposit);
+        await expect(negotiator.sendPostResponseAuth(peer, conn)).rejects.toThrow(noDeposit.message);
+      });
     });
   });
 
