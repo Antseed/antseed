@@ -20,6 +20,7 @@ export type { RouteSelection, ServedSelection } from '../../proxy/route-selectio
 export type { OperatorRelation, OperatorState, OperatorAuthorization, WorkspaceOperatorSummary } from './operator-types.js'
 export type { FreeTierProgramView, FreeTierSharing, FreeTierStake, FreeTierStakePosition, FreeTierStaker } from './free-tier-types.js'
 import type { FreeTierProgramView } from './free-tier-types.js'
+import type { AlertEventGroup } from '../alerts/groups.js'
 
 export const CONSOLE_BASE_PATH = '/console'
 export const CONSOLE_API_PATH = '/console/api'
@@ -643,8 +644,8 @@ export interface ChainInfo {
 // DELETE /workspaces/:id/alerts/destinations/:dest            → { ok: true }
 // GET    /workspaces/:id/alerts/deliveries                    → AlertDelivery[] (newest first)
 export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
-/** balance: low credits, out of credits and topped up; limits: a spend limit near or reached; gateway: spend tracking down. */
-export type AlertEventGroup = 'balance' | 'limits' | 'gateway'
+/** balance: low credits, out of credits and topped up; limits: a spend limit near or reached; gateway: spend tracking down; verifier: the verifier on the gateway's host needs its operator. */
+export type { AlertEventGroup }
 
 export interface AlertSettings {
   /** Alert once the credits available drop below this; null turns it off. */
@@ -653,8 +654,10 @@ export interface AlertSettings {
   topupTarget: Usdc | null
   /** Alert once a key, member or workspace spend limit is this percent spent; null alerts only when one is reached. */
   limitWarnPercent: number | null
-  /** Repeat an alert that stays open every this many minutes; null sends it once. */
+  /** Repeat an alert that stays open every this many minutes; null sends it once. Verifier alerts have their own. */
   repeatMinutes: number | null
+  /** The same for verifier alerts. Only for a caller who may manage them (`canManageVerifier`). */
+  verifierRepeatMinutes?: number | null
 }
 
 export interface AlertSettingsInput {
@@ -663,6 +666,8 @@ export interface AlertSettingsInput {
   topupTargetUsd: string | null
   limitWarnPercent: number | null
   repeatMinutes: number | null
+  /** Omit to keep the saved one; 403 for a caller who may not manage verifier alerts. */
+  verifierRepeatMinutes?: number | null
 }
 
 export interface AlertDestination {
@@ -714,11 +719,33 @@ export interface AlertDelivery {
   at: number
 }
 
+/** How the verifier on the gateway's host is doing. */
+export interface VerifierAlertSummary {
+  running: boolean
+  /** True when a verifier is configured on this host, but `antseed verifier watch` has not started yet. */
+  notStarted?: boolean
+  /** True when the latest run was `antseed verifier watch --once` and has finished (process exited on purpose). */
+  idle?: boolean
+  /** True while a `watch` from an older CLI runs: it records no ticks, so nothing is alerted when it stops or hangs. */
+  unmonitored?: boolean
+  /** Present when the gateway could not read the verifier health snapshot (permissions, corrupt JSON, I/O error). */
+  readError?: string
+  /** When its last finished tick ended; null before the first one. */
+  lastTickAt: number | null
+  epoch: string | null
+  issues: Array<{ code: string; severity: 'warning' | 'critical'; title: string; message: string }>
+}
+
 export interface AlertsConfig {
   settings: AlertSettings
   destinations: AlertDestination[]
   /** Whether the gateway host has an SMTP server for alert emails (ANTSEED_GATEWAY_SMTP_URL and ANTSEED_GATEWAY_SMTP_FROM). */
   emailAvailable: boolean
+  /** Whether the current caller is permitted to view and manage host verifier alerts in this workspace. */
+  canManageVerifier?: boolean
+  /** Whether a verifier is configured or has run on the gateway's host. Absent from older gateways. */
+  verifierAvailable?: boolean
+  verifier?: VerifierAlertSummary | null
 }
 
 // ── Chat ────────────────────────────────────────────────────────────────
