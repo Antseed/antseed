@@ -12,7 +12,7 @@ const PKI = testPki(START - 365 * DAY)
 /** The same names under a root that isn't Intel's. */
 const OTHER_PKI = testPki(START - 365 * DAY)
 
-interface FakeQuote { fmspc: string; machine: string; encryptedPpid?: boolean; forged?: boolean; level?: number; qeSvn?: number }
+interface FakeQuote { fmspc: string; machine: string; ca?: 'platform' | 'processor'; encryptedPpid?: boolean; forged?: boolean; level?: number; qeSvn?: number }
 interface FakeCollateral {
   tcb_info: string
   tcb_info_signature: number[]
@@ -42,6 +42,9 @@ const service = vi.hoisted(() => ({
   /** The machines the PCK CRL revokes, and when that CRL was issued. */
   revoked: [] as string[],
   crlIssued: 0,
+  /** The authorities the root CRL revokes, and when that CRL was issued. */
+  rootRevoked: [] as string[],
+  rootCrlIssued: 0,
   /** How long a fetch takes. */
   fetchSecs: 0,
   /** An answer already prepared waits for this before it arrives. */
@@ -75,6 +78,7 @@ vi.mock('@phala/dcap-qvl', () => {
     const quote = parse(bytes)
     const { tcb, qe, rootCrl, pckCrl } = service.nextUpdate
     const { hold } = service
+    const pckCa = quote.ca === 'processor' ? PKI.processorCa : PKI.platformCa
     const tcbInfo = JSON.stringify({ id: 'TDX', fmspc: quote.fmspc, issueDate: iso(service.issued), nextUpdate: iso(now() + tcb), levels: service.levels })
     const qeIdentity = JSON.stringify({ id: 'TD_QE', issueDate: iso(service.issued), nextUpdate: iso(now() + qe), minSvn: service.minQeSvn })
     const answer: FakeCollateral = {
@@ -84,9 +88,9 @@ vi.mock('@phala/dcap-qvl', () => {
       qe_identity: qeIdentity,
       qe_identity_signature: signJson(PKI.tcbSigner, qeIdentity),
       qe_identity_issuer_chain: PKI.tcbSigner.chain,
-      root_ca_crl: crl(PKI.root, START - DAY, utcTime(now() + rootCrl)),
-      pck_crl: crl(PKI.platformCa, service.crlIssued, generalizedTime(now() + pckCrl), service.revoked),
-      pck_crl_issuer_chain: PKI.platformCa.chain,
+      root_ca_crl: crl(PKI.root, service.rootCrlIssued, utcTime(now() + rootCrl), service.rootRevoked),
+      pck_crl: crl(pckCa, service.crlIssued, generalizedTime(now() + pckCrl), service.revoked),
+      pck_crl_issuer_chain: pckCa.chain,
       pck_certificate_chain: quote.machine,
       ...service.parts,
     }
@@ -98,7 +102,9 @@ vi.mock('@phala/dcap-qvl', () => {
     const tcb = JSON.parse(collateral.tcb_info) as { fmspc: string; nextUpdate: string; levels: Record<number, string> }
     if (nowSecs > Date.parse(tcb.nextUpdate) / 1000) throw new Error('TCBInfo expired')
     if (tcb.fmspc !== quote.fmspc) throw new Error('Fmspc mismatch')
-    if (Buffer.from(collateral.pck_crl as number[]).includes(`revoked:${quote.machine}`)) throw new Error('Certificate is revoked')
+    // It looks for every certificate of the chain in both CRLs.
+    const crls = [collateral.root_ca_crl, collateral.pck_crl as number[]].map((bytes) => Buffer.from(bytes))
+    if ([quote.machine, quote.ca ?? 'platform'].some((name) => crls.some((bytes) => bytes.includes(`revoked:${name}`)))) throw new Error('Certificate is revoked')
     // The real library prefers the collateral's chain, and checks this machine's signature with it.
     if (collateral.pck_certificate_chain !== quote.machine) throw new Error('Signature is invalid for qe_report in quote')
     const { minSvn } = JSON.parse(collateral.qe_identity) as { minSvn: number }
@@ -114,7 +120,7 @@ vi.mock('@phala/dcap-qvl', () => {
     default: {
       constants: { TRUSTED_ROOT_CA_DER: PKI.root.der },
       Quote: { parse },
-      intel: { getFmspc: (quote: FakeQuote) => Buffer.from(quote.fmspc, 'hex'), getCa: () => 'platform' },
+      intel: { getFmspc: (quote: FakeQuote) => Buffer.from(quote.fmspc, 'hex'), getCa: (quote: FakeQuote) => quote.ca ?? 'platform' },
       getCollateral,
       verify,
     },
@@ -130,7 +136,7 @@ const check = (bytes = quote()) => verifyQuote(bytes, undefined, now())
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: START * 1000 })
-  Object.assign(service, { fetches: 0, down: false, levels: { 0: 'UpToDate' }, issued: START - DAY, revoked: [], crlIssued: START - DAY, fetchSecs: 0, hold: undefined, minQeSvn: 0, parts: {}, nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, rootCrl: 30 * DAY, pckCrl: 30 * DAY } })
+  Object.assign(service, { fetches: 0, down: false, levels: { 0: 'UpToDate' }, issued: START - DAY, revoked: [], crlIssued: START - DAY, rootRevoked: [], rootCrlIssued: START - DAY, fetchSecs: 0, hold: undefined, minQeSvn: 0, parts: {}, nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, rootCrl: 30 * DAY, pckCrl: 30 * DAY } })
   // A fresh module, and so an empty cache, per test.
   vi.resetModules()
   ;({ defaultVerifyQuote: verifyQuote } = await import('./caps/tee-tdx.js'))
@@ -188,14 +194,23 @@ describe('TDX collateral cache', () => {
     expect(service.fetches).toBe(2)
   })
 
-  it('does not cache collateral that is already expired', async () => {
+  it.each(['tcb', 'qe', 'rootCrl', 'pckCrl'] as const)('does not cache collateral whose %s is already expired', async (part) => {
+    service.nextUpdate[part] = -1
+    // The library itself rejects only an expired TCB info.
+    const verdict = part === 'tcb' ? 'TCBInfo expired' : 'UpToDate'
+    for (const fetches of [1, 2]) {
+      expect(await check().then(({ status }) => status, (err: Error) => err.message)).toBe(verdict)
+      expect(service.fetches).toBe(fetches)
+    }
+  })
+
+  it('completes an answer that has an expired part with the genuine one it knows', async () => {
     service.nextUpdate.tcb = -1
     await expect(check()).rejects.toThrow('TCBInfo expired')
-    service.nextUpdate.tcb = 30 * DAY
-    service.nextUpdate.pckCrl = -1
+    Object.assign(service.nextUpdate, { tcb: 30 * DAY, pckCrl: -1 })
     await check()
     await check()
-    expect(service.fetches).toBe(3)
+    expect(service.fetches).toBe(2)
   })
 
   it('reads the next update of a CRL in hex too', async () => {
@@ -273,15 +288,24 @@ describe('TDX collateral cache', () => {
     expect(service.fetches).toBe(2)
   })
 
-  it('judges by the newer policy when an older one arrives after it', async () => {
+  it.each<[string, Partial<typeof service>, string]>([
+    ['finds the quote out of date', { levels: { 0: 'UpToDate', 1: 'OutOfDate' } }, 'OutOfDate'],
+    ['has no level for the quote', { levels: { 0: 'UpToDate' } }, 'No matching TCB level found'],
+    ['revokes the level of the quote', { levels: { 0: 'UpToDate', 1: 'Revoked' } }, 'TCB status is invalid: Revoked'],
+    ['needs a newer quoting enclave', { levels: { 0: 'UpToDate', 1: 'UpToDate' }, minQeSvn: 5 }, 'QE ISVSVN 0 is below minimum required 5'],
+    ['revokes the machine', { levels: { 0: 'UpToDate', 1: 'UpToDate' }, revoked: ['machine-b'], crlIssued: START }, 'Certificate is revoked'],
+  ])('judges a first check by a newer answer that arrived before its own and %s', async (_case, newer, verdict) => {
+    const outcome = (result: Promise<{ status: string }>) => result.then(({ status }) => status, (err: Error) => err.message)
     let release = () => {}
     Object.assign(service, { levels: { 0: 'UpToDate', 1: 'UpToDate' }, issued: START - 1, hold: new Promise<void>((resolve) => { release = resolve }) })
-    const slow = check(otherLevel)
+    const slow = outcome(check(otherLevel))
     await vi.waitFor(() => expect(service.fetches).toBe(1))
-    Object.assign(service, { levels: { 0: 'UpToDate', 1: 'OutOfDate' }, issued: START, hold: undefined })
-    await expect(check(otherLevel)).resolves.toMatchObject({ status: 'OutOfDate' })
+    Object.assign(service, { issued: START, hold: undefined, ...newer })
+    expect(await outcome(check(otherLevel))).toContain(verdict)
     release()
-    await expect(slow).resolves.toMatchObject({ status: 'OutOfDate' })
+    expect(await slow).toContain(verdict)
+    // Nor did the older answer get into the cache.
+    expect(await outcome(check(otherLevel))).toContain(verdict)
   })
 
   it('drops the superseded CRL when a refresh finds a revoked certificate', async () => {
@@ -362,6 +386,63 @@ describe('TDX collateral cache', () => {
     Object.assign(service, { levels: { 0: 'OutOfDate' }, issued: START })
     await expect(check(quote('00', 'machine-b', { forged: true }))).rejects.toThrow('ISV enclave report signature is invalid')
     await expect(check()).resolves.toMatchObject({ status: 'OutOfDate' })
+  })
+
+  const processorQuote = quote('01', 'machine-d', { ca: 'processor' })
+  it.each<[string, Partial<FakeQuote>, Partial<typeof service>, string]>([
+    ['root CRL', { ca: 'processor' }, { rootRevoked: ['platform'], rootCrlIssued: START }, 'Certificate is revoked'],
+    ['PCK CRL', {}, { revoked: ['machine-a'], crlIssued: START }, 'Certificate is revoked'],
+    ['QE identity', { qeSvn: 5 }, { minQeSvn: 5, issued: START }, 'QE ISVSVN 0 is below minimum required 5'],
+  ])('applies a newer %s to every platform it is for, whichever platform brought it', async (_part, extra, newer, verdict) => {
+    await check()
+    await check(quote('01', 'machine-d', extra))
+    const older = { ...service }
+    Object.assign(service, newer)
+    // A quote that fails asks for a refresh of the second platform.
+    await expect(check(quote('01', 'machine-d', { ...extra, forged: true }))).rejects.toThrow('ISV enclave report signature is invalid')
+    Object.assign(service, older)
+    await expect(check()).rejects.toThrow(verdict)
+    await expect(check(quote('01', 'machine-d', extra))).resolves.toMatchObject({ status: 'UpToDate' })
+  })
+
+  it('uses what another platform brought without a fetch', async () => {
+    await check()
+    Object.assign(service, { revoked: ['machine-c'], crlIssued: START })
+    await check(quote('01'))
+    service.down = true
+    const { verifiedWith } = await check()
+    expect(Buffer.from((verifiedWith?.collateral as FakeCollateral).pck_crl as number[]).includes('revoked:machine-c')).toBe(true)
+    await expect(check(quote('00', 'machine-c'))).rejects.toThrow('Failed to fetch TCB info: 503')
+  })
+
+  it('keeps the CRLs of the two authorities apart', async () => {
+    await check()
+    Object.assign(service, { revoked: ['machine-a'], crlIssued: START })
+    await check(processorQuote)
+    service.down = true
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    await expect(check(processorQuote)).resolves.toMatchObject({ status: 'UpToDate' })
+  })
+
+  it('does not extend the day of a part that another platform fetched first', async () => {
+    service.crlIssued = START
+    await check()
+    later(20 * HOUR)
+    service.crlIssued = START - DAY
+    await check(quote('01'))
+    later(4 * HOUR - 1)
+    await check(quote('01'))
+    expect(service.fetches).toBe(2)
+    later(1)
+    await check(quote('01'))
+    expect(service.fetches).toBe(3)
+  })
+
+  it('does not drop a platform for others whose quotes fail', async () => {
+    await check()
+    for (let i = 1; i <= 40; i++) await expect(check(quote(i.toString(16).padStart(2, '0'), 'machine-b', { forged: true }))).rejects.toThrow('ISV enclave report signature is invalid')
+    service.down = true
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
   })
 
   it('does not take up a new platform from a forged quote', async () => {

@@ -255,11 +255,10 @@ export const defaultVerifyQuote: VerifyQuoteFn = async (quote, collateral, nowSe
     verifiedWith = { collateral: result.collateral, verifiedAt: result.verifiedAt }
   }
   const td = verified.report.asTd10()
-  if (!td) return { status: verified.status, td: null, verifiedWith }
   return {
     status: verified.status,
     verifiedWith,
-    td: {
+    td: td && {
       mrTd: td.mrTd,
       rtMr0: td.rtMr0,
       rtMr1: td.rtMr1,

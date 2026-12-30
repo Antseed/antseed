@@ -21,27 +21,58 @@ export interface TdxVerificationRecord {
  * its next update, also when that fetch brings a part that isn't genuine.
  */
 const MAX_AGE_SECS = 24 * 60 * 60
-/** One entry per platform model, far more than there are TDX ones. */
+/** Far more platform models than there are TDX ones. */
 const MAX_PLATFORMS = 32
 
-/** The newest known version of each part, and when it was last fetched. */
-type PlatformEntry = Partial<Record<CollateralPartName, CollateralPart & { fetchedAt: number }>>
+type CachedPart = CollateralPart & { fetchedAt: number }
+type CachedParts = Partial<Record<CollateralPartName, CachedPart>>
 
-/** Collateral that Intel signed, by platform; the oldest entry comes first. */
-const cache = new Map<string, PlatformEntry>()
+/**
+ * The newest genuine version of each part, under what Intel issues it for, so that whichever
+ * platform brings a newer one, all it applies to use it. The root CRL is for everything, a PCK CRL
+ * for the machines of one authority and a QE identity for a TEE type: five entries at most.
+ */
+const sharedParts = new Map<string, CachedPart>()
+/** The TCB info of each platform that had a quote verified; the oldest comes first. */
+const tcbInfos = new Map<string, CachedPart>()
+/**
+ * The same for platforms that had none verified yet. It is never used without a fetch, only to
+ * recognise an older answer, so quotes that fail can't add a platform or push one out.
+ */
+const unverifiedTcbInfos = new Map<string, CachedPart>()
 
 const nowSecs = (): number => Math.floor(Date.now() / 1000)
 
 /** The platform the quote's certificate names, and that certificate's chain. Undefined when the quote doesn't carry one. */
-function platformOf(dcap: Dcap, quote: Buffer): (Platform & { key: string; pckChain: string }) | undefined {
+function platformOf(dcap: Dcap, quote: Buffer): (Platform & { pckChain: string }) | undefined {
   try {
     const parsed = dcap.Quote.parse(quote)
     const tee = parsed.header.isSgx() ? 'sgx' : 'tdx'
     const fmspc = Buffer.from(dcap.intel.getFmspc(parsed)).toString('hex')
     const ca = dcap.intel.getCa(parsed)
-    return { tee, fmspc, ca, key: `${tee}:${fmspc}:${ca}`, pckChain: Buffer.from(parsed.rawCertChain()).toString('utf8') }
+    return { tee, fmspc, ca, pckChain: Buffer.from(parsed.rawCertChain()).toString('utf8') }
   } catch {
     return undefined
+  }
+}
+
+/** Where each shared part of this platform's collateral is kept. */
+function sharedKeys({ tee, ca }: Platform) {
+  return { qeIdentity: `qe:${tee}`, pckCrl: `pck:${ca}`, rootCrl: 'root' }
+}
+
+function tcbInfoKey({ tee, fmspc }: Platform): string {
+  return `${tee}:${fmspc}`
+}
+
+function cachedParts(platform: Platform): CachedParts {
+  const keys = sharedKeys(platform)
+  const key = tcbInfoKey(platform)
+  return {
+    tcbInfo: tcbInfos.get(key) ?? unverifiedTcbInfos.get(key),
+    qeIdentity: sharedParts.get(keys.qeIdentity),
+    pckCrl: sharedParts.get(keys.pckCrl),
+    rootCrl: sharedParts.get(keys.rootCrl),
   }
 }
 
@@ -49,8 +80,8 @@ function platformOf(dcap: Dcap, quote: Buffer): (Platform & { key: string; pckCh
  * The newest of each part, cached or just fetched, so an older answer can't bring back a TCB
  * status or a certificate that a newer part took away. A part that stays keeps its age.
  */
-function newestParts(cached: PlatformEntry, fetched: ReturnType<typeof authenticParts>, now: number): PlatformEntry {
-  const newest: PlatformEntry = {}
+function newestParts(cached: CachedParts, fetched: ReturnType<typeof authenticParts>, now: number): CachedParts {
+  const newest: CachedParts = {}
   for (const name of COLLATERAL_PARTS) {
     const kept = cached[name]
     const fresh = fetched[name]
@@ -60,43 +91,61 @@ function newestParts(cached: PlatformEntry, fetched: ReturnType<typeof authentic
   return newest
 }
 
-/** The collateral fields of an entry, as a copy: a caller may change the collateral it gets. */
-function fieldsOf(entry: PlatformEntry): Partial<QuoteCollateral> {
-  return structuredClone(Object.assign({}, ...COLLATERAL_PARTS.map((name) => entry[name]?.fields)) as Partial<QuoteCollateral>)
+function rememberTcbInfo(store: Map<string, CachedPart>, key: string, tcbInfo: CachedPart): void {
+  store.delete(key)
+  store.set(key, tcbInfo)
+  for (const oldest of store.keys()) {
+    if (store.size <= MAX_PLATFORMS) break
+    store.delete(oldest)
+  }
 }
 
-/** Whether an entry can be used without a fetch: every part is there, in date and at most a day old. */
-function isReusable(entry: PlatformEntry, now: number): boolean {
-  return COLLATERAL_PARTS.every((name) => {
-    const part = entry[name]
+/** Keep the newest parts. Every one is Intel's, so this doesn't depend on the quote. */
+function remember(platform: Platform, parts: CachedParts): void {
+  for (const [name, key] of Object.entries(sharedKeys(platform))) {
+    const part = parts[name as CollateralPartName]
+    if (part) sharedParts.set(key, part)
+  }
+  const key = tcbInfoKey(platform)
+  if (parts.tcbInfo) rememberTcbInfo(tcbInfos.has(key) ? tcbInfos : unverifiedTcbInfos, key, parts.tcbInfo)
+}
+
+/** Let this platform's cached collateral be used without a fetch, once one of its quotes verified. */
+function admit(platform: Platform): void {
+  const key = tcbInfoKey(platform)
+  const tcbInfo = unverifiedTcbInfos.get(key)
+  if (!tcbInfo) return
+  unverifiedTcbInfos.delete(key)
+  rememberTcbInfo(tcbInfos, key, tcbInfo)
+}
+
+/** The collateral fields of the parts, as a copy: a caller may change the collateral it gets. */
+function fieldsOf(parts: CachedParts): Partial<QuoteCollateral> {
+  return structuredClone(Object.assign({}, ...COLLATERAL_PARTS.map((name) => parts[name]?.fields)) as Partial<QuoteCollateral>)
+}
+
+/** Whether a platform's collateral can be used without a fetch: a quote verified before, and every part is in date and at most a day old. */
+function isReusable(platform: Platform, parts: CachedParts, now: number): boolean {
+  return tcbInfos.has(tcbInfoKey(platform)) && COLLATERAL_PARTS.every((name) => {
+    const part = parts[name]
     return part !== undefined && now < Math.min(part.nextUpdate, part.fetchedAt + MAX_AGE_SECS)
   })
-}
-
-function remember(key: string, entry: PlatformEntry): void {
-  cache.delete(key)
-  cache.set(key, entry)
-  for (const oldest of cache.keys()) {
-    if (cache.size <= MAX_PLATFORMS) break
-    cache.delete(oldest)
-  }
 }
 
 /**
  * Verify a quote that came without collateral, with its platform's cached collateral or else with
  * fresh collateral from the public PCCS. Cached collateral only ever passes a quote: when it
  * doesn't, a refresh decides, with the newest of each part. The cache takes only parts that Intel
- * signed, whatever becomes of the quote, but a new platform only from a quote that verified, so
- * forged quotes can't push others out.
+ * signed, whatever becomes of the quote.
  */
 export async function verifyWithPlatformCollateral(
   dcap: Dcap,
   quote: Buffer,
 ): Promise<{ verified: VerifiedReport; collateral: QuoteCollateral; verifiedAt: number }> {
   const platform = platformOf(dcap, quote)
-  const cached = platform && cache.get(platform.key)
+  const cached = platform && cachedParts(platform)
   const now = nowSecs()
-  if (cached && isReusable(cached, now)) {
+  if (cached && isReusable(platform, cached, now)) {
     // The parts are the same for every machine of the platform; the certificate chain is this machine's.
     const collateral = { ...fieldsOf(cached), pck_certificate_chain: platform.pckChain } as QuoteCollateral
     try {
@@ -108,15 +157,14 @@ export async function verifyWithPlatformCollateral(
   }
   const fetched = await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote)
   // Read after the fetch: fresh collateral can be issued later than the check started, and another
-  // check may have refreshed the entry meanwhile.
+  // check may have brought newer parts meanwhile.
   const verifiedAt = nowSecs()
   if (!platform) return { verified: dcap.verify(quote, fetched, verifiedAt), collateral: fetched, verifiedAt }
 
-  const known = cache.get(platform.key)
-  const entry = newestParts(known ?? {}, authenticParts(fetched, platform, dcap.constants.TRUSTED_ROOT_CA_DER, verifiedAt), verifiedAt)
-  if (known) remember(platform.key, entry)
-  const collateral = { ...fetched, ...fieldsOf(entry) }
+  const parts = newestParts(cachedParts(platform), authenticParts(fetched, platform, dcap.constants.TRUSTED_ROOT_CA_DER, verifiedAt), verifiedAt)
+  remember(platform, parts)
+  const collateral = { ...fetched, ...fieldsOf(parts) }
   const verified = dcap.verify(quote, collateral, verifiedAt)
-  if (!known) remember(platform.key, entry)
+  admit(platform)
   return { verified, collateral, verifiedAt }
 }

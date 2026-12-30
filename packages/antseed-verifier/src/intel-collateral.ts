@@ -113,10 +113,10 @@ function signedJson(json: string, signature: number[] | string, chain: string, r
 }
 
 /** The only elements in `der`, which must have these tags. */
-function exactElements(der: Buffer, ...tags: number[]): DerElement[] {
+function exactElements<Tags extends number[]>(der: Buffer, ...tags: Tags): { [i in keyof Tags]: DerElement } {
   const elements = derElements(der)
   if (elements.length !== tags.length || elements.some(({ tag }, i) => tag !== tags[i])) throw new Error('unexpected DER structure')
-  return elements
+  return elements as { [i in keyof Tags]: DerElement }
 }
 
 /**
@@ -126,9 +126,7 @@ function exactElements(der: Buffer, ...tags: number[]): DerElement[] {
  */
 function signedCrl(crl: number[] | string, issuer: X509Certificate) {
   const [certificateList] = exactElements(toBytes(crl), DER_SEQUENCE)
-  if (!certificateList) throw new Error('empty CRL')
   const [tbsCertList, algorithm, signature] = exactElements(certificateList.content, DER_SEQUENCE, DER_SEQUENCE, DER_BIT_STRING)
-  if (!tbsCertList || !algorithm || !signature) throw new Error('incomplete CRL')
   // The first byte of a BIT STRING counts its unused bits.
   if (signature.content.readUInt8(0) !== 0) throw new Error('CRL signature has unused bits')
   if (!issuer.ca || !verifySignature('sha256', tbsCertList.raw, issuer.publicKey, signature.content.subarray(1))) {
