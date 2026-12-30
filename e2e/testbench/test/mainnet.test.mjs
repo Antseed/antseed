@@ -43,6 +43,7 @@ describe('mainnet profile', () => {
     assert.equal(config.payments.crypto.chainId, 'base-mainnet');
     assert.equal(config.payments.maxReserveAmountUsdc, '250000');
     assert.equal(config.payments.maxPerRequestUsdc, '250000');
+    assert.equal(config.payments.maxTotalBudgetUsdc, '250000', 'the cap also bounds all channels together');
     assert.deepEqual(config.ui, { theme: 'dark' });
     assert.equal((await readFile(paths.identityKey, 'utf8')).trim(), KEY);
     assert.equal((await stat(paths.identityKey)).mode & 0o777, 0o600);

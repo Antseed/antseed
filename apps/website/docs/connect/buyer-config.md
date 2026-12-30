@@ -44,7 +44,8 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `payments.crypto.rpcUrl` | chain default | Base JSON-RPC URL; see [Base RPC URL](#base-rpc-url) |
 | `payments.maxPerRequestUsdc` | `300000` ($0.30) | Most the buyer authorizes beyond its own cost estimate in one request, in USDC base units |
 | `payments.maxVideoRequestUsdc` | `5000000` ($5.00) | Most one video may cost, in USDC base units |
-| `payments.maxReserveAmountUsdc` | `1000000` ($1.00) | Most the buyer reserves for one payment channel, in USDC base units |
+| `payments.maxReserveAmountUsdc` | `1000000` ($1.00) | Most the buyer reserves when it opens a payment channel, in USDC base units. A channel that runs low is topped up in steps of this size, larger under load |
+| `payments.maxTotalBudgetUsdc` | no cap | Most all payment channels of the buyer wallet may cost in total, in USDC base units, as a string. It counts across sellers and restarts: an open channel with its whole reserve, a closed one with what it settled. The buyer refuses to sign past it, and signs no reserve while it can't read its deposits |
 | `network.bootstrapNodes` | `[]` | Extra DHT bootstrap nodes. They are added to the built-in public nodes and can't replace them; see [Test your seller before going live](/docs/provide/test-locally) |
 | `network.noOfficialBootstrap` | `false` | Use only `network.bootstrapNodes`, for an isolated test network. The node then also skips the DHT nodes it saved on earlier runs and the public BitTorrent DHT routers it otherwise joins through when no bootstrap node answers |
 | `network.dhtPort` | OS-assigned | UDP port of the node's DHT socket |

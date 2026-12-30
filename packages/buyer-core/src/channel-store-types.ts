@@ -129,6 +129,11 @@ export interface BuyerChannelStore {
     buyerEvmAddr: string,
     channelKind?: ChannelKind,
   ): StoredChannel[];
+  /**
+   * Every paid and one-off channel of this buyer, in any status. Needed only
+   * for a total budget (`BuyerPaymentConfig.maxTotalBudgetUsdc`).
+   */
+  getBuyerPaymentChannels?(buyerEvmAddr: string): StoredChannel[];
   /** The one-off channel opened for this request, in any status. */
   getOneOffChannelByRequest(peerId: string, role: ChannelRole, requestId: string): StoredChannel | null;
   updateChannelStatus(sessionId: string, status: ChannelStatus, settledAmount?: string): void;

@@ -6,7 +6,7 @@ Published to npm. Every buyer runs it (the CLI buyer, and so the desktop and gat
 
 ## Inside
 
-- `buyer-request-handler.ts` — one request to one seller, including the single 402 retry. `buyer-payment-negotiator.ts` is the wire side of payments; `buyer-payment-manager.ts` is the money (what is signed, top-ups, how far a seller's claim is believed).
+- `buyer-request-handler.ts` — one request to one seller, including the single 402 retry. `buyer-payment-negotiator.ts` is the wire side of payments; `buyer-payment-manager.ts` is the money (what is signed, top-ups, how far a seller's claim is believed), and `total-budget.ts` the optional cap on all of it.
 - `proxy-mux.ts`, `payment-mux.ts`, `verification-mux.ts` — frame multiplexers over one `FrameSender`.
 - `pricing.ts`, `unit-billing.ts`, `channel-usage-accounting.ts` — cost and usage. A new unit-billed protocol gets an adapter in `unit-billing.ts`.
 - `base-evm-client.ts` and the ABI-string `channels-client.ts`, `deposits-client.ts` — the chain.
@@ -15,7 +15,9 @@ Published to npm. Every buyer runs it (the CLI buyer, and so the desktop and gat
 | Rule | Enforced by |
 | --- | --- |
 | Depends only on `protocol`, `api-adapter`, `ethers`, `tokenx`, `@noble/hashes` and `hash-wasm`. No Node-only APIs. | review only |
-| On a session channel, `maxPerRequestUsdc` limits one signing step, a catch-up allows one step per request in flight, and the reserve ceiling stops signing. `maxReserveAmountUsdc` limits the opening reserve and sets the top-up step, which grows under load. | `packages/node/tests/buyer-payment-manager.test.ts` |
+| On a session channel, the buyer signs at most `maxPerRequestUsdc` past the cost it verified, and never past the reserve ceiling. A catch-up 402 reopens a used-up window only for responses the buyer received and priced. | `packages/node/tests/buyer-payment-manager.test.ts`, `buyer-catchup-received-response.test.ts` |
+| `maxReserveAmountUsdc` is not a total. It limits the opening reserve and sets the top-up step (up to 10 times that under load), and top-ups keep raising the ceiling as long as the deposits allow. If the deposits cannot be read, a top-up is signed anyway, unless a total budget is set. | `packages/node/tests/buyer-payment-manager.test.ts`, `buyer-total-budget.test.ts` |
+| `maxTotalBudgetUsdc` (off by default) is the total: all paid and one-off channels of one buyer wallet in the store together, across sellers, replaced channels and restarts. A channel counts with its whole signed reserve until the chain shows it closed, then with what it settled; a local status or a seller's word frees nothing. Every signature goes through `_signReserveAuth` or `_signSpendingAuth`, which refuse one past the cap, and a ReserveAuth whenever the deposits cannot be read. | `packages/node/tests/buyer-total-budget.test.ts` |
 | Normal signing never lowers `cumulativeAmount`. A close capped at the channel's deposit signs lower and is not persisted. A catch-up signs the seller's required amount and nothing on top, or less when a limit above stops it. | `packages/node/tests/buyer-payment-*.test.ts`, `src/buyer-payment-manager.test.ts` |
 | Environment-free means no `node:*` or built-in imports, no `Buffer`, native modules, files or sockets (storage is a `BuyerChannelStore`, transport a `BuyerConnection`). `process` is read only through `readEnv` in `debug.ts`. | review only |
 | A signed authorization is persisted, and the store's `flush()` awaited, before it is sent (`_commitAuthorization`). A crash after sending never loses a signature the seller holds. | review only |

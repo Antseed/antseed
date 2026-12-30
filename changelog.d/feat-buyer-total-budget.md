@@ -1,0 +1,6 @@
+### Added
+
+- buyer-core, Node and CLI: `payments.maxTotalBudgetUsdc` caps what all payment channels of a buyer wallet may cost in total, across sellers, replaced channels and restarts. It is off by default.
+  - An open channel counts with its whole reserve, and a closed one with what it settled on-chain. The buyer refuses to sign a reserve, a top-up or a spend past the cap (`buyer-budget-too-low`).
+  - With the cap set, the buyer also signs no reserve while it can't read its deposits.
+- Development: the real-funds testbench profile (`pnpm testbench mainnet`, `mainnet-smoke`) sets this cap from `ANTSEED_TESTBENCH_MAINNET_MAX_RESERVE_USDC`, which until now limited each reserve step only.

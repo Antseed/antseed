@@ -91,6 +91,8 @@ const ONE_OFF_ACK_TIMEOUT_MS = 45_000;
 const ONE_OFF_CHAIN_CONFIRM_GRACE_MS = 15_000;
 /** Upper bound on stored sessions for one seller checked against the chain in a single pass. */
 const MAX_STALE_SESSION_CHECKS = 5;
+/** Why a reserve top-up was refused before it was signed: a channel being closed goes on with the reserve it has. */
+const TOP_UP_REFUSED_CODES: ReadonlySet<string | null> = new Set(['buyer-deposits-insufficient', 'buyer-budget-too-low', 'chain-rpc-unavailable']);
 /**
  * The message of the buyer's 402 `insufficient_deposits` answer. Clients
  * match its first sentence, so keep it. A gateway rewrites the rest to name
@@ -281,6 +283,7 @@ export class BuyerPaymentNegotiator {
     this._onChainReadFailure = _config.onChainReadFailure ?? null;
     if (channelsClient) {
       bpm.setChannelDepositReader(async (channelId) => (await channelsClient.getSession(channelId)).deposit);
+      if (bpm.hasTotalBudget) bpm.setChannelReader((channelId) => channelsClient.getSession(channelId));
     }
   }
 
@@ -659,7 +662,7 @@ export class BuyerPaymentNegotiator {
     await this.sendPostResponseAuthTo(peer.peerId, conn);
   }
 
-  /** peerId-only variant of sendPostResponseAuth. With `closing`, deposits too low for a top-up are no error. */
+  /** peerId-only variant of sendPostResponseAuth. With `closing`, a top-up the deposits or the total budget do not allow is no error. */
   async sendPostResponseAuthTo(peerId: PeerId, conn: BuyerConnection, { closing = false }: { closing?: boolean } = {}): Promise<void> {
     if (!this._lockedPeers.has(peerId)) return;
     if (!this._lastResponseCost.has(peerId)) return;
@@ -696,7 +699,7 @@ export class BuyerPaymentNegotiator {
           await this._bpm.topUpReserve(peer.peerId, pmux);
         } catch (err) {
           // The reserve may already cover what is owed: a close goes on without the top-up.
-          if (!closing || faultCodeOf(err) !== 'buyer-deposits-insufficient') throw err;
+          if (!closing || !TOP_UP_REFUSED_CODES.has(faultCodeOf(err))) throw err;
           debugLog(`[BuyerNegotiator] Closing without a reserve top-up: ${err instanceof Error ? err.message : err}`);
         }
       }
@@ -1456,6 +1459,11 @@ export class BuyerPaymentNegotiator {
 
     const sellerEvmAddrExternal = await this._resolveSellerAddr(peer);
 
+    if (this._bpm.hasTotalBudget) {
+      const [reserve, cumulative] = [BigInt(payload.reserveMaxAmount ?? '0'), BigInt(payload.cumulativeAmount)];
+      await this._bpm.claimReserveBudget(payload.channelId, reserve > cumulative ? reserve : cumulative);
+    }
+
     // Store session so handleAuthAck can find it
     if (this._channelStore) {
       // A header signed as this buyer's ReserveAuth over its deadline sets the
@@ -1765,6 +1773,12 @@ export class BuyerPaymentNegotiator {
     }
     if (amount > this._bpm.maxReserveAmountUsdc) {
       amount = this._bpm.maxReserveAmountUsdc;
+    }
+    if (this._bpm.hasTotalBudget) {
+      // Open with what the total budget has left. When that cannot even hold
+      // one request, authorizeSpending refuses the full amount.
+      const left = await this._bpm.reserveBudgetLeft();
+      if (left != null && left < amount && left > 0n && left >= minBudgetPerRequest) amount = left;
     }
     if (amount <= 0n) {
       throw buyerFault(

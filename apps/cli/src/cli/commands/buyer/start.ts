@@ -384,6 +384,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           // seller can extract via an inflated 402 target (per 402 round trip).
           maxPerRequestUsdc: config.payments?.maxPerRequestUsdc ?? '300000',
           maxReserveAmountUsdc: config.payments?.maxReserveAmountUsdc ?? '1000000',
+          ...(config.payments?.maxTotalBudgetUsdc !== undefined ? { maxTotalBudgetUsdc: config.payments.maxTotalBudgetUsdc } : {}),
           ...(config.payments?.maxVideoRequestUsdc ? { maxVideoRequestUsdc: config.payments.maxVideoRequestUsdc } : {}),
           ...(config.payments?.defaultAuthDurationSecs !== undefined ? { defaultAuthDurationSecs: config.payments.defaultAuthDurationSecs } : {}),
           disableMetadataV2Services: effectiveBuyerConfig.disableMetadataV2Services,
@@ -403,6 +404,9 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
       const maxReserveAmountUsdc = config.payments?.maxReserveAmountUsdc ?? '1000000'
       console.log(chalk.dim(`  max per-request USDC: ${(Number(maxPerRequestUsdc) / 1_000_000).toFixed(6)}`))
       console.log(chalk.dim(`  max reserve USDC: ${(Number(maxReserveAmountUsdc) / 1_000_000).toFixed(6)}`))
+      if (config.payments?.maxTotalBudgetUsdc !== undefined) {
+        console.log(chalk.dim(`  max total budget USDC: ${(Number(config.payments.maxTotalBudgetUsdc) / 1_000_000).toFixed(6)}`))
+      }
       console.log(chalk.dim(`  min peer reputation: ${effectiveBuyerConfig.minPeerReputation}`))
       console.log(chalk.dim(
         `  auto routing: min trust=${effectiveBuyerConfig.routingPreferences.minTrustScore}, `

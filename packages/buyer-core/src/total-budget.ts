@@ -1,0 +1,119 @@
+import { CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
+import { closedOnChain, reserveCanNeverLand } from './channel-reconcile.js';
+import { classifyOnChainChannel } from './channel-session-state.js';
+import type { ChannelInfo } from './channels-client.js';
+import { debugWarn } from './debug.js';
+import { buyerFault } from './errors.js';
+
+type Limit = 'reserve' | 'spend';
+
+/**
+ * The optional cap on what one buyer wallet's channels may cost in total
+ * (`BuyerPaymentConfig.maxTotalBudgetUsdc`). It is counted from the stored
+ * channels, so it holds across sellers, replaced channels and restarts.
+ *
+ * A channel counts with its whole signed reserve until the chain shows it
+ * closed, and with what it settled from then on. The stored status alone frees
+ * nothing: a channel is also retired locally while still open on-chain, or on
+ * the seller's word that it closed it.
+ */
+export class TotalBudget {
+  /** channelId -> what a channel that can never move money again cost. */
+  private readonly _final = new Map<string, bigint>();
+  /** The highest amount claimed per channel, counted from before it is signed until the stored row or the chain says more. */
+  private readonly _claimed: Record<Limit, Map<string, bigint>> = { reserve: new Map(), spend: new Map() };
+  private _readChannel: ((channelId: string) => Promise<ChannelInfo>) | null = null;
+
+  constructor(
+    private readonly _cap: bigint,
+    private readonly _channels: () => StoredChannel[],
+    /** What a row stored without its reserve counts with. */
+    private readonly _defaultReserve: bigint,
+  ) {}
+
+  setChannelReader(reader: (channelId: string) => Promise<ChannelInfo>): void {
+    this._readChannel = reader;
+  }
+
+  /** Read how retired channels ended. One that cannot be read keeps counting with its whole reserve. */
+  async refresh(): Promise<void> {
+    if (!this._readChannel) return;
+    for (const row of this._channels()) {
+      if (row.status === CHANNEL_STATUS.ACTIVE || this._final.has(row.sessionId)) continue;
+      const readAtSec = Math.floor(Date.now() / 1000);
+      try {
+        const state = classifyOnChainChannel(await this._readChannel(row.sessionId));
+        if (!state.exists) {
+          if (reserveCanNeverLand(row, readAtSec)) this._final.set(row.sessionId, 0n);
+          continue;
+        }
+        const closure = closedOnChain(state);
+        if (closure && state.channel.buyer.toLowerCase() === row.buyerEvmAddr.toLowerCase()) {
+          this._final.set(row.sessionId, closure.settledAmount);
+        }
+      } catch (err) {
+        debugWarn(`[TotalBudget] Could not read channel ${row.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+        return;
+      }
+    }
+  }
+
+  /** The most `channelId` may reserve, or have signed as spent, with every other channel counted. Never negative. */
+  room(limit: Limit, channelId?: string): bigint {
+    const left = this._cap - this._countedExcept(limit, channelId);
+    return left > 0n ? left : 0n;
+  }
+
+  /**
+   * Count `amount` as the channel's new total, before it is signed, so that
+   * signatures made in parallel count each other. Throws when it does not fit.
+   * An amount already signed as spent may always be signed again. Call the
+   * returned undo only when nothing was signed.
+   */
+  claim(limit: Limit, channelId: string, amount: bigint): () => void {
+    const claimed = this._claimed[limit];
+    const before = claimed.get(channelId);
+    const row = this._channels().find((channel) => channel.sessionId === channelId);
+    const counted = this._counted(limit, channelId, row);
+    if (limit === 'spend' && amount <= counted) return () => {};
+    const room = this.room(limit, channelId);
+    if (amount > room) {
+      throw buyerFault(
+        `Signing a ${limit} of ${amount} on channel ${channelId.slice(0, 18)}... would exceed the total budget of ${this._cap} USDC base units: ${room} left for it`,
+        'buyer-budget-too-low',
+      );
+    }
+    if (amount <= counted) return () => {};
+    // Signed for again, so it can move money again until the chain is read anew.
+    this._final.delete(channelId);
+    claimed.set(channelId, amount);
+    return () => {
+      if (claimed.get(channelId) !== amount) return;
+      if (before === undefined) claimed.delete(channelId);
+      else claimed.set(channelId, before);
+    };
+  }
+
+  private _countedExcept(limit: Limit, exceptChannelId: string | undefined): bigint {
+    const rows = new Map(this._channels().map((row) => [row.sessionId, row]));
+    let total = 0n;
+    for (const channelId of new Set([...rows.keys(), ...this._claimed[limit].keys()])) {
+      if (channelId !== exceptChannelId) total += this._counted(limit, channelId, rows.get(channelId));
+    }
+    return total;
+  }
+
+  private _counted(limit: Limit, channelId: string, row: StoredChannel | undefined): bigint {
+    const final = this._final.get(channelId);
+    if (final !== undefined) return final;
+    const amounts = [this._claimed[limit].get(channelId) ?? 0n];
+    if (row) {
+      amounts.push(BigInt(row.authMax || '0'));
+      if (limit === 'reserve') {
+        amounts.push(row.reserveMaxAmount == null && row.confirmedReserveAmount == null ? this._defaultReserve : 0n);
+        amounts.push(BigInt(row.reserveMaxAmount ?? '0'), BigInt(row.confirmedReserveAmount ?? '0'));
+      }
+    }
+    return amounts.reduce((most, amount) => (amount > most ? amount : most));
+  }
+}

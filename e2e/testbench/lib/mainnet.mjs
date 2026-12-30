@@ -9,8 +9,8 @@ import { saveJson } from './manifest.mjs';
 /** Test wallet for the real network: a 64-hex private key, shell first, then the worktree's gitignored .env.local. */
 export const MAINNET_WALLET_ENV = 'ANTSEED_TESTBENCH_MAINNET_IDENTITY_HEX';
 /**
- * Cap on each reserve step and each request's overdraft, in USDC (payments.maxReserveAmountUsdc and maxPerRequestUsdc).
- * Not a total: buyer-core's topUpReserve raises a channel's ceiling by a step each time, so only the deposit bounds spend.
+ * Cap in USDC on what all of the profile's payment channels may cost in total (payments.maxTotalBudgetUsdc), and so on
+ * each reserve step and each request's overdraft too (maxReserveAmountUsdc and maxPerRequestUsdc).
  */
 export const MAINNET_RESERVE_CAP_ENV = 'ANTSEED_TESTBENCH_MAINNET_MAX_RESERVE_USDC';
 export const DEFAULT_RESERVE_CAP_USDC = '0.50';
@@ -72,6 +72,7 @@ export async function seedProfile(paths, { walletHex, buyerProxyPort, reserveCap
       crypto,
       maxReserveAmountUsdc: String(reserveCapMicros),
       maxPerRequestUsdc: String(reserveCapMicros),
+      maxTotalBudgetUsdc: String(reserveCapMicros),
     },
   };
   await saveJson(paths.config, config);

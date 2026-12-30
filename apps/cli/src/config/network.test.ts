@@ -54,6 +54,10 @@ test('invalid network and auth-duration settings are refused', () => {
   assert.throws(() => configFromObject({ network: { allowPrivateIPs: 'yes' } }), /network\.allowPrivateIPs must be a boolean/);
   assert.throws(() => configFromObject({ network: { dhtOperationTimeoutMs: 0 } }), /network\.dhtOperationTimeoutMs must be an integer >= 1/);
   assert.throws(() => configFromObject({ payments: { defaultAuthDurationSecs: 0 } }), /payments\.defaultAuthDurationSecs must be an integer >= 1/);
+  for (const bad of ['0.50', '-1', '', 500000, null]) {
+    assert.throws(() => configFromObject({ payments: { maxTotalBudgetUsdc: bad } }), /payments\.maxTotalBudgetUsdc must be a whole number of USDC base units/);
+  }
+  assert.equal(configFromObject({ payments: { maxTotalBudgetUsdc: '500000' } }).payments.maxTotalBudgetUsdc, '500000');
 });
 
 test('custom public bootstrap nodes alone keep the outbound private-address guard enabled', async () => {

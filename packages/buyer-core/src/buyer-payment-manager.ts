@@ -28,6 +28,8 @@ import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
+import type { ChannelInfo } from './channels-client.js';
+import { TotalBudget } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
@@ -114,6 +116,15 @@ export interface BuyerPaymentConfig {
   maxPerRequestUsdc: bigint;
   /** Max USDC to reserve per ReserveAuth signature (base units). Default: 1000000 ($1.00). */
   maxReserveAmountUsdc: bigint;
+  /**
+   * Cap on what all of this wallet's channels in the store may cost in total
+   * (base units), whatever the seller, also after a channel is replaced or the
+   * buyer restarts. A channel counts with its whole reserve until the chain
+   * shows it closed, then with what it settled. A ReserveAuth or SpendingAuth
+   * past the cap is not signed, nor is a ReserveAuth while the deposits cannot
+   * be read. Default: no cap.
+   */
+  maxTotalBudgetUsdc?: bigint;
   /**
    * Max price of one video generation the buyer will pay for (base units).
    * Default: 5000000 ($5.00).
@@ -406,6 +417,8 @@ export class BuyerPaymentManager {
   private readonly _depositsClient: DepositsClient;
   private readonly _config: BuyerPaymentConfig;
   private readonly _channelStore: BuyerChannelStore;
+  /** Set only with `maxTotalBudgetUsdc`. */
+  private readonly _budget: TotalBudget | null = null;
   /** In-memory map of active confirmed sessions by seller peerId for fast lookups. */
   private readonly _confirmedPeers = new Set<string>();
   /** Peers that explicitly rejected our spending auth. */
@@ -531,6 +544,16 @@ export class BuyerPaymentManager {
       evmChainId: config.chainId,
     });
     this._channelStore = channelStore;
+    if (config.maxTotalBudgetUsdc !== undefined) {
+      if (!channelStore.getBuyerPaymentChannels) {
+        throw buyerFault('maxTotalBudgetUsdc needs a channel store that lists every channel of the buyer', 'buyer-reserve-misconfigured');
+      }
+      this._budget = new TotalBudget(
+        config.maxTotalBudgetUsdc,
+        () => channelStore.getBuyerPaymentChannels!(identity.wallet.address),
+        config.maxReserveAmountUsdc,
+      );
+    }
     this._channelsDomain = makeChannelsDomain(config.chainId, config.channelsContractAddress);
 
     // Hydrate cumulative maps from persisted active sessions
@@ -1005,7 +1028,14 @@ export class BuyerPaymentManager {
   /** The most the pool can settle on the channel now: while a top-up is pending, only the deposit already locked. */
   private _settleableCeiling(sellerPeerId: string): bigint {
     const pending = this._pendingReserveAuth.get(sellerPeerId);
-    return pending ? pending.confirmedAmount : this._getCeiling(sellerPeerId);
+    return this._withinBudget(sellerPeerId, pending ? pending.confirmedAmount : this._getCeiling(sellerPeerId));
+  }
+
+  /** `ceiling`, or what the total budget leaves this seller's channel to sign when that is less. */
+  private _withinBudget(sellerPeerId: string, ceiling: bigint): bigint {
+    if (!this._budget) return ceiling;
+    const room = this._budget.room('spend', this.getActiveSession(sellerPeerId)?.sessionId);
+    return room < ceiling ? room : ceiling;
   }
 
   /** Clean up all in-memory state for a seller when the session ends. */
@@ -1286,11 +1316,7 @@ export class BuyerPaymentManager {
       metadataHash,
     };
 
-    const spendingAuthSig = await signSpendingAuth(
-      this._signer,
-      this._channelsDomain,
-      metadataMsg,
-    );
+    const spendingAuthSig = await this._signSpendingAuth(metadataMsg);
     const encodedMetadata = encodeMetadata(currentMeta);
     // A capped close authorization is below the signed high-water mark; keep
     // the persisted latest authorization consistent with authMax.
@@ -1391,6 +1417,13 @@ export class BuyerPaymentManager {
     const existing = this._pendingReserveAuth.get(sellerPeerId);
     if (!session || !existing) {
       throw new Error(`[BuyerPayment] No pending reserve for seller ${sellerPeerId.slice(0, 12)}...`);
+    }
+
+    // Replayed without a new signature while its deadline holds, so checked here too.
+    if (this._budget) {
+      await this.claimReserveBudget(session.sessionId, existing.maxAmount);
+      // It may have landed or been replaced during the chain reads.
+      if (this._pendingReserveAuth.get(sellerPeerId) !== existing) throw writeDropped(sellerPeerId);
     }
 
     // Replaying an initial reserve requires a fresh AuthAck. A top-up does not:
@@ -1660,7 +1693,7 @@ export class BuyerPaymentManager {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const metadataHash = computeMetadataHash(sanitizedMetadata);
     const encodedMetadata = encodeMetadata(sanitizedMetadata);
-    const spendingAuthSig = await signSpendingAuth(this._signer, this._channelsDomain, {
+    const spendingAuthSig = await this._signSpendingAuth({
       channelId: channel.sessionId,
       cumulativeAmount,
       metadataHash,
@@ -1870,7 +1903,7 @@ export class BuyerPaymentManager {
     deadline: number,
   ): Promise<NonNullable<SpendingAuthPayload['reserveBatch']>> {
     const metadataHash = computeMetadataHash(metadata);
-    const spendingAuthSig = await signSpendingAuth(this._signer, this._channelsDomain, { channelId, cumulativeAmount, metadataHash });
+    const spendingAuthSig = await this._signSpendingAuth({ channelId, cumulativeAmount, metadataHash });
     return {
       cumulativeAmount: cumulativeAmount.toString(),
       metadataHash,
@@ -1886,8 +1919,43 @@ export class BuyerPaymentManager {
     return Math.floor(Date.now() / 1000) + this._config.defaultAuthDurationSecs;
   }
 
+  /** The only place a ReserveAuth is signed: refused when it does not fit the total budget. */
   private _signReserveAuth(channelId: string, maxAmount: bigint, deadline: number): Promise<string> {
-    return signReserveAuth(this._signer, this._channelsDomain, { channelId, maxAmount, deadline: BigInt(deadline) });
+    const sign = (): Promise<string> => signReserveAuth(this._signer, this._channelsDomain, { channelId, maxAmount, deadline: BigInt(deadline) });
+    return this._budget ? this._signClaimed(() => this.claimReserveBudget(channelId, maxAmount), sign) : sign();
+  }
+
+  /** The only place a SpendingAuth is signed: refused when it does not fit the total budget. */
+  private _signSpendingAuth(message: SpendingAuthMessage): Promise<string> {
+    const sign = (): Promise<string> => signSpendingAuth(this._signer, this._channelsDomain, message);
+    const budget = this._budget;
+    return budget ? this._signClaimed(async () => budget.claim('spend', message.channelId, message.cumulativeAmount), sign) : sign();
+  }
+
+  private async _signClaimed<T>(claim: () => Promise<() => void>, sign: () => Promise<T>): Promise<T> {
+    const undo = await claim();
+    try {
+      return await sign();
+    } catch (err) {
+      undo();
+      throw err;
+    }
+  }
+
+  /**
+   * With a total budget, claim room for a ReserveAuth of `amount` (see
+   * TotalBudget.claim), signed here or elsewhere for this wallet. Refuses when
+   * the buyer's deposits cannot be read.
+   */
+  async claimReserveBudget(channelId: string, amount: bigint): Promise<() => void> {
+    if (!this._budget) return () => {};
+    try {
+      await this.getBalance();
+    } catch (cause) {
+      throw depositsUnreadable(cause);
+    }
+    await this._budget.refresh();
+    return this._budget.claim('reserve', channelId, amount);
   }
 
   /** Report a unit-billed charge that carries no token usage. */
@@ -2004,7 +2072,8 @@ export class BuyerPaymentManager {
 
   /**
    * Compute the max signable cumulative amount based on the overdraft model:
-   * maxSignable = verifiedCost + maxPerRequestUsdc, capped at reserve ceiling.
+   * maxSignable = verifiedCost + maxPerRequestUsdc, capped at the reserve
+   * ceiling and at what a total budget leaves.
    */
   private _maxSignable(sellerPeerId: string): bigint {
     const verified = this._verifiedCost.get(sellerPeerId) ?? 0n;
@@ -2012,7 +2081,7 @@ export class BuyerPaymentManager {
   }
 
   private _maxSignableForVerified(sellerPeerId: string, verified: bigint): bigint {
-    const ceiling = this._getCeiling(sellerPeerId);
+    const ceiling = this._withinBudget(sellerPeerId, this._getCeiling(sellerPeerId));
     const maxSignable = verified + this._config.maxPerRequestUsdc;
     return maxSignable < ceiling ? maxSignable : ceiling;
   }
@@ -2034,6 +2103,11 @@ export class BuyerPaymentManager {
 
   setChannelDepositReader(reader: (channelId: string) => Promise<bigint>): void {
     this._readChannelDeposit = reader;
+  }
+
+  /** Lets a total budget see how retired channels ended. Without it they keep counting with their whole reserve. */
+  setChannelReader(reader: (channelId: string) => Promise<ChannelInfo>): void {
+    this._budget?.setChannelReader(reader);
   }
 
   /**
@@ -2418,13 +2492,12 @@ export class BuyerPaymentManager {
     const encodedMetadata = encodeMetadata(newMeta);
 
     // Sign EIP-712 SpendingAuth
-    const channelsDomain = this._channelsDomain;
     const metadataMsg: SpendingAuthMessage = {
       channelId: session.sessionId,
       cumulativeAmount: newAmount,
       metadataHash: metadataHashHex,
     };
-    const spendingAuthSig = await signSpendingAuth(this._signer, channelsDomain, metadataMsg);
+    const spendingAuthSig = await this._signSpendingAuth(metadataMsg);
 
     // Persist updated cumulative values to BuyerChannelStore
     const outcome = await this._commitLive({
@@ -3139,12 +3212,18 @@ export class BuyerPaymentManager {
       if (faultCodeOf(err) === 'buyer-deposits-insufficient') {
         throw err;
       }
+      if (this._budget) throw depositsUnreadable(err);
       debugWarn(
         `[BuyerPayment] topUpReserve: unable to verify buyer deposits before signing top-up: ` +
         `${err instanceof Error ? err.message : err}`,
       );
     }
 
+    // A load-sized step also shrinks to the total budget. The configured step is refused when it does not fit.
+    const budgetLeft = additionalReserve > step ? await this.reserveBudgetLeft(session.sessionId) : null;
+    if (budgetLeft !== null && budgetLeft < prevCeiling + additionalReserve) {
+      additionalReserve = budgetLeft > prevCeiling + step ? budgetLeft - prevCeiling : step;
+    }
     const newCeiling = prevCeiling + additionalReserve;
     debugLog(`[BuyerPayment] topUpReserve: channel=${session.sessionId.slice(0, 18)}... ceiling ${prevCeiling} → ${newCeiling}`);
 
@@ -3178,6 +3257,18 @@ export class BuyerPaymentManager {
   /** Max USDC per ReserveAuth signature from buyer config. */
   get maxReserveAmountUsdc(): bigint {
     return this._config.maxReserveAmountUsdc;
+  }
+
+  /** Whether a cap on what all channels may cost in total is set (`maxTotalBudgetUsdc`). */
+  get hasTotalBudget(): boolean {
+    return Boolean(this._budget);
+  }
+
+  /** The most the total budget lets `channelId`, or a new channel, reserve in total. Null without a budget. */
+  async reserveBudgetLeft(channelId?: string): Promise<bigint | null> {
+    if (!this._budget) return null;
+    await this._budget.refresh();
+    return this._budget.room('reserve', channelId);
   }
 
   /** Max price of one video generation from buyer config. */
@@ -3226,10 +3317,13 @@ export class BuyerPaymentManager {
     const terms = await this._newChannelTerms(sellerPeerId, metadataArg);
     const { channelId, deadline } = terms;
     const metadata = this._sanitizeMetadata({ ...ZERO_METADATA });
-    const openingReserveSig = await this._signReserveAuth(channelId, openingReserve, deadline);
-    const reserveBatch = requiredCumulative > 0n
-      ? await this._signReserveBatch(channelId, requiredCumulative, metadata, price, deadline)
-      : undefined;
+    // The price is this channel's whole reserve: claim it before signing any part of it.
+    const { openingReserveSig, reserveBatch } = await this._signClaimed(() => this.claimReserveBudget(channelId, price), async () => ({
+      openingReserveSig: await this._signReserveAuth(channelId, openingReserve, deadline),
+      reserveBatch: requiredCumulative > 0n
+        ? await this._signReserveBatch(channelId, requiredCumulative, metadata, price, deadline)
+        : undefined,
+    }));
 
     await this._commitAuthorization(this._newBuyerChannel(terms, openingReserve, openingReserveSig, metadata, {
       channelKind: CHANNEL_KIND.ONE_OFF,
@@ -3456,6 +3550,10 @@ export class BuyerPaymentManager {
       usage = observed ?? unitUsageFromReport(payload.billingUsage);
     } catch (err) {
       debugWarn(`[BuyerPayment] One-off NeedAuth billingUsage rejected: ${err instanceof Error ? err.message : err}`);
+      return;
+    }
+    if (this._budget && state.price > this._budget.room('spend', channelId)) {
+      debugWarn(`[BuyerPayment] One-off NeedAuth refused: the price ${state.price} would exceed the total budget`);
       return;
     }
 
@@ -3896,6 +3994,14 @@ function writeDropped(sellerPeerId: string): Error {
   return buyerFault(
     `[BuyerPayment] Authorization for seller ${sellerPeerId.slice(0, 12)}... was dropped: its session was retired, or signed higher, while it was being signed`,
     'buyer-session-state',
+  );
+}
+
+function depositsUnreadable(cause: unknown): Error {
+  return buyerFault(
+    `Refusing to sign a reserve under a total budget: the buyer's deposits could not be read (${cause instanceof Error ? cause.message : cause})`,
+    'chain-rpc-unavailable',
+    { cause },
   );
 }
 
