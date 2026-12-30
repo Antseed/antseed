@@ -857,13 +857,13 @@ describe('buyer requests to colony pools', () => {
     expect(dec(pool.wire[0]!.body)).toContain(PROMPT);
   });
 
-  it('asks the mux to tell the seller when a sealed request is cancelled, never for its assign call or an ordinary provider', async () => {
+  it('asks the mux to tell the seller when a sealed or an ordinary request is cancelled, never for its assign call', async () => {
     const pool = fakePool();
     await pool.handler.sendRequest(mixedPeer, chatRequest('o1', false, 'llama'));
     await pool.handler.sendRequest(mixedPeer, chatRequest('s1'));
     const options = pool.proxyMux.sendProxyRequest.mock.calls.map((call) => [(call[0] as SerializedHttpRequest).path, (call as unknown[])[3]]);
     expect(options).toEqual([
-      ['/v1/chat/completions', undefined],
+      ['/v1/chat/completions', { cancelRemotely: true }],
       [WORKER_ASSIGN_PATH, undefined],
       ['/v1/chat/completions', { cancelRemotely: true }],
     ]);
@@ -1070,6 +1070,17 @@ describe('buyer requests to colony pools', () => {
     const cached = fakePool({ payments: true, usage: { prompt_tokens: 10, completion_tokens: 5, prompt_cache_hit_tokens: 8 } });
     await cached.handler.sendRequest(peer, chatRequest('v6', true), { onResponseChunk: () => {} });
     expect(cached.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n }]);
+
+    // Cache hits under prompt_tokens_details beside fresh input_tokens: the older reading of the same authenticated
+    // plaintext (cache hits on top) is kept beside, so an older pool seller's charge can be judged by it.
+    const subset = { input_tokens: 10, output_tokens: 5, prompt_tokens_details: { cached_tokens: 8 } };
+    const older = { inputTokens: 18n, cachedInputTokens: 8n, outputTokens: 5n };
+    const buffered = fakePool({ payments: true, usage: subset });
+    await buffered.handler.sendRequest(peer, chatRequest('v7'));
+    expect(buffered.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n, beforeDetailsSubset: older }]);
+    const subsetStream = fakePool({ payments: true, usage: subset });
+    await subsetStream.handler.sendRequest(peer, chatRequest('v8', true), { onResponseChunk: () => {} });
+    expect(subsetStream.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n, beforeDetailsSubset: older }]);
 
     const tampered = fakePool({ payments: true, tamper: 'ciphertext' });
     await expect(tampered.handler.sendRequest(peer, chatRequest('v3'))).rejects.toThrow();

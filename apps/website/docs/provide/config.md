@@ -164,10 +164,10 @@ Capabilities tell buyers what a service can do. They are hints, not enforced lim
 
 | Field | Type | Meaning |
 |---|---|---|
-| `contextWindow` | number | Total context window in tokens. When unset, the `openai`, `anthropic` and `local-llm` plugins fill it at seller start from the upstream, when it states one. `openai` fills nothing for a service a fallback upstream may serve, when `OPENAI_BODY_INJECT_JSON` sets `model`, or when `pathRewrite` moves the model listing or a text endpoint the service offers off `/v1`: set it yourself there, and when you set `maxPromptTokens`. An explicit value always wins |
+| `contextWindow` | number | Total context window in tokens. When unset, [filled from the upstream](#filled-from-the-upstream), but not next to `maxPromptTokens` |
 | `maxPromptTokens` | number | Largest prompt (input tokens) the seller accepts for the service — a seller policy distinct from `contextWindow` (for example on a free or size-limited tier). Advisory hint; the seller or upstream remains the authority. Buyers on metadata before v21 see the service without it |
-| `maxOutputTokens` | number | Maximum output tokens per response. When unset, filled the same way as `contextWindow`, also next to `maxPromptTokens` |
-| `quantization` | string | Opaque lowercase weight precision or quantization label of the served model (for example `bf16`, `fp8`, `int4`, `q4_k_m`, `f16`); 1 to 32 lowercase letters, digits, `.`, `_` or `-`, starting with a letter or digit. Buyers on metadata before v21 see the service without it. When unset, `local-llm` (Ollama) and `openai` (generic and Venice upstreams) fill it the same way as `contextWindow` |
+| `maxOutputTokens` | number | Maximum output tokens per response. When unset, [filled from the upstream](#filled-from-the-upstream), but not when `OPENAI_BODY_INJECT_JSON` sets an output limit |
+| `quantization` | string | Opaque lowercase weight precision or quantization label of the served model (for example `bf16`, `fp8`, `int4`, `q4_k_m`, `f16`); 1 to 32 lowercase letters, digits, `.`, `_` or `-`, starting with a letter or digit. Buyers on metadata before v21 see the service without it. When unset, [filled from the upstream](#filled-from-the-upstream) |
 | `inputs` | string[] | Accepted input modalities: `text`, `image`, `audio`, `video`, `pdf` |
 | `outputs` | string[] | Produced output modalities, same values |
 | `reasoning` | boolean | Supports reasoning effort or extended thinking |
@@ -177,6 +177,16 @@ Capabilities tell buyers what a service can do. They are hints, not enforced lim
 | `supportedParameters` | string[] | Extra request-body parameters the service accepts, in lowercase snake_case (for example `seed`, `output_format`); at most 32 |
 | `video` | object | Options a video model accepts. See [Image, video and speech services](/docs/provide/media#video-services) |
 | `speech` | object | Voices (`voices`, `customVoices`) and `formats` of a speech model. See [Voices](/docs/provide/media#voices) |
+
+#### Filled from the upstream
+
+At seller start, plugins fill the `contextWindow`, `maxOutputTokens` and `quantization` you left unset, when the upstream states them. A value you set always wins.
+
+- **`openai`** fills all three from generic and Venice upstreams, and nothing from OpenRouter. It also fills nothing for a service a fallback upstream may serve, when `OPENAI_BODY_INJECT_JSON` sets `model`, or when `pathRewrite` moves the model listing or a text endpoint the service offers off `/v1`.
+- **`anthropic`** fills both token limits.
+- **`local-llm`** fills the window from llama.cpp, vLLM and SGLang, and from Ollama only when the model sets `num_ctx`. `quantization` comes from Ollama, `maxOutputTokens` from servers that list one at `/v1/models`.
+
+If your upstream is a gateway that lists a model's largest limits across several hosts, set both token limits yourself: the host that serves a request can enforce smaller ones.
 
 ## Edit the configuration from the CLI
 

@@ -228,11 +228,11 @@ function findAdvertisedServiceOffers(
 }
 
 /** The candidate whose offer asks the least, for the request `pricesOf` prices when there is one. */
-function cheapestCandidate<T extends { offer: NetworkServiceOffer; plan?: CompatiblePlan }>(candidates: T[], pricesOf: RoutePlanOptions['pricesOf']): T | null {
+function cheapestCandidate<T extends { offer: NetworkServiceOffer }>(candidates: T[], pricesOf: RoutePlanOptions['pricesOf']): T | null {
   const priced = candidates.map((candidate) => {
-    const { offer, plan } = candidate
+    const { offer } = candidate
     const comparable = pricesOf && candidates.length > 1 && hasTokenPrices(offer)
-      ? { ...offer, ...pricesOf(offer, plan?.selection.targetProtocol ?? null).compared }
+      ? { ...offer, ...pricesOf(offer).compared }
       : offer
     return { candidate, comparable }
   })
@@ -293,8 +293,9 @@ export function findExactAdvertisedServiceOffer(
  */
 export function withPlanProvider(request: SerializedHttpRequest, peer: PeerInfo, provider: string, service: string | null): SerializedHttpRequest {
   const model = service ? null : requestBodyService(request)
-  const has = (candidate: string): boolean => findExactAdvertisedServiceOffer(peer, candidate, model!, true)?.serviceId === model
-  return model && !has(provider) && peer.providers.some(has) ? request : withProviderHeader(request, provider)
+  if (!model) return withProviderHeader(request, provider)
+  const has = (candidate: string): boolean => findExactAdvertisedServiceOffer(peer, candidate, model, true)?.serviceId === model
+  return !has(provider) && peer.providers.some(has) ? request : withProviderHeader(request, provider)
 }
 
 /**

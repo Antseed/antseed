@@ -668,6 +668,7 @@ describe('token limits from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.['venice-sd35']).toEqual({ outputs: ['image'], inputs: ['text'] });
     expect(veniceModelTokenLimits(null)).toBeNull();
     expect(veniceModelTokenLimits({ model_spec: { availableContextTokens: null }, context_length: 2048 })).toEqual({ contextWindow: 2048, maxOutputTokens: undefined });
+    expect(veniceModelTokenLimits({ model_spec: { availableContextTokens: 1024 }, context_length: 2048 })).toEqual({ contextWindow: 1024, maxOutputTokens: undefined });
   });
 
   it('logs one line when the listing fails, and leaves capabilities unchanged', async () => {
@@ -792,7 +793,7 @@ describe('quantization from the upstream model listing', () => {
     // Another query may pick another deployment.
     expect(await quantization({ '/v1/messages?beta=true': '/v1/messages?variant=alternate' })).toEqual(['fp8', undefined, 'bf16']);
     // A rewrite that stays on its path, or one of a path no service offers, changes nothing.
-    expect(await quantization({ '/v1/chat/completions': '/v1/chat/completions', '/v1/messages?beta=true': '/v1/messages', '/v1/embeddings': '/b/embeddings' }))
+    expect(await quantization({ '/v1/chat/completions': '/v1/chat/completions', '/v1/messages?beta=true': '/v1/messages', '/v1/embeddings': '/b/embeddings', '/v1/complete': '/b/complete' }))
       .toEqual(['fp8', 'fp8', 'bf16']);
     expect(await quantization({ '/v1/messages?beta=true': '/v1/messages?beta=true' })).toEqual(['fp8', 'fp8', 'bf16']);
   });

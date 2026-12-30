@@ -35,6 +35,7 @@ export {
   clampVideoDownloadMaxBytes,
   headerValue,
   isPermanentVideoTooLargeResponse,
+  isChannelReserveInFlight,
   ANTSEED_STREAMING_RESPONSE_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
 } from './types/http.js';
@@ -128,13 +129,13 @@ export {
   type FaultAttribution,
   type AntseedErrorCode,
 } from './errors.js';
-export { VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
+export { CHANNEL_RESERVE_IN_FLIGHT_CODE, VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/messages';
 export type { UnitBillingComponentV1 } from '@antseed/protocol';
 export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED_ERROR_ID, isFreeTierExhaustedResponse, nextFreeTierStakeTier, readFreeTierLimit, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER, VIDEO_DELIVERY_UNRECORDED } from '@antseed/buyer-core';
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
-export { estimateRequestPromptTokens, isRequestFreeByPrice, isRouteFreeByPrice, namedProviderFor, requestSentPricing, usageForBilling } from '@antseed/buyer-core';
+export { estimateRequestPromptTokens, isRequestFreeByPrice, isRouteFreeByPrice, namedProviderFor, requestSentPricing, selectTokenPricing, usageForBilling } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {
@@ -374,6 +375,13 @@ export {
 export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
+export {
+  isBrowserContextHeader,
+  isIpLiteralHost,
+  isLocalOrigin,
+  isLoopbackHost,
+  nonLocalRequestReason,
+} from './utils/local-request-guard.js';
 export {
   signSpendingAuth,
   signReserveAuth,

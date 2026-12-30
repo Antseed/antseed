@@ -140,6 +140,6 @@ export function listingHost(url: string): string {
  * (services filled from another answer keep theirs). It names the host and a
  * fixed `endpoint` label, never the configured path, which can hold a credential.
  */
-export function warnUnreadListing(baseUrl: string, endpoint: string): void {
+export function warnUnreadListing(baseUrl: string, endpoint: string, /** @deprecated Ignored. */ _subject?: 'reasoning efforts' | 'quantization'): void {
   console.warn(`model capabilities: could not read ${endpoint} on ${listingHost(baseUrl)}; announcing only the configured values for the services it would have filled`);
 }

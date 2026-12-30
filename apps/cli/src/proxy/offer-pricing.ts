@@ -5,15 +5,11 @@ import {
   pricingLevels,
   selectPricingLevel,
   type PricingLevel,
-  type NetworkServiceOffer,
   type SerializedHttpRequest,
-  type ServiceApiProtocol,
   type ServiceTokenPricing,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
 import { formatUsd } from '../format-usd.js'
-import { requestWantsStreaming } from './request-utils.js'
-import { detectRequestServiceApiProtocol, takesToolResultImages, transformRequest, withoutAdapterReasoning } from './service-api-adapter.js'
 
 /**
  * The most an offer can charge for each kind of token, over its base prices and every context tier:
@@ -22,7 +18,7 @@ import { detectRequestServiceApiProtocol, takesToolResultImages, transformReques
  */
 export function highestTokenPrices(pricing: ServiceTokenPricing): PricingLevel {
   const levels = pricingLevels(pricing)
-  const writes = levels.flatMap((level) => level.cacheWriteUsdPerMillion ?? [])
+  const writes = levels.map((level) => level.cacheWriteUsdPerMillion).filter((price) => price !== undefined)
   return {
     inputUsdPerMillion: Math.max(...levels.map((level) => level.inputUsdPerMillion)),
     outputUsdPerMillion: Math.max(...levels.map((level) => level.outputUsdPerMillion)),
@@ -49,47 +45,16 @@ export function hasTokenPrices<T extends Partial<ServiceTokenPricing>>(offer: T)
   return offer.inputUsdPerMillion !== undefined && offer.outputUsdPerMillion !== undefined
 }
 
-/** What decides the body an offer is sent, besides its protocol. */
-type OfferCapabilities = Pick<NonNullable<NetworkServiceOffer['capabilities']>, 'inputs' | 'structuredOutput'>
-
-/** The body `request` goes out with to a seller of `target`: the same steps as `_dispatchToPeer` in `buyer-proxy.ts`. */
-function bodySentTo(request: SerializedHttpRequest, target: ServiceApiProtocol | null, capabilities: OfferCapabilities): Uint8Array {
-  const from = detectRequestServiceApiProtocol(request)
-  try {
-    if (!from || !target || target === from) return withoutAdapterReasoning(request, from).body
-    return transformRequest(request, {
-      from,
-      to: target,
-      streamRequested: requestWantsStreaming(request.headers, request.body),
-      chatCacheControl: from === 'anthropic-messages',
-      structuredOutput: capabilities.structuredOutput,
-      toolResultImages: takesToolResultImages(capabilities.inputs),
-    })?.request.body ?? request.body
-  } catch {
-    // Nested too deeply to write again.
-    return request.body
-  }
-}
-
 /**
  * Reads the prices of `request` at each offer: those it is billed at and those it is compared by. Tiers go
- * by the buyer's own estimate of the input tokens in the body the offer would be sent on `targetProtocol`
- * (null: the request's own), made once per such body, when an offer has tiers.
+ * by the buyer's own estimate of the request's input tokens, made once and only when an offer has tiers.
  */
 export function requestPricer(request: SerializedHttpRequest) {
-  const estimates = new Map<string, number>()
-  return (offer: ServiceTokenPricing & Pick<NetworkServiceOffer, 'capabilities'>, targetProtocol: ServiceApiProtocol | null) => {
-    let billed: PricingLevel = offer
-    if (offer.contextTiers) {
-      const capabilities = offer.capabilities ?? {}
-      const key = `${targetProtocol} ${capabilities.structuredOutput} ${takesToolResultImages(capabilities.inputs)}`
-      let inputTokens = estimates.get(key)
-      if (inputTokens === undefined) {
-        inputTokens = estimateRequestPromptTokens(bodySentTo(request, targetProtocol, capabilities))
-        estimates.set(key, inputTokens)
-      }
-      billed = selectPricingLevel(offer, inputTokens)
-    }
+  let inputTokens: number | undefined
+  return (offer: ServiceTokenPricing) => {
+    const billed: PricingLevel = offer.contextTiers
+      ? selectPricingLevel(offer, inputTokens ??= estimateRequestPromptTokens(request.body))
+      : offer
     return { billed, compared: comparedPricing(billed) }
   }
 }

@@ -5,6 +5,7 @@ import {
   ANTSEED_SPENDING_AUTH_HEADER,
   VIDEO_DOWNLOAD_STREAM_HEADER,
   VIDEO_DOWNLOAD_STREAM_VERSION,
+  isChannelReserveInFlight,
   isPermanentVideoTooLargeResponse,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
@@ -123,6 +124,11 @@ export interface RequestExecutionOptions {
    * throws stops it before anything is negotiated.
    */
   onPaymentWait?: () => void;
+  /**
+   * Called before the request returns when the buyer counts less than the answer reports, at cache-write or
+   * long-context prices: what it will sign for the answer is not known yet.
+   */
+  onUsageCut?: () => void;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -144,6 +150,13 @@ export interface BuyerRequestHandlerConfig {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
+/** Most attempts at a request the seller answers with CHANNEL_RESERVE_IN_FLIGHT_CODE. */
+const RESERVE_IN_FLIGHT_MAX_ATTEMPTS = 60;
+/** Attempts still made once the buyer has no other request running on that seller. */
+const RESERVE_IN_FLIGHT_IDLE_ATTEMPTS = 2;
+/** The pause before such a retry when the seller names none, and the longest one taken. */
+const RESERVE_IN_FLIGHT_DEFAULT_RETRY_MS = 1_000;
+const RESERVE_IN_FLIGHT_MAX_RETRY_MS = 5_000;
 const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
@@ -470,17 +483,18 @@ export class BuyerRequestHandler {
       if (billing && (!answer || (answer.statusCode < 400 && !isCoveredByFreeAllowance(answer)))) bpm?.keepRequestBilling(req.requestId, billing);
     };
 
+    const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    // How long an attempt waits for its answer to start: a streaming caller waits at least 90 s.
+    const initialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       keepBilling();
       const session = sealed;
-      const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
       const maxStreamBufferBytes =
         configuredMaxBuffer !== undefined && Number.isFinite(configuredMaxBuffer)
           ? Math.max(1, Math.floor(configuredMaxBuffer))
           : DEFAULT_MAX_STREAM_BUFFER_BYTES;
       const maxStreamDurationMs = Math.max(1, this._config.maxStreamDurationMs ?? DEFAULT_MAX_STREAM_DURATION_MS);
-      const streamInitialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
       const streamIdleTimeoutMs = Math.max(timeoutMs, 60_000);
       let settled = false;
       let stream: ActiveStream | null = null;
@@ -494,7 +508,7 @@ export class BuyerRequestHandler {
       const isDownload = videoRoute?.action === 'retrieve' && req.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let requestSent = false;
       let activeTimeout: ReturnType<typeof setTimeout> | null = null;
-      let activeTimeoutMs = streamInitialResponseTimeoutMs;
+      let activeTimeoutMs = initialResponseTimeoutMs;
       const abortSignal = options?.signal;
       let abortListenerAttached = false;
       let connectionStateListenerAttached = false;
@@ -582,7 +596,7 @@ export class BuyerRequestHandler {
         }, ms);
       };
 
-      resetTimeout(streamInitialResponseTimeoutMs);
+      resetTimeout(initialResponseTimeoutMs);
 
       // `clientStartBody`: the start-frame body of an error stream, for the client's copy only. Passed by
       // the stream's end alone, never read from `errorStartBody`: an answer can still end in a whole
@@ -742,12 +756,15 @@ export class BuyerRequestHandler {
               return;
             }
           }
-          callbacks?.onResponseStart?.(
-            adaptPeerResponse(
-              stripPeerControlledResponseHeaders(stripStreamingHeader(plainResponse)),
-            ),
-            { streaming: false },
-          );
+          // A reserve 429 may be retried: its start is given only if it becomes the answer.
+          if (!isChannelReserveInFlight(plainResponse)) {
+            callbacks?.onResponseStart?.(
+              adaptPeerResponse(
+                stripPeerControlledResponseHeaders(stripStreamingHeader(plainResponse)),
+              ),
+              { streaming: false },
+            );
+          }
           finish(plainResponse, response);
         },
         async (chunk) => {
@@ -838,8 +855,11 @@ export class BuyerRequestHandler {
             active.errorStartBody,
           );
         },
-        // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
-        session ? { cancelRemotely: true } : undefined,
+        // The seller is told when a request is cancelled: a colony pool's worker stops and frees its
+        // slot, and a request still waiting at the seller for room on the channel never starts. A seller
+        // that does not act on it ignores it (an ordinary provider call already running goes on).
+        // Control-plane calls (a pool's assign call) are not.
+        options?.controlPlane ? undefined : { cancelRemotely: true },
       );
       // Only once the send returned: one that throws (a closed connection) never left.
       attemptSent = true;
@@ -925,7 +945,8 @@ export class BuyerRequestHandler {
             // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
-            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
+            const isCut = this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
+            if (isCut) options?.onUsageCut?.();
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -936,7 +957,42 @@ export class BuyerRequestHandler {
         bpm?.endPaidRequest(peer.peerId, paidRequestId, answered, attemptSent);
       }
     };
-    const response = await executeCountedRequest();
+    // Before the buyer's first payment on a channel, a seller turns away a request that would take
+    // the unpaid work running on it past the reserve (a retryable 429): the buyer pays as each answer
+    // completes, so the same seller takes it once the first answer is paid. Retried on that seller,
+    // on every route, after its `retry-after`, with a fresh response deadline for each attempt, while
+    // the request's time budget lasts and the caller has not given it up; then the 429 is returned.
+    // The budget is the same limit an attempt has for its answer to start (at least 90 s for a stream),
+    // counted from the first reserve 429, so the time an earlier step took (a channel opened for a
+    // 402) leaves it whole.
+    let retryBudgetEndsAt: number | null = null;
+    // A reserve 429's start reaches the caller's callbacks only once it is the answer: one that is
+    // retried is never shown (see the whole-response path in executeRequest).
+    const giveUpReserveRetry = (answer: SerializedHttpResponse): SerializedHttpResponse => {
+      callbacks?.onResponseStart?.(adaptPeerResponse(answer), { streaming: false });
+      return answer;
+    };
+    const executeWithReserveRetry = async (): Promise<SerializedHttpResponse> => {
+      // Only this buyer's own requests running on the seller can fill that reserve: attempts made
+      // while none runs count against this allowance (in total, not in a row); then the 429 is returned.
+      let idleRetriesLeft = RESERVE_IN_FLIGHT_IDLE_ATTEMPTS;
+      for (let attempt = 1; ; attempt++) {
+        const answer = await executeCountedRequest();
+        if (!isChannelReserveInFlight(answer)) return answer;
+        if (attempt >= RESERVE_IN_FLIGHT_MAX_ATTEMPTS) return giveUpReserveRetry(answer);
+        if (mux.activeRequestCount() === 0) {
+          if (idleRetriesLeft === 0) return giveUpReserveRetry(answer);
+          idleRetriesLeft -= 1;
+        }
+        retryBudgetEndsAt ??= Date.now() + initialResponseTimeoutMs;
+        const delayMs = reserveInFlightRetryMs(answer);
+        if (Date.now() + delayMs >= retryBudgetEndsAt) return giveUpReserveRetry(answer);
+        debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... has unpaid requests in flight on its channel; retrying ${req.requestId.slice(0, 8)} in ${delayMs}ms (attempt ${attempt + 1})`);
+        if (!await abortableDelay(delayMs, options?.signal)) throw new Error(`Request ${req.requestId} aborted`);
+        startTime = Date.now();
+      }
+    };
+    const response = await executeWithReserveRetry();
 
     // A seller demanded payment while this buyer runs no payment machinery
     // (payments disabled or unconfigured). Forwarding the raw seller 402 would
@@ -987,7 +1043,7 @@ export class BuyerRequestHandler {
           return adaptPeerResponse(result.response);
         }
         startTime = Date.now();
-        const retriedResponse = await executeCountedRequest();
+        const retriedResponse = await executeWithReserveRetry();
         const previous = catchUpState(paymentResponse);
         const current = catchUpState(retriedResponse);
         if (current == null || previous == null) {
@@ -1058,14 +1114,14 @@ export class BuyerRequestHandler {
     service: string | undefined,
     elapsedMs: number,
     sentPricing: SelectedBillingRoute['tokenPricing'] | null,
-  ): void {
+  ): boolean | undefined {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
       debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... served ${service ?? 'request'} from its free allowance`);
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing);
+    return negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {
@@ -1278,7 +1334,8 @@ function selectProtocolForService(
   return billingProtocols[0] ?? "openai-chat-completions";
 }
 
-function selectTokenPricing(
+/** The token price `provider` bills `service` at. */
+export function selectTokenPricing(
   peer: BuyerPeerView,
   provider: string,
   service: string,
@@ -1346,6 +1403,30 @@ type VideoDelivery = 'delivered' | 'unrecorded' | null;
 function withVideoDelivered(response: SerializedHttpResponse, delivery: VideoDelivery): SerializedHttpResponse {
   if (delivery === null) return response;
   return { ...response, headers: { ...response.headers, [VIDEO_DELIVERED_HEADER]: delivery === 'delivered' ? '1' : VIDEO_DELIVERY_UNRECORDED } };
+}
+
+/** The pause a CHANNEL_RESERVE_IN_FLIGHT_CODE answer asks for, in whole seconds, capped. */
+function reserveInFlightRetryMs(response: SerializedHttpResponse): number {
+  const header = (response.headers['retry-after'] ?? response.headers['Retry-After'])?.trim();
+  const seconds = header && /^\d+$/.test(header) ? Number(header) : null;
+  if (seconds === null) return RESERVE_IN_FLIGHT_DEFAULT_RETRY_MS;
+  return Math.min(RESERVE_IN_FLIGHT_MAX_RETRY_MS, seconds * 1_000);
+}
+
+/** Resolves true after `ms`, or false as soon as `signal` aborts (at once when it already has). */
+function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /** True when a 402 body carries the seller's payment_required contract (flat or wrapped). */

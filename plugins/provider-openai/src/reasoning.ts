@@ -137,7 +137,7 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
-/** Each text format's request path. */
+/** The path each text format's requests start with. */
 const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
   'openai-chat-completions': '/v1/chat/completions',
   'openai-responses': '/v1/responses',

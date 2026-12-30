@@ -304,7 +304,7 @@ export function chatRouteRegistrar(options: ChatRouteOptions) {
           // The seller's free allowance covered this step: nothing was charged.
           const headers = part.response.headers ?? {}
           const covered = coveredByFreeAllowance(headers)
-          // An answer the seller sent whole carries its cost. A stream says when the list's prices can't give it.
+          // An answer the seller sent whole carries its cost, when it is known. The buyer says when the list's prices can't give it.
           const stepCost = covered ? 0 : headers[COST_HEADER] ? Number(headers[COST_HEADER]) : headers[EXTENDED_PRICING_HEADER] ? null : estimateCost(step, known?.peers.find((peer) => peer.peerId === peerId))
           costUsd = costUsd === null || stepCost === null ? null : costUsd + stepCost
           return metadata()

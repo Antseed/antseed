@@ -113,7 +113,7 @@ When `antseed seller start` starts the provider, it reads the upstream's model l
 
 The same read fills each text service's `capabilities.contextWindow`, `capabilities.maxOutputTokens` and `capabilities.quantization`, unless the service config sets them:
 
-- **generic:** the window is the smallest of `context_length`, `context_window` and `max_model_len`, the output cap the smaller of `max_completion_tokens` and `max_output_tokens`, and the label the top-level `quantization`. A bare `max_tokens` is never read, since some servers use it for the whole window.
+- **generic:** the window is the smallest of `context_length`, `context_window` and `max_model_len`, the output cap the smaller of `max_completion_tokens` and `max_output_tokens`, and the label the top-level `quantization`. A bare `max_tokens` is never read, since some servers use it for the whole window. If your upstream is a gateway that lists a model's largest limits across several hosts, set `contextWindow` and `maxOutputTokens` yourself, since the host that serves a request can enforce smaller ones.
 - **Venice:** the window is the smaller of `model_spec.availableContextTokens` and `context_length`, the output cap comes from `model_spec.maxCompletionTokens` and the label from `model_spec.capabilities.quantization`.
 - **OpenRouter:** nothing. Its catalogue gives each model's largest window across its hosts, and the host that serves a request can enforce a smaller one.
 
