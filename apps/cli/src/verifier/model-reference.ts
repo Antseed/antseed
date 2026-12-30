@@ -67,6 +67,7 @@ import {
   dropTeeSeller,
   findTeeSeller,
   type TeeReferenceSearch,
+  upstreamKey,
 } from './tee-reference.js'
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
@@ -278,7 +279,8 @@ interface ReferenceQueryOptions {
   /** Sends this one request with another thinking setting (candidate writing fallback only). */
   thinkingStrategy?: ThinkingDiscoveryStrategy
   /** Called with the answer's output tokens and finish reason, whether fresh or replayed from the checkpoint. */
-  onUsage?: (usage: { outputTokens: number; finishReason?: string | null }) => void
+  /** `maxTokens`: the output limit that was sent, when it is not the request body's. */
+  onUsage?: (usage: { outputTokens: number; finishReason?: string | null; maxTokens?: number }) => void
 }
 
 type ReferenceQuery = ((model: string, body: Record<string, unknown>, options?: ReferenceQueryOptions) => Promise<string>) & {
@@ -344,7 +346,7 @@ export interface ReferenceUpstreamProvenanceV1 {
   peerId?: string
   /** The answers are covered by a TEE attestation of this one trusted upstream, except `unattested`; the exchanges name the rounds. */
   attested?: AttestedUpstream
-  /** Answers used that `referenceEndpoint` gave because no attested seller could: no attestation covers them, and their exchanges name none. */
+  /** Answers that `referenceEndpoint` gave, its thinking check included, because no attested seller could: no attestation covers them, and their exchanges name none. */
   unattested?: { sourceId: string; baseUrl: string; answers: number }
 }
 
@@ -445,9 +447,17 @@ export async function buildModelReference(input: ModelReferenceBuildInput): Prom
   const start = await ReferenceBuildCheckpoint.startOf(buildCheckpointPath(input), input.epoch ?? null)
   /** Attested upstreams whose sellers did not answer. */
   const silent = new Set<string>()
+  // The test questions of all upstreams share one checkpoint, so that they count toward the build's total.
+  const trial = await ReferenceBuildCheckpoint.open(
+    join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.trial.json`),
+    canonicalHashBytes32({ version: 1, model: normalized(input.model), epoch: input.epoch ?? null }),
+  )
+  const withoutTrial = ({ finalize, ...built }: ModelReferenceBuild): ModelReferenceBuild => ({
+    ...built, finalize: async () => { await finalize(); await trial.remove() },
+  })
   while (start?.upstream !== null) {
     try {
-      return await buildOnConfiguredSource(input, { upstream: start?.upstream, runBudget, silent })
+      return withoutTrial(await buildOnConfiguredSource(input, { upstream: start?.upstream, runBudget, silent, trial }))
     } catch (error) {
       if (error instanceof SilentUpstreamError) continue
       if (!(error instanceof NoAttestedReferenceError)) throw error
@@ -455,7 +465,7 @@ export async function buildModelReference(input: ModelReferenceBuildInput): Prom
       break
     }
   }
-  return buildOnConfiguredSource({ ...input, config: withoutAttestedReference(config, input.model) }, { upstream: null, runBudget })
+  return withoutTrial(await buildOnConfiguredSource({ ...input, config: withoutAttestedReference(config, input.model) }, { upstream: null, runBudget, trial }))
 }
 
 function buildCheckpointPath(input: Pick<ModelReferenceBuildInput, 'referencesDir' | 'model'>): string {
@@ -478,7 +488,8 @@ class EndpointTakeover {
   route: ReferenceRequestRoute | null = null
   pricing: VerifierModelPricingConfig | null = null
   private started: Promise<void> | null = null
-  private writingMaxTokens = CANDIDATE_WRITING_MAX_TOKENS
+  /** The output limit for writing questions there: larger when the model's setting still thinks. */
+  writingMaxTokens = CANDIDATE_WRITING_MAX_TOKENS
 
   constructor(private readonly input: {
     config: VerifierCLIConfig
@@ -491,12 +502,6 @@ class EndpointTakeover {
     /** Told the route once it is known. */
     started?: (route: ReferenceRequestRoute) => void
   }) {}
-
-  /** The route for a request, with room to think for writing questions when the model's setting there still thinks. */
-  routeFor(purpose: ReferenceBuildCostPurposeV1['purpose']): ReferenceRequestRoute | null {
-    if (!this.route || purpose !== 'candidate-generation' || this.writingMaxTokens === CANDIDATE_WRITING_MAX_TOKENS) return this.route
-    return { ...this.route, minMaxTokens: Math.max(this.writingMaxTokens, this.route.minMaxTokens ?? 0) }
-  }
 
   /** Starts after a question that failed for good with `error`; false when a content filter refused its text, which stays unanswered. */
   async after(error: unknown): Promise<boolean> {
@@ -521,6 +526,7 @@ class EndpointTakeover {
       referenceProvider: resolved.referenceProvider ?? resolved.defaultReferenceProvider,
     }), fetchFn, log)
     const table = tableRoute(route) ? auditThinkingFor(resolved.service) : undefined
+    this.pricing = resolved.pricing ?? catalog?.get(normalized(resolved.upstreamModel))?.pricing ?? null
     // The rules' setting for this source, or its fallback when the source refuses it, as for a set that starts here.
     const checked = table && await checkThinkingSetting({
       model: route.model,
@@ -531,7 +537,6 @@ class EndpointTakeover {
       log,
     })
     if (checked) this.writingMaxTokens = candidateWritingMaxTokens(checked)
-    this.pricing = resolved.pricing ?? catalog?.get(normalized(resolved.upstreamModel))?.pricing ?? null
     // No setting was tried on this route, so a model without one in the audit rules' table gets room to think.
     this.route = routeWithThinkingStrategy(route, checked?.strategy ?? 'bare-expanded')
     this.input.started?.(this.route)
@@ -544,8 +549,10 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
   upstream?: AttestedUpstream | null
   /** Shared by the attempts of one call. */
   runBudget?: RunRequestBudget | null
-  /** Upstreams whose sellers did not answer in this call. */
+  /** Upstreams (`upstreamKey`) whose sellers did not answer in this call. */
   silent?: Set<string>
+  /** The test questions a new bank's attested sellers are asked first. */
+  trial?: ReferenceBuildCheckpoint
 } = {}): Promise<ModelReferenceBuild> {
   const endpoint = input.config?.referenceEndpoint
   if (!endpoint) throw new Error('verifier.referenceEndpoint is required')
@@ -605,6 +612,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     fetchFn: input.fetchFn ?? fetch,
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+    silent: attested.silent,
   }).catch((error: unknown) => {
     const known = settings ? recordedAttestedUpstream(settings) : attested.upstream
     if (!known) throw settings ? error : new NoAttestedReferenceError(asError(error).message, { cause: error })
@@ -612,7 +620,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     return pinnedToAttested(configuredTarget, known)
   })
   routesByModel.set(normalized(modelConfig.upstreamModel), attestedTarget)
-  const chosenUpstream = attestedTarget.tee && JSON.stringify(attestedTarget.tee.upstream)
+  const chosenUpstream = attestedTarget.tee && upstreamKey(attestedTarget.tee.upstream!)
   if (chosenUpstream && attested.silent?.has(chosenUpstream)) throw new NoAttestedReferenceError(`no attested seller answers for ${input.model}`)
   const takeover = attestedTarget.tee ? new EndpointTakeover({
     config: input.config!, model: input.model, catalog: input.catalog ?? null, fetchFn: input.fetchFn ?? fetch, log: input.log,
@@ -642,7 +650,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
   // Shared by the discovery and build queries: both count toward this call's new requests.
   const runBudget: RunRequestBudget | null = attested.runBudget ?? (input.maxNewRequests === undefined ? null : { limit: input.maxNewRequests, used: 0 })
   const pricingForModel = (model: string): VerifierModelPricingConfig => {
-    if (normalized(model) === targetKey && takeover?.route && takeover.pricing) return takeover.pricing
+    if (normalized(model) === targetKey && takeover?.pricing) return takeover.pricing
     const pricing = pricingByModel.get(normalized(model))
     if (!pricing) throw new Error(`no reference pricing is available for ${model}`)
     return pricing
@@ -664,6 +672,30 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     const moved = recordedContrasts?.has(key) && !route?.tee
     if (route) routesByModel.set(key, routeWithThinkingStrategy(route, moved ? 'bare-expanded' : entry.strategy))
   }
+  const maxBuildRequests = input.config?.referenceMaxRequestsPerBuild ?? DEFAULT_MAX_REQUESTS_PER_BUILD
+  // An attestation does not show that the seller answers. A new bank belongs to the upstream it starts on, so one test
+  // question is asked before anything else; an upstream that fails it is not chosen again in this call.
+  if (discover && chosenUpstream && !attested.upstream && attested.trial) {
+    const reply = await createReferenceQuery({
+      timeoutMs: THINKING_DISCOVERY_TIMEOUT_MS,
+      fetchFn: input.fetchFn ?? fetch,
+      checkpoint: attested.trial,
+      limiter,
+      runBudget,
+      maxRequests: maxBuildRequests,
+      retryCount: 0,
+      retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
+      pricingForModel,
+      routeForModel: () => attestedTarget,
+      log: input.log,
+    }).probeThinking!(modelConfig.upstreamModel, attestedTarget, THINKING_DISCOVERY_MAX_TOKENS)
+    if (!reply.ok) {
+      attested.silent?.add(chosenUpstream)
+      input.log?.(`the attested seller of ${input.model} on ${attestedTarget.tee!.upstream!.endpoint} does not answer (${reply.failure})`)
+      throw new SilentUpstreamError(reply.failure)
+    }
+  }
+  const trialRequests = attested.trial?.requestsUsed ?? 0
   const discoveryCheckpointPath = join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.thinking.json`)
   const discoveryCheckpoint = discover ? await ReferenceBuildCheckpoint.open(discoveryCheckpointPath, canonicalHashBytes32({
     version: 1,
@@ -681,23 +713,13 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     checkpoint: discoveryCheckpoint,
     limiter,
     runBudget,
-    maxRequests: input.config?.referenceMaxRequestsPerBuild ?? DEFAULT_MAX_REQUESTS_PER_BUILD,
+    maxRequests: Math.max(1, maxBuildRequests - trialRequests),
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
     pricingForModel,
     routeForModel: (model) => routesByModel.get(normalized(model))!,
     log: input.log,
   }) : null
-  // An attestation does not show that the seller answers. A new bank belongs to the upstream it starts on, so one test
-  // question is asked before anything else; the sellers that fail it are the last to be chosen next.
-  if (discoveryQuery && chosenUpstream && !attested.upstream) {
-    const reply = await discoveryQuery.probeThinking!(modelConfig.upstreamModel, attestedTarget, THINKING_DISCOVERY_MAX_TOKENS)
-    if (!reply.ok) {
-      attested.silent?.add(chosenUpstream)
-      input.log?.(`the attested seller of ${input.model} on ${attestedTarget.tee!.upstream!.endpoint} does not answer (${reply.failure})`)
-      throw new SilentUpstreamError(reply.failure)
-    }
-  }
   let thinkingDiscovery: ReferenceThinkingDiscoveryRecordV1 | undefined
   if (discoveryQuery) {
     const modelNames = new Map([modelConfig.upstreamModel, ...modelConfig.contrastModels].map((model) => [normalized(model), model]))
@@ -874,18 +896,18 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
   const query = createReferenceQuery({
     leaveAttestedRoute,
     attestedRouteForModel: (model) => normalized(model) === targetKey && attestedTarget.tee ? targetRoute : null,
+    unattestedWritingMaxTokens: () => takeover?.writingMaxTokens ?? CANDIDATE_WRITING_MAX_TOKENS,
     timeoutMs,
     fetchFn: input.fetchFn ?? fetch,
     checkpoint,
     limiter,
     runBudget,
     // Discovery requests count toward the same per-build budget.
-    maxRequests: Math.max(1, (input.config?.referenceMaxRequestsPerBuild ?? DEFAULT_MAX_REQUESTS_PER_BUILD)
-      - (discoveryCheckpoint?.requestsUsed ?? 0)),
+    maxRequests: Math.max(1, maxBuildRequests - trialRequests - (discoveryCheckpoint?.requestsUsed ?? 0)),
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
     pricingForModel,
-    routeForModel: (model, purpose) => (normalized(model) === targetKey ? takeover?.routeFor(purpose) : null) ?? routesByModel.get(normalized(model))
+    routeForModel: (model) => (normalized(model) === targetKey ? takeover?.route : null) ?? routesByModel.get(normalized(model))
       ?? resolveReferenceRequestRoute({ endpoint, model, apiKey, catalog: input.catalog ?? null }),
     log: input.log,
   })
@@ -1038,8 +1060,8 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
   const exchanges = await writeReferenceExchanges({
     path: exchangesPath,
     model: input.model,
-    upstream: withUnattestedAnswers(upstreamProvenance, endpoint, query),
-    checkpoints: discoveryCheckpoint ? [discoveryCheckpoint, checkpoint] : [checkpoint],
+    upstream: withUnattestedAnswers(upstreamProvenance, endpoint, checkpoint),
+    checkpoints: [...(attested.trial ? [attested.trial] : []), ...(discoveryCheckpoint ? [discoveryCheckpoint] : []), checkpoint],
   })
   const reference: KbfReferenceV1 = {
     version: KBF_REFERENCE_VERSION,
@@ -1099,7 +1121,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     provenance: {
       sourceId: referenceSourceId(endpoint, targetRoute),
       trust: endpoint.trust,
-      upstream: withUnattestedAnswers(upstreamProvenance, endpoint, query),
+      upstream: withUnattestedAnswers(upstreamProvenance, endpoint, checkpoint),
     },
     queryProfile,
     selfTest,
@@ -1129,6 +1151,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
   const path = referencePath(input.referencesDir, input.model)
   await writeJsonAtomic(path, validated)
   const cost = summarizeReferenceCosts([
+    ...(attested.trial?.answers ?? []),
     ...(discoveryQuery?.consumedResponses?.() ?? []),
     ...(query.consumedResponses?.() ?? []),
   ])
@@ -1254,6 +1277,7 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   fetchFn: typeof fetch
   retryCount: number
   retryBaseDelayMs: number
+  silent?: ReadonlySet<string>
 }): Promise<ReferenceRequestRoute> {
   const pinned = pinnedToAttested(route, settings && recordedAttestedUpstream(settings))
   const tee = teeRouteOf(pinned)
@@ -1261,7 +1285,7 @@ async function withAttestedUpstream(route: ReferenceRequestRoute, settings: KbfR
   for (let attempt = 1; ; attempt += 1) {
     try {
       // A build or an audit starts here: on the sellers and prices of now, not on an earlier choice of this process.
-      const seller = tee.peerId ? await teeSellerOf(tee, options.fetchFn) : await findTeeSeller(tee.search, options.fetchFn, undefined, true)
+      const seller = tee.peerId ? await teeSellerOf(tee, options.fetchFn) : await findTeeSeller(tee.search, options.fetchFn, undefined, true, options.silent)
       const upstream = await currentAttestedUpstream(seller, options.fetchFn).catch((error: unknown) => { throw afterSellerFailure(tee, seller, error) })
       return pinnedToAttested(pinned, upstream)
     } catch (error) {
@@ -1691,7 +1715,7 @@ export async function calibrateReferenceSets(input: {
     maxRequests: input.maxRequests,
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
-    pricingForModel: () => (takeover.route && takeover.pricing) || pricing,
+    pricingForModel: () => takeover.pricing ?? pricing,
     routeForModel: () => takeover.route ?? route,
     attestedRouteForModel: () => route.tee ? route : null,
     leaveAttestedRoute: (_model, error) => takeover.after(error),
@@ -1734,7 +1758,7 @@ export async function calibrateReferenceSets(input: {
   const exchanges = await writeReferenceExchanges({
     path: input.exchangesPath,
     model: input.model,
-    upstream: withUnattestedAnswers(referenceUpstreamProvenance(endpoint, route), endpoint, query),
+    upstream: withUnattestedAnswers(referenceUpstreamProvenance(endpoint, route), endpoint, checkpoint),
     checkpoints: [checkpoint],
   })
   return {
@@ -2276,10 +2300,14 @@ async function writeCandidateBatch(
       if (content !== null) return content
     }
     let outputTokens = 0
+    let maxTokens = body.max_tokens
     let content: string | null
     let emptyError: EmptyReferenceResponseError | null = null
     try {
-      content = await query(model, body, { onUsage: (usage) => { outputTokens = usage.outputTokens } })
+      content = await query(model, body, { onUsage: (usage) => {
+        outputTokens = usage.outputTokens
+        maxTokens = Math.max(maxTokens, usage.maxTokens ?? 0)
+      } })
     } catch (error) {
       // Thinking that filled every token can also come back as no text at all.
       if (!(error instanceof EmptyReferenceResponseError) || normalized(error.finishReason ?? '') !== 'length') throw error
@@ -2289,7 +2317,7 @@ async function writeCandidateBatch(
     }
     const factCount = content === null ? 0 : parseCanonicalFacts(content, definition.range).length
     const retry = writing.observeRecordedAnswer(isRamblingCandidateAnswer({
-      factCount, requestedCount, outputTokens, maxTokens: body.max_tokens,
+      factCount, requestedCount, outputTokens, maxTokens,
     }), batch.trial)
     if (retry) {
       log?.(`candidate batch for ${definition.key} ran out of tokens with ${factCount}/${requestedCount} facts; asking again with '${retry}'`)
@@ -2387,11 +2415,13 @@ function createReferenceQuery(input: {
   retryCount: number
   retryBaseDelayMs: number
   pricingForModel: (model: string) => VerifierModelPricingConfig
-  routeForModel: (model: string, purpose: ReferenceBuildCostPurposeV1['purpose']) => ReferenceRequestRoute
+  routeForModel: (model: string) => ReferenceRequestRoute
   /** Told of a request that failed for good on an attested route; true once `routeForModel` gives another source to ask. */
   leaveAttestedRoute?: (model: string, error: unknown) => Promise<boolean>
   /** The attested route of a model whose answers count alike from either source: a paid one is found again on both. */
   attestedRouteForModel?: (model: string) => ReferenceRequestRoute | null
+  /** The output limit for writing questions when `referenceEndpoint` answers instead of an attested seller. */
+  unattestedWritingMaxTokens?: () => number
   log?: (message: string) => void
 }): ReferenceQuery {
   assertPositiveInteger(input.maxRequests, 'referenceMaxRequestsPerBuild')
@@ -2428,12 +2458,15 @@ function createReferenceQuery(input: {
   const query = (async (model: string, body: Record<string, unknown>, options?: ReferenceQueryOptions) => {
     const { __antseedReferenceCacheDomain, ...requestBody } = body
     const purpose = referenceRequestPurpose(__antseedReferenceCacheDomain)
-    const baseRoute = input.routeForModel(model, purpose)
+    const baseRoute = input.routeForModel(model)
     const withStrategy = (on: ReferenceRequestRoute): ReferenceRequestRoute =>
       options?.thinkingStrategy ? routeWithThinkingStrategy(on, options.thinkingStrategy) : on
-    const route = withStrategy(baseRoute)
     const attestedRoute = input.attestedRouteForModel?.(model)
-    const unattested = attestedRoute && !route.tee ? { unattested: true as const } : {}
+    const unattested = attestedRoute && !baseRoute.tee ? { unattested: true as const } : {}
+    const asked = withStrategy(baseRoute)
+    const writingLimit = attestedRoute && !baseRoute.tee && purpose === 'candidate-generation' && input.unattestedWritingMaxTokens
+      ? Math.max(input.unattestedWritingMaxTokens(), asked.minMaxTokens ?? 0) : undefined
+    const route = writingLimit === undefined ? asked : { ...asked, minMaxTokens: writingLimit }
     const cacheKey = canonicalHashBytes32({
       model,
       cacheDomain: __antseedReferenceCacheDomain ?? null,
@@ -2453,7 +2486,7 @@ function createReferenceQuery(input: {
           cached.outputTokens,
         )
       }
-      options?.onUsage?.({ outputTokens: cached.outputTokens, finishReason: cached.finishReason })
+      options?.onUsage?.({ outputTokens: cached.outputTokens, finishReason: cached.finishReason, maxTokens: writingLimit })
       return cached.content
     }
     let attempt = 0
@@ -2505,7 +2538,7 @@ function createReferenceQuery(input: {
         consumed.set(cacheKey, cachedResponse)
         recordProvider(model, response.provider)
         input.limiter.recordSuccess(model)
-        options?.onUsage?.({ outputTokens: response.outputTokens, finishReason: response.finishReason })
+        options?.onUsage?.({ outputTokens: response.outputTokens, finishReason: response.finishReason, maxTokens: writingLimit })
         return response.content
       } catch (error) {
         if (isTerminalEmptyReferenceError(error)) {
@@ -2559,7 +2592,7 @@ function createReferenceQuery(input: {
       model,
       cacheDomain: __antseedReferenceCacheDomain ?? null,
       body: requestBody,
-      route: input.attestedRouteForModel?.(model) ?? input.routeForModel(model, referenceRequestPurpose(__antseedReferenceCacheDomain)),
+      route: input.attestedRouteForModel?.(model) ?? input.routeForModel(model),
     })
     consumed.delete(cacheKey)
     await input.checkpoint.delete(cacheKey)
@@ -2572,6 +2605,7 @@ function createReferenceQuery(input: {
       temperature: 0,
     }
     const cacheKey = canonicalHashBytes32({ model, cacheDomain: 'thinking-discovery', body, route })
+    const unattested = !route.tee && input.attestedRouteForModel?.(model) ? { unattested: true as const } : {}
     const cached = input.checkpoint.get(cacheKey)
     if (cached !== undefined) {
       const replayed = replayedThinkingDiscovery(cached)
@@ -2594,6 +2628,7 @@ function createReferenceQuery(input: {
         const success: ReferenceCachedSuccessV1 = {
           outcome: 'success',
           ...cachedCost(model, 'thinking-discovery', response.inputTokens, response.outputTokens, charged),
+          ...unattested,
           content: response.content,
           // Kept only when the reply reported a count: a replay of one that did not has an unknown count, not 0.
           ...(response.reasoningTokens !== null && response.reasoningTokens !== undefined ? { reasoningTokens: response.reasoningTokens } : {}),
@@ -2616,6 +2651,7 @@ function createReferenceQuery(input: {
           const empty: ReferenceCachedTerminalEmptyV1 = {
             outcome: 'terminal-empty',
             ...cachedCost(model, 'thinking-discovery', error.inputTokens, error.outputTokens),
+            ...unattested,
             finishReason: error.finishReason,
             nativeFinishReason: error.nativeFinishReason,
             detail: error.detail,
@@ -2750,6 +2786,15 @@ export class ReferenceBuildCheckpoint {
 
   get requestsUsed(): number {
     return this.value.requestsUsed
+  }
+
+  /** Answers of the audited model that `referenceEndpoint` gave instead of an attested seller. */
+  get unattestedAnswers(): number {
+    return this.answers.filter((response) => response.unattested).length
+  }
+
+  get answers(): ReferenceCachedResponseV1[] {
+    return Object.values(this.value.responses)
   }
 
   async appendExchange(exchange: ReferenceExchangeV1): Promise<void> {
@@ -3946,9 +3991,9 @@ function referenceSourceId(endpoint: VerifierReferenceEndpointConfig, route: Ref
   return endpoint.sourceId
 }
 
-/** `upstream` with the number of answers `query` used that `referenceEndpoint` gave instead of an attested seller, if any. */
-function withUnattestedAnswers(upstream: ReferenceUpstreamProvenanceV1, endpoint: VerifierReferenceEndpointConfig, query: ReferenceQuery): ReferenceUpstreamProvenanceV1 {
-  const answers = query.consumedResponses?.().filter((response) => response.unattested).length ?? 0
+/** `upstream` with the number of answers in `checkpoint` that `referenceEndpoint` gave instead of an attested seller, if any. */
+function withUnattestedAnswers(upstream: ReferenceUpstreamProvenanceV1, endpoint: VerifierReferenceEndpointConfig, checkpoint: ReferenceBuildCheckpoint): ReferenceUpstreamProvenanceV1 {
+  const answers = checkpoint.unattestedAnswers
   return answers > 0 ? { ...upstream, unattested: { sourceId: endpoint.sourceId, baseUrl: endpoint.baseUrl, answers } } : upstream
 }
 

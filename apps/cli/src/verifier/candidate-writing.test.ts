@@ -168,7 +168,11 @@ test('a source that takes over brings its fallback, but not after the build gave
   const policy = new CandidateWritingPolicy(null)
   assert.equal(policy.observeRecordedAnswer(true, false), null)
   policy.useFallback('reasoning-effort-minimal')
-  assert.equal(policy.observeRecordedAnswer(true, false), 'reasoning-effort-minimal')
+  // It only repeats a batch that rambled: a resumed build asks each batch as the first run did, and finds its answer.
+  for (let batch = 0; batch < 5; batch += 1) {
+    assert.deepEqual(await policy.beginBatch(), { trial: false, strategy: null })
+    assert.equal(policy.observeRecordedAnswer(true, false), 'reasoning-effort-minimal')
+  }
   policy.refuseFallback('HTTP 400')
   policy.useFallback('reasoning-effort-minimal')
   assert.equal(policy.observeRecordedAnswer(true, false), null)

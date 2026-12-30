@@ -558,7 +558,7 @@ test('referenceEndpoint is asked with the audit rules\' thinking setting for it,
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 503 }))
   const asked: Array<{ reasoning?: { effort?: string }; provider?: unknown }> = []
   const { 'model-a': model } = config.models!
-  await calibrateReferenceSets({
+  const { exchanges } = await calibrateReferenceSets({
     model: MODEL, references: [{ ...bank, referenceModel: 'glm-5.3' }], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
     config: { ...anySeller, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['z-ai/fp8'] } } }, referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' } },
     checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
@@ -575,6 +575,9 @@ test('referenceEndpoint is asked with the audit rules\' thinking setting for it,
   assert.deepEqual([...new Set(asked.map(({ reasoning }) => reasoning?.effort))], ['low', 'minimal'])
   assert.equal(asked.filter(({ reasoning }) => reasoning?.effort === 'low').length, 1)
   assert.ok(asked.length > 2 && asked.every(({ provider }) => provider !== undefined))
+  const unproven = (await exchangesOf(exchanges)).filter(({ attestation }) => attestation === undefined).length
+  assert.equal(unproven, asked.length - 1, 'all but the refused request')
+  assert.equal(exchanges.upstream.unattested?.answers, unproven, 'the check of the setting is counted too')
 })
 
 test('a named seller is held to the maximum price too', async (context) => {

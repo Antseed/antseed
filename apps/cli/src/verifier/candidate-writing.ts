@@ -124,11 +124,16 @@ export class CandidateWritingPolicy {
     return { trial: false, strategy: this.fallback }
   }
 
-  /** Another source answers from now on: its fallback applies, when the build has none yet. */
+  /**
+   * Another source answers from now on: its fallback applies, when the build has none yet. It only repeats a batch that
+   * rambled and never replaces the recorded setting, so that a resumed build finds the answers it paid for.
+   */
   useFallback(fallback: ThinkingDiscoveryStrategy | null): void {
     if (this.fallback || !fallback || this.record.fallbackRefused || this.record.fallbackAbandoned) return
     this.fallback = fallback
     this.record.fallbackStrategy = fallback
+    this.trialStarted = CANDIDATE_WRITING_TRIAL_ANSWERS
+    this.resolveTrial()
   }
 
   /** Ends a trial batch, whatever its outcome, so waiting batches can start. */

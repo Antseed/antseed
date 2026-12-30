@@ -437,13 +437,13 @@ function choiceOf({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice
 /**
  * A seller that qualifies as this reference: which one does not matter, only the upstream it is attested to ask. One
  * seller answers until it fails (`dropTeeSeller`), or until `again` asks for a new search: sellers and prices change.
- * `signal` ends only this caller's wait.
+ * `signal` ends only this caller's wait. `silent`: attested upstreams (`upstreamKey`) a new search leaves out.
  */
-export async function findTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch, signal?: AbortSignal, again = false): Promise<TeeReferenceRoute> {
+export async function findTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch, signal?: AbortSignal, again = false, silent?: ReadonlySet<string>): Promise<TeeReferenceRoute> {
   const choice = choiceOf(search)
   if (!choice.search || again) {
     choice.seller = null
-    const started = searchTeeSeller(search, choice, fetchFn)
+    const started = searchTeeSeller(search, choice, fetchFn, silent)
     choice.search = started
     started.then(
       (seller) => { if (choice.search === started) choice.seller = seller },
@@ -465,7 +465,9 @@ export function dropTeeSeller(search: TeeReferenceSearch, seller: TeeReferenceRo
   choice.seller = null
 }
 
-async function searchTeeSeller(search: TeeReferenceSearch, choice: Choice, fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
+export const upstreamKey = (upstream: AttestedUpstream): string => JSON.stringify([upstream.protocol, upstream.endpoint, upstream.model])
+
+async function searchTeeSeller(search: TeeReferenceSearch, choice: Choice, fetchFn: typeof fetch, silent?: ReadonlySet<string>): Promise<TeeReferenceRoute> {
   const { maxPrice, ...wanted } = search
   const started = performance.now()
   const failedAt = (peerId: string): number => {
@@ -483,7 +485,11 @@ async function searchTeeSeller(search: TeeReferenceSearch, choice: Choice, fetch
     const { peerId } = sellers.shift()!
     const route = { ...wanted, peerId }
     try {
-      await currentAttestedUpstream(route, fetchFn)
+      const upstream = await currentAttestedUpstream(route, fetchFn)
+      if (silent?.has(upstreamKey(upstream))) {
+        refused.push(`Antseed peer ${peerId} uses ${upstream.endpoint}, whose sellers do not answer`)
+        continue
+      }
       if (failedAt(peerId) < started) return route
       failedMeanwhile ??= route
     } catch (error) {

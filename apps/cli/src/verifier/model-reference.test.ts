@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -982,6 +982,7 @@ async function contrastBuild(context: TestContext, options: {
   answer?: (prompt: string, model: string, body: Record<string, unknown>) => { statusCode: number } | undefined
   verdict?: VerifyResult
   others?: NonNullable<Parameters<typeof startTeeBuyer>[3]>['others']
+  config?: Partial<VerifierCLIConfig>
 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-contrast-'))
   context.after(() => rm(directory, { recursive: true, force: true }))
@@ -989,7 +990,7 @@ async function contrastBuild(context: TestContext, options: {
   const buyer = await startTeeBuyer(context, options.verdict ?? attestedVerdict('upstream-test', '7'.repeat(64), { provider: { services } }), (prompt, _maxTokens, model, body) =>
     options.answer?.(prompt, model, body) ?? (prompt.includes(DISCOVERY_MARKER) ? DISCOVERY_ANSWERS : successfulContent(model === CONTRAST ? CONTRAST : 'upstream-test', prompt)),
   { services: [CONTRAST], ...(options.others ? { others: options.others } : {}) })
-  const value = config({ upstreams: { attested: { type: 'antseed', requireTee: true } } })
+  const value = config({ upstreams: { attested: { type: 'antseed', requireTee: true } }, ...options.config })
   value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   const endpointAsked: Array<{ model: string; max_tokens?: number }> = []
   const logs: string[] = []
@@ -1174,24 +1175,36 @@ test('a question set goes on at referenceEndpoint when its attested seller fails
   assert.ok(upstream.unattested.answers > 0)
 })
 
+const silentSellers = (count: number) => Array.from({ length: count }, (_, index) => ({
+  peerId: String(index + 1).repeat(40), pricing: { inputUsdPerMillion: 0.01, outputUsdPerMillion: 0.01 }, statusCode: 402,
+  verdict: attestedVerdict('upstream-test', '5'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api' } }),
+}))
+
 test('a new question set starts on no upstream whose sellers do not answer: on another trusted one, or at referenceEndpoint', async (context) => {
-  const SILENT = 'e'.repeat(40)
   let failing = false
-  const h = await contrastBuild(context, {
-    answer: () => failing ? { statusCode: 402 } : undefined,
-    others: [{
-      peerId: SILENT, pricing: { inputUsdPerMillion: 0.01, outputUsdPerMillion: 0.01 }, statusCode: 402,
-      verdict: attestedVerdict('upstream-test', '5'.repeat(64), { provider: { baseUrl: 'https://api.venice.ai/api' } }),
-    }],
-  })
+  // More sellers than one test question tries.
+  const h = await contrastBuild(context, { answer: () => failing ? { statusCode: 402 } : undefined, others: silentSellers(5) })
+  const fromSilent = () => h.buyer.asked.filter(({ peerId }) => peerId !== TEE_PEER).length
   const built = await h.build()
   assert.deepEqual(sourceOf(built), [ON_VENICE, false])
-  assert.equal(h.buyer.asked.filter(({ peerId }) => peerId === SILENT).length, 3, 'one question and its retries')
+  assert.equal(fromSilent(), 3, 'one question and its retries')
+  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: unknown[] }
+  assert.equal(exchanges.length, h.buyer.asked.length - 3 + h.endpointAsked.length, 'the answered test question is kept too')
   await built.finalize()
   failing = true
   const asked = h.buyer.asked.length
-  assert.deepEqual(sourceOf(await h.build({ epoch: '8' })), ['test-source', false])
+  const elsewhere = await h.build({ epoch: '8' })
+  assert.deepEqual(sourceOf(elsewhere), ['test-source', false])
   assert.ok(h.buyer.asked.length - asked < 20)
+  await elsewhere.finalize()
+  assert.deepEqual((await readdir(join(h.directory, '.checkpoints'))).filter((name) => name.endsWith('.json')), [])
+})
+
+test('test questions to sellers that do not answer count toward the total of the build, over all runs', async (context) => {
+  const h = await contrastBuild(context, { answer: () => ({ statusCode: 402 }), others: silentSellers(1), config: { referenceMaxRequestsPerBuild: 20 } })
+  for (let run = 0; run < 4; run += 1) await assert.rejects(h.build({ maxNewRequests: 10 }), /budget exhausted/)
+  // Each query may always send one request.
+  assert.ok(h.buyer.asked.length + h.endpointAsked.length <= 22, `${h.buyer.asked.length} + ${h.endpointAsked.length}`)
 })
 
 test('a build that stopped before its first answer starts on the seller there is now', async (context) => {
