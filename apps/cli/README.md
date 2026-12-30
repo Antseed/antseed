@@ -706,7 +706,8 @@ use only that seller; `pricing` is its limit too.
 When no seller qualifies, or the one in use fails and no other can take over, question sets are
 built and calibrated at `referenceEndpoint` instead, so that is still needed. One question set can hold answers of both.
 The log names each switch, and the question set and its raw exchanges record how many answers `referenceEndpoint` gave
-(`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint` stays there; the
+(`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint` stays there, and so does an
+interrupted build that went on there; the
 next epoch's set starts on a seller again. A new set asks its seller one test question first: when that
 fails, a seller on another trusted upstream is taken, then `referenceEndpoint`. Only the questions switch: for a set started on a seller, token counts and the cap,
 echo and randomness checks are never asked at `referenceEndpoint`, and decide nothing while no seller answers.

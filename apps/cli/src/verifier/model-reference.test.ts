@@ -1200,6 +1200,24 @@ test('a new question set starts on no upstream whose sellers do not answer: on a
   assert.deepEqual((await readdir(join(h.directory, '.checkpoints'))).filter((name) => name.endsWith('.json')), [])
 })
 
+test('a build that went on at referenceEndpoint stays there when it is resumed, also when its seller is back', async (context) => {
+  let failing = false
+  let answered = 0
+  const h = await contrastBuild(context, { answer: (_prompt, model) => {
+    if (model !== TEE_SERVICE) return undefined
+    answered += 1
+    if (answered === 5) failing = true
+    return failing ? { statusCode: 503 } : undefined
+  } })
+  await assert.rejects(h.build({ maxNewRequests: 200 }), /request budget exhausted for this run/)
+  assert.ok(h.endpointAsked.some(({ model }) => model === 'upstream-test'))
+  failing = false
+  answered = 100
+  const asked = h.askedOnSeller(TEE_SERVICE)
+  assert.deepEqual(sourceOf(await h.build()), [ON_VENICE, true])
+  assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
+})
+
 test('test questions to sellers that do not answer count toward the total of the build, over all runs', async (context) => {
   const h = await contrastBuild(context, { answer: () => ({ statusCode: 402 }), others: silentSellers(1), config: { referenceMaxRequestsPerBuild: 20 } })
   for (let run = 0; run < 4; run += 1) await assert.rejects(h.build({ maxNewRequests: 10 }), /budget exhausted/)

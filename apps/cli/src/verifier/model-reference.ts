@@ -540,7 +540,7 @@ class EndpointTakeover {
     // No setting was tried on this route, so a model without one in the audit rules' table gets room to think.
     this.route = routeWithThinkingStrategy(route, checked?.strategy ?? 'bare-expanded')
     this.input.started?.(this.route)
-    log?.(`${model} is asked at referenceEndpoint from now on: no TEE seller can answer (${asError(reason).message})`)
+    log?.(`${model} is asked at referenceEndpoint from now on (${asError(reason).message})`)
   }
 }
 
@@ -917,7 +917,9 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, attested
     input.log?.(`nothing turns thinking off for ${modelConfig.upstreamModel}; question writing asks for up to ${candidateWritingLimit} tokens`)
   }
   const candidateWriting = new CandidateWritingPolicy(candidateWritingFallback(targetRoute), input.log, candidateWritingLimit)
-  if (unavailable !== undefined) await takeover!.start(unavailable)
+  // A build that went on at `referenceEndpoint` stays there when it is resumed, so that it finds the answers it paid for.
+  const moved = unavailable ?? (checkpoint.unattestedAnswers > 0 ? new Error('an earlier run of this build went on there') : undefined)
+  if (moved !== undefined) await takeover!.start(moved)
   let collected: CollectedReferenceProbes | undefined
   const selfOutcomes: ReferenceProbeSelfTestV1[] = []
   let selected: {
