@@ -4259,6 +4259,69 @@ test('a request is held to the price it is billed at when its provider only desc
   }
 })
 
+/** Sends one request to chat sellers under a $10 limit; `billed` is the price of each request that was sent. */
+async function sendUnderPriceLimit(
+  sellers: Array<{ usd: number; serviceUsd: number; protocol?: ServiceApiProtocol }>,
+  { path = '/v1/messages', fields, pinned }: { path?: string; fields: Record<string, unknown>; pinned: boolean },
+) {
+  const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const peers = sellers.map(({ usd, serviceUsd, protocol = 'openai-chat-completions' }, index) => {
+    const peer = makePeer('abc'[index]!, ['openai'])
+    peer.providerPricing = { openai: { defaults: at(usd), services: { 'model-a': at(serviceUsd) } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'model-a': [protocol] } } }
+    return peer
+  })
+  const router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: at(10) }) })
+  const proxy = makeBuyerProxyWithPeers(peers, peers, router)
+  const billed: Array<number | undefined> = []
+  const blamed: string[] = []
+  const send = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    billed.push(requestSentPricing(peer, request)?.inputUsdPerMillion)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"choices":[{"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}') }
+  }
+  Object.assign((proxy as any)._node, { sendRequest: send, sendRequestStream: send })
+  ;(proxy as any)._recordSellerFailure = (peerId: string) => { blamed.push(peerId) }
+  // Failures count against a seller only while the buyer itself is known to work.
+  ;(proxy as any)._attribution.isBuyerHealthy = () => true
+  const input = path === '/v1/responses' ? { input: 'Hello' } : { max_tokens: 10, messages: [{ role: 'user', content: 'Hello' }] }
+  const res = await invokeProxy(proxy, makeProxyRequest({ path, headers: pinned ? { 'x-antseed-pin-peer': peers[0]!.peerId } : {}, body: { ...fields, ...input } }))
+  return { billed, blamed, res }
+}
+
+for (const [name, seller, request] of [
+  ['a blank `service` beside the model, Messages', { usd: 1, serviceUsd: 1000 }, { fields: { model: 'model-a', service: '' }, pinned: true }],
+  ['a blank `service` beside the model, Responses', { usd: 1, serviceUsd: 1000 }, { path: '/v1/responses', fields: { model: 'model-a', service: '' }, pinned: true }],
+  ['a `service` and no model, pinned', { usd: 1000, serviceUsd: 1 }, { fields: { service: 'model-a' }, pinned: true }],
+  ['a `service` and no model, automatic', { usd: 1000, serviceUsd: 1 }, { fields: { service: 'model-a' }, pinned: false }],
+] as const) {
+  test(`a translated request is held to the price it is billed at: ${name}`, async () => {
+    const { billed, blamed, res } = await sendUnderPriceLimit([seller], request)
+    assert.deepEqual(billed, [])
+    assert.equal(res.statusCode, 502)
+    assert.match(res.body, /outside your buyer routing policy/)
+    // The buyer's own limit refused the request, so it does not count against the seller.
+    assert.deepEqual(blamed, [])
+  })
+}
+
+test('a translated request over the price limit goes on to the next seller when routed automatically', async () => {
+  const { billed } = await sendUnderPriceLimit(
+    [{ usd: 1000, serviceUsd: 1 }, { usd: 1000, serviceUsd: 5, protocol: 'anthropic-messages' }],
+    { fields: { service: 'model-a' }, pinned: false },
+  )
+  assert.deepEqual(billed, [5])
+})
+
+test('a translated request within the price limit is sent', async () => {
+  for (const [usd, fields, pinned] of [
+    [1, { model: 'model-a', service: '' }, true],
+    [1000, { model: 'model-a' }, true],
+    [1000, { model: 'model-a' }, false],
+  ] as const) {
+    assert.deepEqual((await sendUnderPriceLimit([{ usd, serviceUsd: 2 }], { fields, pinned })).billed, [2])
+  }
+})
+
 test('pinned proxy request enforces buyer routing policy', async () => {
   const pinnedPeer = makePeer('a', ['openai'])
   const router = {

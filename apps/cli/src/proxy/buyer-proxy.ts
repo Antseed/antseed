@@ -5929,7 +5929,7 @@ export class BuyerProxy {
           if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
           else if (failedReply) result.mayBeCharged = true
           lastRetry = result
-          if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
+          if (!isBuyerFault(result) && !result.buyerFault && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
@@ -6222,7 +6222,7 @@ export class BuyerProxy {
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
-    if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
+    if (!result.done && !isBuyerFault(result) && !result.buyerFault && this._attribution.isBuyerHealthy(this._now())) {
       const failure = classifyFailedAttempt(result)
       if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
     }
@@ -6540,6 +6540,16 @@ export class BuyerProxy {
           ...transformed.request.headers,
           'x-antseed-provider': selectedRoutePlan.provider,
         },
+      }
+      // Translation keeps `model` but not `service`, so the seller may be paid another price than the one checked before.
+      if (!peerAllowedByPolicy(router as BuyerPolicyRouter | null, requestForPeer, selectedPeer)) {
+        const short = selectedPeer.peerId.slice(0, 12)
+        log(`Peer ${short}... filtered out by buyer routing policy for the translated request`)
+        return dispatchFailure(502, { 'content-type': 'text/plain' },
+          `Peer ${short}... is outside your buyer routing policy for this request as translated for it. `
+          + 'Name the model in the `model` field only, or adjust your buyer pricing/reputation limits.',
+          { buyerFault: true },
+        )
       }
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponseWithOutcome(response, {
