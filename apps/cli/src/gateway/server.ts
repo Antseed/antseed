@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
+import { detectRequestServiceApiProtocol, nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
@@ -42,7 +42,8 @@ import {
 import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { abortReply, addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
+import { StreamFailureReport } from '../http/stream-failure-report.js'
+import { abortReply, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -1073,6 +1074,7 @@ export class GatewayServer {
           responseHeaders.connection = 'close'
           // The request log is keyed by this tag. The buyer's x-antseed-request-id is a different id.
           responseHeaders['x-antseed-gateway-tag'] = tag
+          const protocol = detectRequestServiceApiProtocol({ path: request.requestPath, headers: {} })
           // A streamed answer is kept while it streams, so a client that drops can take it up again with a retry.
           if (request.resumeKey !== null && status === 200 && contentType.startsWith('text/event-stream') && !request.modelListPolicy) {
             resumable = this._options.streamResume?.start(request.resumeKey, tag, status, responseHeaders, upstreamRes, () => {
@@ -1080,7 +1082,7 @@ export class GatewayServer {
               clientClosed = true
               closedByClient()
               upstream.destroy()
-            }) ?? null
+            }, protocol) ?? null
           }
           const abortUpstreamStream = (detail?: string): void => {
             if (finished || upstreamInterrupted || clientClosed || upstreamRes.complete) return
@@ -1204,11 +1206,13 @@ export class GatewayServer {
             })
             return
           }
+          const report = new StreamFailureReport(res, responseHeaders['content-type'], protocol)
+          // Both listen before the pipe does, which ends `res`.
+          upstreamRes.on('data', (chunk: Buffer) => report.passed(chunk))
           upstreamRes.once('end', () => {
             if (upstreamInterrupted) return
             const streamError = finishCompleteStream()
-            // The pipe, which listens after this, ends `res`.
-            if (streamError) addStreamErrorTrailer(res, streamError)
+            if (streamError && !report.send(streamError)) abortReply(res)
           })
           upstreamRes.pipe(res)
         })

@@ -1479,15 +1479,61 @@ test('Proxy: tells a conversation client its answer failed when the buyer says s
   }
 })
 
+test('Proxy: tells the client that a stream with no event in it failed', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  let breaksOff = false
+  const buyer = await startFakeBuyerProxy((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' })
+    res.flushHeaders()
+    if (breaksOff) setTimeout(() => res.destroy(), 20)
+    else res.end()
+    return true
+  })
+  const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+  const conversation = { servername: 'conversation.com', path: '/profile-api/conversation', body: Buffer.from(JSON.stringify({ model: 'model-default', conversation_id: 'conv-none-1', parent_message_id: 'parent-1', messages: [{ id: 'user-1', author: { role: 'user' }, content: { parts: ['hi'] } }] })) }
+  const workflow = { servername: 'workflow.example.test', path: '/profile-api/workflow', body: Buffer.from(JSON.stringify({ input: { messages: [{ role: 'user', content: [{ text: 'hi', type: 'output_text' }] }] } })) }
+  try {
+    for (breaksOff of [false, true]) {
+      const outcome = await httpsStreamRequest({ port: proxy.innerTlsPort, caCert: caKeys.certPem, ...conversation })
+      assert.match(outcome.body, /"error":"[^"]+"/)
+      assert.doesNotMatch(outcome.body, /finished_successfully/)
+    }
+    breaksOff = false
+    const outcome = await httpsStreamRequest({ port: proxy.innerTlsPort, caCert: caKeys.certPem, ...workflow })
+    assert.match(outcome.body, /^event: error\ndata: \{"code":"upstream_stream_interrupted","message":"The seller did not finish the answer"[^\n]*\n\n$/)
+  } finally {
+    await proxy.stop()
+    await buyer.close()
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+/** A request from an HTTP/1.0 client, and the whole reply as text. */
+function postOverHttp10({ port, ca, servername, path, body }: { port: number; ca: string; servername: string; path: string; body: Buffer }): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({ host: '127.0.0.1', port, servername, ca }, () => {
+      socket.write(`POST ${path} HTTP/1.0\r\nHost: ${servername}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n`)
+      socket.write(body)
+    })
+    let reply = ''
+    socket.setEncoding('utf8')
+    socket.setTimeout(3_000, () => reject(new Error('no whole reply in time')))
+    socket.on('data', (chunk) => { reply += chunk })
+    socket.once('error', () => {})
+    socket.once('close', () => resolve(reply))
+  })
+}
+
 test('Proxy: passes on the trailer that says a stream failed, and no other', { timeout: 15_000 }, async () => {
   const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
   const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
   const failure = { [STREAM_ERROR_CODE_TRAILER]: 'upstream_stream_interrupted', [STREAM_ERROR_MESSAGE_TRAILER]: 'The seller did not finish' }
   let head: http.OutgoingHttpHeaders = {}
   let trailers: http.OutgoingHttpHeaders = {}
+  let frames: string = partial
   const buyer = await startFakeBuyerProxy((_req, res) => {
     res.writeHead(200, { connection: 'close', ...head })
-    res.write(partial)
+    res.write(frames)
     res.addTrailers(trailers)
     res.end()
     return true
@@ -1515,24 +1561,32 @@ test('Proxy: passes on the trailer that says a stream failed, and no other', { t
       assert.deepEqual({ ...outcome.trailers }, received, label)
     }
 
-    // An HTTP/1.0 client has no trailers: it gets the answer without them.
-    head = { ...sse, ...ours }
-    trailers = failure
-    const reply = await new Promise<string>((resolve, reject) => {
-      const socket = tls.connect({ host: '127.0.0.1', port: proxy.innerTlsPort, servername: chat.servername, ca: caKeys.certPem }, () => {
-        socket.write(`POST ${chat.path} HTTP/1.0\r\nHost: ${chat.servername}\r\nContent-Type: application/json\r\nContent-Length: ${chat.body.length}\r\n\r\n`)
-        socket.write(chat.body)
-      })
-      let text = ''
-      socket.setEncoding('utf8')
-      socket.setTimeout(3_000, () => socket.destroy(new Error('no whole reply in time')))
-      socket.on('data', (chunk) => { text += chunk })
-      socket.once('error', reject)
-      socket.once('end', () => resolve(text))
-    })
-    assert.match(reply, /^HTTP\/1\.1 200 /)
-    assert.doesNotMatch(reply, /trailer|x-antseed-stream-error/i)
-    assert.ok(reply.endsWith(partial))
+    // An HTTP/1.0 client has no trailers: an error event tells it, once, or its transfer breaks off.
+    const messages = { ...chat, servername: 'api-a.example.test', path: '/v1/messages' }
+    const told = 'data: {"error":{"message":"upstream refused"}}\n\n'
+    const own = 'data: {"error":{"message":"The seller did not finish","type":"upstream_stream_interrupted"}}\n\n'
+    for (const [label, request, headers, sent, body, end] of [
+      ['a stream that failed', chat, sse, failure, partial, `${partial}\n\n${own}`],
+      ['a Messages stream that failed', messages, sse, failure, partial, `${partial}\n\nevent: error\ndata: {"type":"error","error":{"type":"api_error","message":"The seller did not finish"}}\n\n`],
+      ['an event that was cut', chat, sse, failure, 'data: {"cut', `data: {"cut\n\n${own}`],
+      ['a stream that says it failed', chat, sse, failure, partial + told, partial + told],
+      ['a stream that says so in plain text', chat, sse, failure, `${partial}event: error\ndata: terminated\n\n`, `event: error\ndata: terminated\n\n\n\n${own}`],
+      ['a stream that finished', chat, sse, {}, partial, partial],
+      ['a reply that is no event stream', chat, { 'content-type': 'application/json' }, failure, '{"id":', null],
+    ] as const) {
+      head = { ...headers, ...ours }
+      trailers = sent
+      frames = body
+      // A connection that is cut ends without the closing message of TLS, which goes out as the server's socket finishes.
+      let served: tls.TLSSocket | undefined
+      ;(proxy as any).innerTlsServer.once('secureConnection', (socket: tls.TLSSocket) => { served = socket })
+      const reply = await postOverHttp10({ port: proxy.innerTlsPort, ca: caKeys.certPem, ...request })
+      assert.doesNotMatch(reply, /trailer|x-antseed-stream-error/i, label)
+      assert.equal(served?.writableFinished, end !== null, label)
+      if (end === null) continue
+      assert.match(reply, /^HTTP\/1\.1 200 /, label)
+      assert.ok(reply.endsWith(end), `${label}: ${reply}`)
+    }
   } finally {
     await proxy.stop()
     await buyer.close()

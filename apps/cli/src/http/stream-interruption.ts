@@ -60,16 +60,17 @@ export function withStreamErrorTrailer(
   return announced && sentInChunks(status, headers, res) ? { ...headers, trailer: STREAM_ERROR_TRAILER_HEADER } : headers
 }
 
-/** Adds the stream error trailer to `res`, before its end. Best-effort: only a chunked HTTP/1.1 reply has trailers. */
-export function addStreamErrorTrailer(res: http.ServerResponse, error: StreamError): void {
-  if (res.chunkedEncoding === false || typeof res.addTrailers !== 'function') return
+/** Adds the stream error trailer to `res`, before its end. False when it cannot: only a chunked HTTP/1.1 reply has trailers. */
+export function addStreamErrorTrailer(res: http.ServerResponse, error: StreamError): boolean {
+  if (res.chunkedEncoding === false || typeof res.addTrailers !== 'function') return false
   try {
     res.addTrailers({
       [STREAM_ERROR_CODE_TRAILER]: sanitizeStreamErrorTrailerValue(error.code, 'upstream_stream_interrupted'),
       [STREAM_ERROR_MESSAGE_TRAILER]: sanitizeStreamErrorTrailerValue(error.message, 'Upstream stream failed'),
     })
+    return true
   } catch {
-    // The reply still ends without it.
+    return false
   }
 }
 

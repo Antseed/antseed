@@ -151,6 +151,7 @@ describe('Desktop chat: how a streamed answer ended', () => {
       ['half, then a normal close', text],
       ['half, then the idle timeout', text, timedOut],
       ['half, then a lost connection', text, lost],
+      ['half, then a failure in plain text', `${text}event: error\ndata: Upstream request timed out after 120000ms\n\n`],
       ['half, then [DONE] and an error', `${text}data: [DONE]\n\n${event('error', { error: { type: 'api_error', message: 'The seller did not finish the answer' } })}`],
     ];
     for (const [label, frames, fails] of failures) {
@@ -163,6 +164,16 @@ describe('Desktop chat: how a streamed answer ended', () => {
         expect(reachedEnd).toBe(false);
       });
     }
+  }
+
+  for (const protocol of Object.keys(ANSWERS) as Protocol[]) {
+    it(`${protocol}: a stream with no bytes: one request, and an error`, async () => {
+      const { reply, sellerCalls, reachedEnd } = await chat(protocol, '');
+      expect(sellerCalls).toBe(1);
+      expect(reply.stopReason).toBe('error');
+      expect(reply.errorMessage).toContain('The seller did not finish the answer');
+      expect(reachedEnd).toBe(false);
+    });
   }
 
   for (const seller of ['openai-chat-completions', 'anthropic-messages'] as const) {

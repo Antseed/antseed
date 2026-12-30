@@ -757,7 +757,8 @@ test('how a stream ended reaches the client, also one that takes it up again', {
           const text = await reply
           assert.match(text, /^HTTP\/1\.1 200 /)
           assert.doesNotMatch(text, /trailer|x-antseed-stream-error/i, 'an HTTP/1.0 reply has no trailers')
-          assert.ok(text.endsWith(partial + end), 'the answer itself is whole')
+          const error = 'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n'
+          assert.ok(text.endsWith(`${partial}${end}\n\n${error}`), 'the answer, and an event that says it failed')
         } else {
           const outcome = await postStreamThroughGateway(port, secret, () => release(), { body })
           assert.equal(outcome.statusCode, 200)
@@ -771,6 +772,58 @@ test('how a stream ended reaches the client, also one that takes it up again', {
         assert.equal(recorded.status, failed ? 502 : 200)
       } finally {
         release()
+        await gateway.stop()
+        await buyer.close()
+        accounting.dispose()
+        cleanup()
+      }
+    })
+  }
+})
+
+test('an HTTP/1.0 client is told once that a stream failed, or its transfer breaks off', { timeout: 30_000 }, async (t) => {
+  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+  const told = 'data: {"error":{"message":"upstream refused"}}\n\n'
+  const error = 'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n'
+  const image = '{"data":['
+  for (const [label, resumable, contentType, frames, received] of [
+    ['passed on', false, 'text/event-stream', partial, `${partial}\n\n${error}`],
+    ['kept for a retry', true, 'text/event-stream', partial, `${partial}\n\n${error}`],
+    ['passed on, the stream says it itself', false, 'text/event-stream', partial + told, partial + told],
+    ['kept for a retry, the stream says it itself', true, 'text/event-stream', partial + told, partial + told],
+    ['no event stream', false, 'application/json', image, null],
+  ] as const) {
+    await t.test(label, async () => {
+      const { store, dir, cleanup } = tempDataDir()
+      const buyer = await fakeBuyer((res) => {
+        res.writeHead(200, { 'content-type': contentType, trailer: STREAM_ERROR_TRAILER_HEADER })
+        res.write(frames)
+        setTimeout(() => {
+          res.addTrailers(LIMIT_TRAILERS)
+          res.end()
+        }, 50)
+      })
+      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
+      streamResume.prepare()
+      const gateway = new GatewayServer({
+        store,
+        accounting,
+        buyerPort: buyer.port,
+        identityAddress: async () => null,
+        spendFeedState: () => 'reporting' as const,
+        refreshSpendFeed: async () => {},
+        ...(resumable ? { streamResume } : {}),
+      })
+      try {
+        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+        const port = await gateway.start()
+        const reply = postStreamOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+        if (received === null) await assert.rejects(reply, { code: 'ECONNRESET' })
+        else assert.ok((await reply).endsWith(`\r\n\r\n${received}`))
+        assert.equal((await waitForFinishedRequest(store)).status, 502)
+        assert.equal(streamResume.size, 0)
+      } finally {
         await gateway.stop()
         await buyer.close()
         accounting.dispose()

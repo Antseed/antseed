@@ -9,11 +9,10 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner, SseLineScanner, type ParsedSseEvent, type ServiceApiProtocol } from '@antseed/api-adapter'
-import { SELLER_DID_NOT_FINISH, streamErrorEvent, type StreamError } from '../http/stream-interruption.js'
+import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
-type Json = Record<string, unknown>
+export type Json = Record<string, unknown>
 
 /** Non-streamed bodies longer than this are not read: they count as answers. A stream is read whatever its length. */
 const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
@@ -40,7 +39,7 @@ const CLIENT_TOOL_CALL_TYPES = new Set([
   'apply_patch_call',
 ])
 
-function asObject(value: unknown): Json | null {
+export function asObject(value: unknown): Json | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
 }
 
@@ -195,7 +194,7 @@ class AnswerContent {
 }
 
 /** True for a reason an answer stopped; some sellers send an empty one with every chunk, which says nothing. */
-function isStopReason(reason: unknown): boolean {
+export function isStopReason(reason: unknown): boolean {
   return typeof reason === 'string' && reason.length > 0
 }
 
@@ -204,7 +203,7 @@ function isStopReason(reason: unknown): boolean {
  * Responses API's last event (`response.failed` is an error, not an end). A chat stream ends choice by
  * choice (`ChatChoices`).
  */
-function endsStream(event: Json, protocol: StreamProtocol | null): boolean {
+export function endsStream(event: Json, protocol: StreamProtocol | null): boolean {
   if (protocol === 'chat') return false
   const type = event['type']
   if (type === 'message_stop') return true
@@ -956,105 +955,8 @@ export class SseStreamTracker {
   }
 }
 
-/** The most characters kept of an event that is not complete and of what is held back: what the buyer buffers of a stream it does not pass on. */
-const MAX_HELD_CHARS = 16 * 1024 * 1024
-export const HELD_STREAM_LIMIT: StreamError = { code: 'buyer_stream_limit', message: 'Response exceeded local stream buffer limit' }
-
-/**
- * What a complete event is to a client that reads the stream, whatever its protocol: its end (`[DONE]`, any
- * choice's finish reason, or a last event by its name or its data), or a failure. It says nothing of whether the
- * seller's stream ended as its protocol says: that is `SseStreamTracker`.
- */
-function endingForClient({ event: eventName, data }: ParsedSseEvent): 'end' | 'failure' | null {
-  const name = eventName?.trim()
-  if (data.trimStart().startsWith('[DONE]')) return 'end'
-  const whole = parseJsonObject(data)
-  if (isStreamErrorType(name) || (whole && tellsError(whole))) return 'failure'
-  // Some clients read each data line on its own, or go by the name alone.
-  const lines = whole ? [] : data.split('\n').map((line) => line.trim())
-  if (lines.includes('[DONE]')) return 'end'
-  const events: Json[] = [{ ...whole, type: name }, ...(whole ? [whole] : lines.flatMap<Json>((line) => parseJsonObject(line) ?? []))]
-  const ends = events.some((event) => endsStream(event, null)
-    || (Array.isArray(event['choices']) && event['choices'].some((choice) => isStopReason(asObject(choice)?.['finish_reason']))))
-  return ends ? 'end' : null
-}
-
-/**
- * Passes a stream on to a client of `protocol` event by event, and holds back its end, with all that comes after,
- * until its reader knows how the stream went on. The client is told of one failure at most, and nothing after it.
- * Line breaks come out as LF; `rewrite` gives each event as the client gets it.
- */
-export class StreamEndHold {
-  /** The client was told that the stream failed. */
-  failed = false
-  /** It failed because more had to be kept than `MAX_HELD_CHARS`. */
-  overflowed = false
-  /** It had an event, so it is one whatever its content type says. */
-  sawEvent = false
-  private scanner = new SseBlockScanner()
-  private readonly decoder = new TextDecoder()
-  private holding = false
-  private held = ''
-
-  constructor(
-    private readonly protocol: ServiceApiProtocol,
-    private readonly rewrite: (block: string) => string = (block) => `${block}\n\n`,
-  ) {}
-
-  /** What of the stream passes on now. A failure in `chunk` is told as `toldAs`, when that is given. */
-  push(chunk: Uint8Array, toldAs?: StreamError): string {
-    if (this.failed) return ''
-    let out = ''
-    for (const block of this.scanner.push(this.decoder.decode(chunk, { stream: true }))) {
-      const event = parseSseBlock(block)
-      const ending = event && endingForClient(event)
-      if (event) this.sawEvent = true
-      if (event && ending === 'failure') return out + (toldAs ? this.fail(toldAs) : this.passFailure(block, event))
-      if (ending === 'end') this.holding = this.scanner.dropComments = true
-      if (!this.holding) out += this.rewrite(block)
-      else if (event) this.held += this.rewrite(block)
-    }
-    if (this.held.length + this.scanner.pendingLength <= MAX_HELD_CHARS) return out
-    this.overflowed = true
-    return out + this.fail(HELD_STREAM_LIMIT)
-  }
-
-  /** The stream ended well: what was held back, and a last event that was not complete. */
-  release(): string {
-    if (this.failed) return ''
-    const rest = this.held + (this.scanner.flush() ?? '') + this.decoder.decode()
-    this.held = ''
-    return rest
-  }
-
-  /** The stream failed: an error event in place of what was held back, unless the client was told already. */
-  fail(error: StreamError): string {
-    if (this.failed) return ''
-    this.noteFailure()
-    return this.rewrite(streamErrorEvent(this.protocol, error).trimEnd())
-  }
-
-  /** The seller's own failure event, or one of the buyer's for one that clients would skip. */
-  private passFailure(block: string, { event: name, data }: ParsedSseEvent): string {
-    const event = parseJsonObject(data)
-    // The SDKs go by the event's name over Messages, by its `type` or `error` over Responses, and by its `error` over Chat Completions.
-    const readable = this.protocol === 'anthropic-messages' ? name?.trim() === 'error'
-      : this.protocol === 'openai-responses' ? isStreamErrorType(event?.['type']) || Boolean(event?.['error'])
-        : event === null || Boolean(event['error'])
-    if (!readable) return this.fail(SELLER_DID_NOT_FINISH)
-    this.noteFailure()
-    return this.rewrite(block)
-  }
-
-  private noteFailure(): void {
-    this.failed = true
-    this.held = ''
-    this.scanner = new SseBlockScanner()
-  }
-}
-
 /** Whether clients take an error event for one: an `error` with nothing in it is no error to many of them. */
-function tellsError(event: Json): boolean {
+export function tellsError(event: Json): boolean {
   const error = event['error']
   return isStreamErrorType(event['type']) || (error !== null && typeof error === 'object' ? Object.keys(error).length > 0 : Boolean(error))
 }

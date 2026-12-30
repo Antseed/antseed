@@ -3,7 +3,7 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
-import { isStreamError, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
+import { detectRequestServiceApiProtocol, isStreamError, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -15,8 +15,9 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
-import { StreamEndHold } from '../proxy/response-quality.js'
-import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
+import { StreamEndHold } from '../proxy/stream-end-hold.js'
+import { StreamFailureReport } from '../http/stream-failure-report.js'
+import { observeResponseInterruption, readStreamErrorTrailer, SELLER_DID_NOT_FINISH, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -331,7 +332,7 @@ export class SystemProxyServer {
             return
           }
           if (buyerRequest.response?.kind === 'responses-sse') {
-            onProxyResError = this.forwardResponsesSse(proxyRes, res, req, buyerRequest.response, forwardRule)
+            onProxyResError = this.forwardResponsesSse(proxyRes, res, req, buyerRequest.path, buyerRequest.response, forwardRule)
             return
           }
           if (proxyRes.statusCode === 402) {
@@ -339,7 +340,7 @@ export class SystemProxyServer {
             return
           }
           const resHeaders = buildResponseHeaders(proxyRes, req, forwardRule)
-          onProxyResError = pipeBuyerResponse(proxyRes, res, resHeaders, `buyer proxy response error (${host})`)
+          onProxyResError = pipeBuyerResponse(proxyRes, res, resHeaders, buyerRequest.path, `buyer proxy response error (${host})`)
         },
       )
 
@@ -473,13 +474,14 @@ export class SystemProxyServer {
     proxyRes: http.IncomingMessage,
     res: http.ServerResponse,
     originalReq: http.IncomingMessage,
+    path: string,
     transform: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
     forwardRule?: SystemProxyForwardRule,
   ): (message: string) => void {
     const resHeaders = buildResponseHeaders(proxyRes, originalReq, forwardRule)
     const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
     if (!contentType.includes('text/event-stream')) {
-      return pipeBuyerResponse(proxyRes, res, resHeaders, 'responses non-sse error')
+      return pipeBuyerResponse(proxyRes, res, resHeaders, path, 'responses non-sse error')
     }
 
     resHeaders['content-type'] = 'text/event-stream; charset=utf-8'
@@ -584,19 +586,22 @@ export class SystemProxyServer {
 
 }
 
-/** Passes on the buyer proxy's reply as it is, with the trailer that says its stream failed. */
+/** Passes on the buyer proxy's reply to a request for `path` as it is, and tells the client when its stream failed. */
 function pipeBuyerResponse(
   proxyRes: http.IncomingMessage,
   res: http.ServerResponse,
   headers: http.OutgoingHttpHeaders,
+  path: string,
   label: string,
 ): (reason?: string) => void {
   const status = proxyRes.statusCode ?? 200
   res.writeHead(status, withStreamErrorTrailer(status, headers, proxyRes, res))
-  // Listens before the pipe does, which ends `res`.
+  const report = new StreamFailureReport(res, headers['content-type'], detectRequestServiceApiProtocol({ path, headers: {} }))
+  // Both listen before the pipe does, which ends `res`.
+  proxyRes.on('data', (chunk: Buffer) => report.passed(chunk))
   proxyRes.once('end', () => {
     const streamError = readStreamErrorTrailer(proxyRes)
-    if (streamError) addStreamErrorTrailer(res, streamError)
+    if (streamError && !report.send(streamError)) res.destroy()
   })
   return pipeUpstreamResponse(proxyRes, res, label)
 }
@@ -853,6 +858,8 @@ export class ConversationSseAdapter {
   /** The answer is whole: the client is told once the buyer's reply has ended, which can still say it failed. */
   private answered = false
   private done = false
+  /** The buyer's reply had an event with data. */
+  private sawData = false
   private readonly createdAt: number
 
   constructor(private readonly context: ConversationForwardContext) {
@@ -872,7 +879,8 @@ export class ConversationSseAdapter {
       if (trailing) {
         out.push(...this.processBlock(trailing))
       }
-      out.push(this.finish())
+      if (this.sawData) out.push(this.finish())
+      else out.push(...this.error('Buyer proxy returned an empty response.'))
     }
     return out.filter((item) => item.length > 0)
   }
@@ -890,6 +898,7 @@ export class ConversationSseAdapter {
       return this.error(errorMessage)
     }
     if (!data) return []
+    this.sawData = true
     if (data.trim() === '[DONE]') {
       this.answered = true
       return []
@@ -987,6 +996,8 @@ export class ConversationSseAdapter {
 export class ResponsesSseNormalizer {
   /** The buyer's trailer can still say the reply failed after its last event. */
   private readonly hold = new StreamEndHold('openai-responses', (block) => this.normalizeBlock(block))
+  /** Nothing of the reply has arrived. */
+  private nothing = true
   private responseId: string | null = null
   private messageItemId: string | null = null
 
@@ -996,11 +1007,14 @@ export class ResponsesSseNormalizer {
 
   /** `failure`: how the buyer says the reply failed once it is `done`; the client gets it unless an event already told it. */
   feed(chunk: Buffer, done: boolean, failure: StreamError | null = null): Buffer[] {
+    if (chunk.length > 0) this.nothing = false
     let out = this.hold.push(chunk)
     if (done) {
       // A last event with no blank line after it is passed on too.
       out += this.hold.push(Buffer.from('\n\n'))
-      out += failure ? this.hold.fail(failure) : this.hold.release()
+      // A reply that ends before its first byte failed too.
+      const error = failure ?? (this.nothing ? SELLER_DID_NOT_FINISH : null)
+      out += error ? this.hold.fail(error) : this.hold.release()
     }
     return out.length > 0 ? [Buffer.from(out, 'utf8')] : []
   }
@@ -1149,17 +1163,6 @@ function extractRoutedModelSlug(value: unknown): string | undefined {
   if (model.length === 0) return undefined
   const at = model.indexOf('@')
   return at >= 0 ? model.slice(at + 1) || undefined : model
-}
-
-function parseJsonObject(value: string | Buffer): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(typeof value === 'string' ? value : value.toString('utf8')) as unknown
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null
-  } catch {
-    return null
-  }
 }
 
 function extractChatErrorMessage(parsed: Record<string, unknown>): string | null {

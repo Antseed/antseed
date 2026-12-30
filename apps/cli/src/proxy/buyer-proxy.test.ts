@@ -10856,12 +10856,12 @@ test('buyer-stream-limit before first payload byte on a native stream returns a 
     assert.equal(parsed.error?.param, 'buyer-stream-limit')
     assert.match(parsed.error?.message ?? '', /exceeded max buffered size/i)
 
-    // Clean empty native stream still flushes HTTP 200 SSE headers and completes cleanly.
+    // A native stream that ends with no bytes sends its HTTP 200 SSE headers, and breaks off: it holds no answer.
     ;(proxy as any)._node.sendRequestStream = streamingSellerStub([], { 'content-type': 'text/event-stream' })
     const emptyOutcome = await postStreamingChat(port)
-    assert.equal(emptyOutcome.failed, false)
-    assert.equal(emptyOutcome.endedCleanly, true)
-    assert.equal(emptyOutcome.complete, true)
+    assert.equal(emptyOutcome.failed, true)
+    assert.equal(emptyOutcome.endedCleanly, false)
+    assert.equal(emptyOutcome.complete, false)
     assert.equal(emptyOutcome.statusCode, 200)
     assert.match(String(emptyOutcome.headers['content-type'] ?? ''), /text\/event-stream/)
     assert.equal(emptyOutcome.body, '')
@@ -10875,7 +10875,8 @@ test('buyer-stream-limit before first payload byte on a native stream returns a 
   assert.equal(finished.length, 2)
   assert.equal(finished[0]!['outcome'], 'failed')
   assert.equal(finished[0]!['failure_reason'], 'local_error')
-  assert.equal(finished[1]!['outcome'], 'success')
+  assert.equal(finished[1]!['outcome'], 'failed')
+  assert.equal(finished[1]!['failure_reason'], 'seller_dropped_mid_answer')
 
   const attempts = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
   assert.equal(attempts.length, 2)
@@ -11067,6 +11068,9 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['[DONE] on a Messages stream', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + DONE }, 'broken off'],
     ['[DONE] on a Responses stream', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + DONE }, 'broken off'],
     ['[DONE] and an error in one event', { frames: CHAT_HALF + 'data: [DONE]\ndata: {"error":{"message":"boom"}}\n\n' }, 'broken off'],
+    ['Chat: no bytes at all', { frames: '' }, 'broken off'],
+    ['Messages: no bytes at all', { ...NATIVE_MESSAGES, frames: '' }, 'broken off'],
+    ['Responses: no bytes at all', { ...NATIVE_RESPONSES, frames: '' }, 'broken off'],
     ['only keepalive comments', { frames: ': keepalive\n\n' }, 'broken off'],
     ['keepalive comments and a retry time', { frames: ': keepalive\n\nretry: 1000\n\n' }, 'broken off'],
     ['only an event id', { frames: 'id: 1\n\n' }, 'broken off'],
@@ -11146,6 +11150,22 @@ test('a native stream that finished ends normally, also when the connection is l
       assert.equal(run.clientLeft, false)
       assert.equal(run.peerFailed, false)
       assert.ok(!run.routerResults.includes(false), 'no failure for the seller')
+    })
+  }
+})
+
+test('a reply with no bytes ends normally where it is no completion stream', async (t) => {
+  for (const [label, options] of [
+    ['another content type', { sellerHeaders: { 'content-type': 'application/json' } }],
+    ['no content', { statusCode: 204 }],
+    ['an error status', { statusCode: 429 }],
+    ['not a completion', { path: '/v1/images/generations', seller: 'openai-images' }],
+  ] as Array<[string, Partial<Parameters<typeof streamOverHttp>[0]>]>) {
+    await t.test(label, async () => {
+      const run = await streamOverHttp({ frames: '', ...options })
+      assert.equal(run.outcome.statusCode, options.statusCode ?? 200)
+      assert.equal(run.outcome.body, '')
+      assert.equal(run.ended, 'whole')
     })
   }
 })
@@ -11287,6 +11307,14 @@ test('a client that asks for it gets the end of a stream only once it is known h
       [`${type}, Messages: whole, held open until the timeout`, { ...NATIVE_MESSAGES, frames: messagesWhole, sellerHeaders: { 'content-type': type }, end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
       [`${type}, Responses: half, connection lost`, { ...NATIVE_RESPONSES, frames: RESPONSES_HALF, sellerHeaders: { 'content-type': type }, end: LOST }, /event: error\ndata: \{"type":"error"/],
     ]),
+    // A seller whose upstream breaks off sends its reason as plain text, which no SDK reads as an error of its protocol.
+    ...([['Chat', { frames: CHAT_HALF }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
+      ['Messages', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF }, /\nevent: error\ndata: \{"type":"error","error":\{"type":"api_error","message":"The seller did not finish the answer"/],
+      ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF }, /\nevent: error\ndata: \{"type":"error","code":"upstream_stream_interrupted"/],
+    ] as Array<[string, Parameters<typeof streamOverHttp>[0], RegExp]>).flatMap(([label, options, error]): Array<[string, Parameters<typeof streamOverHttp>[0], RegExp]> => [
+      [`${label}: a failure in plain text`, { ...options, then: ['event: error\ndata: Upstream request timed out after 120000ms\n\n', ''] }, error],
+      [`${label}: an event cut, then a failure in plain text`, { ...options, then: ['data: {"cut', '\n\nevent: error\ndata: terminated\n\n', ''] }, error],
+    ]),
     // SDKs read an `error` in a Responses event's data whatever its type: the client gets the seller's own text.
     ['Responses: an error object with no type', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}data: {"error":{"message":"upstream refused"}}\n\n` }, /\ndata: \{"error":\{"message":"upstream refused"\}\}\n\n$/],
     ['Responses: an error object with no type, named', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}event: error\ndata: {"error":{"code":"context_length_exceeded","message":"too long"}}\n\n` }, /\nevent: error\ndata: \{"error":\{"code":"context_length_exceeded","message":"too long"\}\}\n\n$/],
@@ -11306,6 +11334,20 @@ test('a client that asks for it gets the end of a stream only once it is known h
       assert.equal(run.telemetry, 'failed')
       assert.ok(!run.routerResults.includes(true), 'no success for the seller')
       assert.equal(run.sentHeaders['x-antseed-hold-stream-end'], undefined, 'the seller does not get the header')
+    })
+  }
+
+  for (const [label, options, error] of [
+    ['Chat', {}, /^data: \{"error":\{"message":"The seller did not finish the answer"[^\n]*\n\n$/],
+    ['Messages', NATIVE_MESSAGES, /^event: error\ndata: \{"type":"error","error":\{[^\n]*\n\n$/],
+    ['Responses', NATIVE_RESPONSES, /^event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted"[^\n]*\n\n$/],
+  ] as const) {
+    await t.test(`${label}: no bytes at all`, async () => {
+      const run = await streamOverHttp({ ...options, frames: '', clientHeaders })
+      assert.equal(run.ended, 'told')
+      assert.match(run.outcome.body, error)
+      assert.equal(run.telemetry, 'failed')
+      assert.ok(!run.routerResults.includes(true), 'no success for the seller')
     })
   }
 

@@ -187,7 +187,8 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, isSseContentType, HELD_STREAM_LIMIT, readAnswerBody, SseStreamTracker, StreamEndHold, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, isSseContentType, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict, type SseStreamSummary } from './response-quality.js'
+import { HELD_STREAM_LIMIT, StreamEndHold } from './stream-end-hold.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -6876,7 +6877,13 @@ export class BuyerProxy {
           ? Buffer.concat([started.body, response.body])
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
-        const trackedSummary = started?.tracker.finish() ?? null
+        const streamSummary = started?.tracker.finish() ?? null
+        // An event stream of a completion that closes before its first byte did not finish its answer either.
+        const sentNothing = pendingStreamHead !== null && streamsAnswer
+          && isCompletionRequestPath(requestForPeer.path) && isSseContentType(response.headers['content-type'])
+        const trackedSummary: SseStreamSummary | null = streamSummary && sentNothing
+          ? { ...streamSummary, streamState: 'unfinished', ending: 'cut_off' }
+          : streamSummary
         const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
         const sellerSummary = trackedSummary && summarizeStreamedReply(
           response.headers['content-type'],
@@ -6967,7 +6974,7 @@ export class BuyerProxy {
               streamed: true,
             })
           }
-          // Flush staged headers if the stream completed cleanly with an empty body.
+          // Flush staged headers if the stream ended with an empty body.
           flushStreamHead()
           const clientEnding = streamsAnswer ? clientSummary?.ending : undefined
           if (!res.writableEnded) {
