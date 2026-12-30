@@ -233,7 +233,8 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
     queryServiceAudits: async (fromBlock, toBlock) => (await billing.queryServiceBillingAudits({}, fromBlock, toBlock)).map(asServiceBillingAudited),
     queryModelAudits: (_filter, fromBlock, toBlock) => billing.queryBillingModelAudits({}, fromBlock, toBlock),
   }, options?.dataDir)
-  const requiredByCheck = async () => (await billing.checkConfigs()).map(({ requiredReports }) => requiredReports)
+  // Nobody is asked to confirm an observe-only check: a FAULT that names one beside another waits for the other alone.
+  const requiredByCheck = async () => (await billing.checkConfigs()).map((check) => (billingCheckMode(check) === 'observe' ? 1 : check.requiredReports))
   return {
     label: 'billing',
     ...reads,

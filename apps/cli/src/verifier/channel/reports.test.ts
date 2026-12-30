@@ -184,7 +184,7 @@ const billingAudit = (
 /** The billing audits without any report, and the check bits the owner has switched on and made observe-only. */
 const billingChain = (checks = { enabled: INPUT | CACHE | TOKENIZER, observe: INPUT }): V2ReportSource => ({
   ...chain(), label: 'billing', checkFlags: billingCheckFlags, raisedFlags: raisedBillingFlags,
-  checkMasks: async () => ({ ...checks, requiredByCheck: [2, 2, 2, 2, 1] }),
+  checkMasks: async () => ({ ...checks, requiredByCheck: [2, 2, 2, 2, 1].map((required, bit) => ((checks.observe & (1 << bit)) !== 0 ? 1 : required)) }),
 })
 
 test('a billing FAULT in the channel is a report on the billing audits alone, and only its own check answers it', async () => {
@@ -225,6 +225,9 @@ test('nobody is asked to confirm a tokenizer FAULT, and it waits only for what i
   const { events, pending, reports } = await read(withChannel(billingChain(), channel({ audits: [alone] })))
   assert.deepEqual(events.map((event) => [event.reports, event.required]), [[1, 1]])
   assert.deepEqual(pending, [])
+  // An observe-only finding beside it needs nobody either (`v2BillingSource`).
+  const observed = billingAudit(A, NOW - 60, TOKENIZER | INPUT)
+  assert.deepEqual(auditsToSend([observed], { billing: await read(withChannel(billingChain(), channel({ audits: [observed] }))) }, NOW, END).map((bundle) => bundle.audits), [[observed]])
   const diff = audit(A, NOW - 60)
   const kbf = await read(withChannel(chain(), channel({ audits: [diff] })))
   assert.deepEqual(auditsToSend([alone], { billing: { reports, pending } }, NOW, END).map((bundle) => bundle.audits), [[alone]])
@@ -237,7 +240,7 @@ test('nobody is asked to confirm a tokenizer FAULT, and it waits only for what i
 
   // Two others had settled the seller: a third opinion is dropped, but never a tokenizer FAULT.
   const settled = [billingAudit(A, NOW - 9_000, CACHE), billingAudit(B, NOW - 5_000, CACHE)]
-  for (const [late, isThird] of [[billingAudit(C, NOW - 60, CACHE), true], [billingAudit(C, NOW - 60, TOKENIZER), false]] as const) {
+  for (const [late, isThird] of [[billingAudit(C, NOW - 60, CACHE), true], [billingAudit(C, NOW - 60, TOKENIZER), false], [billingAudit(C, NOW - 60, TOKENIZER | INPUT), false]] as const) {
     assert.equal(isThirdOpinion(late, await read(withChannel(billingChain(), channel({ audits: [...settled, late] })))), isThird)
   }
 })
@@ -351,19 +354,19 @@ test('an UNDETERMINED never goes out before the DIFF it answers', async () => {
   const [t0, later] = [START + 1_000, START + 12_000]
   const overdue = audit(A, t0)
   const withTwo = { ...audit(A, later, VERIFIER_VERDICT.DIFF, '2'), serviceResults: ['2', '3'].flatMap((agentId) => audit(A, later, VERIFIER_VERDICT.DIFF, agentId).serviceResults) }
-  const undecided = audit(B, later + 9_000, VERIFIER_VERDICT.UNDETERMINED, '2')
+  const undecided = { ...audit(B, later + 9_000, VERIFIER_VERDICT.UNDETERMINED, '2'), undecidedOn: [withTwo.evidenceHash] }
   const audits = [overdue, withTwo, undecided]
   const now = t0 + ANSWER_SECONDS
   const reports = await read(withChannel(chain(), channel({ now, audits })), now)
   assert.deepEqual(auditsToSend(audits, { kbf: reports }, now, END).map((bundle) => bundle.audits), [[overdue]], 'the DIFF on seller 2 still waits for seller 3')
   assert.deepEqual(auditsToSend(audits, { kbf: reports }, now + 11_000, END).map((bundle) => bundle.audits), [audits])
 
-  assert.deepEqual(withoutUnsentDiffs([undecided], [withTwo]), [], 'the audit with the DIFF lapsed, or cannot be sent')
-  assert.deepEqual(withoutUnsentDiffs([undecided], [overdue]), [undecided], 'a DIFF on another seller')
-  assert.deepEqual(withoutUnsentDiffs([audit(B, later + 9_000, VERIFIER_VERDICT.SAME, '2')], [withTwo]).length, 1, 'a SAME goes out as before')
-  // B's own DIFF on seller 1 stays behind with its UNDETERMINED on seller 2, and so does what C answered on seller 1.
-  const both = { ...undecided, serviceResults: [...undecided.serviceResults, ...audit(B, later + 9_000).serviceResults] }
-  assert.deepEqual(withoutUnsentDiffs([both, audit(C, later + 20_000, VERIFIER_VERDICT.UNDETERMINED)], [withTwo]), [])
+  assert.deepEqual(withoutUnsentDiffs([undecided], () => false), [], 'its audit lapsed, lost its role, or is in no post any more')
+  assert.deepEqual(withoutUnsentDiffs([undecided], (hash) => hash === withTwo.evidenceHash), [undecided], 'it is on-chain')
+  const unrelated = audit(B, later + 9_000, VERIFIER_VERDICT.UNDETERMINED, '2')
+  assert.deepEqual(withoutUnsentDiffs([unrelated], () => false), [unrelated], 'one that answers nobody waits for nobody')
+  const chained = { ...audit(C, later + 20_000, VERIFIER_VERDICT.UNDETERMINED), undecidedOn: [undecided.evidenceHash] }
+  assert.deepEqual(withoutUnsentDiffs([undecided, chained], () => false), [], 'what answers one left out stays too')
 })
 
 test('a DIFF goes out alone at once when somebody answered without settling it and nobody is left who could', async () => {
