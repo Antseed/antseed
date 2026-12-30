@@ -12,8 +12,8 @@ import {
   readVerifierHealth, readVerifierHealthFile, recordDepositSufficient, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth, recordWatchProgress,
   updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type RunAuditProblems,
 } from './health.js'
-import { ChainUnreadableError } from './errors.js'
-import { confirmationTargetsByModel, minConfirmationDeadlineSeconds, type PendingConfirmation } from './pending-confirmations.js'
+import { ChainUnreadableError, PinnedProviderMismatchError } from './errors.js'
+import { confirmationTargetsByModel, confirmationTurns, type PendingConfirmation } from './pending-confirmations.js'
 import { recordSubmittedRuns } from './epoch-submission-record.js'
 import { testPublicationFor } from './test-publication.js'
 import { testTimingFor } from './test-timing.js'
@@ -310,12 +310,12 @@ test('lost results are settled once this epoch\'s are sent, and kept until the e
 })
 
 test('what is known of an epoch is kept within it and dropped with it', () => {
-  const first = epochHealth(undefined, { epoch: '7', endsAt: 100, minConfirmationRemainingSec: 60 }, 1_000)
-  assert.deepEqual(first, { epoch: '7', endsAt: 100, unsubmittedModels: [], minConfirmationRemainingSec: 60, confirmationCheckedAt: 1_000, confirmationEndsAt: 61 })
+  const first = epochHealth(undefined, { epoch: '7', endsAt: 100, confirmations: [{ id: 'a', endsAt: 61 }] }, 1_000)
+  assert.deepEqual(first, { epoch: '7', endsAt: 100, unsubmittedModels: [], confirmations: [{ id: 'a', endsAt: 61 }], confirmationCheckedAt: 1_000, confirmationChainNow: 1 })
   const submitted = epochHealth(first, { epoch: '7', endsAt: 100, unsubmittedModels: ['model-a'] }, 2_000)
   assert.deepEqual(submitted, { ...first, unsubmittedModels: ['model-a'] })
   assert.deepEqual(epochHealth(submitted, { epoch: '8', endsAt: 200 }, 3_000),
-    { epoch: '8', endsAt: 200, unsubmittedModels: [], minConfirmationRemainingSec: null, confirmationCheckedAt: null })
+    { epoch: '8', endsAt: 200, unsubmittedModels: [], confirmationCheckedAt: null })
 })
 
 test('a step that crashed without recording anything counts as failed; one that recorded its outcome does not', async () => {
@@ -423,31 +423,31 @@ test('epochHealth merges newly pending models within an epoch and resets on a ne
 
 test('recordSubmitHealth refreshes confirmation deadlines when provided and preserves them when omitted', async () => {
   await updateVerifierHealth(dir, () => ({
-    epoch: epochHealth(undefined, { epoch: '7', endsAt: 10_000, minConfirmationRemainingSec: 1_800 }, 100),
+    epoch: epochHealth(undefined, { epoch: '7', endsAt: 10_000, confirmations: [{ id: 'a', endsAt: 1_800 }] }, 100),
   }), 100)
   await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: [] }, 200)
-  assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, 1_800)
+  assert.deepEqual((await readVerifierHealth(dir))!.epoch!.confirmations, [{ id: 'a', endsAt: 1_800 }])
   assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationCheckedAt, 100)
 
   await recordSubmitHealth(dir, {
-    errors: [], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: [], minConfirmationRemainingSec: null, sent: true,
+    errors: [], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: [], confirmations: [], sent: true,
   }, 300)
-  assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, null)
+  assert.deepEqual((await readVerifierHealth(dir))!.epoch!.confirmations, [{ id: 'a', endsAt: 1_800, over: 'settled' }])
   assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationCheckedAt, 300)
 
   // Anchors confirmationCheckedAt to the observation timestamp instead of the later snapshot write time.
   await recordSubmitHealth(dir, {
     errors: [{ error: new Error('tx timed out') }], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: ['model-a'],
-    minConfirmationRemainingSec: 300, confirmationCheckedAt: 400,
+    confirmations: [{ id: 'b', endsAt: 300 }], confirmationCheckedAt: 400,
   }, 1_000)
-  assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, 300)
+  assert.deepEqual((await readVerifierHealth(dir))!.epoch!.confirmations, [{ id: 'b', endsAt: 300 }, { id: 'a', endsAt: 1_800, over: 'settled' }])
   assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationCheckedAt, 400)
 
-  // A turn found over counts as missed from when that is written: until then the gateway sees the old countdown.
+  // A turn the chain is past by the scan was missed, not settled.
   await recordSubmitHealth(dir, {
-    errors: [], epoch: { epoch: '7', endsAt: 10_000 }, minConfirmationRemainingSec: null, confirmationCheckedAt: 400_000,
+    errors: [], epoch: { epoch: '7', endsAt: 10_000 }, confirmations: [], confirmationCheckedAt: 400_000,
   }, 500_000)
-  assert.equal((await readVerifierHealth(dir))!.epoch!.confirmationMissedAt, 500_000)
+  assert.deepEqual((await readVerifierHealth(dir))!.epoch!.confirmations!.map(({ over }) => over), ['missed', 'settled'])
 })
 
 test('gas_out stays active across unrelated errors until a fresh top-up or successful send', async () => {
@@ -522,18 +522,19 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
   assert.deepEqual([sameKey.issues.map((issue) => issue.type), sameKey.recovered], [['verifier.gas_out'], []])
 })
 
-test('minConfirmationDeadlineSeconds picks the soonest deadline of a configured service, or null', () => {
+test('confirmationTurns names each confirmation this CLI can run and when its turn ends', () => {
   const servicesFor = (model: string) => (model === 'model-a' ? ['model-a', 'model-a-fast'] : [])
-  assert.equal(minConfirmationDeadlineSeconds([], servicesFor, 10_000, 1_000), null)
-  assert.equal(
-    minConfirmationDeadlineSeconds([
-      { mine: true, model: 'model-a', serviceHash: serviceHash('model-a-unconfigured'), turnEndsAt: 2_000 },
-      { mine: true, model: 'model-a', serviceHash: serviceHash('model-a'), turnEndsAt: 6_000 },
-      { mine: true, model: 'model-b', serviceHash: serviceHash('model-b'), turnEndsAt: 2_000 },
-    ], servicesFor, 10_000, 1_000),
-    5_000,
-    'ignores unconfigured service reports for the same model and seller',
-  )
+  const waiting = (model: string, service: string, turnEndsAt: number | null, round = 1) => ({
+    mine: true, model, modelHash: modelHash(model), agentId: 7n, serviceHash: serviceHash(service), round, turnEndsAt,
+  })
+  assert.deepEqual(confirmationTurns([], servicesFor, 10_000), [])
+  const turns = (entries: Parameters<typeof confirmationTurns>[0]) => confirmationTurns(entries, servicesFor, 10_000)
+  assert.deepEqual(turns([
+    waiting('model-a', 'model-a-unconfigured', 2_000), waiting('model-a', 'model-a', 6_000), waiting('model-b', 'model-b', 2_000),
+  ]).map(({ endsAt }) => endsAt), [6_000], 'ignores unconfigured service reports for the same model and seller')
+  assert.deepEqual(turns([waiting('model-a', 'model-a', null), waiting('model-a', 'model-a-fast', 20_000)]).map(({ endsAt }) => endsAt), [10_000, 10_000], 'the epoch ends every turn')
+  const ids = turns([waiting('model-a', 'model-a', 1), waiting('model-a', 'model-a-fast', 1), waiting('model-a', 'model-a', 1, 2)]).map(({ id }) => id)
+  assert.equal(new Set(ids).size, 3, 'another service or report round is another confirmation')
 })
 
 test('a submit that records no health of its own clears the models it sent, but only once every run is covered', async () => {
@@ -565,8 +566,8 @@ test('the confirmation deadline counts every supported service of a seller, not 
   const pending = [waiting('model-a', 9_000), waiting('model-a-fast', 3_000)]
   const servicesFor = () => ['model-a', 'model-a-fast']
   assert.equal(confirmationTargetsByModel(pending, servicesFor).get('model-a')!.size, 1, 'one confirmation per seller and model a run')
-  assert.equal(minConfirmationDeadlineSeconds(pending, servicesFor, 10_000, 1_000), 2_000)
-  assert.equal(minConfirmationDeadlineSeconds(pending.map((entry) => ({ ...entry, mine: false })), servicesFor, 10_000, 1_000), null)
+  assert.deepEqual(confirmationTurns(pending, servicesFor, 10_000).map(({ endsAt }) => endsAt), [9_000, 3_000])
+  assert.deepEqual(confirmationTurns(pending.map((entry) => ({ ...entry, mine: false })), servicesFor, 10_000), [])
 })
 
 test('the snapshot names no RPC host: not the one a local-fork check refuses, nor one in a socket or TLS error', async () => {
@@ -641,4 +642,19 @@ test('a submit of one run clears the models it finished, though an older run of 
   assert.deepEqual(await pending(), ['model-a', 'model-b'], 'a result this submit could not send keeps its model listed')
   await clearSubmittedModels(dir, '7', ['model-a', 'model-b'], { runIds: [older], unsubmittedModels: [] })
   assert.deepEqual(await pending(), [], 'nothing is left once both are on-chain')
+})
+
+test('the snapshot repeats no field of a reference response: not the provider that answered, nor why it stopped', async () => {
+  const label = 'PRIVATE-PROVIDER-LABEL 9'
+  const error = new PinnedProviderMismatchError('model-a', label, ['provider-a'])
+  assert.match(error.message, /from provider PRIVATE-PROVIDER-LABEL 9, outside the pinned providers provider-a/, 'the operator sees it locally')
+  const alerted = 'the reference endpoint answered from a provider outside the pinned ones; see local verifier logs for details'
+  assert.equal(healthMessage(error), alerted)
+  assert.equal(healthMessage(new Error(`enrollment failed: ${label}`, { cause: error })), alerted)
+  // A failed audit keeps only the text of its error.
+  await recordRunHealth(dir, { failedModels: new Map([['model-a', error.message]]), depositShortfall: null })
+  const checked = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, Date.now())
+  assert.deepEqual(checked.issues.map((issue) => issue.message), [`model-a: ${alerted}.`])
+  assert.doesNotMatch(await readFile(verifierHealthPath(dir), 'utf8') + JSON.stringify(checked), /PRIVATE/)
+  assert.equal(healthMessage('reference endpoint returned no text content: {"finishReason":"PRIVATE"}'), 'reference endpoint returned no text content')
 })

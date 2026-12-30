@@ -654,8 +654,10 @@ export interface AlertSettings {
   topupTarget: Usdc | null
   /** Alert once a key, member or workspace spend limit is this percent spent; null alerts only when one is reached. */
   limitWarnPercent: number | null
-  /** Repeat an alert that stays open every this many minutes; null sends it once. */
+  /** Repeat an alert that stays open every this many minutes; null sends it once. Verifier alerts have their own. */
   repeatMinutes: number | null
+  /** The same for verifier alerts. Only for a caller who may manage them (`canManageVerifier`). */
+  verifierRepeatMinutes?: number | null
 }
 
 export interface AlertSettingsInput {
@@ -664,6 +666,8 @@ export interface AlertSettingsInput {
   topupTargetUsd: string | null
   limitWarnPercent: number | null
   repeatMinutes: number | null
+  /** Omit to keep the saved one; 403 for a caller who may not manage verifier alerts. */
+  verifierRepeatMinutes?: number | null
 }
 
 export interface AlertDestination {

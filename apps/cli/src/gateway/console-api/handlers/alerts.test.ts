@@ -47,12 +47,12 @@ test('settings round-trip in USD, and a top-up target must be above the threshol
   const empty = await call(server.port, 'GET', base, { who: 'owner' })
   assert.equal(empty.status, 200)
   const config = empty.body as AlertsConfig
-  assert.deepEqual(config.settings, { lowBalance: null, topupTarget: null, limitWarnPercent: null, repeatMinutes: null })
+  assert.deepEqual(config.settings, { lowBalance: null, topupTarget: null, limitWarnPercent: null, repeatMinutes: null, verifierRepeatMinutes: null })
   assert.equal(config.emailAvailable, true)
 
   const saved = await call(server.port, 'PUT', `${base}/settings`, { who: 'owner', body: { lowBalanceUsd: '10', topupTargetUsd: '50.5', limitWarnPercent: 80, repeatMinutes: null } })
   assert.equal(saved.status, 200)
-  assert.deepEqual(saved.body as AlertSettings, { lowBalance: '10.000000', topupTarget: '50.500000', limitWarnPercent: 80, repeatMinutes: null })
+  assert.deepEqual(saved.body as AlertSettings, { lowBalance: '10.000000', topupTarget: '50.500000', limitWarnPercent: 80, repeatMinutes: null, verifierRepeatMinutes: null })
 
   const bad = await call(server.port, 'PUT', `${base}/settings`, { who: 'owner', body: { lowBalanceUsd: '10', topupTargetUsd: '5' } })
   assert.equal(bad.status, 400)
@@ -321,4 +321,29 @@ test('a console that asks as a workspace admin gets no verifier data, whatever r
   } finally {
     verifier = savedVerifier
   }
+})
+
+test('only an organization admin in the default workspace sees and changes verifier reminders, and an ordinary save keeps them', async () => {
+  const ws = store.defaultWorkspace()
+  const other = store.createWorkspace({ name: 'Reminders', buyerIdentity: 'reminders' })
+  const admin = addActiveMember(store, 'Morgan', { orgRole: 'member', workspaces: [{ workspaceId: ws.id, role: 'admin' }] })
+  auth.as('morgan', memberPrincipal(store, admin.id))
+  const thresholds = { lowBalanceUsd: null, topupTargetUsd: null, limitWarnPercent: null, repeatMinutes: null }
+  const save = (who: string, body: object, path = base) => call(server.port, 'PUT', `${path}/settings`, { who, body: { ...thresholds, ...body } })
+  const saved = () => { const { repeatMinutes, verifierRepeatMinutes } = store.getAlertSettings(ws.id); return [repeatMinutes, verifierRepeatMinutes] }
+
+  const set = await save('owner', { repeatMinutes: 60, verifierRepeatMinutes: 1440 })
+  assert.deepEqual([set.status, (set.body as AlertSettings).verifierRepeatMinutes], [200, 1440])
+  const ordinary = await save('morgan', { repeatMinutes: null })
+  assert.deepEqual([ordinary.status, 'verifierRepeatMinutes' in (ordinary.body as AlertSettings), saved()], [200, false, [null, 1440]])
+  for (const verifierRepeatMinutes of [null, 60]) {
+    assert.equal((await save('morgan', { repeatMinutes: 360, verifierRepeatMinutes })).status, 403)
+  }
+  assert.deepEqual(saved(), [null, 1440], 'a refused save changes nothing')
+  assert.equal('verifierRepeatMinutes' in ((await call(server.port, 'GET', base, { who: 'morgan' })).body as AlertsConfig).settings, false)
+  assert.equal('verifierRepeatMinutes' in ((await call(server.port, 'GET', `${base}?verifier=omit`, { who: 'owner' })).body as AlertsConfig).settings, false)
+  assert.equal((await save('owner', { verifierRepeatMinutes: 60 }, `/console/api/workspaces/${other.id}/alerts`)).status, 403)
+  assert.equal((await save('owner', { verifierRepeatMinutes: 1 })).status, 400)
+  assert.equal((await save('owner', { verifierRepeatMinutes: null })).status, 200)
+  assert.deepEqual(saved(), [null, null])
 })

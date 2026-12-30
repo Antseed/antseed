@@ -2191,10 +2191,10 @@ test('only a run that read a deposit covering a new channel ends an earlier shor
   })
 })
 
-test('a scan that finds a confirmation turn over dates the miss when it is recorded, not when the scan began', async () => withScenario(async (scenario) => {
+test('a scan that finds a confirmation turn over records it as missed, and counts from the scan\'s start', async () => withScenario(async (scenario) => {
   scenario.assigned = true
   await updateVerifierHealth(scenario.evidenceDir, () => ({
-    epoch: { epoch: EPOCH, endsAt: scenario.window.endsAt, unsubmittedModels: [], minConfirmationRemainingSec: 1, confirmationCheckedAt: 1_000, confirmationEndsAt: 2 },
+    epoch: { epoch: EPOCH, endsAt: scenario.window.endsAt, unsubmittedModels: [], confirmations: [{ id: 'a', endsAt: 2 }], confirmationCheckedAt: 1_000 },
   }))
   let eventsReadAt = 0
   fakeHolder.laneFakes['loadEpochAuditEvents'] = async () => {
@@ -2203,9 +2203,9 @@ test('a scan that finds a confirmation turn over dates the miss when it is recor
     return []
   }
   await scenario.run({ confirm: true })
-  const { confirmationMissedAt, confirmationCheckedAt } = (await readVerifierHealth(scenario.evidenceDir))!.epoch!
-  assert.ok(eventsReadAt > 0 && confirmationMissedAt! >= eventsReadAt, `${confirmationMissedAt} before ${eventsReadAt}`)
-  assert.ok(confirmationCheckedAt! < eventsReadAt, 'the countdown still counts from the scan\'s start')
+  const { confirmations, confirmationCheckedAt } = (await readVerifierHealth(scenario.evidenceDir))!.epoch!
+  assert.deepEqual(confirmations, [{ id: 'a', endsAt: 2, over: 'missed' }])
+  assert.ok(eventsReadAt > 0 && confirmationCheckedAt! < eventsReadAt, 'the countdown counts from the scan\'s start')
 }))
 
 test('a run of watch --no-submit reports the previous epoch\'s unsubmitted results, once', async () => withScenario(async (scenario) => {

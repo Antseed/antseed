@@ -52,14 +52,14 @@ import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
 import {
   clearSubmittedModels, isVerifierWatchChild, readVerifierHealth, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath,
-  warnUnsentPreviousEpoch as discoverUnsentPreviousEpoch,
-  type SubmitErrorStage, type SubmitReport, type SubmitStageError, type VerifierHealthV1,
+  warnUnsentPreviousEpoch,
+  type ConfirmationTurn, type SubmitErrorStage, type SubmitReport, type SubmitStageError, type VerifierHealthV1,
 } from '../../../verifier/health.js'
 import { ChainUnreadableError } from '../../../verifier/errors.js'
 import { withDeadlineFallback } from '../../../deadline.js'
 import { getGlobalOptions } from '../types.js'
 import {
-  dropSettledConfirmations, epochReports, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, minConfirmationDeadlineSeconds, ownResultTallies, pendingConfirmations, waitingReportBlocks,
+  confirmationTurns, dropSettledConfirmations, epochReports, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, ownResultTallies, pendingConfirmations, waitingReportBlocks,
   type EpochReport, type PendingConfirmation,
 } from '../../../verifier/pending-confirmations.js'
 import { alreadyOnChainFilter, revocationPositions } from '../../../verifier/submission-delta.js'
@@ -202,10 +202,10 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         const { epoch: currentEpoch, endsAt } = await verifierClient.currentEpochWindow()
         report.epoch = { epoch: currentEpoch.toString(), endsAt }
         if (!report.skipped) {
-          report.unsentPreviousEpoch = await warnUnsentPreviousEpoch(evidenceDir, currentEpoch)
+          report.unsentPreviousEpoch = await warnUnsentPreviousEpoch(evidenceDir, currentEpoch, warnRollover)
         } else {
           // Print any rollover warning on dry/scoped runs without writing health.json or consuming the notice for watch.
-          await warnUnsentPreviousEpoch(evidenceDir, currentEpoch, undefined, async () => false)
+          await warnUnsentPreviousEpoch(evidenceDir, currentEpoch, warnRollover, async () => false)
         }
         report.runsReadAt = Date.now()
         const merged = await epochSubmissionManifest(evidenceDir, currentEpoch, testTiming)
@@ -357,7 +357,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
           dropSettled: (entries) => dropSettledConfirmations(entries, verifierClient, BigInt(window.epoch)),
           servicesFor: (model) => verifierModelServices(config.verifier, model),
         })
-        report.minConfirmationRemainingSec = result.minConfirmationRemainingSec
+        report.confirmations = result.confirmations
         report.confirmationCheckedAt = result.confirmationCheckedAt
         report.confirmationChainNow = nowSec
         return result.live
@@ -692,6 +692,12 @@ export function unsubmittedModelsFor(
   ])]
 }
 
+export { warnUnsentPreviousEpoch }
+
+function warnRollover(text: string): void {
+  console.warn(chalk.yellow(text))
+}
+
 /** A submit with nothing to send: only a transaction found mined now says that sending works again. */
 export function applyNothingToSend(report: SubmitReport, { minedNow, onChain }: { minedNow: boolean; onChain: boolean }): void {
   report.sent = minedNow
@@ -714,7 +720,7 @@ export function applySendTallyToReport(
   report.unsubmittedModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
 }
 
-/** Recomputes live pending confirmations and the soonest deadline for this auditor, anchored to the observation time. */
+/** Recomputes live pending confirmations and the turns waiting for this auditor, anchored to the observation time. */
 export async function readLiveConfirmationDeadline(input: {
   events: readonly ServiceAuditedEvent[]
   endsAt: number
@@ -723,11 +729,11 @@ export async function readLiveConfirmationDeadline(input: {
   pending: (events: readonly ServiceAuditedEvent[], nowSec: number) => Promise<PendingConfirmation[]>
   dropSettled: (entries: readonly PendingConfirmation[]) => Promise<PendingConfirmation[]>
   servicesFor: (model: string) => readonly string[]
-}): Promise<{ live: PendingConfirmation[]; minConfirmationRemainingSec: number | null; confirmationCheckedAt: number }> {
+}): Promise<{ live: PendingConfirmation[]; confirmations: ConfirmationTurn[]; confirmationCheckedAt: number }> {
   const live = await input.dropSettled(await input.pending(input.events, input.nowSec))
   return {
     live,
-    minConfirmationRemainingSec: minConfirmationDeadlineSeconds(live, input.servicesFor, input.endsAt, input.nowSec),
+    confirmations: confirmationTurns(live, input.servicesFor, input.endsAt),
     confirmationCheckedAt: input.observedAt ?? Date.now(),
   }
 }
@@ -991,17 +997,6 @@ export async function rereadBalanceAfterSend(
   report.ethBalanceBeforeSend = after === null || after === report.ethBalanceWei || tally.notMined > 0
   if (after !== null) report.ethBalanceWei = after
 }
-
-/**
- * Says once, on rollover into `currentEpoch`, when `currentEpoch - 1` ended with runs no submit
- * covered: their results can no longer be sent (`epoch-submission-record.ts`). Never fails a submit.
- */
-export const warnUnsentPreviousEpoch: typeof discoverUnsentPreviousEpoch = (
-  evidenceDir,
-  currentEpoch,
-  warn = (text) => console.warn(chalk.yellow(text)),
-  persistNotice,
-) => discoverUnsentPreviousEpoch(evidenceDir, currentEpoch, warn, persistNotice)
 
 /**
  * Transactions from `address` that the RPC knows of but that are not mined yet: the pending nonce

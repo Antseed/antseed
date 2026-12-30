@@ -137,7 +137,7 @@ import {
 } from '../../../verifier/epoch-plan.js'
 import {
   addModelAuditProblems, createWatchProgressReporter, epochHealth, healthMessage, isRpcError, isSubmittableResult, isVerifierWatchChild, lostEpochNoticeExpired, recordDepositSufficient, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath, warnUnsentPreviousEpoch,
-  type RunAuditProblems,
+  type ConfirmationTurn, type RunAuditProblems,
 } from '../../../verifier/health.js'
 import { ChainUnreadableError } from '../../../verifier/errors.js'
 import { getGlobalOptions } from '../types.js'
@@ -159,7 +159,7 @@ import {
 } from '../../../verifier/audit-checks.js'
 import {
   confirmationTargetsByModel,
-  minConfirmationDeadlineSeconds,
+  confirmationTurns,
   describeTallies,
   dropSettledConfirmations,
   epochReports,
@@ -485,21 +485,22 @@ export async function loadRunConfirmations(input: {
   testTiming?: TestTimingConfig | null
 }): Promise<{
   targets: Map<string, Map<string, ConfirmationTarget>>
-  minConfirmationRemainingSec: number | null | undefined
+  /** The turns waiting for this auditor; undefined when they could not be read. */
+  turns: ConfirmationTurn[] | undefined
   confirmationCheckedAt: number
 }> {
   const confirmationCheckedAt = input.observedAt ?? Date.now()
   const nowSec = input.now ?? Math.floor(confirmationCheckedAt / 1_000)
   if (input.epochWindow.source !== 'onchain' || input.models.length === 0) {
-    return { targets: new Map(), minConfirmationRemainingSec: undefined, confirmationCheckedAt }
+    return { targets: new Map(), turns: undefined, confirmationCheckedAt }
   }
   let client: ReturnType<typeof createVerifierClient>
   try {
     client = createVerifierClient(input.config)
   } catch {
-    return { targets: new Map(), minConfirmationRemainingSec: undefined, confirmationCheckedAt }
+    return { targets: new Map(), turns: undefined, confirmationCheckedAt }
   }
-  let minConfirmationRemainingSec: number | null | undefined
+  let turns: ConfirmationTurn[] | undefined
   try {
     const auditor = await resolveAuditorAddress({
       config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag,
@@ -543,8 +544,7 @@ export async function loadRunConfirmations(input: {
     }
     const servicesFor = (model: string) => verifierModelServices(input.config.verifier, model)
     const targets = confirmationTargetsByModel(pending, servicesFor)
-    // Left until the turn passes to another auditor or the epoch ends, for the reports this CLI can confirm.
-    minConfirmationRemainingSec = minConfirmationDeadlineSeconds(pending, servicesFor, input.epochWindow.endsAt, nowSec)
+    turns = confirmationTurns(pending, servicesFor, input.epochWindow.endsAt)
     // Confirmations of this auditor's that cannot become a target: one per seller and model is
     // audited per run, and only on a service the model's configuration names.
     for (const entry of pending) {
@@ -606,10 +606,10 @@ export async function loadRunConfirmations(input: {
         )
       }
     }
-    return { targets, minConfirmationRemainingSec, confirmationCheckedAt }
+    return { targets, turns, confirmationCheckedAt }
   } catch (error) {
     console.warn(chalk.yellow(`Could not read reports waiting for a confirmation: ${asError(error).message}`))
-    return { targets: new Map(), minConfirmationRemainingSec, confirmationCheckedAt }
+    return { targets: new Map(), turns, confirmationCheckedAt }
   }
 }
 
@@ -1072,8 +1072,8 @@ export async function runVerifierRound(
       const scanNow = requestedResumeManifest || options.confirm === false
         ? null
         : { nowSec: await clock(), observedAt: Date.now() }
-      const { targets: confirmations, minConfirmationRemainingSec, confirmationCheckedAt } = scanNow === null
-        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), minConfirmationRemainingSec: undefined, confirmationCheckedAt: Date.now() }
+      const { targets: confirmations, turns, confirmationCheckedAt } = scanNow === null
+        ? { targets: new Map<string, Map<string, ConfirmationTarget>>(), turns: undefined, confirmationCheckedAt: Date.now() }
         : await loadRunConfirmations({
           config, dataDir: globalOptions.dataDir, auditorFlag: options.auditor, epochWindow, approvedAuditors,
           now: scanNow.nowSec, observedAt: scanNow.observedAt, testTiming,
@@ -1090,7 +1090,7 @@ export async function runVerifierRound(
             epoch: epochHealth(current.epoch, {
               epoch: epochWindow.epoch,
               endsAt: epochWindow.endsAt,
-              ...(options.confirm !== false ? { minConfirmationRemainingSec, confirmationCheckedAt, confirmationChainNow: scanNow?.nowSec } : {}),
+              ...(options.confirm !== false ? { confirmations: turns, confirmationCheckedAt, confirmationChainNow: scanNow?.nowSec } : {}),
             }),
             ...(clearExpiredLost && current.submit ? { submit: { ...current.submit, unsentPreviousEpoch: null } } : {}),
           }

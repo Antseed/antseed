@@ -21,10 +21,10 @@ const submit = (change: Partial<SubmitHealth> = {}): SubmitHealth => ({
   ethBalanceWei: '5000000000000000', auditorAddress: '0xauditor', unsentPreviousEpoch: null, ...change,
 })
 const epoch = (change: Partial<EpochHealth> = {}): EpochHealth => ({
-  epoch: '7', endsAt: NOW / 1_000 + 24 * 3_600, unsubmittedModels: [], minConfirmationRemainingSec: null, confirmationCheckedAt: null, ...change,
+  epoch: '7', endsAt: NOW / 1_000 + 24 * 3_600, unsubmittedModels: [], confirmationCheckedAt: null, ...change,
 })
 const snapshot = (sections: Partial<VerifierHealthV1>, watchAlive = true): VerifierSnapshot => ({ health: { version: 1, updatedAt: NOW - 2 * MINUTE, ...sections }, watchAlive })
-const incidents = (sections: Partial<VerifierHealthV1>, alive = true) => checkVerifier(snapshot(sections, alive), NOW).issues.map((issue) => issue.incident)
+const incidents = (sections: Partial<VerifierHealthV1>, alive = true) => checkVerifier(snapshot(sections, alive), NOW).issues.map((issue) => issue.incidents[0]!)
 const recoveries = (sections: Partial<VerifierHealthV1>, alive = true) => checkVerifier(snapshot(sections, alive), NOW).recovered.map((entry) => entry.type)
 
 test('a host has a verifier while a watch holds the lock or once one has recorded itself', async () => {
@@ -114,7 +114,7 @@ test('stopped: a dead process, or no tick for two intervals; a long tick gets lo
     },
     watchAlive: true,
   }, NOW)
-  assert.deepEqual(stalledWithFreshUpdatedAt.issues.map((issue) => issue.incident), ['verifier.stopped'])
+  assert.deepEqual(stalledWithFreshUpdatedAt.issues.map((issue) => issue.incidents[0]), ['verifier.stopped'])
   assert.deepEqual(incidents({ watch: watch({ once: true }) }, false), [], '--once is gone between ticks on purpose')
   assert.deepEqual(recoveries({ watch: watch({ once: true }) }, false), [], '--once never falsely resolves verifier.stopped')
   assert.deepEqual(recoveries({ watch: watch({ once: true }) }, true), [], 'a running --once tick is not a continuous watch')
@@ -129,7 +129,7 @@ test('runs: a shortfall, a failure, and RPC errors only from the second in a row
   assert.ok(!checkVerifier(rpc(1), NOW).recovered.some((entry) => entry.type === 'verifier.run_ok'), 'one RPC error says nothing of an open failure')
   const short = snapshot({ run: run({ kind: 'rpc_error', consecutiveRpcErrors: 1, depositShortfall: '$2.00 needed' }) })
   assert.deepEqual(checkVerifier(short, NOW).recovered, [], 'nor of an open shortfall: the run stopped before it read the deposit')
-  assert.deepEqual(checkVerifier(short, NOW).issues.map((issue) => [issue.incident, issue.data['reason']]), [['verifier.deposit_shortfall', '$2.00 needed']])
+  assert.deepEqual(checkVerifier(short, NOW).issues.map((issue) => [issue.incidents[0], issue.data['reason']]), [['verifier.deposit_shortfall', '$2.00 needed']])
   assert.equal(checkVerifier(rpc(2), NOW).issues.length, 1)
   assert.deepEqual(recoveries({ run: run() }), ['verifier.deposit_ok'], 'a failure for another reason keeps no covered shortfall open')
   assert.deepEqual(recoveries({ run: run({ ok: true, kind: 'ok' }) }), ['verifier.deposit_ok', 'verifier.run_ok'])
@@ -195,9 +195,9 @@ test('deadlines: unsent models in the last 2 hours, a confirmation in its last 3
   const ends = (hours: number, models = ['model-a']) => checkVerifier(
     snapshot({ epoch: epoch({ endsAt: NOW / 1_000 + hours * 3_600, unsubmittedModels: models }) }), NOW,
   )
-  assert.deepEqual(ends(3).issues.map((i) => i.incident), [])
-  assert.deepEqual(ends(2).issues.map((i) => i.incident), ['verifier.deadline_risk:7'])
-  assert.deepEqual(ends(1, []).issues.map((i) => i.incident), [])
+  assert.deepEqual(ends(3).issues.map((i) => i.incidents[0]), [])
+  assert.deepEqual(ends(2).issues.map((i) => i.incidents[0]), ['verifier.deadline_risk:7'])
+  assert.deepEqual(ends(1, []).issues.map((i) => i.incidents[0]), [])
   assert.deepEqual(ends(1, []).recovered.map((r) => r.type), ['verifier.deadline_ok'], 'verified clear before cutoff recovers')
 
   const expiredEpoch = ends(-1)
@@ -206,10 +206,13 @@ test('deadlines: unsent models in the last 2 hours, a confirmation in its last 3
   assert.ok(expiredEpoch.superseded.includes('verifier.deadline_risk:7'))
 
   const confirms = (remaining: number, checkedAgoMs = 0) => checkVerifier(
-    snapshot({ epoch: epoch({ minConfirmationRemainingSec: remaining, confirmationCheckedAt: NOW - checkedAgoMs }) }), NOW,
+    snapshot({ epoch: epoch({
+      confirmations: [{ id: 'a', endsAt: (NOW - checkedAgoMs) / 1_000 + remaining }],
+      confirmationCheckedAt: NOW - checkedAgoMs, confirmationChainNow: (NOW - checkedAgoMs) / 1_000,
+    }) }), NOW,
   )
-  assert.deepEqual(confirms(4 * 3_600).issues.map((i) => i.incident), [])
-  assert.deepEqual(confirms(4 * 3_600, 2 * HOUR).issues.map((i) => i.incident), ['verifier.deadline_risk:7'], 'counted down since it was read')
+  assert.deepEqual(confirms(4 * 3_600).issues.map((i) => i.incidents[0]), [])
+  assert.deepEqual(confirms(4 * 3_600, 2 * HOUR).issues.map((i) => i.incidents[0]), [`verifier.deadline_risk:7:confirmation:a:${NOW / 1_000 + 2 * 3_600}`], 'counted down since it was read')
   // Says what to do, in the message Telegram, email and webhooks all carry.
   assert.equal(ends(1).issues[0]!.message, 'Epoch 7 ends in 1 h 0 min and 1 model is not submitted: model-a. '
     + 'Send finished results with antseed verifier submit; if audits are still open, finish them with antseed verifier run first.')
@@ -219,8 +222,8 @@ test('deadlines: unsent models in the last 2 hours, a confirmation in its last 3
 
   const expiredConfirm = confirms(3_600, 2 * HOUR)
   assert.deepEqual(expiredConfirm.issues, [], 'another auditor\'s turn now')
-  assert.deepEqual(expiredConfirm.recovered, [], 'expired confirmation turn never emits verifier.deadline_ok')
-  assert.ok(expiredConfirm.superseded.includes('verifier.deadline_risk:7'))
+  assert.deepEqual(expiredConfirm.recovered.map((r) => r.incidents), [['verifier.deadline_risk:7']], 'expired confirmation turn never emits verifier.deadline_ok')
+  assert.deepEqual(expiredConfirm.superseded, [`verifier.deadline_risk:7:confirmation:a:${NOW / 1_000 - 3_600}`])
 })
 
 test('the console summary lists the issues without their data', () => {
@@ -230,7 +233,7 @@ test('the console summary lists the issues without their data', () => {
   assert.deepEqual(Object.keys(stopped.issues[0]!), ['code', 'severity', 'title', 'message'])
   assert.deepEqual(verifierSummary({ health: null, watchAlive: true }, NOW), { running: true, lastTickAt: null, epoch: null, issues: [] })
   assert.deepEqual(verifierSummary({ health: null, watchAlive: false }, NOW), { running: false, notStarted: true, lastTickAt: null, epoch: null, issues: [] })
-  assert.deepEqual(checkVerifier({ health: null, watchAlive: false }, NOW), { issues: [], superseded: [], recovered: [] })
+  assert.deepEqual(checkVerifier({ health: null, watchAlive: false }, NOW), { issues: [], superseded: [], recovered: [], waiting: [] })
   const trialFailed = verifierSummary(snapshot({ run: run() }, false), NOW)
   assert.equal(trialFailed.running, false)
   assert.equal(trialFailed.notStarted, true)

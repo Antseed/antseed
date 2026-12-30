@@ -11,7 +11,7 @@ import {
 } from '../../verifier/health-snapshot.js'
 import type { VerifierAlertSummary } from '../console-api/types.js'
 import { processExists } from '../process-exists.js'
-import type { VerifierIssue, VerifierRecoveryType } from './events.js'
+import { CONFIRMATION_SETTLED, type VerifierIssue, type VerifierRecoveryText, type VerifierRecoveryType } from './events.js'
 
 /** The data dir of a verifier that does not share the gateway's. */
 export const VERIFIER_DATA_DIR_ENV = 'ANTSEED_VERIFIER_DATA_DIR'
@@ -19,7 +19,7 @@ export const VERIFIER_DATA_DIR_ENV = 'ANTSEED_VERIFIER_DATA_DIR'
 /** The incident of one epoch's lost results: `verifier.epoch_unsent:<epoch>`. */
 export const VERIFIER_EPOCH_UNSENT = 'verifier.epoch_unsent:'
 
-/** Incident prefix for an epoch's deadline warning: `verifier.deadline_risk:<epoch>`. */
+/** Incident prefix for an epoch's deadline warnings: `verifier.deadline_risk:<epoch>` for its results, with `:confirmation:<turn>` for each confirmation. */
 export const VERIFIER_DEADLINE_RISK = 'verifier.deadline_risk:'
 
 const MINUTE = 60_000
@@ -90,8 +90,10 @@ export interface VerifierCheck {
   issues: VerifierIssue[]
   /** Incidents another issue stands in for; closed without a recovery. */
   superseded: string[]
-  /** What is known to be over; an incident open at `missedAt` was missed, so it closes without a recovery. A condition the snapshot cannot tell is in neither list and stays as it is. */
-  recovered: Array<{ type: VerifierRecoveryType; incidents: string[]; missedAt?: number }>
+  /** What is known to be over. A condition the snapshot cannot tell is in neither list and stays as it is. */
+  recovered: Array<{ type: VerifierRecoveryType; incidents: string[]; text?: VerifierRecoveryText }>
+  /** Deadlines that are not close yet: one that was, by a chain clock slightly ahead, stays open rather than being alerted twice. */
+  waiting: string[]
 }
 
 /** Why `watch` counts as stopped, or null while it runs. */
@@ -116,10 +118,11 @@ function duration(seconds: number): string {
 }
 
 interface VerifierCheckHelpers {
-  add: (issue: Omit<VerifierIssue, 'incident'> & { incident?: string }) => void
+  add: (issue: Omit<VerifierIssue, 'incidents'> & { incidents?: string[] }) => void
   over: (type: VerifierRecoveryType, ...incidents: string[]) => void
   recovered: (entry: VerifierCheck['recovered'][number]) => void
   supersede: (incident: string) => void
+  waiting: (incident: string) => void
 }
 
 function checkWatch(watch: WatchHealth, watchAlive: boolean, now: number, { add, over }: VerifierCheckHelpers): void {
@@ -197,7 +200,7 @@ function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: V
   const lost = submit.unsentPreviousEpoch
   if (lost) {
     add({
-      type: 'verifier.submit_failed', incident: `${VERIFIER_EPOCH_UNSENT}${lost.epoch}`, severity: 'critical',
+      type: 'verifier.submit_failed', incidents: [`${VERIFIER_EPOCH_UNSENT}${lost.epoch}`], severity: 'critical',
       title: `Verifier results of epoch ${lost.epoch} were not all submitted`,
       message: `The epoch ended first, so they may be lost: ${sentence(lost.summary)} Keep antseed verifier watch running through the end of an epoch.`,
       data: { reason: lost.summary, unsent_epoch: lost.epoch },
@@ -205,60 +208,81 @@ function checkSubmit(submit: NonNullable<VerifierHealthV1['submit']>, helpers: V
   }
 }
 
-function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: number, { add, recovered, supersede }: VerifierCheckHelpers): void {
+/** Results of an epoch that ends soon. */
+function checkResultsDeadline(epoch: NonNullable<VerifierHealthV1['epoch']>, now: number, { add, recovered, supersede }: VerifierCheckHelpers): void {
   const incident = `${VERIFIER_DEADLINE_RISK}${epoch.epoch}`
   const untilEnd = epoch.endsAt - Math.floor(now / 1_000)
-  const unsubmitted = untilEnd > 0 && untilEnd <= EPOCH_END_WARNING_SECONDS ? epoch.unsubmittedModels : []
-  const confirmation = epoch.minConfirmationRemainingSec === null ? 0
-    : epoch.minConfirmationRemainingSec - Math.floor((now - (epoch.confirmationCheckedAt ?? now)) / 1_000)
-  const confirming = untilEnd > 0 && confirmation > 0 && confirmation <= CONFIRMATION_WARNING_SECONDS
-  if (unsubmitted.length > 0 || confirming) {
+  const { unsubmittedModels: models } = epoch
+  // The end of the epoch alone proves nothing was sent, so it closes the warning silently.
+  if (untilEnd <= 0) supersede(incident)
+  else if (models.length === 0 || untilEnd > EPOCH_END_WARNING_SECONDS) recovered({ type: 'verifier.deadline_ok', incidents: [incident] })
+  else {
     add({
-      type: 'verifier.deadline_risk', incident, severity: 'warning', title: 'Verifier deadline is close',
-      message: [
-        // The snapshot does not tell finished audits from open ones, so each command says when it helps.
-        unsubmitted.length > 0 ? `Epoch ${epoch.epoch} ends in ${duration(untilEnd)} and ${unsubmitted.length} ${unsubmitted.length === 1 ? 'model is' : 'models are'} not submitted: ${unsubmitted.join(', ')}. `
-          + 'Send finished results with antseed verifier submit; if audits are still open, finish them with antseed verifier run first.' : '',
-        confirming ? `A DIFF waits for this auditor’s confirmation, due in ${duration(confirmation)}. `
-          + 'Confirm it with antseed verifier run, then send it with antseed verifier submit.' : '',
-      ].filter(Boolean).join(' '),
-      data: {
-        epoch: epoch.epoch, epoch_ends_at: new Date(epoch.endsAt * 1_000).toISOString(), unsubmitted_models: unsubmitted,
-        confirmation_remaining_seconds: confirming ? confirmation : null,
-      },
+      type: 'verifier.deadline_risk', incidents: [incident], severity: 'warning', title: 'Verifier deadline is close',
+      // The snapshot does not tell finished audits from open ones, so each command says when it helps.
+      message: `Epoch ${epoch.epoch} ends in ${duration(untilEnd)} and ${models.length} ${models.length === 1 ? 'model is' : 'models are'} not submitted: ${models.join(', ')}. `
+        + 'Send finished results with antseed verifier submit; if audits are still open, finish them with antseed verifier run first.',
+      data: { epoch: epoch.epoch, epoch_ends_at: new Date(epoch.endsAt * 1_000).toISOString(), unsubmitted_models: models, confirmation_remaining_seconds: null },
     })
-    return
-  }
-  const expiredWithoutClear = untilEnd <= 0 || (epoch.minConfirmationRemainingSec !== null && confirmation <= 0)
-  if (expiredWithoutClear) {
-    // Clock expiry without verified completion closes the warning silently — never emit a false recovery.
-    supersede(incident)
-  } else {
-    recovered({ type: 'verifier.deadline_ok', incidents: [incident], missedAt: epoch.confirmationMissedAt })
   }
 }
 
+/**
+ * Confirmations whose turn ends soon. Each turn is an incident of its own, so a new one is alerted while an earlier
+ * one, or unsent results, are still open; the turns that are due share one alert.
+ */
+function checkConfirmations(epoch: NonNullable<VerifierHealthV1['epoch']>, now: number, { add, recovered, supersede, waiting }: VerifierCheckHelpers): void {
+  const elapsed = Math.floor((now - (epoch.confirmationCheckedAt ?? now)) / 1_000)
+  const chainNow = (epoch.confirmationChainNow ?? Math.floor(now / 1_000)) + elapsed
+  const epochOver = epoch.endsAt <= Math.floor(now / 1_000)
+  const due: Array<{ incident: string; left: number }> = []
+  const settled: string[] = []
+  for (const { id, endsAt, over } of epoch.confirmations ?? []) {
+    const incident = `${VERIFIER_DEADLINE_RISK}${epoch.epoch}:confirmation:${id}:${endsAt}`
+    const left = endsAt - chainNow
+    if (over === 'settled') settled.push(incident)
+    // A turn that ran out unanswered closes silently, never as a recovery.
+    else if (over === 'missed' || epochOver || left <= 0) supersede(incident)
+    else if (left <= CONFIRMATION_WARNING_SECONDS) due.push({ incident, left })
+    else waiting(incident)
+  }
+  if (settled.length > 0) recovered({ type: 'verifier.deadline_ok', incidents: settled, text: CONFIRMATION_SETTLED })
+  if (due.length === 0) return
+  const first = Math.min(...due.map(({ left }) => left))
+  add({
+    type: 'verifier.deadline_risk', incidents: due.map(({ incident }) => incident), severity: 'warning', title: 'Verifier confirmation is due soon',
+    message: due.length === 1
+      ? `A DIFF waits for this auditor’s confirmation, due in ${duration(first)}. Confirm it with antseed verifier run, then send it with antseed verifier submit.`
+      : `${due.length} DIFFs wait for this auditor’s confirmation, the first due in ${duration(first)}. Confirm them with antseed verifier run, then send them with antseed verifier submit.`,
+    data: { epoch: epoch.epoch, epoch_ends_at: new Date(epoch.endsAt * 1_000).toISOString(), unsubmitted_models: [], confirmation_remaining_seconds: first },
+  })
+}
+
 export function checkVerifier({ health, watchAlive, unmonitored }: VerifierSnapshot, now: number): VerifierCheck {
-  const check: VerifierCheck = { issues: [], superseded: [], recovered: [] }
+  const check: VerifierCheck = { issues: [], superseded: [], recovered: [], waiting: [] }
   const helpers: VerifierCheckHelpers = {
-    add: (issue) => check.issues.push({ incident: issue.type, ...issue }),
+    add: (issue) => check.issues.push({ incidents: [issue.type], ...issue }),
     over: (type, ...incidents) => check.recovered.push({ type, incidents }),
     recovered: (entry) => check.recovered.push(entry),
     supersede: (incident) => check.superseded.push(incident),
+    waiting: (incident) => check.waiting.push(incident),
   }
   if (unmonitored) helpers.over('verifier.running', 'verifier.stopped')
   if (!health) return check
   if (health.watch) checkWatch(health.watch, watchAlive, now, helpers)
   if (health.run) checkRun(health.run, helpers)
   if (health.submit) checkSubmit(health.submit, helpers)
-  if (health.epoch) checkDeadlines(health.epoch, now, helpers)
+  if (health.epoch) {
+    checkResultsDeadline(health.epoch, now, helpers)
+    checkConfirmations(health.epoch, now, helpers)
+  }
   return check
 }
 
 export function verifierSummary(snapshot: VerifierSnapshot, now: number): VerifierAlertSummary {
   const lost = snapshot.health?.submit?.unsentPreviousEpoch
   const settled = lost?.settled ? `${VERIFIER_EPOCH_UNSENT}${lost.epoch}` : null
-  const issues = checkVerifier(snapshot, now).issues.filter((issue) => issue.incident !== settled)
+  const issues = checkVerifier(snapshot, now).issues.filter((issue) => settled === null || !issue.incidents.includes(settled))
   const watch = snapshot.health?.watch
   const notStarted = !watch && !snapshot.watchAlive
   const idle = Boolean(watch?.once && !snapshot.watchAlive)

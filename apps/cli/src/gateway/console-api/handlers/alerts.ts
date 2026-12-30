@@ -38,7 +38,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
     const { allowVerifier } = readAccess(request, ws)
     const verifier = allowVerifier ? (await deps.alerts?.verifier?.() ?? null) : null
     return {
-      settings: alertSettingsView(store.getAlertSettings(ws.id)),
+      settings: alertSettingsView(store.getAlertSettings(ws.id), { allowVerifier }),
       destinations: store.listAlertDestinations(ws.id).map((record) => alertDestinationView(record, { includeVerifierStatus: allowVerifier })),
       emailAvailable: deps.alerts ? deps.alerts.emailConfigured() : emailConfigured(process.env),
       canManageVerifier: allowVerifier,
@@ -49,7 +49,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
 
   router.add('PUT', '/workspaces/:id/alerts/settings', async (request): Promise<AlertSettings> => {
     const ws = workspace(request)
-    return updateAlertSettings(deps, requestActor(deps, request), ws, asObject(request.body) as Partial<AlertSettingsInput>)
+    return updateAlertSettings(deps, requestActor(deps, request), ws, asObject(request.body) as Partial<AlertSettingsInput>, destinationAccess(request, ws))
   })
 
   router.add('POST', '/workspaces/:id/alerts/destinations', async (request) => {

@@ -219,8 +219,8 @@ export function spendTrackingOkEvent(workspace: Workspace, now: number): AlertEv
 /** One thing wrong with the verifier on the gateway's host (`verifier.ts` finds them). */
 export interface VerifierIssue {
   type: VerifierIssueType
-  /** The incident it is alerted under. */
-  incident: string
+  /** The incidents it is alerted under: one, or each confirmation that is due. */
+  incidents: string[]
   severity: 'warning' | 'critical'
   title: string
   message: string
@@ -236,17 +236,29 @@ export function verifierIssueEvent(workspace: Workspace, issue: VerifierIssue, c
   }
 }
 
-const VERIFIER_RECOVERY: Record<VerifierRecoveryType, { title: string; message: string }> = {
+export interface VerifierRecoveryText {
+  title: string
+  message: string
+}
+
+const VERIFIER_RECOVERY: Record<VerifierRecoveryType, VerifierRecoveryText> = {
   'verifier.running': { title: 'verifier is running again', message: 'The verifier on the gateway host is running its ticks again.' },
   'verifier.deposit_ok': { title: 'verifier deposit shortfall is over', message: 'The latest verifier run was not stopped by the buyer’s USDC deposit.' },
   'verifier.gas_ok': { title: 'auditor wallet has enough ETH again', message: 'The auditor wallet has enough ETH on Base to submit results.' },
   'verifier.run_ok': { title: 'verifier runs recovered', message: 'The latest verifier run finished without a problem.' },
   'verifier.submit_ok': { title: 'verifier submits recovered', message: 'The latest verifier submit finished without a problem.' },
-  'verifier.deadline_ok': { title: 'verifier deadline risk is over', message: 'No verifier result or confirmation is close to a deadline now.' },
+  'verifier.deadline_ok': { title: 'verifier deadline risk is over', message: 'No verifier results are close to the end of their epoch now.' },
 }
 
-export function verifierRecoveryEvent(workspace: Workspace, type: VerifierRecoveryType, consoleUrl: string | null, now: number): AlertEvent {
-  const { title, message } = VERIFIER_RECOVERY[type]
+/** What `verifier.deadline_ok` says when it is about confirmations: another deadline may still be close. */
+export const CONFIRMATION_SETTLED: VerifierRecoveryText = {
+  title: 'verifier confirmation is settled', message: 'A DIFF confirmation that was close to its deadline no longer waits for this auditor.',
+}
+
+export function verifierRecoveryEvent(
+  workspace: Workspace, type: VerifierRecoveryType, consoleUrl: string | null, now: number, text: VerifierRecoveryText = VERIFIER_RECOVERY[type],
+): AlertEvent {
+  const { title, message } = text
   return {
     ...base(type, 'verifier', 'info', workspace, now),
     title: `${workspace.name}: ${title}`,

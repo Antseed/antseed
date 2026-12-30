@@ -20,6 +20,14 @@ export interface WatchHealth {
   once?: true
 }
 
+/** A confirmation this auditor was asked for: one report on one seller's service, and when the turn to answer it ends. */
+export interface ConfirmationTurn {
+  /** The seller, service, model and report round. Local only: no alert, webhook or console response carries it. */
+  id: string
+  /** Chain time, in Unix seconds, when the turn passes to another auditor or the epoch ends. */
+  endsAt: number
+}
+
 export interface EpochHealth {
   epoch: string
   /** Unix seconds. */
@@ -28,14 +36,15 @@ export interface EpochHealth {
   unsubmittedModels: string[]
   /** Unix ms when a run last added each of them, by model name in lower case. */
   unsubmittedAddedAt?: Record<string, number>
-  /** Seconds left, at `confirmationCheckedAt`, to answer the most urgent DIFF waiting for this auditor. */
-  minConfirmationRemainingSec: number | null
-  /** Unix ms. */
+  /**
+   * The confirmations asked of this auditor this epoch. `over` once a scan no longer found one waiting: `settled` before
+   * its turn ended, or `missed` when the chain was past the end by then.
+   */
+  confirmations?: Array<ConfirmationTurn & { over?: 'settled' | 'missed' }>
+  /** Unix ms of the latest scan for them; null before one. */
   confirmationCheckedAt: number | null
-  /** The chain time, in Unix seconds, at which that confirmation's turn ends. */
-  confirmationEndsAt?: number
-  /** Unix ms when a scan that found the chain past `confirmationEndsAt` was recorded; the confirmation was not seen settled before. */
-  confirmationMissedAt?: number
+  /** The chain time of that scan, in Unix seconds; it can lag the local clock. */
+  confirmationChainNow?: number
 }
 
 export type RunHealthKind = 'ok' | 'deposit_shortfall' | 'rpc_error' | 'failed'

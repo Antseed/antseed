@@ -15,8 +15,9 @@ import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage } from './e
 import { failureBlame } from './failure-blame.js'
 import {
   isVerifierWatchChild, isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
-  type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type VerifierHealthV1, type WatchHealth,
+  type ConfirmationTurn, type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type VerifierHealthV1, type WatchHealth,
 } from './health-snapshot.js'
+import { PinnedProviderMismatchError } from './errors.js'
 import { ReferenceEndpointError } from './model-reference.js'
 import type { ModelVerificationFailure, ModelVerificationTargetResult } from './model-run.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
@@ -26,7 +27,7 @@ import { asError, sleep } from './utils.js'
 
 export {
   isVerifierWatchChild, isWatchTickActive, LOW_GAS_WEI, readVerifierHealth, readVerifierHealthFile, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierHealthPath, verifierRunLockPath, verifierWatchLockPath,
-  type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type VerifierHealthV1, type WatchHealth,
+  type ConfirmationTurn, type EpochHealth, type RunHealth, type RunHealthKind, type SubmitHealth, type SubmitHealthKind, type VerifierHealthV1, type WatchHealth,
 }
 
 const HEALTH_LOCK_ATTEMPTS = 40
@@ -172,15 +173,21 @@ function findReferenceEndpointStatus(error: unknown): number | null {
   return null
 }
 
-/** The text of an error for the snapshot: one plain line, without upstream bodies, URLs, local paths, tokens, keys or addresses. */
+const PINNED_PROVIDER_ALERT = 'the reference endpoint answered from a provider outside the pinned ones; see local verifier logs for details'
+
+/** The text of an error for the snapshot: one plain line, without upstream bodies or response fields, URLs, local paths, tokens, keys or addresses. */
 export function healthMessage(error: unknown): string {
   const refStatus = findReferenceEndpointStatus(error)
   if (refStatus !== null) return referenceEndpointAlertMessage(refStatus)
+  if ([...errorCauses(error)].some((cause) => cause instanceof PinnedProviderMismatchError)) return PINNED_PROVIDER_ALERT
   // ethers puts the whole request in `message` and the sentence in `shortMessage`.
   const short = (error as { shortMessage?: unknown } | null)?.shortMessage
   const text = typeof error === 'string' ? error : typeof short === 'string' ? short : asError(error).message
   const stripped = text
     .replace(/\breference endpoint (\d{3})\b[\s\S]*/i, (_, status: string) => referenceEndpointAlertMessage(Number(status)))
+    // An audit's failure reaches here as text, without its error's type.
+    .replace(/\breference endpoint served [\s\S]+? from provider [\s\S]*/i, PINNED_PROVIDER_ALERT)
+    .replace(/\b(reference endpoint returned no text content):[\s\S]*/i, '$1')
     .replace(
       /\b(OpenRouter [^()]+?)\s*(?:\([^)]*\)\s*)?(?:answered|failed after \d+ attempts;\s*last:)\s*HTTP (\d{3})\b[\s\S]*/i,
       (_, label: string, status: string) => upstreamHttpAlertMessage(
@@ -234,10 +241,11 @@ export function epochHealth(
     /** Unix ms when the submit that reports `unsubmittedModels` read the epoch's runs: models a run added since are kept. */
     runsReadAt?: number
     addUnsubmittedModels?: readonly string[]
-    minConfirmationRemainingSec?: number | null
-    /** Unix ms when `minConfirmationRemainingSec` was observed; defaults to `now`. */
+    /** Every confirmation a scan found waiting for this auditor; omitted without a scan. */
+    confirmations?: readonly ConfirmationTurn[]
+    /** Unix ms of that scan; defaults to `now`. */
     confirmationCheckedAt?: number
-    /** Chain time, in Unix seconds, `minConfirmationRemainingSec` counts from; it can lag the local clock. */
+    /** Its chain time, in Unix seconds. */
     confirmationChainNow?: number
   },
   now = Date.now(),
@@ -258,24 +266,37 @@ export function epochHealth(
     const at = added.has(key) ? now : knownAddedAt[key]
     return at === undefined ? [] : [[key, at]]
   }))
-  const remaining = next.minConfirmationRemainingSec
   const checkedAt = next.confirmationCheckedAt ?? now
   const chainNow = next.confirmationChainNow ?? Math.floor(checkedAt / 1_000)
-  const confirmationEndsAt = remaining === undefined ? known?.confirmationEndsAt : remaining === null ? undefined : chainNow + remaining
-  // Both ends of the turn are chain time: local time would miss it when an RPC lagged behind.
-  const missed = remaining !== undefined && known?.confirmationEndsAt !== undefined && known.confirmationEndsAt <= chainNow
-  const confirmationMissedAt = missed ? now : known?.confirmationMissedAt
   return {
     epoch: next.epoch,
     endsAt: next.endsAt,
     unsubmittedModels,
     ...(Object.keys(unsubmittedAddedAt).length > 0 ? { unsubmittedAddedAt } : {}),
-    ...(confirmationEndsAt === undefined ? {} : { confirmationEndsAt }),
-    ...(confirmationMissedAt === undefined ? {} : { confirmationMissedAt }),
-    ...(remaining === undefined
-      ? { minConfirmationRemainingSec: known?.minConfirmationRemainingSec ?? null, confirmationCheckedAt: known?.confirmationCheckedAt ?? null }
-      : { minConfirmationRemainingSec: remaining, confirmationCheckedAt: checkedAt }),
+    ...(next.confirmations === undefined
+      ? {
+        ...(known?.confirmations ? { confirmations: known.confirmations } : {}),
+        confirmationCheckedAt: known?.confirmationCheckedAt ?? null,
+        ...(known?.confirmationChainNow === undefined ? {} : { confirmationChainNow: known.confirmationChainNow }),
+      }
+      : {
+        confirmations: mergeConfirmations(known?.confirmations ?? [], next.confirmations, chainNow),
+        confirmationCheckedAt: checkedAt,
+        confirmationChainNow: chainNow,
+      }),
   }
+}
+
+/** The turns `waiting` now, then the earlier ones that no longer wait and how they ended. */
+function mergeConfirmations(
+  known: NonNullable<EpochHealth['confirmations']>, waiting: readonly ConfirmationTurn[], chainNow: number,
+): NonNullable<EpochHealth['confirmations']> {
+  const over = known.filter((turn) => !waiting.some(({ id, endsAt }) => id === turn.id && endsAt === turn.endsAt))
+  return [
+    ...waiting,
+    // Both ends of a turn are chain time: local time would miss its end when an RPC lagged behind.
+    ...over.map((turn) => ({ ...turn, over: turn.over ?? (turn.endsAt <= chainNow ? 'missed' as const : 'settled' as const) })),
+  ]
 }
 
 // ── run ─────────────────────────────────────────────────────────────────
@@ -459,9 +480,9 @@ export interface SubmitReport {
   runIds?: string[]
   /** Unix ms right before this submit read the epoch's runs. */
   runsReadAt?: number
-  /** Updated confirmation deadline when this submit re-checked pending confirmations on-chain. */
-  minConfirmationRemainingSec?: number | null
-  /** Unix ms when `minConfirmationRemainingSec` was read, so slow sends do not stretch the deadline. */
+  /** The confirmations still waiting for this auditor, when this submit re-checked them on-chain. */
+  confirmations?: readonly ConfirmationTurn[]
+  /** Unix ms when `confirmations` were read, so slow sends do not stretch the deadlines. */
   confirmationCheckedAt?: number
   /** Chain time of that read, in Unix seconds. */
   confirmationChainNow?: number
@@ -590,8 +611,8 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
           ...report.epoch,
           unsubmittedModels: report.unsubmittedModels,
           runsReadAt: report.runsReadAt,
-          ...(report.minConfirmationRemainingSec !== undefined ? {
-            minConfirmationRemainingSec: report.minConfirmationRemainingSec,
+          ...(report.confirmations !== undefined ? {
+            confirmations: report.confirmations,
             confirmationCheckedAt: report.confirmationCheckedAt,
             confirmationChainNow: report.confirmationChainNow,
           } : {}),

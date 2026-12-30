@@ -1,7 +1,7 @@
 /**
  * The gateway's alerts. Each condition is an incident, kept in the store:
- * alerted once when it opens (and again every `repeatMinutes` while it stays
- * open, when set), with a recovery alert when it closes after one was sent.
+ * alerted once when it opens (and again every `repeatMinutes`, or
+ * `verifierRepeatMinutes` for the verifier's, while it stays open, when set), with a recovery alert when it closes after one was sent.
  * Conditions are found by a poll (credits, spend limits, spend tracking, the
  * verifier on this host) and
  * by the request path (a cap refusing a request, the buyer out of credits).
@@ -73,8 +73,8 @@ export function limitIncident(kind: 'near' | 'reached', level: BudgetLevel, id: 
 
 /**
  * One alert or recovery sent for some incidents. Superseded (`current` false,
- * for good) by the next one about any of them or by the incident closing, so a
- * resend still waiting is dropped.
+ * for good) by the next one about any of them or once all of them have closed,
+ * so a resend still waiting is dropped.
  */
 interface Dispatch {
   keys: string[]
@@ -160,7 +160,7 @@ export class GatewayAlerts {
         limitUsdc: breach.limitUsdc, spentUsdc: breach.spentUsdc, resetsAt: breach.resetsAt, consoleUrl: this._link('/keys'),
       }
       const now = this._now()
-      await this._raise(workspace, limitIncident('reached', level, scope.id, breach.period, now), limitReachedEvent(workspace, facts, now))
+      await this._raise(workspace, [limitIncident('reached', level, scope.id, breach.period, now)], limitReachedEvent(workspace, facts, now))
     })
   }
 
@@ -171,11 +171,11 @@ export class GatewayAlerts {
       if (!workspace || key.buyerIdentity !== workspace.buyerIdentity) return
       // Open already: only a reminder can be due, and the balance is read only then.
       const open = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)
-      if (open && !this._reminderDue(workspace.id, open.lastSentAt)) return
+      if (open && !this._reminderDue(workspace.id, open)) return
       const settings = this._store.getAlertSettings(workspace.id)
       // Unread, the alert still goes out: requests are failing either way.
       const facts = await this._balanceFacts(workspace, settings) ?? { ...this._settingsFacts(settings), walletAddress: null, availableUsdc: 0, walletUsdc: null }
-      await this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()))
+      await this._raise(workspace, [BALANCE_EMPTY], balanceEmptyEvent(workspace, facts, this._now()))
     })
   }
 
@@ -249,7 +249,7 @@ export class GatewayAlerts {
     if (this._options.anyBudgets && !this._options.anyBudgets()) return
     const since = this._spendTrackingDownSince
     for (const workspace of workspaces) {
-      await this._safely(() => this._raise(workspace, SPEND_TRACKING, spendTrackingDownEvent(workspace, state, since, this._now())))
+      await this._safely(() => this._raise(workspace, [SPEND_TRACKING], spendTrackingDownEvent(workspace, state, since, this._now())))
     }
   }
 
@@ -277,11 +277,11 @@ export class GatewayAlerts {
         const incident = limitIncident('reached', row.level, row.id, row.period, now)
         // Reached says everything near would: a near incident of the same period is left out of `open`, so it closes quietly.
         open.add(incident)
-        await this._raise(workspace, incident, limitReachedEvent(workspace, facts, this._now()))
+        await this._raise(workspace, [incident], limitReachedEvent(workspace, facts, this._now()))
       } else if (settings.limitWarnPercent !== null && row.spent * 100 >= row.limit * settings.limitWarnPercent) {
         const incident = limitIncident('near', row.level, row.id, row.period, now)
         open.add(incident)
-        await this._raise(workspace, incident, limitNearEvent(workspace, facts, settings.limitWarnPercent, this._now()))
+        await this._raise(workspace, [incident], limitNearEvent(workspace, facts, settings.limitWarnPercent, this._now()))
       }
     }
     // A limit incident of a past period, a raised cap or a removed key is over; limits have no recovery alert.
@@ -310,11 +310,11 @@ export class GatewayAlerts {
     const emptyOver = facts.availableUsdc >= this._options.emptyRecoveryUsdc && funds >= (threshold ?? this._options.emptyRecoveryUsdc)
     if (emptyOpen && !emptyOver) {
       // Still out: its reminder is due on schedule even with no request refused since; it says all low would.
-      await this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()))
+      await this._raise(workspace, [BALANCE_EMPTY], balanceEmptyEvent(workspace, facts, this._now()))
       return
     }
     if (threshold !== null && funds < threshold) {
-      await this._raise(workspace, BALANCE_LOW, balanceLowEvent(workspace, { ...facts, thresholdUsdc: threshold }, this._now()))
+      await this._raise(workspace, [BALANCE_LOW], balanceLowEvent(workspace, { ...facts, thresholdUsdc: threshold }, this._now()))
       return
     }
     await this._resolve(workspace, emptyOver ? [BALANCE_LOW, BALANCE_EMPTY] : [BALANCE_LOW], () => balanceOkEvent(workspace, facts, this._now()))
@@ -327,31 +327,23 @@ export class GatewayAlerts {
     }
   }
 
-  private async _checkVerifier(workspace: WorkspaceRecord, { issues, superseded, recovered }: VerifierCheck): Promise<void> {
+  private async _checkVerifier(workspace: WorkspaceRecord, { issues, superseded, recovered, waiting }: VerifierCheck): Promise<void> {
     // The console opens the workspace the member used last, which may not show the verifier.
     const consoleUrl = this._link(`/alerts?workspace=${encodeURIComponent(workspace.id)}`)
     for (const issue of issues) {
       // Lost results cannot be recovered, so they are never repeated.
-      await this._raise(workspace, issue.incident, verifierIssueEvent(workspace, issue, consoleUrl, this._now()), {
-        repeat: !issue.incident.startsWith(VERIFIER_EPOCH_UNSENT),
+      await this._raise(workspace, issue.incidents, verifierIssueEvent(workspace, issue, consoleUrl, this._now()), {
+        repeat: !issue.incidents.some((incident) => incident.startsWith(VERIFIER_EPOCH_UNSENT)),
       })
     }
     for (const incident of superseded) this._close(workspace.id, incident)
-    for (const { type, incidents, missedAt } of recovered) {
-      if (missedAt !== undefined) {
-        for (const incident of incidents) {
-          const open = this._store.getAlertIncident(workspace.id, incident)
-          if (open && open.openedAt <= missedAt) this._close(workspace.id, incident)
-        }
-      }
-      await this._resolve(workspace, incidents, () => verifierRecoveryEvent(workspace, type, consoleUrl, this._now()))
+    for (const { type, incidents, text } of recovered) {
+      await this._resolve(workspace, incidents, () => verifierRecoveryEvent(workspace, type, consoleUrl, this._now(), text))
     }
     // Expired-epoch notices and earlier-epoch deadline warnings close quietly once no longer active.
-    const open = new Set(issues.map((issue) => issue.incident))
-    const recoveredIncidents = new Set(recovered.flatMap((entry) => entry.incidents))
+    const open = new Set([...issues.flatMap((issue) => issue.incidents), ...waiting])
     for (const { incident } of this._store.listAlertIncidents(workspace.id)) {
-      if (incident.startsWith(VERIFIER_EPOCH_UNSENT) && !open.has(incident)) this._close(workspace.id, incident)
-      if (incident.startsWith(VERIFIER_DEADLINE_RISK) && !open.has(incident) && !recoveredIncidents.has(incident)) {
+      if ((incident.startsWith(VERIFIER_EPOCH_UNSENT) || incident.startsWith(VERIFIER_DEADLINE_RISK)) && !open.has(incident)) {
         this._close(workspace.id, incident)
       }
     }
@@ -383,31 +375,36 @@ export class GatewayAlerts {
   }
 
   /**
-   * Opens `incident` and alerts it, or, while it stays open and `repeat` is true, alerts it again
-   * once `repeatMinutes` have passed. Nothing opens without a destination for it, so one added
+   * Opens `incidents` and alerts them together when any was not open, or, while they stay open and `repeat` is true,
+   * alerts them again once a reminder is due. Nothing opens without a destination for it, so one added
    * later still hears of a condition that is still there.
    */
   private async _raise(
     workspace: WorkspaceRecord,
-    incident: string,
+    incidents: string[],
     event: AlertEvent,
     options: { repeat?: boolean } = {},
   ): Promise<void> {
     const destinations = this._destinations(workspace.id, event.group ?? undefined)
     if (destinations.length === 0) return
-    const notice = options.repeat === false ? incidentKey(workspace.id, incident) : null
-    const handled = notice !== null && this._noticesHandled.has(notice)
-    if (notice !== null) this._noticesHandled.add(notice)
-    if (!this._store.openAlertIncident(workspace.id, incident)) {
+    // A one-time notice has one incident.
+    const notice = options.repeat === false ? incidents[0]! : null
+    const handled = notice !== null && this._noticesHandled.has(incidentKey(workspace.id, notice))
+    if (notice !== null) this._noticesHandled.add(incidentKey(workspace.id, notice))
+    const opened = incidents.filter((incident) => this._store.openAlertIncident(workspace.id, incident))
+    if (opened.length === 0) {
       if (notice !== null) {
-        if (!handled) this._resumeNotice(destinations, event, incident)
+        if (!handled) this._resumeNotice(destinations, event, notice)
         return
       }
-      const open = this._store.getAlertIncident(workspace.id, incident)
-      if (!open || !this._reminderDue(workspace.id, open.lastSentAt)) return
+      const due = incidents.some((incident) => {
+        const open = this._store.getAlertIncident(workspace.id, incident)
+        return open !== null && this._reminderDue(workspace.id, open)
+      })
+      if (!due) return
     }
-    this._store.touchAlertIncident(workspace.id, incident)
-    this._dispatch(destinations, event, [incident])
+    for (const incident of incidents) this._store.touchAlertIncident(workspace.id, incident)
+    this._dispatch(destinations, event, incidents)
   }
 
   /**
@@ -418,16 +415,22 @@ export class GatewayAlerts {
     const open = this._store.getAlertIncident(event.workspace.id, incident)
     if (!open) return
     const logged = this._store.alertDeliveriesSince(event.workspace.id, { type: event.type, summary: event.title }, open.openedAt)
-    const attempts = (id: string) => logged.filter((entry) => entry.destinationId === id).length
+    const tried = new Map<string, { attempts: number; delivered: boolean }>()
+    for (const { destinationId, ok } of logged) {
+      const before = tried.get(destinationId)
+      tried.set(destinationId, { attempts: (before?.attempts ?? 0) + 1, delivered: ok || before?.delivered === true })
+    }
+    const attempts = (id: string) => tried.get(id)?.attempts ?? 0
     // A destination added since then was never due this notice.
     const left = destinations.filter(({ id, createdAt }) => createdAt <= open.openedAt
-      && !logged.some((entry) => entry.destinationId === id && entry.ok) && attempts(id) <= this._retryDelays.length)
+      && !tried.get(id)?.delivered && attempts(id) <= this._retryDelays.length)
     this._dispatch(left, { ...event, id: logged[0]?.eventId ?? event.id }, [incident], attempts)
   }
 
-  /** Whether an open incident last alerted at `lastSentAt` is due its `repeatMinutes` reminder. */
-  private _reminderDue(workspaceId: string, lastSentAt: number | null): boolean {
-    const repeat = this._store.getAlertSettings(workspaceId).repeatMinutes
+  /** Whether an open incident is due its reminder. The verifier's have their own setting, which workspace admins cannot change. */
+  private _reminderDue(workspaceId: string, { incident, lastSentAt }: AlertIncidentRecord): boolean {
+    const settings = this._store.getAlertSettings(workspaceId)
+    const repeat = incident.startsWith('verifier.') ? settings.verifierRepeatMinutes : settings.repeatMinutes
     return repeat !== null && lastSentAt !== null && this._now() - lastSentAt >= repeat * 60_000
   }
 
@@ -444,7 +447,7 @@ export class GatewayAlerts {
   }
 
   /**
-   * Closes an incident; resends of its alerts still waiting are dropped. Closing one that is not open
+   * Closes an incident; resends of its alerts still waiting are dropped, once every incident they are about is closed. Closing one that is not open
    * changes nothing, so a recovery still being resent is kept through the polls that find it over.
    */
   private _close(workspaceId: string, incident: string): AlertIncidentRecord | null {
@@ -452,8 +455,8 @@ export class GatewayAlerts {
     if (!closed) return null
     const key = incidentKey(workspaceId, incident)
     const previous = this._dispatches.get(key)
-    if (previous) previous.current = false
     this._dispatches.delete(key)
+    if (previous && !previous.keys.some((other) => this._dispatches.get(other) === previous)) previous.current = false
     return closed
   }
 

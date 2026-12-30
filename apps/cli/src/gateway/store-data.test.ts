@@ -538,12 +538,15 @@ for (const from of [20, 21, 22, 23]) test(`migration v24 from v${from} copies ea
     db.prepare(`INSERT INTO alert_destinations
       (id, workspace_id, kind, label, target, secret, events, enabled, created_at, last_sent_at, last_error)
       VALUES ('dest_plain', 'ws_default', 'webhook', 'Plain', 'https://hooks.example.test', NULL, '["balance"]', 1, 1, 100, 'HTTP 500 balance')`).run()
+    db.prepare("INSERT INTO alert_settings (workspace_id, repeat_minutes, updated_at) VALUES ('ws_default', 60, 1)").run()
     db.close()
 
     const store = new GatewayStore(dir)
     try {
       assert.equal(store.database.pragma('user_version', { simple: true }), 24)
       assert.equal(store.getMember('mem_owner')!.joinedAt, from >= 21 ? 7 : 1, 'the join times of v21 are filled in once')
+      const { repeatMinutes, verifierRepeatMinutes } = store.getAlertSettings('ws_default')
+      assert.deepEqual([repeatMinutes, verifierRepeatMinutes], [60, null])
       store.markAlertDestination('dest_plain', { ok: false, error: 'HTTP 502 verifier', verifier: true })
       const plain = store.getAlertDestination('dest_plain')!
       assert.deepEqual([plain.lastSentAt, plain.lastError], [100, 'HTTP 502 verifier'])

@@ -12,6 +12,7 @@ import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
 import type { AuditCheckId } from './audit-checks.js'
 import { ChainUnreadableError } from './errors.js'
+import type { ConfirmationTurn } from './health-snapshot.js'
 import { isFreshConfirmation } from './same-check.js'
 import type { TestTimingConfig } from './test-timing.js'
 
@@ -442,19 +443,20 @@ function supportedService(
 }
 
 /**
- * Seconds left to answer the most urgent confirmation this auditor can run, or null when none waits. Every supported
- * service counts, also one `confirmationTargetsByModel` leaves to a later run: its turn ends all the same.
+ * The turns of the confirmations this auditor can run. Every supported service counts, also one
+ * `confirmationTargetsByModel` leaves to a later run: its turn ends all the same.
  */
-export function minConfirmationDeadlineSeconds(
-  pending: ReadonlyArray<Pick<PendingConfirmation, 'mine' | 'model' | 'serviceHash' | 'turnEndsAt'>>,
+export function confirmationTurns(
+  pending: ReadonlyArray<Pick<PendingConfirmation, 'mine' | 'model' | 'modelHash' | 'agentId' | 'serviceHash' | 'round' | 'turnEndsAt'>>,
   servicesFor: (model: string) => readonly string[],
   epochEndsAt: number,
-  nowSec: number,
-): number | null {
-  const remaining = pending
+): ConfirmationTurn[] {
+  return pending
     .filter((entry) => entry.mine && supportedService(entry, servicesFor) !== undefined)
-    .map((entry) => Math.min(entry.turnEndsAt ?? Infinity, epochEndsAt) - nowSec)
-  return remaining.length > 0 ? Math.min(...remaining) : null
+    .map((entry) => ({
+      id: `${reportKey(entry.agentId, entry.serviceHash, entry.modelHash)}:${entry.round}`,
+      endsAt: Math.min(entry.turnEndsAt ?? Infinity, epochEndsAt),
+    }))
 }
 
 /**

@@ -623,7 +623,7 @@ test('loadRunConfirmations anchors confirmationCheckedAt to pre-scan observedAt 
   const anchored = epochHealth(undefined, {
     epoch: '7',
     endsAt: T0 / 1_000 + 24 * 3_600,
-    minConfirmationRemainingSec: 3 * 3_600 + 10 * 60,
+    confirmations: [{ id: 'a', endsAt: T0 / 1_000 + 3 * 3_600 + 10 * 60 }],
     confirmationCheckedAt: result.confirmationCheckedAt,
   }, T0 + SLOW_SCAN_MS)
   assert.equal(anchored.confirmationCheckedAt, T0)

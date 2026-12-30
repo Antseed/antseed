@@ -399,7 +399,7 @@ test('watch tick starting with an imminent confirmation clears its deadline aler
     // Run recorded one imminent confirmation (<3h left) before auditing.
     await updateVerifierHealth(dir, () => ({
       watch: { pid: 42, intervalMs: 600_000, startedAt: NOW - 60_000, lastTickStartedAt: NOW - 30_000, lastTickFinishedAt: null, tickCount: 1 },
-      epoch: epochHealth(undefined, { epoch: '3', endsAt: ENDS_AT, unsubmittedModels: ['model-a'], minConfirmationRemainingSec: 1_800 }, NOW),
+      epoch: epochHealth(undefined, { epoch: '3', endsAt: ENDS_AT, unsubmittedModels: ['model-a'], confirmations: [{ id: 'a', endsAt: NOW / 1_000 + 1_800 }] }, NOW),
     }), NOW)
     const before = (await readVerifierHealth(dir))!
     assert.deepEqual(
@@ -422,16 +422,16 @@ test('watch tick starting with an imminent confirmation clears its deadline aler
       dropSettled: async (entries) => [...entries],
       servicesFor: () => ['model-a'],
     })
-    report.minConfirmationRemainingSec = refreshed.minConfirmationRemainingSec
+    report.confirmations = refreshed.confirmations
     report.confirmationCheckedAt = refreshed.confirmationCheckedAt
     await recordSubmitHealth(dir, report, NOW + 10_000)
 
     const after = (await readVerifierHealth(dir))!
     assert.deepEqual(after.epoch!.unsubmittedModels, [])
-    assert.equal(after.epoch!.minConfirmationRemainingSec, null)
+    assert.deepEqual(after.epoch!.confirmations!.map(({ over }) => over), ['settled'])
     const checked = checkVerifier({ health: after, watchAlive: true }, NOW + 11_000)
     assert.deepEqual(checked.issues, [])
-    assert.ok(checked.recovered.some((entry) => entry.type === 'verifier.deadline_ok'))
+    assert.ok(checked.recovered.some((entry) => entry.incidents.some((incident) => incident.includes(':confirmation:a:'))))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -450,13 +450,13 @@ test('a slow failed submit anchors confirmation deadlines to when they were read
       nowSec: Math.floor(READ_AT / 1_000),
       observedAt: READ_AT,
       pending: async () => [{
-        mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash('model-a'), modelHash: modelHash('model-a'),
+        mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash('model-a'), modelHash: modelHash('model-a'), round: 1,
         turnEndsAt: Math.floor(READ_AT / 1_000) + 4 * 3_600,
       } as never],
       dropSettled: async (entries) => [...entries],
       servicesFor: () => ['model-a'],
     })
-    assert.equal(read.minConfirmationRemainingSec, 4 * 3_600)
+    assert.deepEqual(read.confirmations.map(({ endsAt }) => endsAt), [READ_AT / 1_000 + 4 * 3_600])
     assert.equal(read.confirmationCheckedAt, READ_AT)
 
     // Send fails after 70 minutes without running the post-submit refresh.
@@ -464,7 +464,7 @@ test('a slow failed submit anchors confirmation deadlines to when they were read
       errors: [{ error: new Error('receipt timeout') }],
       epoch: { epoch: '3', endsAt: ENDS_AT },
       unsubmittedModels: ['model-a'],
-      minConfirmationRemainingSec: read.minConfirmationRemainingSec,
+      confirmations: read.confirmations,
       confirmationCheckedAt: read.confirmationCheckedAt,
     }
     await recordSubmitHealth(dir, report, FAILED_AT)

@@ -2840,13 +2840,19 @@ export class GatewayStore {
     return row ? alertSettingsRecord(row) : { workspaceId, ...DEFAULT_ALERT_SETTINGS, updatedAt: null }
   }
 
-  setAlertSettings(workspaceId: string, settings: Omit<AlertSettingsRecord, 'workspaceId' | 'updatedAt'>): AlertSettingsRecord {
+  /** Saves the thresholds; without `verifierRepeatMinutes`, the saved one is kept. */
+  setAlertSettings(
+    workspaceId: string,
+    settings: Omit<AlertSettingsRecord, 'workspaceId' | 'updatedAt' | 'verifierRepeatMinutes'> & Partial<Pick<AlertSettingsRecord, 'verifierRepeatMinutes'>>,
+  ): AlertSettingsRecord {
+    const { verifierRepeatMinutes = this.getAlertSettings(workspaceId).verifierRepeatMinutes } = settings
     this._stmt(`
-      INSERT INTO alert_settings (workspace_id, low_balance_usdc, topup_target_usdc, limit_warn_percent, repeat_minutes, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO alert_settings (workspace_id, low_balance_usdc, topup_target_usdc, limit_warn_percent, repeat_minutes, verifier_repeat_minutes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (workspace_id) DO UPDATE SET low_balance_usdc = excluded.low_balance_usdc, topup_target_usdc = excluded.topup_target_usdc,
-        limit_warn_percent = excluded.limit_warn_percent, repeat_minutes = excluded.repeat_minutes, updated_at = excluded.updated_at
-    `).run(workspaceId, settings.lowBalanceUsdc, settings.topupTargetUsdc, settings.limitWarnPercent, settings.repeatMinutes, this._now())
+        limit_warn_percent = excluded.limit_warn_percent, repeat_minutes = excluded.repeat_minutes,
+        verifier_repeat_minutes = excluded.verifier_repeat_minutes, updated_at = excluded.updated_at
+    `).run(workspaceId, settings.lowBalanceUsdc, settings.topupTargetUsdc, settings.limitWarnPercent, settings.repeatMinutes, verifierRepeatMinutes, this._now())
     return this.getAlertSettings(workspaceId)
   }
 
@@ -3417,8 +3423,10 @@ export interface AlertSettingsRecord {
   topupTargetUsdc: number | null
   /** `limit.near` once a cap is this percent spent. */
   limitWarnPercent: number | null
-  /** Repeat an alert that stays open every this many minutes; null sends it once. */
+  /** Repeat an alert that stays open every this many minutes; null sends it once. Not the verifier's. */
   repeatMinutes: number | null
+  /** The same for verifier alerts: host-wide, so only organization admins set it, in the default workspace. */
+  verifierRepeatMinutes: number | null
   updatedAt: number | null
 }
 
@@ -3427,6 +3435,7 @@ export const DEFAULT_ALERT_SETTINGS: Readonly<Omit<AlertSettingsRecord, 'workspa
   topupTargetUsdc: null,
   limitWarnPercent: null,
   repeatMinutes: null,
+  verifierRepeatMinutes: null,
 })
 
 interface AlertSettingsRow {
@@ -3435,6 +3444,7 @@ interface AlertSettingsRow {
   topup_target_usdc: number | null
   limit_warn_percent: number | null
   repeat_minutes: number | null
+  verifier_repeat_minutes: number | null
   updated_at: number
 }
 
@@ -3445,6 +3455,7 @@ function alertSettingsRecord(row: AlertSettingsRow): AlertSettingsRecord {
     topupTargetUsdc: row.topup_target_usdc,
     limitWarnPercent: row.limit_warn_percent,
     repeatMinutes: row.repeat_minutes,
+    verifierRepeatMinutes: row.verifier_repeat_minutes,
     updatedAt: row.updated_at,
   }
 }

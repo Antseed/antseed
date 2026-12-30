@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import {
-  epochHealth, readVerifierHealth, recordDepositSufficient, recordRunHealth, recordSubmitHealth, updateVerifierHealth, verifierHealthPath, type SubmitReport, type VerifierHealthV1,
+  epochHealth, readVerifierHealth, recordDepositSufficient, recordRunHealth, recordSubmitHealth, updateVerifierHealth, verifierHealthPath, type ConfirmationTurn, type SubmitReport, type VerifierHealthV1,
 } from '../../verifier/health.js'
 import { recheckStuckSubmitOnIdle } from '../../cli/commands/verifier/submit.js'
 import { resolveAuditPriceCaps } from '../../verifier/audit-price.js'
@@ -504,7 +504,7 @@ test('verifier incidents alert once each and recover; nothing is read without a 
   assert.deepEqual(await tick(), ['verifier.gas_ok'])
 
   // Lost results are said once per epoch, even with reminders on, and end quietly.
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: null, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 5 })
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: null, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null, verifierRepeatMinutes: 5 })
   submitHealth({ unsentPreviousEpoch: { epoch: '6', summary: 'model-a' } })
   assert.deepEqual(await tick(), ['verifier.submit_failed'])
   now += 4 * 60_000
@@ -594,7 +594,7 @@ test('verifier: advancing the clock past an open deadline closes it silently wit
   let health: VerifierHealthV1 = {
     version: 1, updatedAt: now,
     watch: freshWatch(),
-    epoch: { epoch: '7', endsAt: epochEndsAt, unsubmittedModels: ['model-a'], minConfirmationRemainingSec: null, confirmationCheckedAt: null },
+    epoch: { epoch: '7', endsAt: epochEndsAt, unsubmittedModels: ['model-a'], confirmationCheckedAt: null },
   }
   alerts = makeAlerts({ verifier: async () => ({ health: { ...health, watch: freshWatch() }, watchAlive: true }) })
   destination(['verifier'])
@@ -611,12 +611,12 @@ test('verifier: advancing the clock past an open deadline closes it silently wit
 
   // Even if gateway ticks only after epoch 8 has started with an open epoch-7 deadline, no false verifier.deadline_ok!
   now = T0
-  health = { ...health, epoch: { epoch: '7', endsAt: Math.floor(now / 1_000) + 3_600, unsubmittedModels: ['model-a'], minConfirmationRemainingSec: null, confirmationCheckedAt: null } }
+  health = { ...health, epoch: { epoch: '7', endsAt: Math.floor(now / 1_000) + 3_600, unsubmittedModels: ['model-a'], confirmationCheckedAt: null } }
   assert.deepEqual(await tick(), ['verifier.deadline_risk'])
   now += 2 * 3_600_000
   health = {
     ...health,
-    epoch: { epoch: '8', endsAt: Math.floor(now / 1_000) + 24 * 3_600, unsubmittedModels: [], minConfirmationRemainingSec: null, confirmationCheckedAt: null },
+    epoch: { epoch: '8', endsAt: Math.floor(now / 1_000) + 24 * 3_600, unsubmittedModels: [], confirmationCheckedAt: null },
   }
   assert.deepEqual(await tick(), [], 'epoch rollover closes prior epoch deadline silently without verifier.deadline_ok')
   assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
@@ -640,10 +640,13 @@ test('verifier: results lost at a rollover are still alerted when the next submi
   assert.equal(store.getAlertIncident(workspaceId(), 'verifier.epoch_unsent:7'), null)
 })
 
+/** One confirmation whose turn ends `left` seconds after `chainNow`; none for null. */
+const turnIn = (left: number | null, chainNow: number): ConfirmationTurn[] => (left === null ? [] : [{ id: 'a', endsAt: chainNow + left }])
+
 test('verifier: a confirmation whose turn passed is no recovery, even when the scan after it came before the gateway looked', async () => {
   const window = { epoch: '7', endsAt: Math.floor(now / 1_000) + 100 * 3_600 }
-  const scan = (minConfirmationRemainingSec: number | null) => updateVerifierHealth(dir, (current) => ({
-    epoch: epochHealth(current.epoch, { ...window, minConfirmationRemainingSec, confirmationCheckedAt: now }, now),
+  const scan = (left: number | null) => updateVerifierHealth(dir, (current) => ({
+    epoch: epochHealth(current.epoch, { ...window, confirmations: turnIn(left, Math.floor(now / 1_000)), confirmationCheckedAt: now }, now),
   }), now)
   alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
   destination(['verifier'])
@@ -655,7 +658,7 @@ test('verifier: a confirmation whose turn passed is no recovery, even when the s
     now += 3_601_000
     await scan(next)
     assert.deepEqual(await tick(), [], 'the turn passed unanswered')
-    assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
+    assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
     now += 1_000
   }
 
@@ -670,8 +673,8 @@ test('verifier: a confirmation whose turn passed is no recovery, even when the s
 test('verifier: a confirmation turn that passed on the chain is no recovery when an RPC behind the chain reported its countdown', async () => {
   const chainNow = Math.floor(now / 1_000)
   const window = { epoch: '7', endsAt: chainNow + 100 * 3_600 }
-  const scan = (minConfirmationRemainingSec: number | null, confirmationChainNow: number) => updateVerifierHealth(dir, (current) => ({
-    epoch: epochHealth(current.epoch, { ...window, minConfirmationRemainingSec, confirmationCheckedAt: now, confirmationChainNow }, now),
+  const scan = (left: number | null, confirmationChainNow: number) => updateVerifierHealth(dir, (current) => ({
+    epoch: epochHealth(current.epoch, { ...window, confirmations: turnIn(left, confirmationChainNow), confirmationCheckedAt: now, confirmationChainNow }, now),
   }), now)
   alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
   destination(['verifier'])
@@ -684,7 +687,7 @@ test('verifier: a confirmation turn that passed on the chain is no recovery when
   now += 603_000
   await scan(null, chainNow + 602)
   assert.deepEqual(await tick(), [], 'the turn passed unanswered')
-  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
+  assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
 })
 
 test('verifier: a deposit shortfall ends only once a run found the deposit sufficient, not with a run that had nothing to audit', async () => {
@@ -730,7 +733,7 @@ test('verifier: a failed run is over only with a real run, not while its audit w
   assert.deepEqual(await tick(), ['verifier.run_failed'])
   await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
   assert.deepEqual([await tick(), store.getAlertIncident(workspaceId(), 'verifier.run_failed') !== null], [[], true], 'nobody checked its cause')
-  await updateVerifierHealth(dir, () => ({ epoch: { epoch: '8', endsAt: 2e9, unsubmittedModels: [], minConfirmationRemainingSec: null, confirmationCheckedAt: now } }))
+  await updateVerifierHealth(dir, () => ({ epoch: { epoch: '8', endsAt: 2e9, unsubmittedModels: [], confirmationCheckedAt: now } }))
   await recordRunHealth(dir, { ...none(), failureWaits: true }, now)
   assert.deepEqual([await tick(), store.getAlertIncident(workspaceId(), 'verifier.run_failed')], [[], null], 'closed without a recovery in the next epoch')
 })
@@ -757,22 +760,22 @@ test('verifier: an incident that ends while no destination takes verifier alerts
 test('verifier: a gateway that starts during the scan that finds a turn passed sends no recovery', async () => {
   const chainNow = Math.floor(now / 1_000)
   const window = { epoch: '7', endsAt: chainNow + 100 * 3_600 }
-  const write = (scan: { minConfirmationRemainingSec: number | null; confirmationCheckedAt: number; confirmationChainNow: number }) => (
+  const write = (scan: { confirmations: ConfirmationTurn[]; confirmationCheckedAt: number; confirmationChainNow: number }) => (
     updateVerifierHealth(dir, (current) => ({ epoch: epochHealth(current.epoch, { ...window, ...scan }, now) }), now)
   )
   alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
   destination(['verifier'])
   const tick = async () => { sent = []; await alerts.tick(); await settle(); return types() }
 
-  await write({ minConfirmationRemainingSec: 610, confirmationCheckedAt: now, confirmationChainNow: chainNow - 10 })
+  await write({ confirmations: turnIn(610, chainNow - 10), confirmationCheckedAt: now, confirmationChainNow: chainNow - 10 })
   now += 603_000
   const scanStart = now
   now += 1_000
   assert.deepEqual(await tick(), ['verifier.deadline_risk'], 'opened after the scan started, on the old countdown')
   now += 2_000
-  await write({ minConfirmationRemainingSec: null, confirmationCheckedAt: scanStart, confirmationChainNow: chainNow + 602 })
+  await write({ confirmations: [], confirmationCheckedAt: scanStart, confirmationChainNow: chainNow + 602 })
   assert.deepEqual(await tick(), [], 'the turn passed unanswered')
-  assert.equal(store.getAlertIncident(workspaceId(), 'verifier.deadline_risk:7'), null)
+  assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
 })
 
 test('verifier: a stuck transaction stays open across an RPC error until none is pending', async () => {
@@ -926,4 +929,95 @@ test('verifier: a reference catalog that is no JSON is alerted without a word of
     await recordRunHealth(dir, { failedModels: new Map(), depositShortfall: null, error: new Error(reason) }, now)
     assert.doesNotMatch(readFileSync(verifierHealthPath(dir), 'utf8'), /HARMLESS|MARKER|html/)
   }
+})
+
+test('verifier: a confirmation that becomes due alerts while a submission warning and an earlier confirmation are open, with reminders off', async () => {
+  const chainNow = () => Math.floor(now / 1_000)
+  const window = { epoch: '7', endsAt: chainNow() + 90 * 60 }
+  const [first, second] = [{ id: 'a', endsAt: chainNow() + 60 * 60 }, { id: 'b', endsAt: chainNow() + 80 * 60 }]
+  const scan = (confirmations: ConfirmationTurn[]) => updateVerifierHealth(dir, (current) => ({
+    epoch: epochHealth(current.epoch, { ...window, unsubmittedModels: ['model-a'], confirmations, confirmationCheckedAt: now, confirmationChainNow: chainNow() }, now),
+  }), now)
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  assert.equal(store.getAlertSettings(workspaceId()).verifierRepeatMinutes, null)
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return sent.map(({ event }) => `${event.type}: ${event.message}`) }
+
+  await scan([])
+  assert.match((await tick()).join('\n'), /^verifier\.deadline_risk: Epoch 7 ends in 1 h 30 min and 1 model is not submitted: model-a\. [^\n]*$/)
+  now += 60_000
+  await scan([first])
+  assert.match((await tick()).join('\n'), /^verifier\.deadline_risk: A DIFF waits for this auditor’s confirmation, due in 59 min\. [^\n]*$/)
+  now += 60_000
+  await scan([first, second])
+  assert.match((await tick()).join('\n'), /^verifier\.deadline_risk: 2 DIFFs wait for this auditor’s confirmation, the first due in 58 min\. [^\n]*$/)
+  assert.doesNotMatch(JSON.stringify(sent[0]!.event), /:confirmation:/, 'which seller it is stays on this host')
+  now += 60_000
+  await scan([second, first])
+  assert.deepEqual(await tick(), [], 'the same turns, read again')
+  assert.deepEqual((await alerts.verifierSummary())!.issues.map(({ title }) => title), ['Verifier deadline is close', 'Verifier confirmation is due soon'])
+
+  // One is settled: its recovery does not claim that nothing is due, and the others stay open without a word.
+  await scan([second])
+  assert.deepEqual(await tick(), ['verifier.deadline_ok: A DIFF confirmation that was close to its deadline no longer waits for this auditor.'])
+  assert.equal(store.listAlertIncidents(workspaceId()).length, 2)
+  now += 80 * 60_000
+  await scan([])
+  assert.deepEqual([await tick(), store.listAlertIncidents(workspaceId()).length], [[], 1], 'the other one\'s turn passed')
+})
+
+test('verifier: settling one confirmation keeps the resend of the alert that also covers another', async () => {
+  const chainNow = Math.floor(now / 1_000)
+  const turns = ['a', 'b'].map((id) => ({ id, endsAt: chainNow + 3_600 }))
+  const scan = (confirmations: ConfirmationTurn[], known?: VerifierHealthV1['epoch']) => epochHealth(known, { epoch: '7', endsAt: chainNow + 100 * 3_600, confirmations }, now)
+  // Kept in memory, so both checks are over long before the resend.
+  let epoch = scan(turns)
+  alerts = makeAlerts({ verifier: async () => ({ health: { version: 1, updatedAt: now, epoch }, watchAlive: true }), retryDelaysMs: [250] })
+  destination(['verifier'])
+  failures = 1
+  await alerts.tick()
+  await settle()
+  assert.deepEqual([types(), failures], [[], 0], 'the first attempt failed')
+  epoch = scan(turns.slice(1), epoch)
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['verifier.deadline_ok'])
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  assert.deepEqual(types(), ['verifier.deadline_ok', 'verifier.deadline_risk'])
+})
+
+test('verifier: a deadline read as slightly further away by an RPC behind the chain is not alerted twice', async () => {
+  const chainNow = Math.floor(now / 1_000)
+  const turn = { id: 'a', endsAt: chainNow + 3 * 3_600 }
+  const scan = (confirmationChainNow: number) => updateVerifierHealth(dir, (current) => ({
+    epoch: epochHealth(current.epoch, { epoch: '7', endsAt: chainNow + 100 * 3_600, confirmations: [turn], confirmationCheckedAt: now, confirmationChainNow }, now),
+  }), now)
+  alerts = makeAlerts({ verifier: async () => ({ health: await readVerifierHealth(dir), watchAlive: true }) })
+  destination(['verifier'])
+  for (const lag of [0, 20, 0]) {
+    await scan(chainNow - lag)
+    await alerts.tick()
+    await settle()
+  }
+  assert.deepEqual(types(), ['verifier.deadline_risk'])
+})
+
+test('verifier: reminders follow their own setting, whatever the workspace\'s says', async () => {
+  const health: VerifierHealthV1 = { version: 1, updatedAt: T0, watch: { pid: 1, intervalMs: 600_000, startedAt: T0, lastTickStartedAt: T0, lastTickFinishedAt: T0 + 1, tickCount: 1 } }
+  alerts = makeAlerts({ verifier: async () => ({ health, watchAlive: false }) })
+  destination(['balance', 'verifier'])
+  balance = { available: '1.00', wallet: '0', stale: false }
+  const tick = async () => { sent = []; await alerts.tick(); await settle(); return types().sort() }
+  const save = (repeatMinutes: number | null, verifierRepeatMinutes?: number | null) => store.setAlertSettings(workspaceId(), {
+    lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes, ...(verifierRepeatMinutes === undefined ? {} : { verifierRepeatMinutes }),
+  })
+  save(null, 60)
+  assert.deepEqual(await tick(), ['balance.low', 'verifier.stopped'])
+  // A workspace admin saves the workspace's settings, which say nothing about the verifier's.
+  save(null)
+  now += 61 * 60_000
+  assert.deepEqual(await tick(), ['verifier.stopped'], 'the verifier\'s reminder is still on')
+  save(60, null)
+  now += 61 * 60_000
+  assert.deepEqual(await tick(), ['balance.low'])
 })

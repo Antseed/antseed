@@ -25,7 +25,7 @@ const SIGNING_SECRET_PREFIX = 'whsec_'
 const VERIFIER_ALERTS_FORBIDDEN_MESSAGE = 'Only organization admins in the default workspace can manage verifier alerts'
 
 export interface AlertDestinationAccess {
-  /** Whether the caller may manage destinations subscribed to host-wide verifier alerts. */
+  /** Whether the caller may manage host-wide verifier alerts: the destinations subscribed to them and their reminders. */
   allowVerifier?: boolean
 }
 
@@ -35,12 +35,13 @@ export function requireVerifierAccess(events: readonly AlertEventGroup[], access
   }
 }
 
-export function alertSettingsView(record: AlertSettingsRecord): AlertSettings {
+export function alertSettingsView(record: AlertSettingsRecord, access?: AlertDestinationAccess): AlertSettings {
   return {
     lowBalance: optionalUsdcToDecimalString(record.lowBalanceUsdc),
     topupTarget: optionalUsdcToDecimalString(record.topupTargetUsdc),
     limitWarnPercent: record.limitWarnPercent,
     repeatMinutes: record.repeatMinutes,
+    ...(access?.allowVerifier ? { verifierRepeatMinutes: record.verifierRepeatMinutes } : {}),
   }
 }
 
@@ -85,20 +86,23 @@ function intOrNull(value: unknown, field: string, min: number, max: number): num
   return value
 }
 
-export function updateAlertSettings(ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, input: Partial<AlertSettingsInput>): AlertSettings {
+export function updateAlertSettings(ctx: ServiceContext, actor: Actor, workspace: WorkspaceRecord, input: Partial<AlertSettingsInput>, access?: AlertDestinationAccess): AlertSettings {
   const lowBalanceUsdc = usdOrNull(input.lowBalanceUsd, 'lowBalanceUsd')
   const topupTargetUsdc = usdOrNull(input.topupTargetUsd, 'topupTargetUsd')
   if (lowBalanceUsdc === 0) throw badRequest('lowBalanceUsd must be more than 0, or empty to turn it off')
   if (topupTargetUsdc !== null && lowBalanceUsdc !== null && topupTargetUsdc <= lowBalanceUsdc) {
     throw badRequest('topupTargetUsd must be more than lowBalanceUsd')
   }
+  const { verifierRepeatMinutes } = input
+  if (verifierRepeatMinutes !== undefined) requireVerifierAccess(['verifier'], access)
   const saved = ctx.store.setAlertSettings(workspace.id, {
     lowBalanceUsdc,
     topupTargetUsdc,
     limitWarnPercent: intOrNull(input.limitWarnPercent, 'limitWarnPercent', 1, 99),
     repeatMinutes: intOrNull(input.repeatMinutes, 'repeatMinutes', 5, 10_080),
+    ...(verifierRepeatMinutes === undefined ? {} : { verifierRepeatMinutes: intOrNull(verifierRepeatMinutes, 'verifierRepeatMinutes', 5, 10_080) }),
   })
-  const view = alertSettingsView(saved)
+  const view = alertSettingsView(saved, access)
   recordAudit(ctx, actor, 'alerts.settings.update', { kind: 'workspace', id: workspace.id, label: workspace.name }, { ...view })
   return view
 }
