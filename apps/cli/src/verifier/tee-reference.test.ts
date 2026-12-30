@@ -625,8 +625,9 @@ test('a search ends although sellers keep failing while it runs', { timeout: 10_
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
   let reads = 0
-  const failing = fetchBut((path) => {
-    if (path.startsWith('/_antseed/verification')) { reads += 1; dropTeeSeller(search, { ...search, peerId: TEE_PEER }) }
+  const failing = fetchBut(async (path) => {
+    // Meanwhile a newer search finds a seller, which fails.
+    if (path.startsWith('/_antseed/verification')) { reads += 1; dropTeeSeller(search, await findTeeSeller(search, fetch, undefined, true)) }
     return null
   })
   assert.equal((await findTeeSeller(search, failing)).peerId, TEE_PEER)
