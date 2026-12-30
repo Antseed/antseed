@@ -197,16 +197,19 @@ describe('agent loop billing and framing regressions', () => {
   }
 
   it('settles successive full agent loops within the output every released buyer counts, without channel churn or a refused request', async () => {
-    // Six calls of 500 tokens each, for a request that allows 500: a buyer counts four times that, 2,000.
+    // Calls of 500 tokens each, for a request that allows 500: a buyer counts four times that, 2,000.
     const paidOutput = 4 * 500;
     let totalCalls = 0;
+    let roundInReq = 0;
     const h = setupStack({
       pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 100 },
       maxPerRequestUsdc: 50_000n,
       upstream: async (req, cb) => {
         totalCalls += 1;
-        const roundInReq = ((totalCalls - 1) % 6) + 1;
-        const isLast = roundInReq === 6;
+        roundInReq += 1;
+        // The model wants five tool rounds, and answers earlier only if it has to.
+        const isLast = roundInReq === 6 || JSON.parse(decoder.decode(req.body)).tool_choice === 'none';
+        if (isLast) roundInReq = 0;
         const delta = isLast
           ? { content: 'Done.' }
           : { tool_calls: [{ index: 0, id: `call_${totalCalls}`, type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
@@ -244,12 +247,14 @@ describe('agent loop billing and framing regressions', () => {
       );
       expect(res.statusCode, `request ${i}`).toBe(200);
       expect(parseResponseUsage(res.body).outputTokens).toBe(paidOutput);
+      expect(decoder.decode(res.body)).toContain('Done.');
       await h.settle();
       // The buyer signed all that the seller charged.
       expect(h.seller.getCumulativeSpend(h.channelId()), `request ${i}`).toBe(BigInt(paidOutput * 100 * i));
       expect(h.buyer.getCumulativeAmount(h.peer.peerId), `request ${i}`).toBe(BigInt(paidOutput * 100 * i));
     }
-    expect(totalCalls).toBe(6 * loops);
+    // All the upstream wrote is paid.
+    expect(totalCalls * 500).toBe(paidOutput * loops);
     await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn);
     await h.settle();
 
@@ -478,6 +483,28 @@ describe('agent loop billing and framing regressions', () => {
     for (const res of answers) expect(decoder.decode(res.body)).toMatch(/Let me look\.[^]*It is 42\./);
     expect(responseAuths).toEqual([VERIFIED, VERIFIED]);
     expect({ spent, signed, settled }).toEqual({ spent: 13_200n, signed: 13_200n, settled: 13_200n });
+  });
+
+  it('a Messages request whose first call fails after its opening is charged the input and output of the answer only', async () => {
+    const messages = 'anthropic-messages';
+    // The first call reports 1,000 input tokens and calls the agent's tool, then its stream reports an error.
+    const failed = `${small(messages, false).split('event: message_delta')[0]}event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}\n\n`;
+    for (const [input, price] of [[1500, 4800n], [700, 2400n]] as const) {
+      const answer = small(messages, true).replace('"input_tokens":1000', `"input_tokens":${input}`);
+      const { answers, spent, signed, settled, responseAuths } = await paidLoop(messages, [failed, answer]);
+      for (const res of answers) expect(decoder.decode(res.body)).toContain('It is 42.');
+      expect(responseAuths).toEqual([VERIFIED, VERIFIED]);
+      expect({ spent, signed, settled }).toEqual({ spent: 2n * price, signed: 2n * price, settled: 2n * price });
+    }
+  });
+
+  it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an agent request (%s) whose calls end their lines with a bare CR is charged for both', async (protocol) => {
+    const inCr = (isLast: boolean) => small(protocol, isLast).replaceAll('\n', '\r');
+    for (const bodies of [[inCr(false), small(protocol, true)], [inCr(false), inCr(true)]]) {
+      const { answers, spent, signed, settled } = await paidLoop(protocol, bodies);
+      for (const res of answers) expect(decoder.decode(res.body)).toContain('It is 42.');
+      expect({ spent, signed, settled }).toEqual({ spent: 13_200n, signed: 13_200n, settled: 13_200n });
+    }
   });
 
   it('a completed chat tool round without usage is charged by estimate, and the buyer signs it', async () => {

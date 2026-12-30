@@ -381,14 +381,16 @@ describe('ant-agent usage and framing regressions', () => {
         expect(text).toBe('');
         for (const { body } of [returned, buffered]) {
           expect(cost(req.body, body)).toBe(6600);
-          // Only the last usage report is another one.
+          // Only the last usage report is another one, and in Messages the opening one, which is an estimate now.
           const [was, is] = [bodies[1]!, decoder.decode(body)].map((each) => each.split(eol + eol));
           expect(is).toHaveLength(was!.length);
-          expect(is!.filter((event, index) => event !== was![index])).toEqual([expect.stringMatching(/2000/)]);
+          expect(is!.filter((event, index) => event !== was![index])).toEqual([...(format === 'messages' ? [expect.stringMatching(/message_start[^]*"estimated":true/)] : []), expect.stringMatching(/2000/)]);
         }
       }
-      // One call: as it came.
-      expect(decoder.decode((await run(returning([bodies[1]!]), path)).returned.body)).toBe(bodies[1]);
+      // One call: as it came, or in Messages at the same price.
+      const { req, returned } = await run(returning([bodies[1]!]), path);
+      expect(cost(req.body, returned.body)).toBe(3300);
+      if (format !== 'messages') expect(decoder.decode(returned.body)).toBe(bodies[1]);
     }
   });
 
@@ -539,7 +541,8 @@ describe('ant-agent usage and framing regressions', () => {
     for (const format of ['chat', 'messages', 'responses'] as const) {
       // Only the agent's prompt, which this upstream repeats, is taken out.
       const plain = await run(scripted([{ body: CALLS_OF[format][1]! }]), PATHS[format]);
-      expect(plain.text).toBe(CALLS_OF[format][1]!.replaceAll('"SECRET"', 'null'));
+      // Messages always reports early, in its opening.
+      if (format !== 'messages') expect(plain.text).toBe(CALLS_OF[format][1]!.replaceAll('"SECRET"', 'null'));
       expect(decoder.decode(plain.returned.body)).toBe(plain.text);
       const early = withEarly(format, 30_000)[1]!;
       const { req, received, text, returned } = await run(scripted([{ body: early }]), PATHS[format]);
@@ -653,29 +656,106 @@ describe('ant-agent usage and framing regressions', () => {
     expect(text).not.toContain('SECRET');
   });
 
-  // What every released buyer counts for one request: four times its output limit, 128,000 tokens without one.
-  it.each([
-    ['max_tokens', PATHS.chat, { max_tokens: 100 }, 400],
-    ['the larger of two limits, for each answer', PATHS.chat, { max_tokens: 50, max_completion_tokens: 100, n: 2 }, 800],
-    ['max_output_tokens', PATHS.responses, { max_output_tokens: 100 }, 400],
-    ['no limit', PATHS.chat, {}, 512_000],
-  ])('a loop reports no more output than a buyer pays for: %s', async (_name, path, limits, paid) => {
-    const isChat = path === PATHS.chat;
-    const each = paid / 4;
-    const call = { id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } };
-    const item = { type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
-    const answerOf = (isLast: boolean) => (isChat
-      ? { choices: [{ index: 0, message: isLast ? { role: 'assistant', content: '42' } : { role: 'assistant', content: null, tool_calls: [call] }, finish_reason: isLast ? 'stop' : 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: each, completion_tokens_details: { reasoning_tokens: each } } }
-      : { status: 'completed', output: [isLast ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '42' }] } : item], usage: { input_tokens: 10, output_tokens: each, output_tokens_details: { reasoning_tokens: each } } });
-    const req = makeReq(path);
+  type Limits = Record<string, unknown>;
+  /** An upstream whose every call writes `each` tokens. It calls the agent's tool until it has `rounds` results or the request forbids tools, then it answers. */
+  function writing(format: 'chat' | 'messages' | 'responses', each: number, rounds: number) {
+    const requests: Limits[] = [];
+    const respond = (req: SerializedHttpRequest, isStream: boolean): SerializedHttpResponse => {
+      const request = JSON.parse(decoder.decode(req.body)) as Limits;
+      const isLast = requests.push(request) > rounds || JSON.stringify(request.tool_choice ?? '').includes('none');
+      const tool = { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
+      const body = {
+        chat: () => {
+          const message = { role: 'assistant', ...(isLast ? { content: 'It is 42.' } : { content: null, tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: tool }] }) };
+          const end = { finish_reason: isLast ? 'stop' : 'tool_calls' };
+          const usage = { prompt_tokens: 10, completion_tokens: each, completion_tokens_details: { reasoning_tokens: each } };
+          return isStream ? sse([[null, { choices: [{ index: 0, delta: message, ...end }] }], [null, { choices: [], usage }], [null, '[DONE]']]) : JSON.stringify({ choices: [{ index: 0, message, ...end }], usage });
+        },
+        responses: () => {
+          const item = isLast ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 42.' }] } : { type: 'function_call', call_id: 'call_1', ...tool };
+          const response = { status: 'completed', output: [item], usage: { input_tokens: 10, output_tokens: each, output_tokens_details: { reasoning_tokens: each } } };
+          return isStream ? sse([['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item }], ['response.completed', { type: 'response.completed', response }]]) : JSON.stringify(response);
+        },
+        messages: () => {
+          const block = isLast ? { type: 'text', text: 'It is 42.' } : { type: 'tool_use', id: 'tu_1', name: tool.name, input: { name: 'facts' } };
+          const usage = { input_tokens: 10, output_tokens: each, output_tokens_details: { thinking_tokens: each } };
+          const stop_reason = isLast ? 'end_turn' : 'tool_use';
+          return isStream ? sse([
+            ['message_start', { type: 'message_start', message: { type: 'message', role: 'assistant', content: [], usage: { input_tokens: 10, output_tokens: 1 } } }],
+            ['content_block_start', { type: 'content_block_start', index: 0, content_block: block }], ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+            ['message_delta', { type: 'message_delta', delta: { stop_reason }, usage }], ['message_stop', { type: 'message_stop' }],
+          ]) : JSON.stringify({ type: 'message', role: 'assistant', content: [block], stop_reason, usage });
+        },
+      }[format]();
+      return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': isStream ? SSE : 'application/json' }, body: encoder.encode(body) };
+    };
+    const inner: Provider = {
+      ...scripted([]),
+      handleRequest: async (req) => respond(req, false),
+      handleRequestStream: async (req, callbacks) => {
+        const response = respond(req, true);
+        callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
+        callbacks.onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
+        return response;
+      },
+    };
+    return { inner, requests };
+  }
+
+  /** The body a request with `limits` is answered with, by the buffered loop and by the streaming one. */
+  async function answersTo(format: 'chat' | 'messages' | 'responses', limits: Limits, each: number, rounds: number) {
+    const req = makeReq(PATHS[format]);
     req.body = encoder.encode(JSON.stringify({ ...JSON.parse(decoder.decode(req.body)), ...limits }));
+    return Promise.all([false, true].map(async (isStream) => {
+      const { inner, requests } = writing(format, each, rounds);
+      const provider = new AntAgentProvider(inner, agent, { maxIterations: rounds });
+      const chunks: Uint8Array[] = [];
+      const returned = isStream ? await provider.handleRequestStream!(req, { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } }) : await provider.handleRequest(req);
+      const body = isStream ? new Uint8Array(Buffer.concat(chunks)) : returned.body;
+      return { requests, text: decoder.decode(body), usage: usageForBilling(req.body, { statusCode: 200, body }).usage };
+    }));
+  }
+
+  // What every released buyer counts for one request: four times its output limit, 128,000 tokens without one.
+  const LIMITS = [
+    ['max_tokens', 'chat', { max_tokens: 100 }, 100],
+    ['the larger of two limits, for each answer', 'chat', { max_tokens: 50, max_completion_tokens: 100, n: 2 }, 200],
+    ['max_output_tokens', 'responses', { max_output_tokens: 100 }, 100],
+    ['max_tokens of Messages', 'messages', { max_tokens: 100 }, 100],
+    ['no limit', 'chat', {}, 128_000],
+  ] as const;
+  it.each(LIMITS)('a loop writes no more output than a buyer pays for, and all of it is billed: %s', async (_name, format, limits, each) => {
     passMinutes();
     for (const rounds of [2, 5, 8]) {
-      const inner = scripted([...Array(rounds).fill(false), true].map((isLast: boolean) => ({ body: JSON.stringify(answerOf(isLast)), stream: false })));
-      const { body } = await new AntAgentProvider(inner, agent, { maxIterations: rounds }).handleRequest(req);
-      const output = Math.min(rounds + 1, 4) * each;
-      expect(usageForBilling(req.body, { statusCode: 200, body }).usage).toMatchObject({ inputTokens: 10 * (rounds + 1), outputTokens: output });
-      expect(JSON.stringify(JSON.parse(decoder.decode(body)).usage)).toContain(`"reasoning_tokens":${output}`);
+      for (const { requests, text, usage } of await answersTo(format, limits, each, rounds)) {
+        const calls = Math.min(rounds + 1, 4);
+        expect(requests).toHaveLength(calls);
+        expect(usage).toMatchObject({ inputTokens: 10 * calls, outputTokens: each * calls });
+        expect(text).toMatch(new RegExp(`"(reasoning|thinking)_tokens":${each * calls}\\b`));
+        expect(text).toContain('It is 42.');
+        // Every call may write as much as the buyer allowed: any of them can be the answer.
+        for (const request of requests) expect(request).toMatchObject(limits);
+        // The model is told to answer only where the budget ends the loop.
+        expect(requests.map(({ tool_choice }) => tool_choice).filter(Boolean)).toEqual(rounds > 2 ? [format === 'messages' ? { type: 'none' } : 'none'] : []);
+      }
+    }
+  });
+
+  it.each(LIMITS)('a loop whose calls write little keeps all its tool rounds: %s', async (_name, format, limits, each) => {
+    passMinutes();
+    for (const { requests, usage } of await answersTo(format, limits, each / 5, 5)) {
+      expect(requests).toHaveLength(6);
+      expect(requests.at(-1)).not.toHaveProperty('tool_choice');
+      expect(usage.outputTokens).toBe(6 * each / 5);
+    }
+  });
+
+  it('the last call of a spent budget can still call the buyer\'s own tools', async () => {
+    passMinutes();
+    const tools = [{ type: 'function', function: { name: 'get_weather', parameters: {} } }];
+    for (const { requests } of await answersTo('chat', { max_tokens: 100, tools }, 100, 5)) {
+      expect(requests).toHaveLength(4);
+      expect(requests.at(-1)).not.toHaveProperty('tool_choice');
     }
   });
 

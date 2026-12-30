@@ -115,6 +115,13 @@ export function injectTools(
   return { ...body, tools: existing };
 }
 
+/** The body of a call that has to answer: it may call no tool. One that also has tools of the buyer stays as it is, because the answer can be a call of those. */
+export function withoutToolCalls(body: Record<string, unknown>, format: RequestFormat): Record<string, unknown> {
+  const tools = Array.isArray(body.tools) ? (body.tools as ({ name?: unknown; function?: { name?: unknown } } | null)[]) : [];
+  if (tools.length === 0 || !tools.every((tool) => isInternal(tool?.function ?? tool))) return body;
+  return { ...body, tool_choice: format === 'anthropic' ? { type: 'none' } : 'none' };
+}
+
 // ─── Response inspection ────────────────────────────────────────
 
 /**

@@ -178,6 +178,9 @@ function expectPaid(body: Uint8Array, format: Format, price: number, answer = AN
   }
 }
 
+/** `text` without the mark of reports that count only until the last one. */
+const unmarked = (text: string): string => text.replaceAll(',"estimated":true', '');
+
 /** What the buyer gets of a loop that is not totalled: of each call, what comes before its agent tool call. */
 const untotalled = (bodies: string[]): string => bodies.map((body, i) => {
   const events = body.split(/(?<=\n\n)/);
@@ -417,7 +420,7 @@ describe('agent loop usage of a complete answer', () => {
     ['responses', 'responses', responsesSse(false, USAGE), mixedResponses, null],
   ])('an answer that is hidden from the agent\'s tool name on costs what it did before, and ends once (%s)', async (_name, format, first, last, price) => {
     const { received, text, ends, returned } = await stream(scriptedProvider([first, last], { chunkBytes: 37 }), format);
-    expect(text).toBe(untotalled([first, last]));
+    expect(unmarked(text)).toBe(untotalled([first, last]));
     expect(text).not.toMatch(/antseed_|SECRET/);
     if (price !== null) expect(cost(received, format)).toBe(price);
     expect(ends).toBe(1);
@@ -480,7 +483,7 @@ describe('agent loop usage of a complete answer', () => {
     const text = answer.split(/(?<=\n\n)/).slice(1, { anthropic: 4, chat: 2, responses: 3 }[format]);
     for (const last of [second, [start, ...text, ...tool].join(''), second.replaceAll('{\\"name\\":\\"facts\\"}', '{\\"name\\":')]) {
       const { text: received, ends } = await stream(scriptedProvider([first, last]), format, 1);
-      expect(received).toBe(untotalled([first]) + last.split(/(?<=\n\n)/).filter((event) => !/message_start|response\.created/.test(event)).join(''));
+      expect(unmarked(received)).toBe(untotalled([first]) + last.split(/(?<=\n\n)/).filter((event) => !/message_start|response\.created/.test(event)).join(''));
       expect(ends).toBe(1);
     }
   });
@@ -884,7 +887,7 @@ describe('agent loop usage of an irregular loop', () => {
     const { received, text } = await stream(scriptedProvider(bodies), 'anthropic');
     // As before: the first call's input and the last call's output.
     expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
-    expect(text).toContain('"usage":{"output_tokens":500}');
+    expect(text).toContain('"usage":{"output_tokens":500,"estimated":true}');
   });
 
   it('a Messages stream that ends without a stop reason keeps its price', async () => {
@@ -936,7 +939,6 @@ describe('agent loop usage of an irregular loop', () => {
     ['one of two chat choices is cut off', 'chat', [chatCall, sse([[null, { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: chatUsage }], [null, { choices: [{ index: 1, delta: { content: 'cut' }, finish_reason: null }], usage: null }]])], 3300],
     ['an event after the last readable usage report is not valid JSON', 'chat', [chatCall, chatAnswer.replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],${oneUsage}`).replace('"choices":[],"usage":{', '"choices":[],"usage":\ndata: garbage{')], 3300],
     ['the answer is cut inside its usage event', 'chat', [chatCall, chatEnd.replace(/\n$/, '')], 3300],
-    ['a tool round is cut inside its usage event', 'chat', [chatCall.replace(/\n\ndata: \[DONE\]\n\n$/, '\n'), chatAnswer], 3300],
     ['the finish reason is a number', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":1')], 3300],
     ['the finish reason is empty', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":""')], 3300],
     ['the stop reason is true', 'anthropic', [messagesCall, messagesAnswer.replace('"stop_reason":"end_turn"', '"stop_reason":true').replace(/event: message_stop[^]*/, '')], 3300],
@@ -946,9 +948,14 @@ describe('agent loop usage of an irregular loop', () => {
     for (const maxIterations of [5, bodies.length - 1]) {
       const { received, text } = await stream(scriptedProvider(bodies), format, maxIterations);
       // A report that more of the answer follows is an estimate until the call is over.
-      expect(text.replace(',"estimated":true', '')).toBe(untotalled(bodies));
+      expect(unmarked(text)).toBe(untotalled(bodies));
       expect(cost(received, format)).toBe(price);
     }
+  });
+
+  it('a chat tool round that is cut inside its usage event is not charged', async () => {
+    const { received } = await stream(scriptedProvider([chatCall.replace(/\n\ndata: \[DONE\]\n\n$/, '\n'), chatAnswer]), 'chat');
+    expectPaid(received, 'chat', 3300);
   });
 
   it('a chat tool round with an estimate of the upstream alone costs that estimate', async () => {
@@ -1115,11 +1122,37 @@ describe('agent loop usage of an irregular loop', () => {
     }
   });
 
-  // The reader buyer and seller bill by ends a line at LF only.
-  it.each([['anthropic', [true, true, false], 7500], ['anthropic', [false, false, true], 6315], ['chat', [true, true, false], 10_160], ['responses', [true, true, false], 10_160], ['responses', [false, false, true], 0]] as const)('%s calls with bare CR line endings (%j) keep their price', async (format, inCr, price) => {
-    const { received, text } = await stream(scriptedProvider(STREAMS[format].map((body, call) => (inCr[call] ? body.replaceAll('\n', '\r') : body)), { chunkBytes: 37 }), format);
-    expect(text.replaceAll('\r', '\n')).toBe(untotalled(STREAMS[format]));
-    expect(cost(received, format)).toBe(price);
+  // The reader buyer and seller bill by ends a line at LF only, so the buyer gets no other line ending than LF and CRLF.
+  it.each((['anthropic', 'chat', 'responses'] as const).flatMap((format) => [[true, true, false], [false, true, false], [false, false, true], [true, true, true]].map((inCr) => [format, inCr] as const)))('%s calls with bare CR line endings (%j) cost every call', async (format, inCr) => {
+    const bodies = STREAMS[format].map((body, call) => (inCr[call] ? body.replaceAll('\n', '\r') : body));
+    for (const maxIterations of [5, 2]) {
+      const { received, returned, text } = await stream(scriptedProvider(bodies, { chunkBytes: 37 }), format, maxIterations);
+      expect(text).not.toMatch(/\r(?!\n)/);
+      expectPaid(received, format, TOTAL_COST);
+      expect(decoder.decode(returned)).toBe(text);
+    }
+  });
+
+  it.each(['anthropic', 'chat', 'responses'] as const)('one %s call with bare CR line endings costs what it reports, sent or only returned', async (format) => {
+    const body = STREAMS[format][2]!;
+    const inner = scriptedProvider([]);
+    inner.handleRequestStream = async (req) => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(body.replaceAll('\n', '\r')) });
+    for (const answer of [(await stream(scriptedProvider([body.replaceAll('\n', '\r')]), format)).received, (await stream(inner, format)).returned]) expectPaid(answer, format, cost(encoder.encode(body), format));
+  });
+
+  it('the opening of a failed Messages round is not charged, also if the answer opens without usage', async () => {
+    const [opening] = anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, {}).split(/(?=event: message_delta)/);
+    for (const [start, delta, price] of [
+      [{ input_tokens: 1500, output_tokens: 1 }, { output_tokens: 20 }, 4800],
+      [{ input_tokens: 700, output_tokens: 1 }, { output_tokens: 20 }, 2400],
+      [{}, { input_tokens: 700, output_tokens: 20 }, 2400],
+    ] as const) {
+      for (const maxIterations of [5, 1]) {
+        const { received, returned } = await stream(scriptedProvider([opening! + ERROR, anthropicSse(true, start, delta)]), 'anthropic', maxIterations);
+        expectPaid(received, 'anthropic', price);
+        expect(decoder.decode(returned)).toBe(decoder.decode(received));
+      }
+    }
   });
 
   it('a cancelled Responses JSON result with usage and an agent tool call keeps its price', async () => {
@@ -1167,9 +1200,21 @@ describe('agent loop pass-through', () => {
     expect(decoder.decode(returned)).toBe(STREAMS.chat[2]);
   });
 
-  it('a request answered in one call is passed through byte for byte', async () => {
-    const { received, returned } = await stream(scriptedProvider([STREAMS.anthropic[2]!], { chunkBytes: 37 }), 'anthropic');
-    expect(decoder.decode(received)).toBe(STREAMS.anthropic[2]);
-    expect(decoder.decode(returned)).toBe(STREAMS.anthropic[2]);
+  it.each(['chat', 'responses'] as const)('a request answered in one call is passed through byte for byte (%s)', async (format) => {
+    const { received, returned } = await stream(scriptedProvider([STREAMS[format][2]!], { chunkBytes: 37 }), format);
+    expect(decoder.decode(received)).toBe(STREAMS[format][2]);
+    expect(decoder.decode(returned)).toBe(STREAMS[format][2]);
+  });
+
+  it('a Messages request answered in one call says at its end what it costs, and all else is passed through', async () => {
+    const answer = STREAMS.anthropic[2]!;
+    const { received, returned, text } = await stream(scriptedProvider([answer], { chunkBytes: 37 }), 'anthropic');
+    expect(decoder.decode(returned)).toBe(text);
+    expect(cost(received, 'anthropic')).toBe(cost(encoder.encode(answer), 'anthropic'));
+    // The opening keeps its counts for the client, as an estimate: the call can still fail.
+    expect(text).toContain('"usage":{"input_tokens":170,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":1,"estimated":true}');
+    expect(text).toContain('"usage":{"input_tokens":170,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":500}');
+    const withoutUsage = (body: string) => body.replace(/"usage":\{[^}]*\}/g, '');
+    expect(withoutUsage(text)).toBe(withoutUsage(answer));
   });
 });

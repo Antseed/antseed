@@ -1,6 +1,6 @@
 # @antseed/ant-agent
 
-`AntAgentProvider` wraps a seller's `Provider`, adds a persona, guardrails and `antseed_*` tools to each request, and runs a tool loop against the inner provider. `antseed seller start` applies it when `seller.agentDir` is set. From `@antseed/node` it uses types, `usageForBilling`, the reader buyer and seller bill by, and `boundedUsage`, the most a buyer counts for one request.
+`AntAgentProvider` wraps a seller's `Provider`, adds a persona, guardrails and `antseed_*` tools to each request, and runs a tool loop against the inner provider. `antseed seller start` applies it when `seller.agentDir` is set. From `@antseed/node` it uses types, `usageForBilling`, the reader buyer and seller bill by, `boundedUsage`, the most a buyer counts for one request, and `outputBudget`, the output part of it.
 
 ## Inside
 
@@ -29,12 +29,13 @@
 ## Traps
 
 - Discovery fields were dropped twice (`serviceCapabilities`, `serviceUnitBillingModels`), so agent sellers announced no capabilities or unit billing. Forward every new `Provider` field.
-- After `maxIterations` the streaming loop makes one more call with the `antseed_*` tools still in the body and forwards every chunk unfiltered.
+- After the last tool round the streaming loop makes one more call with the `antseed_*` tools still in the body and forwards every chunk unfiltered.
+- A buyer pays for four times the output limit of its request. A tool round starts only if there is room for it and for an answer after it, both of full length (`hasRoomForRound`), so an agent whose calls write much gets fewer rounds than `maxIterations`. Where that ends the loop, the last call forbids tools, unless the buyer sent some of its own. Never lower the output limit of a call instead: any call can turn out to be the answer.
 - If `handleRequestStream` throws before the buyer has a part of the answer, the loop retries through `inner.handleRequest` and ends like any other answer: as events if the stream began, with the opening event if the buyer has the headers only, else as the retry returned it. After a part of the answer it sends a failure event and does not retry. The call after `maxIterations` has no retry: it throws.
 - No answer of an agent reports more input or output than a buyer counts for one request (`boundedUsage` in `packages/buyer-core/src/estimated-usage.ts`, called in `src/usage.ts`), not even in an early event such as `message_start`: buyer and seller bill by the largest report of a stream. Raising that bound raises what agents claim, and buyers already released would refuse it: raise it only for buyers that say they accept more.
 - Streams are read event by event. What the loop runs a tool from and what it hides from the buyer has to come from the same reading (`readEvent` in `src/sse-parser.ts`): a second way to read an event shows the buyer calls that the loop runs.
 - Every call that completes adds what `usageForBilling` counts for it, which for a chat call without a usage report is an estimate: of a tool round from the request the upstream got, of the answer from the buyer's request. A call that breaks off or fails adds nothing.
-- A usage report that is sent while its call goes on is marked `estimated`, because the call can still fail and buyer and seller bill the largest report that is not an estimate. Never forward one unmarked, except in `message_start`, the only place a Messages stream has its input.
+- A usage report that is sent while its call goes on is marked `estimated`, because the call can still fail and buyer and seller bill the largest report that is not an estimate. That includes the one in `message_start`, so the last report of a Messages stream always has the input too.
 - When the loop ends an open stream with a failure of its own, it returns a status of 400 or more. The node charges nothing for that, and signs the status the stream began with.
 - In OpenAI format the system `content` is assumed to be a string; a content-parts array becomes `[object Object]`.
 - Manifest tools run seller-supplied code in the seller process via `import()`.

@@ -18,6 +18,7 @@ import {
   appendToolLoop,
   isInternal,
   TOOL_PREFIX,
+  withoutToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { isEventStream, parseSSEResponse, readEvent, separateEvents, SSE_EVENT_DELIMITER, unreadableIn, type Item } from './sse-parser.js';
@@ -29,7 +30,7 @@ const decoder = new TextDecoder();
 const DEFAULT_MAX_ITERATIONS = 5;
 
 export interface AgentLoopOptions {
-  /** Maximum tool-call rounds before forcing a final request. Total LLM calls = maxIterations + 1. Default: 5. */
+  /** Maximum tool-call rounds before forcing a final request. Total LLM calls = maxIterations + 1, or fewer if they write more than the buyer pays for. Default: 5. */
   maxIterations?: number;
   /** Additional tools available to the agent loop. Auto-prefixed with `antseed_`. */
   tools?: AntAgentTool[];
@@ -208,7 +209,7 @@ export async function runAgentLoop(
   // Force non-streaming for the buffered loop
   delete body.stream;
 
-  for (let i = 0; i < maxIterations; i++) {
+  for (let i = 0; i < maxIterations && usage.hasRoomForRound(); i++) {
     debugLog(`${reqTag}: loop iteration ${i + 1}/${maxIterations}`);
 
     const augReq: SerializedHttpRequest = {
@@ -237,8 +238,9 @@ export async function runAgentLoop(
     body = appendToolLoop(body, responseBody, results, format);
   }
 
-  // Max iterations — one final call
-  debugLog(`${reqTag}: max iterations (${maxIterations}) reached`);
+  // Out of iterations or output budget — one final call
+  debugLog(`${reqTag}: tool rounds ended after ${usage.calls} of ${maxIterations}, making final call`);
+  if (!usage.hasRoomForRound()) body = withoutToolCalls(body, format);
   const finalReq: SerializedHttpRequest = {
     ...req,
     body: encoder.encode(JSON.stringify(body)),
@@ -322,10 +324,9 @@ export async function runAgentLoopStream(
   /** What of a call's event the buyer may see. */
   const visible = (event: string): string => (format === 'openai-responses' ? withoutAgentRequest(event, buyerInstructions) : event);
 
-  for (let i = 0; i < maxIterations; i++) {
+  for (let i = 0; i < maxIterations && usage.hasRoomForRound(); i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
 
-    const isLastAllowedIteration = i === maxIterations - 1;
     const augReq: SerializedHttpRequest = {
       ...req,
       body: encoder.encode(JSON.stringify({ ...body, stream: true })),
@@ -393,15 +394,11 @@ export async function runAgentLoopStream(
     const results = await executeTools(action.internalCalls, agent.tools);
     debugLog(`${reqTag}: stream iteration ${i + 1} — tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
     body = appendToolLoop(body, responseBody, results, format);
-
-    // If this was the last allowed iteration, break to make a final streaming call
-    if (isLastAllowedIteration) {
-      debugLog(`${reqTag}: max iterations (${maxIterations}) reached, making final streaming call`);
-      break;
-    }
   }
 
-  // Final streaming call after max iterations (or maxIterations=0)
+  // Out of iterations (maxIterations can be 0) or output budget — one final streaming call
+  debugLog(`${reqTag}: tool rounds ended after ${usage.calls} of ${maxIterations}, making final streaming call`);
+  if (!usage.hasRoomForRound()) body = withoutToolCalls(body, format);
   const finalReq: SerializedHttpRequest = {
     ...req,
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),

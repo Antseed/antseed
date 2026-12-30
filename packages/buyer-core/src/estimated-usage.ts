@@ -184,6 +184,11 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
 const AGENT_OUTPUT_MULTIPLIER = 4;
 /** The output limit of a request that sets none: above what any current model writes in one answer. */
 const DEFAULT_OUTPUT_LIMIT = 128_000;
+/** The output a request pays for: of one upstream call, and of all calls a seller-side agent makes for it. `requestedOutputLimit` is the limit the request set, or 0. */
+export function outputBudget(requestedOutputLimit: number): { perCall: number; total: number } {
+  const perCall = requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT;
+  return { perCall, total: perCall * AGENT_OUTPUT_MULTIPLIER };
+}
 /** Output tokens any answer may report, however fast it came. */
 const OUTPUT_TOKEN_ALLOWANCE = 32_768;
 /** Input tokens a seller may add to any request, however fast it answered, before the per-second allowance. */
@@ -220,8 +225,7 @@ export function boundedUsage(
 ): ResponseUsage {
   const seconds = elapsedMs === undefined ? Infinity : Math.max(0, elapsedMs) / 1000;
   const timeLimit = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
-  const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
-  const maxOutput = Math.min(timeLimit, requestLimit);
+  const maxOutput = Math.min(timeLimit, outputBudget(requestedOutputLimit).total);
   const maxInput = Math.ceil(requestBytes + Math.min(ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND, MAX_ADDED_INPUT_TOKENS));
   const withinBounds = usage.outputTokens <= maxOutput
     && usage.inputTokens <= maxInput
