@@ -808,6 +808,30 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(second.onChainDiffServices).toEqual([]);
     });
 
+    it('answers a peer from the last good read after a failed refresh only when that read covered all its services', async () => {
+      const node = new AntseedNode({ role: 'buyer' });
+      (node as any)._trustSignalsClient = trustClient(async (sellers: string[]) => new Map(sellers
+        .map((seller) => [seller, signals({ agentId: 7 })])));
+      const readServiceVerdicts = vi.fn(async () => new Map([[7, { diff: ['a'], same: ['b'], agent: { sameCount: 1, diffCount: 1, pointsMultiplierBps: 5_000 } }]]));
+      (node as any)._verificationSignalsClient = { readServiceVerdicts };
+      await (node as any)._enrichPeersWithOnChainStats([pricedPeer('a'.repeat(40), ['a', 'b'])]);
+      const { fetchedAt } = (node as any)._verificationStatusCache.get(7);
+
+      readServiceVerdicts.mockRejectedValue(new Error('RPC unavailable'));
+      const covered = pricedPeer('a'.repeat(40), ['a']);
+      const partly = pricedPeer('b'.repeat(40), ['a', 'c']);
+      // What an earlier read said of this peer is not an answer for its services now either.
+      Object.assign(partly, { onChainDiffServices: [], onChainSameServices: ['a'], onChainVerificationFetchedAt: fetchedAt, onChainVerificationStatus: { sameCount: 1, diffCount: 0, pointsMultiplierBps: 12_000 } });
+      await (node as any)._enrichPeersWithOnChainStats([covered, partly]);
+
+      expect(readServiceVerdicts).toHaveBeenCalledTimes(2);
+      expect(covered).toMatchObject({ onChainDiffServices: ['a'], onChainSameServices: [], onChainVerificationFetchedAt: fetchedAt });
+      for (const field of ['onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt'] as const) {
+        expect(partly[field]).toBeUndefined();
+      }
+      expect(partly.trust?.verification).toBeNull();
+    });
+
     it('reuses a fresh read and refreshes after the TTL', async () => {
       const readDiffServices = vi.fn(async () => new Map([[7, ['gpt-6.1-sol']]]));
       const node = setup(readDiffServices);

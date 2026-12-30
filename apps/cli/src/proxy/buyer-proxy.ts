@@ -872,9 +872,12 @@ function chainReadAt(peer: PeerInfo): number | null {
   return peer.onChainStatsFetchedAt ?? ('onChainReputationScore' in peer ? 0 : null)
 }
 
-/** Whether something found out at `at` replaces what is known from `knownAt`. A known time in the future is a clock error. */
+/**
+ * Whether something found out at `at` replaces what is known from `knownAt`. The clock can have stepped back a little
+ * since then, so a known time slightly ahead still orders the two; one further ahead is a clock error.
+ */
 function replacesKnown(at: number | null | undefined, knownAt: number | null | undefined, now: number): boolean {
-  return typeof at === 'number' && (typeof knownAt !== 'number' || knownAt > now || at >= knownAt)
+  return typeof at === 'number' && (typeof knownAt !== 'number' || knownAt > now + MAX_CLOCK_AHEAD_MS || at >= knownAt)
 }
 
 function sellerContractKey(metadata: PeerMetadata | undefined): string | null {
@@ -957,12 +960,19 @@ function verdictReadsOf(peer: PeerInfo): AgentVerdicts[] {
     sameServices: peer.onChainSameServices, status: peer.onChainVerificationStatus }]
 }
 
+/** What still counts of `read`: its live DIFF verdicts, and everything else while the read itself is live. */
+function livePart(read: AgentVerdicts, now: number): AgentVerdicts | null {
+  const diffs = read.diffs?.filter((diff) => isLiveRead(diff, now))
+  if (isLiveRead(read, now)) return { ...read, diffs }
+  return diffs?.length ? { agentId: read.agentId, fetchedAt: read.fetchedAt, diffs } : null
+}
+
 /** What still counts of `read` once the seller uses another agent id: DIFF penalties, never SAME verdicts or a bonus. */
-function penaltiesOf({ agentId, fetchedAt, diffs, status }: AgentVerdicts, now: number): AgentVerdicts | null {
-  const liveDiffs = diffs?.filter((diff) => isLiveRead(diff, now)) ?? []
-  if (!isLiveRead({ fetchedAt }, now) || (liveDiffs.length === 0 && !isPenaltyStatus(status))) return null
-  return { agentId, fetchedAt, diffs: liveDiffs,
-    ...(status ? { status: { ...status, pointsMultiplierBps: Math.min(multiplierOf(status), VERIFICATION_POINTS_BPS) } } : {}) }
+function penaltiesOf(read: AgentVerdicts, now: number): AgentVerdicts | null {
+  const live = livePart(read, now)
+  if (!live || (!live.diffs?.length && !isPenaltyStatus(live.status))) return null
+  const { agentId, fetchedAt, diffs, status } = live
+  return { agentId, fetchedAt, diffs, ...(status ? { status: { ...status, pointsMultiplierBps: Math.min(multiplierOf(status), VERIFICATION_POINTS_BPS) } } : {}) }
 }
 
 /**
@@ -975,19 +985,19 @@ function applyVerdictReads(peer: PeerInfo, reads: readonly AgentVerdicts[], now:
   const agentId = peer.onChainAgentId ?? 0
   const latest = reads.find((read) => read.agentId === agentId)
   const own = latest && { ...latest, diffs: latest.diffs?.filter((diff) => diff.fetchedAt === latest.fetchedAt || isLiveRead(diff, now)) }
-  const ownLive = own && isLiveRead(own, now) ? [own] : []
+  const ownLive = own ? livePart(own, now) : null
   const earlier = reads.flatMap((read) => (read.agentId === agentId ? null : penaltiesOf(read, now)) ?? [])
-  const live = [...ownLive, ...earlier]
+  const live = [...(ownLive ? [ownLive] : []), ...earlier]
 
   let effective: Omit<AgentVerdicts, 'agentId' | 'diffs'> & { diffServices?: string[] } | undefined = own && { ...own, diffServices: own.diffs?.map((diff) => diff.service) }
-  if (earlier.length > 0 || ownLive.some((read) => read.diffs?.some((diff) => diff.fetchedAt !== read.fetchedAt))) {
+  if (earlier.length > 0 || ownLive?.diffs?.some((diff) => diff.fetchedAt !== ownLive.fetchedAt)) {
     // All of them apply: every DIFF verdict and the strictest multiplier, as long as the latest penalty is live.
     const diffs = live.flatMap((read) => read.diffs ?? [])
     const diffServices = [...new Set(diffs.map((diff) => diff.service))]
     effective = {
       fetchedAt: Math.max(...[...diffs, ...live.filter((read) => isPenaltyStatus(read.status))].map((penalty) => penalty.fetchedAt)),
       diffServices,
-      sameServices: ownLive[0]?.sameServices?.filter((service) => !diffServices.includes(service)),
+      sameServices: ownLive?.sameServices?.filter((service) => !diffServices.includes(service)),
       status: live.map((read) => read.status).reduce((strictest, status) => multiplierOf(status) < multiplierOf(strictest) ? status : strictest),
     }
     peer.onChainAgentVerdicts = own ? [own, ...earlier] : earlier
@@ -1011,7 +1021,7 @@ function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo | null
     // The read says nothing about a service the report does not list: a live DIFF verdict on it stays, with its own time.
     const covered = new Set([...advertisedVerificationKeys(report), ...(read.diffs ?? []).map((diff) => diff.service)])
     const uncovered = known?.diffs?.filter((diff) => !covered.has(diff.service) && isLiveRead(diff, now)) ?? []
-    const latest = { ...read, status: read.status ?? known?.status, diffs: uncovered.length > 0 ? [...(read.diffs ?? []), ...uncovered] : read.diffs }
+    const latest = { ...read, status: read.status ?? (known && isLiveRead(known, now) ? known.status : undefined), diffs: uncovered.length > 0 ? [...(read.diffs ?? []), ...uncovered] : read.diffs }
     reads = [latest, ...reads.filter((entry) => entry !== known)]
   }
   applyVerdictReads(merged, reads, now)

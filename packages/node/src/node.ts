@@ -1710,12 +1710,14 @@ export class AntseedNode extends EventEmitter {
         this._verificationStatusCache.set(agentId, { services: [...services], diffServices: verdicts.diff, sameServices: verdicts.same, agent: verdicts.agent, fetchedAt });
       }
     }
-    // The cache now holds this read where it succeeded and the last good read
-    // where it failed; a failed read older than the stale window fails open.
+    // The cache now holds this read where it succeeded and the last good read where it failed. That
+    // one fails open once it is older than the stale window, and says nothing about a peer with a
+    // service it did not cover: no verdicts then, rather than an empty list that reads as "no DIFF".
     for (const target of targets) {
       if (!stale.has(target.agentId)) continue;
       const entry = this._verificationStatusCache.get(target.agentId);
-      if (!entry || fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) {
+      if (!entry || fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS
+        || !target.services.every((service) => entry.services.includes(service))) {
         delete target.peer.onChainDiffServices;
         delete target.peer.onChainSameServices;
         delete target.peer.onChainVerificationStatus;
