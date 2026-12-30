@@ -53,6 +53,7 @@ import {
   type FinalUnitBillingResult,
 } from './unit-billing.js';
 import { AntseedRequestError, buyerFault, faultCodeOf, peerFault } from './errors.js';
+import { withHighestReserve } from './total-budget.js';
 
 export interface BuyerNegotiatorConfig {
   /**
@@ -191,7 +192,7 @@ function externalAmounts({ cumulativeAmount, reserveMaxAmount, reserveDeadline, 
  * The row an external header is stored as under a total budget. `row` is what
  * the header alone says and `existing` what is stored: the channel keeps the
  * highest spend and the highest reserve signed for it, each with the signature
- * it was signed with, so it never counts with less than before.
+ * it was signed with.
  */
 function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload, amounts: ExternalAmounts): StoredChannel {
   const { reserveBatch: batch } = payload;
@@ -214,39 +215,38 @@ function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, 
     merged.workerCreditDue = undefined;
   }
 
+  // The reserve that can be replayed: the stored one, unless the header signs a higher or later one.
   const confirmed = BigInt(existing?.confirmedReserveAmount ?? '0');
-  let highest: { reserve: bigint; fields: Partial<StoredChannel> } | null = null;
-  if (existing && (existing.reserveMaxAmount != null || existing.confirmedReserveAmount != null)) {
-    const { reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount } = existing;
-    highest = {
-      reserve: highestOf(BigInt(reserveMaxAmount ?? '0'), confirmed),
-      fields: { reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount },
-    };
-  }
-  const offer = (reserve: bigint, fields: Partial<StoredChannel>): void => {
-    // The same reserve signed again counts from its later deadline.
-    const later = (fields.latestReserveDeadline ?? 0) > (highest?.fields.latestReserveDeadline ?? 0);
-    if (!highest || reserve > highest.reserve || (reserve === highest.reserve && later)) {
-      highest = { reserve, fields: { reserveMaxAmount: reserve.toString(), ...(confirmed > 0n ? { confirmedReserveAmount: confirmed.toString() } : {}), ...fields } };
-    }
+  let reserve: Partial<StoredChannel> = {
+    reserveMaxAmount: existing?.reserveMaxAmount,
+    latestReserveAuthSig: existing?.latestReserveAuthSig,
+    latestReserveDeadline: existing?.latestReserveDeadline,
+    reserveAuthPending: existing?.reserveAuthPending,
+    confirmedReserveAmount: existing?.confirmedReserveAmount,
   };
-  const signed = (reserve: bigint, signature: string, deadline: number | null | undefined): Partial<StoredChannel> => ({
-    latestReserveAuthSig: signature,
-    latestReserveDeadline: deadline,
-    reserveAuthPending: reserve > confirmed,
-    confirmedReserveAmount: confirmed.toString(),
-  });
-  // Without its salt a reserve cannot be replayed: only its amount is kept.
-  if (amounts.reserve !== null) offer(amounts.reserve, payload.reserveSalt ? signed(amounts.reserve, payload.spendingAuthSig, row.latestReserveDeadline) : {});
-  if (batch) offer(amounts.batch!.reserve, signed(amounts.batch!.reserve, batch.reserveAuthSig, batch.deadline));
-  return {
+  const offer = (amount: bigint, signature: string, deadline: number): void => {
+    const stored = highestOf(BigInt(reserve.reserveMaxAmount ?? '0'), confirmed);
+    if (amount < stored || (amount === stored && deadline <= (reserve.latestReserveDeadline ?? 0))) return;
+    reserve = {
+      reserveMaxAmount: amount.toString(),
+      latestReserveAuthSig: signature,
+      latestReserveDeadline: deadline,
+      reserveAuthPending: amount > confirmed,
+      confirmedReserveAmount: confirmed.toString(),
+    };
+  };
+  if (amounts.reserve !== null && payload.reserveSalt) offer(amounts.reserve, payload.spendingAuthSig, row.deadline);
+  if (batch) offer(amounts.batch!.reserve, batch.reserveAuthSig, batch.deadline);
+  return withHighestReserve({
     ...merged,
-    ...(highest as { fields: Partial<StoredChannel> } | null)?.fields,
+    ...reserve,
+    // Every reserve of the header counts, also one that cannot be replayed without its salt.
+    highestReserveAmount: highestOf(amounts.reserve ?? 0n, amounts.batch?.reserve ?? 0n).toString(),
     reserveSalt: existing?.reserveSalt ?? payload.reserveSalt,
     initialReserveAmount: existing?.initialReserveAmount ?? row.initialReserveAmount,
     // Any reserve signed for it may still land until the last of their deadlines.
     deadline: Math.max(row.deadline, existing?.deadline ?? 0, batch?.deadline ?? 0),
-  };
+  }, existing);
 }
 
 function highestOf(...amounts: bigint[]): bigint {
@@ -1255,10 +1255,18 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    // What the negotiation below opens with, not what the seller suggests. A
-    // used-up total budget is refused here: more deposits would not help.
+    // What the negotiation below opens with, not what the seller suggests. With
+    // the total budget used up, the deposits do not matter: another request may
+    // be opening this seller's channel with it, so the negotiation joins that
+    // one, or refuses.
+    let budgetUsedUp = false;
     if (requestedReserveAmount != null && paymentRequirements) {
-      requestedReserveAmount = await this._withinTotalBudget(requestedReserveAmount, safeBigInt(paymentRequirements.minBudgetPerRequest) ?? 0n);
+      try {
+        requestedReserveAmount = await this._withinTotalBudget(requestedReserveAmount, safeBigInt(paymentRequirements.minBudgetPerRequest) ?? 0n);
+      } catch (err) {
+        if (faultCodeOf(err) !== 'buyer-budget-too-low') throw err;
+        budgetUsedUp = true;
+      }
     }
 
     // Check on-chain balance before sending ReserveAuth. The seller locks the full
@@ -1267,7 +1275,9 @@ export class BuyerPaymentNegotiator {
     // noisy 402/auth-rejection retry loop. Skipped while the chain RPC is known
     // to be unreachable: the check is best-effort, and negotiation itself only
     // signs off-chain — a seller that can reach the chain still settles fine.
-    if (this._isChainReachable && !this._isChainReachable()) {
+    if (budgetUsedUp) {
+      debugLog(`[BuyerNegotiator] Total budget used up — leaving ${peer.peerId.slice(0, 12)}... to the negotiation`);
+    } else if (this._isChainReachable && !this._isChainReachable()) {
       debugWarn(
         `[BuyerNegotiator] Chain RPC unreachable — skipping balance precheck for ${peer.peerId.slice(0, 12)}...`,
       );
@@ -1664,18 +1674,17 @@ export class BuyerPaymentNegotiator {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
-      const existing = amounts ? this._channelStore.getChannel(payload.channelId) : null;
-      const externalChannel = amounts ? externalChannelRow(headerChannel, existing, payload, amounts) : headerChannel;
+      const existing = this._channelStore.getChannel(payload.channelId);
+      const externalChannel = amounts
+        ? externalChannelRow(headerChannel, existing, payload, amounts)
+        : withHighestReserve(headerChannel, existing);
       if (this._channelStore.commitAuthorization) {
         await this._channelStore.commitAuthorization(externalChannel);
       } else {
         this._channelStore.upsertChannel(externalChannel);
         await this._channelStore.flush?.();
       }
-      const wasConfirmed = !amounts || this._bpm.isLockConfirmed(peer.peerId);
       this._bpm.adoptPersistedAuthorization(externalChannel);
-      // A reserve stored without its salt is adopted as confirmed: the seller has yet to confirm a new one.
-      if (!wasConfirmed && !payload.reserveSalt && BigInt(existing?.confirmedReserveAmount ?? '0') === 0n) this._bpm.clearLockConfirmation(peer.peerId);
     }
   }
 

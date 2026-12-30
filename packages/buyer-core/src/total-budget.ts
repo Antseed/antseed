@@ -20,6 +20,17 @@ export interface BudgetClaim {
 /** What stands in for a claim when nothing has to be counted. */
 export const NO_CLAIM: BudgetClaim = { commit() {}, release() {} };
 
+/** `channel` as it is to be stored over `stored`: with the highest reserve either of them knows of. */
+export function withHighestReserve(channel: StoredChannel, stored: StoredChannel | null): StoredChannel {
+  let highest = 0n;
+  for (const row of [channel, stored]) {
+    for (const value of [row?.highestReserveAmount, row?.reserveMaxAmount, row?.confirmedReserveAmount]) {
+      if (typeof value === 'string' && /^\d+$/.test(value) && BigInt(value) > highest) highest = BigInt(value);
+    }
+  }
+  return highest > 0n ? { ...channel, highestReserveAmount: highest.toString() } : channel;
+}
+
 /** One channel's claims: those still open, and the highest amount and number of those committed. */
 type ChannelClaims = { readonly open: Set<{ readonly amount: bigint }>; committed: bigint; commits: number };
 
@@ -138,7 +149,7 @@ export class TotalBudget {
       amounts.push(BigInt(row.authMax || '0'));
       if (limit === 'reserve') {
         amounts.push(row.reserveMaxAmount == null && row.confirmedReserveAmount == null ? this._defaultReserve : 0n);
-        amounts.push(BigInt(row.reserveMaxAmount ?? '0'), BigInt(row.confirmedReserveAmount ?? '0'));
+        amounts.push(BigInt(row.reserveMaxAmount ?? '0'), BigInt(row.confirmedReserveAmount ?? '0'), BigInt(row.highestReserveAmount ?? '0'));
       }
     }
     return amounts.reduce((most, amount) => (amount > most ? amount : most));

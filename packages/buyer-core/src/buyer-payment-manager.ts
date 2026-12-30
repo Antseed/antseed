@@ -29,7 +29,7 @@ import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import type { ChannelInfo } from './channels-client.js';
-import { NO_CLAIM, TotalBudget, type BudgetClaim } from './total-budget.js';
+import { NO_CLAIM, TotalBudget, withHighestReserve, type BudgetClaim } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
@@ -1596,7 +1596,8 @@ export class BuyerPaymentManager {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
     const snapshot: StoredChannel = {
-      ...channel,
+      // Read right before the write: `channel` may be older than a top-up stored meanwhile.
+      ...withHighestReserve(channel, this._channelStore.getChannel(channel.sessionId)),
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
@@ -3675,7 +3676,7 @@ export class BuyerPaymentManager {
     this._responseTokenTotals.set(sellerPeerId, totals);
 
     this._channelStore.upsertChannel({
-      ...session,
+      ...withHighestReserve(session, this._channelStore.getChannel(session.sessionId)),
       tokensDelivered: String(totals.input),
       previousConsumption: String(totals.output),
       requestCount: totals.requests,

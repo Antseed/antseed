@@ -387,6 +387,7 @@ export class ChannelStore {
         latestReserveDeadline: channel.latestReserveDeadline,
         reserveAuthPending: channel.reserveAuthPending,
         confirmedReserveAmount: channel.confirmedReserveAmount,
+        highestReserveAmount: channel.highestReserveAmount,
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,

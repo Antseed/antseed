@@ -64,6 +64,12 @@ export interface StoredChannel {
   reserveAuthPending?: boolean;
   /** Last reserve ceiling acknowledged initially or observed on-chain. */
   confirmedReserveAmount?: string | null;
+  /**
+   * Buyer side: the highest reserve ever signed or confirmed for the channel,
+   * which a total budget counts. A replay lowers `reserveMaxAmount`, but never
+   * this (see `withHighestReserve`).
+   */
+  highestReserveAmount?: string | null;
   /** One-off channels only: requestId of the single request this channel pays for. */
   oneOffRequestId?: string | null;
   /**

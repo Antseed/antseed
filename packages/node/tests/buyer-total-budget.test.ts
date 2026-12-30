@@ -528,7 +528,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       });
     });
 
-    it('stores its reserve also without a salt, and still waits for the seller to confirm it', async () => {
+    it('counts its reserve also without a salt, and still waits for the seller to confirm it', async () => {
       startBuyer({ maxTotalBudgetUsdc: 600_000n, maxReserveAmountUsdc: 100_000n });
       const negotiator = startNegotiator();
       vi.mocked(manager.isLockConfirmed).mockRestore();
@@ -539,7 +539,6 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(done).toBe(false);
       await manager.handleAuthAck(SELLER_B, { channelId: EXTERNAL });
       await applied;
-      expect(manager.getReserveCeiling(SELLER_B)).toBe(500_000n);
       startBuyer({ maxTotalBudgetUsdc: 600_000n, maxReserveAmountUsdc: 100_000n });
       expect(await manager.reserveBudgetLeft()).toBe(100_000n);
     });
@@ -554,12 +553,28 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(await manager.reserveBudgetLeft()).toBe(100_000n);
   });
 
-  it('can spend a reserve raised without a salt before the opening was confirmed, after a restart', async () => {
+  it('counts a reserve raised without a salt, but does not take it as confirmed', async () => {
     const a = await manager.authorizeSpending(SELLER_B, mux, 10_000n, 100_000n);
-    await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ channelId: a, reserveSalt: undefined, reserveMaxAmount: '400000' }));
+    await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ channelId: a, reserveSalt: undefined, reserveMaxAmount: '400000', cumulativeAmount: '1' }));
     startBuyer();
-    expect(manager.getReserveCeiling(SELLER_B)).toBe(400_000n);
+    expect(manager.isLockConfirmed(SELLER_B)).toBe(false);
+    expect(manager.getReserveCeiling(SELLER_B)).toBeLessThanOrEqual(100_000n);
     expect(await manager.reserveBudgetLeft()).toBe(100_000n);
+
+    // The seller never reserved it, and no longer can.
+    manager.retireSession(SELLER_B, CHANNEL_STATUS.GHOST);
+    chain.set(a, NO_CHANNEL);
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 24 * 60 * 60_000 });
+    expect(await manager.reserveBudgetLeft()).toBe(CAP);
+  });
+
+  it('does not count a channel of unknown reserve with less after a later header without a salt', async () => {
+    const send = (fields: object): Promise<void> => startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveSalt: undefined, ...fields }));
+    await send({ cumulativeAmount: '1' });
+    expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+    await send({ cumulativeAmount: '1', reserveMaxAmount: '1' });
+    startBuyer();
+    expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
   });
 
   it('gives back overlapping claims in any order', async () => {
@@ -633,6 +648,72 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     await open(SELLER_A, reserved);
     deposits = async () => ({ available: 500_000n, reserved });
     await expectRefused(() => negotiate());
+  });
+
+  it('says so also when the deposits are used up with it', async () => {
+    startBuyer({ maxReserveAmountUsdc: 1_000_000n });
+    await open(SELLER_A, CAP);
+    deposits = async () => ({ available: 0n, reserved: CAP });
+    await expectRefused(() => negotiate());
+  });
+
+  it('lets a second 402 of the same new seller join the opening that takes what the cap has left', async () => {
+    const earlier = await open(SELLER_A);
+    manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
+    chain.set(earlier, { status: OPEN });
+    const negotiator = startNegotiator();
+    // The negotiator installs its own reader: 20 ms per read, like an RPC.
+    manager.setChannelReader(async (channelId) => {
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      return { buyer: wallet.address, seller: peer, deposit: STEP, settled: 0n, ...chain.get(channelId) } as unknown as ChannelInfo;
+    });
+    const paymentRequired = () => negotiator.handle402(
+      {
+        requestId: 'r', statusCode: 402, headers: {},
+        body: new TextEncoder().encode(JSON.stringify({ error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' })),
+      } as never,
+      peer,
+      conn,
+      { requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: {}, body: new Uint8Array() },
+    );
+    const first = paymentRequired();
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    const second = paymentRequired();
+    await expect(Promise.all([first, second])).resolves.toMatchObject([{ action: 'retry' }, { action: 'retry' }]);
+  });
+
+  it('keeps counting a top-up the seller holds after the opening is replayed and the buyer restarts', async () => {
+    startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
+    await open(SELLER_A);
+    // The seller acknowledged but never called reserve(): the chain holds no deposit.
+    manager.setChannelDepositReader(async () => 0n);
+    await manager.topUpReserve(SELLER_A, mux);
+    await manager.resendReserveAuth(SELLER_A, mux);
+    startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
+    await expectRefused(() => open(SELLER_B));
+  });
+
+  it('keeps counting a reserve signed elsewhere after the pending opening is replayed and the buyer restarts', async () => {
+    const a = await manager.authorizeSpending(SELLER_B, mux, 10_000n, 100_000n);
+    await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ channelId: a, reserveSalt: undefined, reserveMaxAmount: '400000' }));
+    await manager.resendPendingReserveAuth(SELLER_B, mux);
+    startBuyer();
+    expect(await manager.reserveBudgetLeft()).toBe(100_000n);
+  });
+
+  it('keeps counting a top-up when an older copy of the channel is stored over it', async () => {
+    startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
+    const a = await open(SELLER_A);
+    const sign = wallet.signTypedData.bind(wallet);
+    // The top-up is stored while a spend of the same channel is being signed.
+    vi.spyOn(wallet, 'signTypedData').mockImplementationOnce(async (...args) => {
+      await manager.topUpReserve(SELLER_A, mux);
+      return sign(...args);
+    });
+    await prompt(SELLER_A, a, 100_000n);
+    expect(sent.map((auth) => auth.reserveMaxAmount ?? null)).toEqual(['300000', '600000', null]);
+    startBuyer({ maxTotalBudgetUsdc: 2n * STEP });
+    await expectRefused(() => open(SELLER_B));
   });
 
   describe('after a restart, pays in full once the chain shows an earlier channel cost less than was signed', () => {
@@ -792,4 +873,96 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(configOf({ maxTotalBudgetUsdc: '500000' }).maxTotalBudgetUsdc).toBe(500_000n);
     expect(configOf({})).not.toHaveProperty('maxTotalBudgetUsdc');
   });
+
+  /** More seeds: BUDGET_FUZZ_SEEDS=600, from BUDGET_FUZZ_FROM. */
+  it('never has more signed than the cap, whatever happens in which order', async () => {
+    const seeds = Number(process.env.BUDGET_FUZZ_SEEDS ?? 40);
+    const from = Number(process.env.BUDGET_FUZZ_FROM ?? 1);
+    const sellers = ['a1', 'b2', 'c3'].map((byte) => toPeerId(byte.repeat(20)));
+    const config = { maxTotalBudgetUsdc: 1_000_000n, maxReserveAmountUsdc: STEP };
+    let signatures = 0;
+    for (let seed = from; seed < from + seeds; seed++) {
+      let state = seed * 0x9e3779b1;
+      const random = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+      };
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)]!;
+      const amount = (max: bigint): bigint => (BigInt(Math.floor(random() * 20) + 1) * max) / 20n;
+
+      // Another wallet's rows never count, so each seed starts from an empty history.
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+      dir = mkdtempSync(join(tmpdir(), 'buyer-total-budget-'));
+      store = new ChannelStore(dir);
+      sent = [];
+      chain = new Map();
+      beforeRead = async () => { await new Promise<void>((resolve) => { setImmediate(resolve); }); };
+      startBuyer(config);
+
+      /** What the sellers hold in signatures, in total: the highest per channel, or what a closed one settled. */
+      const held = (amounts: (auth: SpendingAuthPayload) => Array<string | undefined>): bigint => {
+        const highest = new Map<string, bigint>();
+        for (const auth of sent) {
+          for (const value of amounts(auth)) {
+            if (BigInt(value ?? '0') > (highest.get(auth.channelId) ?? 0n)) highest.set(auth.channelId, BigInt(value!));
+          }
+        }
+        return [...highest].reduce((sum, [id, most]) => sum + (chain.get(id)?.status === CLOSED ? chain.get(id)!.settled! : most), 0n);
+      };
+      const reserves = (): bigint => held((auth) => [auth.reserveMaxAmount, auth.reserveBatch?.maxAmount]);
+      const spends = (): bigint => held((auth) => [auth.cumulativeAmount, auth.reserveBatch?.cumulativeAmount]);
+      const external = (seller: string, channelId: string): Promise<void> => {
+        const negotiator = startNegotiator();
+        vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux as never);
+        return negotiator.applyExternalSpendingAuth({ peerId: seller, lastSeen: 0, providers: ['openai'] } as never, conn, signedElsewhere({
+          channelId, cumulativeAmount: amount(100_000n).toString(), reserveMaxAmount: amount(600_000n).toString(),
+          ...(random() < 0.5 ? { reserveSalt: undefined } : {}),
+          ...(random() < 0.3 ? { reserveBatch: batch(amount(600_000n).toString(), amount(100_000n).toString()) } : {}),
+        }));
+      };
+      const opening = new Set<string>();
+      const step = async (): Promise<unknown> => {
+        const seller = pick(sellers);
+        const channelId = manager.getActiveSession(seller)?.sessionId;
+        if (!channelId) {
+          // One opening per seller at a time, as under the negotiator's lock.
+          if (opening.has(seller)) return;
+          opening.add(seller);
+          return (random() < 0.8 ? open(seller, amount(STEP)) : external(seller, `0x${seed.toString(16).padStart(60, '0')}${Math.floor(random() * 65_536).toString(16).padStart(4, '0')}`)).finally(() => opening.delete(seller));
+        }
+        switch (pick(['topUp', 'topUp', 'replayOpening', 'replayPending', 'prompt', 'prompt', 'external', 'land', 'retire', 'close'] as const)) {
+          case 'topUp': return manager.topUpReserve(seller, mux);
+          case 'replayOpening': return manager.resendReserveAuth(seller, mux);
+          case 'replayPending': return manager.resendPendingReserveAuth(seller, mux);
+          case 'prompt': return prompt(seller, channelId, amount(STEP));
+          case 'external': return external(seller, channelId);
+          case 'land': return manager.reconcileReserveAmount(seller, BigInt(manager.getActiveSession(seller)?.reserveMaxAmount ?? '0'));
+          case 'retire':
+            if (chain.get(channelId)?.status !== CLOSED) chain.set(channelId, { status: OPEN });
+            return manager.retireSession(seller, CHANNEL_STATUS.GHOST);
+          case 'close': {
+            // The contract settles what was spent, and never more than the deposit.
+            const auths = sent.filter((auth) => auth.channelId === channelId);
+            const most = (values: Array<string | undefined>): bigint => values.reduce((x, y) => (BigInt(y ?? '0') > x ? BigInt(y!) : x), 0n);
+            const [spent, deposit] = [most(auths.map((auth) => auth.cumulativeAmount)), most(auths.map((auth) => auth.reserveMaxAmount))];
+            manager.retireSession(seller, CHANNEL_STATUS.SETTLED);
+            if (chain.get(channelId)?.status !== CLOSED) chain.set(channelId, { status: CLOSED, settled: spent < deposit ? spent : deposit });
+          }
+        }
+      };
+      for (let turn = 0; turn < 30; turn++) {
+        // Up to three at once, refusals included: only what was sent matters.
+        await Promise.allSettled(Array.from({ length: 1 + Math.floor(random() * 3) }, step));
+        expect(reserves(), `reserves, seed ${seed}, turn ${turn}`).toBeLessThanOrEqual(config.maxTotalBudgetUsdc);
+        expect(spends(), `spends, seed ${seed}, turn ${turn}`).toBeLessThanOrEqual(config.maxTotalBudgetUsdc);
+        if (random() < 0.2) startBuyer(config);
+      }
+      signatures += sent.length;
+    }
+    // Not vacuous.
+    expect(signatures).toBeGreaterThan(seeds * 10);
+  }, 120_000);
 });
