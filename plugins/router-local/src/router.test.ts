@@ -568,6 +568,16 @@ describe('LocalRouter', () => {
     expect(protoShadow.allowsPeerForPolicy(named('constructor'), seller('constructor', 1))).toBe(true);
   });
 
+  it('keeps a provider default cap when another spelling caps only the service, and higher', () => {
+    const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+    const allows = (providers: Record<string, { defaults?: ReturnType<typeof at>; services?: Record<string, ReturnType<typeof at>> }>) =>
+      new LocalRouter({ maxPricing: { defaults: at(100), providers } })
+        .allowsPeerForPolicy(makeRequest('model-a'), makePeer({ providers: ['openai'], providerPricing: { openai: { defaults: at(25) } } }));
+    expect(allows({ openai: { defaults: at(1) }, OpenAI: { services: { 'model-a': at(50) } } })).toBe(false);
+    // Within one entry, a service cap still replaces the default.
+    expect(allows({ openai: { defaults: at(1), services: { 'model-a': at(50) } } })).toBe(true);
+  });
+
   it('returns null when no peers are available', () => {
     const router = new LocalRouter();
     expect(router.selectPeer(makeRequest(), [])).toBeNull();

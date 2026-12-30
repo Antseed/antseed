@@ -288,9 +288,11 @@ export class LocalRouter implements Router {
     const key = provider.toLowerCase();
     const caps = Object.entries(this._maxPricing.providers ?? {})
       .filter(([name]) => name.toLowerCase() === key)
-      .map(([, cap]) => cap);
-    const forService = service === null ? [] : caps.map(({ services }) => services && Object.hasOwn(services, service) ? services[service] : undefined);
-    return this._strictestCap(forService) ?? this._strictestCap(caps.map((cap) => cap.defaults)) ?? this._maxPricing.defaults;
+      .map(([, { services, defaults }]) => {
+        const forService = service !== null && services && Object.hasOwn(services, service) ? services[service] : undefined;
+        return forService && this._isValidBuyerMaxPrice(forService) ? forService : defaults;
+      });
+    return this._strictestCap(caps) ?? this._maxPricing.defaults;
   }
 
   /** The lowest of each price among the valid caps, or null without one. */
