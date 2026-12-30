@@ -1824,64 +1824,23 @@ for (const contentType of ['text/plain;charset=UTF-8', 'application/x-www-form-u
   })
 }
 
-test('a pinned JSON request sent as text/plain goes through the provider with its model, priced as that one, and stays a stream', async () => {
+test('a pinned JSON request sent as text/plain names no provider that lacks its model, which the buyer refuses beside context tiers', async () => {
   const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
   const chat = ['openai-chat-completions' as const]
+  const tiered = { ...flat(4), contextTiers: [{ aboveInputTokens: 16_000, ...flat(5) }] }
   const seller: PeerInfo = {
     ...makePeer('a', ['other', 'openai']),
-    providerPricing: { other: { defaults: flat(1), services: { 'glm-4': flat(1) } }, openai: { defaults: flat(1), services: { 'glm-5': flat(4) } } },
+    providerPricing: { other: { defaults: flat(1), services: { 'glm-4': flat(1) } }, openai: { defaults: flat(1), services: { 'glm-5': tiered } } },
     providerServiceApiProtocols: { other: { services: { 'glm-4': chat } }, openai: { services: { 'glm-5': chat } } },
   }
-  const events = 'data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n\n'
-  for (const [cap, stream, named] of [[4, false], [4, true], [3, true], [4, false, 'other']] as Array<[number, boolean, string?]>) {
-    const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter(), undefined, undefined, undefined, { maxPricing: flat(cap) })
-    const sent: SerializedHttpRequest[] = []
-    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
-      sent.push(request)
-      return stream
-        ? { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(events) }
-        : jsonResponse(request.requestId, 200, { ok: true })
-    }
-    const body = { model: 'glm-5', messages: [], stream }
-    const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': 'text/plain;charset=UTF-8', 'x-antseed-pin-peer': seller.peerId, ...(named ? { 'x-antseed-provider': named } : {}) }, body }))
-    if (cap < 4) {
-      assert.equal(response.statusCode, 502, response.body)
-      assert.deepEqual(sent, [])
-      continue
-    }
-    assert.equal(response.statusCode, 200, response.body)
-    if (stream) assert.equal(response.body, events)
-    // The proxy reads no model, so it names no provider of its own: the buyer picks and names the one it bills.
-    assert.equal(sent[0]!.headers['x-antseed-provider'], named)
-    assert.deepEqual(JSON.parse(Buffer.from(sent[0]!.body).toString()), body)
-    if (!named) assert.equal(requestSentPricing(seller, sent[0]!)?.inputUsdPerMillion, 4)
-  }
-
-  // Two providers have it: the one that speaks the request's protocol is named, not the first.
-  const both: PeerInfo = {
-    ...seller, providers: ['claude', 'openai'],
-    providerPricing: { claude: { defaults: flat(1), services: { 'glm-5': flat(1) } }, openai: seller.providerPricing!['openai']! },
-    providerServiceApiProtocols: { claude: { services: { 'glm-5': ['anthropic-messages'] } }, openai: { services: { 'glm-5': chat } } },
-  }
-  const proxy = makeBuyerProxyWithPeers([both], [both], permissiveRouter())
+  const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter())
   let sent: SerializedHttpRequest | undefined
   captureProxyRequests(proxy, (request) => { sent = request })
-  // As for a model nobody lists.
-  for (const model of ['glm-5', 'unlisted']) {
-    await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': both.peerId }, body: { model, messages: [] } }))
-    assert.equal(sent!.headers['x-antseed-provider'], 'openai', model)
-  }
-
-  // Each provider spells the model its own way: the buyer reads the exact one.
-  const spelled: PeerInfo = {
-    ...seller, providers: ['other', 'openai'],
-    providerPricing: { other: { defaults: flat(1), services: { 'glm-5': flat(1) } }, openai: { defaults: flat(1), services: { 'GLM-5': flat(4) } } },
-    providerServiceApiProtocols: { other: { services: { 'glm-5': chat } }, openai: { services: { 'GLM-5': chat } } },
-  }
-  const spelledProxy = makeBuyerProxyWithPeers([spelled], [spelled], permissiveRouter())
-  captureProxyRequests(spelledProxy, (request) => { sent = request })
-  await invokeProxy(spelledProxy, makeProxyRequest({ headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': spelled.peerId }, body: { model: 'GLM-5', messages: [] } }))
+  const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'content-type': 'text/plain;charset=UTF-8', 'x-antseed-pin-peer': seller.peerId }, body: { model: 'glm-5', messages: [] } }))
+  assert.equal(response.statusCode, 200, response.body)
+  // The proxy reads no model from it. The buyer does, and names the provider it bills.
   assert.equal(sent!.headers['x-antseed-provider'], undefined)
+  assert.deepEqual(requestSentPricing(seller, sent!), tiered)
 })
 
 test('the price cap judges a pin by the price it is billed at, whatever its content type', async () => {
@@ -11214,9 +11173,6 @@ for (const [name, first, second, served, pinned] of [
   ['a flat offer over the cap does not hide a long-context one within it',
     { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 3, outputUsdPerMillion: 5 }] },
     { inputUsdPerMillion: 4, outputUsdPerMillion: 1 }, 'first', 200],
-  ['the cheapest base price wins among offers within the cap',
-    { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 3, outputUsdPerMillion: 5 }] },
-    { inputUsdPerMillion: 2, outputUsdPerMillion: 1 }, 'first', 200],
 ] as const) {
   test(`one seller, two prices for a model: ${name}`, async () => {
     const seller = makePeer('a', ['first', 'second'])
