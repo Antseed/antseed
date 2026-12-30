@@ -1324,6 +1324,32 @@ test('gateway-policy automatic routing without deposits still retries a free sel
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [free.peerId, paid.peerId, free.peerId])
 })
 
+for (const [name, { session, withFree, retry }, expected] of [
+  ['is retried on its open session', { session: true, withFree: false, retry: 200 }, { status: 200, asked: ['busy', 'unfunded', 'busy'] }],
+  ['is retried on its open session after a free seller failed', { session: true, withFree: true, retry: 200 }, { status: 200, asked: ['busy', 'unfunded', 'free', 'busy'] }],
+  ['ends the request when its session cannot pay either', { session: true, withFree: false, retry: 402 }, { status: 402, asked: ['busy', 'unfunded', 'busy'] }],
+  ['is not retried without a session in use', { session: false, withFree: false, retry: 200 }, { status: 402, asked: ['busy', 'unfunded'] }],
+] as const) {
+  test(`gateway-policy automatic routing: after another seller could not be funded, a busy paid seller ${name}`, async (t) => {
+    const busy = makePeer('a', { input: 1, output: 1, trust: 95 })
+    const unfunded = makePeer('b', { input: 2, output: 2, trust: 90 })
+    const free = makePeer('e', { input: 0, output: 0, trust: 70 })
+    const h = await startHarness(t, withFree ? [busy, unfunded, free] : [busy, unfunded])
+    // An older channel the buyer no longer uses is still listed, but not live.
+    ;(h.proxy as any)._node.getActiveBuyerChannels = () => [{ peerId: busy.peerId, live: session }, { peerId: unfunded.peerId, live: false }]
+    const asked: string[] = []
+    ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      asked.push(peer.peerId === busy.peerId ? 'busy' : peer.peerId === free.peerId ? 'free' : 'unfunded')
+      const reply = (statusCode: number, body: string, headers = {}) => ({ requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json', ...headers }, body: Buffer.from(body) })
+      if (asked.length === 1) return reply(429, '{"error":"rate_limited"}', { 'retry-after': '0' })
+      if (peer.peerId === free.peerId) return reply(503, '{"error":"unavailable"}')
+      return peer.peerId === busy.peerId && retry === 200 ? reply(200, '{"choices":[{"message":{"role":"assistant","content":"ok"}}]}') : unfunded402(request)
+    }
+    const res = await chat(h, withPolicy({ sort: 'trust' }))
+    assert.deepEqual({ status: res.status, asked }, expected)
+  })
+}
+
 test('gateway-policy automatic routing without deposits also tries a paid seller whose model has a free allowance', async (t) => {
   const paid = makePeer('a', { input: 1, output: 1, trust: 95 })
   const plain = makePeer('b', { input: 2, output: 2, trust: 90 })

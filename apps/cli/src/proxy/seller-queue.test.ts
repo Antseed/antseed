@@ -24,7 +24,7 @@ test('the retry due first is taken first, and the better rank among equals', () 
 
 test('a seller that can no longer serve is passed over, waiting or not, and reported once', () => {
   let unfunded = false
-  const queue = new SellerQueue(['paid-1', 'paid-2', 'free'], (seller) => !unfunded || seller === 'free')
+  const queue = new SellerQueue(['paid-1', 'paid-2', 'free'], ({ selected }) => !unfunded || selected === 'free')
   queue.retryLater(queue.take(true, () => {})!, 1, 0)
   assert.equal(queue.remaining().length, 3)
   unfunded = true

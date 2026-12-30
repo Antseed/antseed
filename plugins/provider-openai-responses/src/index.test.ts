@@ -21,6 +21,7 @@ vi.mock('node:fs', async (original) => {
   };
 });
 
+import { RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER } from '@antseed/provider-core';
 import plugin, {
   decodeJwtPayload,
   getJwtExpiration,
@@ -1062,7 +1063,7 @@ describe('provider-openai-responses plugin', () => {
       path: '/v1/responses',
       headers: {
         'content-type': 'application/json',
-        'x-antseed-rate-limit-handled-by': 'buyer',
+        [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER,
       },
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-5-codex',

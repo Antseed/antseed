@@ -18,24 +18,24 @@ export class SellerQueue<T> {
   private readonly untried: QueuedSeller<T>[]
   private readonly waiting: QueuedSeller<T>[] = []
 
-  constructor(ranked: readonly T[], private readonly canServe: (selected: T) => boolean) {
+  constructor(ranked: readonly T[], private readonly canServe: (seller: QueuedSeller<T>) => boolean) {
     this.untried = ranked.map((selected, index) => ({ selected, index, tries: 0, notBefore: 0 }))
   }
 
   /** Every seller that may still be asked. */
   remaining(): QueuedSeller<T>[] {
-    return [...this.untried, ...this.waiting].filter(({ selected }) => this.canServe(selected))
+    return [...this.untried, ...this.waiting].filter((seller) => this.canServe(seller))
   }
 
   nextUntried(): QueuedSeller<T> | undefined {
-    return this.untried.find(({ selected }) => this.canServe(selected))
+    return this.untried.find((seller) => this.canServe(seller))
   }
 
   /** The retry that is due first; the better rank goes first among equals. */
   nextRetry(): QueuedSeller<T> | undefined {
     let next: QueuedSeller<T> | undefined
     for (const seller of this.waiting) {
-      if (!this.canServe(seller.selected)) continue
+      if (!this.canServe(seller)) continue
       if (!next || seller.notBefore < next.notBefore || (seller.notBefore === next.notBefore && seller.index < next.index)) next = seller
     }
     return next
@@ -52,7 +52,7 @@ export class SellerQueue<T> {
    * because they can no longer serve.
    */
   take(untriedFirst: boolean, onPassedOver: (selected: T) => void): QueuedSeller<T> | undefined {
-    for (let next = this.untried[0]; next && !this.canServe(next.selected); next = this.untried[0]) {
+    for (let next = this.untried[0]; next && !this.canServe(next); next = this.untried[0]) {
       this.untried.shift()
       onPassedOver(next.selected)
     }

@@ -9940,6 +9940,33 @@ for (const [name, secondServes, expected] of [
   })
 }
 
+for (const [name, { retry, withThird }, expected] of [
+  ['serves', { retry: 200, withThird: false }, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
+  ['serves, before a third seller is asked', { retry: 200, withThird: true }, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
+  ['stays busy', { retry: 429, withThird: false }, { status: 200, attempts: ['cheap', 'pricier', 'cheap', 'cheap'] }],
+  ['fails', { retry: 503, withThird: false }, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
+] as const) {
+  test(`a rate-limited seller is retried after the next one returns a 200 with no body: it ${name}`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier, extra } = makeModelSellers()
+    const peers = withThird ? [cheap, pricier, extra] : [cheap, pricier]
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
+      if (peer.peerId === pricier.peerId) return { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
+      if (attempts.length === 1 || retry === 429) return tooManyRequests(request.requestId, '0', 'rate_limited')
+      return retry === 200 ? jsonResponse(request.requestId, 200, answer('served')) : jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual({ status: res.statusCode, attempts }, expected)
+    // With no answer from the busy seller either, the client gets the other one's empty reply, as without a retry.
+    if (retry === 200) assert.match(res.body, /served/)
+    else assert.equal(res.body, '')
+    assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.failures ?? 0, 0)
+  })
+}
+
 for (const [name, recoversAt, expected] of [
   ['recovers', 2, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],
   ['recovers on its last try', 3, { status: 200, attempts: ['cheap', 'pricier', 'cheap', 'cheap'] }],
