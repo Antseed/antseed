@@ -109,9 +109,9 @@ describe('BuyerPaymentManager: a catch-up reopens the overdraft window only for 
 
   // ── What the seller sends ────────────────────────────────────────────────
   /** The seller's 402 for the request in flight, asking for `target` in total; the buyer's retry signs toward it. */
-  async function catchUp(target: bigint, requestId?: string, inFlightRequests?: number): Promise<void> {
+  async function catchUp(target: bigint, requestId?: string): Promise<void> {
     const before = sent.length;
-    await manager.extendCurrentSpendingAuth(sellerPeerId, MIN_BUDGET, mux, target, requestId, inFlightRequests);
+    await manager.extendCurrentSpendingAuth(sellerPeerId, MIN_BUDGET, mux, target, requestId);
     landTopUps(before);
   }
   /** A seller prompt with no response cost, asking for `required` in total. */
@@ -459,19 +459,17 @@ describe('BuyerPaymentManager: a catch-up reopens the overdraft window only for 
     expect(verified()).toBe(2_600_000n);
   });
 
-  it('allows one window per request in flight for catch-ups with nothing received, however many follow', async () => {
-    const reserve = 5_000_000n;
-    await openChannel(reserve);
+  it('signs one window for catch-ups with nothing received, however many requests are in flight and catch-ups follow', async () => {
+    await openChannel(5_000_000n);
     const inFlight = 3;
-    const bound = 3n * WINDOW < reserve ? 3n * WINDOW : reserve;
     for (let i = 0; i < inFlight; i += 1) send(`in-flight-${i}`);
 
     for (let round = 0; round < ROUNDS; round += 1) {
-      await catchUp(signed() + WINDOW, `in-flight-${round % inFlight}`, inFlight);
-      expect(signed(), `round ${round}: signed past one window per request in flight`).toBeLessThanOrEqual(bound);
+      await catchUp(signed() + WINDOW, `in-flight-${round % inFlight}`);
+      expect(signed(), `round ${round}: signed past one window with nothing received`).toBeLessThanOrEqual(WINDOW);
       expect(verified(), `round ${round}: verified a cost with nothing received`).toBe(0n);
     }
-    expect(signed()).toBe(bound);
+    expect(signed()).toBe(WINDOW);
   });
 
   it('counts a response a catch-up reaches whole: its cost frames and the signing before a close pay nothing more for it', async () => {
@@ -598,19 +596,19 @@ describe('BuyerPaymentManager: a catch-up reopens the overdraft window only for 
 
   it('counts only open responses in a catch-up, not one a cost frame counted already, and the signing before a close adds nothing for either', async () => {
     await openChannel(5_000_000n);
-    // Three requests in flight: the seller's 402 is signed one window for each.
+    // Three requests in flight and nothing received: the seller's 402 is signed one window.
     for (const id of ['n1', 'n2', 'n3']) send(id);
-    await catchUp(3n * WINDOW, 'n1', 3);
+    await catchUp(3n * WINDOW, 'n1');
     for (const id of ['n1', 'n2', 'n3']) manager.endPaidRequest(sellerPeerId, id, true);
-    expect(signed()).toBe(1_500_000n);
+    expect(signed()).toBe(WINDOW);
     expect(verified()).toBe(0n);
 
-    // The first response's cost frame arrives while what is signed is past
-    // verified cost plus one window: its cost counts, and nothing is signed.
+    // The first response's cost frame: its cost counts, and is signed up to
+    // verified cost plus one window.
     send('counted');
     deliver('counted', 400_000n);
     await claim('counted', 400_000n, 1_900_000n);
-    expect(signed()).toBe(1_500_000n);
+    expect(signed()).toBe(400_000n + WINDOW);
     expect(verified()).toBe(400_000n);
 
     // The second is delivered and priced; its cost frame does not arrive.

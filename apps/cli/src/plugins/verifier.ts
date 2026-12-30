@@ -2,7 +2,7 @@ import { ANTSEED_ATTEST_PATH, type SellerRequest, type SellerResponse } from '@a
 import { loadVerifierPlugin } from './loader.js'
 import { TRUSTED_VERIFIER_PLUGINS } from './registry.js'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
-import { passedSellerNodeClaims, TEE_VERIFIER_ID, type TeeClaim } from '@antseed/node/tee-status'
+import { parseAttestedSellerConfig, passedSellerNodeClaims, TEE_VERIFIER_ID, type AttestedSellerConfig, type TeeClaim } from '@antseed/node/tee-status'
 export { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 
 export const ANTSEED_VERIFIER_SDKS_ENV = 'ANTSEED_VERIFIER_SDKS'
@@ -85,6 +85,8 @@ export interface VerifyOutcome {
   version?: string
   /** Session hash of the connection a passing seller-node attestation was bound to. */
   channelBinding?: string
+  /** Optional sanitized seller TEE config metadata attested by the verifier. */
+  sellerConfig?: AttestedSellerConfig
 }
 
 /** Stable fingerprint of a peer's verifier-relevant capabilities. */
@@ -177,11 +179,20 @@ export async function runVerifier(
     })) : []
     const verified = result.ok === true
     const sellerNodeVerified = verified && valid && chosen === TEE_VERIFIER_ID && passedSellerNodeClaims(claims)
+    let sellerConfig: AttestedSellerConfig | undefined
+    if (sellerNodeVerified) {
+      try {
+        sellerConfig = parseAttestedSellerConfig(result.metadata?.['sellerConfig'])
+      } catch {
+        sellerConfig = undefined
+      }
+    }
     const failed = claims.filter((claim) => !claim.ok).map((claim) => `${claim.claim}: ${claim.detail ?? 'failed'}`).join('; ')
     return {
       ok: !policy.require || verified, verified, sellerNodeVerified, sdk: chosen,
       version: sdk.version, claims,
       ...(sellerNodeVerified && channelBinding ? { channelBinding } : {}),
+      ...(sellerConfig ? { sellerConfig } : {}),
       ...(!sellerNodeVerified ? { reason: (failed || 'Required seller-node claims did not pass').slice(0, 2048) } : {}),
     }
   } catch (err) {
