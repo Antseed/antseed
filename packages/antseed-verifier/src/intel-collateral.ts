@@ -20,7 +20,10 @@ export interface Platform {
   ca: string
 }
 
-export const COLLATERAL_PARTS = ['tcbInfo', 'qeIdentity', 'pckCrl', 'rootCrl'] as const
+/** The parts that are the same for many platforms. */
+export const SHARED_PARTS = ['qeIdentity', 'pckCrl', 'rootCrl'] as const
+export const COLLATERAL_PARTS = ['tcbInfo', ...SHARED_PARTS] as const
+export type SharedPartName = (typeof SHARED_PARTS)[number]
 export type CollateralPartName = (typeof COLLATERAL_PARTS)[number]
 
 /** A part that Intel signed and that is in date. */

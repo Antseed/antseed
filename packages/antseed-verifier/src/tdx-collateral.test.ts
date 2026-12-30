@@ -55,6 +55,8 @@ const now = () => Math.floor(Date.now() / 1000)
 const later = (secs: number) => vi.setSystemTime(Date.now() + secs * 1000)
 const iso = (secs: number) => new Date(secs * 1000).toISOString().replace('.000', '')
 
+/** The stub's certificate chain. As with a real one, it says which machine and platform it is for, and who issued it. */
+const chainOf = ({ machine, fmspc, ca = 'platform' }: FakeQuote) => [machine, fmspc, ca].join('/')
 const text = (value: string) => [...Buffer.from(value)]
 
 // The library with a stub quote format and collateral service. As in 0.5.4, verify ignores a CRL's dates and
@@ -67,7 +69,7 @@ vi.mock('@phala/dcap-qvl', () => {
       header: { isSgx: () => false },
       rawCertChain: () => {
         if (quote.encryptedPpid) throw new Error('Unsupported cert type: 3')
-        return Buffer.from(quote.machine)
+        return Buffer.from(chainOf(quote))
       },
     }
   }
@@ -91,7 +93,7 @@ vi.mock('@phala/dcap-qvl', () => {
       root_ca_crl: crl(PKI.root, service.rootCrlIssued, utcTime(now() + rootCrl), service.rootRevoked),
       pck_crl: crl(pckCa, service.crlIssued, generalizedTime(now() + pckCrl), service.revoked),
       pck_crl_issuer_chain: pckCa.chain,
-      pck_certificate_chain: quote.machine,
+      pck_certificate_chain: chainOf(quote),
       ...service.parts,
     }
     await hold
@@ -106,7 +108,7 @@ vi.mock('@phala/dcap-qvl', () => {
     const crls = [collateral.root_ca_crl, collateral.pck_crl as number[]].map((bytes) => Buffer.from(bytes))
     if ([quote.machine, quote.ca ?? 'platform'].some((name) => crls.some((bytes) => bytes.includes(`revoked:${name}`)))) throw new Error('Certificate is revoked')
     // The real library prefers the collateral's chain, and checks this machine's signature with it.
-    if (collateral.pck_certificate_chain !== quote.machine) throw new Error('Signature is invalid for qe_report in quote')
+    if (collateral.pck_certificate_chain !== chainOf(quote)) throw new Error('Signature is invalid for qe_report in quote')
     const { minSvn } = JSON.parse(collateral.qe_identity) as { minSvn: number }
     if ((quote.qeSvn ?? 0) < minSvn) throw new Error(`QE ISVSVN ${quote.qeSvn ?? 0} is below minimum required ${minSvn} from QE Identity`)
     if (quote.forged) throw new Error('ISV enclave report signature is invalid')
@@ -120,7 +122,11 @@ vi.mock('@phala/dcap-qvl', () => {
     default: {
       constants: { TRUSTED_ROOT_CA_DER: PKI.root.der },
       Quote: { parse },
-      intel: { getFmspc: (quote: FakeQuote) => Buffer.from(quote.fmspc, 'hex'), getCa: (quote: FakeQuote) => quote.ca ?? 'platform' },
+      // As in the library, both look only at the certificate chain.
+      intel: {
+        getFmspc: ({ rawCertChain }: { rawCertChain(): Buffer }) => Buffer.from(rawCertChain().toString().split('/')[1]!, 'hex'),
+        getCa: ({ rawCertChain }: { rawCertChain(): Buffer }) => rawCertChain().toString().split('/')[2]!,
+      },
       getCollateral,
       verify,
     },
@@ -155,7 +161,7 @@ describe('TDX collateral cache', () => {
 
   it('shares collateral between machines of one platform, each with its own certificate chain', async () => {
     await check(quote('00', 'machine-a'))
-    await expect(check(quote('00', 'machine-b'))).resolves.toMatchObject({ verifiedWith: { collateral: { pck_certificate_chain: 'machine-b' } } })
+    await expect(check(quote('00', 'machine-b'))).resolves.toMatchObject({ verifiedWith: { collateral: { pck_certificate_chain: 'machine-b/00/platform' } } })
     expect(service.fetches).toBe(1)
   })
 
@@ -194,19 +200,17 @@ describe('TDX collateral cache', () => {
     expect(service.fetches).toBe(2)
   })
 
-  it.each(['tcb', 'qe', 'rootCrl', 'pckCrl'] as const)('does not cache collateral whose %s is already expired', async (part) => {
+  it.each([['tcb', 'tcbInfo'], ['qe', 'qeIdentity'], ['rootCrl', 'rootCrl'], ['pckCrl', 'pckCrl']] as const)('neither passes a quote with nor caches collateral whose %s is already expired', async (part, name) => {
     service.nextUpdate[part] = -1
-    // The library itself rejects only an expired TCB info.
-    const verdict = part === 'tcb' ? 'TCBInfo expired' : 'UpToDate'
-    for (const fetches of [1, 2]) {
-      expect(await check().then(({ status }) => status, (err: Error) => err.message)).toBe(verdict)
-      expect(service.fetches).toBe(fetches)
-    }
+    await expect(check()).rejects.toThrow(`no current collateral signed by Intel: ${name}`)
+    service.nextUpdate[part] = 30 * DAY
+    await check()
+    expect(service.fetches).toBe(2)
   })
 
   it('completes an answer that has an expired part with the genuine one it knows', async () => {
     service.nextUpdate.tcb = -1
-    await expect(check()).rejects.toThrow('TCBInfo expired')
+    await expect(check()).rejects.toThrow('no current collateral signed by Intel: tcbInfo')
     Object.assign(service.nextUpdate, { tcb: 30 * DAY, pckCrl: -1 })
     await check()
     await check()
@@ -220,6 +224,7 @@ describe('TDX collateral cache', () => {
     await check()
     expect(service.fetches).toBe(1)
     later(1)
+    service.parts = {}
     await check()
     expect(service.fetches).toBe(2)
   })
@@ -231,11 +236,44 @@ describe('TDX collateral cache', () => {
     ['is cut off', crl(PKI.platformCa, START - DAY, utcTime(START + DAY)).slice(0, 60)],
     ['has a next update that is not a date', crl(PKI.platformCa, START - DAY, der(0x17, Buffer.from('301301000000Z')))],
     ['has a next update from the last century', crl(PKI.platformCa, START - DAY, der(0x17, Buffer.from('991231235959Z')))],
-  ])('does not cache collateral whose CRL %s', async (_case, unreadable) => {
+  ])('neither passes a quote with nor caches collateral whose CRL %s', async (_case, unreadable) => {
     service.parts = { pck_crl: unreadable }
-    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    await expect(check()).rejects.toThrow('no current collateral signed by Intel: pckCrl')
+    service.parts = {}
     await check()
     expect(service.fetches).toBe(2)
+  })
+
+  const olderCrl = (issuer: typeof PKI.root) => crl(issuer, START - DAY, utcTime(START + 30 * DAY))
+  it.each<[string, 'rootCrl' | 'pckCrl', Partial<FakeCollateral>]>([
+    ['an older PCK CRL', 'pckCrl', { pck_crl: olderCrl(PKI.platformCa) }],
+    ['an unreadable PCK CRL', 'pckCrl', { pck_crl: [] }],
+    ["a PCK CRL that isn't Intel's", 'pckCrl', { pck_crl: crl(OTHER_PKI.platformCa, START, utcTime(START + 30 * DAY)) }],
+    ['an older root CRL', 'rootCrl', { root_ca_crl: olderCrl(PKI.root) }],
+    ['an unreadable root CRL', 'rootCrl', { root_ca_crl: [] }],
+  ])('does not forget a revocation when its CRL runs out and the service has %s', async (_case, name, replacement) => {
+    const revocation = name === 'pckCrl' ? { revoked: ['machine-c'], crlIssued: START - HOUR } : { rootRevoked: ['machine-c'], rootCrlIssued: START - HOUR }
+    Object.assign(service, revocation)
+    service.nextUpdate[name] = HOUR
+    await check()
+    await expect(check(quote('00', 'machine-c'))).rejects.toThrow('Certificate is revoked')
+    later(HOUR)
+    service.parts = replacement
+    for (const machine of ['machine-c', 'machine-a']) {
+      await expect(check(quote('00', machine))).rejects.toThrow(`no current collateral signed by Intel: ${name}`)
+    }
+    service.parts = {}
+    await expect(check(quote('00', 'machine-c'))).rejects.toThrow('Certificate is revoked')
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+  })
+
+  it('does not go back to an older TCB policy when the newer one runs out', async () => {
+    Object.assign(service, { levels: { 0: 'UpToDate', 1: 'OutOfDate' }, issued: START - HOUR })
+    service.nextUpdate.tcb = HOUR
+    await check()
+    later(HOUR)
+    Object.assign(service, { levels: { 0: 'UpToDate', 1: 'UpToDate' }, issued: START - DAY })
+    await expect(check(quote('00', 'machine-b', { level: 1 }))).rejects.toThrow('no current collateral signed by Intel: tcbInfo')
   })
 
   /** A second TCB level of the same platform. */
@@ -498,10 +536,38 @@ describe('TDX collateral cache', () => {
     expect(service.fetches).toBe(34)
   })
 
-  it('verifies a quote that names no platform without the cache', async () => {
-    await check(quote('00', 'machine-a', { encryptedPpid: true }))
-    await expect(check(quote('00', 'machine-a', { encryptedPpid: true }))).resolves.toMatchObject({ verifiedWith: { collateral: { pck_certificate_chain: 'machine-a' } } })
-    expect(service.fetches).toBe(2)
+  // Its certificate chain is not in the quote and comes with the collateral.
+  const encrypted = (machine: string, extra: Partial<FakeQuote> = {}) => quote('00', machine, { encryptedPpid: true, ...extra })
+  it('fetches for every quote without a certificate chain', async () => {
+    await check()
+    await check(encrypted('machine-a'))
+    await expect(check(encrypted('machine-a'))).resolves.toMatchObject({ verifiedWith: { collateral: { pck_certificate_chain: 'machine-a/00/platform' } } })
+    expect(service.fetches).toBe(3)
+  })
+
+  it.each<[string, Partial<typeof service>, string]>([
+    ['PCK CRL', { revoked: ['machine-c'], crlIssued: START }, 'Certificate is revoked'],
+    ['root CRL', { rootRevoked: ['machine-c'], rootCrlIssued: START }, 'Certificate is revoked'],
+    ['QE identity', { minQeSvn: 5, issued: START }, 'QE ISVSVN 0 is below minimum required 5'],
+    ['TCB info', { levels: { 0: 'UpToDate' }, issued: START }, 'No matching TCB level found'],
+  ])('judges a quote without a certificate chain by a newer known %s too', async (_part, newer, verdict) => {
+    const older = { ...service, levels: { 0: 'UpToDate', 1: 'UpToDate' } }
+    Object.assign(service, newer)
+    await check(quote('00', 'machine-a', { qeSvn: 5 }))
+    Object.assign(service, older)
+    await expect(check(encrypted('machine-c', { level: 1 }))).rejects.toThrow(verdict)
+  })
+
+  it('remembers what came for a quote without a certificate chain', async () => {
+    Object.assign(service, { revoked: ['machine-c'], crlIssued: START })
+    await expect(check(encrypted('machine-c'))).rejects.toThrow('Certificate is revoked')
+    Object.assign(service, { revoked: [], crlIssued: START - DAY })
+    await expect(check(quote('00', 'machine-c'))).rejects.toThrow('Certificate is revoked')
+  })
+
+  it('rejects a quote for which no certificate chain comes either', async () => {
+    service.parts = { pck_certificate_chain: null }
+    await expect(check(encrypted('machine-a'))).rejects.toThrow('no PCK certificate chain')
   })
 })
 
