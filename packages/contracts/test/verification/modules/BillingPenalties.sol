@@ -12,9 +12,9 @@ library BillingPenalties {
         bits[0] = BillingCodes.CHECK_INPUT_OVERBILL;
         bits[1] = BillingCodes.CHECK_OUTPUT_OVERBILL;
         bits[2] = BillingCodes.CHECK_IMPOSSIBLE_CACHE;
-        configs[0] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 1_000 });
-        configs[1] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 5_000 });
-        configs[2] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 5_000 });
+        configs[0] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 1_000, requiredReports: 2 });
+        configs[1] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 5_000, requiredReports: 2 });
+        configs[2] = AntseedBillingAudits.CheckConfig({ enabled: true, penaltyBps: 5_000, requiredReports: 2 });
         billing.setChecks(bits, configs);
     }
 }

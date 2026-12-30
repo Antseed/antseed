@@ -35,21 +35,21 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
 - **Epoch boundaries:** the first block of each epoch, which anyone proves from two block headers. A billing audit
   picks its sample with the hash of that block, which nobody knew before the epoch began. The contract is immutable
   and has no owner.
-- **Billing audits (slot 2):** whether a seller bills what it served. A FAULT needs reports from two payout addresses.
-  While it is live it cuts the seller and the buyer alike and cancels every module's bonus, except for an observe-only
-  check, which changes nothing. The cuts of a seller's faulted services add up, to 100% at most. Billing never gives a bonus.
+- **Billing audits (slot 2):** whether a seller bills what it served. One auditor confirms a tokenizer
+  mismatch, which compares exact counts; every other check needs reports from two payout addresses. A live FAULT cuts
+  the seller and the buyer alike and cancels every module's bonus. An observe-only check makes no FAULT. The cuts of a seller's faulted services add up, to 100% at most. Billing never gives a bonus.
 
-Another module takes a free slot later, without a new core. The billing checks start with these cuts:
+Another module takes a free slot later, without a new core. The billing checks start with these settings:
 
-| Bit | Check | Cut |
-|---|---|---|
-| 0 | input overbilling | none, observe only |
-| 1 | output overbilling | none, observe only |
-| 2 | impossible cache counts | none, observe only |
-| 3 | claim overcharge | none, observe only |
-| 4 | tokenizer mismatch | 50% |
+| Bit | Check | Cut | Auditors |
+|---|---|---|---|
+| 0 | input overbilling | none, observe only | 2 |
+| 1 | output overbilling | none, observe only | 2 |
+| 2 | impossible cache counts | none, observe only | 2 |
+| 3 | claim overcharge | none, observe only | 2 |
+| 4 | tokenizer mismatch | 50% | 1 |
 
-The owner gives an observe-only check a cut with `setCheck`. Bits 5 to 15 are free: the owner configures one with
+The owner changes a check's cut and its number of auditors with `setCheck`. Bits 5 to 15 are free: the owner configures one with
 `setCheck`, without a new contract.
 
 N is `VERIFICATION_V2_DEPLOYMENT_NONCE`: the deployer's next nonce when M007 first runs, and the
