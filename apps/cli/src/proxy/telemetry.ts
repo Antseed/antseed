@@ -3,7 +3,7 @@ import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER } from '@antseed/node/free-tier-program'
-import { DEFAULT_REASONING_EFFORT_HEADER } from './default-reasoning-effort.js'
+import { DEFAULT_REASONING_EFFORT_HEADER } from '../reasoning-effort.js'
 
 /** Whether the seller marked a response as covered by its free allowance (nothing charged). */
 export function coveredByFreeAllowance(headers: Record<string, string | string[] | undefined>): boolean {

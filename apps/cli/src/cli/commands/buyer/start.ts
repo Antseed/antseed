@@ -25,7 +25,7 @@ import { DEPOSIT_WATCH_ACTIVE_INTERVAL_MS, DepositWatcher, reserveBaseUnits } fr
 import { DepositWatchHub } from '../../../proxy/deposit-watch-hub.js'
 import { CachedBuyerChainReader, constantRelayReads } from '../../../proxy/buyer-chain-reader.js'
 import { redact, sharedChainProvider } from '../../../proxy/chain-rpc.js'
-import { isReasoningEffortOff } from '../../../proxy/default-reasoning-effort.js'
+import { addsReasoningEffort } from '../../../reasoning-effort.js'
 import { resolveBaseRpcUrlOverride } from '../../payment-utils.js'
 import { BuyerIdentityLoader } from '../../../buyer-identities/loader.js'
 import { curatedVerifierIds, resolveVerifierPolicy, type VerifierPolicy } from '../../../plugins/verifier.js'
@@ -411,9 +411,8 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         + `prefer free=${effectiveBuyerConfig.routingPreferences.preferFreePeers ? 'yes' : 'no'}`,
       ))
       const reasoningEffort = effectiveBuyerConfig.reasoningEffort
-      const reasoningEffortOverrides = Object.keys(reasoningEffort.models).length
-      if (!isReasoningEffortOff(reasoningEffort.default) || Object.values(reasoningEffort.models).some((level) => !isReasoningEffortOff(level))) {
-        console.log(chalk.dim(`  default reasoning effort: ${reasoningEffort.default} (${reasoningEffortOverrides} model overrides)`))
+      if (addsReasoningEffort(reasoningEffort)) {
+        console.log(chalk.dim(`  default reasoning effort: ${reasoningEffort.default} (${Object.keys(reasoningEffort.models).length} model overrides)`))
       }
       console.log(chalk.dim(`  peer refresh interval: ${effectiveBuyerConfig.peerRefreshIntervalMs}ms`))
       console.log(chalk.dim(`  metadata fetch timeout: ${effectiveBuyerConfig.metadataFetchTimeoutMs}ms`))

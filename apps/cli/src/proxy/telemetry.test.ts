@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node'
 import { ROUTER_PEER_ID_HEADER, withoutRouterHeaders, attachAntseedTelemetryHeaders, attachStreamingAntseedHeaders, computeResponseTelemetry, coveredByFreeAllowance } from './telemetry.js'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
-import { DEFAULT_REASONING_EFFORT_HEADER } from './default-reasoning-effort.js'
+import { DEFAULT_REASONING_EFFORT_HEADER } from '../reasoning-effort.js'
 
 test('a seller\'s upstream headers never reach the buyer\'s client', () => {
   const fromSeller = {

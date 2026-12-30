@@ -91,7 +91,7 @@ import { createDomainHomogeneousKbfBatches, kbfAuditBatches } from './kbf-batchi
 import { asError, normalized, sleep, untilAborted } from './utils.js'
 import { REFERENCE_BUILDER_VERSION } from './reference-version.js'
 import { auditThinkingFor } from './audit-thinking-table.js'
-import { DEFAULT_REASONING_EFFORT_HEADER, REASONING_EFFORT_OFF } from '../proxy/default-reasoning-effort.js'
+import { DEFAULT_REASONING_EFFORT_HEADER, REASONING_EFFORT_OFF } from '../reasoning-effort.js'
 
 export { REFERENCE_BUILDER_VERSION }
 const CANDIDATE_COUNT = 300

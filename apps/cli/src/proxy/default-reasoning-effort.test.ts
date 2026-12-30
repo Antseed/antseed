@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { SerializedHttpRequest, ServiceCapabilities } from '@antseed/node'
+import { canonicalModelKey } from '@antseed/node/model-identity'
 import type { BuyerReasoningEffortConfig } from '../config/types.js'
+import { addsReasoningEffort } from '../reasoning-effort.js'
 import type { ServiceApiProtocol } from './service-api-adapter.js'
 import {
   applyDefaultReasoningEffort,
+  reasoningEffortLevels,
   type DefaultReasoningEffortInput,
 } from './default-reasoning-effort.js'
 
@@ -30,11 +33,13 @@ function request(body: unknown, raw?: string, path = '/v1/chat/completions', met
   }
 }
 
-function input(overrides: Partial<DefaultReasoningEffortInput> & { body?: unknown; path?: string }): DefaultReasoningEffortInput {
-  const { body, path, ...rest } = overrides
+function input(
+  overrides: Partial<Omit<DefaultReasoningEffortInput, 'config'>> & { config?: BuyerReasoningEffortConfig | null; body?: unknown; path?: string },
+): DefaultReasoningEffortInput {
+  const { body, path, config = CONFIG, ...rest } = overrides
   const requestProtocol = rest.requestProtocol === undefined ? 'openai-chat-completions' : rest.requestProtocol
   return {
-    config: CONFIG,
+    config: config && reasoningEffortLevels(config),
     header: undefined,
     model: 'model-a',
     requestProtocol,
@@ -57,6 +62,19 @@ function assertUntouched(value: DefaultReasoningEffortInput, label?: string): vo
 
 test('returns the same request object when the setting is off', () => {
   assertUntouched(input({ config: { default: 'off', models: {} }, capabilities: { reasoningEfforts: ['off'] } }))
+})
+
+test('the setting is copied by canonical model key, with "off" as no level', () => {
+  const levels = reasoningEffortLevels({ default: 'Off', models: { 'vendor/Model-B': 'low', 'model-c': 'OFF' } })
+  assert.equal(levels.default, null)
+  assert.deepEqual([...levels.models], [[canonicalModelKey('model-b'), 'low'], [canonicalModelKey('model-c'), null]])
+})
+
+test('a setting adds an effort when the default or any model has a level', () => {
+  assert.equal(addsReasoningEffort({ default: 'off', models: {} }), false)
+  assert.equal(addsReasoningEffort({ default: 'OFF', models: { 'model-a': 'Off' } }), false)
+  assert.equal(addsReasoningEffort({ default: 'medium', models: { 'model-a': 'off' } }), true)
+  assert.equal(addsReasoningEffort({ default: 'off', models: { 'model-a': 'low' } }), true)
 })
 
 test('adds the default effort to a chat request that names none', () => {

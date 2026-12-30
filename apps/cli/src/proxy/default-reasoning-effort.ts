@@ -2,13 +2,10 @@ import { isReasoningEffort, type SerializedHttpRequest, type ServiceCapabilities
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import { parseJsonObject } from '@antseed/api-adapter'
 import type { BuyerReasoningEffortConfig } from '../config/types.js'
+import { isReasoningEffortOff } from '../reasoning-effort.js'
 import type { ServiceApiProtocol } from './service-api-adapter.js'
 import { withContentLength } from './request-utils.js'
 
-/** Request: the level for this one request, or "off". Response: the level the buyer added. */
-export const DEFAULT_REASONING_EFFORT_HEADER = 'x-antseed-default-reasoning-effort'
-/** The buyer's own word for "add nothing", in any letter case. Not a level. */
-export const REASONING_EFFORT_OFF = 'off'
 /** Request paths the buyer adds an effort to, each with its client format. */
 const EFFORT_REQUEST_PATHS: ReadonlyMap<string, ServiceApiProtocol> = new Map([
   ['/v1/chat/completions', 'openai-chat-completions'],
@@ -26,12 +23,22 @@ const CLIENT_NESTED_REASONING_KEYS: Readonly<Record<string, readonly string[]>> 
   venice_parameters: ['disable_thinking'],
 }
 
-export function isReasoningEffortOff(value: string): boolean {
-  return value.toLowerCase() === REASONING_EFFORT_OFF
-}
-
 function levelOrNull(value: string): string | null {
   return isReasoningEffort(value) && !isReasoningEffortOff(value) ? value : null
+}
+
+/** `buyer.reasoningEffort` as requests read it: null is no level, `models` is by canonical model key. */
+export interface ReasoningEffortLevels {
+  default: string | null
+  models: ReadonlyMap<string, string | null>
+}
+
+/** Copies the setting once, when it is loaded, so no request has to canonicalize the configured models. */
+export function reasoningEffortLevels(config: BuyerReasoningEffortConfig): ReasoningEffortLevels {
+  return {
+    default: levelOrNull(config.default),
+    models: new Map(Object.entries(config.models).map(([model, level]) => [canonicalModelKey(model), levelOrNull(level)])),
+  }
 }
 
 /**
@@ -41,19 +48,15 @@ function levelOrNull(value: string): string | null {
  * that is not a valid setting: a request that tried to choose never gets the configured level.
  */
 function wantedReasoningEffort(
-  config: BuyerReasoningEffortConfig | null,
+  config: ReasoningEffortLevels | null,
   model: string | null,
   header: string | undefined,
 ): string | null {
   if (header !== undefined) return levelOrNull(header.trim())
   if (!config) return null
-  if (model) {
-    const key = canonicalModelKey(model)
-    for (const [configured, level] of Object.entries(config.models)) {
-      if (canonicalModelKey(configured) === key) return levelOrNull(level)
-    }
-  }
-  return levelOrNull(config.default)
+  // A model's own null ("off") does not fall back to the default.
+  const own = model && config.models.size > 0 ? config.models.get(canonicalModelKey(model)) : undefined
+  return own === undefined ? config.default : own
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -136,7 +139,7 @@ function effortRequestProtocol(request: SerializedHttpRequest): ServiceApiProtoc
 }
 
 export interface DefaultReasoningEffortInput {
-  config: BuyerReasoningEffortConfig | null
+  config: ReasoningEffortLevels | null
   /** Value of DEFAULT_REASONING_EFFORT_HEADER on the client's request. */
   header: string | undefined
   /** The model as routed (pin stripped); null uses `config.default`. */

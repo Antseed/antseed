@@ -10,7 +10,7 @@ import {
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import type { SellerClock } from './seller-clock.js'
 import { asError } from '../../utils.js'
-import { DEFAULT_REASONING_EFFORT_HEADER, REASONING_EFFORT_OFF } from '../../../proxy/default-reasoning-effort.js'
+import { DEFAULT_REASONING_EFFORT_HEADER, REASONING_EFFORT_OFF } from '../../../reasoning-effort.js'
 
 /**
  * One request to the audited seller through the buyer proxy, pinned to it, with the bytes it signed

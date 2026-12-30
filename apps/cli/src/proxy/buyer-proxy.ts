@@ -163,8 +163,10 @@ import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import type { BuyerReasoningEffortConfig } from '../config/types.js'
 import {
   applyDefaultReasoningEffort,
-  DEFAULT_REASONING_EFFORT_HEADER,
+  reasoningEffortLevels,
+  type ReasoningEffortLevels,
 } from './default-reasoning-effort.js'
+import { DEFAULT_REASONING_EFFORT_HEADER } from '../reasoning-effort.js'
 import {
   extractConversationIdentity,
   requestClientTool,
@@ -943,6 +945,8 @@ type PeerDispatchResult =
      * buyer already retried it on that seller (`isChannelReserveInFlight`): never retried there again.
      */
     reserveInFlight?: boolean
+    /** The reasoning effort the buyer added to the request this seller refused; unset for the buyer's own failures. */
+    addedEffort?: string
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -969,8 +973,10 @@ function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): voi
   traceFor(res)?.noteFailure(result)
   // The official SDKs repeat a 5xx, 408, 409 or 429 by themselves, and each repeat could be charged for again.
   if (result.mayBeCharged) res.setHeader('x-should-retry', 'false')
-  // A refusal can carry the seller's own headers: never let it name a router.
-  res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
+  // A refusal can carry the seller's own headers: never let it name a router or an added effort.
+  const headers = withoutRouterHeaders(result.responseHeaders)
+  if (result.addedEffort) headers[DEFAULT_REASONING_EFFORT_HEADER] = result.addedEffort
+  res.writeHead(result.statusCode, headers)
   res.end(result.responseBody)
 }
 
@@ -1674,7 +1680,7 @@ export class BuyerProxy {
   private _stateWatchDebounce: ReturnType<typeof setTimeout> | null = null
   private _configWatchDebounce: ReturnType<typeof setTimeout> | null = null
   private _routingPreferences: ModelRoutingPreferences | null
-  private _reasoningEffort: BuyerReasoningEffortConfig | null
+  private _reasoningEffort: ReasoningEffortLevels | null
 
   private _stateWriteChain: Promise<void> = Promise.resolve()
   private readonly _resourceRoutes = new ResourceRoutes()
@@ -1830,9 +1836,7 @@ export class BuyerProxy {
           blockedPeerIds: [...config.routingPreferences.blockedPeerIds],
         }
       : null
-    this._reasoningEffort = config.reasoningEffort
-      ? { default: config.reasoningEffort.default, models: { ...config.reasoningEffort.models } }
-      : null
+    this._reasoningEffort = config.reasoningEffort ? reasoningEffortLevels(config.reasoningEffort) : null
     this._now = config.now ?? (() => Date.now())
     this._referencePrices = config.referencePrices ?? createReferencePriceSource()
     this._adaptiveRouting = { ...config.adaptiveRouting }
@@ -3244,7 +3248,7 @@ export class BuyerProxy {
         blockedPeerIds: [...next.blockedPeerIds],
       }
       const reasoningEffort = config.buyer.reasoningEffort
-      this._reasoningEffort = { default: reasoningEffort.default, models: { ...reasoningEffort.models } }
+      this._reasoningEffort = reasoningEffortLevels(reasoningEffort)
       // `minPeerReputation` (like max pricing) is not reloaded: the router
       // plugin enforces it with the value it started with, so it applies on
       // restart only, and the proxy keeps the same value to stay in step.
@@ -6489,6 +6493,8 @@ export class BuyerProxy {
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
+      // Only a seller's answer names the added effort, not the buyer's own refusal.
+      const addedEffort = responseFault === 'buyer' ? null : defaultEffort.added
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
@@ -6513,6 +6519,7 @@ export class BuyerProxy {
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
+          ...(addedEffort ? { addedEffort } : {}),
         }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
@@ -6527,8 +6534,7 @@ export class BuyerProxy {
         if (trace) trace.firstByteAtMs = null
         return failedReply
       }
-      // Only a seller's answer names the added effort, not the buyer's own refusal.
-      if (defaultEffort.added && responseFault !== 'buyer') responseHeaders[DEFAULT_REASONING_EFFORT_HEADER] = defaultEffort.added
+      if (addedEffort) responseHeaders[DEFAULT_REASONING_EFFORT_HEADER] = addedEffort
       if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -6567,20 +6573,24 @@ export class BuyerProxy {
           'x-antseed-provider': selectedRoutePlan.provider,
         },
       }
+      // A Chat client asks for the reasoning by naming an effort, so one the buyer added is no request for it.
+      // A Responses client asks through `include`, which an added effort does not change.
+      const includeReasoning = transformed.includeReasoning
+        && !(defaultEffort.added && strategy.from === 'openai-chat-completions')
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponseWithOutcome(response, {
           from: strategy.to,
           to: strategy.from,
           streamRequested: transformed.streamRequested,
           fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
+          includeReasoning,
         }) ?? { response }
       if (transformed.streamRequested) {
         streamResponseAdapter = createStreamingAdapter({
           from: strategy.to,
           to: strategy.from,
           fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
+          includeReasoning,
         })
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
@@ -6765,7 +6775,7 @@ export class BuyerProxy {
               requestForPeer,
               at - startTime,
             )
-            if (defaultEffort.added) streamingHeaders[DEFAULT_REASONING_EFFORT_HEADER] = defaultEffort.added
+            if (defaultEffort.added && responseFaultAttribution(startResponse) !== 'buyer') streamingHeaders[DEFAULT_REASONING_EFFORT_HEADER] = defaultEffort.added
             // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.

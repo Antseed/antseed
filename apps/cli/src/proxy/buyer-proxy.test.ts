@@ -46,6 +46,7 @@ import { BuyerTelemetry } from '../telemetry/buyer.js'
 import type { PostHogEvent } from '@antseed/telemetry'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
+import { reasoningEffortLevels } from './default-reasoning-effort.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
@@ -10956,7 +10957,7 @@ function makeEffortPeer(seed: string, capabilities?: Record<string, unknown>, re
 const LISTS_EFFORTS = { reasoning: true, reasoningEfforts: ['low', 'medium', 'high', 'max'] }
 
 function setReasoningEffort(proxy: BuyerProxy, level: string, models: Record<string, string> = {}): void {
-  ;(proxy as any)._reasoningEffort = { default: level, models }
+  ;(proxy as any)._reasoningEffort = reasoningEffortLevels({ default: level, models })
 }
 
 function sentJson(request: SerializedHttpRequest): Record<string, unknown> {
@@ -11171,6 +11172,115 @@ test('a request no seller answered names no default effort', async () => {
   const interrupted = await ask(broken.proxy, broken.peer, true)
   assert.equal(interrupted.statusCode, 502, interrupted.body)
   assert.equal(interrupted.headers['x-antseed-default-reasoning-effort'], undefined)
+})
+
+test("a streamed buyer refusal names no default effort", async () => {
+  const peer = makeEffortPeer('a', LISTS_EFFORTS)
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  setReasoningEffort(proxy, 'medium')
+  streamFromSeller(proxy, { 'x-antseed-fault-attribution': 'buyer' }, ['data: {"error":{"message":"refused"}}\n\n'])
+  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [], stream: true } }))
+  assert.match(response.body, /refused/)
+  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
+})
+
+test("a seller's final refusal names the added effort, buffered or streamed", async () => {
+  for (const [level, expected] of [['medium', 'medium'], ['off', undefined]] as const) {
+    for (const stream of [false, true]) {
+      const peer = makeEffortPeer('a', LISTS_EFFORTS)
+      const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+      setReasoningEffort(proxy, level)
+      answerProxyRequests(proxy, () => 429, [], { 'x-antseed-default-reasoning-effort': 'max' })
+      const response = await invokeProxy(proxy, makeProxyRequest({
+        headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'model-a', messages: [], stream },
+      }))
+      assert.equal(response.statusCode, 429, response.body)
+      assert.equal(response.headers['x-antseed-default-reasoning-effort'], expected, `${level} stream=${stream}`)
+    }
+  }
+})
+
+test('a retryable refusal the buyer made itself names no default effort', async () => {
+  const peer = makeEffortPeer('a', LISTS_EFFORTS)
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  setReasoningEffort(proxy, 'medium')
+  answerProxyRequests(proxy, () => 503, [], { 'x-antseed-fault-attribution': 'buyer' })
+  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [] } }))
+  assert.equal(response.statusCode, 503, response.body)
+  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
+})
+
+test('a final refusal names the effort of its own attempt, not of a discarded one', async () => {
+  for (const [firstLists, secondLists, expected] of [[true, false, undefined], [false, true, 'medium']] as const) {
+    const first = makeEffortPeer('a', firstLists ? LISTS_EFFORTS : undefined, 95)
+    const second = makeEffortPeer('b', secondLists ? LISTS_EFFORTS : undefined, 80)
+    const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
+    setReasoningEffort(proxy, 'medium')
+    const sent: Array<{ peer: PeerInfo; request: SerializedHttpRequest }> = []
+    answerProxyRequests(proxy, () => 503, sent)
+    const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [] } }))
+    assert.equal(response.statusCode, 503, response.body)
+    assert.deepEqual(sent.map(({ peer }) => peer.peerId), [first.peerId, second.peerId])
+    assert.equal(response.headers['x-antseed-default-reasoning-effort'], expected)
+  }
+})
+
+test('an added effort does not give a chat client the reasoning of a responses seller', async () => {
+  const output = [
+    { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: 'Own thoughts.' }], content: [{ type: 'reasoning_text', text: 'Own thoughts.' }] },
+    { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] },
+  ]
+  const answer = { id: 'resp_1', object: 'response', model: 'model-a', status: 'completed', output }
+  const event = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+  for (const stream of [false, true]) {
+    const peer = makeEffortPeer('a', LISTS_EFFORTS)
+    peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'] } } }
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    setReasoningEffort(proxy, 'medium')
+    let sent: SerializedHttpRequest | undefined
+    streamFromSeller(proxy, {}, [
+      event('response.created', { response: { ...answer, status: 'in_progress', output: [] } }),
+      event('response.output_item.added', { output_index: 0, item: { ...output[0], content: [] } }),
+      event('response.reasoning_text.delta', { output_index: 0, item_id: 'rs_1', content_index: 0, delta: 'Own thoughts.' }),
+      event('response.output_item.done', { output_index: 0, item: output[0] }),
+      event('response.output_text.delta', { output_index: 1, item_id: 'msg_1', content_index: 0, delta: 'hi' }),
+      event('response.completed', { response: answer }),
+    ])
+    const streamed = (proxy as any)._node.sendRequestStream
+    ;(proxy as any)._node.sendRequestStream = (to: PeerInfo, request: SerializedHttpRequest, callbacks: unknown) => {
+      sent = request
+      return streamed(to, request, callbacks)
+    }
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent = request
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(answer)) }
+    }
+    const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [{ role: 'user', content: 'hello' }], stream } }))
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(sent!.path, '/v1/responses')
+    assert.deepEqual(sentJson(sent!)['reasoning'], { effort: 'medium' })
+    assert.match(response.body, /"content":"hi"/, `stream=${stream}`)
+    assert.doesNotMatch(response.body, /reasoning_content|Own thoughts/, `stream=${stream}`)
+  }
+})
+
+test('an added effort leaves the reasoning opt-in of a responses client as it asked', async () => {
+  for (const include of [undefined, ['reasoning.encrypted_content']]) {
+    const peer = makeEffortPeer('a', LISTS_EFFORTS)
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    setReasoningEffort(proxy, 'medium')
+    let sent: SerializedHttpRequest | undefined
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent = request
+      const message = { role: 'assistant', content: 'hi', reasoning_content: 'Own thoughts.' }
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, message, finish_reason: 'stop' }] })) }
+    }
+    const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'model-a', input: 'hello', ...(include ? { include } : {}) } }))
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(sentJson(sent!)['reasoning_effort'], 'medium')
+    assert.equal(response.body.includes('Own thoughts.'), include !== undefined, response.body)
+  }
 })
 
 test("a later recommendation's local failure does not carry an earlier one's default effort", async () => {
