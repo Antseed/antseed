@@ -37,9 +37,9 @@ import { toPeerId } from '../src/types/peer.js';
 import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED, type SpendingAuthPayload } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/verification-mux.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
-const CHAIN_ID = 31337;
-const CONTRACT = '0x' + 'dd'.repeat(20);
+const { evmChainId: CHAIN_ID, channelsContractAddress: CONTRACT } = CHAIN_CONFIGS['base-local'];
 const CHANNEL_A = '0x' + 'a1'.repeat(32);
 const CHANNEL_A_OTHER_CASE = '0x' + 'A1'.repeat(32);
 const CHANNEL_B = '0x' + 'b2'.repeat(32);
