@@ -1,15 +1,16 @@
 import { parseJsonObject } from '@antseed/api-adapter'
 import { createHash } from 'node:crypto'
-import { deriveSession, isModelItem, storedContinuation, type DerivedSession, type SessionHashScope } from './conversation-identity.js'
+import { deriveSession, isModelItem, type DerivedSession, type SessionHashScope } from './conversation-identity.js'
 import { Answer, asList, asObject, asText, ReadLimit } from './model-answer.js'
 import { isSseContentType, MAX_INSPECTED_ANSWER_BYTES, SseStreamTracker } from './response-quality.js'
 
 /**
  * Which seller answered the requests of clients that name no session (plain
- * SDK calls), so a request that continues an answer goes back to the seller
- * that gave it: by the answer it sends back, or by the stored response it names.
- * In memory only: after a restart those requests are routed freely, and a
- * stored response may then be named to a seller that doesn't hold it.
+ * SDK calls). A request that sends back an answer prefers the seller that gave
+ * it (`routeFor`), and one that names a stored response can only be served by
+ * the seller that stored it (`ownerOf`). In memory only: after a restart those
+ * requests are routed freely, and a stored response may then be named to a
+ * seller that doesn't hold it.
  */
 
 type Json = Record<string, unknown>
@@ -29,8 +30,6 @@ const PART_EVENT = /^response\.\w+\.\w/
 export type AnonymousTurn = {
   session: DerivedSession | null
   buyerIdentity: string | null
-  /** The stored response it continues (`previous_response_id`). */
-  previousResponseId: string | null
   /** False when the client asked the seller not to store the response (`store: false`). */
   stored: boolean
 }
@@ -54,13 +53,7 @@ type Answered = {
 
 export function readAnonymousTurn(body: Json | null, scope: SessionHashScope): AnonymousTurn | null {
   if (!body) return null
-  const stored = storedContinuation(body)
-  return {
-    session: deriveSession(body, scope),
-    buyerIdentity: scope.buyerIdentity,
-    previousResponseId: stored === 'previous_response_id' ? String(body[stored]) : null,
-    stored: body['store'] !== false,
-  }
+  return { session: deriveSession(body, scope), buyerIdentity: scope.buyerIdentity, stored: body['store'] !== false }
 }
 
 export function isOnRoute(route: SellerRoute, peerId: string, provider: string, serviceId: string): boolean {
@@ -74,16 +67,22 @@ export class DerivedAffinity {
   private readonly sessions = new Map<string, Answered[]>()
   /** By wallet and response id (`responseKey`). */
   private readonly responses = new Map<string, SellerRoute>()
+  /** What `continued` found when a turn was routed, for when its reply is recorded. */
+  private readonly continuedBy = new WeakMap<DerivedSession, { answered: Answered | undefined }>()
 
-  /** Where the turn this one continues was answered; null when it continues none this buyer knows. */
-  routeFor(turn: AnonymousTurn): SellerRoute | null {
-    if (turn.previousResponseId) return this.responses.get(responseKey(turn, turn.previousResponseId)) ?? null
-    return (turn.session && this.continued(turn.session)?.route) ?? null
+  /** Where the answer this turn sends back was given; null when it continues none this buyer knows. Only a preference: any seller can take the turn. */
+  routeFor({ session }: AnonymousTurn): SellerRoute | null {
+    return (session && this.continued(session)?.route) ?? null
+  }
+
+  /** The only route that can continue the stored response `responseId` of this wallet; null when this buyer doesn't know it. */
+  ownerOf(buyerIdentity: string | null, responseId: string): SellerRoute | null {
+    return this.responses.get(responseKey(buyerIdentity, responseId)) ?? null
   }
 
   record(turn: AnonymousTurn, reply: ReplyReader, route: SellerRoute): void {
     // The provider's upstream holds a stored response, whichever model continues it.
-    if (turn.stored && reply.responseId) setNewest(this.responses, responseKey(turn, reply.responseId), { ...route, serviceId: null }, MAX_STORED_RESPONSES)
+    if (turn.stored && reply.responseId) setNewest(this.responses, responseKey(turn.buyerIdentity, reply.responseId), { ...route, serviceId: null }, MAX_STORED_RESPONSES)
     const answers = reply.answerDigests()
     if (!turn.session || answers.length === 0) return
     const { id, history } = turn.session
@@ -104,9 +103,18 @@ export class DerivedAffinity {
    * it starts with, when it sends that same answer back. Without it this is the
    * same question again, a new one as in a batch over one prompt, or a
    * conversation that got another answer. A shorter request doesn't count then,
-   * also when a later turn has replaced that request's own answer.
+   * also when a later turn has replaced that request's own answer. Looked up
+   * once for each turn.
    */
-  private continued({ id, history, items }: DerivedSession): Answered | undefined {
+  private continued(session: DerivedSession): Answered | undefined {
+    const known = this.continuedBy.get(session)
+    if (known) return known.answered
+    const answered = this.findContinued(session)
+    this.continuedBy.set(session, { answered })
+    return answered
+  }
+
+  private findContinued({ id, history, items }: DerivedSession): Answered | undefined {
     const answers = this.sessions.get(id) ?? []
     let index = history.length - 1
     while (index >= 0 && !answers.some(({ request, first }) => request === history[index] || first === history[index])) index -= 1
@@ -122,7 +130,7 @@ export class DerivedAffinity {
 }
 
 /** Hashed, so what a seller calls its responses takes no more room. */
-function responseKey({ buyerIdentity }: AnonymousTurn, responseId: string): string {
+function responseKey(buyerIdentity: string | null, responseId: string): string {
   return createHash('sha256').update(JSON.stringify([buyerIdentity, responseId])).digest('base64')
 }
 
@@ -142,6 +150,8 @@ export class ReplyReader {
   private notStored = false
   /** It may have said so in an event too long to read. The last event says it again. */
   private storageUnread = false
+  /** Reading it failed, so nothing it said is used. */
+  private failed = false
   private sawOutputItem = false
   private readonly limit = new ReadLimit()
   /** By choice index, up to as many as are remembered; only a chat reply can have several. */
@@ -149,16 +159,36 @@ export class ReplyReader {
 
   /** The response its seller may have stored. */
   get responseId(): string | null {
-    return this.translated || this.notStored || this.storageUnread ? null : this.id
+    return this.translated || this.notStored || this.storageUnread || this.failed ? null : this.id
   }
 
   /** One for each different answer. None when the reply was too long to read whole. */
   answerDigests(): string[] {
+    if (this.failed) return []
     const digests = [...this.answers.values()].map((answer) => answer.digest())
     return [...new Set(digests.filter((digest) => digest !== null))]
   }
 
   readBody(contentType: string | undefined, body: Uint8Array): void {
+    this.guarded(() => this.inspectBody(contentType, body))
+  }
+
+  /** One event of a streamed reply; null for one too long to read, with its type when known. */
+  readonly readEvent = (event: Json | null, unreadType: string | null = null): void => {
+    this.guarded(() => this.inspectEvent(event, unreadType))
+  }
+
+  /** The reply is only read for affinity: whatever is in it, the client still gets it. */
+  private guarded(inspect: () => void): void {
+    if (this.failed) return
+    try {
+      inspect()
+    } catch {
+      this.failed = true
+    }
+  }
+
+  private inspectBody(contentType: string | undefined, body: Uint8Array): void {
     if (isSseContentType(contentType)) {
       const stream = new SseStreamTracker(contentType, this.readEvent)
       for (let at = 0; at < body.length; at += STREAM_SLICE_BYTES) stream.feed(body.subarray(at, at + STREAM_SLICE_BYTES))
@@ -173,8 +203,7 @@ export class ReplyReader {
     } else this.choice(0)?.add({ role: 'assistant', content: reply['content'] })
   }
 
-  /** One event of a streamed reply; null for one too long to read, with its type when known. */
-  readonly readEvent = (event: Json | null, unreadType: string | null = null): void => {
+  private inspectEvent(event: Json | null, unreadType: string | null): void {
     if (!event) {
       this.limit.exceeded = true
       if (!PART_EVENT.test(unreadType ?? '')) this.storageUnread = true
@@ -212,11 +241,11 @@ export class ReplyReader {
     }
   }
 
-  /** The answer of one choice; none past the number of answers remembered. */
+  /** The answer of one choice; none past the number of answers remembered, or for an index that is none. */
   private choice(index: unknown): Answer | undefined {
-    const key = Number(index)
-    if (!this.answers.has(key) && this.answers.size < MAX_ANSWERS_PER_SESSION) this.answers.set(key, new Answer(this.limit))
-    return this.answers.get(key)
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return undefined
+    if (!this.answers.has(index) && this.answers.size < MAX_ANSWERS_PER_SESSION) this.answers.set(index, new Answer(this.limit))
+    return this.answers.get(index)
   }
 
   private readResponse(response: Json | null, withOutput: boolean): void {

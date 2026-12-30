@@ -152,7 +152,7 @@ test('the buyer remembers at most 10,000 derived sessions and 10,000 stored resp
     affinity.record(turnOf({ input: `Task ${n}` }), reply, routeTo('seller'))
   }
   const next = (n: number) => affinity.routeFor(turnOf({ input: [user(`Task ${n}`), assistant('Done'), user('Go on')] }))
-  const chained = (n: number) => affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: `resp_${n}` }))
+  const chained = (n: number) => affinity.ownerOf(null, `resp_${n}`)
   assert.deepEqual([next(0), next(1)?.peerId, next(10_000)?.peerId], [null, 'seller', 'seller'])
   assert.deepEqual([chained(0), chained(1)?.peerId, chained(10_000)?.peerId], [null, 'seller', 'seller'])
 })
@@ -160,7 +160,7 @@ test('the buyer remembers at most 10,000 derived sessions and 10,000 stored resp
 test('a stored response is found by its id, for the wallet that got it, whichever model continues it', () => {
   const affinity = new DerivedAffinity()
   const stored = (id: string, extra: Body = {}) => replyOf({ id, output: [], ...extra })
-  const routeOf = (id: string, wallet: string | null = null) => affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: id }, wallet))
+  const routeOf = (id: string, wallet: string | null = null) => affinity.ownerOf(wallet, id)
   affinity.record(turnOf({ input: 'Hi' }), stored('resp_1'), routeTo('Seller'))
   const route = routeOf('resp_1')!
   assert.equal(isOnRoute(route, 'seller', 'OpenAI', 'another-model'), true)
@@ -232,7 +232,7 @@ test('a seller that says anywhere in a stream that it did not store the response
   ] as Array<[Array<boolean | undefined>, boolean]>) {
     const affinity = new DerivedAffinity()
     affinity.record(turnOf({ input: 'Hi' }), streamOf(...events(...stores)), routeTo('seller'))
-    assert.equal(affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: 'resp_1' })) !== null, stored, JSON.stringify(stores))
+    assert.equal(affinity.ownerOf(null, 'resp_1') !== null, stored, JSON.stringify(stores))
   }
 })
 
@@ -261,7 +261,7 @@ test('an answer of more than 4 MiB is not read for affinity, however it comes; t
   affinity.record(turnOf({ input: 'Hi' }), streamOf({ type: 'response.created', response: { id: 'resp_1', output: [] } },
     { type: 'response.output_item.done', item: { ...long, content: [{ type: 'output_text', text: 'Short.' }] } }, { type: 'response.output_item.done', item: long }), routeTo('seller'))
   assert.equal(affinity.routeFor(turnOf({ input: [user('Hi'), assistant('Short.'), user('Go')] })), null)
-  assert.equal(affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: 'resp_1' }))?.peerId, 'seller')
+  assert.equal(affinity.ownerOf(null, 'resp_1')?.peerId, 'seller')
 })
 
 test('a stored response is not remembered when the event that says whether it was is too long to read', () => {
@@ -285,7 +285,7 @@ test('a stored response is not remembered when the event that says whether it wa
       reply.readBody('text/event-stream', Buffer.from(events.map(event => `${named ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')))
       const affinity = new DerivedAffinity()
       affinity.record(turnOf({ input: 'Hi' }), reply, routeTo('seller'))
-      assert.equal(affinity.routeFor(turnOf({ input: 'Go on', previous_response_id: 'resp_1' })) !== null, stored, `${name}, ${named ? 'named' : 'unnamed'}`)
+      assert.equal(affinity.ownerOf(null, 'resp_1') !== null, stored, `${name}, ${named ? 'named' : 'unnamed'}`)
     }
   }
 })
@@ -305,4 +305,24 @@ test('the 4 MiB read for affinity are bytes, whatever the script', () => {
   }
   const item = { type: 'function_call', call_id: 'call_1', name: 'write', arguments: { text: '界'.repeat(2 * 1024 * 1024) } }
   assert.equal(streamOf({ type: 'response.output_item.done', item }).answerDigests().length, 0, 'input that is no string')
+})
+
+test('an index that is no whole number leaves its choice out, and never stops the reply', () => {
+  const hi = { messages: [user('Hi')] }
+  const goOn = { messages: [user('Hi'), assistant('Hello!'), user('Go')] }
+  for (const index of [{ toString: null, valueOf: null }, {}, [], '0', -1, 0.5, true]) {
+    const name = JSON.stringify(index)
+    assert.equal(continues(goOn, hi, { choices: [{ index, message: assistant('Hello!') }] }), false, name)
+    assert.equal(continues(goOn, hi, streamOf({ choices: [{ index, delta: { content: 'Hello!' } }] })), false, name)
+    assert.equal(continues(goOn, hi, { choices: [{ index, message: assistant('Other.') }, { index: 0, message: assistant('Hello!') }] }), true, name)
+  }
+  assert.equal(continues(goOn, hi, { choices: [{ index: null, message: assistant('Hello!') }] }), true, 'no index: its place in the list')
+})
+
+test('a reply that can not be read is not remembered, and reading it never throws', () => {
+  const reply = streamOf({ type: 'response.created', response: { id: 'resp_1', output: [] } })
+  assert.equal(reply.responseId, 'resp_1')
+  reply.readEvent({ get type() { throw new Error('unreadable') } })
+  reply.readEvent({ type: 'response.completed', response: { id: 'resp_1', output: [assistant('Hello!')] } })
+  assert.deepEqual([reply.responseId, reply.answerDigests()], [null, []])
 })

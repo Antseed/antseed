@@ -1445,18 +1445,33 @@ function sellerOf(seed: string, providers: Record<string, Record<string, { usd: 
   }
 }
 
-/** Sellers answer with stored response `resp_1`; the returned function sends a Responses request. */
+const upstreamOf = (peerId: string, provider: string | undefined) => `${peerId[0]}/${provider}`
+
+/** Each seller's provider stores the responses it gives, and refuses the id of any other; the returned function sends a Responses request. */
 function storeResponses(h: Harness): (body: Record<string, unknown>, headers?: Record<string, string>, path?: string) => Promise<Response> {
   const node = (h.proxy as any)._node
   const dispatch = node.sendRequest
-  node.sendRequest = async (...args: unknown[]) => ({ ...await dispatch(...args), body: Buffer.from(JSON.stringify({
-    id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
-    choices: [{ message: { role: 'assistant', content: 'Done.' }, finish_reason: 'stop' }],
-  })) })
+  const storedBy = new Map<string, string>()
+  node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: unknown) => {
+    const sent = await dispatch(peer, request, options)
+    const upstream = upstreamOf(peer.peerId, request.headers['x-antseed-provider'])
+    const { previous_response_id: named } = JSON.parse(Buffer.from(request.body).toString()) as { previous_response_id?: string | null }
+    if (named && storedBy.get(named) !== upstream) {
+      return { ...sent, statusCode: 400, body: Buffer.from('{"error":{"type":"invalid_request_error","code":"previous_response_not_found","param":"previous_response_id","message":"unknown id"}}') }
+    }
+    const id = `resp_${storedBy.size + 1}`
+    storedBy.set(id, upstream)
+    return { ...sent, body: Buffer.from(JSON.stringify({
+      id, object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
+      choices: [{ message: { role: 'assistant', content: 'Done.' }, finish_reason: 'stop' }],
+    })) }
+  }
   return (body, headers = {}, path = '/v1/responses') => fetch(`${h.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5', ...body }),
   })
 }
+
+const servedBy = (h: Harness): string[] => h.dispatched.map((entry) => upstreamOf(entry.peerId, entry.headers['x-antseed-provider']))
 
 const sentBody = (entry: Harness['dispatched'][number] | undefined) => JSON.parse(Buffer.from(entry!.body!).toString()) as Record<string, unknown>
 
@@ -1470,10 +1485,10 @@ test('a request that continues a stored response goes only to a seller that take
   await send({ input: 'Refactor the payment service.' })
   assert.equal(h.dispatched[0]?.peerId, storing.peerId)
 
-  // On this model the storing seller, also the cheapest, speaks Chat Completions only.
-  const chained = { model: 'kimi-k3', input: 'again', previous_response_id: 'resp_1' }
-  assert.equal((await send(chained)).status, 200)
-  assert.deepEqual([h.dispatched[1]?.peerId, sentBody(h.dispatched[1])['previous_response_id']], [native.peerId, 'resp_1'])
+  // On this model the cheapest seller speaks Chat Completions only. An id this buyer doesn't know goes to a seller that may.
+  const chained = { model: 'kimi-k3', input: 'again', previous_response_id: 'resp_unknown' }
+  await send(chained)
+  assert.deepEqual([h.dispatched[1]?.peerId, sentBody(h.dispatched[1])['previous_response_id']], [native.peerId, 'resp_unknown'])
   // So for a client that names its session, and for a stored conversation.
   await send({ ...chained, prompt_cache_key: 'chat-1' })
   await send({ model: 'kimi-k3', input: 'again', conversation: 'conv_1' })
@@ -1489,6 +1504,9 @@ test('a request that continues a stored response goes only to a seller that take
     assert.deepEqual([error['type'], error['code'], error['param']], ['invalid_request_error', 'unsupported_parameter', param])
     assert.equal(h.dispatched.length, 5)
   }
+  // An id it does know goes to no other seller than the one that stored it.
+  await refused(await send({ ...chained, previous_response_id: 'resp_1' }))
+  await refused(await send({ ...chained, previous_response_id: 'resp_1' }, { 'x-antseed-pin-peer': storing.peerId }))
   await refused(await send(chained, { 'x-antseed-pin-peer': storing.peerId }))
   await refused(await send(chained, withPolicy({ blockedPeerIds: [native.peerId] })))
   peers.pop()
@@ -1514,15 +1532,15 @@ test('a stored response is never translated away on any path the Responses API i
   assert.equal(h.dispatched.length, 0)
   peers.push(native)
   for (const { path, field } of requests) {
-    assert.equal((await send({ input: 'again', ...field }, {}, path)).status, 200)
+    await send({ input: 'again', ...field }, {}, path)
     const sent = h.dispatched.at(-1)
     assert.deepEqual([sent?.peerId, sentBody(sent)[Object.keys(field)[0]!]], [native.peerId, Object.values(field)[0]], path)
   }
 })
 
 /** A turn that `openai` of seller a answered, continued once that seller also has `other`; returns the provider that then took it. */
-async function continuedOn(t: TestContext, { stored, usd = 1, extra, headers, between }: {
-  stored: boolean; usd?: number; extra?: Partial<BuyerProxyConfig>; headers?: Record<string, string>
+async function continuedOn(t: TestContext, { usd = 1, extra, headers, between }: {
+  usd?: number; extra?: Partial<BuyerProxyConfig>; headers?: Record<string, string>
   between?: (h: Harness, send: ReturnType<typeof storeResponses>, both: PeerInfo) => Promise<void>
 }): Promise<string | undefined> {
   const holding = { openai: { 'gpt-5': { usd: 5 } } }
@@ -1533,79 +1551,155 @@ async function continuedOn(t: TestContext, { stored, usd = 1, extra, headers, be
   await send({ input: [opening] })
   peers[0] = sellerOf('a', { ...holding, other: { 'gpt-5': { usd } } })
   await between?.(h, send, peers[0])
-  await send(stored ? { input: 'Go on.', previous_response_id: 'resp_1' } : { input: [opening, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Go on.' }] }, headers)
+  await send({ input: [opening, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Go on.' }] }, headers)
   return h.dispatched.at(-1)?.headers['x-antseed-provider']
 }
 
 test('a seller pin leaves the order of that seller\'s providers to a price sort and to free-first', async (t) => {
-  const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
-  for (const stored of [true, false]) {
-    for (const headers of [{}, pin]) {
-      const on = (policy: RoutingPolicy | null, usd?: number, extra?: Partial<BuyerProxyConfig>) =>
-        continuedOn(t, { stored, usd, extra, headers: { ...headers, ...(policy ? withPolicy(policy) : {}) } })
-      assert.deepEqual({
-        noOrder: await on(null),
-        price: await on({ sort: 'price' }),
-        priceDearer: await on({ sort: 'price' }, 8),
-        freeFirst: await on({ preferFreePeers: true }, 0),
-        freeFirstPaid: await on({ preferFreePeers: true }),
-        ownFreeFirst: await on(null, 0, { routingPreferences: { ...prefs60, preferFreePeers: true } }),
-      }, { noOrder: 'openai', price: 'other', priceDearer: 'openai', freeFirst: 'other', freeFirstPaid: 'openai', ownFreeFirst: 'other' },
-      `${stored ? 'by id' : 'by answer'}, ${JSON.stringify(headers)}`)
-    }
+  for (const headers of [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
+    const on = (policy: RoutingPolicy | null, usd?: number, extra?: Partial<BuyerProxyConfig>) =>
+      continuedOn(t, { usd, extra, headers: { ...headers, ...(policy ? withPolicy(policy) : {}) } })
+    assert.deepEqual({
+      noOrder: await on(null),
+      price: await on({ sort: 'price' }),
+      priceDearer: await on({ sort: 'price' }, 8),
+      freeFirst: await on({ preferFreePeers: true }, 0),
+      freeFirstPaid: await on({ preferFreePeers: true }),
+      ownFreeFirst: await on(null, 0, { routingPreferences: { ...prefs60, preferFreePeers: true } }),
+    }, { noOrder: 'openai', price: 'other', priceDearer: 'openai', freeFirst: 'other', freeFirstPaid: 'openai', ownFreeFirst: 'other' }, JSON.stringify(headers))
   }
 })
+
+/** Makes seller a's `provider` ask this buyer to retry in two minutes. */
+async function askToRetryLater(h: Harness, send: ReturnType<typeof storeResponses>, provider: string): Promise<void> {
+  const node = (h.proxy as any)._node
+  const answer = node.sendRequest
+  node.sendRequest = async (...args: unknown[]) => ({ ...await answer(...args), statusCode: 429,
+    headers: { 'content-type': 'application/json', 'retry-after': '120' }, body: Buffer.from('{"error":{"code":"rate_limited","message":"retry later"}}') })
+  await send({ input: 'Something else.' }, { 'x-antseed-provider': provider })
+  node.sendRequest = answer
+}
 
 test('a provider that asked to retry later does not take a turn back while its seller has a ready one', async (t) => {
-  for (const stored of [true, false]) {
-    for (const headers of [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
-      for (const [limited, next] of [['openai', 'other'], ['other', 'openai'], [null, 'openai']] as const) {
-        const between = async (h: Harness, send: ReturnType<typeof storeResponses>): Promise<void> => {
-          if (!limited) return
-          const node = (h.proxy as any)._node
-          const answer = node.sendRequest
-          node.sendRequest = async (...args: unknown[]) => ({ ...await answer(...args), statusCode: 429,
-            headers: { 'content-type': 'application/json', 'retry-after': '120' }, body: Buffer.from('{"error":{"code":"rate_limited","message":"retry later"}}') })
-          await send({ input: 'Something else.' }, { 'x-antseed-provider': limited })
-          node.sendRequest = answer
-        }
-        assert.equal(await continuedOn(t, { stored, headers, between }), next, `${limited} limited, ${stored ? 'by id' : 'by answer'}, ${JSON.stringify(headers)}`)
+  for (const headers of [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
+    for (const [limited, next] of [['openai', 'other'], ['other', 'openai'], [null, 'openai']] as const) {
+      const between = async (h: Harness, send: ReturnType<typeof storeResponses>): Promise<void> => {
+        if (limited) await askToRetryLater(h, send, limited)
       }
+      assert.equal(await continuedOn(t, { headers, between }), next, `${limited} limited, ${JSON.stringify(headers)}`)
     }
   }
 })
 
-test('a stored response goes back to the provider that holds it, also when its seller gets a cheaper one', async (t) => {
-  const holder = 'openai'
-  const newcomer = 'other'
-  const seller = (usd: number | null, only = 5) => sellerOf('a', { [holder]: { 'gpt-5': { usd: only } }, ...(usd === null ? {} : { [newcomer]: { 'gpt-5': { usd } } }) })
-  const other = sellerOf('b', { openai: { 'gpt-5': { usd: 6 } } })
-  const pin = { 'x-antseed-pin-peer': other.peerId.replace(/b/g, 'a') }
+test('a conversation goes back to the provider that answered it, also when its seller gets a cheaper one', async (t) => {
+  const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
   const freeFirst = { routingPreferences: { ...prefs60, preferFreePeers: true } }
   const cases: Array<{ name: string; next: string; usd?: number; extra?: Partial<BuyerProxyConfig>; headers?: Record<string, string> }> = [
-    { name: 'the buyer\'s own order', next: holder },
-    { name: 'a balanced policy', next: holder, headers: withPolicy({ sort: 'balanced' }) },
-    { name: 'a pinned seller', next: holder, headers: pin },
-    { name: 'sort by price', next: newcomer, headers: withPolicy({ sort: 'price' }) },
-    { name: 'free-first, a free newcomer', next: newcomer, usd: 0, extra: freeFirst },
-    { name: 'free-first, a paid newcomer', next: holder, extra: freeFirst },
-    { name: 'a price cap below the holder', next: newcomer, headers: withPolicy({ maxInputUsdPerMillion: 3 }) },
-    { name: 'a price cap below the holder, pinned', next: newcomer, headers: { ...pin, ...withPolicy({ maxInputUsdPerMillion: 3 }) } },
-    { name: 'a provider the client names', next: newcomer, headers: { 'x-antseed-provider': newcomer } },
+    { name: 'the buyer\'s own order', next: 'openai' },
+    { name: 'a balanced policy', next: 'openai', headers: withPolicy({ sort: 'balanced' }) },
+    { name: 'a pinned seller', next: 'openai', headers: pin },
+    { name: 'sort by price', next: 'other', headers: withPolicy({ sort: 'price' }) },
+    { name: 'free-first, a free newcomer', next: 'other', usd: 0, extra: freeFirst },
+    { name: 'free-first, a paid newcomer', next: 'openai', extra: freeFirst },
+    { name: 'a price cap below it', next: 'other', headers: withPolicy({ maxInputUsdPerMillion: 3 }) },
+    { name: 'a price cap below it, pinned', next: 'other', headers: { ...pin, ...withPolicy({ maxInputUsdPerMillion: 3 }) } },
+    { name: 'a provider the client names', next: 'other', headers: { 'x-antseed-provider': 'other' } },
   ]
-  for (const stored of [true, false]) {
-    for (const { name, next, usd = 1, extra, headers } of cases) {
-      const peers = [seller(null), other]
-      const h = await startHarness(t, peers, { routingPreferences: prefs60, ...extra })
-      const send = storeResponses(h)
-      const opening = { role: 'user', content: 'Refactor the payment service.' }
-      await send({ input: [opening] })
-      peers[0] = seller(usd)
-      await send(stored ? { input: 'Go on.', previous_response_id: 'resp_1' } : { input: [opening, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Go on.' }] }, headers)
-      assert.deepEqual(h.dispatched.map((entry) => [entry.peerId, entry.headers['x-antseed-provider']]), [[peers[0]!.peerId, holder], [peers[0]!.peerId, next]],
-        `${name}, ${stored ? 'by id' : 'by answer'}`)
+  for (const { name, next, ...rest } of cases) assert.equal(await continuedOn(t, rest), next, name)
+})
+
+/** Seller a's `openai` stores `resp_1`; `change` then changes who is on the network. */
+async function storedOnA(t: TestContext, change: (peers: PeerInfo[]) => void, extra: Partial<BuyerProxyConfig> = {}) {
+  const peers = [sellerOf('a', { openai: { 'gpt-5': { usd: 5 } } })]
+  const h = await startHarness(t, peers, { routingPreferences: prefs60, ...extra })
+  const send = storeResponses(h)
+  assert.equal((await send({ input: 'Refactor the payment service.' })).status, 200)
+  change(peers)
+  const goOn = (headers?: Record<string, string>, path?: string, body: Record<string, unknown> = {}) => send({ input: 'Go on.', previous_response_id: 'resp_1', ...body }, headers, path)
+  return { h, send, goOn }
+}
+
+test('a known stored response goes only to the seller and provider that stored it, whatever would go first', async (t) => {
+  const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
+  const modes: Array<{ name: string; extra?: Partial<BuyerProxyConfig>; headers?: Record<string, string>; path?: string; limited?: boolean }> = [
+    { name: 'the buyer\'s own order' },
+    { name: 'sort by price', headers: withPolicy({ sort: 'price' }) },
+    { name: 'sort by trust', headers: withPolicy({ sort: 'trust' }) },
+    { name: 'a free-first policy', headers: withPolicy({ preferFreePeers: true }) },
+    { name: 'the buyer\'s free-first', extra: { routingPreferences: { ...prefs60, preferFreePeers: true } } },
+    { name: 'a route chain that starts elsewhere', headers: withPolicy({ modelRoutes: { 'gpt-5': { peerIds: ['b'.repeat(40)] } } }) },
+    { name: 'a seller to prefer', headers: { 'x-antseed-prefer-peer': 'b'.repeat(40) } },
+    { name: 'a named chat', headers: { 'x-session-id': 'chat-1' } },
+    { name: 'its provider asked to retry later', limited: true },
+    { name: 'pinned', headers: pin },
+    { name: 'pinned, sort by price', headers: { ...pin, ...withPolicy({ sort: 'price' }) } },
+    { name: 'pinned, free-first', headers: { ...pin, ...withPolicy({ preferFreePeers: true }) } },
+    { name: 'pinned, its provider asked to retry later', headers: pin, limited: true },
+    { name: 'another spelling of the path', path: '/v1/Responses' },
+    { name: 'a compaction', path: '/v1/responses/compact' },
+  ]
+  for (const usd of [1, 0]) {
+    for (const { name, extra, headers, path, limited } of modes) {
+      const { h, send, goOn } = await storedOnA(t, (peers) => {
+        peers[0] = sellerOf('a', { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd } } })
+        peers.push({ ...sellerOf('b', { openai: { 'gpt-5': { usd } } }), onChainReputationScore: 99 })
+      }, extra)
+      if (limited) await askToRetryLater(h, send, 'openai')
+      const before = h.dispatched.length
+      const response = await goOn(headers, path)
+      assert.deepEqual([response.status, servedBy(h).slice(before)], [200, ['a/openai']], `${name}, $${usd}`)
+      assert.equal(sentBody(h.dispatched.at(-1))['previous_response_id'], 'resp_1')
     }
   }
+})
+
+test('a known stored response whose seller can\'t take it is refused, and no other seller is asked', async (t) => {
+  const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
+  const other = { other: { 'gpt-5': { usd: 1 } } }
+  const elsewhere = sellerOf('b', { openai: { 'gpt-5': { usd: 1 }, 'kimi-k3': { usd: 1 } } })
+  const joined = (peers: PeerInfo[]) => { peers.push(elsewhere) }
+  const offline = (peers: PeerInfo[]) => { peers[0] = elsewhere }
+  const dropped = (peers: PeerInfo[]) => { peers[0] = sellerOf('a', other); peers.push(elsewhere) }
+  const twoProviders = (peers: PeerInfo[]) => { peers[0] = sellerOf('a', { openai: { 'gpt-5': { usd: 5 } }, ...other }); peers.push(elsewhere) }
+  const translating = (peers: PeerInfo[]) => { peers[0] = sellerOf('a', { openai: { 'gpt-5': { usd: 5, protocol: 'openai-chat-completions' } }, ...other }); peers.push(elsewhere) }
+  const gone = [400, 'previous_response_not_found'] as const
+  const cases: Array<{ name: string; change: (peers: PeerInfo[]) => void; headers?: Record<string, string>; body?: Record<string, unknown>; answer: readonly [number, string]; says?: RegExp }> = [
+    { name: 'offline', change: offline, answer: gone, says: /offline.*whole conversation/ },
+    { name: 'its provider is gone', change: dropped, answer: gone },
+    { name: 'its provider is gone, pinned', change: dropped, headers: pin, answer: gone },
+    { name: 'it does not serve the model', change: joined, body: { model: 'kimi-k3' }, answer: gone },
+    { name: 'only by translation', change: translating, answer: [400, 'unsupported_parameter'] },
+    { name: 'only by translation, pinned', change: translating, headers: pin, answer: [400, 'unsupported_parameter'] },
+    { name: 'blocked by policy', change: joined, headers: withPolicy({ blockedPeerIds: ['a'.repeat(40)] }), answer: gone, says: /blocked/ },
+    { name: 'blocked by policy, pinned', change: joined, headers: { ...pin, ...withPolicy({ blockedPeerIds: ['a'.repeat(40)] }) }, answer: [403, 'peer_not_allowed'] },
+    { name: 'over the price cap', change: twoProviders, headers: withPolicy({ maxInputUsdPerMillion: 3 }), answer: gone },
+    { name: 'over the price cap, pinned', change: twoProviders, headers: { ...pin, ...withPolicy({ maxInputUsdPerMillion: 3 }) }, answer: [403, 'peer_not_allowed'] },
+    { name: 'without a required parameter', change: joined, headers: { [REQUIRED_PARAMETERS_HEADER]: 'seed' }, answer: gone, says: /seed/ },
+    { name: 'another seller is pinned', change: joined, headers: { 'x-antseed-pin-peer': 'b'.repeat(40) }, answer: gone, says: /pinned to another seller/ },
+    { name: 'another provider is named', change: twoProviders, headers: { 'x-antseed-provider': 'other' }, answer: gone, says: /names another provider/ },
+  ]
+  for (const { name, change, headers, body, answer, says } of cases) {
+    const { h, goOn } = await storedOnA(t, change)
+    const response = await goOn(headers, undefined, body)
+    const { error } = await response.json() as { error: { code: string; message: string } }
+    assert.deepEqual([response.status, error.code], answer, name)
+    if (says) assert.match(error.message, says, name)
+    assert.equal(h.dispatched.length, 1, name)
+  }
+  // Nor when the seller itself fails: the client gets its answer.
+  for (const statusCode of [404, 429, 500, 503]) {
+    const { h, goOn } = await storedOnA(t, joined)
+    const node = (h.proxy as any)._node
+    const answer = node.sendRequest
+    node.sendRequest = async (...args: unknown[]) => ({ ...await answer(...args), statusCode, headers: { 'content-type': 'application/json', 'retry-after': '120' }, body: Buffer.from('{"error":{"message":"no"}}') })
+    assert.equal((await goOn()).status, statusCode)
+    assert.deepEqual(new Set(servedBy(h)), new Set(['a/openai']), `${statusCode}`)
+  }
+  // A seller that must be verified and is not gets nothing either.
+  const { h, goOn } = await storedOnA(t, joined)
+  ;(h.proxy as any)._verifyPeer = async () => ({ ok: false, verified: false, reason: 'no attestation' })
+  assert.equal((await goOn(withPolicy({ requireTee: true }))).status >= 400, true)
+  assert.equal(h.dispatched.length, 1)
 })
 
 test('model_not_found moves to the next seller with or without a gateway policy', async (t) => {

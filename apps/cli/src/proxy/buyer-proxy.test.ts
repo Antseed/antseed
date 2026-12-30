@@ -9827,6 +9827,65 @@ test('a stored response no allowed model can continue is refused alike, whicheve
   }
 })
 
+test('a router ranks only the seller that stored the response a request names, and nothing when that one is gone', async () => {
+  const cases: Array<[string, (peers: PeerInfo[]) => void, number]> = [
+    ['there', () => {}, 200],
+    ['offline', peers => { peers.splice(0, 1) }, 400],
+    ['without its provider', peers => {
+      const seller = peers[0]!
+      seller.providers = ['other']
+      seller.providerPricing = { other: seller.providerPricing!['openai']! }
+      seller.providerServiceApiProtocols = { other: seller.providerServiceApiProtocols!['openai']! }
+    }, 400],
+  ]
+  for (const [name, change, status] of cases) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([])
+    const [owner, other] = peers as [PeerInfo, PeerInfo]
+    for (const peer of peers) for (const model of ['model-a', 'model-b']) peer.providerServiceApiProtocols!['openai']!.services[model] = ['openai-responses']
+    const ranked: string[][] = []
+    client.selectRoute = async (_request, _peers, context) => {
+      calls.routing += 1
+      ranked.push([...new Set(context.candidates!.map(candidate => candidate.peerId!))])
+      const routes = [{ serviceId: 'model-b', peerId: other.peerId }, { serviceId: 'model-a' }]
+      return context.acceptRecommendations(routes) ? routes : null
+    }
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      calls.requests.push({ peer, request })
+      return jsonResponse(request.requestId, 200, responsesAnswer('resp_1', 'Done.'))
+    }
+    const send = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+      invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...headers }, body }))
+    assert.equal((await send({ model: 'model-a', input: 'Hi' }, { 'x-antseed-pin-peer': owner.peerId })).statusCode, 200)
+    change(peers)
+    const response = await send({ model: 'antseed', input: 'Go on.', previous_response_id: 'resp_1' })
+    assert.equal(response.statusCode, status, `${name}: ${response.body}`)
+    if (status === 200) {
+      assert.deepEqual([ranked, calls.requests.map(call => call.peer.peerId)], [[[owner.peerId]], [owner.peerId, owner.peerId]])
+    } else {
+      assert.equal(JSON.parse(response.body).error.code, 'previous_response_not_found')
+      assert.deepEqual([calls.routing, calls.requests.length], [0, 1], name)
+    }
+  }
+})
+
+test('a choice index that is no number leaves the seller\'s answer as it is', async () => {
+  const index = { toString: null, valueOf: null }
+  const { cheap, pricier } = makeModelSellers('openai-chat-completions')
+  const { proxy } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 }, [cheap, pricier])
+  const json = { choices: [{ index, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }
+  const chunks = `${sseEvents({ choices: [{ index, delta: { content: 'ok' }, finish_reason: 'stop' }] })}data: [DONE]\n\n`
+  const served = answerWith(proxy, () => ({ json, stream: chunks }))
+  for (const pin of [{}, { 'x-antseed-pin-peer': cheap.peerId }] as Array<Record<string, string>>) {
+    for (const stream of [false, true]) {
+      const response = await invokeProxy(proxy, makeProxyRequest({ headers: { ...SDK_HEADERS, ...pin }, body: { model: 'gpt-5', messages: OPENING, ...(stream ? { stream } : {}) } }))
+      assert.equal(response.statusCode, 200, response.body)
+      if (stream) assert.equal(response.body, chunks)
+      else assert.deepEqual(JSON.parse(response.body), json)
+    }
+  }
+  assert.deepEqual(served, Array(4).fill(cheap.peerId))
+})
+
 test('a chained Responses request goes back to the seller that stored the response it names', async () => {
   for (const stream of [false, true]) {
     const { cheap, pricier } = makeModelSellers('openai-responses')

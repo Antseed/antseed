@@ -148,6 +148,7 @@ import {
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
+  type RoutePlanOptions,
 } from './routing.js'
 import {
   computeResponseTelemetry,
@@ -917,6 +918,8 @@ type BuyerDispatchContext = {
   anonymousTurn: AnonymousTurn | null
   /** Set on a Responses request that continues what its seller stored: only a seller of that API can. */
   storedField: ReturnType<typeof storedContinuation>
+  /** The seller and provider that stored the response it names, when known: no other can continue it. */
+  storedOwner: SellerRoute | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
   /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
@@ -1019,6 +1022,25 @@ function storedContinuationFailure(field: string, model: string): DispatchFailur
       message: `No seller available for ${model} can continue a stored response (${field}): that needs the Responses API. `
         + 'Send the whole conversation in "input" instead, or pick another model.',
       param: field,
+    },
+  }))
+}
+
+/**
+ * The one seller that holds the stored response can't take the request. The
+ * code is the Responses API's own for an id that isn't there, so a client that
+ * handles it sends its whole conversation instead.
+ */
+function storedOwnerFailure(reasons: readonly string[] = []): DispatchFailure {
+  const reason = reasons.length > 0 ? reasons.join('; ') : 'it is offline, reports the model failing, or does not serve it through the Responses API'
+  log(`Request rejected: the seller that stored its previous_response_id can't take it (${reason})`)
+  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+    error: {
+      type: 'invalid_request_error',
+      code: 'previous_response_not_found',
+      message: `The seller that stored this previous response can't continue it now (${reason}), and no other seller has it. `
+        + 'Send the whole conversation in "input" instead, or try again later.',
+      param: 'previous_response_id',
     },
   }))
 }
@@ -2577,6 +2599,31 @@ export class BuyerProxy {
    */
   private _isRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null, now: number): boolean {
     return this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceId), now) !== undefined
+  }
+
+  /**
+   * Sends a request that continues an answer back through the provider of
+   * `route`, which gave it, on a seller planned with another one (`usual`, its
+   * cheapest; undefined when that one may not serve): what `accept` makes of
+   * that plan. Null when the plan stays as it is: the provider can't take the
+   * request, `accept` refuses it, or the usual one goes first.
+   */
+  private _backToProvider<T>(
+    peer: PeerInfo,
+    usual: PeerProtocolRoutePlan | undefined,
+    route: SellerRoute,
+    { requestProtocol, requestedService, requestPolicy, request }: {
+      requestProtocol: ServiceApiProtocol | null
+      requestedService: string
+      requestPolicy: RoutingPolicy | null
+      request: SerializedHttpRequest
+    },
+    options: RoutePlanOptions,
+    accept: (plan: PeerProtocolRoutePlan) => T | null,
+  ): T | null {
+    const remembered = resolveRememberedRoutePlan(peer, usual, route, requestProtocol, requestedService, options)
+    if (!remembered || (usual && this._usualProviderFirst(peer, usual, remembered, requestPolicy, request))) return null
+    return accept(remembered)
   }
 
   /**
@@ -5209,6 +5256,11 @@ export class BuyerProxy {
     const activeSelection: RouterSelection | null = baseSelection && Object.keys(routingOptions).length > 0
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
+    // Read on every path taken as a Responses request, tracked as a chat turn or not.
+    const responsesBody = method === 'POST' && detectRequestServiceApiProtocol(serializedReq) === 'openai-responses'
+      ? conversationBody ?? parseJsonObject(serializedReq.body)
+      : null
+    const storedField = storedContinuation(responsesBody)
     const context: BuyerDispatchContext = {
       request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
@@ -5217,9 +5269,9 @@ export class BuyerProxy {
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       anonymousTurn,
-      // Read on every path taken as a Responses request, tracked as a chat turn or not.
-      storedField: method === 'POST' && detectRequestServiceApiProtocol(serializedReq) === 'openai-responses'
-        ? storedContinuation(conversationBody ?? parseJsonObject(serializedReq.body))
+      storedField,
+      storedOwner: storedField === 'previous_response_id'
+        ? this._derivedAffinity.ownerOf(buyerIdentity ?? null, String(responsesBody?.[storedField]))
         : null,
       spendAttributionTag,
       trackedRequestIds: [],
@@ -5261,7 +5313,7 @@ export class BuyerProxy {
     selection: RouterSelection,
     peers: PeerInfo[],
   ): Promise<void> {
-    const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag, storedField } = context
+    const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag, storedField, storedOwner } = context
     const conversationId = this._trackRouterConversation(context)
     if (conversationId && selection.service) this._conversations.setLastRouter(conversationId, `${selection.service.peerId}@${selection.service.serviceId}`)
     // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
@@ -5288,7 +5340,9 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly: storedField !== null }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), nativeOnly: storedField !== null })
+        // Before the ranking is bought: only the holder of a stored response can use one.
+        .filter(({ peerId, provider, serviceId }) => !storedOwner || isOnRoute(storedOwner, peerId, provider, serviceId)))
       if (candidates.length === 0 && storedField) throw new NoEligibleCandidatesError('No seller can continue a stored response.')
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
@@ -5310,7 +5364,9 @@ export class BuyerProxy {
         return
       }
       if (error instanceof NoEligibleCandidatesError && storedField) {
-        writeDispatchFailure(res, storedContinuationFailure(storedField, 'any model this router may choose'))
+        writeDispatchFailure(res, storedOwner
+          ? storedOwnerFailure(['it is offline, failing or not allowed, or serves no model this router may choose through the Responses API'])
+          : storedContinuationFailure(storedField, 'any model this router may choose'))
         return
       }
       writeDispatchFailure(res, error instanceof NoEligibleCandidatesError
@@ -5585,7 +5641,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey, anonymousTurn, storedField } = context
+      preferredConversationPeerId, routingConversationKey, anonymousTurn, storedField, storedOwner } = context
     // Set here, not on the client's request, which a routing service may be asked about first.
     if (anonymousTurn?.session) {
       serializedReq = { ...serializedReq, headers: withUpstreamSessionHeader(serializedReq.headers, anonymousTurn.session.id) }
@@ -5612,8 +5668,14 @@ export class BuyerProxy {
     // A request from a client that names no session goes back to the seller
     // whose answer it continues. Sharing an opening is no proof: a batch over
     // one prompt keeps spreading.
-    const derivedRoute = anonymousTurn && this._derivedAffinity.routeFor(anonymousTurn)
-    const explicitProvider = getExplicitProviderOverride(serializedReq)
+    const derivedRoute = storedOwner ?? (anonymousTurn && this._derivedAffinity.routeFor(anonymousTurn))
+    const namedProvider = getExplicitProviderOverride(serializedReq)
+    // The holder of a stored response is no preference: every step below,
+    // policy and verification included, sees only that seller and provider.
+    const explicitProvider = storedOwner?.provider.toLowerCase() ?? namedProvider
+    const mayHold = (sources: PeerInfo[]): PeerInfo[] => storedOwner
+      ? sources.filter((peer) => peer.peerId.toLowerCase() === storedOwner.peerId.toLowerCase())
+      : sources
     const explicitPeerId = getExplicitPeerIdOverride(serializedReq, effectivePinnedPeer ?? undefined, bodyPinnedPeer)
     log(`Routing hints: provider=${explicitProvider ?? 'auto'} pin-peer=${explicitPeerId ?? 'none'}`)
     const trace = traceFor(res)
@@ -5658,6 +5720,11 @@ export class BuyerProxy {
           param: 'model',
         },
       }))
+    }
+
+    if (storedOwner) {
+      if (explicitPeerId && explicitPeerId !== storedOwner.peerId.toLowerCase()) return storedOwnerFailure(['the request is pinned to another seller'])
+      if (namedProvider && namedProvider !== explicitProvider) return storedOwnerFailure(['the request names another provider'])
     }
 
     // Discover peers
@@ -5708,7 +5775,7 @@ export class BuyerProxy {
         nativeOnly: storedField !== null,
       }
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
-        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, routeOptions)
+        selectCandidatePeersForRouting(mayHold(candidateSources), requestProtocol, requestedService, explicitProvider, routeOptions)
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -5759,20 +5826,15 @@ export class BuyerProxy {
       const rememberedPeer = derivedRoute && !explicitProvider
         ? selection.candidatePeers.find((peer) => peer.peerId.toLowerCase() === derivedRoute.peerId.toLowerCase())
         : undefined
-      const rememberedPlan = derivedRoute && rememberedPeer
-        ? resolveRememberedRoutePlan(rememberedPeer, selection.routePlanByPeerId.get(rememberedPeer.peerId), derivedRoute, requestProtocol, requestedService, routeOptions)
-        : null
-      if (rememberedPeer && rememberedPlan) {
-        const remembered = { ...selection, routePlanByPeerId: new Map(selection.routePlanByPeerId).set(rememberedPeer.peerId, rememberedPlan) }
-        const rememberedRoutes = planRoutes(remembered)
-        const usual = plan.candidates.some((candidate) => candidate.peerId === rememberedPeer.peerId)
-          ? selection.routePlanByPeerId.get(rememberedPeer.peerId)
-          : undefined
-        if (rememberedRoutes.candidates[0]?.peerId === rememberedPeer.peerId
-          && !(usual && this._usualProviderFirst(rememberedPeer, usual, rememberedPlan, requestPolicy, serializedReq))) {
-          selection = remembered
-          plan = rememberedRoutes
-        }
+      if (derivedRoute && rememberedPeer) {
+        const { peerId } = rememberedPeer
+        const usual = plan.candidates.some((candidate) => candidate.peerId === peerId) ? selection.routePlanByPeerId.get(peerId) : undefined
+        const remembered = this._backToProvider(rememberedPeer, usual, derivedRoute, { requestProtocol, requestedService, requestPolicy, request: serializedReq }, routeOptions, (routePlan) => {
+          const replanned = { ...selection, routePlanByPeerId: new Map(selection.routePlanByPeerId).set(peerId, routePlan) }
+          const routes = planRoutes(replanned)
+          return routes.candidates[0]?.peerId === peerId ? { selection: replanned, plan: routes } : null
+        })
+        if (remembered) ({ selection, plan } = remembered)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
       const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
@@ -5798,11 +5860,13 @@ export class BuyerProxy {
         const capabilityRequired = routeRequiredParameters.length > 0
         // Served, but only by sellers that can't continue a stored response.
         if (storedField && !this._initialDiscoveryRunning()) {
-          const translated = selectCandidatePeersForRouting(discoveredPeers, requestProtocol, requestedService, explicitProvider, { ...routeOptions, nativeOnly: false })
+          const translated = selectCandidatePeersForRouting(mayHold(discoveredPeers), requestProtocol, requestedService, explicitProvider, { ...routeOptions, nativeOnly: false })
           if (translated.candidatePeers.some((peer) => translated.routePlanByPeerId.get(peer.peerId)?.selection?.requiresTransform)) {
             log(`Request rejected: no usable seller of ${requestedService} can continue its ${storedField}`)
             return storedContinuationFailure(storedField, `"${requestedService}"`)
           }
+          // A model nobody serves at all is still reported as such.
+          if (storedOwner && !fastMiss) return storedOwnerFailure(verdicts.flatMap((verdict) => verdict.reasons))
         }
         // Served, but the health check of every seller that could take it
         // announces the route failing (the model, or the protocol this request
@@ -6196,6 +6260,7 @@ export class BuyerProxy {
         log(`Request rejected: pinned peer ${pinnedPeerId.slice(0, 12)}... can't continue its ${storedField}`)
         return storedContinuationFailure(storedField, `"${requestedService ?? 'unknown'}" on the pinned seller`)
       }
+      if (storedOwner) return storedOwnerFailure()
     }
 
     if (routingPeers.length === 0) {
@@ -6245,20 +6310,23 @@ export class BuyerProxy {
     }
     let selectedPlan = routingPlans.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
+    // A pinned seller that dropped the provider was planned with another one.
+    if (storedOwner && selectedPlan?.provider !== explicitProvider) return storedOwnerFailure()
     // The pin names the seller, not its provider: the one that answered the
     // turn this request continues goes before a cheaper one, within the same
     // limits and as for an automatic pick.
-    const rememberedPlan = derivedRoute && !explicitProvider && requestedService
-      ? resolveRememberedRoutePlan(selectedPeer, selectedPlan ?? undefined, derivedRoute, requestProtocol, requestedService, pinnedRouteOptions)
-      : null
     const mayServe = (plan: PeerProtocolRoutePlan): boolean =>
       findMissingRouteParameters(selectedPeer, plan, plan.serviceId, requiredParameters).length === 0
       && !(requestPolicy && pinnedExclusionReasons(plan, requestPolicy).length > 0)
       && peerAllowedByPolicy(policyRouter, withProviderHeader(plan.serviceId ? withRoutedModel(serializedReq, plan.serviceId) : serializedReq, plan.provider), selectedPeer)
-    if (rememberedPlan && mayServe(rememberedPlan)
-      && !(selectedPlan && mayServe(selectedPlan) && this._usualProviderFirst(selectedPeer, selectedPlan, rememberedPlan, requestPolicy, serializedReq))) {
-      selectedPlan = rememberedPlan
-      routingPlans = new Map(routingPlans).set(selectedPeer.peerId, rememberedPlan)
+    if (derivedRoute && !explicitProvider && requestedService) {
+      const usual = selectedPlan && mayServe(selectedPlan) ? selectedPlan : undefined
+      const remembered = this._backToProvider(selectedPeer, usual, derivedRoute, { requestProtocol, requestedService, requestPolicy, request: serializedReq }, pinnedRouteOptions,
+        (plan) => mayServe(plan) ? plan : null)
+      if (remembered) {
+        selectedPlan = remembered
+        routingPlans = new Map(routingPlans).set(selectedPeer.peerId, remembered)
+      }
     }
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
