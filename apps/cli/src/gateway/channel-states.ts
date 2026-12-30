@@ -53,11 +53,11 @@ export class ChannelStateReader {
     const rows: Row[] = (Array.isArray(list) ? list : []).map(record).map((row) => ({
       channelId: String(row['channelId'] ?? row['sessionId'] ?? ''), seller: String(row['seller'] ?? ''), status: String(row['status']), deadline: Number(row['deadline'] ?? 0),
     })).filter((row) => row.channelId)
-    // One that ended for good is never read again, or every refresh would read the whole history.
+    // One that ended for good is never read again, or every refresh would read the whole history. What a seller's own contract has can still change.
     const isRead = (row: Row): boolean => {
       const known = this.known.get(row.channelId)
       if (!known) return false
-      return known.state?.final || isPast(known.state?.missingAt, row) || (known.pass.round === this.round && known.status === row.status && (known.pass.endedAt ?? at) >= at - READ_TTL_MS)
+      return known.state?.final || (known.state?.contract !== null && isPast(known.state?.missingAt, row)) || (known.pass.round === this.round && known.status === row.status && (known.pass.endedAt ?? at) >= at - READ_TTL_MS)
     }
     let inTime = true
     const waited = new Promise<void>((resolve) => { setTimeout(() => { inTime = false; resolve() }, MAX_WAIT_MS).unref() })
@@ -132,7 +132,8 @@ export class ChannelStateReader {
     // The chain never deletes a channel: "no record" of one seen before is a wrong read, also when a contract only the seller names
     // has one then. Unless the contract in use has changed since, or the block of its reserve was dropped and it can no longer land:
     // for one seen on the contract in use, a finalized block has to say so.
-    const missing = state?.contract === null ? Boolean(last?.contract) || state.status === 0 : state?.status === 0 && (last?.contract ?? state.contract) === state.contract
+    const checked = state?.contract === null ? state.missed?.contract ?? last?.contract : state?.contract
+    const missing = last?.contract ? checked === last.contract && (state?.status === 0 || state?.contract === null) : state?.status === 0
     const failed = !state || (last !== undefined && missing && !isPast(last.contract ? state.missingAt : state.blockTime, row))
     this.known.set(row.channelId, { state: failed ? last : state, status: row.status, pass, failed })
   }

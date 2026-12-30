@@ -135,11 +135,13 @@ export interface ChannelChainState {
   closeRequestedAt: bigint
   /** The channels contract it was read on, or null when an exit there does not return the reserve (one only its seller names). */
   contract?: string | null
+  /** With `contract` null: the channels contract in use, which had no record of it in the block of that time (absent when not known). */
+  missed?: { contract: string; blockTime?: number }
   /** The time of the block it was read at, or a little before; absent when not known. */
   blockTime?: number
   /** Ended in a finalized block too, so no dropped block can open it again. */
   final?: true
-  /** The time of a finalized block that has no record of it either. */
+  /** The time of a finalized block in which the contract in use has no record of it either. */
   missingAt?: number
   /** What its buyer had in the deposits when it was read: available, reserved and the time of the last change. Absent when not known. */
   balance?: string
@@ -188,6 +190,12 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
 
 /** Open, with its reserve in the deposits: a contract only its seller names holds nothing there. */
 export const isInDeposits = (state: ChannelChainState): boolean => state.status === 1 && state.contract !== null
+
+/** The time of the block in which the contract in use had no record of it; undefined when it has one, or that is not known. */
+export function missedAt(state: ChannelChainState): number | undefined {
+  if (state.contract === null) return state.missed?.blockTime
+  return state.status === 0 ? state.blockTime : undefined
+}
 
 /** The `available reserved lastActivityAt` (base units, unix seconds) that go with all these open channels; 'unknown' when they were not read beside the same balance, null without any. */
 export function balanceBeside(states: ReadonlyMap<string, ChannelChainState>): string | null {

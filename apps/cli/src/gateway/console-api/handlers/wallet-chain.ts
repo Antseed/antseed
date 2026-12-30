@@ -8,7 +8,7 @@ import { AntsContext, rewards, type AntsChainConfig, type RewardsView } from '@a
 import { MULTICALL3_ADDRESS, multicallRead } from '@antseed/node/payments'
 import { Contract, Interface, isError, ZeroAddress, type AbstractProvider } from 'ethers'
 import { sharedChainProvider, type ChainRpcProvider } from '../../../proxy/chain-rpc.js'
-import { balanceBeside, isInDeposits, OPEN_STATUSES, type ChannelChainState } from './wallet-mapping.js'
+import { balanceBeside, isInDeposits, missedAt, OPEN_STATUSES, type ChannelChainState } from './wallet-mapping.js'
 
 /** Rewards move once per epoch; five minutes keeps a page refresh from re-reading them. */
 export const REWARDS_TTL_MS = 5 * 60_000
@@ -210,7 +210,7 @@ export function sellersInUse(rows: Array<{ channelId: string; seller: string; st
  * on the contract the facade names, as the desktop resolves it. When that
  * cannot be checked, the id is left out rather than reported as missing.
  * `contract` is null for one found there: the deposits contract takes no release
- * from it, so an exit there returns nothing. Its `blockTime` still says when the contract in use had no record.
+ * from it, so an exit there returns nothing. Its `missed` says which one that is, and when it had no record.
  * `onRead` gets the records found on the contract in use before that lookup.
  * With `buyer`, those also say what that wallet had in the deposits then.
  */
@@ -235,25 +235,25 @@ export async function readChannelStates(
   if (bySeller.size === 0) return states
   const facadeSellers = [...bySeller.keys()]
   const inTime = sellerLookups()
-  try {
-    // A seller that is not a facade reverts or returns nothing: null here.
-    const probes = await inTime(() => multicallRead(provider, facadeSellers.map((seller) => ({ target: seller, iface: SELLER_FACADE_IFACE, method: 'channelsAddress' }))))
-    await fourAtOnce([...facadeSellers.entries()], async ([index, seller]) => {
-      const underlying = probes[index]?.[0]
-      if (typeof underlying !== 'string' || underlying === ZeroAddress || underlying.toLowerCase() === canonical.toLowerCase()) return
-      // The canonical miss says nothing for a facade's channel: only its own contract's answer counts.
-      const facadeChannelIds = bySeller.get(seller)!
-      const found = await inTime(() => readChannelsAt(provider, underlying, facadeChannelIds)).catch(() => undefined) // left out; the other sellers still count
-      for (const channelId of facadeChannelIds) {
-        const [missed, state] = [states.get(channelId)?.blockTime, found?.get(channelId)]
-        states.delete(channelId)
-        // Known only as of the earlier read, whatever the seller's contract says: the reserve could land on the one in use after it.
-        if (state) states.set(channelId, { ...state, contract: null, blockTime: missed && state.blockTime && Math.min(missed, state.blockTime) })
-      }
-    })
-  } catch {
-    for (const channelIds of bySeller.values()) for (const channelId of channelIds) states.delete(channelId)
-  }
+  // A seller that is not a facade reverts or returns nothing: null here.
+  const probe = (some: string[]) => inTime(() => multicallRead(provider, some.map((seller) => ({ target: seller, iface: SELLER_FACADE_IFACE, method: 'channelsAddress' }))))
+  const probes = await probe(facadeSellers).catch(() => undefined)
+  await fourAtOnce([...facadeSellers.entries()], async ([index, seller]) => {
+    // One seller's contract can make the lookup of all fail: each on its own then, and one that still fails is left out.
+    const found = probes ? probes[index] : (await probe([seller]).catch(() => [undefined]))[0]
+    if (found === undefined) for (const channelId of bySeller.get(seller)!) states.delete(channelId)
+    const underlying = found?.[0]
+    if (typeof underlying !== 'string' || underlying === ZeroAddress || underlying.toLowerCase() === canonical.toLowerCase()) return
+    // The canonical miss says nothing for a facade's channel: only its own contract's answer counts.
+    const facadeChannelIds = bySeller.get(seller)!
+    const behind = await inTime(() => readChannelsAt(provider, underlying, facadeChannelIds)).catch(() => undefined) // left out; the other sellers still count
+    for (const channelId of facadeChannelIds) {
+      const [{ blockTime: missed }, state] = [states.get(channelId)!, behind?.get(channelId)]
+      states.delete(channelId)
+      // Known only as of the earlier read, whatever the seller's contract says: the reserve could land on the one in use after it.
+      if (state) states.set(channelId, { ...state, contract: null, missed: { contract: canonical, blockTime: missed }, blockTime: missed && state.blockTime && Math.min(missed, state.blockTime) })
+    }
+  })
   return states
 }
 
@@ -289,16 +289,20 @@ const FINALIZED_RETRY_MS = 10 * 60_000
  * block marks none, so they are read again.
  */
 export async function markFinal(chain: ChannelsChain, states: Map<string, ChannelChainState>, provider: AbstractProvider = gatewayChainProvider(chain)): Promise<Map<string, ChannelChainState>> {
-  const asked = [...states].filter(([, state]) => state.status !== 1 && state.contract)
+  // One found on a contract only its seller names has no record on the one in use, which is the one that counts.
+  const asked = [...states].flatMap(([channelId, state]) => {
+    const contract = state.contract ?? state.missed?.contract
+    return contract && (state.status !== 1 || state.missed) ? [{ channelId, state, contract, missed: missedAt(state) }] : []
+  })
   if (asked.length === 0 || (finalizedRetryAt.get(provider) ?? 0) > Date.now()) return states
   try {
-    const finalized = await readChannelsAt(provider, asked[0]![1].contract!, asked.map(([channelId]) => channelId), { blockTag: 'finalized' })
-    for (const [channelId, state] of asked) {
+    const finalized = await readChannelsAt(provider, asked[0]!.contract, asked.map(({ channelId }) => channelId), { blockTag: 'finalized' })
+    for (const { channelId, state, missed } of asked) {
       const then = finalized.get(channelId)
-      if (state.status > 1 && then && then.status > 1) state.final = true
-      if (state.status === 0 && state.blockTime && then?.status === 0 && then.blockTime) state.missingAt = then.blockTime
+      if (state.status > 1 && !state.missed && then && then.status > 1) state.final = true
+      if (missed && then?.status === 0 && then.blockTime) state.missingAt = then.blockTime
       // An older block has it, so the latest read came from a node that lags: left out, as not read.
-      if (state.status === 0 && then && then.status > 0) states.delete(channelId)
+      if ((state.status === 0 || state.missed) && then && then.status > 0) states.delete(channelId)
     }
   } catch (error) {
     // Every endpoint backing off says nothing about finalized blocks.

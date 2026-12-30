@@ -121,7 +121,7 @@ test('an open channel past its deadline stays as the contract in use had it when
     if (rpc.method === 'eth_chainId') return { result: '0x2105' }
     if (rpc.method === 'eth_getCode') return { result: '0x01' }
     if (rpc.method === 'eth_call') {
-      const [{ data }] = rpc.params as [{ data: string }]
+      const [{ data }, blockTag] = rpc.params as [{ data: string }, string?]
       if (data === SEL_REGISTRY) return { result: ABI.encodeFunctionResult('registry', [REGISTRY]) }
       if (data === SEL_REG_CHANNELS) return { result: ABI.encodeFunctionResult('channels()', [CANONICAL]) }
       if (data.startsWith(SEL_AGG3)) {
@@ -131,7 +131,7 @@ test('an open channel past its deadline stays as the contract in use had it when
             if (callData === SEL_TIME) return [true, TIME.encodeFunctionResult('getCurrentBlockTimestamp', [BigInt(afterDeadline)])]
             if (callData === SEL_CHANNELS_ADDR) return [true, ABI.encodeFunctionResult('channelsAddress', [SELLER_CONTRACT])]
             if (target.toLowerCase() === CANONICAL) {
-              return [true, mode === 'healthy' ? encodeChannel({ seller: FACADE_SELLER, deposit: 25_000_000n, status: 1 }) : encodeChannel({ status: 0 })]
+              return [true, mode === 'healthy' || blockTag === 'finalized' ? encodeChannel({ seller: FACADE_SELLER, deposit: 25_000_000n, status: 1 }) : encodeChannel({ status: 0 })]
             }
             return [true, encodeChannel({ seller: FACADE_SELLER, deposit: 25_000_000n, settled: 25_000_000n, status: 2 })]
           })]),
