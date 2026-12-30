@@ -9,6 +9,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { DepositsClient } from '../src/payments/evm/deposits-client.js';
+import { makeChannelsDomain, RESERVE_AUTH_TYPES } from '../src/payments/evm/signatures.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { VerificationMux } from '../src/verification/verification-mux.js';
@@ -491,6 +492,43 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect((await h.send(h.chatRequest('chat-1'))).statusCode).toBe(200);
     await h.settle();
     expect(billed.mock.calls.map((call) => call.slice(0, 2))).toEqual([[channelId, CHAT_DELIVERED]]);
+  });
+
+  it('bills every chat of a buyer whose channel id another buyer names for a video while it is being opened', async () => {
+    const h = setup({ videoPricing: 'cheap' });
+    const other = identity();
+    const land = h.reserve.getMockImplementation()!;
+    const mine: Array<() => void> = [];
+    h.reserve.mockImplementation(async (...args: unknown[]) => {
+      await new Promise<void>((resolve) => { mine.push(resolve); });
+      // The contract computes the id from the buyer and the salt, so a signature over another buyer's id fails.
+      if (args[1] === other.wallet.address.toLowerCase() || args[1] === other.wallet.address) throw new Error('execution reverted: InvalidSignature');
+      return land(...args);
+    });
+    const first = h.send(h.chatRequest('chat-0'));
+    await vi.waitFor(() => expect(mine).toHaveLength(1));
+    const { channelId, metadata, metadataHash } = h.sentAuths[0]!;
+    const reserveDeadline = Math.floor(Date.now() / 1000) + 3600;
+    h.seller.registerOneOffPlan(other.peerId, 'their-video', { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
+    const theirs = h.seller.handleSpendingAuth(other.peerId, {
+      channelId, cumulativeAmount: '0', metadataHash, metadata, reserveSalt: '0x' + '77'.repeat(32), reserveMaxAmount: '800000', reserveDeadline, oneOffRequestId: 'their-video',
+      spendingAuthSig: await other.wallet.signTypedData(makeChannelsDomain(31337, '0x' + 'cc'.repeat(20)), RESERVE_AUTH_TYPES, { channelId, maxAmount: 800_000n, deadline: BigInt(reserveDeadline) }),
+    }, { sendAuthAck: vi.fn() } as any);
+    await vi.waitFor(() => expect(mine).toHaveLength(2));
+    const billed = vi.spyOn(h.seller, 'recordSpend');
+    mine[0]!();
+    expect((await first).statusCode).toBe(200);
+    await h.settle();
+    mine[1]!();
+    expect(await theirs).toBe('rejected');
+
+    for (const chat of ['chat-1', 'chat-2']) {
+      expect((await h.send(h.chatRequest(chat))).statusCode).toBe(200);
+      await h.settle();
+    }
+    expect(billed.mock.calls.map((call) => call.slice(0, 2))).toEqual(Array(3).fill([channelId, CHAT_DELIVERED]));
+    expect(h.sessionChannelId()).toBe(channelId);
+    expect(h.seller.getChannel(channelId)).toMatchObject({ peerId: h.buyerIdentity.peerId, buyerEvmAddr: h.buyerIdentity.wallet.address.toLowerCase() });
   });
 
   it('charges each chat once through the seller NeedAuth the request handler made chargeable', async () => {

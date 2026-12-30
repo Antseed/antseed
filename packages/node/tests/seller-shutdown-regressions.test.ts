@@ -37,6 +37,7 @@ import {
   encodeMetadata,
   makeChannelsDomain,
   RESERVE_AUTH_TYPES,
+  SPENDING_AUTH_TYPES,
   signSpendingAuth,
   ZERO_METADATA,
 } from '../src/payments/evm/signatures.js';
@@ -767,6 +768,156 @@ describe('seller graceful shutdown regressions', () => {
     expect(h.spm.getReserveMax(h.channelId)).toBe(800_000n);
     expect(h.spm.getCumulativeSpend(h.channelId)).toBe(100_000n);
     expect(h.spm.isOneOffChannel(h.channelId)).toBe(false);
+  });
+
+  it('leaves a session channel alone when the periodic check listed its id as a one-off channel before', async () => {
+    const h = await sellerOpeningOneOff('listed-before');
+    const land = h.fake.reserve.getMockImplementation()!;
+    const mine: Array<() => void> = [];
+    h.fake.reserve.mockImplementation(async (...args: unknown[]) => {
+      await new Promise<void>((resolve) => { mine.push(resolve); });
+      return land(...args);
+    });
+    const session = h.openSession();
+    await vi.waitFor(() => expect(mine).toHaveLength(1));
+    const oneOff = h.open();
+    await vi.waitFor(() => expect(mine).toHaveLength(2));
+    // A newer accepted video of another buyer: the check reads it first.
+    const newer = '0x' + '99'.repeat(32);
+    h.fake.chain.set(newer, { deposit: 800_000n, settled: 0n, status: 1 });
+    h.store.upsertChannel({
+      ...h.store.getChannel(h.channelId)!, sessionId: newer, peerId: makeId().peerId, oneOffRequestId: 'newer',
+      requestCount: 1, createPending: false, createdAt: Date.now() + 1_000,
+    });
+    const read = vi.mocked(h.spm.channelsClient.getSession).getMockImplementation()!;
+    let answer!: () => void;
+    vi.mocked(h.spm.channelsClient.getSession).mockImplementationOnce(async (channelId) => {
+      expect(channelId).toBe(newer);
+      await new Promise<void>((resolve) => { answer = resolve; });
+      return read(channelId);
+    });
+    const check = h.spm.checkTimeouts();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    mine[0]!();
+    expect(await session).toBe('reserved');
+    mine[1]!();
+    expect(await oneOff).toBe('rejected');
+    answer();
+    await check;
+    expect(h.spm.isOneOffChannel(h.channelId)).toBe(false);
+
+    // Nor does a later check close it as a video that never started.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      await h.spm.checkTimeouts();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(h.fake.close).not.toHaveBeenCalled();
+    expect(h.spm.getChannelByPeer(h.buyer.peerId)?.sessionId).toBe(h.channelId);
+  });
+
+  it('never counts a buyer as paying without a channel when the periodic check runs between its reserve and the receipt', async () => {
+    const h = await sellerOpeningOneOff('before-receipt');
+    const land = h.fake.reserve.getMockImplementation()!;
+    let mine!: () => void;
+    let receipt!: () => void;
+    h.fake.reserve.mockImplementationOnce(async (...args: unknown[]) => {
+      await new Promise<void>((resolve) => { mine = resolve; });
+      await land(...args);
+      await new Promise<void>((resolve) => { receipt = resolve; });
+      return '0xsession';
+    });
+    // The one-off reserve is sent and its answer lost, so its row stays.
+    h.fake.reserve.mockImplementationOnce(async (...args: unknown[]) => {
+      (args[6] as (broadcasting: boolean) => void)(true);
+      throw new Error('answer lost');
+    });
+    const session = h.openSession();
+    await vi.waitFor(() => expect(mine).toBeDefined());
+    expect(await h.open()).toBe('rejected');
+    mine();
+    await vi.waitFor(() => expect(receipt).toBeDefined());
+    const close = h.fake.close.getMockImplementation()!;
+    let closeMined!: () => void;
+    h.fake.close.mockImplementationOnce(async (...args: unknown[]) => {
+      await new Promise<void>((resolve) => { closeMined = resolve; });
+      return close(...args);
+    });
+    const check = h.spm.checkTimeouts();
+    await vi.waitFor(() => expect(closeMined).toBeDefined());
+    receipt();
+    expect(await session).toBe('reserved');
+    closeMined();
+    await check;
+    expect(h.spm.hasSession(h.buyer.peerId)).toBe(h.spm.getChannelByPeer(h.buyer.peerId) !== null);
+    // The channel was given back, so the buyer has to open another one.
+    await h.spm.checkTimeouts();
+    expect(h.spm.hasSession(h.buyer.peerId)).toBe(false);
+  });
+
+  it('keeps a session channel that opens right after a one-off channel asked for under its id found the id free', async () => {
+    const h = await sellerOpeningOneOff('same-moment');
+    const land = h.fake.reserve.getMockImplementation()!;
+    let mine!: () => void;
+    h.fake.reserve.mockImplementationOnce(async (...args: unknown[]) => {
+      await new Promise<void>((resolve) => { mine = resolve; });
+      return land(...args);
+    });
+    const session = h.openSession();
+    h.fake.reserve.mockImplementationOnce(async (...args: unknown[]) => { await session; return land(...args); });
+    await vi.waitFor(() => expect(mine).toBeDefined());
+    // Anything the one-off open waits for after its check of the id is answered only once the session is open.
+    const inner = h.spm as unknown as { _resolvedAddresses: Promise<unknown> };
+    const addresses = inner._resolvedAddresses;
+    const lookUp = h.store.getChannelIgnoringCase.bind(h.store);
+    vi.spyOn(h.store, 'getChannelIgnoringCase').mockImplementationOnce((channelId) => {
+      const found = lookUp(channelId);
+      inner._resolvedAddresses = session.then(() => addresses);
+      setImmediate(() => { inner._resolvedAddresses = addresses; mine(); });
+      return found;
+    });
+    expect(await h.open()).toBe('rejected');
+    expect(await session).toBe('reserved');
+    expect(h.spm.getChannelByPeer(h.buyer.peerId)?.sessionId).toBe(h.channelId);
+  });
+
+  it('does not take a one-off channel for a session channel when it opened during the read of its id', async () => {
+    const h = await sellerOpeningOneOff('opened-during-read');
+    const read = vi.mocked(h.spm.channelsClient.getSession).getMockImplementation()!;
+    let answer!: () => void;
+    vi.mocked(h.spm.channelsClient.getSession).mockImplementationOnce(async (channelId) => {
+      await new Promise<void>((resolve) => { answer = resolve; });
+      return read(channelId);
+    });
+    const metadata = encodeMetadata(ZERO_METADATA);
+    const metadataHash = keccak256(metadata);
+    const session = h.spm.handleSpendingAuth(h.buyer.peerId, {
+      channelId: h.channelId, cumulativeAmount: '0', metadataHash, metadata,
+      spendingAuthSig: await h.buyer.wallet.signTypedData(makeChannelsDomain(CHAIN_ID, CHANNELS_ADDR), SPENDING_AUTH_TYPES, { channelId: h.channelId, cumulativeAmount: 0n, metadataHash }),
+    }, { sendAuthAck: vi.fn() } as any);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    expect(await h.open()).toBe('reserved');
+    answer();
+    expect(await session).toBe('rejected');
+    expect(h.store.getChannel(h.channelId)).toMatchObject({ channelKind: CHANNEL_KIND.ONE_OFF, status: 'active' });
+    expect(h.spm.hasSession(h.buyer.peerId)).toBe(false);
+  });
+
+  it('opens one channel for a plan when two are asked for at once', async () => {
+    const h = await sellerOpeningOneOff('one-plan');
+    const salt = '0x' + '64'.repeat(32);
+    const channelId = computeChannelId(h.buyer.wallet.address, h.seller.wallet.address, salt);
+    const reserveDeadline = Math.floor(Date.now() / 1000) + 3600;
+    const metadata = encodeMetadata(ZERO_METADATA);
+    const second = {
+      channelId, cumulativeAmount: '0', metadataHash: keccak256(metadata), metadata, spendingAuthSig: await signReserve(h.buyer, channelId, 800_000n, reserveDeadline),
+      reserveSalt: salt, reserveMaxAmount: '800000', reserveDeadline, oneOffRequestId: 'video',
+    };
+    const outcomes = await Promise.all([h.open(), h.spm.handleSpendingAuth(h.buyer.peerId, second, { sendAuthAck: vi.fn() } as any)]);
+    expect(outcomes).toEqual(['reserved', 'rejected']);
+    expect(h.fake.chain.size).toBe(1);
   });
 
   it('opens no session channel under the id of a one-off channel that is being opened', async () => {

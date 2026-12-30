@@ -1831,6 +1831,8 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] Rejecting one-off auth without reserve fields for ${channelId.slice(0, 18)}...`);
       return 'rejected';
     }
+    const { seller: sellerEvmAddr, channels: channelsAddress } = await this._resolvedAddresses;
+    // Nothing awaits from here until the row is written: neither the plan nor the id can be taken in between.
     const planKey = oneOffPlanKey(buyerPeerId, requestId);
     const plan = this._pendingOneOffPlans.get(planKey);
     if (!plan || plan.expiresAt <= Date.now()) {
@@ -1894,7 +1896,6 @@ export class SellerPaymentManager {
     // Counted before the reserve goes out, so a parallel create sees it.
     this._unacceptedOneOffs.set(channelId, buyerPeerId);
     const now = Date.now();
-    const { seller: sellerEvmAddr, channels: channelsAddress } = await this._resolvedAddresses;
     // Held before the row is written, so the startup recovery never takes this
     // channel for one whose held top-up a restart lost.
     if (batch) {
@@ -2283,6 +2284,8 @@ export class SellerPaymentManager {
         // The chain read awaited: the create may have been claimed, or the channel closed, meanwhile.
         const live = this._channelStore.getChannel(channel.sessionId);
         if (!live || live.status !== CHANNEL_STATUS.ACTIVE) continue;
+        // Or a session channel opened under its id: the video never did.
+        if (live.channelKind !== CHANNEL_KIND.ONE_OFF) continue;
         this._oneOffChannelIds.add(channel.sessionId);
         // Stored with a top-up before this start: the restart lost its held part. Kept until a read shows the channel.
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
@@ -2995,6 +2998,8 @@ export class SellerPaymentManager {
 
     if (!onChainState.exists || onChainState.status !== 'active') return false;
     if (!matchesChannelParties(onChainState.channel, buyerEvmAddr, sellerEvmAddr)) return false;
+    // Checked again after the read: the buyer may have opened it for a video meanwhile.
+    if (this._channelStore.getChannelIgnoringCase(channelId)?.channelKind === CHANNEL_KIND.ONE_OFF) return false;
     const onChain = onChainState.channel;
 
     // Active status hides a running withdraw timer that may already have matured.
@@ -3085,6 +3090,13 @@ export class SellerPaymentManager {
     spent: bigint,
     latestAuth: LatestAuth,
   ): void {
+    // The chain opened this id for the session, so a video asked for under it, by any buyer, never opened.
+    // Its row goes first: the upsert would keep that row's buyer.
+    const unopened = this._channelStore.getChannelIgnoringCase(session.sessionId);
+    if (unopened?.channelKind === CHANNEL_KIND.ONE_OFF) {
+      this._oneOffChannelIds.delete(unopened.sessionId);
+      this._channelStore.deleteChannel(unopened.sessionId);
+    }
     this._channelStore.upsertChannel(session);
     this._hydratedChannelIds.delete(session.sessionId);
     this._acceptedCumulative.set(session.sessionId, cumulativeAmount);
