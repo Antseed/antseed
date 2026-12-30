@@ -122,7 +122,9 @@ describe('seller record of an answer the channel billed nothing for', () => {
   const delta = (i: number) => `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', sequence_number: i, item_id: 'msg_0123456789abcdef', output_index: 0, content_index: 0, delta: ' word' })}\n\n`;
   const responseBody = encoder.encode(Array.from({ length: 25_000 }, (_, i) => delta(i)).join(''));
 
-  it('records the usage the channel billed (none), not the stream bytes divided by four', async () => {
+  const zeroUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+
+  async function record(usage: { billedUsage?: typeof zeroUsage; providerUsage?: typeof zeroUsage }) {
     const receipts: UsageReceipt[] = [];
     const events: MeteringEvent[] = [];
     const tracker = track(receipts, events);
@@ -136,17 +138,28 @@ describe('seller record of an answer the channel billed nothing for', () => {
       inputBytes: requestBody.length,
       outputBytes: responseBody.length,
       responseBody,
-      // What the seller handler passes: the usage the channel charge was computed from.
-      providerUsage: { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 },
+      ...usage,
     });
     tracker.clearTimers();
+    expect(events).toHaveLength(1);
+    expect(receipts).toHaveLength(1);
+    return { event: events[0]!, receipt: receipts[0]! };
+  }
+
+  it('records the usage the channel billed (none), not the stream bytes divided by four', async () => {
+    // What the seller handler passes: the usage the channel charge was computed from.
+    const { event, receipt } = await record({ billedUsage: zeroUsage });
     // By bytes this answer would be over 1M output tokens, about $30 at this price.
     expect(responseBody.length / 4).toBeGreaterThan(1_000_000);
-    expect(events).toHaveLength(1);
-    expect(events[0]!.tokens.outputTokens).toBe(0);
-    expect(events[0]!.tokens.totalTokens).toBe(0);
-    expect(receipts).toHaveLength(1);
-    expect(receipts[0]!.tokens.totalTokens).toBe(0);
-    expect(receipts[0]!.costCents).toBe(0);
+    expect(event.tokens.outputTokens).toBe(0);
+    expect(event.tokens.totalTokens).toBe(0);
+    expect(receipt.tokens.totalTokens).toBe(0);
+    expect(receipt.costCents).toBe(0);
+  });
+
+  it('still estimates from the bytes when a caller passes only a pre-parsed usage with no figure', async () => {
+    const { event } = await record({ providerUsage: zeroUsage });
+    expect(event.tokens.method).toBe('content-length');
+    expect(event.tokens.outputTokens).toBe(Math.round(responseBody.length / 4));
   });
 });
