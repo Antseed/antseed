@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { setFlagsFromString } from 'node:v8'
-import { runInNewContext } from 'node:vm'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type RouteCandidate, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { candidatePricing, RouterCannotRankError } from '@antseed/router-core'
@@ -379,47 +377,6 @@ test('a router\'s price limit judges every context tier, while the candidate car
   assert.equal('highestPrices' in sent[0]!, false)
 })
 
-test('the cached-input penalty follows the prices of the tier a request reaches', () => {
-  const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
-  const cached = { cachedInputUsdPerMillion: 0.1 }
-  const tier = (prices: object) => ({ contextTiers: [{ aboveInputTokens: 1_000, ...base, ...prices }] })
-  const seller = (id: string, prices: object) => ({ ...peer, peerId: id.repeat(40), providerPricing: { openai: { defaults: base, services: { 'model-a': { ...base, ...prices } } } } }) as unknown as PeerInfo
-  const long = { ...request, body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] })) }
-  // Trust 90, or 45 for a seller without the discount another one offers.
-  const allowed = (sent: SerializedHttpRequest, sellers: PeerInfo[]) =>
-    eligibleRouterCandidates(sent, sellers, [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 60 }, () => true).map((candidate) => candidate.peerId[0])
-  const always = seller('b', { ...cached, ...tier(cached) })
-  const longOnly = seller('c', tier(cached))
-  const shortOnly = seller('d', { ...cached, ...tier({}) })
-  const never = seller('e', {})
-  assert.deepEqual(allowed(request, [always, longOnly, shortOnly]), ['b', 'd'])
-  assert.deepEqual(allowed(long, [always, longOnly, shortOnly]), ['b', 'c'])
-  // Nobody discounts cache hits at this length, so nobody is marked down.
-  assert.deepEqual(allowed(long, [shortOnly, never]), ['d', 'e'])
-})
-
-test('candidates are collected without keeping a copy of the request for every service', () => {
-  setFlagsFromString('--expose-gc')
-  const collectGarbage = runInNewContext('gc') as () => void
-  const ids = Array.from({ length: 24 }, (_, i) => `model-${i}`)
-  const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
-  const seller = {
-    ...peer,
-    providerPricing: { openai: { defaults: price, services: Object.fromEntries(ids.map((id) => [id, price])) } },
-    providerServiceApiProtocols: { openai: { services: Object.fromEntries(ids.map((id) => [id, ['openai-chat-completions']])) } },
-  } as unknown as PeerInfo
-  const large = { ...request, body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'x'.repeat(1024 * 1024) }] })) }
-  const held: number[] = []
-  const found = eligibleRouterCandidates(large, [seller], [], null, () => {
-    collectGarbage()
-    held.push(process.memoryUsage().arrayBuffers)
-    return true
-  })
-  assert.equal(found.length, ids.length)
-  const grownMiB = (held.at(-1)! - held[0]!) / 1024 / 1024
-  assert.ok(grownMiB < 4, `holds ${grownMiB.toFixed(1)} MiB more after ${ids.length} services`)
-})
-
 test('a router ranks a seller whose cache writes cost more than input by the cache-write price', () => {
   const seller = (id: string, prices: object) => ({ ...peer, peerId: id.repeat(40), providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { outputUsdPerMillion: 2, ...prices } } } } }) as unknown as PeerInfo
   const found = eligibleRouterCandidates(request, [seller('b', { inputUsdPerMillion: 1, cacheWriteUsdPerMillion: 2 }), seller('c', { inputUsdPerMillion: 1.5 })], [], null, () => true)
@@ -448,28 +405,4 @@ test('a router\'s price limit judges the input price it is sent, on every level'
   // The cached price it falls back to is the input price, not the cache-write price.
   assert.deepEqual(await ranked(writes, 2), [{ inputUsdPerMillion: 2, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 }])
   assert.deepEqual(await ranked({ contextTiers: [{ aboveInputTokens: 900_000, inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 2 }] }, 1.5), [])
-})
-
-/** Sellers of one model on one provider, each under the names and prices given for it. */
-const sellersOf = (sellers: Record<string, Record<string, object>>) => Object.entries(sellers).map(([id, services]) => ({
-  ...peer, peerId: id.repeat(40),
-  providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services } },
-  providerServiceApiProtocols: { openai: { services: Object.fromEntries(Object.keys(services).map((name) => [name, ['openai-chat-completions']])) } },
-})) as unknown as PeerInfo[]
-
-test('the buyer\'s policies judge a candidate on the protocol it will be sent on', () => {
-  const [seller] = sellersOf({ b: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } })
-  seller!.providerServiceApiProtocols = { openai: { services: { 'model-a': ['anthropic-messages'] } } }
-  const seen: unknown[] = []
-  eligibleRouterCandidates(request, [seller!], [], null, (_request, _peer, targetProtocol) => { seen.push(targetProtocol); return true })
-  assert.deepEqual(seen, ['anthropic-messages'])
-})
-
-test('a seller that charges only for cache writes is not a free one', () => {
-  const sellers = sellersOf({
-    b: { 'model-a': { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cacheWriteUsdPerMillion: 1 } },
-    c: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.1 } },
-  })
-  const found = eligibleRouterCandidates(request, sellers, [], { ...DEFAULT_MODEL_ROUTING_PREFERENCES, minTrustScore: 60 }, () => true)
-  assert.deepEqual(found.map(({ peerId }) => peerId[0]), ['c'])
 })

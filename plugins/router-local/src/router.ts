@@ -1,6 +1,4 @@
-import * as antseedNode from '@antseed/node';
 import {
-  estimateTokensFromBytesSampled,
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
   isServiceHealthFailing,
@@ -82,7 +80,7 @@ export class LocalRouter implements Router {
     const candidates: {
       peer: PeerInfo;
       provider: string;
-      offer: ServiceTokenPricing;
+      offer: TokenPricingUsdPerMillion;
     }[] = [];
 
     for (const peer of peers) {
@@ -130,16 +128,12 @@ export class LocalRouter implements Router {
       return candidates[0]!.peer;
     }
 
-    // Estimated once, and only when a price depends on it. An older `@antseed/node` has only the estimate by bytes.
-    let estimated: number | undefined;
-    const promptTokens = (): number => estimated ??= (antseedNode.estimateRequestPromptTokens ?? estimateTokensFromBytesSampled)(req.body);
-
     // Delegate scoring to router-core
     const scoringInput = candidates.map((c) => ({
       peer: c.peer,
       provider: c.provider,
       providerRank: 0,
-      offer: this._offerForScoring(c.offer, promptTokens),
+      offer: c.offer,
       metrics: this._metrics.getMetrics(c.peer.peerId),
     }));
 
@@ -344,34 +338,17 @@ export class LocalRouter implements Router {
     );
   }
 
-  /**
-   * The offer at the context tier the request is estimated to reach, with a cache-write price above the input
-   * price as its input price: how much of the prompt will be written to a cache isn't known yet.
-   */
-  private _offerForScoring(offer: ServiceTokenPricing, promptTokens: () => number): TokenPricingUsdPerMillion {
-    const inputTokens = offer.contextTiers ? promptTokens() : 0;
-    const level = offer.contextTiers?.filter((tier) => inputTokens > tier.aboveInputTokens).at(-1) ?? offer;
-    return { ...level, inputUsdPerMillion: Math.max(level.inputUsdPerMillion, level.cacheWriteUsdPerMillion ?? 0) };
-  }
-
-  /**
-   * Which of the offer's prices exceeds the buyer's cap, or null when none does. Every context tier
-   * counts: a long request is billed at its tier's prices.
-   */
+  /** Which of the offer's prices exceeds the buyer's cap, or null when none does: those of its last context tier, which are its highest. */
   private _maxPriceRejection(offer: ServiceTokenPricing, max: TokenPricingUsdPerMillion): string | null {
+    const highest = offer.contextTiers?.at(-1) ?? offer;
+    // Cache hits without a price of their own are billed at the input price: judged so unless the prices are flat.
+    const cachedInput = highest.cachedInputUsdPerMillion ?? (offer.contextTiers || offer.cacheWriteUsdPerMillion !== undefined ? highest.inputUsdPerMillion : undefined);
     const over = (label: string, price: number | undefined, cap: number, note = ''): string | null =>
       price !== undefined && price > cap ? `${label} price ${formatUsd(price)} over buyer cap ${formatUsd(cap)}${note}` : null;
-    const levels = [offer, ...(offer.contextTiers ?? [])];
-    // A level that names no cached price bills cache hits at its input price: judged so unless the prices are flat.
-    const judgesCached = offer.cachedInputUsdPerMillion != null || offer.cacheWriteUsdPerMillion !== undefined || levels.length > 1;
-    for (const level of levels) {
-      const rejection = over('input', level.inputUsdPerMillion, max.inputUsdPerMillion)
-        ?? over('output', level.outputUsdPerMillion, max.outputUsdPerMillion)
-        ?? over('cached input', level.cachedInputUsdPerMillion ?? (judgesCached ? level.inputUsdPerMillion : undefined), max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion)
-        ?? over('cache-write', level.cacheWriteUsdPerMillion, CACHE_WRITE_CAP_INPUT_MULTIPLE * max.inputUsdPerMillion, ` (${CACHE_WRITE_CAP_INPUT_MULTIPLE}x the input cap)`);
-      if (rejection) return rejection;
-    }
-    return null;
+    return over('input', highest.inputUsdPerMillion, max.inputUsdPerMillion)
+      ?? over('output', highest.outputUsdPerMillion, max.outputUsdPerMillion)
+      ?? over('cached input', cachedInput, max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion)
+      ?? over('cache-write', highest.cacheWriteUsdPerMillion, CACHE_WRITE_CAP_INPUT_MULTIPLE * max.inputUsdPerMillion, ` (${CACHE_WRITE_CAP_INPUT_MULTIPLE}x the input cap)`);
   }
 }
 

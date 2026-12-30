@@ -355,10 +355,12 @@ export function speechOfferUsdPerCharacter(offer: NetworkServiceOffer): number |
 function comparableOfferPrice(offer: NetworkServiceOffer): number {
   if (offer.type === 'image') return offer.minImageUsdPerImage ?? Number.POSITIVE_INFINITY;
   if (offer.type === 'speech') return speechOfferUsdPerCharacter(offer) ?? Number.POSITIVE_INFINITY;
-  if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) {
+  // By the most it can charge, as a buyer's caps judge it.
+  const { inputUsdPerMillion, outputUsdPerMillion, cacheWriteUsdPerMillion = 0 } = offer.contextTiers?.at(-1) ?? offer;
+  if (inputUsdPerMillion === undefined || outputUsdPerMillion === undefined) {
     return Number.POSITIVE_INFINITY;
   }
-  return offer.inputUsdPerMillion + offer.outputUsdPerMillion;
+  return Math.max(inputUsdPerMillion, cacheWriteUsdPerMillion) + outputUsdPerMillion;
 }
 
 export function compareNetworkServiceOfferPrice(a: NetworkServiceOffer, b: NetworkServiceOffer): number {

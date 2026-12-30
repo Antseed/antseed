@@ -28,11 +28,11 @@ test('an image counts as an image when a request\'s tier is picked, and the requ
     const body = new TextEncoder().encode(JSON.stringify({ model: 'a', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }] }))
     let reads = 0
     const pricesOf = requestPricer({ requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, get body() { reads += 1; return body } })
-    assert.equal(pricesOf({ ...offer, contextTiers: undefined }).billed.inputUsdPerMillion, 3)
+    assert.equal(pricesOf({ ...offer, contextTiers: undefined }).inputUsdPerMillion, 3)
     assert.equal(reads, 0)
-    assert.equal(pricesOf(offer).billed.inputUsdPerMillion, 4)
+    assert.equal(pricesOf(offer).inputUsdPerMillion, 4)
     const once = reads
-    assert.equal(pricesOf({ ...offer }).billed.inputUsdPerMillion, 4)
+    assert.equal(pricesOf({ ...offer }).inputUsdPerMillion, 4)
     assert.equal(reads, once)
   }
 })

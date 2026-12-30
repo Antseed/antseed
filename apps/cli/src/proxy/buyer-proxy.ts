@@ -2100,14 +2100,6 @@ export class BuyerProxy {
     return pricing ? maxPricingRejection(pricing, this._maxPricing) : null
   }
 
-  /** Judges one offer by `buyer.maxPricing` and the gateway's policy, for route planning. */
-  private _withinCaps(requestPolicy: RoutingPolicy | null): NonNullable<RoutePlanOptions['withinCaps']> {
-    return (peer, offer, targetProtocol) =>
-      !(this._maxPricing && hasTokenPrices(offer) && maxPricingRejection(offer, this._maxPricing))
-      && (!requestPolicy || policyExclusionReasons(requestPolicy,
-        this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy), targetProtocol })).length === 0)
-  }
-
   private _policyFacts(
     peer: PeerInfo,
     offer: NetworkServiceOffer | null,
@@ -2258,8 +2250,6 @@ export class BuyerProxy {
     affinityKey?: string | null
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
-    /** The prices of `request`, when the plans were made with them. */
-    pricesOf?: ReturnType<typeof requestPricer>
   }) {
     const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
@@ -2285,10 +2275,10 @@ export class BuyerProxy {
       }
       return cached
     }
-    const pricesOf = input.pricesOf ?? requestPricer(request)
+    const pricesOf = requestPricer(request)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, withinCaps: this._withinCaps(requestPolicy), pricesOf })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
       if (!plan?.serviceId) continue
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -2333,10 +2323,10 @@ export class BuyerProxy {
         targetProtocol: plan.selection?.targetProtocol ?? requestProtocol,
         nativeBillingReason,
         reputation: normalizedModelReputationScore(peer) ?? -1,
-        hasCachedInputPricing: prices?.billed.cachedInputUsdPerMillion !== undefined,
+        hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
         hasDiffVerdict: hasLiveDiffVerdict(peer, plan.serviceId, this._now()),
-        inputUsdPerMillion: prices?.compared.inputUsdPerMillion ?? null,
-        outputUsdPerMillion: prices?.compared.outputUsdPerMillion ?? null,
+        inputUsdPerMillion: prices?.inputUsdPerMillion ?? null,
+        outputUsdPerMillion: prices?.outputUsdPerMillion ?? null,
         minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
         speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
       })
@@ -4798,10 +4788,8 @@ export class BuyerProxy {
       body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
-    const pricesOf = requestPricer(request)
-    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly, withinCaps: this._withinCaps(requestPolicy), pricesOf })
+    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly })
     return this._planModelRoutes({
-      pricesOf,
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
       request,
@@ -5261,11 +5249,11 @@ export class BuyerProxy {
       }
       // The router may only recommend destinations the buyer's own policies allow.
       const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
-        (policyRequest, peer, targetProtocol) => this._maxPricingRejection(policyRequest, peer) === null
+        (policyRequest, peer) => this._maxPricingRejection(policyRequest, peer) === null
           && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
-          && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer, targetProtocol)
+          && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), withinCaps: this._withinCaps(requestPolicy) }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         onCandidates: (ranked) => {
@@ -5393,14 +5381,16 @@ export class BuyerProxy {
     requestPolicy: RoutingPolicy | null,
     request: SerializedHttpRequest,
     peer: PeerInfo,
-    targetProtocol: ServiceApiProtocol | null,
   ): boolean {
     if (!requestPolicy) return true
     const provider = getExplicitProviderOverride(request)
     const serviceId = extractRequestedService(request)
     if (!provider || !serviceId) return false
     const offer = findExactAdvertisedServiceOffer(peer, provider, serviceId)
-    return offer !== null && this._policyAllowsOffer(requestPolicy, peer, offer, targetProtocol)
+    if (!offer) return false
+    const requestProtocol = detectRequestServiceApiProtocol(request)
+    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) })?.selection?.targetProtocol ?? requestProtocol
+    return this._policyAllowsOffer(requestPolicy, peer, offer, targetProtocol)
   }
 
   /** Track a router-served chat before buying its recommendation, so routing costs are attributed. */
@@ -5668,14 +5658,11 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const pricesOf = requestPricer(serializedReq)
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
-          withinCaps: this._withinCaps(requestPolicy),
-          pricesOf,
           routerRanked,
         })
       let discoveredPeers = peers
@@ -5697,7 +5684,6 @@ export class BuyerProxy {
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
-        pricesOf,
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
         request: serializedReq,
@@ -6049,8 +6035,6 @@ export class BuyerProxy {
       voice: requestedVoice,
       preferFreeRoutes: pinnedFreeOnly,
       requiredParameters,
-      withinCaps: this._withinCaps(requestPolicy),
-      pricesOf: requestPricer(serializedReq),
       routerRanked,
     }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(

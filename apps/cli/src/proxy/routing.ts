@@ -1,10 +1,10 @@
 import {
   buildNetworkServiceOffers,
-  compareNetworkServiceOfferPrice,
   isRouteFreeByPrice,
   isServiceHealthFailing,
   providerServiceHealthFor,
   resolveServiceProtocol,
+  selectLowestPricedNetworkServiceOffer,
   serviceOfferType,
   speechVoiceProblem,
   type NetworkServiceOffer,
@@ -22,7 +22,6 @@ import {
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
-import { hasTokenPrices, type requestPricer } from './offer-pricing.js'
 import { log, normalizePeerId, withProviderHeader } from './request-utils.js'
 
 export type PeerProtocolRoutePlan = {
@@ -100,12 +99,8 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
-  /** Whether the price caps take an offer: one that fits is preferred, so a cheaper-looking one over them does not hide it. */
-  withinCaps?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
   /** For a router's pick: whether a service may serve it. One with a cache-write price or context tiers only when the router ranked it, since its price limits judged them. */
   routerRanked?: (peer: PeerInfo, provider: string, serviceId: string) => boolean
-  /** The prices of the request being routed, so a seller's offers are compared at the context tier it reaches; without it, at their base prices. */
-  pricesOf?: ReturnType<typeof requestPricer>
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -208,28 +203,14 @@ function findAdvertisedServiceOffers(
   })
 }
 
-/** The candidate whose offer asks the least, for the request `pricesOf` prices when there is one. */
-function cheapestCandidate<T extends { offer: NetworkServiceOffer }>(candidates: T[], pricesOf: RoutePlanOptions['pricesOf']): T | null {
-  const priced = candidates.map((candidate) => {
-    const { offer } = candidate
-    const comparable = pricesOf && candidates.length > 1 && hasTokenPrices(offer)
-      ? { ...offer, ...pricesOf(offer).compared }
-      : offer
-    return { candidate, comparable }
-  })
-  priced.sort((a, b) => compareNetworkServiceOfferPrice(a.comparable, b.comparable))
-  return priced[0]?.candidate ?? null
-}
-
 function pickAdvertisedServiceOffer(
   requestedService: string,
   offers: NetworkServiceOffer[],
-  pricesOf?: RoutePlanOptions['pricesOf'],
 ): NetworkServiceOffer | null {
   if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
     return offers[0] ?? null
   }
-  return cheapestCandidate(offers.map((offer) => ({ offer })), pricesOf)?.offer ?? null
+  return selectLowestPricedNetworkServiceOffer(offers)
 }
 
 export function findAdvertisedServiceOffer(
@@ -470,7 +451,10 @@ function selectAdvertisedServiceByProtocol(
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
   includeFailing: boolean,
-  { voice, preferFreeRoutes = false, requiredParameters = [], withinCaps, pricesOf, routerRanked }: RoutePlanOptions,
+  voice: unknown,
+  preferFreeRoutes: boolean,
+  requiredParameters: readonly string[],
+  routerRanked: RoutePlanOptions['routerRanked'],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -513,10 +497,6 @@ function selectAdvertisedServiceByProtocol(
     )
     if (capable.length > 0) pool = capable
   }
-  if (withinCaps && pool.length > 1) {
-    const affordable = pool.filter((candidate) => withinCaps(peer, candidate.offer, candidate.plan.selection.targetProtocol))
-    if (affordable.length > 0) pool = affordable
-  }
   if (preferFreeRoutes) {
     // Filter out paid offers before ranking so a paid provider or alias on the
     // same seller cannot tie-break ahead of a free one and drop the peer.
@@ -528,7 +508,8 @@ function selectAdvertisedServiceByProtocol(
     ))
     if (free.length > 0) pool = free
   }
-  return cheapestCandidate(pool, pricesOf)?.plan ?? null
+  const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
+  return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
 }
 
 export function resolvePeerRoutePlan(
@@ -538,7 +519,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], routerRanked } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -565,19 +546,26 @@ export function resolvePeerRoutePlan(
   if (!requestProtocol) {
     if (requestedService) {
       for (const includeFailing of healthPasses) {
-        let pool = candidates.flatMap((provider) =>
-          findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, options.routerRanked).map((offer) => ({ provider, offer })))
-        const prefer = (keep: (candidate: (typeof pool)[number]) => boolean): void => {
-          const kept = pool.filter(keep)
-          if (kept.length > 0) pool = kept
+        let fallback: PeerProtocolRoutePlan | null = null
+        let capableFallback: PeerProtocolRoutePlan | null = null
+        for (const provider of candidates) {
+          const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, routerRanked)
+          if (offers.length === 0) continue
+          const capable = requiredParameters.length > 0
+            ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
+            : offers
+          const activePool = capable.length > 0 ? capable : offers
+          const isCapable = capable.length > 0
+          const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
+          const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
+          if (!chosen) continue
+          const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
+          if (isCapable && (!preferFreeRoutes || freeOffers.length > 0)) return plan
+          if (isCapable && !capableFallback) capableFallback = plan
+          if (!fallback) fallback = plan
         }
-        prefer(({ provider, offer }) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
-        prefer(({ offer }) => options.withinCaps?.(peer, offer, null) !== false)
-        if (preferFreeRoutes) prefer(({ offer }) => isOfferFreeByPrice(peer, offer))
-        // The seller's first provider that is left, at its cheapest name for the model.
-        const provider = pool[0]?.provider
-        const chosen = pickAdvertisedServiceOffer(requestedService, pool.filter((candidate) => candidate.provider === provider).map(({ offer }) => offer), options.pricesOf)
-        if (provider && chosen) return { provider, selection: null, serviceId: chosen.serviceId }
+        if (capableFallback) return capableFallback
+        if (fallback) return fallback
       }
       if (serviceFilterMode === 'strict' || !candidates[0]) return null
       return { provider: candidates[0], selection: null, serviceId: null }
@@ -594,7 +582,10 @@ export function resolvePeerRoutePlan(
         requestProtocol,
         requestedService,
         includeFailing,
-        options,
+        voice,
+        preferFreeRoutes,
+        requiredParameters,
+        routerRanked,
       )
       if (exactPlan) return exactPlan
     }

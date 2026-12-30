@@ -1,8 +1,8 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest, type ServiceApiProtocol, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { comparedPricing, hasTokenPrices, highestTokenPrices, requestPricer } from './offer-pricing.js'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -66,8 +66,8 @@ export function eligibleRouterCandidates(
   peers: PeerInfo[],
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
-  allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo, targetProtocol: ServiceApiProtocol | null) => boolean,
-  options: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinCaps'> = {},
+  allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
+  options: { preferFreeRoutes?: boolean } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
@@ -88,13 +88,13 @@ export function eligibleRouterCandidates(
   const pricesOf = requestPricer(request)
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
   // only when some seller of the same request does advertise one.
-  const preferCachedPricing = offers.some(offer => offer.type === 'text' && hasTokenPrices(offer) && pricesOf(offer).billed.cachedInputUsdPerMillion !== undefined)
+  const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, withinCaps: options.withinCaps, pricesOf })
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer
@@ -106,9 +106,8 @@ export function eligibleRouterCandidates(
     const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
-    const targetProtocol = plan.selection?.targetProtocol ?? protocol
-    if (!allowsPeer(policyRequest, peer, targetProtocol)) continue
-    const { billed, compared: { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } } = pricesOf(selectedOffer)
+    if (!allowsPeer(policyRequest, peer)) continue
+    const { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } = pricesOf(selectedOffer)
     const candidate: ExecutionCandidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion, outputUsdPerMillion,
@@ -117,9 +116,9 @@ export function eligibleRouterCandidates(
     }
     const effectiveReputationScore = effectiveModelReputationScore(
       normalizedModelReputationScore(peer),
-      billed.cachedInputUsdPerMillion !== undefined,
+      selectedOffer.cachedInputUsdPerMillion !== undefined,
       preferCachedPricing,
-      inputUsdPerMillion === 0 && outputUsdPerMillion === 0,
+      selectedOffer.inputUsdPerMillion === 0 && selectedOffer.outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
       hasLiveDiffVerdict(peer, plan.serviceId),
     )

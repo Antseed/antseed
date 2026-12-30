@@ -37,17 +37,14 @@ export function hasTokenPrices<T extends Partial<ServiceTokenPricing>>(offer: T)
 }
 
 /**
- * Reads the prices of `request` at each offer: those it is billed at and those it is compared by. Tiers go
- * by the buyer's own estimate of the request's input tokens, made once and only when an offer has tiers.
+ * Reads the prices sellers are compared by for `request`. Tiers go by the buyer's own estimate of its input
+ * tokens, made once and only when an offer has tiers. For ranking alone: the bill counts what was used.
  */
 export function requestPricer(request: SerializedHttpRequest) {
   let inputTokens: number | undefined
-  return (offer: ServiceTokenPricing) => {
-    const billed: PricingLevel = offer.contextTiers
-      ? selectPricingLevel(offer, inputTokens ??= estimateRequestPromptTokens(request.body))
-      : offer
-    return { billed, compared: comparedPricing(billed) }
-  }
+  return (offer: ServiceTokenPricing) => comparedPricing(offer.contextTiers
+    ? selectPricingLevel(offer, inputTokens ??= estimateRequestPromptTokens(request.body))
+    : offer)
 }
 
 /**
