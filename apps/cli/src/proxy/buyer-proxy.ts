@@ -855,7 +855,7 @@ const CHAIN_READ_FIELDS = [
 ] as const satisfies readonly (keyof PeerInfo)[]
 /** One read of the verification verdicts of a seller's agent. */
 const VERDICT_FIELDS = [
-  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt', 'onChainAgentVerdicts',
+  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt', 'onChainVerificationServices', 'onChainAgentVerdicts',
 ] as const satisfies readonly (keyof PeerInfo)[]
 /** What the buyer finds out about a seller itself, each with a time of its own, unlike what the seller announces. */
 const EVIDENCE_FIELDS = [...CHAIN_READ_FIELDS, ...VERDICT_FIELDS, 'verificationResults'] as const
@@ -1018,8 +1018,8 @@ function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo | null
   // Verdicts on a report without an agent id are left over from the agent it had before: they count only when that read is not known.
   const leftover = agentId === 0 && reads.some((entry) => entry.fetchedAt <= now + MAX_CLOCK_AHEAD_MS && entry.fetchedAt >= (read?.fetchedAt ?? 0))
   if (report && read && !leftover && replacesKnown(read.fetchedAt, known?.fetchedAt, now)) {
-    // The read says nothing about a service the report does not list: a live DIFF verdict on it stays, with its own time.
-    const covered = new Set([...advertisedVerificationKeys(report), ...(read.diffs ?? []).map((diff) => diff.service)])
+    // The read says nothing about a service it did not cover: a live DIFF verdict on it stays, with its own time.
+    const covered = new Set([...(report.onChainVerificationServices ?? advertisedVerificationKeys(report)), ...(read.diffs ?? []).map((diff) => diff.service)])
     const uncovered = known?.diffs?.filter((diff) => !covered.has(diff.service) && isLiveRead(diff, now)) ?? []
     const latest = { ...read, status: read.status ?? (known && isLiveRead(known, now) ? known.status : undefined), diffs: uncovered.length > 0 ? [...(read.diffs ?? []), ...uncovered] : read.diffs }
     reads = [latest, ...reads.filter((entry) => entry !== known)]

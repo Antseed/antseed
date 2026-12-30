@@ -220,7 +220,7 @@ function clearAgentSignals(p: PeerInfo): void {
     onChainSybilRisk: undefined, onChainSybilFlags: undefined,
     onChainReputationScore: undefined, trust: undefined,
   } satisfies Partial<Record<keyof PeerInfo, undefined>>);
-  if (!p.onChainDiffServices?.length) p.onChainVerificationFetchedAt = undefined;
+  if (!p.onChainDiffServices?.length) Object.assign(p, { onChainVerificationFetchedAt: undefined, onChainVerificationServices: undefined });
 }
 
 /** Copy one batched trust read onto a peer. */
@@ -232,6 +232,7 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
       delete p.onChainSameServices;
       delete p.onChainVerificationStatus;
       delete p.onChainVerificationFetchedAt;
+      delete p.onChainVerificationServices;
     }
     p.onChainAgentId = read.agentId;
   } else {
@@ -257,10 +258,13 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
 /** One cached read of an agent's verification verdicts, for the `services` it covered. */
 type VerdictRead = { services: string[]; diffServices: string[]; sameServices: string[]; agent?: ServiceVerdicts['agent']; fetchedAt: number };
 
-/** Copy the verdicts of a peer's agent onto the peer, for the `services` the peer advertises. */
+/** Copy the verdicts of a peer's agent onto the peer, for the `services` the peer advertises, and note when the read did not cover them all. */
 function applyVerdicts(peer: PeerInfo, services: readonly string[], read: VerdictRead): void {
   peer.onChainDiffServices = read.diffServices.filter((service) => services.includes(service));
   peer.onChainSameServices = read.sameServices.filter((service) => services.includes(service));
+  const covered = services.filter((service) => read.services.includes(service));
+  if (covered.length < services.length) peer.onChainVerificationServices = covered;
+  else delete peer.onChainVerificationServices;
   if (read.agent) peer.onChainVerificationStatus = { ...read.agent };
   else delete peer.onChainVerificationStatus;
   peer.onChainVerificationFetchedAt = read.fetchedAt;
@@ -1711,17 +1715,17 @@ export class AntseedNode extends EventEmitter {
       }
     }
     // The cache now holds this read where it succeeded and the last good read where it failed. That
-    // one fails open once it is older than the stale window, and says nothing about a peer with a
-    // service it did not cover: no verdicts then, rather than an empty list that reads as "no DIFF".
+    // one fails open once it is older than the stale window. It may not cover all of a peer's
+    // services, but what it found on the others, and the agent's own multiplier, still count.
     for (const target of targets) {
       if (!stale.has(target.agentId)) continue;
       const entry = this._verificationStatusCache.get(target.agentId);
-      if (!entry || fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS
-        || !target.services.every((service) => entry.services.includes(service))) {
+      if (!entry || fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) {
         delete target.peer.onChainDiffServices;
         delete target.peer.onChainSameServices;
         delete target.peer.onChainVerificationStatus;
         delete target.peer.onChainVerificationFetchedAt;
+        delete target.peer.onChainVerificationServices;
         applyTrust(target.peer);
         continue;
       }

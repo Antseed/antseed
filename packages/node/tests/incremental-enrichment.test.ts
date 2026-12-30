@@ -808,11 +808,12 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(second.onChainDiffServices).toEqual([]);
     });
 
-    it('answers a peer from the last good read after a failed refresh only when that read covered all its services', async () => {
+    it('answers a peer from the last good read after a failed refresh, and says which of its services that read covered', async () => {
       const node = new AntseedNode({ role: 'buyer' });
       (node as any)._trustSignalsClient = trustClient(async (sellers: string[]) => new Map(sellers
         .map((seller) => [seller, signals({ agentId: 7 })])));
-      const readServiceVerdicts = vi.fn(async () => new Map([[7, { diff: ['a'], same: ['b'], agent: { sameCount: 1, diffCount: 1, pointsMultiplierBps: 5_000 } }]]));
+      const agent = { sameCount: 1, diffCount: 1, pointsMultiplierBps: 5_000 };
+      const readServiceVerdicts = vi.fn(async () => new Map([[7, { diff: ['a'], same: ['b'], agent }]]));
       (node as any)._verificationSignalsClient = { readServiceVerdicts };
       await (node as any)._enrichPeersWithOnChainStats([pricedPeer('a'.repeat(40), ['a', 'b'])]);
       const { fetchedAt } = (node as any)._verificationStatusCache.get(7);
@@ -820,16 +821,29 @@ describe('AntseedNode incremental discovery enrichment', () => {
       readServiceVerdicts.mockRejectedValue(new Error('RPC unavailable'));
       const covered = pricedPeer('a'.repeat(40), ['a']);
       const partly = pricedPeer('b'.repeat(40), ['a', 'c']);
-      // What an earlier read said of this peer is not an answer for its services now either.
-      Object.assign(partly, { onChainDiffServices: [], onChainSameServices: ['a'], onChainVerificationFetchedAt: fetchedAt, onChainVerificationStatus: { sameCount: 1, diffCount: 0, pointsMultiplierBps: 12_000 } });
-      await (node as any)._enrichPeersWithOnChainStats([covered, partly]);
+      const uncovered = pricedPeer('c'.repeat(40), ['c']);
+      await (node as any)._enrichPeersWithOnChainStats([covered, partly, uncovered]);
 
       expect(readServiceVerdicts).toHaveBeenCalledTimes(2);
-      expect(covered).toMatchObject({ onChainDiffServices: ['a'], onChainSameServices: [], onChainVerificationFetchedAt: fetchedAt });
-      for (const field of ['onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt'] as const) {
-        expect(partly[field]).toBeUndefined();
+      // The multiplier is the agent's own, whatever its sellers list.
+      for (const peer of [covered, partly, uncovered]) {
+        expect(peer).toMatchObject({ onChainSameServices: [], onChainVerificationFetchedAt: fetchedAt, onChainVerificationStatus: agent });
+        expect(peer.trust?.verification?.multiplierBps).toBe(5_000);
       }
-      expect(partly.trust?.verification).toBeNull();
+      expect([covered, partly, uncovered].map((peer) => peer.onChainDiffServices)).toEqual([['a'], ['a'], []]);
+      expect([covered, partly, uncovered].map((peer) => peer.onChainVerificationServices)).toEqual([undefined, ['a'], []]);
+
+      // A read of all its services ends that, and so does having no verdicts at all.
+      readServiceVerdicts.mockResolvedValue(new Map([[7, { diff: [], same: ['c'], agent }]]));
+      await (node as any)._enrichPeersWithOnChainStats([partly]);
+      expect(partly.onChainSameServices).toEqual(['c']);
+      expect('onChainVerificationServices' in partly).toBe(false);
+      (node as any)._verificationStatusCache.clear();
+      readServiceVerdicts.mockRejectedValue(new Error('RPC unavailable'));
+      await (node as any)._enrichPeersWithOnChainStats([uncovered]);
+      for (const field of ['onChainDiffServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt', 'onChainVerificationServices'] as const) {
+        expect(uncovered[field]).toBeUndefined();
+      }
     });
 
     it('reuses a fresh read and refreshes after the TTL', async () => {

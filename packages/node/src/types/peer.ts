@@ -144,6 +144,11 @@ export interface PeerInfo {
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**
+   * The services (verification keys) that read covered, set only when it did not cover all the peer
+   * lists: the read says nothing about the others. The buyer proxy merges by it and does not keep it.
+   */
+  onChainVerificationServices?: string[];
+  /**
    * Set by the buyer proxy while a live DIFF penalty counts that is not in the last verification read
    * of the current agent: one of an agent id the seller used before, or one on a service the seller did
    * not list at that read. Holds what is known of each agent (0: none), with the read time of each DIFF

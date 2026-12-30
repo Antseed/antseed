@@ -7562,6 +7562,65 @@ for (const [found, latest, holds] of [
   })
 }
 
+test('a failed verdict read of an unknown seller still applies what the last read found on its agent id, and requests go to the honest seller', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const { rpc, enrich } = verifyingNode()
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter(), undefined, priceAndTrustPreferences) as any
+  proxy._mergeStateFile = async () => true
+  proxy._getPeers = async () => proxy._cachedPeers
+  const sent: string[] = []
+  proxy._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    sent.push(peer.peerId[0]!)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+  }
+  const listed = (seed: string, agentId: number, price: number, ...services: string[]): PeerInfo => {
+    const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
+    return { ...announcedSeller(1_000, { ...agentContract(agentId), ...offers(...services) }), peerId: seed.repeat(40) as PeerInfo['peerId'],
+      providerPricing: { openai: { defaults: pricing, services: Object.fromEntries(services.map((service) => [service, pricing])) } },
+      providerServiceApiProtocols: { openai: { services: Object.fromEntries(services.map((service) => [service, ['openai-chat-completions' as const]])) } } }
+  }
+  const known = (seed: string): PeerInfo => proxy._cachedPeers.find((peer: PeerInfo) => peer.peerId[0] === seed)
+  const request = async (): Promise<string[]> => {
+    sent.length = 0
+    assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-4o', messages: [] } }))).statusCode, 200)
+    return [...sent]
+  }
+
+  proxy._replacePeers(await enrich(listed('a', 7, 2, 'gpt-4o'), listed('b', 8, 3, 'gpt-4o')))
+  assert.deepEqual(await request(), ['b'])
+
+  t.mock.timers.setTime(NOW + 180_000)
+  rpc.fails = true
+  // The third and fourth seller are cheaper and new to this buyer.
+  proxy._replacePeers(await enrich(listed('a', 7, 2, 'gpt-4o'), listed('b', 8, 3, 'gpt-4o'), listed('c', 7, 1, 'gpt-4o', 'extra-model'), listed('d', 7, 1, 'extra-model')))
+  assert.deepEqual(await request(), ['b'])
+  for (const seed of ['a', 'c']) assert.equal(hasLiveDiffVerdict(known(seed), 'gpt-4o'), true)
+  assert.equal(hasLiveDiffVerdict(known('c'), 'extra-model') || hasLiveSameVerdict(known('c'), 'extra-model'), false)
+  for (const seed of ['a', 'c', 'd']) assert.equal(known(seed).onChainVerificationStatus?.pointsMultiplierBps, 9_600)
+
+  // The next good read covers everything, and nothing of the partial one is left.
+  t.mock.timers.setTime(NOW + 360_000)
+  rpc.fails = false
+  proxy._replacePeers(await enrich(listed('c', 7, 1, 'gpt-4o', 'extra-model')))
+  assert.equal(hasLiveDiffVerdict(known('c'), 'gpt-4o'), true)
+  assert.equal('onChainVerificationServices' in known('c'), false)
+})
+
+test('a verdict read that covered only some services of a seller clears no DIFF verdict on the others, and its coverage is not kept', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const { discovered, seller } = discoveringProxy()
+  const listing = offers('gpt-4o', 'model-b')
+  discovered(chainScored(announcedSeller(1_000, listing), verdicts(10_000, NOW, ['gpt-4o', 'model-b'])))
+  t.mock.timers.setTime(NOW + 60_000)
+  discovered(chainScored(announcedSeller(2_000, listing), { ...verdicts(10_000, Date.now()), onChainVerificationServices: ['model-b'] }))
+  assert.deepEqual([hasLiveDiffVerdict(seller(), 'gpt-4o'), hasLiveDiffVerdict(seller(), 'model-b')], [true, false])
+  assert.equal('onChainVerificationServices' in seller(), false)
+  // The next read covers both.
+  t.mock.timers.setTime(NOW + 120_000)
+  discovered(chainScored(announcedSeller(3_000, listing), verdicts(10_000, Date.now())))
+  assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), false)
+})
+
 test('after a small step back of the clock a new finding counts once the clock has passed the last one', (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW })
   const { discovered, seller, trust } = discoveringProxy()
