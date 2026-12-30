@@ -33,6 +33,7 @@ import {
   type ModelAuditLedgerEntryV1,
   type ModelAuditLedgerV1,
   type PreparedModelAudit,
+  type PreparedRowDecisionV1,
 } from '../../../verifier/model-audit.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
 import { prepareAuditPublication, publishVerificationToPinata } from '../../../verifier/ipfs-publication.js'
@@ -46,14 +47,21 @@ import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
 import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
-import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
+import { resolveAuditorAddress, resolveAuditorSigner, signerAddressWithoutUnlock } from './auditor-identity.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
-import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
+import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest, type EpochCell } from '../../../verifier/epoch-plan.js'
+import {
+  isOutOfGas, isVerifierWatchChild, readVerifierHealth, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath,
+  warnUnsentPreviousEpoch,
+  type SubmitErrorStage, type SubmitReport, type SubmitStageError, type VerifierHealthV1,
+} from '../../../verifier/health.js'
+import { ChainUnreadableError } from '../../../verifier/errors.js'
+import { withDeadlineFallback } from '../../../deadline.js'
 import { getGlobalOptions } from '../types.js'
 import {
-  dropSettledConfirmations, epochReports, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, loadEpochReports, ownResultTallies, pendingConfirmations, waitingReportBlocks,
-  type PendingConfirmation,
+  dropSettledConfirmations, epochReports, firstConfirmationEnd, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, ownResultTallies, pendingConfirmations, waitingReportBlocks,
+  type EpochReport, type PendingConfirmation,
 } from '../../../verifier/pending-confirmations.js'
 import { alreadyOnChainFilter, revocationPositions } from '../../../verifier/submission-delta.js'
 import { opinionKey, thirdOpinionFilter } from '../../../verifier/third-opinion.js'
@@ -62,9 +70,9 @@ import { canonicalJsonStringify, validateKbfReferenceV1 } from '@antseed/fingerp
 import { fetchIpfsText } from '@antseed/model-verifier'
 import { verifierVerdict } from '@antseed/node/payments'
 import { approvedAuditorsAt, loadAuditorSetEvents, revokedSinceEpochStart } from '../../../verifier/auditor-set.js'
-import { configuredVerifierModels } from '../../../verifier/model-config.js'
+import { configuredVerifierModels, verifierModelServices } from '../../../verifier/model-config.js'
 import {
-  dryRunPreparedPath, markDryRunPreparing, markUnsentReported, recordSubmitOutcome, unsentEpochRuns, unsentEpochRunsMessage, writeDryRunPrepared,
+  dryRunPreparedPath, markDryRunPreparing, recordSubmitOutcome, writeDryRunPrepared, type CoveredRun, type UnsentItem,
 } from '../../../verifier/epoch-submission-record.js'
 
 interface SubmitOptions {
@@ -146,10 +154,9 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore (e.g. a Foundry keystore) instead of verifier.keystore or the data-dir identity; the password is asked on the terminal')
     .option('--skip-version-check', 'submit even if the latest release audits differently from this CLI, or the check cannot be made')
-    .action(async (options: SubmitOptions, command: Command) => {
-      const globalOptions = getGlobalOptions(command)
+    .action(withSubmitHealth(async (options, context) => {
+      const { globalOptions, config, evidenceDir, report } = context
       useVerifierEventCache(globalOptions.dataDir)
-      const config = await loadConfig(globalOptions.config)
       // Audits from a CLI that audits differently from the latest release are not submitted.
       await requireCurrentVerifier({
         command: 'submit',
@@ -161,7 +168,6 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       // A dry run on a local fork may wait less than the rules (`verifier.testTiming`, refused off a local RPC), before the submit lock.
       const rpcOverride = options.rpcUrl ? String(options.rpcUrl) : undefined
       const testTiming = verifierTestTiming(config, rpcOverride)
-      const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
       // One submit per data dir at a time: the ledger is read once and rewritten after every model, so a
       // submit by hand next to `verifier watch`'s would lose updates and could send a model twice.
@@ -173,41 +179,73 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
             + 'The next `antseed verifier submit` or watch tick tries again.',
           ))
           process.exitCode = 1
+          report.skipped = true
           return
         }
         process.once('exit', () => lock.releaseSync())
       }
       const verifierClient = createVerifierClient(config, options.rpcUrl ? { rpcUrl: String(options.rpcUrl) } : {})
+      const recheckStuckSubmit = async (): Promise<void> => {
+        if (report.skipped) return
+        const health = await readVerifierHealth(evidenceDir)
+        await recheckStuckSubmitOnIdle({ health, report, checkPending: (auditor) => pendingTransactionCount(verifierClient, auditor) })
+      }
+      const signsAs = ({ address, source }: { address: string; source: string }): void => {
+        if (report.skipped) return
+        report.auditorAddress = address
+        report.auditorUsesBuyerIdentity = source === 'data-dir'
+        // Whatever ends this submit, and whatever an earlier one left: a transaction that is not mined has not paid its gas yet.
+        context.readBalance = async () => (await pendingTransactionCount(verifierClient, address, 0) === 0
+          ? verifierClient.provider.getBalance(address) : null)
+      }
       let manifest: VerifierRunManifestV1 | null
       let sourceRunIds: string[]
+      // The runs as this submit read them: a run that is going on adds models to its manifest.
+      let sourceRuns: CoveredRun[]
       // Results the merged epoch leaves out for now (a DIFF confirmation held for its re-check).
-      let heldInEpoch: string[] = []
+      let heldInEpoch: UnsentItem[] = []
       if (options.runId) {
         manifest = await readVerifierRunManifest(evidenceDir, options.runId)
         sourceRunIds = [options.runId]
+        sourceRuns = [manifest]
       } else {
-        const currentEpoch = (await verifierClient.currentEpochWindow()).epoch
-        await warnUnsentPreviousEpoch(evidenceDir, currentEpoch)
+        const { epoch: currentEpoch, endsAt } = await verifierClient.currentEpochWindow()
+        report.epoch = { epoch: currentEpoch.toString(), endsAt }
+        if (!report.skipped) {
+          report.unsentPreviousEpoch = await warnUnsentPreviousEpoch(evidenceDir, currentEpoch, warnRollover)
+        } else {
+          // Print any rollover warning on dry/scoped runs without writing health.json or consuming the notice for watch.
+          await warnUnsentPreviousEpoch(evidenceDir, currentEpoch, warnRollover, async () => false)
+        }
+        report.runsReadAt = Date.now()
         const merged = await epochSubmissionManifest(evidenceDir, currentEpoch, testTiming)
         manifest = merged?.manifest ?? null
-        sourceRunIds = merged?.runIds ?? []
+        sourceRuns = merged?.runs ?? []
+        sourceRunIds = sourceRuns.map((run) => run.runId)
         heldInEpoch = merged?.held ?? []
       }
       if (!manifest) {
         // E.g. a confirmer with nothing to confirm yet: `verifier watch` calls submit every tick.
         console.log('Nothing to submit: no verifier run completed this epoch yet.')
+        report.unsubmittedModels = []
+        report.idle = true
+        // Warns a new auditor about missing ETH before the first submit fails.
+        const signer = await signerAddressWithoutUnlock({ config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore }).catch(() => null)
+        if (signer) signsAs(signer)
+        await recheckStuckSubmit()
         return
       }
       if (options.publishOnly && options.publishIpfs === false) throw new Error('--publish-only cannot be combined with --no-publish-ipfs')
       // A dry run sends nothing and signs nothing, so it may preview for an address without its signer.
       if (options.auditor && !options.publishOnly && !options.dryRun) throw new Error('--auditor is only valid with --publish-only or --dry-run')
-      const { wallet, address } = options.auditor
-        ? { wallet: null, address: getAddress(options.auditor) }
+      const { wallet, address, source } = options.auditor
+        ? { wallet: null, address: getAddress(options.auditor), source: 'flag' as const }
         : options.publishOnly
           ? { wallet: null, ...await resolveAuditorAddress({ config: config.verifier, dataDir: globalOptions.dataDir }) }
           : await resolveAuditorSigner({
             config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore,
           })
+      signsAs({ address, source })
       const publishIpfs = options.publishIpfs !== false
       // A dry run on a local fork publishes on this machine instead (`verifier.testPublication`, refused off a local RPC).
       const testPublication = config.verifier?.testPublication
@@ -236,6 +274,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         verifierClient.creditLimits(),
       ])
       validateRunEpoch(manifest, window)
+      report.epoch = { epoch: window.epoch.toString(), endsAt: window.endsAt }
       const secondsLeftInEpoch = window.endsAt - await chainNow(verifierClient.provider)
       const epochState = await loadEpochState(evidenceDir, manifest.epoch, testTiming)
       // Windows whose sellers are all finished (or that the end of the epoch closes) are submitted now.
@@ -274,16 +313,20 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       // The waiting DIFFs whose confirmer this auditor is right now, by the rotation (as `verifier run` plans
       // them). Only these are answered, whether or not the run flagged the result as a confirmation: an
       // owner whose stand-in reported first answers too, and a flagged result whose 12 hours are over does not.
-      const myPendingConfirmations = async (events: readonly ServiceAuditedEvent[]): Promise<PendingConfirmation[]> => {
+      const myPendingConfirmations = async (
+        events: readonly ServiceAuditedEvent[],
+        nowSec?: number,
+        groupedReports?: ReadonlyMap<string, EpochReport>,
+      ): Promise<PendingConfirmation[]> => {
         const setEvents = await auditorSetEvents()
-        const reports = epochReports(events)
+        const reports = groupedReports ?? epochReports(events)
         const blockTimestamps = await loadBlockTimestamps({ getBlock: (block) => verifierClient.provider.getBlock(block) }, waitingReportBlocks(reports))
         return pendingConfirmations({
           reports,
           epoch: window.epoch,
           blockTimestamps,
           revoked: revokedSinceEpochStart(setEvents, window.startedAt),
-          now: await chainNow(verifierClient.provider),
+          now: nowSec ?? await chainNow(verifierClient.provider),
           auditor: address,
           auditors: approvedAuditorsAt(setEvents, window.startedAt),
           auditedModels: configuredVerifierModels(config.verifier),
@@ -305,13 +348,29 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       } catch (error) {
         console.warn(chalk.yellow(`Could not work out this auditor's confirmations: ${asError(error).message}; no confirmation is sent this time, the next submit tries again`))
       }
+      const refreshConfirmationDeadline = async (
+        events: readonly ServiceAuditedEvent[],
+        groupedReports?: ReadonlyMap<string, EpochReport>,
+      ): Promise<PendingConfirmation[]> => {
+        const scannedAt = Date.now()
+        const nowSec = await chainNow(verifierClient.provider)
+        const live = await dropSettledConfirmations(
+          await myPendingConfirmations(events, nowSec, groupedReports), verifierClient, BigInt(window.epoch),
+        )
+        report.confirmation = {
+          endsAt: firstConfirmationEnd(live, (model) => verifierModelServices(config.verifier, model), window.endsAt),
+          checkedAt: scannedAt,
+          chainNow: nowSec,
+        }
+        return live
+      }
       // A model whose started confirmations wait to be audited again is held for them (`confirmationsHoldingSubmit`):
-      // only for reports whose confirmer this auditor still is and that are not settled, as \`verifier run\` keeps them,
+      // only for reports whose confirmer this auditor still is and that are not settled, as `verifier run` keeps them,
       // and never past the end-of-epoch cut-off. Unreadable, every waiting confirmation holds, so no question set it may
       // still need is published.
       let liveTurns: Set<string> | null = null
       try {
-        const live = await dropSettledConfirmations(await myPendingConfirmations(epochEvents), verifierClient, BigInt(window.epoch))
+        const live = await refreshConfirmationDeadline(epochEvents)
         liveTurns = new Set(live.map((entry) => opinionKey(entry.agentId, entry.serviceHash, entry.modelHash)))
       } catch (error) {
         console.warn(chalk.yellow(`Could not read which confirmations are still this auditor's: ${asError(error).message}; every confirmation waiting to be audited again holds its model this time`))
@@ -409,6 +468,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const modelAuditsLeft = new Map<string, bigint>()
       const creditsPerAudit = new Map<string, bigint>()
       const pending: PendingModelAudit[] = []
+      let minedNow = false
       for (const audit of audits) {
         const previous = ledger.models[audit.key] ?? null
         const onChain = submittedEvidence.get(normalized(audit.evidenceHash))
@@ -420,6 +480,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
             transactionHash: onChain.transactionHash, blockNumber: onChain.blockNumber,
           }
           await writeModelAuditLedger(ledgerPath, ledger)
+          minedNow = true
           console.log(chalk.dim(`${audit.key}: mined after an earlier submit gave up waiting; ledger updated`))
         }
         let expectsCredit = false
@@ -463,6 +524,9 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         + 'Credits also require at least one audited seller with staked pool power.',
       ))
       const toSubmit = pending.filter((entry) => !entry.alreadySubmitted)
+      const outstanding = [...heldBack, ...heldInEpoch]
+      const heldModels = modelsHeldBack(decisions, outstanding)
+      report.unsubmittedModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
       if (options.dryRun) {
         // What the preparation decided, row by row, for a dry-run report. Best effort: a failed write warns and the dry
         // run is otherwise unchanged.
@@ -475,7 +539,9 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         return
       }
       if (toSubmit.length === 0) {
-        await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...heldBack, ...heldInEpoch])
+        await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, outstanding, { runs: sourceRuns })
+        applyNothingToSend(report, { minedNow, onChain: everythingOnChain(heldModels, pending.length, alreadyOnChain.length) })
+        await recheckStuckSubmit()
         console.log(chalk.dim('Nothing to submit.'))
         return
       }
@@ -535,6 +601,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
             + 'Nothing is sent until they are mined or dropped, so no audit goes out twice; the next `antseed verifier submit` or watch tick checks again. '
             + 'If one stays stuck, replace it: send 0 ETH to your own address on the same nonce (`cast nonce --block latest <address>`) with a higher fee, '
             + 'or wait until the RPC drops it. Results not sent by the end of the epoch are lost.'))
+        if (stillPending === null) report.errors.push({ stage: 'other', error: new ChainUnreadableError('could not read whether the auditor wallet has a pending transaction') })
+        else report.pendingTxCount = stillPending
         process.exitCode = 1
         return
       }
@@ -548,14 +616,22 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         writeLedger: (value) => writeModelAuditLedger(ledgerPath, value),
         recheckBeforeSend,
         submit: async (audit, evidenceUri) => {
+          // No balance is read between a send and its receipt: it could still hold the gas and end a gas alert.
+          const { readBalance } = context
+          context.readBalance = undefined
           const transactionHash = await verifierClient.submitModelAudit(wallet, {
             expectedEpoch: audit.expectedEpoch,
             modelHash: audit.modelHash,
             evidenceHash: audit.evidenceHash,
             evidenceUri,
             results: audit.results,
+          }).catch((error: unknown) => {
+            if (isOutOfGas(error)) context.readBalance = readBalance
+            throw error
           })
           const receipt = await verifierClient.provider.getTransactionReceipt(transactionHash)
+          // At its block: an RPC node that is behind fails instead of answering with the balance from before the send.
+          if (receipt) context.readBalance = () => verifierClient.provider.getBalance(address, receipt.blockNumber)
           return { transactionHash, blockNumber: receipt?.blockNumber ?? null }
         },
         warn: (line) => console.warn(chalk.yellow(line)),
@@ -564,12 +640,28 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       })
       const { submitted, recovered, rerun, failed, deferred, held, unsent } = tally
       heldForRun += tally.heldForRun
+      applySendTallyToReport(report, tally, toSubmit, ledger, heldModels)
+      if (report.idle) await recheckStuckSubmit()
       if (deferred > 0) {
         console.warn(chalk.yellow(`${deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
       }
-      await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...unsent, ...heldBack, ...heldInEpoch])
+      await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...unsent, ...outstanding], { runs: sourceRuns })
 
-      await printConfirmations(verifierClient, window.startedAt, address, pending.map((entry) => entry.audit))
+      const postEvents = await readEpochEvents().catch((error) => {
+        console.warn(chalk.yellow(`Could not read confirmations: ${asError(error).message}`))
+        return null
+      })
+      if (postEvents) {
+        const postReports = epochReports(postEvents)
+        printConfirmations(postReports, address, pending.map((entry) => entry.audit))
+        if (submitted + recovered > 0) {
+          try {
+            await refreshConfirmationDeadline(postEvents, postReports)
+          } catch {
+            // Keep the last known confirmation deadline when the post-submit refresh cannot read the chain.
+          }
+        }
+      }
       const after = await verifierClient.auditCredits(address, window.epoch)
       console.log(chalk.bold('Model audit submission summary'))
       console.log(`  Auditor: ${address}`)
@@ -581,7 +673,166 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       console.log(chalk.dim(`Ledger: ${ledgerPath}`))
       if (rerun > 0) console.warn(chalk.yellow(`${rerun} model(s) have results left to send: run \`${submitAgain}\` again.`))
       if (failed > 0 || rerun > 0) process.exitCode = 1
-    })
+    }))
+}
+
+/**
+ * Models with a result this submit holds back: every held row, and every item the submission record keeps as outstanding,
+ * which also has the audits that need a newer one (`superseded`).
+ */
+export function modelsHeldBack(
+  decisions: ReadonlyArray<Pick<PreparedRowDecisionV1, 'model' | 'decision'>>, outstanding: ReadonlyArray<Pick<UnsentItem, 'model'>>,
+): string[] {
+  return [...new Set([...decisions.filter((row) => row.decision === 'held'), ...outstanding].map(({ model }) => model))]
+}
+
+/** Whether a submit with nothing to send has none because this epoch's results are on-chain already, not held or missing. */
+export function everythingOnChain(heldModels: readonly string[], submittedAudits: number, modelsOnChain: number): boolean {
+  return heldModels.length === 0 && submittedAudits + modelsOnChain > 0
+}
+
+/**
+ * Models still waiting to be submitted in this epoch: prepared audits whose current evidence hash is not
+ * confirmed submitted in the ledger (so recovering an older tx keeps newer evidence pending), plus held models.
+ */
+export function unsubmittedModelsFor(
+  toSubmit: ReadonlyArray<{ audit: Pick<PreparedModelAudit, 'key' | 'model' | 'evidenceHash'> }>,
+  ledger: Pick<ModelAuditLedgerV1, 'models'>,
+  heldModels: readonly string[],
+): string[] {
+  return [...new Set([
+    ...toSubmit
+      .filter(({ audit }) => {
+        const entry = ledger.models[audit.key]
+        return !(entry?.status === 'submitted' && normalized(entry.evidenceHash) === normalized(audit.evidenceHash))
+      })
+      .map(({ audit }) => audit.model),
+    ...heldModels,
+  ])]
+}
+
+export { warnUnsentPreviousEpoch }
+
+function warnRollover(text: string): void {
+  console.warn(chalk.yellow(text))
+}
+
+/** A submit with nothing to send: only a transaction found mined now says that sending works again. */
+export function applyNothingToSend(report: SubmitReport, { minedNow, onChain }: { minedNow: boolean; onChain: boolean }): void {
+  report.sent = minedNow
+  report.idle = !minedNow
+  report.epochOnChain = onChain
+}
+
+/** Copies a send loop's outcome into the health report. */
+export function applySendTallyToReport(
+  report: SubmitReport,
+  tally: Pick<SendLoopTally, 'submitted' | 'recovered' | 'rerun' | 'failures'>,
+  toSubmit: ReadonlyArray<{ audit: Pick<PreparedModelAudit, 'key' | 'model' | 'evidenceHash'> }>,
+  ledger: Pick<ModelAuditLedgerV1, 'models'>,
+  heldModels: readonly string[],
+): void {
+  report.errors.push(...tally.failures)
+  report.sent = tally.submitted + Math.max(0, tally.recovered - tally.rerun) > 0
+  // Every audit was held, so nothing was tried.
+  report.idle = !report.sent && report.errors.length === 0
+  report.unsubmittedModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
+}
+
+interface SubmitHealthContext {
+  globalOptions: ReturnType<typeof getGlobalOptions>
+  config: Awaited<ReturnType<typeof loadConfig>>
+  evidenceDir: string
+  report: SubmitReport
+  /** Set once the signer is known; unset or null while one of its transactions may not be mined yet. */
+  readBalance?: () => Promise<bigint | null>
+}
+
+/** How long a balance reading that only feeds alerts may hold up a submit. */
+const BALANCE_READ_TIMEOUT_MS = 5_000
+
+/** Declining the interactive submission prompt is an operator choice, not a verifier failure. */
+export class SubmissionCancelledError extends Error {
+  constructor() {
+    super('submission cancelled')
+    this.name = 'SubmissionCancelledError'
+  }
+}
+
+/** Records a thrown command error into `report`; user cancellations preserve the prior submit state. */
+export function recordSubmitCatch(report: SubmitReport, error: unknown): void {
+  if (error instanceof SubmissionCancelledError) report.skipped = true
+  else report.errors.push({ stage: 'other', error })
+}
+
+/**
+ * Only standard unscoped submits (or child submits spawned by `verifier watch`) update `health.json`,
+ * so `--dry-run`, `--publish-only`, `--run-id`, `--auditor`, or manual `--keystore` runs never
+ * overwrite watch's shared status or confirmation countdown.
+ */
+export function shouldRecordSubmitHealth(input: {
+  dryRun?: boolean
+  publishOnly?: boolean
+  runId?: string
+  auditor?: string
+  keystore?: string
+  fromWatch?: boolean
+}): boolean {
+  if (input.dryRun || input.publishOnly || input.runId || input.auditor?.trim()) return false
+  if (input.keystore?.trim() && !input.fromWatch) return false
+  return true
+}
+
+/**
+ * When a previous submit left a transaction stuck (also with an RPC error since) and this one has nothing to send (no completed run yet, or only held
+ * results), recheck the sender's pending nonce read-only so the incident clears once the transaction mines or drops. A
+ * snapshot that does not name the sender leaves the incident to the next real submit.
+ */
+export async function recheckStuckSubmitOnIdle(input: {
+  health: VerifierHealthV1 | null
+  report: SubmitReport
+  checkPending: (auditor: string) => Promise<number | null>
+}): Promise<void> {
+  const previous = input.health?.submit
+  if (!previous?.pendingTxCount || (previous.kind !== 'stuck_tx' && previous.kind !== 'rpc_error')) return
+  input.report.idle = true
+  if (!previous.pendingTxFrom) return
+  const stillPending = await input.checkPending(previous.pendingTxFrom)
+  if (stillPending === 0) {
+    input.report.pendingTxCount = 0
+    input.report.stuckCleared = true
+  } else if (stillPending !== null && stillPending > 0) {
+    input.report.pendingTxCount = stillPending
+  }
+}
+
+/** Runs a submit and records how it went in the health snapshot when eligible (`shouldRecordSubmitHealth`). */
+function withSubmitHealth(
+  submit: (options: SubmitOptions, context: SubmitHealthContext) => Promise<void>,
+): (options: SubmitOptions, command: Command) => Promise<void> {
+  return async (options, command) => {
+    const recordsHealth = shouldRecordSubmitHealth({ ...options, fromWatch: isVerifierWatchChild() })
+    const report: SubmitReport = { errors: [], skipped: !recordsHealth }
+    const globalOptions = getGlobalOptions(command)
+    let evidenceDir = verifierEvidenceDir(undefined, globalOptions.dataDir)
+    let context: SubmitHealthContext | undefined
+    try {
+      const config = await loadConfig(globalOptions.config)
+      evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
+      context = { globalOptions, config, evidenceDir, report }
+      await submit(options, context)
+    } catch (error) {
+      recordSubmitCatch(report, error)
+      throw error
+    } finally {
+      // A manual submit that did nothing leaves `submit.at` alone: a newer one would hide a crash of the watch's submit.
+      if (recordsHealth && (!report.skipped || isVerifierWatchChild())) {
+        const readBalance = context?.readBalance
+        if (readBalance && !report.pendingTxCount) report.ethBalanceWei = await withDeadlineFallback(() => readBalance().catch(() => null), BALANCE_READ_TIMEOUT_MS, null)
+        await recordSubmitHealth(evidenceDir, report)
+      }
+    }
+  }
 }
 
 /**
@@ -590,7 +841,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
  */
 async function epochSubmissionManifest(
   evidenceDir: string, epoch: bigint, testTiming: TestTimingConfig | null,
-): Promise<{ manifest: VerifierRunManifestV1; runIds: string[]; held: string[] } | null> {
+): Promise<{ manifest: VerifierRunManifestV1; runs: CoveredRun[]; held: UnsentItem[] } | null> {
   const state = await loadEpochState(evidenceDir, epoch.toString(), testTiming)
   if (state.manifests.length === 0) return null
   const manifest = await writeEpochSubmissionManifest(evidenceDir, state)
@@ -598,19 +849,22 @@ async function epochSubmissionManifest(
     `Epoch ${epoch}: merging ${state.manifests.length} run(s) (${state.manifests.map((run) => run.runId.slice(0, 10)).join(', ')}); `
     + 'the latest result per model and seller is submitted.',
   ))
-  // A DIFF confirmation that ended UNDETERMINED is held for its re-check (`heldForConfirmationRecheck`), not submitted yet.
-  const held = [...state.cells.values()]
-    .filter((cell) => heldForConfirmationRecheck(cell))
-    .map((cell) => `${cell.model} ${cell.peerId.slice(0, 12)}: confirmation held for its re-check`)
-  return { manifest, runIds: state.manifests.map((run) => run.runId), held }
+  return { manifest, runs: state.manifests, held: confirmationsHeldForRecheck(state.cells.values()) }
+}
+
+/** The DIFF confirmations that ended UNDETERMINED and wait for their re-check (`heldForConfirmationRecheck`), so are not submitted yet. */
+export function confirmationsHeldForRecheck(cells: Iterable<Pick<EpochCell, 'model' | 'peerId' | 'state' | 'action' | 'result' | 'attempts'>>): UnsentItem[] {
+  return [...cells].filter(heldForConfirmationRecheck).map(({ model, peerId }) => ({
+    model, detail: `${model} ${peerId.slice(0, 12)}: confirmation held for its re-check`,
+  }))
 }
 
 /**
  * Why `audit` must not be sent now, or null: the third-opinion check of `prepareModelAudits` again, on
  * this epoch's reports read right before the send. Between the first read and the send come the
  * evidence, IPFS and the duplicate checks, minutes on a slow RPC, and meanwhile another auditor can
- * report on the same seller, or this auditor's confirmation turn can end. A read that fails is a reason
- * too, so the check never fails open.
+ * report on the same seller, or this auditor's confirmation turn can end. A read that fails throws, and
+ * the send loop holds the audit then too, so the check never fails open.
  */
 export async function recheckAuditBeforeSend(input: {
   audit: Pick<PreparedModelAudit, 'modelHash' | 'results'> & Partial<Pick<PreparedModelAudit, 'auditedAt'>> & { evidence: Pick<PreparedModelAudit['evidence'], 'results'> }
@@ -655,7 +909,7 @@ export async function recheckAuditBeforeSend(input: {
     if (blocked.length === 0) return null
     return `${blocked.length} of its ${input.audit.results.length} result(s) changed since it was prepared (${blocked[0]}${blocked.length > 1 ? ', …' : ''})`
   } catch (error) {
-    return `could not re-read this epoch's reports right before sending (${asError(error).message})`
+    throw new Error(`could not re-read this epoch's reports right before sending (${asError(error).message})`, { cause: error })
   }
 }
 
@@ -705,25 +959,6 @@ export async function acquireSubmitLock(evidenceDir: string): Promise<FileLock |
 }
 
 /**
- * Says once, in the first submit of an epoch, when the previous epoch ended with runs no submit
- * covered: their results can no longer be sent (`epoch-submission-record.ts`). Never fails a submit.
- */
-export async function warnUnsentPreviousEpoch(
-  evidenceDir: string, currentEpoch: bigint, warn: (text: string) => void = (text) => console.warn(chalk.yellow(text)),
-): Promise<void> {
-  if (currentEpoch === 0n) return
-  const previous = (currentEpoch - 1n).toString()
-  try {
-    const unsent = await unsentEpochRuns(evidenceDir, previous)
-    if (!unsent) return
-    warn(unsentEpochRunsMessage(unsent))
-    await markUnsentReported(evidenceDir, previous)
-  } catch {
-    // Only a warning: an unreadable record must not stop this epoch's submit.
-  }
-}
-
-/**
  * Transactions from `address` that the RPC knows of but that are not mined yet: the pending nonce
  * ahead of the latest one. Read twice a few seconds apart, so a load-balanced RPC whose nodes lag a
  * block behind each other does not report a just-mined transaction as pending. Null when unreadable:
@@ -752,23 +987,18 @@ export async function pendingTransactionCount(
  * Which of this auditor's results this epoch reached the reports their verdict needs (one SAME, two
  * DIFFs by default), and which still wait for another auditor's confirmation.
  */
-async function printConfirmations(
-  client: VerifierClient, epochStartedAt: number, auditor: string, audits: readonly PreparedModelAudit[],
-): Promise<void> {
+function printConfirmations(
+  reports: ReadonlyMap<string, EpochReport>, auditor: string, audits: readonly PreparedModelAudit[],
+): void {
   if (audits.length === 0) return
-  try {
-    const reports = await loadEpochReports({ reader: client, epochStartedAt, deploymentBlock: client.deploymentBlock })
-    console.log(chalk.bold('Confirmations (distinct auditors reporting each result this epoch)'))
-    for (const audit of audits) {
-      const results = ownResultTallies({ reports, auditor, modelHash: audit.modelHash })
-      const waiting = results.filter((result) => result.tally.reports < result.tally.required)
-      console.log(`  ${audit.key}: ${results.length - waiting.length} recorded, ${waiting.length} waiting for another auditor`)
-      for (const result of waiting) {
-        console.log(chalk.dim(`    agent ${result.agentId}: ${result.tally.verdict} ${result.tally.reports}/${result.tally.required}`))
-      }
+  console.log(chalk.bold('Confirmations (distinct auditors reporting each result this epoch)'))
+  for (const audit of audits) {
+    const results = ownResultTallies({ reports, auditor, modelHash: audit.modelHash })
+    const waiting = results.filter((result) => result.tally.reports < result.tally.required)
+    console.log(`  ${audit.key}: ${results.length - waiting.length} recorded, ${waiting.length} waiting for another auditor`)
+    for (const result of waiting) {
+      console.log(chalk.dim(`    agent ${result.agentId}: ${result.tally.verdict} ${result.tally.reports}/${result.tally.required}`))
     }
-  } catch (error) {
-    console.warn(chalk.yellow(`Could not read confirmations: ${asError(error).message}`))
   }
 }
 
@@ -973,7 +1203,7 @@ async function findSubmission(
   try {
     events = await ownEpochSubmissions({ reader: client, auditor, model: audit.modelHash, epochFirstBlock, auditorSetEvents })
   } catch (error) {
-    throw new Error(`could not check whether this audit is already on-chain, so it is not sent (${asError(error).message})`)
+    throw new Error(`could not check whether this audit is already on-chain, so it is not sent (${asError(error).message})`, { cause: error })
   }
   return events.find((event) => normalized(event.evidenceHash) === normalized(audit.evidenceHash)) ?? null
 }
@@ -992,7 +1222,7 @@ async function publish(
   // upload has returned, so no run starts in between either.
   let runLock: FileLock
   try {
-    runLock = await acquirePidFileLock(join(evidenceDir, '.run.lock'), {
+    runLock = await acquirePidFileLock(verifierRunLockPath(evidenceDir), {
       heldMessage: 'a `verifier submit` is publishing audit evidence; run again when it has finished',
     })
   } catch (error) {
@@ -1006,7 +1236,7 @@ async function publish(
     try {
       chainEpoch = await readEpoch()
     } catch (error) {
-      throw new Error(`could not read the chain's epoch right before the upload (${asError(error).message}), so nothing of ${audit.model} is published`)
+      throw new Error(`could not read the chain's epoch right before the upload (${asError(error).message}), so nothing of ${audit.model} is published`, { cause: error })
     }
     if (chainEpoch !== BigInt(manifest.epoch)) {
       throw new Error(`the chain is in epoch ${chainEpoch} now, so nothing of ${audit.model} from epoch ${manifest.epoch} is published: its audit could no longer be recorded`)
@@ -1055,7 +1285,7 @@ async function publish(
 }
 
 /** Why `publish` sent nothing: a `verifier run` holds the data dir's run lock. */
-class RunInProgressError extends Error {
+export class RunInProgressError extends Error {
   constructor(model: string) {
     super(`a \`verifier run\` is in progress, so nothing of ${model} is published now; submit again when it has finished`)
     this.name = 'RunInProgressError'
@@ -1097,7 +1327,7 @@ async function confirmSubmission(count: number): Promise<void> {
   const prompt = createInterface({ input: process.stdin, output: process.stdout })
   try {
     const answer = await prompt.question(`Submit ${count} model audit transaction(s)? [y/N] `)
-    if (!['y', 'yes'].includes(answer.trim().toLowerCase())) throw new Error('submission cancelled')
+    if (!['y', 'yes'].includes(answer.trim().toLowerCase())) throw new SubmissionCancelledError()
   } finally {
     prompt.close()
   }
@@ -1111,7 +1341,7 @@ export interface SendLoopDeps {
   /** Publishes the evidence (IPFS); null when publication is off. */
   publish: ((audit: PreparedModelAudit) => Promise<AuditPublicationV1>) | null
   writeLedger: (ledger: ModelAuditLedgerV1) => Promise<void>
-  /** The last read before a send (`recheckAuditBeforeSend`): a reason not to send now, or null. */
+  /** The last read before a send (`recheckAuditBeforeSend`): a reason not to send now, or null. Throws when it cannot read. */
   recheckBeforeSend: (audit: PreparedModelAudit) => Promise<string | null>
   /** Sends the audit and reads its receipt. */
   submit: (audit: PreparedModelAudit, evidenceUri: string) => Promise<{ transactionHash: string; blockNumber: number | null }>
@@ -1134,7 +1364,9 @@ export interface SendLoopTally {
   held: number
   heldForRun: number
   /** What this submit did not send (`recordSubmitOutcome`). */
-  unsent: string[]
+  unsent: UnsentItem[]
+  /** Why each model that failed or needs another submit did, tagged with the stage. */
+  failures: SubmitStageError[]
 }
 
 /**
@@ -1147,16 +1379,20 @@ export async function sendModelAudits(
   ledger: ModelAuditLedgerV1,
   deps: SendLoopDeps,
 ): Promise<SendLoopTally> {
-  const tally: SendLoopTally = { submitted: 0, recovered: 0, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [] }
+  const tally: SendLoopTally = {
+    submitted: 0, recovered: 0, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [], failures: [],
+  }
   for (const { audit, previous } of items) {
+    const unsent = (text: string) => tally.unsent.push({ model: audit.model, detail: `${audit.key}: ${text}` })
     if (tally.notMined > 0) {
       // The nonce after an unmined transaction would not mine before it either.
       tally.deferred += 1
       tally.failed += 1
-      tally.unsent.push(`${audit.key}: not sent after an unmined transaction`)
+      unsent('not sent after an unmined transaction')
       continue
     }
     let publication = reusablePublication(previous, audit.evidenceHash)
+    let stage: SubmitErrorStage = 'other'
     try {
       const earlier = earlierAttemptToCheck(previous, audit)
       if (earlier) {
@@ -1172,7 +1408,8 @@ export async function sendModelAudits(
           await deps.writeLedger(ledger)
           tally.recovered += 1
           tally.rerun += 1
-          tally.unsent.push(`${audit.key}: not sent: an earlier attempt's evidence is on-chain; the next submit prepares it again`)
+          unsent('not sent: an earlier attempt\'s evidence is on-chain; the next submit prepares it again')
+          tally.failures.push({ stage: 'held', model: audit.model, error: new Error('an earlier attempt is on-chain') })
           // Its other results are not lost, but they go out only with the next submit: say so, and exit 1, so a
           // submit run by hand is run again (on the last submit of an epoch they are otherwise lost).
           deps.warn((`${audit.key}: an earlier attempt's evidence is on-chain and the ledger is updated; `
@@ -1181,7 +1418,11 @@ export async function sendModelAudits(
         }
       }
       await deps.writeEvidence(audit)
-      if (deps.publish && !publication) publication = await deps.publish(audit)
+      if (deps.publish && !publication) {
+        stage = 'publish'
+        publication = await deps.publish(audit)
+        stage = 'other'
+      }
       // Only a URI of exactly this evidence: an earlier attempt's names other evidence when its hash differs.
       const evidenceUri = publication?.uri
         ?? (previous && normalized(previous.evidenceHash) === normalized(audit.evidenceHash) ? previous.evidenceUri : '')
@@ -1192,7 +1433,7 @@ export async function sendModelAudits(
         delete ledger.models[audit.key]
         await deps.writeLedger(ledger)
         tally.held += 1
-        tally.unsent.push(`${audit.key}: not sent: its DIFF has no publication of this evidence`)
+        unsent('not sent: its DIFF has no publication of this evidence')
         deps.warn((`${audit.key}: not sent: a DIFF goes out only with its evidence published to IPFS, and this evidence is not. `
           + 'Submit again with publication on; the DIFF is otherwise lost this epoch.'))
         continue
@@ -1216,7 +1457,11 @@ export async function sendModelAudits(
         continue
       }
 
-      const changed = await deps.recheckBeforeSend(audit)
+      let unread: unknown
+      const changed = await deps.recheckBeforeSend(audit).catch((error: unknown) => {
+        unread = error
+        return asError(error).message
+      })
       if (changed) {
         // Its ledger entry goes, so the next submit builds the audit again from the results that may
         // still be sent.
@@ -1225,13 +1470,17 @@ export async function sendModelAudits(
         tally.held += 1
         // Its other rows are still unsent: say what to run, and exit non-zero so a submit run by hand is run again.
         tally.rerun += 1
-        tally.unsent.push(`${audit.key}: held for a new check (${changed})`)
+        unsent(`held for a new check (${changed})`)
+        // The read's own error, so an RPC error is alerted as one.
+        tally.failures.push({ stage: 'held', model: audit.model, error: unread ?? new Error(changed) })
         deps.warn((`${audit.key}: not sent: ${changed}. Its other results are prepared again by \`${deps.submitAgain}\` `
           + '(or the next watch tick).'))
         continue
       }
 
+      stage = 'transaction'
       const { transactionHash, blockNumber } = await deps.submit(audit, evidenceUri)
+      stage = 'other'
       ledger.models[audit.key] = {
         ...entry,
         status: 'submitted',
@@ -1246,7 +1495,7 @@ export async function sendModelAudits(
       if (error instanceof RunInProgressError) {
         // Held, not failed: nothing was published or sent, and the ledger is as it was.
         tally.heldForRun += 1
-        tally.unsent.push(`${audit.key}: held while a verifier run is in progress`)
+        unsent('held while a verifier run is in progress')
         deps.warn((`${audit.key}: ${error.message}`))
         continue
       }
@@ -1261,8 +1510,10 @@ export async function sendModelAudits(
       }
       await deps.writeLedger(ledger)
       tally.failed += 1
+      tally.failures.push({ stage, model: audit.model, error })
       if (unmined) tally.notMined += 1
-      tally.unsent.push(`${audit.key}: ${unmined ? 'sent but not mined' : `failed (${message.slice(0, 160)})`}`)
+      if (unmined) unsent('sent but not mined')
+      else unsent(`failed (${message.slice(0, 160)})`)
       deps.warn((`${audit.key}: ${describeSubmissionFailure(error)}`))
     }
   }
