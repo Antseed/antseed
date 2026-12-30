@@ -49,7 +49,8 @@ async function auditor(t: TestContext, dht: DHTNode, listens = true, overrides?:
   const network = await open(dht, listens, overrides)
   t.after(async () => {
     await network.close()
-    await rm(dataDir, { recursive: true, force: true })
+    // A swap that is still ending can write its store while the folder is removed.
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   return { address: wallet.address, key: wallet.signingKey, dataDir, network }
 }
