@@ -333,9 +333,9 @@ export class GatewayAlerts {
     // The console opens the workspace the member used last, which may not show the verifier.
     const consoleUrl = this._link(`/alerts?workspace=${encodeURIComponent(workspace.id)}`)
     for (const issue of issues) {
-      // Lost results cannot be recovered, so they are never repeated.
       await this._raise(workspace, issue.incidents, verifierIssueEvent(workspace, issue, consoleUrl, this._now()), {
-        repeat: !issue.incidents.some((incident) => incident.startsWith(VERIFIER_EPOCH_UNSENT)),
+        // Lost results cannot be recovered, so they are never repeated.
+        notice: issue.incidents.find((incident) => incident.startsWith(VERIFIER_EPOCH_UNSENT)),
         refresh: true,
       })
     }
@@ -378,26 +378,24 @@ export class GatewayAlerts {
   }
 
   /**
-   * Opens `incidents` and alerts them together when any was not open, or, while they stay open and `repeat` is true,
-   * alerts them again once a reminder is due. Nothing opens without a destination for it, so one added
-   * later still hears of a condition that is still there. With `refresh`, a resend still waiting says what `event` does
-   * now: one about several confirmations leaves out those settled since.
+   * Opens `incidents` and alerts them together when any was not open, or, while they stay open, alerts them again once a
+   * reminder is due. `notice` is the incident of a one-time notice, which gets no reminder. Nothing opens without a
+   * destination for it, so one added later still hears of a condition that is still there. With `refresh`, a resend still
+   * waiting says what `event` does now: one about several confirmations leaves out those settled since.
    */
   private async _raise(
     workspace: WorkspaceRecord,
     incidents: string[],
     event: AlertEvent,
-    options: { repeat?: boolean; refresh?: boolean } = {},
+    { notice, refresh = false }: { notice?: string; refresh?: boolean } = {},
   ): Promise<void> {
     const destinations = this._destinations(workspace.id, event.group ?? undefined)
     if (destinations.length === 0) return
-    // A one-time notice has one incident.
-    const notice = options.repeat === false ? incidents[0]! : null
-    const handled = notice !== null && this._noticesHandled.has(incidentKey(workspace.id, notice))
-    if (notice !== null) this._noticesHandled.add(incidentKey(workspace.id, notice))
+    const handled = notice !== undefined && this._noticesHandled.has(incidentKey(workspace.id, notice))
+    if (notice !== undefined) this._noticesHandled.add(incidentKey(workspace.id, notice))
     const opened = incidents.filter((incident) => this._store.openAlertIncident(workspace.id, incident))
     if (opened.length === 0) {
-      if (notice !== null) {
+      if (notice !== undefined) {
         if (!handled) this._resumeNotice(destinations, event, notice)
         return
       }
@@ -406,13 +404,14 @@ export class GatewayAlerts {
         return open !== null && this._reminderDue(workspace.id, open)
       })
       if (!due) {
-        const waiting = options.refresh ? this._dispatches.get(incidentKey(workspace.id, incidents[0]!)) : undefined
+        const [first] = incidents
+        const waiting = refresh && first !== undefined ? this._dispatches.get(incidentKey(workspace.id, first)) : undefined
         // The same event for the receiver, with the attempts it has left.
         if (waiting) waiting.event = { ...event, id: waiting.event.id }
         return
       }
     }
-    for (const incident of incidents) this._store.touchAlertIncident(workspace.id, incident)
+    for (const incident of incidents) this._store.touchAlertIncident(workspace.id, incident, event.id)
     this._dispatch(destinations, event, incidents)
   }
 
@@ -423,9 +422,10 @@ export class GatewayAlerts {
   private _resumeNotice(destinations: AlertDestinationRecord[], event: AlertEvent, incident: string): void {
     const open = this._store.getAlertIncident(event.workspace.id, incident)
     if (!open) return
-    const logged = this._store.alertDeliveriesSince(event.workspace.id, { type: event.type, summary: event.title }, open.openedAt)
+    // Never by its text, which a renamed workspace changes. Null when that process ended before it sent anything.
+    const id = open.lastEventId ?? event.id
     const tried = new Map<string, { attempts: number; delivered: boolean }>()
-    for (const { destinationId, ok } of logged) {
+    for (const { destinationId, ok } of this._store.alertDeliveriesOf(event.workspace.id, id)) {
       const before = tried.get(destinationId)
       tried.set(destinationId, { attempts: (before?.attempts ?? 0) + 1, delivered: ok || before?.delivered === true })
     }
@@ -433,7 +433,8 @@ export class GatewayAlerts {
     // A destination added since then was never due this notice.
     const left = destinations.filter(({ id, createdAt }) => createdAt <= open.openedAt
       && !tried.get(id)?.delivered && attempts(id) <= this._retryDelays.length)
-    this._dispatch(left, { ...event, id: logged[0]?.eventId ?? event.id }, [incident], attempts)
+    if (open.lastEventId === null) this._store.touchAlertIncident(event.workspace.id, incident, id)
+    this._dispatch(left, { ...event, id }, [incident], attempts)
   }
 
   /** Whether an open incident is due its reminder. The verifier's have their own setting, which workspace admins cannot change. */

@@ -8,11 +8,11 @@ import {
   openDestination, permittedDraft,
   verifierAttention, verifierStatusText,
 } from './alerts'
+import { isTerminalAlertsError } from './api-errors'
 import { canManageVerifierAlerts } from './nav'
 import { parseLocation, pathWithoutParam } from './router'
 import {
   ALERTS_VERIFIER_POLL_MS, ALERTS_VERIFIER_REDISCOVER_MS, alertDeliveriesQueryOptions, alertsConfigQueryOptions, alertsRefetchInterval,
-  isTerminalAlertsError,
 } from './queries'
 
 describe('alert settings form', () => {

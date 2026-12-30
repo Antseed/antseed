@@ -3,9 +3,11 @@ import test from 'node:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Wallet } from 'ethers'
 import { modelHash, serviceHash, verifierVerdict } from '@antseed/node/payments'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
-import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
+import { modelAuditEvidencePath, prepareModelAudits } from '../../../verifier/model-audit.js'
+import { FIXTURE_CONFIG, writeSignedAuditRun } from '../../../verifier/model-audit-fixtures.test-support.js'
 import { VerifierEventCache, type RawEventSource } from '../../../verifier/event-cache.js'
 import type { ModelAuditedEvent } from '@antseed/node/payments'
 import { ChainUnreadableError } from '../../../verifier/errors.js'
@@ -16,7 +18,7 @@ import { webhookBody } from '../../../gateway/alerts/channels.js'
 import { verifierIssueEvent } from '../../../gateway/alerts/events.js'
 import { checkVerifier, verifierSummary } from '../../../gateway/alerts/verifier.js'
 import {
-  applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
+  applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, modelsHeldBack, ownEpochSubmissions,
   readIdleGasTelemetry, readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckAuditBeforeSend, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch, rereadBalanceAfterSend,
   sameSellerResults, sendModelAudits, shouldRecordSubmitHealth, standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor, withLedgerKey,
   type SendLoopDeps,
@@ -77,6 +79,45 @@ test('a submit with nothing to send counts this epoch as sent only when its resu
   assert.equal(everythingOnChain([], 0, 1), true, 'nothing new to report')
   assert.equal(everythingOnChain(['model-a'], 2, 0), false, 'a held model is still to be sent')
   assert.equal(everythingOnChain([], 0, 0), false, 'nothing of this epoch was ever sent')
+})
+
+test('a result that needs a newer audit keeps its model pending when another model is on-chain already', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-superseded-'))
+  try {
+    const now = 1_800_000_000_000
+    const evidenceDir = join(dir, 'evidence')
+    const banksDir = join(dir, 'banks')
+    const wallet = (): Wallet => new Wallet(Wallet.createRandom().privateKey)
+    const [auditor, seller] = [wallet(), wallet()]
+    const manifest = await writeSignedAuditRun({ evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, audits: [
+      { agentId: '1', seller, model: 'model-a', service: 'model-a', verdict: 'DIFF' },
+      { agentId: '1', seller, model: 'model-b', service: 'model-b', verdict: 'SAME' },
+    ] })
+    const { audits, decisions, alreadyOnChain, heldBack } = await prepareModelAudits({
+      evidenceDir, banksDir, manifest, auditor: auditor.address, config: FIXTURE_CONFIG,
+      resolveAgentOwner: async () => seller.address,
+      // This auditor's own newer report on model-a has another verdict; model-b is reported as it is.
+      alreadyOnChain: async (model, candidates) => candidates.map(() => (model === modelHash('model-a') ? 'superseded' as const : true)),
+    })
+    assert.deepEqual([audits, decisions.map((row) => [row.model, row.decision])], [[], [['model-a', 'superseded'], ['model-b', 'already-on-chain']]])
+
+    const epoch = { epoch: '7', endsAt: now / 1_000 + 3_600 }
+    await updateVerifierHealth(evidenceDir, () => ({ epoch: epochHealth(undefined, { ...epoch, unsubmittedModels: ['model-a', 'model-b'] }, now) }), now)
+    await recordSubmitHealth(evidenceDir, { errors: [{ stage: 'other', error: new Error('refused') }], epoch }, now)
+    const held = modelsHeldBack(decisions, heldBack)
+    const report: SubmitReport = { errors: [], epoch, unsubmittedModels: unsubmittedModelsFor([], { models: {} }, held) }
+    applyNothingToSend(report, { minedNow: false, onChain: everythingOnChain(held, 0, alreadyOnChain.length) })
+    assert.equal(report.epochOnChain, false)
+    await recordSubmitHealth(evidenceDir, report, now + 60_000)
+
+    const health = (await readVerifierHealth(evidenceDir))!
+    assert.deepEqual(health.epoch!.unsubmittedModels, ['model-a'])
+    const { issues, recovered } = checkVerifier({ health, watchAlive: true }, now + 60_000)
+    assert.deepEqual(issues.map(({ type }) => type).sort(), ['verifier.deadline_risk', 'verifier.submit_failed'])
+    assert.ok(!recovered.some(({ type }) => type === 'verifier.deadline_ok'), 'the deadline still stands')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('a submission made before the latest auditor revocation no longer stands', () => {

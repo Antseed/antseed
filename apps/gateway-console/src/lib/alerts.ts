@@ -1,6 +1,6 @@
 import type { AlertDestination, AlertDestinationInput, AlertDestinationKind, AlertEventGroup, AlertsConfig, AlertSettings, AlertSettingsInput, VerifierAlertSummary } from '../api/types'
+import { isTerminalAlertsError } from './api-errors'
 import { usdcForInput } from './format'
-import { isTerminalAlertsError } from './queries'
 
 export const ALERT_GROUPS: Array<{ id: AlertEventGroup; label: string; description: string }> = [
   { id: 'balance', label: 'Credits', description: 'Credits below the threshold, requests refused for lack of credits, and topped up again.' },

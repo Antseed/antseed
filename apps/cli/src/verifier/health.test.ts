@@ -684,6 +684,19 @@ test('a run and a submit that scan side by side keep the later scan, whichever w
   assert.deepEqual((await scans()).slice(0, 2), [older.confirmations, 100_000])
 })
 
+test('a snapshot whose lock stays taken is left as it is, and the write says so', async () => {
+  await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '7', endsAt: 10_000, unsubmittedModels: ['model-a'] }) }))
+  const before = await readFile(verifierHealthPath(dir), 'utf8')
+  const lock = await acquirePidFileLock(join(dir, '.health.lock'))
+  try {
+    assert.equal(await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '8', endsAt: 20_000 }) })), false)
+    assert.equal(await readFile(verifierHealthPath(dir), 'utf8'), before)
+  } finally {
+    await lock.release()
+  }
+  assert.equal(await updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '8', endsAt: 20_000 }) })), true, 'free again')
+})
+
 test('a newer result listed while a scoped submit clears its models stays listed', async () => {
   const epoch = { epoch: '7', endsAt: 10_000 }
   const list = (current: Parameters<typeof epochHealth>[0], models: string[], at: number) => epochHealth(current, { ...epoch, addUnsubmittedModels: models }, at)

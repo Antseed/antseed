@@ -430,6 +430,9 @@ export async function prepareModelAudits(input: {
   const audits: PreparedModelAudit[] = []
   const allExcluded: Array<ExcludedSellerAuditV1 & { model: string }> = []
   const heldBack: UnsentItem[] = []
+  const holdBack = (model: string, row: { agentId: string | null; peerId: string }, reason: UnsentItem['reason'], why: string): void => {
+    heldBack.push({ model, reason, detail: `${model} ${row.agentId ?? row.peerId}: ${why}` })
+  }
   const decisions: PreparedRowDecisionV1[] = []
   const decide = (
     model: string,
@@ -546,7 +549,7 @@ export async function prepareModelAudits(input: {
         exclude(result.confirmsDiff
           ? 'a confirmation on a model whose audit window is still open: it is submitted when the window closes, so the window\'s questions stay unpublished while its sellers are asked'
           : 'its audit window is still open: the model\'s results are submitted together once every seller of the window is finished', 'window-open')
-        heldBack.push({ model, reason: 'window-open', detail: `${model} ${result.agentId ?? result.peerId}: its audit window is still open` })
+        holdBack(model, result, 'window-open', 'its audit window is still open')
         continue
       }
       // Every row of a held model waits, a first look's open close call too: in a closed window it would be sent as
@@ -554,7 +557,7 @@ export async function prepareModelAudits(input: {
       const waiting = finalAuditVerdict(result) === null && result.confirmsDiff ? null : input.confirmationHold?.(model) ?? null
       if (waiting) {
         exclude(`held: ${waiting}`, 'confirmation-waiting')
-        heldBack.push({ model, reason: 'confirmation-waiting', detail: `${model} ${result.agentId ?? result.peerId}: held for the model's confirmations waiting to be audited again` })
+        holdBack(model, result, 'confirmation-waiting', "held for the model's confirmations waiting to be audited again")
         continue
       }
       if (window && !result.confirmsDiff && !windowIncludesSeller(window, result.peerId)) {
@@ -583,7 +586,7 @@ export async function prepareModelAudits(input: {
         if (result.confirmsDiff && !isExtraQuestionsPublished(result.outcomeReason)) {
           exclude('a confirmation whose extra questions were published before they could be asked: the seller is audited '
             + 'again on new questions, up to its attempt limit, before anything is submitted', 'confirmation-reaudit')
-          heldBack.push({ model, reason: 'confirmation-reaudit', detail: `${model} ${result.agentId ?? result.peerId}: confirmation audited again on new questions` })
+          holdBack(model, result, 'confirmation-reaudit', 'confirmation audited again on new questions')
           continue
         }
         finalVerdict = unfinished()
@@ -591,7 +594,7 @@ export async function prepareModelAudits(input: {
         close('its extra questions were published before they could be asked')
       }
       if (finalVerdict === null) {
-        if (result.extensionPending) heldBack.push({ model, reason: 'close-call-waiting', detail: `${model} ${result.agentId ?? result.peerId}: close call waiting for its extra questions` })
+        if (result.extensionPending) holdBack(model, result, 'close-call-waiting', 'close call waiting for its extra questions')
         exclude(result.extensionPending
           ? `close call waiting for its extra questions (${result.extensionPending.reason}); a later run this epoch asks them, so it is not submitted yet`
           : 'close call without its extra questions, so it is not submitted', result.extensionPending ? 'close-call-waiting' : 'close-call-unfinished')
@@ -726,7 +729,7 @@ export async function prepareModelAudits(input: {
         else if (onChain[index] === 'superseded') {
           // Outstanding too, on every path (nothing else to send included): the seller needs a newer audit.
           const { result } = accepted[index]!
-          heldBack.push({ model, reason: 'superseded', detail: `${model} ${result.agentId ?? result.peerId}: held: older than your own report with another verdict; a newer audit of this seller is needed to change it` })
+          holdBack(model, result, 'superseded', 'held: older than your own report with another verdict; a newer audit of this seller is needed to change it')
           drop(index, 'held: older than your own report with another verdict, which stands; a newer audit of this seller can change it', 'superseded')
         }
       }
@@ -758,7 +761,7 @@ export async function prepareModelAudits(input: {
         entry.confirmation = decision.confirmation
         continue
       }
-      if (decision.kind === 'hold') heldBack.push({ model, reason: 'confirmation-hold', detail: `${model} ${entry.result.agentId ?? entry.result.peerId}: ${decision.reason}` })
+      if (decision.kind === 'hold') holdBack(model, entry.result, 'confirmation-hold', decision.reason)
       drop(index, decision.reason, decision.kind === 'hold' ? 'confirmation-hold' : decision.code)
     }
     for (const entry of accepted) decide(model, entry.result, 'send', null)

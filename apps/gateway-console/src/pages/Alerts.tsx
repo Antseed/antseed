@@ -10,10 +10,11 @@ import {
   ALERT_GROUPS, alertGroupsFor, alertSettingsDraft, alertSettingsErrors, alertSettingsInput, destinationChanges, destinationLocked, destinationReady, EMPTY_DESTINATION, KIND_LABELS,
   newDestinationInput, openDestination, permittedDraft, REPEAT_OPTIONS, TARGET_FIELD, verifierStatusText, WEBHOOK_VERIFY_SNIPPET, type AlertSettingsDraft, type DestinationDraft,
 } from '../lib/alerts'
+import { isTerminalAlertsError } from '../lib/api-errors'
 import { formatDateTime, formatRelative } from '../lib/format'
 import { useConsoleMutation } from '../lib/mutations'
 import { canManageVerifierAlerts } from '../lib/nav'
-import { isTerminalAlertsError, qk, useAlertDeliveries, useAlertsConfig } from '../lib/queries'
+import { qk, useAlertDeliveries, useAlertsConfig } from '../lib/queries'
 
 /** The verifier on the gateway's host: one line, then what needs its operator. */
 function VerifierStatus({ verifier }: { verifier: VerifierAlertSummary }) {

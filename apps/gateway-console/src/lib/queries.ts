@@ -1,6 +1,7 @@
 import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, isApiError, type ApiClient, type UsageFilter } from '../api'
+import { api, type ApiClient, type UsageFilter } from '../api'
 import type { AlertsConfig, Workspace } from '../api/types'
+import { isTerminalAlertsError } from './api-errors'
 import { isDepositPending } from './channels'
 
 /**
@@ -206,11 +207,6 @@ export function useStatus() {
 
 export const ALERTS_VERIFIER_POLL_MS = 60_000
 export const ALERTS_VERIFIER_REDISCOVER_MS = 5 * 60_000
-
-/** True when an alerts error means access was rejected or the workspace is gone, not a transient refresh blip. */
-export function isTerminalAlertsError(error: unknown): boolean {
-  return isApiError(error) && (error.status === 401 || error.status === 403 || error.status === 404)
-}
 
 /**
  * Poll every minute while a verifier is present, slower when a current gateway explicitly reports none

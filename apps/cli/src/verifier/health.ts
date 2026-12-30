@@ -33,17 +33,16 @@ export {
 const HEALTH_LOCK_ATTEMPTS = 40
 const HEALTH_LOCK_RETRY_MS = 25
 
-/** The snapshot's lock, held for one read and write; null when it stays taken, as the snapshot is then written anyway. */
-async function lockHealth(evidenceDir: string): Promise<FileLock | null> {
-  for (let attempt = 0; attempt < HEALTH_LOCK_ATTEMPTS; attempt += 1) {
+/** The snapshot's lock, held for one read and write. Throws when it stays taken: a write without it could undo the holder's. */
+async function lockHealth(evidenceDir: string): Promise<FileLock> {
+  for (let attempt = 1; ; attempt += 1) {
     try {
       return await acquirePidFileLock(join(evidenceDir, '.health.lock'))
     } catch (error) {
-      if (!(error instanceof LockHeldError)) throw error
+      if (!(error instanceof LockHeldError) || attempt >= HEALTH_LOCK_ATTEMPTS) throw error
       await sleep(HEALTH_LOCK_RETRY_MS)
     }
   }
-  return null
 }
 
 /**
@@ -84,7 +83,7 @@ export async function updateVerifierHealth(
       await writeJsonAtomic(verifierHealthPath(evidenceDir), { ...current, ...patch, version: 1, updatedAt: now })
       return true
     } finally {
-      await lock?.release()
+      await lock.release()
     }
   } catch {
     // The snapshot only feeds alerts.

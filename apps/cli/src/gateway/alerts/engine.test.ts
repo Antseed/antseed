@@ -894,6 +894,24 @@ test('verifier: a one-time notice that a restart cut off gets the resends it had
   assert.equal(types().length, 1, 'delivered: a later restart sends nothing')
 })
 
+test('verifier: a delivered one-time notice is not sent again after the workspace is renamed and the gateway restarts', async () => {
+  await recordSubmitHealth(dir, { errors: [], epoch: { epoch: '8', endsAt: Math.floor(now / 1_000) + 24 * 3_600 }, unsentPreviousEpoch: { epoch: '7', summary: 'model-a: failed' } }, now)
+  const verifier = async () => ({ health: await readVerifierHealth(dir), watchAlive: true })
+  destination(['verifier'])
+  const gateway = async () => { await alerts.stop(); alerts = makeAlerts({ verifier, retryDelaysMs: [DAY] }); await alerts.tick(); await settle() }
+  failures = 1
+  await gateway()
+  store.updateWorkspace(workspaceId(), { name: 'Renamed once' })
+  await gateway()
+  assert.deepEqual(types(), ['verifier.submit_failed'], 'the resend it had left')
+  const log = store.listAlertDeliveries(workspaceId())
+  assert.deepEqual([log.map(({ ok }) => ok), new Set(log.map(({ eventId }) => eventId)).size], [[true, false], 1], 'one event for the receiver')
+
+  store.updateWorkspace(workspaceId(), { name: 'Renamed twice' })
+  await gateway()
+  assert.deepEqual([types().length, store.listAlertDeliveries(workspaceId()).length], [1, 2])
+})
+
 test('verifier: a one-time notice whose resends were used up, or that has left the snapshot, is not taken up after a restart', async () => {
   const epoch = { epoch: '8', endsAt: Math.floor(now / 1_000) + 24 * 3_600 }
   await recordSubmitHealth(dir, { errors: [], epoch, unsentPreviousEpoch: { epoch: '7', summary: 'model-a: failed' } }, now)

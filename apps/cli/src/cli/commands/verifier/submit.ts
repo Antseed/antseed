@@ -33,6 +33,7 @@ import {
   type ModelAuditLedgerEntryV1,
   type ModelAuditLedgerV1,
   type PreparedModelAudit,
+  type PreparedRowDecisionV1,
 } from '../../../verifier/model-audit.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
 import { prepareAuditPublication, publishVerificationToPinata } from '../../../verifier/ipfs-publication.js'
@@ -522,7 +523,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         + 'Credits also require at least one audited seller with staked pool power.',
       ))
       const toSubmit = pending.filter((entry) => !entry.alreadySubmitted)
-      const heldModels = decisions.filter((row) => row.decision === 'held').map((row) => row.model)
+      const outstanding = [...heldBack, ...heldInEpoch]
+      const heldModels = modelsHeldBack(decisions, outstanding)
       report.unsubmittedModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
       report.runIds = sourceRunIds
       if (options.dryRun) {
@@ -537,8 +539,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         return
       }
       if (toSubmit.length === 0) {
-        await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...heldBack, ...heldInEpoch])
-        applyNothingToSend(report, { minedNow, onChain: everythingOnChain([...heldModels, ...heldInEpoch.map((item) => item.model)], pending.length, alreadyOnChain.length) })
+        await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, outstanding)
+        applyNothingToSend(report, { minedNow, onChain: everythingOnChain(heldModels, pending.length, alreadyOnChain.length) })
         await recheckStuckSubmit()
         console.log(chalk.dim('Nothing to submit.'))
         return
@@ -636,7 +638,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       if (deferred > 0) {
         console.warn(chalk.yellow(`${deferred} model(s) were not sent after the unmined transaction; the next submit or watch tick sends them.`))
       }
-      await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...unsent, ...heldBack, ...heldInEpoch])
+      await recordSubmitOutcome(evidenceDir, manifest.epoch, sourceRunIds, [...unsent, ...outstanding])
 
       const postEvents = await readEpochEvents().catch((error) => {
         console.warn(chalk.yellow(`Could not read confirmations: ${asError(error).message}`))
@@ -665,6 +667,16 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       if (rerun > 0) console.warn(chalk.yellow(`${rerun} model(s) have results left to send: run \`${submitAgain}\` again.`))
       if (failed > 0 || rerun > 0) process.exitCode = 1
     }))
+}
+
+/**
+ * Models with a result this submit holds back: every held row, and every item the submission record keeps as outstanding,
+ * which also has the audits that need a newer one (`superseded`).
+ */
+export function modelsHeldBack(
+  decisions: ReadonlyArray<Pick<PreparedRowDecisionV1, 'model' | 'decision'>>, outstanding: ReadonlyArray<Pick<UnsentItem, 'model'>>,
+): string[] {
+  return [...new Set([...decisions.filter((row) => row.decision === 'held'), ...outstanding].map(({ model }) => model))]
 }
 
 /** Whether a submit with nothing to send has none because this epoch's results are on-chain already, not held or missing. */

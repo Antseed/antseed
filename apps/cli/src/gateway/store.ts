@@ -2896,19 +2896,15 @@ export class GatewayStore {
 
   /** The outcome of the latest delivery to a destination; non-verifier status is tracked separately for privacy. */
   markAlertDestination(id: string, result: { ok: boolean; error: string | null; verifier?: boolean }): void {
-    const now = this._now()
-    if (result.verifier) {
-      if (result.ok) this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL WHERE id = ?').run(now, id)
-      else this._stmt('UPDATE alert_destinations SET last_error = ? WHERE id = ?').run(result.error, id)
-      return
-    }
-    if (result.ok) {
-      this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL, non_verifier_last_sent_at = ?, non_verifier_last_error = NULL WHERE id = ?')
-        .run(now, now, id)
-    } else {
-      this._stmt('UPDATE alert_destinations SET last_error = ?, non_verifier_last_error = ? WHERE id = ?')
-        .run(result.error, result.error, id)
-    }
+    const sentAt = result.ok ? this._now() : null
+    const error = result.ok ? null : result.error
+    const verifier = result.verifier ? 1 : 0
+    this._stmt(`
+      UPDATE alert_destinations SET last_sent_at = COALESCE(?, last_sent_at), last_error = ?,
+        non_verifier_last_sent_at = CASE WHEN ? THEN non_verifier_last_sent_at ELSE COALESCE(?, non_verifier_last_sent_at) END,
+        non_verifier_last_error = CASE WHEN ? THEN non_verifier_last_error ELSE ? END
+      WHERE id = ?
+    `).run(sentAt, error, verifier, sentAt, verifier, error, id)
   }
 
   getAlertIncident(workspaceId: string, incident: string): AlertIncidentRecord | null {
@@ -2922,8 +2918,10 @@ export class GatewayStore {
       .run(workspaceId, incident, this._now()).changes > 0
   }
 
-  touchAlertIncident(workspaceId: string, incident: string): void {
-    this._stmt('UPDATE alert_incidents SET last_sent_at = ? WHERE workspace_id = ? AND incident = ?').run(this._now(), workspaceId, incident)
+  /** Records that `eventId` alerts the incident now. */
+  touchAlertIncident(workspaceId: string, incident: string, eventId: string): void {
+    this._stmt('UPDATE alert_incidents SET last_sent_at = ?, last_event_id = ? WHERE workspace_id = ? AND incident = ?')
+      .run(this._now(), eventId, workspaceId, incident)
   }
 
   /** Closes an incident; the closed record, or null when it was not open. */
@@ -2974,11 +2972,11 @@ export class GatewayStore {
     }))
   }
 
-  /** The logged attempts to send one kind of alert since `since`, oldest first. */
-  alertDeliveriesSince(workspaceId: string, event: { type: string; summary: string }, since: number): Array<Pick<AlertDeliveryRecord, 'destinationId' | 'eventId' | 'ok'>> {
-    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? AND event_type = ? AND summary = ? AND at >= ? ORDER BY id')
-      .all(workspaceId, event.type, event.summary, since) as AlertDeliveryRow[])
-      .map((row) => ({ destinationId: row.destination_id, eventId: row.event_id, ok: row.ok === 1 }))
+  /** The logged attempts to send one alert, oldest first. */
+  alertDeliveriesOf(workspaceId: string, eventId: string): Array<Pick<AlertDeliveryRecord, 'destinationId' | 'ok'>> {
+    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? AND event_id = ? ORDER BY id')
+      .all(workspaceId, eventId) as AlertDeliveryRow[])
+      .map((row) => ({ destinationId: row.destination_id, ok: row.ok === 1 }))
   }
 
   // ── Settings ────────────────────────────────────────────────────────────
@@ -3520,6 +3518,8 @@ export interface AlertIncidentRecord {
   incident: string
   openedAt: number
   lastSentAt: number | null
+  /** The latest alert about it: its deliveries are logged under this id. */
+  lastEventId: string | null
 }
 
 interface AlertIncidentRow {
@@ -3527,10 +3527,11 @@ interface AlertIncidentRow {
   incident: string
   opened_at: number
   last_sent_at: number | null
+  last_event_id: string | null
 }
 
 function alertIncidentRecord(row: AlertIncidentRow): AlertIncidentRecord {
-  return { workspaceId: row.workspace_id, incident: row.incident, openedAt: row.opened_at, lastSentAt: row.last_sent_at }
+  return { workspaceId: row.workspace_id, incident: row.incident, openedAt: row.opened_at, lastSentAt: row.last_sent_at, lastEventId: row.last_event_id }
 }
 
 export interface AlertDeliveryRecord {
