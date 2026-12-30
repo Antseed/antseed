@@ -29,27 +29,38 @@ export function readImageDimensions(bytes: Uint8Array): ImageDimensions | null {
 /** Base64 characters decoded at a time (a multiple of 4). Every format but JPEG has its size in the first 30 bytes. */
 const BASE64_CHARS = 4 * 1024;
 
-/** `readImageDimensions` for a base64 image, decoding only as much of it as its size needs. */
+/**
+ * `readImageDimensions` for a base64 image, decoding only as much of it as its size needs. Read as clients decode it,
+ * who skip characters that are not base64: a check that gave up on one would let the image through. Some take `-` and
+ * `_` for the URL-safe `+` and `/`, and others skip those too, so both are tried.
+ */
 export function readImageDimensionsFromBase64(text: string): ImageDimensions | null {
-  const { base64, whole } = base64Prefix(text, BASE64_CHARS);
-  const bytes = base64Bytes(base64);
-  if (!bytes) return null;
+  const skipOthers = (part: string): string => part.replace(/[^A-Za-z0-9+/]+/g, '');
+  return base64Dimensions(text, (part) => skipOthers(part.replace(/-/g, '+').replace(/_/g, '/')))
+    ?? (/[-_]/.test(text) ? base64Dimensions(text, skipOthers) : null);
+}
+
+/** `clean` keeps the base64 characters of a part of `text`, in the standard alphabet. */
+function base64Dimensions(text: string, clean: (part: string) => string): ImageDimensions | null {
+  const { base64, whole } = base64Prefix(text, BASE64_CHARS, clean);
+  const bytes = decodeBase64(base64);
   const dimensions = readImageDimensions(bytes);
   if (dimensions || whole || bytes[0] !== 0xff || bytes[1] !== 0xd8) return dimensions;
   // A JPEG's size follows its metadata, however long that is.
-  const size = jpegDimensions(base64ByteReader(text.replace(/[\t\n\f\r ]+/g, '')));
+  const size = jpegDimensions(base64ByteReader(clean(text)));
   return size && size.width > 0 && size.height > 0 ? size : null;
+}
+
+/** The bytes of base64 without padding. One character over a group of four holds no whole byte, and is left out. */
+function decodeBase64(base64: string): Uint8Array {
+  return base64Bytes(base64.length % 4 === 1 ? base64.slice(0, -1) : base64) ?? new Uint8Array(0);
 }
 
 /** What `jpegDimensions` needs of a file's bytes. A `DataView` is one. */
 type ByteReader = Pick<DataView, 'byteLength' | 'getUint8' | 'getUint16'>;
 
-/** The bytes of `text` up to its first character that is not base64, decoded only where they are read. */
-function base64ByteReader(text: string): ByteReader {
-  const end = text.search(/[^A-Za-z0-9+/]/);
-  let chars = end === -1 ? text.length : end;
-  // One character over a group of four holds no whole byte, and does not decode.
-  if (chars % 4 === 1) chars -= 1;
+/** The bytes of `base64`, which has no other characters, decoded only where they are read. */
+function base64ByteReader(base64: string): ByteReader {
   let bytes: Uint8Array = new Uint8Array(0);
   let start = 0;
   const getUint8 = (offset: number): number => {
@@ -57,23 +68,22 @@ function base64ByteReader(text: string): ByteReader {
       // Three bytes are four characters: decode from the group that holds this one.
       start = offset - (offset % 3);
       const from = (start / 3) * 4;
-      bytes = base64Bytes(text.slice(from, Math.min(from + BASE64_CHARS, chars))) ?? new Uint8Array(0);
+      bytes = decodeBase64(base64.slice(from, from + BASE64_CHARS));
     }
     return bytes[offset - start] ?? 0;
   };
-  return { byteLength: Math.floor((chars * 3) / 4), getUint8, getUint16: (offset) => (getUint8(offset) << 8) | getUint8(offset + 1) };
+  return { byteLength: Math.floor((base64.length * 3) / 4), getUint8, getUint16: (offset) => (getUint8(offset) << 8) | getUint8(offset + 1) };
 }
 
 /**
- * A base64 string's first `limit` characters (a multiple of 4), not counting the whitespace a decoder
- * skips, and whether that is all of it. The scan stops once it has them, so whitespace, however long,
- * never hides an image.
+ * The first `limit` characters (a multiple of 4) that `clean` keeps of a string, and whether that is all of them.
+ * The scan stops once it has them, so skipped characters, however many, never hide an image.
  */
-function base64Prefix(text: string, limit: number): { base64: string; whole: boolean } {
+function base64Prefix(text: string, limit: number, clean: (part: string) => string): { base64: string; whole: boolean } {
   let base64 = '';
   let offset = 0;
   for (; base64.length <= limit && offset < text.length; offset += limit) {
-    base64 += text.slice(offset, offset + limit).replace(/[\t\n\f\r ]+/g, '');
+    base64 += clean(text.slice(offset, offset + limit));
   }
   return base64.length <= limit ? { base64, whole: true } : { base64: base64.slice(0, limit), whole: false };
 }

@@ -148,12 +148,11 @@ describe('readImageDimensionsFromBase64', () => {
     }
   });
 
-  it('reads a large JPEG as far as it is base64', () => {
+  it('reads a large JPEG whatever follows its frame, and no size from one cut before it', () => {
     const text = base64(bytes(SOI, segment(0xfe, Array<number>(20_000).fill(0)), sof(0xc0, 1280, 720)));
     for (const rest of ['', '=', 'A', 'AAAA', 'AAAAA', '!']) {
       expect(readImageDimensionsFromBase64(text.replace(/=+$/, '') + rest), rest).toEqual({ width: 1280, height: 720 });
     }
-    expect(readImageDimensionsFromBase64(`${text.slice(0, 10_000)}!${text.slice(10_000)}`)).toBeNull();
     expect(readImageDimensionsFromBase64(text.slice(0, 20_000))).toBeNull();
   });
 
@@ -184,6 +183,47 @@ describe('readImageDimensionsFromBase64', () => {
     ['whitespace before a file with no padding', `\n${base64(png(1280, 720).slice(0, 28)).replace(/=/g, '')}`],
   ])('reads base64 with %s', (_name, text) => {
     expect(readImageDimensionsFromBase64(text)).toEqual({ width: 1280, height: 720 });
+  });
+
+  describe('as decoders that skip stray characters read it', () => {
+    const insert = (text: string, at: number, stray: string): string => text.slice(0, at) + stray + text.slice(at);
+    const urlSafe = (text: string): string => text.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    // Bytes that encode to both characters the URL-safe alphabet replaces.
+    const metadata = (length: number): number[] => Array.from({ length }, (_, i) => [0xfb, 0xef, 0xff][i % 3]!);
+    const files: Array<[string, string]> = [
+      ['a PNG', base64(png(1280, 720, metadata(30)))],
+      ['a JPEG', base64(bytes(SOI, segment(0xfe, metadata(30)), sof(0xc0, 1280, 720)))],
+      ['a JPEG behind more metadata than it decodes first', base64(bytes(SOI, segment(0xfe, metadata(9_000)), sof(0xc0, 1280, 720), metadata(3_000)))],
+    ];
+
+    it.each(files)('reads %s with a stray character anywhere before its size', (_name, text) => {
+      for (const stray of ['!', '.', '=', '-', '_', '\u00e9', '!'.repeat(5_000)]) {
+        for (const at of [0, 1, 8, 20]) {
+          expect(readImageDimensionsFromBase64(insert(text, at, stray)), `${stray.slice(0, 3)} at ${at}`).toEqual({ width: 1280, height: 720 });
+        }
+      }
+    });
+
+    it.each(files)('reads %s in the URL-safe alphabet, with a stray character too', (_name, text) => {
+      expect(urlSafe(text)).toMatch(/-.*_|_.*-/);
+      expect(readImageDimensionsFromBase64(urlSafe(text))).toEqual({ width: 1280, height: 720 });
+      expect(readImageDimensionsFromBase64(insert(urlSafe(text), 8, '.'))).toEqual({ width: 1280, height: 720 });
+    });
+
+    it('reads a JPEG with one deep inside its metadata', () => {
+      const text = base64(bytes(SOI, segment(0xfe, Array<number>(9_000).fill(0)), sof(0xc0, 1280, 720), metadata(3_000)));
+      for (const stray of ['!', '=', '-', '_']) {
+        for (const at of [4_095, 4_096, 4_097, 6_000, 12_000]) {
+          expect(readImageDimensionsFromBase64(insert(text, at, stray)), `${stray} at ${at}`).toEqual({ width: 1280, height: 720 });
+        }
+      }
+    });
+
+    it('reads a file with one character more than its groups of four', () => {
+      const text = base64(png(1280, 720, [0, 0, 0]));
+      expect(text).not.toContain('=');
+      expect(readImageDimensionsFromBase64(`${text}A`)).toEqual({ width: 1280, height: 720 });
+    });
   });
 
   it.each(['', '!!not base64!!', 'data:image/png;base64,iVBORw0KGgo='])('reads no size from %j', (text) => {
