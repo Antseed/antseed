@@ -153,6 +153,28 @@ describe('the tiers and the cache-write price a request was sent for', () => {
   }, 60_000);
 });
 
+describe('a close when the deposit has no room for a top-up', () => {
+  it.each([
+    ['the whole answer', 500_000n, { status: 'closed', finalAmount: LONG_COST.toString() }, LONG_COST],
+    ['the answer up to the reserve', 400_000n, { status: 'rejected', code: 'pending_auth', requiredCumulativeAmount: LONG_COST.toString() }, 400_000n],
+  ])('signs for %s at the price it was sent for', async (_name, reserve, result, signed) => {
+    const stack = stackFor({ maxReserveAmountUsdc: reserve, depositUsdc: reserve + 100_000n });
+    // The answer's bill never arrives, so the close itself works out what is owed.
+    const lost = vi.spyOn(stack.buyer, 'handleNeedAuth').mockResolvedValue(undefined);
+    expect((await stack.send(longChat(stack, 'long'))).statusCode).toBe(200);
+    await stack.settle();
+    lost.mockRestore();
+    Object.assign(stack.peer, announced(FLAT));
+    const sentBefore = stack.sentAuths.length;
+
+    expect(await stack.close()).toMatchObject(result);
+    // In its first signature, before the seller asks for anything it still misses.
+    expect(stack.sentAuths[sentBefore]!.cumulativeAmount).toBe(signed.toString());
+    expect(stack.totalSigned()).toBe(signed);
+    expect(stack.topUp).not.toHaveBeenCalled();
+  });
+});
+
 describe('a price with tiers where several providers may serve a request', () => {
   // The buyer can't tell which one serves it. One has the lower tier, the other dear cache writes above its own.
   const early: ServiceTokenPricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 100_000, inputUsdPerMillion: 3, outputUsdPerMillion: 3 }] };
