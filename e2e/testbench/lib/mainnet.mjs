@@ -9,8 +9,8 @@ import { saveJson } from './manifest.mjs';
 /** Test wallet for the real network: a 64-hex private key, shell first, then the worktree's gitignored .env.local. */
 export const MAINNET_WALLET_ENV = 'ANTSEED_TESTBENCH_MAINNET_IDENTITY_HEX';
 /**
- * Cap in USDC on what all of the profile's payment channels may cost in total (payments.maxTotalBudgetUsdc), and so on
- * each reserve step and each request's overdraft too (maxReserveAmountUsdc and maxPerRequestUsdc).
+ * Cap in USDC on what all of the profile's payment channels may cost in total (payments.maxTotalBudgetUsdc). Each
+ * reserve step and each request's overdraft (maxReserveAmountUsdc and maxPerRequestUsdc) get half of it.
  */
 export const MAINNET_RESERVE_CAP_ENV = 'ANTSEED_TESTBENCH_MAINNET_MAX_RESERVE_USDC';
 export const DEFAULT_RESERVE_CAP_USDC = '0.50';
@@ -63,6 +63,8 @@ export async function seedProfile(paths, { walletHex, buyerProxyPort, reserveCap
   try { existing = JSON.parse(await readFile(paths.config, 'utf8')); } catch { /* first launch */ }
   const buyer = { ...(existing.buyer ?? {}), proxyPort: buyerProxyPort };
   const crypto = { ...(existing.payments?.crypto ?? {}), chainId: 'base-mainnet' };
+  // Half the cap, so a second seller can still be paid when the first one takes a reserve and fails.
+  const reserveStepMicros = reserveCapMicros > 1n ? reserveCapMicros / 2n : reserveCapMicros;
   const config = {
     ...existing,
     buyer,
@@ -70,8 +72,9 @@ export async function seedProfile(paths, { walletHex, buyerProxyPort, reserveCap
       ...(existing.payments ?? {}),
       preferredMethod: 'crypto',
       crypto,
-      maxReserveAmountUsdc: String(reserveCapMicros),
-      maxPerRequestUsdc: String(reserveCapMicros),
+      maxReserveAmountUsdc: String(reserveStepMicros),
+      // Not above the step: the buyer would open a channel with a seller whose minimum per request the reserve cannot hold.
+      maxPerRequestUsdc: String(reserveStepMicros),
       maxTotalBudgetUsdc: String(reserveCapMicros),
     },
   };

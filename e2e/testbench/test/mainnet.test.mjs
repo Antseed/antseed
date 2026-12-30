@@ -20,7 +20,7 @@ describe('mainnet wallet and cap', () => {
     assert.throws(() => resolveMainnetWallet({ env: { [MAINNET_WALLET_ENV]: 'abc' } }), /64 hex/);
   });
 
-  it('caps the channel reserve at 0.50 USDC by default and refuses more than 5', () => {
+  it('caps all channels together at 0.50 USDC by default and refuses more than 5', () => {
     assert.deepEqual(resolveReserveCap({ env: {} }), { usdc: '0.50', micros: 500_000n });
     assert.equal(resolveReserveCap({ env: { [MAINNET_RESERVE_CAP_ENV]: '1.25' } }).micros, 1_250_000n);
     for (const bad of ['0', '5.01', '-1', 'abc', '1.1234567']) {
@@ -41,12 +41,21 @@ describe('mainnet profile', () => {
     const config = await seedProfile(paths, { walletHex: KEY, buyerProxyPort: 19000, reserveCapMicros: 250_000n });
     assert.equal(config.buyer.proxyPort, 19000);
     assert.equal(config.payments.crypto.chainId, 'base-mainnet');
-    assert.equal(config.payments.maxReserveAmountUsdc, '250000');
-    assert.equal(config.payments.maxPerRequestUsdc, '250000');
-    assert.equal(config.payments.maxTotalBudgetUsdc, '250000', 'the cap also bounds all channels together');
+    assert.equal(config.payments.maxTotalBudgetUsdc, '250000', 'a new cap replaces the old one');
     assert.deepEqual(config.ui, { theme: 'dark' });
     assert.equal((await readFile(paths.identityKey, 'utf8')).trim(), KEY);
     assert.equal((await stat(paths.identityKey)).mode & 0o777, 0o600);
+  });
+
+  it('bounds all channels by the cap and each reserve step by half of it, so a second seller still fits', async () => {
+    const limits = async (reserveCapMicros) => {
+      const paths = profilePaths(await mkdtemp(join(tmpdir(), 'tb-mainnet-')));
+      const { payments } = await seedProfile(paths, { walletHex: KEY, buyerProxyPort: 18999, reserveCapMicros });
+      return [payments.maxTotalBudgetUsdc, payments.maxReserveAmountUsdc, payments.maxPerRequestUsdc];
+    };
+    assert.deepEqual(await limits(resolveReserveCap({ env: {} }).micros), ['500000', '250000', '250000']);
+    assert.deepEqual(await limits(3n), ['3', '1', '1'], 'an odd cap rounds the step down: two steps never pass the cap');
+    assert.deepEqual(await limits(1n), ['1', '1', '1'], 'the smallest cap still leaves a step above 0');
   });
 
   it('gives the desktop its own HOME and the isolated-profile flag, without secrets', () => {
