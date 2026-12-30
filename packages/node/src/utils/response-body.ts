@@ -165,10 +165,11 @@ export class ExposedSseStream {
     const parsed = parseJson(data.map((line) => dataValue(line.text)).join('\n'));
     if (parsed === undefined || !this._rewrite(parsed)) return lines;
     const { eol } = data[data.length - 1]!;
+    const merged = new Set(data);
     return lines.flatMap((line, index) => {
       // The merged line ends the way the event's data did, or its first line if another line stays after it.
       if (line === data[0]) return [dataLine(parsed, { ...line, eol: lines.length - index > data.length ? line.eol : eol })];
-      return data.includes(line) ? [] : [line];
+      return merged.has(line) ? [] : [line];
     });
   }
 
