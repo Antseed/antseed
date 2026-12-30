@@ -62,8 +62,7 @@ The **buyer** needs no special hardware. Optional policy knobs:
 | `ANTSEED_VERIFIER_STRICT_TCB` | `true` requires TCB exactly `UpToDate` (default also accepts `SWHardeningNeeded`) |
 | `ANTSEED_VERIFIER_NRAS_URL` / `_NRAS_JWKS_URL` | override NVIDIA NRAS endpoints for `gpu-cc` |
 
-`verify()` also returns the round it judged as `attestation`: each capability's raw evidence, the
-nonce, the session hash, and in `localOverrides` which of `ANTSEED_VERIFIER_REQUIRED_CAPS` (without a
+`verify()` also names the round it judged in `attestation`: the nonce, the session hash, and in `localOverrides` which of `ANTSEED_VERIFIER_REQUIRED_CAPS` (without a
 default capability), `ANTSEED_VERIFIER_CS_JWKS_URL` and `ANTSEED_VERIFIER_NODE_BUILDS` were in force.
 A model audit refuses a reference judged under any of them.
 

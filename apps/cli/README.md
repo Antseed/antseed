@@ -700,16 +700,15 @@ any one qualifies whose attestation proves that it sends the model to a trusted 
 The cheapest seller that qualifies answers until it fails; the next question then goes to
 another one on the same upstream. A seller that raises its price above `pricing` is asked
 no further question. The sellers the buyer has discovered are checked, so its
-own routing settings and price limits apply too. Set `peerId` next to `requireTee` to
-use only that seller; `pricing` is its limit too.
+own routing settings and price limits apply too. `peerId` is not allowed next to `requireTee`.
 
 When no seller qualifies, or the one in use fails and no other can take over, question sets are
 built and calibrated at `referenceEndpoint` instead, so that is still needed. One question set can hold answers of both.
 The log names each switch, and the question set and its raw exchanges record how many answers `referenceEndpoint` gave
 (`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint` stays there, and so does an
 interrupted build that went on there; the
-next epoch's set starts on a seller again. A new set asks its seller one test question first: when that
-fails, a seller on another trusted upstream is taken, then `referenceEndpoint`. Only the questions switch: for a set started on a seller, token counts and the cap,
+next epoch's set starts on a seller again. A new set whose seller never answers
+is started at `referenceEndpoint`. Only the questions switch: for a set started on a seller, token counts and the cap,
 echo and randomness checks are never asked at `referenceEndpoint`, and decide nothing while no seller answers.
 
 With `requireTee`, an answer of a seller counts only when it is covered by a passing seller-node attestation whose config sends the model,
@@ -721,9 +720,8 @@ Its `baseUrl` and `pathRewrite` must lead to a known chat API path without a que
 Otherwise the seller is refused, also when the buyer runs with verifier settings
 that accept more than the published rules (`ANTSEED_VERIFIER_NODE_BUILDS`,
 `ANTSEED_VERIFIER_CS_JWKS_URL`, or `ANTSEED_VERIFIER_REQUIRED_CAPS` without a default
-capability). Every raw attestation is kept in `verifier/tee-attestations/` in the data
-directory, which must be the running buyer's, up to 512 MB (the oldest go first), and the
-audit's records name the attestation of each reference answer.
+capability). The audit's records name the attestation of each reference answer by its nonce;
+the attestation itself is not kept. The data directory must be the running buyer's.
 
 The contrast models of such a model are asked on attested sellers too: any seller that qualifies for
 the contrast model by the same rule, for at most $3 per 1M input and $15 per 1M output tokens. This needs no
