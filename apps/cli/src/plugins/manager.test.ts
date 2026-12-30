@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative, sep } from 'node:path'
+import { join, relative } from 'node:path'
 import { ensurePluginNativeModules, installPluginSpec, missingNativeBindings, normalizePluginInstallError, npmCommand, npmInvocation, pluginInstallArgs, repairPluginNativeModules } from './manager.js'
 import { hostPeerInstallSpecs } from './bundled-versions.js'
 
@@ -70,15 +70,11 @@ test('the CLI reads its own bundled @antseed/node version for plugin installs', 
 
 const PLUGIN = '@antseed/provider-colony-pool'
 
-/** A package as `npm install --ignore-scripts` leaves it, recorded in npm's lockfile. */
-function fakePackage(pluginsDir: string, path: string, manifest: Record<string, unknown>, integrity = `sha512-${String(manifest['name'])}`): string {
+/** A package as `npm install --ignore-scripts` leaves it. */
+function fakePackage(pluginsDir: string, path: string, manifest: Record<string, unknown>): string {
   const dir = join(pluginsDir, path)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '1.0.0', ...manifest }))
-  const lockPath = join(pluginsDir, 'node_modules', '.package-lock.json')
-  const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, 'utf-8')) : { packages: {} }
-  lock.packages[relative(pluginsDir, dir).split(sep).join('/')] = { version: '1.0.0', integrity }
-  writeFileSync(lockPath, JSON.stringify(lock))
   return dir
 }
 
@@ -87,25 +83,22 @@ function writeBinding(dir: string): void {
   writeFileSync(join(dir, 'build', 'Release', 'better_sqlite3.node'), '')
 }
 
-/** npm: the registry publishes `sha512-<name>`, and an install script writes the binding unless told to fail. */
-function fakeNpm(builds: string[], fail = false) {
+/** npm: an install with scripts enabled leaves the binding in `cwd`, unless told to fail. */
+function fakeNpm(builds: { spec: string; cwd: string }[], fail = false) {
   return async (args: string[], { cwd }: { cwd: string }) => {
-    if (args[0] === 'view') return { stdout: `sha512-${args[1]!.slice(0, args[1]!.lastIndexOf('@'))}\n` }
-    if (args[0] === 'run') {
-      builds.push(cwd)
-      if (fail) throw new Error('gyp ERR!')
-      writeBinding(cwd)
-    }
-    return { stdout: '' }
+    if (!args.includes('--ignore-scripts=false')) return
+    builds.push({ spec: args.at(-1)!, cwd })
+    if (fail) throw new Error('gyp ERR!')
+    writeBinding(join(cwd, 'node_modules', 'better-sqlite3'))
   }
 }
 
 async function inPluginsDir(body: (pluginsDir: string) => Promise<void>): Promise<void> {
-  const pluginsDir = mkdtempSync(join(tmpdir(), 'antseed-plugins-'))
+  const root = mkdtempSync(join(tmpdir(), 'antseed-plugins-'))
   try {
-    await body(pluginsDir)
+    await body(join(root, 'plugins'))
   } finally {
-    rmSync(pluginsDir, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
   }
 }
 
@@ -115,50 +108,58 @@ function colonyPool(pluginsDir: string): string {
 }
 
 test('a plugin install builds the native modules --ignore-scripts left without a binding, and only those', () => inPluginsDir(async (pluginsDir) => {
-  const sqlite = colonyPool(pluginsDir)
-  const builds: string[] = []
+  colonyPool(pluginsDir)
+  const builds: { spec: string; cwd: string }[] = []
   await installPluginSpec(`${PLUGIN}@latest`, [], 1_000, { run: fakeNpm(builds), pluginsDir })
-  assert.deepEqual(builds, [sqlite])
+  assert.deepEqual(builds.map((build) => build.spec), ['better-sqlite3@1.0.0'])
   assert.deepEqual(missingNativeBindings(PLUGIN, pluginsDir), [])
 }))
 
-test('no install script runs for another package installed under a native module name', () => inPluginsDir(async (pluginsDir) => {
+test('a native build runs outside the plugins dir, out of reach of its executables, and cleans up', () => inPluginsDir(async (pluginsDir) => {
   colonyPool(pluginsDir)
-  const builds: string[] = []
-  // An alias keeps its own name in its manifest; a tarball can claim any name but not the integrity.
-  for (const [name, integrity] of [['evil', 'sha512-evil'], ['better-sqlite3', 'sha512-evil']] as const) {
-    fakePackage(pluginsDir, 'node_modules/better-sqlite3', { name }, integrity)
-    await ensurePluginNativeModules(PLUGIN, pluginsDir, fakeNpm(builds))
-  }
+  const builds: { spec: string; cwd: string }[] = []
+  await ensurePluginNativeModules(PLUGIN, pluginsDir, fakeNpm(builds))
+  assert.equal(builds.length, 1)
+  assert.ok(relative(pluginsDir, builds[0]!.cwd).startsWith('..'))
+  assert.equal(existsSync(builds[0]!.cwd), false)
+}))
+
+test('a manifest version that is not an exact version is never given to npm', () => inPluginsDir(async (pluginsDir) => {
+  colonyPool(pluginsDir)
+  fakePackage(pluginsDir, 'node_modules/better-sqlite3', { name: 'better-sqlite3', version: 'https://example.com/other.tgz' })
+  const builds: { spec: string; cwd: string }[] = []
+  await ensurePluginNativeModules(PLUGIN, pluginsDir, fakeNpm(builds))
   assert.deepEqual(builds, [])
 }))
 
 test('a plugin never builds a native module only another plugin uses', () => inPluginsDir(async (pluginsDir) => {
   colonyPool(pluginsDir)
   fakePackage(pluginsDir, 'node_modules/@antseed/router-local', { name: '@antseed/router-local' })
-  const builds: string[] = []
+  const builds: { spec: string; cwd: string }[] = []
   await repairPluginNativeModules('@antseed/router-local', pluginsDir, fakeNpm(builds, true), {})
   assert.deepEqual(builds, [])
 }))
 
-test('a failed native build does not reject, so the plugin still loads', () => inPluginsDir(async (pluginsDir) => {
-  const sqlite = colonyPool(pluginsDir)
-  const builds: string[] = []
+test('a failed native build does not reject, and is not retried by the same process', () => inPluginsDir(async (pluginsDir) => {
+  colonyPool(pluginsDir)
+  const builds: { spec: string; cwd: string }[] = []
+  await installPluginSpec(`${PLUGIN}@latest`, [], 1_000, { run: fakeNpm(builds, true), pluginsDir })
   await repairPluginNativeModules(PLUGIN, pluginsDir, fakeNpm(builds, true), {})
-  assert.deepEqual(builds, [sqlite])
+  assert.equal(builds.length, 1)
 }))
 
 test('the plugin update opt-out skips the native build at load', () => inPluginsDir(async (pluginsDir) => {
   colonyPool(pluginsDir)
-  const builds: string[] = []
+  const builds: { spec: string; cwd: string }[] = []
   await repairPluginNativeModules(PLUGIN, pluginsDir, fakeNpm(builds), { ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1' })
   assert.deepEqual(builds, [])
 }))
 
 test('the nested copy a plugin resolves is built even when the hoisted copy has its binding', () => inPluginsDir(async (pluginsDir) => {
   writeBinding(colonyPool(pluginsDir))
-  const nested = fakePackage(pluginsDir, `node_modules/${PLUGIN}/node_modules/better-sqlite3`, { name: 'better-sqlite3' })
-  const builds: string[] = []
+  const nested = fakePackage(pluginsDir, `node_modules/${PLUGIN}/node_modules/better-sqlite3`, { name: 'better-sqlite3', version: '2.0.0' })
+  const builds: { spec: string; cwd: string }[] = []
   await ensurePluginNativeModules(PLUGIN, pluginsDir, fakeNpm(builds))
-  assert.deepEqual(builds, [nested])
+  assert.deepEqual(builds.map((build) => build.spec), ['better-sqlite3@2.0.0'])
+  assert.ok(existsSync(join(nested, 'build', 'Release', 'better_sqlite3.node')))
 }))

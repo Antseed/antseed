@@ -46,6 +46,7 @@ import chalk from 'chalk'
 import { getCliBundledVersion, HOST_PEER_PACKAGE, hostPeerInstallSpecs } from './bundled-versions.js'
 import { getPluginsDir, installPluginSpec } from './manager.js'
 import { TRUSTED_PLUGINS } from './registry.js'
+import { isTruthyEnv } from './env.js'
 
 /** Core packages whose drift between CLI-bundled and plugin-pinned versions matters. */
 const TRACKED_CORE_PACKAGES = [
@@ -295,7 +296,7 @@ export async function ensurePluginsUpToDate(
   const env = opts.env ?? process.env
 
   if (pluginPackages.length === 0) return
-  if (isTruthy(env['ANTSEED_SKIP_PLUGIN_UPDATE_CHECK'])) return
+  if (isTruthyEnv(env['ANTSEED_SKIP_PLUGIN_UPDATE_CHECK'])) return
 
   // Restrict to the trusted plugin set. We do NOT auto-update third-party
   // plugins — those should be managed manually because their release
@@ -351,12 +352,6 @@ export async function ensurePluginsUpToDate(
       `   To retry manually: cd ${getPluginsDir()} && npm install --ignore-scripts ${[...result.failed.map((f) => `${f.plugin}@latest`), ...hostPeerInstallSpecs(hostVersion)].join(' ')}`,
     ))
   }
-}
-
-function isTruthy(value: string | undefined): boolean {
-  if (!value) return false
-  const v = value.trim().toLowerCase()
-  return v === '1' || v === 'true' || v === 'yes' || v === 'on'
 }
 
 // Exported for tests / startup logging.
