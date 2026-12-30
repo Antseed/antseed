@@ -627,6 +627,15 @@ test('a calibration records what the seller charged, not the maximum price', asy
   assert.equal(cost.totalUsdMicros, String(buyer.asked.length * Math.ceil(7 * 0.5 + 2 * 1)))
 })
 
+test('a calibration records what the buyer paid for a reply with cached input', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => (
+    { content: 'answer', prompt_tokens: 1_000, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 900 } }
+  ))
+  buyer.reprice({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.1 })
+  const { cost } = await calibrateOn(buyer)
+  assert.equal(cost.totalUsdMicros, String(buyer.asked.length * (100 + 90 + 2)))
+})
+
 test('a seller that cannot be checked takes nothing from the request budget', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   const endpoint = endpointAnswering((path) => path.startsWith('/_antseed/verification') ? new Response('busy', { status: 503 }) : null)

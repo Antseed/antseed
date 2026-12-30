@@ -2511,23 +2511,13 @@ function createReferenceQuery(input: {
             route.tee ? reserve : undefined,
           )
         })
-        const pricing = response.charged ?? input.pricingForModel(model)
         const cachedResponse: ReferenceCachedSuccessV1 = {
           outcome: 'success',
+          ...cachedCost(model, referenceRequestPurpose(__antseedReferenceCacheDomain), response.inputTokens, response.outputTokens, response.charged),
           ...unattested,
           content: response.content,
           finishReason: response.finishReason ?? null,
-          model,
           ...(response.provider ? { provider: response.provider } : {}),
-          purpose: referenceRequestPurpose(__antseedReferenceCacheDomain),
-          inputTokens: response.inputTokens,
-          outputTokens: response.outputTokens,
-          inputUsdPerMillion: pricing.inputUsdPerMillion,
-          outputUsdPerMillion: pricing.outputUsdPerMillion,
-          costUsdMicros: String(Math.ceil(
-            response.inputTokens * pricing.inputUsdPerMillion
-            + response.outputTokens * pricing.outputUsdPerMillion,
-          )),
         }
         await input.checkpoint.appendExchange({
           cacheKey,
@@ -2544,23 +2534,13 @@ function createReferenceQuery(input: {
         return response.content
       } catch (error) {
         if (isTerminalEmptyReferenceError(error)) {
-          const pricing = input.pricingForModel(model)
           const cachedResponse: ReferenceCachedTerminalEmptyV1 = {
             outcome: 'terminal-empty',
+            ...cachedCost(model, referenceRequestPurpose(__antseedReferenceCacheDomain), error.inputTokens, error.outputTokens, error.charged),
             ...unattested,
-            model,
-            purpose: referenceRequestPurpose(__antseedReferenceCacheDomain),
             finishReason: error.finishReason,
             nativeFinishReason: error.nativeFinishReason,
             detail: error.detail,
-            inputTokens: error.inputTokens,
-            outputTokens: error.outputTokens,
-            inputUsdPerMillion: pricing.inputUsdPerMillion,
-            outputUsdPerMillion: pricing.outputUsdPerMillion,
-            costUsdMicros: String(Math.ceil(
-              error.inputTokens * pricing.inputUsdPerMillion
-              + error.outputTokens * pricing.outputUsdPerMillion,
-            )),
           }
           if (error.exchange) {
             await input.checkpoint.appendExchange({
@@ -2652,7 +2632,7 @@ function createReferenceQuery(input: {
         if (error instanceof EmptyReferenceResponseError) {
           const empty: ReferenceCachedTerminalEmptyV1 = {
             outcome: 'terminal-empty',
-            ...cachedCost(model, 'thinking-discovery', error.inputTokens, error.outputTokens),
+            ...cachedCost(model, 'thinking-discovery', error.inputTokens, error.outputTokens, error.charged),
             ...unattested,
             finishReason: error.finishReason,
             nativeFinishReason: error.nativeFinishReason,
@@ -2688,7 +2668,7 @@ function createReferenceQuery(input: {
     purpose: ReferenceBuildCostPurposeV1['purpose'],
     inputTokens: number,
     outputTokens: number,
-    charged?: VerifierModelPricingConfig,
+    charged?: ChargedReply,
   ): ReferenceCachedResponseBaseV1 => {
     const pricing = charged ?? input.pricingForModel(model)
     return {
@@ -2698,7 +2678,7 @@ function createReferenceQuery(input: {
       outputTokens,
       inputUsdPerMillion: pricing.inputUsdPerMillion,
       outputUsdPerMillion: pricing.outputUsdPerMillion,
-      costUsdMicros: String(Math.ceil(inputTokens * pricing.inputUsdPerMillion + outputTokens * pricing.outputUsdPerMillion)),
+      costUsdMicros: charged?.costUsdMicros ?? String(Math.ceil(inputTokens * pricing.inputUsdPerMillion + outputTokens * pricing.outputUsdPerMillion)),
     }
   }
   query.servedProviders = (model) => [...(providersByModel.get(normalized(model)) ?? [])]
@@ -3166,7 +3146,7 @@ interface ReferenceCompletion {
   /** `length` when the reply stopped at the token limit (Anthropic `max_tokens` is mapped to it). */
   finishReason?: string | null
   /** What an attested seller charged: its configured price is only a limit. */
-  charged?: VerifierModelPricingConfig
+  charged?: ChargedReply
   exchange: ReferenceRawExchange
 }
 
@@ -3297,6 +3277,7 @@ async function postChatCompletion(
         parsed.outputTokens ?? 0,
         exchange,
         parsed.reasoningTokens,
+        tee ? chargedPrice(response.headers) : undefined,
       )
     }
     if (parsed.inputTokens === null || parsed.outputTokens === null) {
@@ -3320,10 +3301,17 @@ async function postChatCompletion(
   }
 }
 
-/** The prices the buyer proxy names for its answer's seller. */
-function chargedPrice(headers: Headers): VerifierModelPricingConfig | undefined {
+/** A seller's prices, and what the buyer pays for one reply: cached input can cost less, and a free allowance nothing. */
+type ChargedReply = VerifierModelPricingConfig & { costUsdMicros?: string }
+
+/** The prices and the cost the buyer proxy names for its answer. */
+function chargedPrice(headers: Headers): ChargedReply | undefined {
+  const cost = Number.parseFloat(headers.get('x-antseed-estimated-cost-usd') ?? '')
   const [input, output] = ['input', 'output'].map((kind) => Number.parseFloat(headers.get(`x-antseed-${kind}-usd-per-million`) ?? ''))
-  return Number.isFinite(input) && Number.isFinite(output) ? { inputUsdPerMillion: input!, outputUsdPerMillion: output! } : undefined
+  return Number.isFinite(input) && Number.isFinite(output) ? {
+    inputUsdPerMillion: input!, outputUsdPerMillion: output!,
+    ...(cost >= 0 ? { costUsdMicros: String(Math.round(cost * 1_000_000)) } : {}),
+  } : undefined
 }
 
 function parseCompletion(anthropic: boolean, responseBody: string): {
@@ -3523,6 +3511,7 @@ class EmptyReferenceResponseError extends Error {
     readonly outputTokens = 0,
     readonly exchange?: ReferenceRawExchange,
     readonly reasoningTokens: number | null = null,
+    readonly charged?: ChargedReply,
   ) {
     super(`reference endpoint returned no text content${detail ? `: ${detail}` : ''}`)
   }
