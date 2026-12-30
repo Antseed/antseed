@@ -588,6 +588,26 @@ describe('LocalRouter', () => {
     expect(router.allowsPeerForPolicy(video, seller)).toBe(false);
   });
 
+  it('caps the price a request is billed at, not only the price of the provider it names', () => {
+    const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+    const router = new LocalRouter({ maxPricing: { defaults: at(10) } });
+    // `openai` has no service list, so the buyer pays the price of the provider that offers the model.
+    const seller = (usd: number) => withEstablishedHistory(makePeer({
+      providers: ['openai', 'other'],
+      providerPricing: { openai: { defaults: at(1) }, other: { defaults: at(usd) } },
+      providerServiceCapabilities: { openai: { services: { 'model-a': { contextWindow: 1000 } } } },
+      providerServiceApiProtocols: { other: { services: { 'model-a': ['openai-chat-completions'] } } },
+    }));
+    const request = { ...makeRequest('model-a'), path: '/v1/chat/completions' };
+    const named = { ...request, headers: { ...request.headers, 'x-antseed-provider': 'openai' } };
+    for (const sent of [request, named]) {
+      expect(router.explainPolicyRejection(sent, seller(1000))).toBe('input price $1000 over buyer cap $10');
+      expect(router.selectPeer(sent, [seller(1000)])).toBeNull();
+      expect(router.allowsPeerForPolicy(sent, seller(2))).toBe(true);
+      expect(router.selectPeer(sent, [seller(2)])).not.toBeNull();
+    }
+  });
+
   it('keeps price caps for names like __proto__ from the JSON config', async () => {
     const router = async (providers: string) => (await plugin.createRouter({
       ANTSEED_MAX_PRICING_JSON: `{"defaults":{"inputUsdPerMillion":100,"outputUsdPerMillion":100},"providers":${providers}}`,

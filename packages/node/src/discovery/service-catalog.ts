@@ -25,6 +25,8 @@ export type NetworkServiceCatalogPeer = {
   capabilities?: string[];
   displayName?: string;
   providers?: string[];
+  /** See `PeerInfo.namesUnchecked`. */
+  namesUnchecked?: boolean;
   services?: string[];
   reputationScore?: number;
   onChainReputationScore?: number | null;
@@ -222,7 +224,7 @@ function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Ma
     for (const provider of peer.providers) {
       if (provider.trim()) byProvider.set(provider, new Set(serviceIds));
     }
-  } else if (byProvider.size === 0 && peer.providers?.length) {
+  } else if (byProvider.size === 0 && !peer.namesUnchecked && peer.providers?.length) {
     for (const provider of peer.providers) byProvider.set(provider, new Set([provider]));
   }
   return byProvider;

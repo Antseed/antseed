@@ -1,3 +1,4 @@
+import * as antseedNode from '@antseed/node';
 import {
   detectRequestServiceApiProtocol,
   isNativeVideoProtocol,
@@ -16,6 +17,9 @@ import {
   type TokenPricingUsdPerMillion,
   type ScoringWeights,
 } from '@antseed/router-core';
+
+/** Missing on a CLI older than this plugin: importing it by name would keep the plugin from loading there. */
+const requestSentPricing: typeof antseedNode.requestSentPricing | undefined = antseedNode.requestSentPricing;
 
 export interface BuyerMaxPricingConfig {
   defaults: TokenPricingUsdPerMillion;
@@ -104,7 +108,7 @@ export class LocalRouter implements Router {
       }
 
       const max = this._resolveBuyerMaxPrice(provider, requestedService);
-      if (this._maxPriceRejection(offer, max) !== null) {
+      if (this._capRejection(req, peer, offer, max) !== null) {
         continue;
       }
 
@@ -176,7 +180,7 @@ export class LocalRouter implements Router {
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
-    return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
+    return this._capRejection(req, peer, offer, this._resolveBuyerMaxPrice(provider, requestedService));
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
@@ -321,6 +325,20 @@ export class LocalRouter implements Router {
         this._isFiniteNonNegative(pricing.cachedInputUsdPerMillion)
       )
     );
+  }
+
+  /**
+   * Why the cap rejects a request: the provider's offer, or the price the buyer would be billed at.
+   * They differ when the provider only describes the service and another one offers it.
+   */
+  private _capRejection(
+    req: SerializedHttpRequest,
+    peer: PeerInfo,
+    offer: TokenPricingUsdPerMillion,
+    max: TokenPricingUsdPerMillion,
+  ): string | null {
+    const billed = requestSentPricing?.(peer, req);
+    return this._maxPriceRejection(offer, max) ?? (billed ? this._maxPriceRejection(billed, max) : null);
   }
 
   /** Which of the offer's prices exceeds the buyer's cap, or null when none does. */

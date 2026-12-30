@@ -64,6 +64,11 @@ export interface PeerInfo {
   providers: string[];
   /** Protocol capabilities announced by the peer. */
   capabilities?: string[];
+  /**
+   * Restored from a peer list saved before unmatched names were left out of it, so a provider without
+   * services may have lost them that way: its name is not offered as a service until the peer is found again.
+   */
+  namesUnchecked?: boolean;
   /** Seller-reported reputation score (0-100). */
   reputationScore?: number;
   /** Provider/service-aware pricing map announced by seller. */

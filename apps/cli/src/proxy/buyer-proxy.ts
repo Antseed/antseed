@@ -822,6 +822,7 @@ const PEER_CATALOG_FIELDS = [
   'providerServiceCapabilities',
   'providerServiceHealth',
   'providerServicePerformance',
+  'namesUnchecked',
 ] as const satisfies readonly (keyof PeerInfo)[]
 /**
  * How long a request stays in the spend-attribution map after it ended. Spend
@@ -1408,7 +1409,9 @@ export function parsePersistedPeers(
       peer.trust = trust
       peer.onChainReputationScore = trust.score
     }
-    peers.push(routableSavedPeer(peer))
+    if (entry.namesChecked !== true) peer.namesUnchecked = true
+    // The first entry as saved, a name or not, is the one the saved default price belongs to.
+    peers.push(routableSavedPeer({ ...peer, providers: entry.providers as string[] }))
   }
   return peers
 }
@@ -3426,6 +3429,7 @@ export class BuyerProxy {
         publicAddress: p.publicAddress ?? null,
         discoveryAddress: p.discoveryAddress ?? null,
         providers: p.providers,
+        namesChecked: p.namesUnchecked !== true,
         capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
         services,
         providerPricing: p.providerPricing ?? null,
