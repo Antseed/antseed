@@ -319,6 +319,13 @@ export interface SellerCLIConfig {
   /** Close a buyer's connection after this long with no traffic and no paid channel open on it; 0 keeps idle connections. Default: 30 minutes. */
   inboundIdleTimeoutMs?: number;
   /**
+   * Keep metering records (requests, receipts and sessions, each naming the buyer) this many days:
+   * finished sessions older than that are deleted whole, shortly after start and once a day. A session the seller
+   * is serving, those of a buyer whose payment channel is not known to have ended, and those from
+   * before the local payment channel store are kept whatever their age. Unset: kept forever.
+   */
+  meteringRetentionDays?: number;
+  /**
    * Verifier SDK ids this seller advertises and runs provers for (first is the
    * default). Chosen in `antseed seller setup`; overridden at launch by
    * `--verifiers` or the ANTSEED_VERIFIER_SDKS env var.

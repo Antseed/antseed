@@ -6,15 +6,27 @@
 /**
  * The prompt tokens a signed response body reports, read as the buyer reads
  * usage (`extractUsage`), inside the one top-level `usage` object: one `"prompt_tokens"` is the whole input; so is
- * one `"input_tokens"` when `input_tokens_details` has `cached_tokens` (a subset). Otherwise `input_tokens` is
- * fresh only, and the cache creation and the cached input are added: the larger of
- * `prompt_tokens_details.cached_tokens` and the cache reads (`cache_read_input_tokens`, else
- * `prompt_cache_hit_tokens`). Other nested breakdowns (e.g. Responses' per-item usage) and text are ignored.
+ * one `"input_tokens"` when `input_tokens_details` or `prompt_tokens_details` has `cached_tokens` (a subset).
+ * Otherwise `input_tokens` is fresh only, and the cache creation and the cache reads (`cache_read_input_tokens`,
+ * else `prompt_cache_hit_tokens`) are added. Other nested breakdowns (e.g. Responses' per-item usage) and text are ignored.
  * Null when the body has no usage to read, or when JSON.parse could read it differently: a member the reader looks
  * for twice (whatever its values; JSON.parse keeps the last), a member name with an escape where usage is read, or
  * a usage value that is neither a whole number nor null (null is absent).
  */
 export function promptTokensOfBody(body: Uint8Array): number | null {
+  return readPromptTokens(body, DETAILS_KEYS);
+}
+
+/**
+ * The prompt tokens as releases before this one read them (`extractUsageBeforeDetailsSubset`): only
+ * `input_tokens_details.cached_tokens` made `input_tokens` a total, so `prompt_tokens_details.cached_tokens` beside
+ * it was added on top, as the larger of it and the cache reads. Only for checking evidence those releases stored.
+ */
+export function promptTokensOfBodyBeforeDetailsSubset(body: Uint8Array): number | null {
+  return readPromptTokens(body, ['input_tokens_details']);
+}
+
+function readPromptTokens(body: Uint8Array, subsetDetails: readonly DetailsKey[]): number | null {
   const usage: Usage = { seen: new Set(), numbers: new Map(), entered: false, ambiguous: false };
   let depth = 0;
   let inString = false;
@@ -81,10 +93,12 @@ export function promptTokensOfBody(body: Uint8Array): number | null {
   const input = usage.numbers.get('input_tokens');
   if (input === undefined) return null;
   // `extractUsage` only checks that `cached_tokens` is there, so null counts too.
-  if (usage.seen.has('input_tokens_details.cached_tokens')) return input;
+  if (subsetDetails.some((details) => usage.seen.has(`${details}.cached_tokens`))) return input;
   const separate = usage.numbers.get('cache_read_input_tokens') ?? usage.numbers.get('prompt_cache_hit_tokens') ?? 0;
-  const cached = Math.max(usage.numbers.get('prompt_tokens_details.cached_tokens') ?? 0, separate);
-  return input + (usage.numbers.get('cache_creation_input_tokens') ?? 0) + cached;
+  // A details count left out of `subsetDetails` (the older reading) is added on top, as the larger of the two.
+  const details = DETAILS_KEYS.filter((key) => !subsetDetails.includes(key))
+    .reduce((most, key) => Math.max(most, usage.numbers.get(`${key}.cached_tokens`) ?? 0), 0);
+  return input + (usage.numbers.get('cache_creation_input_tokens') ?? 0) + Math.max(details, separate);
 }
 
 /**

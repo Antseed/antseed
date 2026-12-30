@@ -1060,6 +1060,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       }
       const inboundIdleTimeoutMs = parseOptionalNonNegativeIntegerEnv(process.env['ANTSEED_INBOUND_IDLE_TIMEOUT_MS'])
         ?? effectiveSellerConfig.inboundIdleTimeoutMs
+      const meteringRetentionDays = effectiveSellerConfig.meteringRetentionDays
+      if (meteringRetentionDays !== undefined) {
+        console.log(chalk.dim(`  metering retention: set to ${meteringRetentionDays} day(s)`))
+      }
       if (inboundIdleTimeoutMs !== undefined) {
         console.log(chalk.dim(`  idle buyer connections: ${inboundIdleTimeoutMs === 0 ? 'kept' : `closed after ${Math.round(inboundIdleTimeoutMs / 60_000)} min`}`))
       }
@@ -1133,6 +1137,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
+        ...(meteringRetentionDays !== undefined ? { meteringRetentionDays } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),
         ...(effectiveSellerConfig.freeUsage ? { freeUsage: effectiveSellerConfig.freeUsage } : {}),
         ...(effectiveSellerConfig.buyerLimits ? { buyerLimits: effectiveSellerConfig.buyerLimits } : {}),
@@ -1218,6 +1223,14 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         node.registerProver(prover)
         console.log(chalk.dim(`  Verifier prover embedded: ${prover.name}`))
       }
+
+      // Before start, so a store that cannot be opened is reported too.
+      node.on('metering:retention-warning', ({ message }: { message: string }) => {
+        console.warn(chalk.yellow(`Metering retention: ${message.replace(/\s+/g, ' ').slice(0, 300)}`))
+      })
+      node.on('buyer:flagged', ({ buyerPeerId, reason }: { buyerPeerId: string; reason: string }) => {
+        console.warn(chalk.yellow(`Flagged buyer ${buyerPeerId}: ${reason}. Its requests are refused from now on; remove it from flagged-buyers.json in the data directory to lift this.`))
+      })
 
       try {
         await node.start()
@@ -1490,6 +1503,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       // Billing by estimate works, but only an upstream that reports usage bills exactly.
       node.on('provider:usage-missing', ({ provider, service }: { provider: string; service: string }) => {
         console.log(chalk.yellow(`Upstream ${provider}/${service} sent an answer with no usage figure; such answers are billed by an estimate of their tokens.`))
+      })
+      // A compaction cannot be estimated: one without a usage figure is withheld and nothing is charged for it.
+      node.on('provider:compaction-withheld', ({ provider, service }: { provider: string; service: string }) => {
+        console.log(chalk.yellow(`Upstream ${provider}/${service} answered a compaction with no usage figure; such compactions are withheld from the buyer and not charged.`))
       })
       // A buyer whose opening reserve fails is never told; without this line a stalled chain write looks like a healthy seller.
       node.on('payment:reserve-failed', ({ buyerPeerId, channelId, error }: ReserveFailure) => {

@@ -76,12 +76,18 @@ export function cliFailpointOutcome(journal, result, specId) {
   return { specId, journal, crash: crash && crash.spec === specId ? crash : null };
 }
 
-/** What a `cli` event records about a run: its first CLI_EVENT_STREAM_LIMIT characters of each stream and their sizes. */
-export function cliEventData(who, args, result) {
+/** Stands in for the stdout of a command that prints a secret (`tb.cli(args, { secret: true })`). */
+export const SECRET_STDOUT = '[not recorded: the command prints a secret]';
+
+/**
+ * What a `cli` event records about a run: its first CLI_EVENT_STREAM_LIMIT characters of each stream and their sizes.
+ * `secret` keeps stdout out of the record (an API key, say), since reports are shared.
+ */
+export function cliEventData(who, args, result, { secret = false } = {}) {
   const head = (text) => String(text ?? '').slice(0, CLI_EVENT_STREAM_LIMIT);
   return {
     who, args: args.map(String), code: result.code, signal: result.signal ?? null, durationMs: result.durationMs, timedOut: result.timedOut,
-    stdout: head(result.stdout), stderr: head(result.stderr), stdoutLength: result.stdout.length, stderrLength: result.stderr.length,
+    stdout: secret ? SECRET_STDOUT : head(result.stdout), stderr: head(result.stderr), stdoutLength: result.stdout.length, stderrLength: result.stderr.length,
     json: result.json !== null,
   };
 }
@@ -106,7 +112,7 @@ export function createCliRunner({ repo, manifest, event = async () => {}, baseEn
     if (!manifest.sellers.some((seller) => seller.id === id)) throw new Error(`Unknown seller ${id}`);
     return join(manifest.dir, 'sellers', id);
   };
-  const run = async (who, args, { side = 'buyer', dataDir, configPath, home = manifest.home, env = {}, timeoutMs = CLI_DEFAULT_TIMEOUT_MS, input, clock = 'wall', failpoints } = {}) => {
+  const run = async (who, args, { side = 'buyer', dataDir, configPath, home = manifest.home, env = {}, timeoutMs = CLI_DEFAULT_TIMEOUT_MS, input, clock = 'wall', secret = false, failpoints } = {}) => {
     if (!Array.isArray(args)) throw new Error('cli args must be an array');
     if (!['wall', 'chain'].includes(clock)) throw new Error("cli clock must be 'wall' or 'chain'");
     if (clock === 'chain' && !chainNow) throw new Error("cli clock 'chain' needs the chain's time");
@@ -119,7 +125,7 @@ export function createCliRunner({ repo, manifest, event = async () => {}, baseEn
       try { journal = parseJournal(readFileSync(failpointJournalPath(armed.file), 'utf8')); } catch { /* the command reached no point */ }
       result.failpoint = cliFailpointOutcome(journal, result, armed.id);
     }
-    await event('cli', { ...cliEventData(who, args, result), ...(clock === 'chain' ? { clockOffsetMs: Math.round(clockOffsetMs) } : {}), ...(armed ? { failpoints, failpointCrash: result.failpoint.crash } : {}) });
+    await event('cli', { ...cliEventData(who, args, result, { secret }), ...(clock === 'chain' ? { clockOffsetMs: Math.round(clockOffsetMs) } : {}), ...(armed ? { failpoints, failpointCrash: result.failpoint.crash } : {}) });
     return result;
   };
   return {
