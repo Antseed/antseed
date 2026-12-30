@@ -105,7 +105,7 @@ FLIPS checks whether the seller's model is random the way the genuine model is. 
 
 ### Following a run
 
-`antseed verifier status` shows a running audit from another terminal. When a run stops before auditing (a deposit shortfall, a buyer cap that is too low, an outdated CLI), the command prints why and keeps it in the daily [log](/docs/verify/become-a-verifier#logs); `verifier status` still shows the run before it. If the run updates `health.json` (see [Keeping a verifier running](#keeping-a-verifier-running)), a gateway on the same host also shows the kind of problem on its **Alerts** page. When a run finishes it prints its run ID, an HTML report per model and the epoch overview.
+`antseed verifier status` shows a running audit from another terminal. When a run stops before auditing (a deposit shortfall, a buyer cap that is too low, an outdated CLI), the command prints why and keeps it in the daily [log](/docs/verify#logs); `verifier status` still shows the run before it. If the run updates `health.json` (see [Keeping a verifier running](#keeping-a-verifier-running)), a gateway on the same host also shows the kind of problem on its **Alerts** page. When a run finishes it prints its run ID, an HTML report per model and the epoch overview.
 
 ### The epoch overview
 

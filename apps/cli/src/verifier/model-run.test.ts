@@ -617,7 +617,7 @@ test('the buyer\'s own 402 is a deposit shortfall for the health snapshot; a sel
     return problems.depositShortfall
   }
   const answer = { error: 'payment_required', code: 'insufficient_deposits', message: 'buyer deposits balance is zero' }
-  assert.match(await shortfall(answer, 'buyer') ?? '', /buyer deposits balance is zero/)
+  assert.match(await shortfall(answer, 'buyer') ?? '', /USDC deposit does not cover it/)
   assert.equal(await shortfall({ error: answer }, 'peer'), null)
   assert.equal(await shortfall({ error: { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'x' } }, 'peer'), null)
 })
