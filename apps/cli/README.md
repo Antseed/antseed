@@ -877,8 +877,8 @@ or skipped result in the same words as AntScan. `verifier overview [--epoch <n>]
 epoch, whether it is claimable, and the payout address it goes to; the current epoch
 shows 0 until it ends. Every verification method credits one shared pool per epoch,
 split by credits. `--claim` claims what is claimable on `AntseedVerificationRewards`,
-one transaction per epoch. An epoch becomes claimable once it has ended and the
-contract's claim delay is over (0 by default, so as soon as the next epoch starts). The reward always goes to the auditor's payout address,
+one transaction per epoch. An epoch becomes claimable once it has ended.
+The reward always goes to the auditor's payout address,
 so the auditor key can claim for a separate wallet (`claimAuditorRewardFor`). One payout address gets at most the
 per-auditor cap (20% by default); the rest of a capped reward goes to the emissions
 reserve in the same claim.

@@ -201,7 +201,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await channelScenario('a run submitted by its id is sent as it is', oneRunScenario)
     await channelScenario('with nobody in reach every audit is sent as without a channel', channelDownScenario)
     await channelScenario('another auditor reaches a running watch on its port, and the watch stops cleanly', watchScenario)
-    await scenario('rewards are claimed to the payout address once the claim delay is over', rewardsScenario)
+    await scenario('rewards are claimed to the payout address once the epoch is over', rewardsScenario)
   } finally {
     provider.destroy()
     await stopProcess(anvil)
@@ -1464,8 +1464,7 @@ async function rewardsScenario(world: World): Promise<void> {
   }
   const minted = async (address: string) => await contracts.gate.getFunction('minted')(address) as bigint
 
-  // Not claimable while the epoch runs; with the default delay of 0, claimable the second the next one starts.
-  assert.equal(await suite.rewards.claimDelayEpochs(), 0)
+  // Not claimable while the epoch runs, claimable the second the next one starts.
   assert.equal(await suite.rewards.isClaimable(epoch), false)
   assert.match(claim(), /nothing claimable/)
   await enterEpoch(world, epoch + 1n, 60)

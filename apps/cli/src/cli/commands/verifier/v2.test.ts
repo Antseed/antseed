@@ -91,7 +91,6 @@ function makeSuite(config: {
       }),
     },
     rewards: {
-      claimDelayEpochs: async () => 0,
       firstEpoch: async () => 1n,
       rewardsStartEpoch: async () => 1n,
       isAudit: async () => true,
