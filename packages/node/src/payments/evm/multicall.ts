@@ -84,9 +84,9 @@ export async function multicallRead(
     try {
       returned = await multicall.getFunction('aggregate3').staticCall(calls, overrides) as Array<{ success: boolean; returnData: string }>;
     } catch (error) {
-      if (!batchCapacityError(error)) throw error;
+      // A single call cannot be split: `null` would read as its revert.
+      if (!batchCapacityError(error) || chunk.length === 1) throw error;
       options.onSplit?.();
-      if (chunk.length === 1) return;
       const half = Math.ceil(chunk.length / 2);
       await run(offset, half);
       await run(offset + half, chunk.length - half);
