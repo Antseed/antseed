@@ -5817,10 +5817,6 @@ export class BuyerProxy {
       const queue = new SellerQueue(candidates, (candidate) => !unfunded || servesUnfunded(candidate))
       const isRateLimited = ({ selected }: QueuedSeller<(typeof candidates)[number]>): boolean => this._isRateLimited(
         buyerIdentity, selected.peerId, selected.offer.provider, selected.serviceId, this._now())
-      const isHealthy = (seller: QueuedSeller<(typeof candidates)[number]>): boolean => {
-        const health = selections.get(seller.selected)
-        return !health?.failing && !health?.coolingDown && !isRateLimited(seller)
-      }
       /**
        * Whether the next seller not asked yet goes before the retries: not one
        * that is failing or limited, nor any once the comparison is used, as its
@@ -5828,7 +5824,9 @@ export class BuyerProxy {
        */
       const untriedFirst = (): boolean => {
         const next = comparisonUsed ? undefined : queue.nextUntried()
-        return next !== undefined && isHealthy(next)
+        if (!next) return false
+        const health = selections.get(next.selected)
+        return !health?.failing && !health?.coolingDown && !isRateLimited(next)
       }
       const takeNext = () => queue.take(untriedFirst(), ({ peerId }) => {
         if (trace && peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
@@ -5842,6 +5840,8 @@ export class BuyerProxy {
         const recognized = affinityKey !== null || context.conversationIdentity !== null
         return index === 0 && recognized && hasEarlierTurns(context.conversationBody)
       }
+      /** Whether a 429 of this seller sends the request to a new one at once, instead of being retried in place. */
+      const failsOverAtOnce = (seller: QueuedSeller<(typeof candidates)[number]>): boolean => !holdsConversation(seller) && untriedFirst()
       const dispatchedTo = new Set<string>()
       // A client error or empty answer that came while a busy seller waited for
       // its retry: the client's answer if that seller does not serve either and
@@ -5916,8 +5916,9 @@ export class BuyerProxy {
               routingConversationKey,
               extraAttempt: !comparisonUsed && fallbacks.length > 0,
               failedReply,
-              // Without a healthy seller to go to on a 429, this one's own retries cover more time than the buyer's.
-              handlesRateLimit: alternatives.some(isHealthy),
+              holdsReply: heldReply !== null,
+              // A seller the buyer would only ask again on a 429 keeps its own retries: they cover more time.
+              handlesRateLimit: failsOverAtOnce(queued),
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -5966,6 +5967,12 @@ export class BuyerProxy {
             countFailures(null)
             return result
           }
+          if (heldReply && result.emptyAnswer) {
+            // The comparison is used: a retry that answers nothing ends the request with the reply held for it.
+            res.removeHeader(ROUTE_SELECTION_HEADER)
+            countFailures(null)
+            return heldReply
+          }
           if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
           else if (failedReply) result.mayBeCharged = true
           lastRetry = result
@@ -5999,8 +6006,7 @@ export class BuyerProxy {
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
           if (peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER
             && (askedMs === null || askedMs <= MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS)
-            && !holdsConversation(queued)
-            && (untriedFirst() || queue.nextRetry())) {
+            && (failsOverAtOnce(queued) || (!holdsConversation(queued) && queue.nextRetry()))) {
             const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
             log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; trying another model peer now and this one again in ${delayMs}ms at the earliest.`)
             // With tries left, its 429 neither counts against its health nor
@@ -6433,6 +6439,7 @@ export class BuyerProxy {
       routingConversationKey = null,
       extraAttempt = false,
       failedReply = null,
+      holdsReply = false,
       handlesRateLimit = false,
       attemptTimeoutMs = null,
       teeBinding = null,
@@ -6443,6 +6450,8 @@ export class BuyerProxy {
       extraAttempt?: boolean
       /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
       failedReply?: DispatchFailure | null
+      /** The caller has another seller's reply for the client: a buffered answer that is empty for the client is returned to it, not sent. */
+      holdsReply?: boolean
       /** Tell the seller to return an upstream 429 at once: the buyer then asks another one. */
       handlesRateLimit?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
@@ -6559,11 +6568,11 @@ export class BuyerProxy {
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
-      if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) {
+      if ((failedReply || holdsReply) && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) {
         // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
         const trace = traceFor(res)
         if (trace) trace.firstByteAtMs = null
-        return failedReply
+        return failedReply ?? { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true }
       }
       if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
