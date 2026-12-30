@@ -2968,6 +2968,13 @@ export class GatewayStore {
     }))
   }
 
+  /** The logged attempts to send one kind of alert since `since`, oldest first. */
+  alertDeliveriesSince(workspaceId: string, event: { type: string; summary: string }, since: number): Array<Pick<AlertDeliveryRecord, 'destinationId' | 'eventId' | 'ok'>> {
+    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? AND event_type = ? AND summary = ? AND at >= ? ORDER BY id')
+      .all(workspaceId, event.type, event.summary, since) as AlertDeliveryRow[])
+      .map((row) => ({ destinationId: row.destination_id, eventId: row.event_id, ok: row.ok === 1 }))
+  }
+
   // ── Settings ────────────────────────────────────────────────────────────
 
   /**

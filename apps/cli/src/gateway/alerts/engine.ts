@@ -106,6 +106,8 @@ export class GatewayAlerts {
   private _spendTrackingDownSince: number | null = null
   /** The latest dispatch about each incident (see `incidentKey`), kept while its deliveries are pending. */
   private readonly _dispatches = new Map<string, Dispatch>()
+  /** One-time notices this process has sent or taken up again (see `incidentKey`). */
+  private readonly _noticesHandled = new Set<string>()
 
   constructor(private readonly _options: GatewayAlertsOptions) {
     this._store = _options.store
@@ -129,6 +131,7 @@ export class GatewayAlerts {
     for (const timer of this._retries) clearTimeout(timer)
     this._retries.clear()
     this._dispatches.clear()
+    this._noticesHandled.clear()
     await this._ticking?.catch(() => undefined)
   }
 
@@ -325,7 +328,8 @@ export class GatewayAlerts {
   }
 
   private async _checkVerifier(workspace: WorkspaceRecord, { issues, superseded, recovered }: VerifierCheck): Promise<void> {
-    const consoleUrl = this._link('/alerts')
+    // The console opens the workspace the member used last, which may not show the verifier.
+    const consoleUrl = this._link(`/alerts?workspace=${encodeURIComponent(workspace.id)}`)
     for (const issue of issues) {
       // Lost results cannot be recovered, so they are never repeated.
       await this._raise(workspace, issue.incident, verifierIssueEvent(workspace, issue, consoleUrl, this._now()), {
@@ -334,9 +338,11 @@ export class GatewayAlerts {
     }
     for (const incident of superseded) this._close(workspace.id, incident)
     for (const { type, incidents, missedAt } of recovered) {
-      for (const incident of missedAt === undefined ? [] : incidents) {
-        const open = this._store.getAlertIncident(workspace.id, incident)
-        if (open && open.openedAt <= missedAt!) this._close(workspace.id, incident)
+      if (missedAt !== undefined) {
+        for (const incident of incidents) {
+          const open = this._store.getAlertIncident(workspace.id, incident)
+          if (open && open.openedAt <= missedAt) this._close(workspace.id, incident)
+        }
       }
       await this._resolve(workspace, incidents, () => verifierRecoveryEvent(workspace, type, consoleUrl, this._now()))
     }
@@ -389,13 +395,34 @@ export class GatewayAlerts {
   ): Promise<void> {
     const destinations = this._destinations(workspace.id, event.group ?? undefined)
     if (destinations.length === 0) return
+    const notice = options.repeat === false ? incidentKey(workspace.id, incident) : null
+    const handled = notice !== null && this._noticesHandled.has(notice)
+    if (notice !== null) this._noticesHandled.add(notice)
     if (!this._store.openAlertIncident(workspace.id, incident)) {
-      if (options.repeat === false) return
+      if (notice !== null) {
+        if (!handled) this._resumeNotice(destinations, event, incident)
+        return
+      }
       const open = this._store.getAlertIncident(workspace.id, incident)
       if (!open || !this._reminderDue(workspace.id, open.lastSentAt)) return
     }
     this._store.touchAlertIncident(workspace.id, incident)
     this._dispatch(destinations, event, [incident])
+  }
+
+  /**
+   * Takes up a one-time notice an earlier gateway process opened: its resends stopped with that process, and no reminder
+   * follows. The delivery log tells what is left; each destination gets the attempts it still had, under the logged id.
+   */
+  private _resumeNotice(destinations: AlertDestinationRecord[], event: AlertEvent, incident: string): void {
+    const open = this._store.getAlertIncident(event.workspace.id, incident)
+    if (!open) return
+    const logged = this._store.alertDeliveriesSince(event.workspace.id, { type: event.type, summary: event.title }, open.openedAt)
+    const attempts = (id: string) => logged.filter((entry) => entry.destinationId === id).length
+    // A destination added since then was never due this notice.
+    const left = destinations.filter(({ id, createdAt }) => createdAt <= open.openedAt
+      && !logged.some((entry) => entry.destinationId === id && entry.ok) && attempts(id) <= this._retryDelays.length)
+    this._dispatch(left, { ...event, id: logged[0]?.eventId ?? event.id }, [incident], attempts)
   }
 
   /** Whether an open incident last alerted at `lastSentAt` is due its `repeatMinutes` reminder. */
@@ -430,8 +457,8 @@ export class GatewayAlerts {
     return closed
   }
 
-  /** Delivers `event` about `incidents` to each destination; it supersedes what was sent about them before. */
-  private _dispatch(destinations: AlertDestinationRecord[], event: AlertEvent, incidents: string[]): void {
+  /** Delivers `event` about `incidents` to each destination, after the `attempts` it had; it supersedes what was sent about them before. */
+  private _dispatch(destinations: AlertDestinationRecord[], event: AlertEvent, incidents: string[], attempts: (destinationId: string) => number = () => 0): void {
     if (destinations.length === 0) return
     const dispatch: Dispatch = { keys: incidents.map((incident) => incidentKey(event.workspace.id, incident)), current: true, pending: destinations.length }
     for (const key of dispatch.keys) {
@@ -439,7 +466,7 @@ export class GatewayAlerts {
       if (previous) previous.current = false
       this._dispatches.set(key, dispatch)
     }
-    for (const destination of destinations) void this._deliverWithRetry(destination.id, event, dispatch, 0)
+    for (const destination of destinations) void this._deliverWithRetry(destination.id, event, dispatch, attempts(destination.id))
   }
 
   private async _deliverWithRetry(destinationId: string, event: AlertEvent, dispatch: Dispatch, attempt: number): Promise<void> {

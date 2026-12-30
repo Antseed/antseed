@@ -366,6 +366,8 @@ async function confirmationReaders(scenario: Scenario, flags: string[]): Promise
     readers.push(input.reader)
     return async () => []
   }
+  const { loadConfig } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
   fakeHolder.laneFakes['loadAuditorSetEvents'] = async () => []
   fakeHolder.laneFakes['createVerifierClient'] = () => ({
     provider: { getBlock: async () => null, getNetwork: async () => ({ chainId: 1n }) },
@@ -2015,7 +2017,7 @@ test('a submit with no run to send keeps an earlier submit\'s failure and balanc
   const { loadConfig } = fakeHolder.laneFakes
   fakeHolder.laneFakes['loadConfig'] = async () => loadConfig!()
   fakeHolder.laneFakes['createVerifierClient'] = () => ({ currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), endsAt: scenario.window.endsAt }) })
-  await recordSubmitHealth(scenario.evidenceDir, { errors: [new Error('PINATA_JWT is required')], auditorAddress: AUDITOR, ethBalanceWei: 1n })
+  await recordSubmitHealth(scenario.evidenceDir, { errors: [{ error: new Error('PINATA_JWT is required') }], auditorAddress: AUDITOR, ethBalanceWei: 1n })
   const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
   registerVerifierSubmitCommand(program.command('verifier'))
   await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--skip-version-check'], { from: 'user' })
@@ -2029,6 +2031,63 @@ test('a submit with no run to send keeps an earlier submit\'s failure and balanc
   registerVerifierSubmitCommand(dryRun.command('verifier'))
   await dryRun.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--dry-run', '--skip-version-check'], { from: 'user' }).catch(() => undefined)
   assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.submit, health.submit)
+}))
+
+test('a submit without a run reads the auditor\'s balance: a low one is recorded before the first result, and a top-up too', async () => withScenario(async (scenario) => {
+  const { loadConfig } = fakeHolder.laneFakes
+  fakeHolder.laneFakes['loadConfig'] = async () => {
+    const config = loadConfig!() as { verifier: object }
+    return { ...config, verifier: { ...config.verifier, auditor: AUDITOR } }
+  }
+  fakeHolder.laneFakes['resolveAuditorSigner'] = () => { throw new Error('nothing to sign') }
+  let balance = 1n
+  let whileReading: () => Promise<unknown> = async () => undefined
+  fakeHolder.laneFakes['createVerifierClient'] = () => ({
+    provider: { getBalance: async (address: string) => {
+      assert.equal(address, AUDITOR)
+      await whileReading()
+      return balance
+    } },
+    currentEpochWindow: async () => ({ epoch: BigInt(EPOCH), endsAt: scenario.window.endsAt }),
+  })
+  const submit = async () => {
+    await rm(join(scenario.evidenceDir, '.submit.lock'), { recursive: true, force: true })
+    const program = new Command().exitOverride().option('--data-dir <path>').option('--config <path>')
+    registerVerifierSubmitCommand(program.command('verifier'))
+    await program.parseAsync(['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json'), 'verifier', 'submit', '--yes', '--skip-version-check'], { from: 'user' })
+    const { issues, recovered } = checkVerifier({ health: await readVerifierHealth(scenario.evidenceDir), watchAlive: true }, Date.now())
+    return [issues.map(({ type }) => type), recovered.some(({ type }) => type === 'verifier.gas_ok')]
+  }
+  assert.deepEqual(await submit(), [['verifier.gas_low'], false])
+  balance = 10n ** 18n
+  // A run beside it finishes a model after this submit looked for runs.
+  whileReading = () => updateVerifierHealth(scenario.evidenceDir, (current) => ({
+    epoch: { ...current.epoch!, unsubmittedModels: ['model-a'], unsubmittedAddedAt: { 'model-a': Date.now() } },
+  }))
+  assert.deepEqual(await submit(), [[], true])
+  assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.epoch!.unsubmittedModels, ['model-a'])
+}))
+
+test('a model a submit sent during a run is not listed as pending again when the run\'s next model ends', async () => withScenario(async (scenario) => {
+  scenario.assigned = true
+  scenario.maxConcurrentModels = 1
+  scenario.snapshots = [snapshot([{ ...seller('aa'.repeat(20), ['model-a', 'model-b']), onChainAgentId: 7 } as PeerInfo])]
+  scenario.questionSets = new Set(['model-a', 'model-b'])
+  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+  scenario.firstResult = (model, id) => ({
+    ...closeCallResult(model, id), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1,
+  })
+  const audited: string[] = []
+  let first: string[] | undefined
+  scenario.audit = async (model) => {
+    audited.push(model)
+    if (audited.length !== 2) return
+    first = (await readVerifierHealth(scenario.evidenceDir))!.epoch!.unsubmittedModels
+    await updateVerifierHealth(scenario.evidenceDir, (current) => ({ epoch: { ...current.epoch!, unsubmittedModels: [] } }))
+  }
+  await scenario.run({ confirm: true })
+  assert.deepEqual(first, [audited[0]])
+  assert.deepEqual((await readVerifierHealth(scenario.evidenceDir))!.epoch!.unsubmittedModels, [audited[1]])
 }))
 
 test('a submit whose results are all held rechecks a stuck transaction before it reports it gone', async () => withScenario(async (scenario) => {
@@ -2065,6 +2124,7 @@ test('a submit whose results are all held rechecks a stuck transaction before it
   })
   fakeHolder.laneFakes['loadAuditorSetEvents'] = async () => []
   fakeHolder.laneFakes['loadEpochAuditEvents'] = async () => []
+  fakeHolder.laneFakes['sameCheckFilter'] = () => async () => []
   const submit = async ({ locked = false } = {}) => {
     // A submit keeps its lock until its process exits.
     if (!locked) await rm(join(scenario.evidenceDir, '.submit.lock'), { recursive: true, force: true })

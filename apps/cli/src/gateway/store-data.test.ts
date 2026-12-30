@@ -524,7 +524,7 @@ test('reading one request never scans the whole ledger, with or without statisti
   }
 })
 
-for (const from of [20, 21, 22]) test(`migration v23 from v${from} copies each destination's last delivery, and a verifier delivery after it stays separate`, () => {
+for (const from of [20, 21, 22, 23]) test(`migration v24 from v${from} copies each destination's last delivery, and a verifier delivery after it stays separate`, () => {
   const { dir, cleanup } = tempDir()
   try {
     mkdirSync(join(dir, 'gateway'), { recursive: true })
@@ -542,7 +542,7 @@ for (const from of [20, 21, 22]) test(`migration v23 from v${from} copies each d
 
     const store = new GatewayStore(dir)
     try {
-      assert.equal(store.database.pragma('user_version', { simple: true }), 23)
+      assert.equal(store.database.pragma('user_version', { simple: true }), 24)
       assert.equal(store.getMember('mem_owner')!.joinedAt, from >= 21 ? 7 : 1, 'the join times of v21 are filled in once')
       store.markAlertDestination('dest_plain', { ok: false, error: 'HTTP 502 verifier', verifier: true })
       const plain = store.getAlertDestination('dest_plain')!

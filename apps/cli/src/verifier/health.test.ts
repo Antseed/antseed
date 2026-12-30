@@ -3,16 +3,21 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
-import { serviceHash } from '@antseed/node/payments'
+import { modelHash, serviceHash } from '@antseed/node/payments'
 import { checkVerifier } from '../gateway/alerts/verifier.js'
 import { acquirePidFileLock, LockHeldError } from './atomic-files.js'
 import { readVerifierStatus, writeVerifierRunManifest, writeVerifierStatus, type VerifierRunManifestV1, type VerifierStatusV1 } from './audit-artifacts.js'
 import {
-  addModelAuditProblems, ChainUnreadableError, clearSubmittedModels, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, minConfirmationDeadlineSeconds,
+  addModelAuditProblems, clearSubmittedModels, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError,
   readVerifierHealth, readVerifierHealthFile, recordDepositSufficient, recordFailedRunStatus, recordRunHealth, recordStepExit, recordSubmitHealth, recordWatchProgress,
   updateVerifierHealth, verifierHealthPath, verifierRunLockPath, type RunAuditProblems,
 } from './health.js'
+import { ChainUnreadableError } from './errors.js'
+import { confirmationTargetsByModel, minConfirmationDeadlineSeconds, type PendingConfirmation } from './pending-confirmations.js'
 import { recordSubmittedRuns } from './epoch-submission-record.js'
+import { testPublicationFor } from './test-publication.js'
+import { testTimingFor } from './test-timing.js'
+import { emptyAuditCostSummary } from './proxy-evidence.js'
 import { ReferenceEndpointError } from './model-reference.js'
 import { PreRunError } from './pre-run-checks.js'
 
@@ -254,7 +259,7 @@ test('a run that stops before its status is written leaves a failed one, keeping
 })
 
 test('submits: gas, stuck transactions, RPC errors and other failures', async () => {
-  await recordSubmitHealth(dir, { errors: [new Error('PINATA_JWT is required')], auditorAddress: '0xauditor', ethBalanceWei: 5n })
+  await recordSubmitHealth(dir, { errors: [{ error: new Error('PINATA_JWT is required') }], auditorAddress: '0xauditor', ethBalanceWei: 5n })
   assert.deepEqual([(await submit()).kind, (await submit()).message, (await submit()).ethBalanceWei], ['failed', 'PINATA_JWT is required', '5'])
 
   // Out of gas outranks another model's failure, but only for transaction errors (never upload billing text).
@@ -262,9 +267,9 @@ test('submits: gas, stuck transactions, RPC errors and other failures', async ()
     errors: [{ stage: 'publish', error: coded('Pinata upload failed with HTTP 402: insufficient funds', 'INSUFFICIENT_FUNDS') }],
   })
   assert.equal((await submit()).kind, 'failed')
-  await recordSubmitHealth(dir, { errors: [new Error('insufficient funds on billing account')] })
+  await recordSubmitHealth(dir, { errors: [{ error: new Error('insufficient funds on billing account') }] })
   assert.equal((await submit()).kind, 'failed')
-  await recordSubmitHealth(dir, { errors: [new Error('x'), coded('cannot pay', 'INSUFFICIENT_FUNDS')] })
+  await recordSubmitHealth(dir, { errors: [{ error: new Error('x') }, { error: coded('cannot pay', 'INSUFFICIENT_FUNDS') }] })
   assert.equal((await submit()).kind, 'gas_out')
   await recordSubmitHealth(dir, { errors: [{ stage: 'transaction', error: new Error('insufficient funds for gas * price + value') }] })
   assert.equal((await submit()).kind, 'gas_out')
@@ -273,12 +278,12 @@ test('submits: gas, stuck transactions, RPC errors and other failures', async ()
   await recordSubmitHealth(dir, { errors: [], pendingTxCount: 2 })
   assert.deepEqual([(await submit()).kind, (await submit()).consecutiveStuckTicks, (await submit()).pendingTxCount], ['stuck_tx', 2, 2])
 
-  await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
-  await recordSubmitHealth(dir, { errors: [new Error('wrapped', { cause: coded('x', 'SERVER_ERROR') })] })
+  await recordSubmitHealth(dir, { errors: [{ error: new ChainUnreadableError('x') }] })
+  await recordSubmitHealth(dir, { errors: [{ error: new Error('wrapped', { cause: coded('x', 'SERVER_ERROR') }) }] })
   assert.deepEqual([(await submit()).kind, (await submit()).consecutiveRpcErrors, (await submit()).consecutiveStuckTicks], ['rpc_error', 2, 0])
 
   // Another submit has the data dir: the last outcome stands.
-  await recordSubmitHealth(dir, { errors: [new Error('ignored')], skipped: true }, 99)
+  await recordSubmitHealth(dir, { errors: [{ error: new Error('ignored') }], skipped: true }, 99)
   assert.deepEqual([(await submit()).kind, (await submit()).at], ['rpc_error', 99])
 
   await recordSubmitHealth(dir, { errors: [] })
@@ -361,7 +366,7 @@ test('a run that fails before it tries the lock leaves the active run\'s status 
 
 test('a submit with no run to send clears only an RPC error: any other failure stands', async () => {
   const idle = { errors: [], idle: true, epoch: { epoch: '9', endsAt: 100 }, unsubmittedModels: [] }
-  await recordSubmitHealth(dir, { errors: [new Error('PINATA_JWT is required')], unsentPreviousEpoch: { epoch: '4', summary: 'x' } })
+  await recordSubmitHealth(dir, { errors: [{ error: new Error('PINATA_JWT is required') }], unsentPreviousEpoch: { epoch: '4', summary: 'x' } })
   await recordSubmitHealth(dir, idle)
   assert.deepEqual([(await submit()).ok, (await submit()).kind, (await submit()).message], [false, 'failed', 'PINATA_JWT is required'])
   assert.equal((await submit()).unsentPreviousEpoch, null, 'the epoch after the lost one is over too')
@@ -369,18 +374,18 @@ test('a submit with no run to send clears only an RPC error: any other failure s
   await recordSubmitHealth(dir, { errors: [], pendingTxCount: 1 })
   await recordSubmitHealth(dir, idle)
   assert.deepEqual([(await submit()).kind, (await submit()).consecutiveStuckTicks], ['stuck_tx', 1])
-  await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
+  await recordSubmitHealth(dir, { errors: [{ error: new ChainUnreadableError('x') }] })
   await recordSubmitHealth(dir, idle)
   assert.deepEqual([(await submit()).ok, (await submit()).pendingTxCount], [false, 1], 'also with an RPC error after it')
   await recordSubmitHealth(dir, { errors: [], sent: true })
-  await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
+  await recordSubmitHealth(dir, { errors: [{ error: new ChainUnreadableError('x') }] })
   await recordSubmitHealth(dir, idle)
   assert.deepEqual([(await submit()).ok, (await submit()).consecutiveRpcErrors], [true, 0])
 })
 
 test('a balance a submit did not read keeps the last one of the same wallet', async () => {
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xa', ethBalanceWei: 5n })
-  await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('x')] })
+  await recordSubmitHealth(dir, { errors: [{ error: new ChainUnreadableError('x') }] })
   assert.deepEqual([(await submit()).ethBalanceWei, (await submit()).auditorAddress], ['5', '0xa'])
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xb', ethBalanceWei: null })
   assert.deepEqual([(await submit()).ethBalanceWei, (await submit()).auditorAddress], [null, '0xb'])
@@ -395,7 +400,7 @@ test('a balance a submit did not read keeps the last one of the same wallet', as
 
 test('an epoch that is no number never stops a submit from being recorded', async () => {
   await recordSubmitHealth(dir, { errors: [], unsentPreviousEpoch: { epoch: 'unknown', summary: 'x' } })
-  await recordSubmitHealth(dir, { errors: [new Error('broken')], epoch: { epoch: '9', endsAt: 100 } })
+  await recordSubmitHealth(dir, { errors: [{ error: new Error('broken') }], epoch: { epoch: '9', endsAt: 100 } })
   assert.equal((await submit()).kind, 'failed')
 })
 
@@ -432,7 +437,7 @@ test('recordSubmitHealth refreshes confirmation deadlines when provided and pres
 
   // Anchors confirmationCheckedAt to the observation timestamp instead of the later snapshot write time.
   await recordSubmitHealth(dir, {
-    errors: [new Error('tx timed out')], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: ['model-a'],
+    errors: [{ error: new Error('tx timed out') }], epoch: { epoch: '7', endsAt: 10_000 }, unsubmittedModels: ['model-a'],
     minConfirmationRemainingSec: 300, confirmationCheckedAt: 400,
   }, 1_000)
   assert.equal((await readVerifierHealth(dir))!.epoch!.minConfirmationRemainingSec, 300)
@@ -448,7 +453,7 @@ test('recordSubmitHealth refreshes confirmation deadlines when provided and pres
 test('gas_out stays active across unrelated errors until a fresh top-up or successful send', async () => {
   // Failed for insufficient funds even though balance was above LOW_GAS_WEI (0.001 ETH).
   await recordSubmitHealth(dir, {
-    errors: [coded('insufficient funds for gas', 'INSUFFICIENT_FUNDS')],
+    errors: [{ error: coded('insufficient funds for gas', 'INSUFFICIENT_FUNDS') }],
     auditorAddress: '0xa',
     ethBalanceWei: 1_500_000_000_000_000n,
   }, 100)
@@ -456,7 +461,7 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
   assert.equal((await submit()).ethBalanceAt, 100)
 
   // Next submit fails on initial RPC read before reading balance: gasOut stays active, ethBalanceAt stays stale.
-  await recordSubmitHealth(dir, { errors: [coded('rpc down', 'TIMEOUT')] }, 200)
+  await recordSubmitHealth(dir, { errors: [{ error: coded('rpc down', 'TIMEOUT') }] }, 200)
   assert.equal((await submit()).kind, 'rpc_error')
   assert.equal((await submit()).ethBalanceWei, '1500000000000000')
   assert.equal((await submit()).ethBalanceAt, 100)
@@ -464,7 +469,7 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
 
   // Same balance read before an unrelated error still does not clear gasOut.
   await recordSubmitHealth(dir, {
-    errors: [new Error('PINATA_JWT is required')],
+    errors: [{ error: new Error('PINATA_JWT is required') }],
     auditorAddress: '0xa',
     ethBalanceWei: 1_500_000_000_000_000n,
   }, 300)
@@ -473,7 +478,7 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
 
   // A fresh higher balance above LOW_GAS_WEI clears gasOut.
   await recordSubmitHealth(dir, {
-    errors: [new Error('PINATA_JWT is required')],
+    errors: [{ error: new Error('PINATA_JWT is required') }],
     auditorAddress: '0xa',
     ethBalanceWei: 5_000_000_000_000_000n,
   }, 400)
@@ -482,7 +487,7 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
 
   // A successful on-chain send also clears gasOut even if the balance did not increase.
   await recordSubmitHealth(dir, {
-    errors: [coded('insufficient funds for gas', 'INSUFFICIENT_FUNDS')],
+    errors: [{ error: coded('insufficient funds for gas', 'INSUFFICIENT_FUNDS') }],
     auditorAddress: '0xa',
     ethBalanceWei: 2_000_000_000_000_000n,
   }, 500)
@@ -497,13 +502,13 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
 
   // Out of gas while the balance could not be read: a later reading alone is no proof of a top-up.
   const outOfGas = coded('insufficient funds for gas', 'INSUFFICIENT_FUNDS')
-  await recordSubmitHealth(dir, { errors: [outOfGas], auditorAddress: '0xb' }, 700)
+  await recordSubmitHealth(dir, { errors: [{ error: outOfGas }], auditorAddress: '0xb' }, 700)
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xb', ethBalanceWei: 5_000_000_000_000_000n, idle: true }, 800)
   assert.deepEqual([(await submit()).kind, (await submit()).gasOut], ['gas_out', { at: 700, balanceWei: null }])
 
   // Nor is an older, lower reading of the same signer the balance at the failure.
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xc', ethBalanceWei: 2_000_000_000_000_000n, sent: true }, 900)
-  await recordSubmitHealth(dir, { errors: [outOfGas], auditorAddress: '0xc' }, 1_000)
+  await recordSubmitHealth(dir, { errors: [{ error: outOfGas }], auditorAddress: '0xc' }, 1_000)
   await recordSubmitHealth(dir, { errors: [], auditorAddress: '0xc', ethBalanceWei: 5_000_000_000_000_000n, idle: true }, 1_100)
   const { recovered } = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 1_100)
   assert.ok(!recovered.some((entry) => entry.type === 'verifier.gas_ok'))
@@ -511,21 +516,21 @@ test('gas_out stays active across unrelated errors until a fresh top-up or succe
 
   // The same key read from the data dir first and from a keystore then is the same wallet, so the same balance is no top-up.
   const buyer = { auditorAddress: '0xd', ethBalanceWei: 1_500_000_000_000_000n }
-  await recordSubmitHealth(dir, { errors: [outOfGas], ...buyer, auditorUsesBuyerIdentity: true }, 1_200)
+  await recordSubmitHealth(dir, { errors: [{ error: outOfGas }], ...buyer, auditorUsesBuyerIdentity: true }, 1_200)
   await recordSubmitHealth(dir, { errors: [], ...buyer, auditorUsesBuyerIdentity: false, idle: true }, 1_300)
   const sameKey = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, 1_300)
   assert.deepEqual([sameKey.issues.map((issue) => issue.type), sameKey.recovered], [['verifier.gas_out'], []])
 })
 
-test('minConfirmationDeadlineSeconds picks the soonest target deadline matching the configured service, or null', () => {
-  const targets = new Map([['model-a', new Map([['7', { service: 'model-a' }]])]])
-  assert.equal(minConfirmationDeadlineSeconds([], targets, 10_000, 1_000), null)
+test('minConfirmationDeadlineSeconds picks the soonest deadline of a configured service, or null', () => {
+  const servicesFor = (model: string) => (model === 'model-a' ? ['model-a', 'model-a-fast'] : [])
+  assert.equal(minConfirmationDeadlineSeconds([], servicesFor, 10_000, 1_000), null)
   assert.equal(
     minConfirmationDeadlineSeconds([
-      { mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash('model-a-unconfigured'), turnEndsAt: 2_000 },
-      { mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash('model-a'), turnEndsAt: 6_000 },
-      { mine: true, model: 'model-b', agentId: 8n, serviceHash: serviceHash('model-b'), turnEndsAt: 2_000 },
-    ], targets, 10_000, 1_000),
+      { mine: true, model: 'model-a', serviceHash: serviceHash('model-a-unconfigured'), turnEndsAt: 2_000 },
+      { mine: true, model: 'model-a', serviceHash: serviceHash('model-a'), turnEndsAt: 6_000 },
+      { mine: true, model: 'model-b', serviceHash: serviceHash('model-b'), turnEndsAt: 2_000 },
+    ], servicesFor, 10_000, 1_000),
     5_000,
     'ignores unconfigured service reports for the same model and seller',
   )
@@ -551,4 +556,89 @@ test('a submit that records no health of its own clears the models it sent, but 
   assert.deepEqual(await pending(), ['model-a', 'model-b'], 'another epoch changes nothing')
   await clearSubmittedModels(dir, '7', ['model-a'])
   assert.deepEqual(await pending(), ['model-b'], 'a model audited during the submit stays listed')
+})
+
+test('the confirmation deadline counts every supported service of a seller, not only the one audited first', () => {
+  const waiting = (service: string, turnEndsAt: number) => ({
+    mine: true, model: 'model-a', agentId: 7n, serviceHash: serviceHash(service), modelHash: modelHash('model-a'), turnEndsAt,
+  }) as PendingConfirmation
+  const pending = [waiting('model-a', 9_000), waiting('model-a-fast', 3_000)]
+  const servicesFor = () => ['model-a', 'model-a-fast']
+  assert.equal(confirmationTargetsByModel(pending, servicesFor).get('model-a')!.size, 1, 'one confirmation per seller and model a run')
+  assert.equal(minConfirmationDeadlineSeconds(pending, servicesFor, 10_000, 1_000), 2_000)
+  assert.equal(minConfirmationDeadlineSeconds(pending.map((entry) => ({ ...entry, mine: false })), servicesFor, 10_000, 1_000), null)
+})
+
+test('the snapshot names no RPC host: not the one a local-fork check refuses, nor one in a socket or TLS error', async () => {
+  const rpc = 'https://rpc.private-host.example:8443/key'
+  const refused = [
+    () => testPublicationFor({ directory: '/d', gatewayUrl: 'http://127.0.0.1:1' }, rpc),
+    () => testTimingFor({ sellerRetrySpacingSeconds: 1 }, rpc),
+  ]
+  for (const check of refused) {
+    let error: unknown
+    try { check() } catch (thrown) { error = thrown }
+    assert.match((error as Error).message, /not rpc\.private-host\.example:8443\. Remove it/, 'the operator sees the host locally')
+    await recordSubmitHealth(dir, { errors: [{ error }] })
+    assert.match((await submit()).message!, /must be on this machine \(127\.0\.0\.1 or localhost\), not the configured RPC\. Remove it/)
+    assert.doesNotMatch(await readFile(verifierHealthPath(dir), 'utf8'), /private-host/)
+  }
+  for (const message of [
+    'getaddrinfo ENOTFOUND rpc.private-host.example',
+    'connect ECONNREFUSED rpc.private-host.example:8443',
+    "Hostname/IP does not match certificate's altnames: Host: rpc.private-host.example. is not in the cert's altnames: DNS:private-host.example",
+  ]) assert.doesNotMatch(healthMessage(message), /private-host/, message)
+  assert.equal(healthMessage('connect ECONNREFUSED 127.0.0.1:8377'), 'connect ECONNREFUSED 127.0.0.1:8377', 'this machine says which program is down')
+  assert.match(healthMessage('the chain RPC must be on this machine (127.0.0.1 or localhost), not the default Base RPC'), /not the default Base RPC$/)
+})
+
+test('a model a run adds while a submit is under way stays pending after it', async () => {
+  const epoch = { epoch: '7', endsAt: 10_000 }
+  const add = (model: string, now: number) => updateVerifierHealth(dir, (current) => ({ epoch: epochHealth(current.epoch, { ...epoch, addUnsubmittedModels: [model] }, now) }))
+  const pending = async () => (await readVerifierHealth(dir))!.epoch!.unsubmittedModels
+  await add('model-a', 100)
+  // The submit reads the runs at 200 and sends model-a; model-b's run ends before the submit does.
+  await add('model-b', 300)
+  await recordSubmitHealth(dir, { errors: [], epoch, unsubmittedModels: [], runsReadAt: 200, sent: true }, 400)
+  assert.deepEqual(await pending(), ['model-b'])
+  // Sent before, audited again meanwhile.
+  await add('Model-B', 500)
+  await recordSubmitHealth(dir, { errors: [], epoch, unsubmittedModels: [], runsReadAt: 450, sent: true }, 600)
+  assert.deepEqual(await pending(), ['model-b'])
+  await recordSubmitHealth(dir, { errors: [], epoch, unsubmittedModels: [], runsReadAt: 700, sent: true }, 800)
+  assert.deepEqual(await pending(), [])
+})
+
+test('a submit of one run clears the models it finished, though an older run of the epoch was never submitted', async () => {
+  const [older, latest] = [`0x${'a'.repeat(64)}`, `0x${'b'.repeat(64)}`]
+  const writeRun = async (runId: string, hour: number, sellers: Record<string, string[]>) => {
+    const at = `2026-11-01T${hour}:00:00.000Z`
+    const models = await Promise.all(Object.entries(sellers).map(async ([model, peerIds]) => {
+      const summaryPath = join(dir, `${runId}-${model}.summary.json`)
+      await writeFile(summaryPath, JSON.stringify({
+        version: 1, kind: 'antseed-verifier-model-summary', runId, epoch: '7', model, startedAt: at, completedAt: at, failures: [], skipped: [],
+        cost: emptyAuditCostSummary(),
+        results: peerIds.map((peerId) => ({ peerId, agentId: '7', service: model, status: 'SAME', auditId: `${runId}-${model}-${peerId}`, outcomeReason: null })),
+      }))
+      return { model, summaryPath }
+    }))
+    await writeVerifierRunManifest(dir, {
+      version: 1, kind: 'antseed-verifier-run-manifest', runId, state: 'completed', epoch: '7', epochSource: 'onchain',
+      startedAt: at, completedAt: at, models, modelOrder: Object.keys(sellers),
+    } as unknown as VerifierRunManifestV1)
+  }
+  // model-a: the latest run replaced every result. model-b: one seller only has the older run's.
+  await writeRun(older, 10, { 'model-a': ['p1'], 'model-b': ['p1', 'p2'] })
+  await writeRun(latest, 12, { 'model-a': ['p1'], 'model-b': ['p1'] })
+  const list = () => updateVerifierHealth(dir, () => ({ epoch: epochHealth(undefined, { epoch: '7', endsAt: 1_000, unsubmittedModels: ['model-a', 'model-b'] }) }))
+  const pending = async () => (await readVerifierHealth(dir))!.epoch!.unsubmittedModels
+  await list()
+  await recordSubmittedRuns(dir, '7', [latest])
+  await clearSubmittedModels(dir, '7', ['model-a', 'model-b'], { runIds: [latest], unsubmittedModels: [] })
+  assert.deepEqual(await pending(), ['model-b'])
+  await list()
+  await clearSubmittedModels(dir, '7', ['model-a', 'model-b'], { runIds: [latest], unsubmittedModels: ['model-a'] })
+  assert.deepEqual(await pending(), ['model-a', 'model-b'], 'a result this submit could not send keeps its model listed')
+  await clearSubmittedModels(dir, '7', ['model-a', 'model-b'], { runIds: [older], unsubmittedModels: [] })
+  assert.deepEqual(await pending(), [], 'nothing is left once both are on-chain')
 })

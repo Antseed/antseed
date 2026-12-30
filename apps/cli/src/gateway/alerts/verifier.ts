@@ -33,8 +33,10 @@ const CONFIRMATION_WARNING_SECONDS = 3 * HOUR_SECONDS
 export interface VerifierSnapshot {
   /** Null while a watch that writes no snapshot (an older CLI) runs. */
   health: VerifierHealthV1 | null
-  /** Whether the process `health.watch` names exists. */
+  /** Whether the watch's process exists: the one `health.watch` names or, without it, the one that holds the watch lock. */
   watchAlive: boolean
+  /** A running watch holds the lock but records nothing (an older CLI), so its ticks cannot be checked. */
+  unmonitored?: true
 }
 
 /** Config fields that are only set when the operator configured a verifier (absent in default gateway configs). */
@@ -73,9 +75,13 @@ export function createVerifierReader(options: {
   const alive = (pid: unknown): boolean => Number.isInteger(pid) && Number(pid) > 0 && exists(Number(pid))
   return async () => {
     const health = await readVerifierHealthFile(evidenceDir)
-    if (health?.watch) return { health, watchAlive: alive(health.watch.pid) }
+    if (health?.watch && alive(health.watch.pid)) return { health, watchAlive: true }
     const lock = await readJsonIfExists<{ pid?: unknown }>(verifierWatchLockPath(evidenceDir)).catch(() => null)
-    if (alive(lock?.pid)) return { health, watchAlive: true }
+    if (alive(lock?.pid)) {
+      // The recorded watch is gone and another one runs without a record: its times say nothing about this one.
+      return { health: health && { ...health, watch: undefined }, watchAlive: true, unmonitored: true }
+    }
+    if (health?.watch) return { health, watchAlive: false }
     return configured ? { health, watchAlive: false } : null
   }
 }
@@ -232,15 +238,16 @@ function checkDeadlines(epoch: NonNullable<VerifierHealthV1['epoch']>, now: numb
   }
 }
 
-export function checkVerifier({ health, watchAlive }: VerifierSnapshot, now: number): VerifierCheck {
+export function checkVerifier({ health, watchAlive, unmonitored }: VerifierSnapshot, now: number): VerifierCheck {
   const check: VerifierCheck = { issues: [], superseded: [], recovered: [] }
-  if (!health) return check
   const helpers: VerifierCheckHelpers = {
     add: (issue) => check.issues.push({ incident: issue.type, ...issue }),
     over: (type, ...incidents) => check.recovered.push({ type, incidents }),
     recovered: (entry) => check.recovered.push(entry),
     supersede: (incident) => check.superseded.push(incident),
   }
+  if (unmonitored) helpers.over('verifier.running', 'verifier.stopped')
+  if (!health) return check
   if (health.watch) checkWatch(health.watch, watchAlive, now, helpers)
   if (health.run) checkRun(health.run, helpers)
   if (health.submit) checkSubmit(health.submit, helpers)
@@ -259,6 +266,7 @@ export function verifierSummary(snapshot: VerifierSnapshot, now: number): Verifi
     running: !notStarted && !idle && !issues.some((issue) => issue.type === 'verifier.stopped'),
     ...(notStarted ? { notStarted: true } : {}),
     ...(idle ? { idle: true } : {}),
+    ...(snapshot.unmonitored ? { unmonitored: true } : {}),
     lastTickAt: watch?.lastTickFinishedAt ?? null,
     epoch: snapshot.health?.epoch?.epoch ?? null,
     issues: issues.map(({ type, severity, title, message }) => ({ code: type, severity, title, message })),

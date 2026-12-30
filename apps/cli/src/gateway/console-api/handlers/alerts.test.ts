@@ -296,3 +296,29 @@ test('a workspace has at most twenty alert destinations', async () => {
   assert.equal(over.status, 400)
   assert.equal(store.countAlertDestinations(workspaceId), MAX_ALERT_DESTINATIONS)
 })
+
+test('a console that asks as a workspace admin gets no verifier data, whatever role the caller has by then', async () => {
+  const ws = store.defaultWorkspace()
+  const member = addActiveMember(store, 'Riley', { orgRole: 'member', workspaces: [{ workspaceId: ws.id, role: 'admin' }] })
+  const savedVerifier = verifier
+  verifier = { running: true, lastTickAt: 1_000, epoch: '9', issues: [] }
+  try {
+    store.recordAlertDelivery({ workspaceId: ws.id, destinationId: 'gone', eventId: 'evt_role', eventType: 'verifier.stopped', summary: 'stopped', ok: true, error: null })
+    const read = async (query: string) => {
+      const config = (await call(server.port, 'GET', `${base}${query}`, { who: 'riley' })).body as AlertsConfig
+      const log = (await call(server.port, 'GET', `${base}/deliveries${query}`, { who: 'riley' })).body as AlertDelivery[]
+      return [config.canManageVerifier, config.verifier?.epoch ?? null, log.some((entry) => entry.eventType.startsWith('verifier.'))]
+    }
+    const hidden = [false, null, false]
+    auth.as('riley', memberPrincipal(store, member.id))
+    assert.deepEqual([await read(''), await read('?verifier=omit')], [hidden, hidden])
+    store.updateMember(member.id, { orgRole: 'admin' })
+    auth.as('riley', memberPrincipal(store, member.id))
+    assert.deepEqual([await read(''), await read('?verifier=omit')], [[true, '9', true], hidden], 'promoted: only an explicit read as one shows it')
+    store.updateMember(member.id, { orgRole: 'member' })
+    auth.as('riley', memberPrincipal(store, member.id))
+    assert.deepEqual(await read(''), hidden, 'a full read still needs the role')
+  } finally {
+    verifier = savedVerifier
+  }
+})

@@ -11,6 +11,7 @@ import { auditorRotationForModel } from './audit-assignment.js'
 import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
 import type { AuditCheckId } from './audit-checks.js'
+import { ChainUnreadableError } from './errors.js'
 import { isFreshConfirmation } from './same-check.js'
 import type { TestTimingConfig } from './test-timing.js'
 
@@ -216,7 +217,7 @@ export async function loadBlockTimestamps(
 ): Promise<Map<number, number>> {
   const timestamps = await mapConcurrently(blocks, SETTLED_READ_CONCURRENCY, async (block) => {
     const header = await reader.getBlock(block)
-    if (!header) throw Object.assign(new Error(`block ${block} of an earlier report is unavailable`), { code: 'RPC_UNAVAILABLE' })
+    if (!header) throw new ChainUnreadableError(`block ${block} of an earlier report is unavailable`)
     return [block, header.timestamp] as const
   })
   return new Map(timestamps)
@@ -433,6 +434,29 @@ export function localResultAnswersConfirmation(
   return target.ownReportedAt === null || local.completedAt > target.ownReportedAt
 }
 
+/** The service name a waiting report is for, among the model's configured ones; undefined when this CLI cannot confirm it. */
+function supportedService(
+  entry: Pick<PendingConfirmation, 'model' | 'serviceHash'>, servicesFor: (model: string) => readonly string[],
+): string | undefined {
+  return servicesFor(entry.model).find((name) => normalized(serviceHash(name)) === normalized(entry.serviceHash))
+}
+
+/**
+ * Seconds left to answer the most urgent confirmation this auditor can run, or null when none waits. Every supported
+ * service counts, also one `confirmationTargetsByModel` leaves to a later run: its turn ends all the same.
+ */
+export function minConfirmationDeadlineSeconds(
+  pending: ReadonlyArray<Pick<PendingConfirmation, 'mine' | 'model' | 'serviceHash' | 'turnEndsAt'>>,
+  servicesFor: (model: string) => readonly string[],
+  epochEndsAt: number,
+  nowSec: number,
+): number | null {
+  const remaining = pending
+    .filter((entry) => entry.mine && supportedService(entry, servicesFor) !== undefined)
+    .map((entry) => Math.min(entry.turnEndsAt ?? Infinity, epochEndsAt) - nowSec)
+  return remaining.length > 0 ? Math.min(...remaining) : null
+}
+
 /**
  * The confirmations a model's run must cover, by seller agent id: the service each waiting report
  * is for, among the model's configured service names. Only confirmations that are `mine`; a report
@@ -445,7 +469,7 @@ export function confirmationTargetsByModel(
   const byModel = new Map<string, Map<string, ConfirmationTarget>>()
   for (const entry of pending) {
     if (!entry.mine) continue
-    const service = servicesFor(entry.model).find((name) => normalized(serviceHash(name)) === normalized(entry.serviceHash))
+    const service = supportedService(entry, servicesFor)
     if (!service) continue
     let agents = byModel.get(entry.model)
     if (!agents) {

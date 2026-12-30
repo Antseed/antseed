@@ -35,7 +35,7 @@ test('a host has a verifier while a watch holds the lock or once one has recorde
     assert.equal(await read(true), null)
     await mkdir(evidenceDir, { recursive: true })
     await writeFile(join(evidenceDir, '.watch.lock'), JSON.stringify({ pid: 42 }))
-    assert.deepEqual(await read(true), { health: null, watchAlive: true })
+    assert.deepEqual(await read(true), { health: null, watchAlive: true, unmonitored: true })
     assert.equal(await read(false), null, 'a lock a dead process left')
 
     // A `verifier run` by hand is no verifier service.
@@ -43,6 +43,7 @@ test('a host has a verifier while a watch holds the lock or once one has recorde
     assert.equal(await read(false), null)
     await writeFile(join(evidenceDir, 'health.json'), JSON.stringify({ version: 1, updatedAt: NOW, watch: watch() }))
     assert.equal((await read(false))?.watchAlive, false, 'a crashed watch is still reported')
+    await rm(join(evidenceDir, '.watch.lock'))
     for (const pid of [0, -1, '42']) {
       await writeFile(join(evidenceDir, 'health.json'), JSON.stringify({ version: 1, updatedAt: NOW, watch: { ...watch(), pid } }))
       assert.equal((await read(true))?.watchAlive, false, `${pid} is no process id`)
@@ -239,4 +240,36 @@ test('the console summary lists the issues without their data', () => {
   assert.deepEqual(oneShotDone, { running: false, idle: true, lastTickAt: NOW - 2 * MINUTE, epoch: '7', issues: [] })
   const oneShotRunning = verifierSummary(snapshot({ watch: watch({ once: true }), epoch: epoch() }, true), NOW)
   assert.deepEqual(oneShotRunning, { running: true, lastTickAt: NOW - 2 * MINUTE, epoch: '7', issues: [] })
+})
+
+test('a watch that holds the lock without a record of its own runs unmonitored, whatever an earlier watch recorded', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-gateway-verifier-'))
+  try {
+    const evidenceDir = join(dir, 'verifier', 'evidence')
+    await mkdir(evidenceDir, { recursive: true })
+    const read = async (pids: number[]) => (await createVerifierReader({ dataDir: dir, env: {}, alive: (pid) => pids.includes(pid) })())!
+    // A watch of this CLI (42) crashed long ago; one of an older CLI (43) was started since.
+    const stale = watch({ lastTickStartedAt: NOW - 50 * HOUR, lastTickFinishedAt: NOW - 49 * HOUR })
+    await writeFile(join(evidenceDir, 'health.json'), JSON.stringify({ version: 1, updatedAt: NOW, watch: stale, run: run(), epoch: epoch() }))
+    await writeFile(join(evidenceDir, '.watch.lock'), JSON.stringify({ pid: 43 }))
+
+    const legacy = await read([43])
+    const { issues, recovered } = checkVerifier(legacy, NOW)
+    assert.deepEqual(issues.map((issue) => issue.type), ['verifier.run_failed'], 'what runs recorded still counts')
+    assert.deepEqual(recovered.find((entry) => entry.type === 'verifier.running')?.incidents, ['verifier.stopped'])
+    const summary = verifierSummary(legacy, NOW)
+    assert.deepEqual([summary.running, summary.unmonitored, summary.notStarted, summary.lastTickAt, summary.epoch], [true, true, undefined, null, '7'])
+
+    // Without any snapshot, too.
+    await rm(join(evidenceDir, 'health.json'))
+    assert.deepEqual(verifierSummary(await read([43]), NOW), { running: true, unmonitored: true, lastTickAt: null, epoch: null, issues: [] })
+    assert.deepEqual(checkVerifier(await read([43]), NOW).recovered.map((entry) => entry.type), ['verifier.running'])
+
+    // A monitored watch, and one that is gone with its lock left behind.
+    await writeFile(join(evidenceDir, 'health.json'), JSON.stringify({ version: 1, updatedAt: NOW, watch: watch() }))
+    assert.equal(verifierSummary(await read([42, 43]), NOW).unmonitored, undefined)
+    assert.deepEqual(checkVerifier(await read([]), NOW).issues.map((issue) => issue.type), ['verifier.stopped'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

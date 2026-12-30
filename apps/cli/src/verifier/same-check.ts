@@ -2,6 +2,7 @@ import { posix } from 'node:path'
 import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { VERIFIER_VERDICT, modelHash, serviceHash as hashService, type ModelAuditedEvent, type ServiceAuditedEvent } from '@antseed/node/payments'
+import { ChainUnreadableError } from './errors.js'
 import type { ConfirmationTarget } from './pending-confirmations.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import {
@@ -136,7 +137,7 @@ export function createPublishedFlagReader(chain: PublishedFlagChain, fetchText: 
     reportRound: (agentId, service) => chain.reportRound(agentId, service),
     blockTimestamp: async (blockNumber) => {
       const block = await chain.provider.getBlock(blockNumber)
-      if (!block) throw Object.assign(new Error(`block ${blockNumber} is unavailable`), { code: 'RPC_UNAVAILABLE' })
+      if (!block) throw new ChainUnreadableError(`block ${blockNumber} is unavailable`)
       return block.timestamp
     },
   }

@@ -722,6 +722,8 @@ export interface VerifierAlertSummary {
   notStarted?: boolean
   /** True when the latest run was `antseed verifier watch --once` and has finished (process exited on purpose). */
   idle?: boolean
+  /** True while a `watch` from an older CLI runs: it records no ticks, so nothing is alerted when it stops or hangs. */
+  unmonitored?: boolean
   /** Present when the gateway could not read the verifier health snapshot (permissions, corrupt JSON, I/O error). */
   readError?: string
   /** When its last finished tick ended; null before the first one. */

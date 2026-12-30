@@ -9,6 +9,7 @@ import {
 } from '../../services/alerts.js'
 import { canAccessVerifierAlerts, requestActor, requireWorkspaceAccess } from '../access.js'
 import type { ConsoleDeps } from '../deps.js'
+import type { WorkspaceRecord } from '../../store.js'
 import { ConsoleError, respond, type ConsoleRequest, type ConsoleRouter } from '../router.js'
 import { asObject } from '../serialize.js'
 import type { AlertDelivery, AlertDestination, AlertDestinationCreated, AlertDestinationInput, AlertsConfig, AlertSettings, AlertSettingsInput, AlertTestResult } from '../types.js'
@@ -24,9 +25,17 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
     return found
   }
 
+  /** What the caller may do with verifier alerts, checked on every request. */
+  const destinationAccess = (request: ConsoleRequest, ws: WorkspaceRecord) => ({ allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) })
+
+  /** The same for a read. `?verifier=omit` leaves verifier data out whatever the role: a console that asks as a workspace admin caches the answer as one. */
+  const readAccess = (request: ConsoleRequest, ws: WorkspaceRecord) => (
+    request.query.get('verifier') === 'omit' ? { allowVerifier: false } : destinationAccess(request, ws)
+  )
+
   router.add('GET', '/workspaces/:id/alerts', async (request): Promise<AlertsConfig> => {
     const ws = workspace(request)
-    const allowVerifier = canAccessVerifierAlerts(store, request.principal, ws)
+    const { allowVerifier } = readAccess(request, ws)
     const verifier = allowVerifier ? (await deps.alerts?.verifier?.() ?? null) : null
     return {
       settings: alertSettingsView(store.getAlertSettings(ws.id)),
@@ -47,7 +56,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
     const ws = workspace(request)
     const created: AlertDestinationCreated = createAlertDestination(
       deps, requestActor(deps, request), ws, asObject(request.body) as Partial<AlertDestinationInput>,
-      { allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) },
+      destinationAccess(request, ws),
     )
     return respond(201, created)
   })
@@ -56,7 +65,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
     const ws = workspace(request)
     return updateAlertDestination(
       deps, requestActor(deps, request), ws, request.params['dest'] ?? '', asObject(request.body) as Partial<AlertDestinationInput>,
-      { allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) },
+      destinationAccess(request, ws),
     )
   })
 
@@ -64,7 +73,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
     const ws = workspace(request)
     return rotateAlertSigningSecret(
       deps, requestActor(deps, request), ws, request.params['dest'] ?? '',
-      { allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) },
+      destinationAccess(request, ws),
     )
   })
 
@@ -72,7 +81,7 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
     const ws = workspace(request)
     const destination = requireManageableAlertDestination(
       deps, ws, request.params['dest'] ?? '',
-      { allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) },
+      destinationAccess(request, ws),
     )
     if (!deps.alerts) throw new ConsoleError(503, 'alerts_unavailable', 'Alerts are not running in this gateway.')
     return deps.alerts.sendTest(destination)
@@ -82,13 +91,14 @@ export function registerAlertRoutes(router: ConsoleRouter, deps: ConsoleDeps): v
     const ws = workspace(request)
     deleteAlertDestination(
       deps, requestActor(deps, request), ws, request.params['dest'] ?? '',
-      { allowVerifier: canAccessVerifierAlerts(store, request.principal, ws) },
+      destinationAccess(request, ws),
     )
     return { ok: true }
   })
 
   router.add('GET', '/workspaces/:id/alerts/deliveries', async (request): Promise<AlertDelivery[]> => {
     const ws = workspace(request)
-    return store.listAlertDeliveries(ws.id, { includeVerifier: canAccessVerifierAlerts(store, request.principal, ws) }).map(alertDeliveryView)
+    const { allowVerifier } = readAccess(request, ws)
+    return store.listAlertDeliveries(ws.id, { includeVerifier: allowVerifier }).map(alertDeliveryView)
   })
 }

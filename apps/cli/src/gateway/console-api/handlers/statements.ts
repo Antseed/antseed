@@ -9,7 +9,7 @@
 import type { AntsChainConfig } from '@antseed/ants'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { ChainReadCache } from '../../../proxy/chain-read-cache.js'
-import { withDeadlineFallback } from '../../deadline.js'
+import { withDeadlineFallback } from '../../../deadline.js'
 import { errorMessage } from '../../errors.js'
 import { listNetworkPeers } from '../../services/network.js'
 import {

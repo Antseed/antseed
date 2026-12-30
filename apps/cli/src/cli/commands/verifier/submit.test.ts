@@ -8,7 +8,8 @@ import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, P
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
 import { VerifierEventCache, type RawEventSource } from '../../../verifier/event-cache.js'
 import type { ModelAuditedEvent } from '@antseed/node/payments'
-import { ChainUnreadableError, epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
+import { ChainUnreadableError } from '../../../verifier/errors.js'
+import { epochHealth, readVerifierHealth, recordSubmitHealth, updateVerifierHealth, type SubmitReport } from '../../../verifier/health.js'
 import { loadBlockTimestamps } from '../../../verifier/pending-confirmations.js'
 import { createPublishedFlagReader } from '../../../verifier/same-check.js'
 import { webhookBody } from '../../../gateway/alerts/channels.js'
@@ -16,7 +17,7 @@ import { verifierIssueEvent } from '../../../gateway/alerts/events.js'
 import { checkVerifier, verifierSummary } from '../../../gateway/alerts/verifier.js'
 import {
   applyNothingToSend, applySendTallyToReport, earlierAttemptToCheck, everythingOnChain, ownEpochSubmissions,
-  readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckAuditBeforeSend, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch, rereadBalanceAfterSend,
+  readIdleGasTelemetry, readLiveConfirmationDeadline, readSubmitGasTelemetry, recheckAuditBeforeSend, RunInProgressError, recheckStuckSubmitOnIdle, recordSubmitCatch, rereadBalanceAfterSend,
   sameSellerResults, sendModelAudits, shouldRecordSubmitHealth, standingSubmissions, SubmissionCancelledError, unsubmittedModelsFor, withLedgerKey,
   type SendLoopDeps,
 } from './submit.js'
@@ -460,7 +461,7 @@ test('a slow failed submit anchors confirmation deadlines to when they were read
 
     // Send fails after 70 minutes without running the post-submit refresh.
     const report: SubmitReport = {
-      errors: [new Error('receipt timeout')],
+      errors: [{ error: new Error('receipt timeout') }],
       epoch: { epoch: '3', endsAt: ENDS_AT },
       unsubmittedModels: ['model-a'],
       minConfirmationRemainingSec: read.minConfirmationRemainingSec,
@@ -689,7 +690,7 @@ test('declining the interactive submit prompt preserves previous submit health w
     assert.deepEqual(afterHealthyCancel.issues, [])
 
     // Previously failed -> cancel must not clear or recover verifier.submit_failed.
-    await recordSubmitHealth(dir, { errors: [new Error('rpc broke')] }, 40)
+    await recordSubmitHealth(dir, { errors: [{ error: new Error('rpc broke') }] }, 40)
     const cancelFromFailed: SubmitReport = { errors: [] }
     recordSubmitCatch(cancelFromFailed, new SubmissionCancelledError())
     await recordSubmitHealth(dir, cancelFromFailed, 50)
@@ -810,7 +811,7 @@ test('an idle submit checks only the wallet that sent the pending transaction', 
     assert.deepEqual(await idle(pending), [[buyer], 'stuck_tx'])
     const switched = { auditorAddress: keystore, auditorUsesBuyerIdentity: false }
     assert.deepEqual(await idle(pending, switched), [[buyer], 'stuck_tx'])
-    await recordSubmitHealth(dir, { errors: [new ChainUnreadableError('no chain')], ...switched })
+    await recordSubmitHealth(dir, { errors: [{ error: new ChainUnreadableError('no chain') }], ...switched })
     assert.deepEqual(await idle(pending, switched), [[buyer], 'stuck_tx'])
     assert.ok(!(await recovered()).includes('verifier.submit_ok'))
     assert.deepEqual(await idle({ [buyer]: 0 }), [[buyer], 'ok'])
@@ -960,4 +961,43 @@ test('a submit with nothing to send reports no gas, stuck or failed alert as ove
       await rm(dir, { recursive: true, force: true })
     }
   }
+})
+
+test('a confirmed send with enough ETH left ends an out-of-gas alert, though another model of the batch failed', async () => {
+  const enough = 2_000_000_000_000_000n
+  const outOfGas = { stage: 'transaction' as const, error: new Error('insufficient funds for gas * price + value') }
+  const reverted = { stage: 'transaction' as const, error: new Error('execution reverted') }
+  const cases: Array<{ name: string; failure: typeof reverted; after: () => Promise<bigint>; ends: boolean }> = [
+    { name: 'enough left', failure: reverted, after: async () => enough - 1n, ends: true },
+    { name: 'too little left', failure: reverted, after: async () => 1n, ends: false },
+    { name: 'not read again', failure: reverted, after: async () => { throw new Error('RPC down') }, ends: false },
+    { name: 'the next one cannot pay', failure: outOfGas, after: async () => enough - 1n, ends: false },
+  ]
+  for (const { name, failure, after, ends } of cases) {
+    const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-gas-out-'))
+    try {
+      const wallet = { auditorAddress: '0x00000000000000000000000000000000000000Aa', ethBalanceWei: enough }
+      await recordSubmitHealth(dir, { errors: [outOfGas], ...wallet })
+      const report: SubmitReport = { errors: [failure], sent: true, ...wallet }
+      await rereadBalanceAfterSend(report, { submitted: 1, notMined: 0, failures: [failure] }, after)
+      await recordSubmitHealth(dir, report)
+      const { issues, recovered } = checkVerifier({ health: (await readVerifierHealth(dir))!, watchAlive: true }, Date.now())
+      assert.equal(!issues.some(({ type }) => type === 'verifier.gas_out'), ends, name)
+      assert.equal(recovered.some(({ type }) => type === 'verifier.gas_ok'), ends, name)
+      if (ends) assert.deepEqual(issues.map(({ type }) => type), ['verifier.submit_failed'], 'the other failure is still reported')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('the balance of a submit without a run is best effort: an unknown address, a failed read or a hanging one records none', async () => {
+  const address = '0x00000000000000000000000000000000000000Aa'
+  const signer = async () => ({ address, source: 'keystore' as const })
+  assert.deepEqual(await readIdleGasTelemetry(signer, async () => 5n), { auditorAddress: address, auditorUsesBuyerIdentity: false, ethBalanceWei: 5n })
+  const unread = async (): Promise<bigint> => { throw new Error('not read') }
+  assert.deepEqual(await readIdleGasTelemetry(async () => null, unread), {})
+  assert.deepEqual(await readIdleGasTelemetry(async () => { throw new Error('locked') }, unread), {})
+  assert.deepEqual(await readIdleGasTelemetry(signer, unread), {})
+  assert.deepEqual(await readIdleGasTelemetry(signer, () => new Promise(() => undefined), 10), {})
 })

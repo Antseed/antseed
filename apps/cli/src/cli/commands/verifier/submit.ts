@@ -36,7 +36,7 @@ import {
 } from '../../../verifier/model-audit.js'
 import { readVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
 import { prepareAuditPublication, publishVerificationToPinata } from '../../../verifier/ipfs-publication.js'
-import { isLocalUrl, publishVerificationToDirectory, testPublicationFor } from '../../../verifier/test-publication.js'
+import { isLocalUrl, localRpcRequired, publishVerificationToDirectory, testPublicationFor } from '../../../verifier/test-publication.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
 import { verifierTestTiming } from './run.js'
 
@@ -46,18 +46,20 @@ import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
 import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
-import { resolveAuditorAddress, resolveAuditorSigner, type AuditorSigner, type AuditorSource } from './auditor-identity.js'
+import { resolveAuditorAddress, resolveAuditorSigner, signerAddressWithoutUnlock, type AuditorSigner, type AuditorSource } from './auditor-identity.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
 import {
-  ChainUnreadableError, clearSubmittedModels, isVerifierWatchChild, minConfirmationDeadlineSeconds, readVerifierHealth, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath,
+  clearSubmittedModels, isVerifierWatchChild, readVerifierHealth, recordSubmitHealth, verifierEvidenceDir, verifierRunLockPath,
   warnUnsentPreviousEpoch as discoverUnsentPreviousEpoch,
   type SubmitErrorStage, type SubmitReport, type SubmitStageError, type VerifierHealthV1,
 } from '../../../verifier/health.js'
+import { ChainUnreadableError } from '../../../verifier/errors.js'
+import { withDeadlineFallback } from '../../../deadline.js'
 import { getGlobalOptions } from '../types.js'
 import {
-  confirmationTargetsByModel, dropSettledConfirmations, epochReports, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, ownResultTallies, pendingConfirmations, waitingReportBlocks,
+  dropSettledConfirmations, epochReports, loadBlockTimestamps, loadDisputedSellers, loadEpochAuditEvents, minConfirmationDeadlineSeconds, ownResultTallies, pendingConfirmations, waitingReportBlocks,
   type EpochReport, type PendingConfirmation,
 } from '../../../verifier/pending-confirmations.js'
 import { alreadyOnChainFilter, revocationPositions } from '../../../verifier/submission-delta.js'
@@ -205,6 +207,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
           // Print any rollover warning on dry/scoped runs without writing health.json or consuming the notice for watch.
           await warnUnsentPreviousEpoch(evidenceDir, currentEpoch, undefined, async () => false)
         }
+        report.runsReadAt = Date.now()
         const merged = await epochSubmissionManifest(evidenceDir, currentEpoch, testTiming)
         manifest = merged?.manifest ?? null
         sourceRunIds = merged?.runIds ?? []
@@ -215,6 +218,10 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         console.log('Nothing to submit: no verifier run completed this epoch yet.')
         report.unsubmittedModels = []
         report.idle = true
+        if (!report.skipped) Object.assign(report, await readIdleGasTelemetry(
+          () => signerAddressWithoutUnlock({ config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore }),
+          (address) => verifierClient.provider.getBalance(address),
+        ))
         await recheckStuckSubmit()
         return
       }
@@ -244,7 +251,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
         const rpcUrl = config.payments?.crypto ? requireCryptoConfig(config, rpcOverride ? { rpcUrl: rpcOverride } : {}).rpcUrl : undefined
         if (!isLocalUrl(rpcUrl)) {
           throw new Error(`run ${manifest.runId} waited less than the audit rules (verifier.testTiming), so it is submitted only to a local fork: `
-            + `the chain RPC must be on this machine (127.0.0.1 or localhost), not ${rpcUrl ? new URL(rpcUrl).host : 'the default Base RPC'}`)
+            + localRpcRequired(rpcUrl))
         }
       }
       const pinataJwt = publishIpfs && !testPublication ? process.env['PINATA_JWT']?.trim() : undefined
@@ -517,6 +524,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const toSubmit = pending.filter((entry) => !entry.alreadySubmitted)
       const heldModels = decisions.filter((row) => row.decision === 'held').map((row) => row.model)
       report.unsubmittedModels = unsubmittedModelsFor(toSubmit, ledger, heldModels)
+      report.runIds = sourceRunIds
       if (options.dryRun) {
         // What the preparation decided, row by row, for a dry-run report. Best effort: a failed write warns and the dry
         // run is otherwise unchanged.
@@ -591,7 +599,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
             + 'Nothing is sent until they are mined or dropped, so no audit goes out twice; the next `antseed verifier submit` or watch tick checks again. '
             + 'If one stays stuck, replace it: send 0 ETH to your own address on the same nonce (`cast nonce --block latest <address>`) with a higher fee, '
             + 'or wait until the RPC drops it. Results not sent by the end of the epoch are lost.'))
-        if (stillPending === null) report.errors.push(new ChainUnreadableError('could not read whether the auditor wallet has a pending transaction'))
+        if (stillPending === null) report.errors.push({ error: new ChainUnreadableError('could not read whether the auditor wallet has a pending transaction') })
         else report.pendingTxCount = stillPending
         process.exitCode = 1
         return
@@ -717,10 +725,9 @@ export async function readLiveConfirmationDeadline(input: {
   servicesFor: (model: string) => readonly string[]
 }): Promise<{ live: PendingConfirmation[]; minConfirmationRemainingSec: number | null; confirmationCheckedAt: number }> {
   const live = await input.dropSettled(await input.pending(input.events, input.nowSec))
-  const targets = confirmationTargetsByModel(live, input.servicesFor)
   return {
     live,
-    minConfirmationRemainingSec: minConfirmationDeadlineSeconds(live, targets, input.endsAt, input.nowSec),
+    minConfirmationRemainingSec: minConfirmationDeadlineSeconds(live, input.servicesFor, input.endsAt, input.nowSec),
     confirmationCheckedAt: input.observedAt ?? Date.now(),
   }
 }
@@ -802,7 +809,7 @@ function withSubmitHealth(
       const outOfScope = !recordsHealth && !options.dryRun && !options.publishOnly
       const before = outOfScope ? (await readVerifierHealth(evidenceDir))?.epoch : undefined
       await submit(options, { globalOptions, config, evidenceDir, report })
-      if (before) await clearSubmittedModels(evidenceDir, before.epoch, before.unsubmittedModels)
+      if (before) await clearSubmittedModels(evidenceDir, before.epoch, before.unsubmittedModels, report)
     } catch (error) {
       recordSubmitCatch(report, error)
       throw error
@@ -941,7 +948,7 @@ export async function readSubmitGasTelemetry(input: {
   skipped: boolean
   address: string
   source: AuditorSource | AuditorSigner['source']
-  getBalance: (address: string) => Promise<bigint>
+  getBalance: (address: string) => Promise<bigint | null>
 }): Promise<Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei'>> {
   if (input.skipped) return {}
   return {
@@ -951,20 +958,35 @@ export async function readSubmitGasTelemetry(input: {
   }
 }
 
+/** How long a balance reading that only feeds alerts may hold up a submit. */
+const BALANCE_READ_TIMEOUT_MS = 5_000
+
+/**
+ * The gas telemetry of a submit with no run to send, so a wallet that is low is alerted before its first result is ready,
+ * and a top-up ends the alert. Best effort: nothing when the signer's address or balance cannot be read in time.
+ */
+export async function readIdleGasTelemetry(
+  signer: () => Promise<Pick<AuditorSigner, 'address' | 'source'> | null>,
+  getBalance: (address: string) => Promise<bigint>,
+  timeoutMs = BALANCE_READ_TIMEOUT_MS,
+): Promise<Pick<SubmitReport, 'auditorAddress' | 'auditorUsesBuyerIdentity' | 'ethBalanceWei'>> {
+  const found = await signer().catch(() => null)
+  if (!found) return {}
+  const telemetry = await readSubmitGasTelemetry({
+    skipped: false, ...found, getBalance: (address) => withDeadlineFallback(() => getBalance(address), timeoutMs, null),
+  })
+  return telemetry.ethBalanceWei === null ? {} : telemetry
+}
+
 /**
  * Reads the balance once more after a batch that may have broadcast something, since its gas came out of the first
  * reading. A reading that fails, takes too long or cannot include the batch yet ends no gas alert.
  */
 export async function rereadBalanceAfterSend(
-  report: SubmitReport, tally: Pick<SendLoopTally, 'submitted' | 'notMined' | 'failures'>, getBalance: () => Promise<bigint>, timeoutMs = 5_000,
+  report: SubmitReport, tally: Pick<SendLoopTally, 'submitted' | 'notMined' | 'failures'>, getBalance: () => Promise<bigint>, timeoutMs = BALANCE_READ_TIMEOUT_MS,
 ): Promise<void> {
   if (tally.submitted === 0 && !tally.failures.some((failure) => failure.stage === 'transaction')) return
-  let timer: NodeJS.Timeout | undefined
-  const after = await Promise.race([
-    getBalance().catch(() => null),
-    new Promise<null>((resolve) => { timer = setTimeout(resolve, timeoutMs, null) }),
-  ])
-  clearTimeout(timer)
+  const after = await withDeadlineFallback(() => getBalance().catch(() => null), timeoutMs, null)
   // Unchanged after a send: the RPC node is behind.
   report.ethBalanceBeforeSend = after === null || after === report.ethBalanceWei || tally.notMined > 0
   if (after !== null) report.ethBalanceWei = after

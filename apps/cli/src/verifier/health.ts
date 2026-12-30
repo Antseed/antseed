@@ -6,10 +6,11 @@
 import { join } from 'node:path'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node'
-import { ReceiptWaitTimeoutError, serviceHash } from '@antseed/node/payments'
+import { ReceiptWaitTimeoutError } from '@antseed/node/payments'
 import { redactUrlsIn } from '../proxy/chain-rpc.js'
 import { acquirePidFileLock, isPidFileLockHeld, LockHeldError, writeJsonAtomic, type FileLock } from './atomic-files.js'
 import { readVerifierRunManifest, readVerifierStatus, writeVerifierStatus, type VerifierStatusV1 } from './audit-artifacts.js'
+import { heldForConfirmationRecheck, loadEpochState } from './epoch-plan.js'
 import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage } from './epoch-submission-record.js'
 import { failureBlame } from './failure-blame.js'
 import {
@@ -89,11 +90,11 @@ async function writeVerifierHealthUpdate(
   }
 }
 
-/** Merges the sections `change` returns into the snapshot, or skips writing when `change` returns null. Never throws. */
+/** Merges the sections `change` returns into the snapshot, or skips writing when `change` returns null. Never throws; false when it could not write. */
 export async function updateVerifierHealth(
   evidenceDir: string, change: (current: VerifierHealthV1) => Partial<Omit<VerifierHealthV1, 'version' | 'updatedAt'>> | null, now = Date.now(),
-): Promise<void> {
-  await writeVerifierHealthUpdate(evidenceDir, change, now)
+): Promise<boolean> {
+  return writeVerifierHealthUpdate(evidenceDir, change, now)
 }
 
 /** Records a missed-previous-epoch notice into `submit.unsentPreviousEpoch` (used on epoch rollover). */
@@ -190,6 +191,14 @@ export function healthMessage(error: unknown): string {
       /\bPinata upload failed with HTTP (\d{3})\b[\s\S]*/i,
       (_, status: string) => upstreamHttpAlertMessage('Pinata upload failed with', Number(status), 'PINATA_JWT', 'Pinata plan or billing'),
     )
+    // A JSON parser quotes the body it could not read, so nothing after it is kept.
+    .replace(/\bOpenRouter [^()]+?\s*(?:\([^)]*\)\s*)?failed after \d+ attempts;\s*last: the response \(\d+ bytes\) was not valid JSON\b[\s\S]*/i, 'Reference catalog returned invalid JSON')
+    .replace(/\b(was not valid JSON):[\s\S]*/i, '$1')
+    .replace(/\bUnexpected token [\s\S]*\bis not valid JSON\b/i, 'the response was not valid JSON')
+    // Hosts named without a scheme, which no URL pattern finds: the RPC a local-fork check refuses, and socket and TLS errors.
+    .replace(/(\bmust be on this machine \(127\.0\.0\.1 or localhost\)), not (?!the default Base RPC)\S+?(?=\.?(?:\s|$))/i, '$1, not the configured RPC')
+    .replace(/\b(getaddrinfo [A-Z_]+|connect E[A-Z]+) (?!127\.|localhost\b|::1)[^\s,;)]+/g, '$1 [host]')
+    .replace(/\b(does not match certificate's altnames):[\s\S]*/i, '$1')
   return sanitizeOutcomeSummary(redactUrlsIn(stripped)
     .replace(PROBE_BANK_UNUSABLE, "the probe bank for epoch $1 cannot be used; move the model's epoch probe bank folder aside and run again to build a new one")
     .replace(/`/g, '')
@@ -217,37 +226,13 @@ export function isRpcError(error: unknown): boolean {
   return errorCodes(error).some((code) => RPC_CODES.has(code))
 }
 
-/** The chain could not be read, so nothing was audited. */
-export class ChainUnreadableError extends Error {
-  readonly code = 'RPC_UNAVAILABLE'
-}
-
-/** Seconds left to answer the most urgent confirmation this auditor can run, or null when none waits. */
-export function minConfirmationDeadlineSeconds(
-  pending: ReadonlyArray<{ mine: boolean; model: string; agentId: bigint; serviceHash?: string; turnEndsAt: number | null }>,
-  targets: ReadonlyMap<string, ReadonlyMap<string, { service?: string }>>,
-  epochEndsAt: number,
-  nowSec: number,
-): number | null {
-  let earliest: number | null = null
-  for (const entry of pending) {
-    if (!entry.mine) continue
-    const target = targets.get(entry.model)?.get(entry.agentId.toString())
-    if (!target) continue
-    if (target.service !== undefined) {
-      if (!entry.serviceHash || entry.serviceHash.toLowerCase() !== serviceHash(target.service).toLowerCase()) continue
-    }
-    const remaining = Math.min(entry.turnEndsAt ?? Infinity, epochEndsAt) - nowSec
-    if (earliest === null || remaining < earliest) earliest = remaining
-  }
-  return earliest
-}
-
 /** Records the current epoch; what is known about its submissions and confirmations is kept within the epoch. */
 export function epochHealth(
   current: EpochHealth | undefined,
   next: Pick<EpochHealth, 'epoch' | 'endsAt'> & {
     unsubmittedModels?: string[]
+    /** Unix ms when the submit that reports `unsubmittedModels` read the epoch's runs: models a run added since are kept. */
+    runsReadAt?: number
     addUnsubmittedModels?: readonly string[]
     minConfirmationRemainingSec?: number | null
     /** Unix ms when `minConfirmationRemainingSec` was observed; defaults to `now`. */
@@ -258,11 +243,21 @@ export function epochHealth(
   now = Date.now(),
 ): EpochHealth {
   const known = current?.epoch === next.epoch ? current : undefined
-  const base = next.unsubmittedModels ?? known?.unsubmittedModels ?? []
-  const unsubmittedModels = [...base]
-  for (const model of next.addUnsubmittedModels ?? []) {
+  const knownAddedAt = known?.unsubmittedAddedAt ?? {}
+  const { runsReadAt, addUnsubmittedModels = [] } = next
+  const kept = next.unsubmittedModels === undefined ? known?.unsubmittedModels ?? []
+    : runsReadAt === undefined ? []
+      : (known?.unsubmittedModels ?? []).filter((model) => (knownAddedAt[model.toLowerCase()] ?? 0) >= runsReadAt)
+  const unsubmittedModels: string[] = []
+  for (const model of [...next.unsubmittedModels ?? [], ...kept, ...addUnsubmittedModels]) {
     if (!unsubmittedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())) unsubmittedModels.push(model)
   }
+  const added = new Set(addUnsubmittedModels.map((model) => model.toLowerCase()))
+  const unsubmittedAddedAt = Object.fromEntries(unsubmittedModels.flatMap((model) => {
+    const key = model.toLowerCase()
+    const at = added.has(key) ? now : knownAddedAt[key]
+    return at === undefined ? [] : [[key, at]]
+  }))
   const remaining = next.minConfirmationRemainingSec
   const checkedAt = next.confirmationCheckedAt ?? now
   const chainNow = next.confirmationChainNow ?? Math.floor(checkedAt / 1_000)
@@ -274,6 +269,7 @@ export function epochHealth(
     epoch: next.epoch,
     endsAt: next.endsAt,
     unsubmittedModels,
+    ...(Object.keys(unsubmittedAddedAt).length > 0 ? { unsubmittedAddedAt } : {}),
     ...(confirmationEndsAt === undefined ? {} : { confirmationEndsAt }),
     ...(confirmationMissedAt === undefined ? {} : { confirmationMissedAt }),
     ...(remaining === undefined
@@ -313,6 +309,11 @@ export function isAuditorCausedUndecided(result: RunAuditResultLike): boolean {
   if (result.agentId === null || result.status !== 'UNDETERMINED' || result.extensionPending) return false
   const cause = result.undecidedCause ?? result.outcomeReason ?? null
   return cause !== null && failureBlame(cause) === 'auditor'
+}
+
+/** Whether a submit may send this result: its seller is registered, and it is not undecided through the auditor's own fault. */
+export function isSubmittableResult(result: RunAuditResultLike): boolean {
+  return typeof result.agentId === 'string' && /^\d+$/.test(result.agentId) && BigInt(result.agentId) > 0n && !isAuditorCausedUndecided(result)
 }
 
 /** Records one model's operator-actionable problems into `into`, preserving first shortfall and latest per-model reason. */
@@ -437,14 +438,8 @@ export async function recordFailedRunStatus(evidenceDir: string, startedAt: numb
 export type SubmitErrorStage = 'publish' | 'transaction' | 'other'
 
 export interface SubmitStageError {
-  stage: SubmitErrorStage
+  stage?: SubmitErrorStage
   error: unknown
-}
-
-function isSubmitStageError(value: unknown): value is SubmitStageError {
-  if (!value || typeof value !== 'object' || value instanceof Error) return false
-  const candidate = value as { stage?: unknown; error?: unknown }
-  return (candidate.stage === 'publish' || candidate.stage === 'transaction' || candidate.stage === 'other') && 'error' in candidate
 }
 
 /** What one submit learned, filled in as it goes and recorded when it ends (`recordSubmitHealth`). */
@@ -455,11 +450,15 @@ export interface SubmitReport {
   idle?: boolean
   /** Confirmed on an idle tick that a previously stuck wallet has zero pending transactions left. */
   stuckCleared?: boolean
-  /** What stopped it, or stopped some of its models (optionally tagged with its submit stage). */
-  errors: Array<unknown | SubmitStageError>
+  /** What stopped it, or stopped some of its models. */
+  errors: SubmitStageError[]
   epoch?: Pick<EpochHealth, 'epoch' | 'endsAt'>
   /** Models still pending submission in this epoch. */
   unsubmittedModels?: string[]
+  /** The runs whose results this submit prepared: whatever of them is not in `unsubmittedModels` is on-chain. */
+  runIds?: string[]
+  /** Unix ms right before this submit read the epoch's runs. */
+  runsReadAt?: number
   /** Updated confirmation deadline when this submit re-checked pending confirmations on-chain. */
   minConfirmationRemainingSec?: number | null
   /** Unix ms when `minConfirmationRemainingSec` was read, so slow sends do not stretch the deadline. */
@@ -481,9 +480,7 @@ export interface SubmitReport {
   unsentPreviousEpoch?: SubmitHealth['unsentPreviousEpoch']
 }
 
-function submitErrorKind(entry: unknown | SubmitStageError): { error: unknown; kind: SubmitHealthKind } {
-  const stage = isSubmitStageError(entry) ? entry.stage : undefined
-  const error = isSubmitStageError(entry) ? entry.error : entry
+function submitErrorKind({ stage, error }: SubmitStageError): { error: unknown; kind: SubmitHealthKind } {
   if (error instanceof ReceiptWaitTimeoutError) return { error, kind: 'stuck_tx' }
   if (stage !== 'publish' && stage !== 'other') {
     if (errorCodes(error).includes('INSUFFICIENT_FUNDS')
@@ -497,7 +494,7 @@ function submitErrorKind(entry: unknown | SubmitStageError): { error: unknown; k
 const SUBMIT_FAILURE_PRIORITY: readonly SubmitHealthKind[] = ['gas_out', 'failed', 'stuck_tx', 'rpc_error']
 
 /** The error the operator has to act on first, by severity order. */
-function primarySubmitFailure(errors: ReadonlyArray<unknown | SubmitStageError>): { error: unknown; kind: SubmitHealthKind } | undefined {
+function primarySubmitFailure(errors: readonly SubmitStageError[]): { error: unknown; kind: SubmitHealthKind } | undefined {
   const classified = errors.map(submitErrorKind)
   for (const priority of SUBMIT_FAILURE_PRIORITY) {
     const match = classified.find((failure) => failure.kind === priority)
@@ -544,7 +541,9 @@ function nextSubmitGasState(
   const toppedUpPastGasOut = freshWei !== null
     && freshWei >= LOW_GAS_WEI
     && previousGasOut?.balanceWei != null && /^\d+$/.test(previousGasOut.balanceWei) && freshWei > BigInt(previousGasOut.balanceWei)
-  const gasOutCleared = (kind === 'ok' && report.sent === true) || toppedUpPastGasOut
+  // A send that went through paid for its gas, whatever else in the batch failed, once the balance read after it is enough.
+  const sentWithEnoughLeft = report.sent === true && freshWei !== null && freshWei >= LOW_GAS_WEI && report.ethBalanceBeforeSend !== true
+  const gasOutCleared = (kind === 'ok' && report.sent === true) || sentWithEnoughLeft || toppedUpPastGasOut
   const gasOut = kind === 'gas_out'
     ? { at: now, balanceWei: freshWei?.toString() ?? null }
     : !gasOutCleared
@@ -590,6 +589,7 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
         epoch: epochHealth(current.epoch, {
           ...report.epoch,
           unsubmittedModels: report.unsubmittedModels,
+          runsReadAt: report.runsReadAt,
           ...(report.minConfirmationRemainingSec !== undefined ? {
             minConfirmationRemainingSec: report.minConfirmationRemainingSec,
             confirmationCheckedAt: report.confirmationCheckedAt,
@@ -620,15 +620,44 @@ export async function recordSubmitHealth(evidenceDir: string, report: SubmitRepo
 
 /**
  * After a submit that records no health of its own (`--run-id`, `--keystore`): drops `models`, the ones listed before
- * it, once the epoch's submission record covers every run, so what it sent is not still reported as unsubmitted.
+ * it, that have no result left to send, so what it sent is not still reported as unsubmitted. That is every one once the
+ * epoch's submission record covers every run. Otherwise it is each model whose results are all from covered runs or
+ * from those `sent` prepared, and none of them is left: an older run whose results a newer one replaced holds nothing back.
  */
-export async function clearSubmittedModels(evidenceDir: string, epoch: string, models: readonly string[]): Promise<void> {
+export async function clearSubmittedModels(
+  evidenceDir: string, epoch: string, models: readonly string[], sent: Pick<SubmitReport, 'runIds' | 'unsubmittedModels'> = {},
+): Promise<void> {
   if (models.length === 0) return
-  const covered = await unsentEpochRuns(evidenceDir, epoch).then((unsent) => unsent === null, () => false)
-  if (!covered) return
+  let left: ReadonlySet<string>
+  try {
+    left = await modelsLeftToSend(evidenceDir, epoch, models, sent)
+  } catch {
+    return
+  }
+  const cleared = models.filter((model) => !left.has(model.toLowerCase()))
+  if (cleared.length === 0) return
   await updateVerifierHealth(evidenceDir, (current) => (current.epoch?.epoch === epoch ? {
-    epoch: { ...current.epoch, unsubmittedModels: current.epoch.unsubmittedModels.filter((model) => !models.includes(model)) },
+    epoch: { ...current.epoch, unsubmittedModels: current.epoch.unsubmittedModels.filter((model) => !cleared.includes(model)) },
   } : null))
+}
+
+/** Which of `models` still have a result no submit sent, in lower case. */
+async function modelsLeftToSend(
+  evidenceDir: string, epoch: string, models: readonly string[], sent: Pick<SubmitReport, 'runIds' | 'unsubmittedModels'>,
+): Promise<Set<string>> {
+  const unsent = await unsentEpochRuns(evidenceDir, epoch)
+  if (unsent === null) return new Set()
+  // Nothing was prepared, so nothing says which model's results are on-chain.
+  if (!sent.runIds || !sent.unsubmittedModels) return new Set(models.map((model) => model.toLowerCase()))
+  const left = new Set(sent.unsubmittedModels.map((model) => model.toLowerCase()))
+  const uncovered = new Set(unsent.runIds.filter((runId) => !sent.runIds!.includes(runId)))
+  const state = await loadEpochState(evidenceDir, epoch)
+  for (const cell of [...state.cells.values(), ...state.reportCells?.values() ?? []]) {
+    const waits = cell.state === 'pending_extension' || heldForConfirmationRecheck(cell)
+      || (cell.result !== null && isSubmittableResult(cell.result) && uncovered.has(cell.runId))
+    if (waits) left.add(cell.model.toLowerCase())
+  }
+  return left
 }
 
 // ── watch ───────────────────────────────────────────────────────────────
@@ -642,5 +671,5 @@ export async function recordStepExit(
   if (section && section.at >= startedAt) return
   const error = new Error(`verifier ${step} exited with ${code} before it recorded a result; see the output of verifier watch`)
   if (step === 'run') await recordRunHealth(evidenceDir, { failedModels: new Map(), depositShortfall: null, error }, now)
-  else await recordSubmitHealth(evidenceDir, { errors: [error] }, now)
+  else await recordSubmitHealth(evidenceDir, { errors: [{ error }] }, now)
 }

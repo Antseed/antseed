@@ -136,9 +136,10 @@ import {
   type EpochState,
 } from '../../../verifier/epoch-plan.js'
 import {
-  addModelAuditProblems, ChainUnreadableError, createWatchProgressReporter, epochHealth, healthMessage, isAuditorCausedUndecided, isRpcError, isVerifierWatchChild, lostEpochNoticeExpired, minConfirmationDeadlineSeconds, recordDepositSufficient, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath, warnUnsentPreviousEpoch,
+  addModelAuditProblems, createWatchProgressReporter, epochHealth, healthMessage, isRpcError, isSubmittableResult, isVerifierWatchChild, lostEpochNoticeExpired, recordDepositSufficient, recordFailedRunStatus, recordRunHealth, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierRunLockPath, warnUnsentPreviousEpoch,
   type RunAuditProblems,
 } from '../../../verifier/health.js'
+import { ChainUnreadableError } from '../../../verifier/errors.js'
 import { getGlobalOptions } from '../types.js'
 import { BUILD_REQUEST_RUNS, ensureEpochQuestionSet } from '../../../verifier/ensure-auditable-reference.js'
 import {
@@ -158,6 +159,7 @@ import {
 } from '../../../verifier/audit-checks.js'
 import {
   confirmationTargetsByModel,
+  minConfirmationDeadlineSeconds,
   describeTallies,
   dropSettledConfirmations,
   epochReports,
@@ -539,11 +541,10 @@ export async function loadRunConfirmations(input: {
         console.log(chalk.cyan(`  ${entry.model}: agent ${entry.agentId} ${describeTallies(entry.waiting)} (${who})`))
       }
     }
-    const targets = confirmationTargetsByModel(pending, (model) => verifierModelServices(input.config.verifier, model))
+    const servicesFor = (model: string) => verifierModelServices(input.config.verifier, model)
+    const targets = confirmationTargetsByModel(pending, servicesFor)
     // Left until the turn passes to another auditor or the epoch ends, for the reports this CLI can confirm.
-    minConfirmationRemainingSec = minConfirmationDeadlineSeconds(
-      pending, targets, input.epochWindow.endsAt, nowSec,
-    )
+    minConfirmationRemainingSec = minConfirmationDeadlineSeconds(pending, servicesFor, input.epochWindow.endsAt, nowSec)
     // Confirmations of this auditor's that cannot become a target: one per seller and model is
     // audited per run, and only on a service the model's configuration names.
     for (const entry of pending) {
@@ -2279,7 +2280,7 @@ export async function runVerifierRound(
             referenceSources: [...referenceSources.values()],
           })
           addModelAuditProblems(auditProblems, { model, results, failures })
-          if (results.some((entry) => entry.agentId !== null && /^\d+$/.test(entry.agentId) && BigInt(entry.agentId) > 0n && !isAuditorCausedUndecided(entry))) {
+          if (results.some(isSubmittableResult)) {
             submittableModels.add(model)
           }
           const summaryPath = await writeModelAuditSummary(evidenceDir, epoch, model, {
@@ -2489,6 +2490,8 @@ export async function runVerifierRound(
         // at a time, in the order of the models' lanes.
         const finishedModels: Array<EpochAuditSummaryV1['models'][number] | undefined> = []
         let recording: Promise<unknown> = Promise.resolve()
+        // Models listed as unsubmitted for this run already: listing one again would undo a submit that sent it meanwhile.
+        const listedUnsubmitted = new Set<string>()
         const writeRunRecord = async (final: boolean) => {
           const models = finishedModels.flatMap((entry) => entry ? [entry] : [])
           const completedAt = new Date().toISOString()
@@ -2532,15 +2535,16 @@ export async function runVerifierRound(
             // A dry run's shortened waits, so its manifest and its published evidence tell its timing from the rules'.
             ...(testTiming ? { testTiming } : {}),
           })
-          const pendingSubmitModels = models.map((entry) => entry.model).filter((model) => submittableModels.has(model))
+          const pendingSubmitModels = models.map((entry) => entry.model).filter((model) => submittableModels.has(model) && !listedUnsubmitted.has(model))
           if (recordHealth && epochWindow.source === 'onchain' && pendingSubmitModels.length > 0) {
-            await updateVerifierHealth(evidenceDir, (current) => ({
+            const listed = await updateVerifierHealth(evidenceDir, (current) => ({
               epoch: epochHealth(current.epoch, {
                 epoch: epochWindow.epoch,
                 endsAt: epochWindow.endsAt,
                 addUnsubmittedModels: pendingSubmitModels,
               }),
             }))
+            if (listed) for (const model of pendingSubmitModels) listedUnsubmitted.add(model)
           }
           return { completedAt, epochSummary, epochSummaryPath, manifestPath }
         }
