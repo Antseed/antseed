@@ -812,8 +812,9 @@ sellers from another IP address and another wallet.
 The whole model is held, its evidence
 is uploaded encrypted, and its question set is retired. The next auditor in the
 rotation that was heard from in the last hour audits the seller, at least an hour
-after the DIFF was shared. If it flags the same check or finds SAME, both audits go
-out in one transaction; if it stays undecided, the next auditor is asked. With no
+after the DIFF was shared. If it flags the same check, finds SAME or stays undecided,
+both audits go out in one transaction. An UNDETERMINED doesn't cancel the DIFF:
+it waits on-chain, and the next auditor is asked. With no
 answer after 24 hours, or with less than 24 hours left in the epoch, the first
 audit goes out alone. Any auditor can send the audits of one that went offline;
 each audit is credited to the auditor that signed it. An audit that nobody could

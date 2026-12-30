@@ -5,7 +5,7 @@ import { getAddress, isError, recoverAddress, type TypedDataDomain } from 'ether
 import { AUDITOR_ROLE, VERIFIER_VERDICT, hashModelAudit, signModelAudit, signedAuditBatches, type ModelAuditSubmission } from '@antseed/node/payments'
 import { fetchIpfsBytes } from '@antseed/model-verifier'
 import { acquirePidFileLock, LockHeldError, writeBytesAtomic } from '../../../verifier/atomic-files.js'
-import { answersChannel, auditsToSend, isThirdOpinion, mayAuditorSend, type AuditBundle } from '../../../verifier/channel/bundle.js'
+import { type AuditBundle, auditsToSend, isThirdOpinion, mayAuditorSend, withoutUnsentDiffs } from '../../../verifier/channel/bundle.js'
 import { EVIDENCE_FILE_NAME, decryptEvidence, encryptEvidence, encryptedPublication, packEvidence, unpackEvidence } from '../../../verifier/channel/evidence.js'
 import { SignedAuditSchema, type EvidenceFile, type SignedAudit } from '../../../verifier/channel/messages.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
@@ -46,7 +46,7 @@ function epochStartBlock(context: ExchangeContext, chain: V2ReportSource): Promi
 
 /**
  * Notes the held audits that are on-chain in the submit ledger, whoever sent them, and stops holding them. So it does with
- * third opinions and lapsed audits: what may still go out of them is prepared again.
+ * third opinions, lapsed audits and answers to a lapsed DIFF: what may still go out of them is prepared again.
  */
 async function settle(context: ExchangeContext): Promise<void> {
   const held = heldAudits(context)
@@ -79,22 +79,18 @@ async function settle(context: ExchangeContext): Promise<void> {
   }
   const reports = await reportsOf(context, await context.view())
   const now = await context.now()
-  const open = new Set((await openKbfAudits(chain, held.map(({ audit }) => audit), from))
-    .filter((audit) => !isThirdOpinion(audit, reports) && !hasLapsed(audit, now, context.window.endsAt)))
+  const isLapsed = (audit: SignedKbfAudit) => hasLapsed(audit, now, context.window.endsAt)
+  const lapsed = await openKbfAudits(chain, (await context.view()).reports.audits.filter(isLapsed), from)
+  const open = new Set(withoutUnsentDiffs(
+    (await openKbfAudits(chain, held.map(({ audit }) => audit), from)).filter((audit) => !isThirdOpinion(audit, reports) && !isLapsed(audit)), lapsed,
+  ))
   await dropHeld(context, ({ audit }) => audit.kind === 'kbf' && (events.has(audit.evidenceHash) || (!isSending && !open.has(audit))))
 }
 
 async function hold(context: ExchangeContext): Promise<void> {
   await takeTurns(context)
-  // Answers first: the rest of their model is then prepared without them.
   const { runId, items } = await itemsToShare(context)
-  const answers = items.flatMap((item) => undecidedAnswers(item))
-  if (answers.length === 0) return holdItems(context, runId, items)
-  const answeredAt = await context.now()
-  context.own.answers.push(...answers.map((answer) => ({ ...answer, answeredAt })))
-  await context.share()
-  const again = await itemsToShare(context)
-  await holdItems(context, again.runId, again.items)
+  await holdItems(context, runId, items)
 }
 
 /**
@@ -143,18 +139,6 @@ async function itemsToShare(context: ExchangeContext): Promise<{ runId: string; 
   const signed = new Set(heldAudits(context).flatMap(({ audit }) => audit.serviceResults.map((row) => `${audit.modelHash}:${resultTimeKey(BigInt(row.agentId), row.serviceHash)}`)))
   const isSigned = ({ audit, results }: PreparedItem) => results.some((row) => signed.has(`${normalized(audit.modelHash)}:${resultTimeKey(row.agentId, row.serviceHash)}`))
   return { runId, items: shared.filter((item) => !isSigned(item)) }
-}
-
-/** The results that decide nothing about a DIFF only the channel has: they stay there, and the next auditor is asked. */
-function undecidedAnswers({ audit, results }: PreparedItem) {
-  return audit.evidence.results.flatMap((row) => {
-    const result = results.find((entry) => String(entry.agentId) === String(row.agentId) && normalized(entry.serviceHash) === normalized(row.serviceHash))
-    if (!result || result.verdict !== VERIFIER_VERDICT.UNDETERMINED || !answersChannel(row)) return []
-    return [{
-      kind: 'kbf' as const, modelHash: normalized(audit.modelHash), agentId: String(result.agentId), serviceHash: normalized(result.serviceHash),
-      to: getAddress(row.confirmation!.auditor), verdict: result.verdict, checks: result.checks,
-    }]
-  })
 }
 
 async function holdItems(context: ExchangeContext, runId: string, items: readonly PreparedItem[]): Promise<void> {
@@ -294,11 +278,13 @@ async function readyBundles(context: ExchangeContext, view: ChannelView): Promis
   const reports = await reportsOf(context, view)
   const online = (await v2Roster(suite, window.epoch)).filter((entry) => isOnline(view.reports.lastPostAt.get(entry), now))
   const audits: SignedKbfAudit[] = []
+  const unsent: SignedKbfAudit[] = []
   for (const audit of await openKbfAudits(chain, view.reports.audits, await epochStartBlock(context, chain))) {
-    if (audit.epoch !== Number(window.epoch) || hasLapsed(audit, now, window.endsAt) || isThirdOpinion(audit, reports)) continue
-    if (await suite.auditorRegistry.canActAt(audit.auditor, window.epoch, AUDITOR_ROLE.KBF)) audits.push(audit)
+    const isDue = audit.epoch === Number(window.epoch) && !hasLapsed(audit, now, window.endsAt) && !isThirdOpinion(audit, reports)
+      && await suite.auditorRegistry.canActAt(audit.auditor, window.epoch, AUDITOR_ROLE.KBF)
+    ;(isDue ? audits : unsent).push(audit)
   }
-  return auditsToSend(audits, reports, now, window.endsAt).filter((bundle) => mayAuditorSend(bundle, auditor, online, now))
+  return auditsToSend(withoutUnsentDiffs(audits, unsent), reports, now, window.endsAt).filter((bundle) => mayAuditorSend(bundle, auditor, online, now))
 }
 
 /** Has the shape of a link: an audit is simulated before its evidence becomes public. */
@@ -329,6 +315,13 @@ async function sendBundle(context: ExchangeContext, bundle: AuditBundle): Promis
     } catch (error) {
       fail(audit, asError(error).message)
     }
+  }
+  const isFailed = ({ evidenceHash }: SignedKbfAudit) => failed.has(evidenceHash)
+  const ready = bundle.audits.filter((audit) => !isFailed(audit))
+  const sendable = withoutUnsentDiffs(ready, bundle.audits.filter(isFailed))
+  for (const audit of ready.filter((entry) => !sendable.includes(entry))) {
+    fail(audit, 'the DIFF it answers is not sent')
+    evidence.delete(audit.evidenceHash)
   }
   if (await isBlocked()) throw new Error(`not sent: ${reasons()}`)
   if (failed.size > 0) console.warn(chalk.yellow(`Sending the overdue audits without ${reasons()}`))

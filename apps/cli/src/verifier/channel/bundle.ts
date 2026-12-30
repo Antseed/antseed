@@ -46,6 +46,22 @@ export function isThirdOpinion(
   })
 }
 
+/**
+ * `audits` without those that answer a DIFF of one of `unsent` with an UNDETERMINED: their evidence names that DIFF, so
+ * they never go out without it.
+ */
+export function withoutUnsentDiffs(audits: readonly SignedKbfAudit[], unsent: readonly SignedKbfAudit[]): SignedKbfAudit[] {
+  const isUnsentDiff = (answer: SignedKbfAudit, agentId: string, service: string) => unsent.some((audit) => (
+    audit.auditor !== answer.auditor && audit.finishedAt <= answer.finishedAt && normalized(audit.modelHash) === normalized(answer.modelHash)
+    && audit.serviceResults.some((row) => row.verdict === VERIFIER_VERDICT.DIFF && row.agentId === agentId && normalized(row.serviceHash) === normalized(service))
+  ))
+  const kept = audits.filter((audit) => !audit.serviceResults.some((row) => (
+    row.verdict === VERIFIER_VERDICT.UNDETERMINED && isUnsentDiff(audit, row.agentId, row.serviceHash)
+  )))
+  // One left out may hold a DIFF that another one answers.
+  return kept.length === audits.length ? kept : withoutUnsentDiffs(kept, [...unsent, ...audits.filter((audit) => !kept.includes(audit))])
+}
+
 /** Signed audits of one model that go out together, oldest first, and since when they are ready. */
 export interface AuditBundle {
   audits: SignedKbfAudit[]
@@ -55,7 +71,7 @@ export interface AuditBundle {
 /**
  * The signed audits to send now, one bundle per model: all of a model's once each of their DIFFs is answered by the
  * reports (the chain's and the channel's together) or has nobody left who could answer it; otherwise, once one is overdue,
- * that one with every audit that waits for nothing.
+ * that one with every audit that waits for nothing. An UNDETERMINED never goes out before the DIFF it answers.
  */
 export function auditsToSend(
   audits: readonly SignedKbfAudit[], { reports, pending }: Pick<ModuleReports, 'reports' | 'pending'>, now: number, epochEndsAt: number,
@@ -81,7 +97,8 @@ export function auditsToSend(
     }
     const overdue = (audit: SignedKbfAudit) => now >= overdueAt(audit, epochEndsAt)
     if (!model.some(overdue)) return []
-    return [{ audits: model.filter((audit) => overdue(audit) || isAnswered(audit)), readyAt: overdueAt(model[0]!, epochEndsAt) }]
+    const isDue = (audit: SignedKbfAudit) => overdue(audit) || isAnswered(audit)
+    return [{ audits: withoutUnsentDiffs(model.filter(isDue), model.filter((audit) => !isDue(audit))), readyAt: overdueAt(model[0]!, epochEndsAt) }]
   })
 }
 

@@ -1,4 +1,4 @@
-import { getAddress } from 'ethers'
+import { getAddress, ZeroHash } from 'ethers'
 import {
   VERIFIER_VERDICT,
   modelHash,
@@ -73,6 +73,11 @@ export interface EpochReport {
   firstCheckBlock?: Map<number, number>
   /** Block to the earliest time a report in it was shared (`ReportEvent.reportedAt`), which stands for the block's own. */
   sharedAt?: Map<number, number>
+  /**
+   * An auditor signed an UNDETERMINED in the auditor channel after another one's DIFF. Both go on-chain together, and
+   * only there is the next auditor asked.
+   */
+  undecided?: true
 }
 
 export interface VerdictTally {
@@ -204,6 +209,9 @@ export function epochReports(
       report.sharedAt.set(event.blockNumber, Math.min(event.reportedAt, report.sharedAt.get(event.blockNumber) ?? Infinity))
     }
     const voter = voterOf(event)
+    // An answer that stays in the channel names no audit.
+    if (event.verdict === VERIFIER_VERDICT.UNDETERMINED && isChannelReport(event) && event.transactionHash !== ZeroHash
+      && [...report.byAuditor].some(([other, verdict]) => other !== voter && verdict === VERIFIER_VERDICT.DIFF)) report.undecided = true
     report.byAuditor.set(voter, event.verdict)
     // A later report replaces the voter's earlier one on chain, its check bits included.
     if (event.checkFlags !== undefined) {
@@ -278,10 +286,10 @@ function isWaiting(report: EpochReport): boolean {
   return waitingTallies(report).length > 0
 }
 
-/** Whether another auditor answered a DIFF that names `checks`: one of them has its reports, or a SAME disagrees. */
+/** Whether another auditor answered a DIFF that names `checks`: one of them has its reports, a SAME disagrees, or it stayed undecided. */
 export function isDiffAnswered(report: EpochReport, checks: number): boolean {
   const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
-  return isDisputed(report) || [...checkCounts(report)].some(([bit, count]) => (checks & (1 << bit)) !== 0 && count >= required)
+  return isDisputed(report) || report.undecided === true || [...checkCounts(report)].some(([bit, count]) => (checks & (1 << bit)) !== 0 && count >= required)
 }
 
 /** Whether two auditors' opinions end the asking: they contradict each other, or their DIFFs confirm every check. */
@@ -473,7 +481,7 @@ export function pendingConfirmations(input: {
       const lastPostAt = input.lastPostAt?.get(auditor)
       return lastPostAt === undefined ? !onChannelOnly : isOnline(lastPostAt, input.now)
     }
-    const canStillReport = disputed || twoOpinions ? [] : rotation.filter((auditor) => (
+    const canStillReport = disputed || twoOpinions || report.undecided ? [] : rotation.filter((auditor) => (
       !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)
       && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
     ))

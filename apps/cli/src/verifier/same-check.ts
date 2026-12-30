@@ -30,7 +30,7 @@ import { normalized } from './utils.js'
  * result that answers a waiting DIFF, and again right before each transaction, it decides here:
  * - a confirmation always sends what its audit decided (`verdictOf`): a DIFF only when the same check flagged again
  *   (the contract records it); a SAME when that check passed, or the questions say SAME and nothing that counts
- *   flagged (it clears the waiting DIFF); otherwise its last attempt's UNDETERMINED, so the report is answered.
+ *   flagged (it clears the waiting DIFF); otherwise its last attempt's UNDETERMINED, which leaves the DIFF waiting for the next auditor.
  *   Another check's flag is never sent as a DIFF that answers the report;
  * - a first look answering a waiting DIFF is sent only as a DIFF of the same check, or a SAME in which every check
  *   that flagged there passed here; otherwise it is not sent, and a confirmation answers the report;
