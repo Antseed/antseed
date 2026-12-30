@@ -104,6 +104,7 @@ Some values live in more than one file and no compiler links them. Change every 
 | The inline image answer cap and the encrypted TCP frame | `MAX_IMAGE_ANSWER_BYTES` in `packages/provider-core/src/image-request.ts`; `MAX_FRAME_PLAINTEXT_BYTES` in `packages/node/src/p2p/secure-channel.ts`. `image-request.test.ts` checks the largest answer fits a frame of that size, from its own copy of the number |
 | Unit-pricing protocol of media plugins | `unitBillingProtocol` in `apps/cli/src/plugins/registry.ts`; the `PROTOCOL` each plugin passes to `parseRequiredUnitPricing`; `apps/cli/src/plugins/registry.test.ts` checks they match |
 | The video download busy code | `VIDEO_DOWNLOAD_BUSY_CODE` in `packages/node/src/health/self-health-error.ts` and `packages/provider-core/src/video-download.ts`; `packages/provider-core/src/video-download.test.ts` checks they match |
+| The header of a buyer that handles a 429 itself | `RATE_LIMIT_HANDLED_BY_HEADER` and its value in `packages/protocol/src/http.ts` (re-exported by node) and `packages/provider-core/src/http-relay.ts`; `packages/provider-core/src/http-relay.test.ts` checks they match |
 | Telemetry rules | `packages/telemetry` (CLI and gateway); the desktop's own copy in `apps/desktop/src/main/telemetry/`, including the host env names and `TELEMETRY_SCHEMA_VERSION`; `docs/telemetry.md` |
 
 ## Map

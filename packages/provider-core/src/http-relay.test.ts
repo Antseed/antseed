@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
-import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
+import {
+  RATE_LIMIT_HANDLED_BY_BUYER as NODE_RATE_LIMIT_HANDLED_BY_BUYER,
+  RATE_LIMIT_HANDLED_BY_HEADER as NODE_RATE_LIMIT_HANDLED_BY_HEADER,
+  type SerializedHttpRequest,
+  type SerializedHttpResponse,
+  type SerializedHttpResponseChunk,
+} from '@antseed/node';
 
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
   return {
@@ -647,6 +653,10 @@ describe('HttpRelay', () => {
     expect(retryHeaders['authorization']).toBe('Bearer refreshed-token');
     expect(retryHeaders['x-plugin-session']).toBe('session-1');
     expect(Object.keys(retryHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+  });
+
+  it('names the rate-limit header as the buyer does', () => {
+    expect([RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_HANDLED_BY_BUYER]).toEqual([NODE_RATE_LIMIT_HANDLED_BY_HEADER, NODE_RATE_LIMIT_HANDLED_BY_BUYER]);
   });
 
   it.each([

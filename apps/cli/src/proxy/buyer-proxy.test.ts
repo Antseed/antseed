@@ -9868,6 +9868,28 @@ for (const [name, recoversAt, expected] of [
   })
 }
 
+for (const [name, refusal, status] of [
+  ['an empty answer', answer(''), 200],
+  ['a 400', { error: { message: 'this seller does not take the parameter' } }, 400],
+] as const) {
+  test(`after ${name} and a seller that stays busy, the client gets the last new seller's own failure`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier, extra } = makeModelSellers()
+    const peers = [cheap, pricier, extra]
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
+      if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, status, refusal)
+      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down for now' } })
+      return tooManyRequests(request.requestId, '0', 'rate_limited')
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual({ status: res.statusCode, attempts }, { status: 503, attempts: ['cheap', 'pricier', 'cheap', 'cheap', 'extra'] })
+    assert.ok(res.body.includes('down for now'), res.body)
+  })
+}
+
 for (const [name, pinned, expected] of [
   ['a pinned request leaves its seller retrying an upstream 429', true, { status: 200, attempts: ['cheap'], upstreamCalls: 2 }],
   ['automatic routing gets an upstream 429 at once and asks the next seller', false, { status: 200, attempts: ['cheap', 'extra'], upstreamCalls: 2 }],
@@ -9894,7 +9916,8 @@ for (const [name, pinned, expected] of [
       })
     }
     const res = await invokeProxy(proxy, makeProxyRequest({
-      headers: pinned ? { 'x-antseed-pin-peer': cheap.peerId } : {},
+      // A client cannot claim to handle a 429 itself: only automatic routing does.
+      headers: { 'x-antseed-rate-limit-handled-by': 'buyer', ...(pinned ? { 'x-antseed-pin-peer': cheap.peerId } : {}) },
       body: { model: 'gpt-5', messages: [] },
     }))
     assert.deepEqual({ status: res.statusCode, attempts, upstreamCalls }, expected)

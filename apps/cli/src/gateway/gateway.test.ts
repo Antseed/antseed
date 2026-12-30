@@ -395,7 +395,7 @@ test('GET /v1/key/savings compares the key\'s own requests with retail prices', 
   }
 })
 
-test('gateway never forwards the verifier\'s request-id or preimage-capture headers', async () => {
+test('gateway never forwards headers that only the verifier or the buyer sets', async () => {
   const { store, cleanup } = tempDataDir()
   const buyer = await fakeBuyer()
   const { secret } = store.createKey({ label: 'Team', buyerIdentity: DEFAULT_BUYER_IDENTITY, limits: NO_LIMITS, expiresAt: null })
@@ -404,11 +404,13 @@ test('gateway never forwards the verifier\'s request-id or preimage-capture head
     const headers = {
       'x-antseed-request-id': '6b0c5a52-5b8f-4b44-9a43-1e4f4f6f2a11',
       'x-antseed-capture-response-auth-preimages': '1',
+      'x-antseed-rate-limit-handled-by': 'buyer',
     }
     assert.equal((await request(gateway.port, '/v1/responses', { method: 'POST', key: secret, body: '{}', headers })).status, 200)
     assert.equal(buyer.captured.length, 1)
     assert.equal(buyer.captured[0]!.headers['x-antseed-request-id'], undefined)
     assert.equal(buyer.captured[0]!.headers['x-antseed-capture-response-auth-preimages'], undefined)
+    assert.equal(buyer.captured[0]!.headers['x-antseed-rate-limit-handled-by'], undefined)
   } finally {
     await gateway.stop()
     await buyer.close()

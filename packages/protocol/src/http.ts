@@ -9,6 +9,14 @@ export const ANTSEED_STREAMING_RESPONSE_HEADER = 'x-antseed-streaming';
  * change mid-run (the desktop's Private chat) sends it on every request.
  */
 export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
+/**
+ * Request header of a buyer that acts on an ordinary 429 itself, by asking
+ * another seller or this one again. With the value `buyer`, the seller returns
+ * an upstream 429 at once; without it (a pinned request, an older buyer), the
+ * seller may retry the upstream first. Only the buyer sets it, never its client.
+ */
+export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
+export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
 export const VIDEO_DOWNLOAD_STREAM_VERSION = 'video-stream-v1';
 /** Default maximum size (bytes) for a streamed native-video download (512 MiB). */

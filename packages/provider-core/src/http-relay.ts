@@ -10,10 +10,10 @@ import { serviceAliasKey } from './service-alias.js';
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
 /**
- * Request header of a buyer that acts on an ordinary 429 itself, by asking
- * another seller or this one again: with the value `buyer`, the relay returns
- * an upstream 429 at once. Without it (a pinned request, an older buyer), a
- * 429 listed in `retryStatusCodes` is retried here.
+ * Sent by a buyer that acts on a 429 itself: the relay then returns an upstream
+ * 429 at once. Mirrors `RATE_LIMIT_HANDLED_BY_HEADER` and its value in
+ * `@antseed/node` (`@antseed/protocol`), so this package still loads under an
+ * older node.
  */
 export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
 export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';
