@@ -674,6 +674,39 @@ A model without an `upstream` takes its genuine answers from `referenceEndpoint`
 (OpenRouter by default); only list the models you send elsewhere. `antseed
 verifier models` prints each model's source, model id, provider pin and contrast models.
 
+An upstream can also be an attested TEE seller on the network, asked through the
+local buyer proxy. Set `requireTee` and what the seller charges:
+
+```json
+{
+  "verifier": {
+    "upstreams": {
+      "tee": { "type": "antseed", "peerId": "<peerId>", "requireTee": true }
+    },
+    "models": {
+      "glm-5.3": {
+        "upstream": {
+          "name": "tee",
+          "model": "glm-5.3",
+          "pricing": { "inputUsdPerMillion": 1.4, "outputUsdPerMillion": 4.4 }
+        }
+      }
+    }
+  }
+}
+```
+
+With `requireTee`, question sets, token counts and replies of that model are taken only
+from answers covered by a passing seller-node attestation whose config sends the model,
+under its own name and without a fallback, to a trusted upstream: the model makers' APIs or
+Venice (`src/verifier/tee-reference.ts`). On Venice the seller must turn off Venice's own
+system prompt (`OPENAI_BODY_INJECT_JSON={"venice_parameters":{"include_venice_system_prompt":false}}`).
+Otherwise the reference is refused, also when the buyer runs with verifier settings
+that accept more than the published rules (`ANTSEED_VERIFIER_NODE_BUILDS`,
+`ANTSEED_VERIFIER_CS_JWKS_URL`, or `ANTSEED_VERIFIER_REQUIRED_CAPS` without a default
+capability). Every raw attestation is kept in `verifier/tee-attestations/` in the data
+directory, which must be the running buyer's. Contrast models still come from `referenceEndpoint`.
+
 `verifier.models.<model>` is optional and only accepts audited models. It can set
 `upstream`, `referenceProvider`, `contrastModels`, `excludedDomains`,
 `pricing` and `referenceRoute`. Each audited model has built-in contrast

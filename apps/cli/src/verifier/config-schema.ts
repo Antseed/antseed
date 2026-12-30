@@ -46,6 +46,8 @@ export const VerifierAntseedReferenceRouteSchema = strictObject({
   type: z.literal('antseed'),
   service: nonEmptyStringSchema,
   peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id'),
+  /** Accept only answers a TEE attestation ties to this model on a trusted upstream (`tee-reference.ts`). */
+  requireTee: z.boolean().optional(),
   pricing: VerifierModelPricingSchema,
 })
 
@@ -71,11 +73,13 @@ const VerifierApiUpstreamSchema = strictObject({
 
 /**
  * One Antseed seller, reached through the local buyer proxy and pinned to its peer id.
- * Only use a seller you trust: if it serves a different model, the reference is wrong too.
+ * Without `requireTee`, only use a seller you trust: if it serves a different model, the reference is
+ * wrong too. With it, the seller's TEE attestation must prove the model and a trusted upstream.
  */
 const VerifierAntseedUpstreamSchema = strictObject({
   type: z.literal('antseed'),
   peerId: z.string().regex(PEER_ID_PATTERN, 'must be a 40-character hex peer id'),
+  requireTee: z.boolean().optional(),
 })
 
 /**

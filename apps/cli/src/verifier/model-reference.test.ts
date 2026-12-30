@@ -29,6 +29,7 @@ import type { VerifierModelCatalog } from './openrouter-catalog.js'
 import { setAuditedModelsForTesting } from './audited-models.js'
 import { CANONICAL_KBF_DOMAINS } from './canonical-kbf-domains.js'
 import { appendModelReferenceToBank, loadBankEnrollmentReference } from './probe-bank.js'
+import { TEE_PEER, TEE_SERVICE, attestedVerdict, startTeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'gpt-test'
 
@@ -937,6 +938,35 @@ test('an antseed entry in verifier.upstreams routes target requests to that pinn
     })
     assert.equal(built.cost.models.find((entry) => entry.model === 'upstream-test')?.inputUsdPerMillion, 0.5)
     await built.finalize()
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('a question set is built on an attested seller, and every one of its answers names its attestation', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-attested-'))
+  const value = config({ upstreams: { attested: { type: 'antseed', peerId: TEE_PEER, requireTee: true } } })
+  value.models![MODEL]!.upstream = { name: 'attested', model: TEE_SERVICE, pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 } }
+  const nonce = '9'.repeat(64)
+  const buyer = await startTeeBuyer(context, attestedVerdict('upstream-test', nonce), (prompt) => successfulContent('upstream-test', prompt))
+  const fetchFn: typeof fetch = async (url, init) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+    const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+    return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
+  }
+  try {
+    const built = await buildModelReference({
+      model: MODEL, referencesDir: directory, config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn,
+    })
+    assert.equal(built.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}`)
+    assert.ok(buyer.asked.length > 0)
+    const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ url: string; attestation?: string }> }
+    const attested = exchanges.filter((exchange) => exchange.url.startsWith('http://127.0.0.1:'))
+    assert.ok(attested.length > 0 && attested.every((exchange) => exchange.attestation === nonce))
+    assert.ok(exchanges.filter((exchange) => !attested.includes(exchange)).every((exchange) => exchange.attestation === undefined))
+    await assert.rejects(buildModelReference({
+      model: MODEL, referencesDir: directory, config: value, buyerProxyPort: buyer.port, fetchFn,
+    }), /needs the data directory of the buyer proxy/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

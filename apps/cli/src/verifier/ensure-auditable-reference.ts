@@ -63,6 +63,7 @@ export async function enrollFreshProbes(input: {
   config: VerifierCLIConfig | undefined
   maxRequests: number
   buyerProxyPort?: number
+  buyerDataDir?: string
   requestLimiter?: ReferenceRequestLimiter
   log?: (message: string) => void
 }, operations: typeof dependencies = dependencies): Promise<{ addedProbeCount: number; addedProbeIds: string[]; costUsdMicros: string }> {
@@ -93,6 +94,7 @@ export async function enrollFreshProbes(input: {
       config,
       catalog,
       buyerProxyPort: input.buyerProxyPort,
+      buyerDataDir: input.buyerDataDir,
       ...(input.requestLimiter ? { requestLimiter: input.requestLimiter } : {}),
       log: input.log,
       epoch: input.epoch,
@@ -133,6 +135,7 @@ export async function calibrateEpochQuestionSet(input: {
   epoch: string
   set: EpochQuestionSetV1
   buyerProxyPort?: number
+  buyerDataDir?: string
   requestLimiter?: ReferenceRequestLimiter
   fetchFn?: typeof fetch
   log?: (message: string) => void
@@ -173,6 +176,7 @@ export async function calibrateEpochQuestionSet(input: {
       maxNewRequests: limits.perRun,
       maxRequests: limits.total,
       ...(input.buyerProxyPort !== undefined ? { buyerProxyPort: input.buyerProxyPort } : {}),
+      ...(input.buyerDataDir !== undefined ? { buyerDataDir: input.buyerDataDir } : {}),
       ...(input.requestLimiter ? { requestLimiter: input.requestLimiter } : {}),
       ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
       ...(input.log ? { log: input.log } : {}),
@@ -239,6 +243,7 @@ export async function ensureEpochQuestionSet(input: {
   runId: string
   extensionCount: number
   buyerProxyPort?: number
+  buyerDataDir?: string
   requestLimiter?: ReferenceRequestLimiter
   log?: (message: string) => void
 }, operations: {
@@ -261,7 +266,7 @@ export async function ensureEpochQuestionSet(input: {
     input.log?.(`question set for epoch ${input.epoch} ready: ${describeSet(set)}`)
     return operations.calibrate({
       model: input.model, banksDir: input.banksDir, config: input.config, maxRequests: input.maxRequests,
-      epoch: input.epoch, set, buyerProxyPort: input.buyerProxyPort,
+      epoch: input.epoch, set, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
       ...(input.requestLimiter ? { requestLimiter: input.requestLimiter } : {}),
       ...(input.log ? { log: input.log } : {}),
     })
@@ -294,7 +299,7 @@ export async function ensureEpochQuestionSet(input: {
     )
     const enrolled = await operations.enrollFresh({
       model: input.model, banksDir: input.banksDir, referencesDir: input.referencesDir, epoch: input.epoch, config: input.config,
-      maxRequests: input.maxRequests, buyerProxyPort: input.buyerProxyPort,
+      maxRequests: input.maxRequests, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
       ...(input.requestLimiter ? { requestLimiter: input.requestLimiter } : {}),
       ...(input.log ? { log: input.log } : {}),
     })

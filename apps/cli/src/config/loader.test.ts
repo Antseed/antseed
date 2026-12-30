@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { resolveVerifierModelConfig } from '../verifier/model-config.js';
 import test from 'node:test';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -649,6 +650,24 @@ test('loadConfig accepts named reference upstreams and rejects unknown ones', as
     upstreams: { native: { type: 'gemini', baseUrl: 'https://example.test' } },
   } }), async (configPath) => {
     await assert.rejects(loadConfig(configPath), /upstreams\.native\.type/);
+  });
+});
+
+test('loadConfig accepts requireTee only as a boolean, and an antseed upstream passes it to the model\'s route', async () => {
+  const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const withRequireTee = (requireTee: unknown) => JSON.stringify({ verifier: {
+    upstreams: { tee: { type: 'antseed', peerId: '12'.repeat(20), ...(requireTee === undefined ? {} : { requireTee }) } },
+    referenceEndpoint: REFERENCE_ENDPOINT,
+    models: { 'kimi-k3': { upstream: { name: 'tee', model: 'kimi-k3', pricing } } },
+  } });
+  for (const requireTee of [true, undefined]) {
+    await withTempConfig(withRequireTee(requireTee), async (configPath) => {
+      const { verifier } = await loadConfig(configPath);
+      assert.equal(resolveVerifierModelConfig(verifier, 'kimi-k3', null).referenceRoute?.requireTee, requireTee);
+    });
+  }
+  await withTempConfig(withRequireTee('yes'), async (configPath) => {
+    await assert.rejects(loadConfig(configPath), /upstreams\.tee\.requireTee/);
   });
 });
 

@@ -1758,6 +1758,7 @@ export async function runVerifierRound(
               config: config.verifier,
               catalog: () => loadConfiguredVerifierModelCatalog(config.verifier),
               buyerProxyPort: config.buyer.proxyPort,
+              buyerDataDir: globalOptions.dataDir,
             }),
             limiters: { reference: testReferenceLimiter },
             report: {
@@ -2232,6 +2233,7 @@ export async function runVerifierRound(
               runId: canonicalHashBytes32({ domain: 'antseed-verifier-question-set-build-v1', epoch, model, at: Date.now() }),
               extensionCount: closeCallRuleForExtensions(config.verifier?.closeCallExtensions ?? 2)?.maxExtensions ?? 0,
               buyerProxyPort: config.buyer.proxyPort,
+              buyerDataDir: globalOptions.dataDir,
               requestLimiter: requestLimiter!,
               log,
             })

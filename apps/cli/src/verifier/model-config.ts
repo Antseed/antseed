@@ -221,6 +221,7 @@ export function withAntseedUpstreamRoute(
       type: 'antseed',
       service: (selected!.model ?? model.upstreamModel).trim(),
       peerId: upstream.peerId,
+      ...(upstream.requireTee ? { requireTee: true } : {}),
       pricing: selected!.pricing!,
     },
   }

@@ -84,6 +84,7 @@ export function bankRouteOracle(input: {
   /** The reference endpoint's model catalog, read for every ask (the loader shares one download). */
   catalog: () => Promise<VerifierModelCatalog | null>
   buyerProxyPort?: number
+  buyerDataDir?: string
 }): ReferenceOracle {
   return {
     inputTokens: async (bank, contents, options) => askReferenceInputTokens({
@@ -95,6 +96,7 @@ export function bankRouteOracle(input: {
       config: input.config,
       catalog: await input.catalog(),
       buyerProxyPort: input.buyerProxyPort,
+      buyerDataDir: input.buyerDataDir,
       requestLimiter: options.limiter,
     }),
     replies: async (bank, asks, options) => askReferenceReplies({
@@ -107,6 +109,7 @@ export function bankRouteOracle(input: {
       config: input.config,
       catalog: await input.catalog(),
       buyerProxyPort: input.buyerProxyPort,
+      buyerDataDir: input.buyerDataDir,
       requestLimiter: options.limiter,
     }),
   }

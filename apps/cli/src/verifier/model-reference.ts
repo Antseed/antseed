@@ -1,5 +1,6 @@
 import { appendFile, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { ANTSEED_REQUIRE_TEE_HEADER } from '@antseed/node'
 import { responseBodyInputUsage } from '@antseed/node/payments'
 import {
   KBF_DEFAULT_SELF_TEST_RUNS,
@@ -51,6 +52,8 @@ import {
   REFERENCE_POWER_CONFIDENCE,
   resolveReferenceSizingPolicy,
 } from './reference-sizing.js'
+import { TEE_ATTESTATION_HEADER } from '../proxy/tee-verification.js'
+import { TeeReferenceError, assertAttestedAnswer, attestReference, type TeeReferenceRoute } from './tee-reference.js'
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
 import { auditedVerifierModels, isOpenRouterUrl, resolveVerifierModelConfig, type ResolvedVerifierModelConfig } from './model-config.js'
@@ -274,6 +277,8 @@ interface ReferenceRequestRoute {
   model: string
   apiKey?: string
   peerId?: string
+  /** The peer is asked only as an attested TEE seller of `upstreamModel` on a trusted upstream (`tee-reference.ts`). */
+  tee?: { upstreamModel: string; dataDir: string }
   pricing?: VerifierModelPricingConfig
   requestOverrides: Record<string, unknown>
   requestOmissions: Array<'temperature' | 'top_p'>
@@ -305,6 +310,8 @@ export interface ReferenceUpstreamProvenanceV1 {
   request: { overrides: Record<string, unknown>; omissions: string[]; assistantPrefill?: string; minMaxTokens?: number }
   providerPin: string[] | null
   peerId?: string
+  /** Every answer is covered by a TEE attestation that names a trusted upstream; the exchanges name the rounds. */
+  attested?: true
 }
 
 /** One raw request/response pair sent to a reference upstream, without credentials. */
@@ -317,6 +324,8 @@ export interface ReferenceExchangeV1 {
   requestBody: string
   status: number
   responseBody: string
+  /** Nonce of the TEE attestation round that covered the answer (`teeAttestationPath`), on an attested route. */
+  attestation?: string
   receivedAt: string
 }
 
@@ -346,6 +355,7 @@ export async function buildModelReference(input: {
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
   buyerProxyPort?: number
+  buyerDataDir?: string
   fetchFn?: typeof fetch
   log?: (message: string) => void
   requestLimiter?: ReferenceRequestLimiter
@@ -421,6 +431,7 @@ export async function buildModelReference(input: {
           config: input.config?.upstreams?.[modelConfig.upstream.name],
         } : undefined,
         buyerProxyPort: input.buyerProxyPort,
+        buyerDataDir: input.buyerDataDir,
       })] as const
     }),
   )
@@ -915,6 +926,7 @@ function bankReferenceRoute(input: {
   config: VerifierCLIConfig | undefined
   catalog: VerifierModelCatalog | null
   buyerProxyPort?: number
+  buyerDataDir?: string
 }): { route: ReferenceRequestRoute; recordedPin: { order?: string[] } | null | undefined } {
   const { endpoint, modelConfig, settings } = input
   const recordedPin = (settings.generator.params.referenceProvider as { pinned?: { order?: string[] } | null } | undefined)?.pinned
@@ -934,6 +946,7 @@ function bankReferenceRoute(input: {
       config: input.config?.upstreams?.[modelConfig.upstream.name],
     } : undefined,
     buyerProxyPort: input.buyerProxyPort,
+    buyerDataDir: input.buyerDataDir,
   }), settings)
   return { route, recordedPin }
 }
@@ -951,6 +964,7 @@ export interface ReferenceInputTokensV1 {
   cache?: Readonly<Record<string, number>>
   /** The provider that answered, when the endpoint names it. */
   provider: string | null
+  attestation?: string
   failure: string | null
 }
 
@@ -971,6 +985,7 @@ export async function askReferenceInputTokens(input: {
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
   buyerProxyPort?: number
+  buyerDataDir?: string
   fetchFn?: typeof fetch
   requestLimiter?: ReferenceRequestLimiter
   timeoutMs?: number
@@ -991,6 +1006,7 @@ export async function askReferenceInputTokens(input: {
       return {
         ...usage,
         provider: answeringProvider(exchange.responseBody),
+        ...(exchange.attestation ? { attestation: exchange.attestation } : {}),
         failure: usage.inputTokens === null ? 'the reference endpoint reported no input tokens' : null,
       }
     }
@@ -1036,6 +1052,7 @@ function referenceAskEnvironment(input: {
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
   buyerProxyPort?: number
+  buyerDataDir?: string
   fetchFn?: typeof fetch
   requestLimiter?: ReferenceRequestLimiter
   timeoutMs?: number
@@ -1052,7 +1069,7 @@ function referenceAskEnvironment(input: {
   const catalog = input.catalog ?? null
   const modelConfig = resolveVerifierModelConfig(input.config, input.model, catalog)
   const { route } = bankReferenceRoute({
-    endpoint, modelConfig, settings: input.settings, config: input.config, catalog, buyerProxyPort: input.buyerProxyPort,
+    endpoint, modelConfig, settings: input.settings, config: input.config, catalog, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
   })
   // As for calibration: the answers are the bank's reference's only when asked where the bank was enrolled.
   if (input.settings.provenance && input.settings.provenance.sourceId !== referenceSourceId(endpoint, route)) {
@@ -1098,6 +1115,7 @@ export interface ReferenceReply {
   response: { statusCode: number; body: Uint8Array } | null
   /** The provider the answer names; null when it names none. */
   provider: string | null
+  attestation?: string
   failure: string | null
   /** Requests sent for this reply, and how many were answered with a rate limit. */
   tries: number
@@ -1128,6 +1146,7 @@ export async function askReferenceReplies(input: {
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
   buyerProxyPort?: number
+  buyerDataDir?: string
   fetchFn?: typeof fetch
   requestLimiter?: ReferenceRequestLimiter
   timeoutMs?: number
@@ -1156,6 +1175,7 @@ export async function askReferenceReplies(input: {
       askedBody: encoder.encode(exchange.routedBody ?? exchange.requestBody),
       response: { statusCode: exchange.status, body: encoder.encode(exchange.responseBody) },
       provider: answeringProvider(exchange.responseBody),
+      ...(exchange.attestation ? { attestation: exchange.attestation } : {}),
       failure: null,
     })
     const timeUp = 'the reference\'s time is up'
@@ -1199,9 +1219,9 @@ export async function askReferenceReplies(input: {
   }
 }
 
-/** A pinned Antseed peer, or OpenRouter pinned to one provider: any other endpoint may itself be a router. */
+/** A pinned Antseed peer (unless its attested upstream may hand on), or OpenRouter pinned to one provider: any other endpoint may itself be a router. */
 function routeProvenOneProvider(route: ReferenceRequestRoute): boolean {
-  if (route.type === 'antseed') return true
+  if (route.type === 'antseed') return !route.tee
   const openRouter = route.upstream?.type === 'openrouter' || /openrouter\.ai/i.test(route.baseUrl)
   return openRouter && (route.providerRouting?.order.length ?? 0) === 1
 }
@@ -1234,6 +1254,7 @@ export async function calibrateReferenceSets(input: {
   config: VerifierCLIConfig | undefined
   catalog?: VerifierModelCatalog | null
   buyerProxyPort?: number
+  buyerDataDir?: string
   fetchFn?: typeof fetch
   log?: (message: string) => void
   requestLimiter?: ReferenceRequestLimiter
@@ -1257,7 +1278,7 @@ export async function calibrateReferenceSets(input: {
   const modelConfig = resolveVerifierModelConfig(input.config, input.model, catalog)
   const pricing = referenceTargetPricing(modelConfig, catalog)
   const { route, recordedPin } = bankReferenceRoute({
-    endpoint, modelConfig, settings, config: input.config, catalog, buyerProxyPort: input.buyerProxyPort,
+    endpoint, modelConfig, settings, config: input.config, catalog, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
   })
   if (settings.provenance && settings.provenance.sourceId !== referenceSourceId(endpoint, route)) {
     throw new Error(
@@ -2671,6 +2692,7 @@ interface ReferenceRawExchange {
   routedBody?: string
   status: number
   responseBody: string
+  attestation?: string
 }
 
 interface ReferenceCompletion {
@@ -2693,13 +2715,15 @@ async function postChatCompletion(
   /** Stops the request early, besides its own timeout. */
   signal?: AbortSignal,
 ): Promise<ReferenceCompletion> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
   const anthropic = route.protocol === 'anthropic-messages'
   const baseUrl = route.baseUrl.replace(/\/+$/, '')
   const url = anthropic ? `${baseUrl}/messages` : `${baseUrl}/chat/completions`
   const routedBody = applyReferenceRouteToBody(route, body)
   const requestBody = JSON.stringify(anthropic ? toAnthropicMessagesBody(routedBody) : routedBody)
+  const tee: TeeReferenceRoute | null = route.tee ? { ...route.tee, baseUrl, peerId: route.peerId!, service: route.model } : null
+  if (tee) await attestReference(tee, fetchFn)
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
   try {
     let response: Response
     try {
@@ -2713,6 +2737,7 @@ async function postChatCompletion(
               : { authorization: `Bearer ${route.apiKey}` }
             : anthropic ? { 'anthropic-version': ANTHROPIC_VERSION } : {}),
           ...(route.peerId ? { 'x-antseed-pin-peer': route.peerId } : {}),
+          ...(tee ? { [ANTSEED_REQUIRE_TEE_HEADER]: '1' } : {}),
         },
         body: requestBody,
         signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
@@ -2743,6 +2768,7 @@ async function postChatCompletion(
           : detail,
       )
     }
+    const attestation = tee ? await assertAttestedAnswer(tee, response.headers.get(TEE_ATTESTATION_HEADER), fetchFn) : undefined
     const exchange: ReferenceRawExchange = {
       url,
       protocol: anthropic ? 'anthropic-messages' : 'openai-chat-completions',
@@ -2750,6 +2776,7 @@ async function postChatCompletion(
       routedBody: JSON.stringify(routedBody),
       status: response.status,
       responseBody,
+      ...(attestation ? { attestation } : {}),
     }
     let parsed: ReturnType<typeof parseCompletion>
     try {
@@ -3097,6 +3124,7 @@ function resolveReferenceRequestRoute(input: {
   referenceProvider?: ResolvedVerifierModelConfig['referenceProvider']
   upstream?: { name: string; model?: string; config: VerifierUpstreamConfig | undefined }
   buyerProxyPort?: number
+  buyerDataDir?: string
 }): ReferenceRequestRoute {
   if (input.upstream && input.referenceRoute?.type !== 'antseed') {
     const config = input.upstream.config
@@ -3134,11 +3162,15 @@ function resolveReferenceRequestRoute(input: {
     if (!Number.isInteger(port) || port! < 1 || port! > 65_535) {
       throw new Error('buyer.proxyPort must be configured to use an Antseed reference route')
     }
+    if (input.referenceRoute.requireTee && !input.buyerDataDir) {
+      throw new Error('an attested Antseed reference route needs the data directory of the buyer proxy')
+    }
     return {
       type: 'antseed',
       baseUrl: `http://127.0.0.1:${port}/v1`,
       model: input.referenceRoute.service.trim(),
       peerId: normalized(input.referenceRoute.peerId),
+      ...(input.referenceRoute.requireTee ? { tee: { upstreamModel: input.model, dataDir: input.buyerDataDir! } } : {}),
       pricing: input.referenceRoute.pricing,
       requestOverrides: {},
       requestOmissions: ['temperature', 'top_p'],
@@ -3330,6 +3362,7 @@ function isRetryableReferenceError(error: unknown): boolean {
   if (error instanceof ReferenceEndpointError) return error.status === 429 || error.status >= 500
   if (error instanceof EmptyReferenceResponseError) return !isTerminalEmptyReferenceError(error)
   if (error instanceof ReferenceTimeoutError) return true
+  if (error instanceof TeeReferenceError) return error.retryable
   if (error instanceof Error && error.name === 'AbortError') return true
   const retryableCodes = new Set([
     'EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'EHOSTDOWN', 'EHOSTUNREACH', 'ENETDOWN', 'ENETRESET',
@@ -3431,7 +3464,7 @@ function referenceReasoningStrategy(route: ReferenceRequestRoute): ReferenceEndp
 
 /** Builds from different upstreams get different source ids, so their probes never share a bank. */
 function referenceSourceId(endpoint: VerifierReferenceEndpointConfig, route: ReferenceRequestRoute): string {
-  if (route.type === 'antseed') return `${endpoint.sourceId}:antseed:${route.peerId}:${route.model}`
+  if (route.type === 'antseed') return `${endpoint.sourceId}:antseed${route.tee ? '-tee' : ''}:${route.peerId}:${route.model}`
   if (route.upstream) return `upstream:${route.upstream.name}:${route.upstream.type}:${route.model}`
   return endpoint.sourceId
 }
@@ -3457,6 +3490,7 @@ function referenceUpstreamProvenance(
     },
     providerPin: route.providerRouting ? [...route.providerRouting.order] : null,
     ...(route.peerId ? { peerId: route.peerId } : {}),
+    ...(route.tee ? { attested: true as const } : {}),
   }
 }
 
