@@ -75,7 +75,9 @@ describe('agent loop billing and framing regressions', () => {
     pricing: { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number };
     maxPerRequestUsdc: bigint;
     upstream: (req: SerializedHttpRequest, cb?: ProviderStreamCallbacks) => Promise<SerializedHttpResponse>;
+    protocol?: 'openai-chat-completions' | 'openai-responses' | 'anthropic-messages';
   }) {
+    const protocol = opts.protocol ?? 'openai-chat-completions';
     const buyerIdentity = makeIdentity();
     const sellerIdentity = makeIdentity();
     const buyerStore = new ChannelStore(join(directory, 'buyer'));
@@ -118,6 +120,7 @@ describe('agent loop billing and framing regressions', () => {
       name: 'mock',
       services: ['test-model'],
       pricing: { defaults: opts.pricing },
+      serviceApiProtocols: { 'test-model': [protocol] },
       maxConcurrency: 4,
       getCapacity: () => ({ current: 0, max: 4 }),
       handleRequest: (req) => opts.upstream(req),
@@ -178,7 +181,7 @@ describe('agent loop billing and framing regressions', () => {
       lastSeen: Date.now(),
       providers: ['mock'],
       capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
-      providerServiceApiProtocols: { mock: { services: { 'test-model': ['openai-chat-completions'] } } },
+      providerServiceApiProtocols: { mock: { services: { 'test-model': [protocol] } } },
       providerPricing: { mock: { defaults: opts.pricing } },
     } as unknown as PeerInfo;
 
@@ -297,6 +300,78 @@ describe('agent loop billing and framing regressions', () => {
       expect(h.buyer.getCumulativeAmount(h.peer.peerId), `request ${i}`).toBe(charged);
     }
     expect(h.reserve).toHaveBeenCalledTimes(1);
+  }, 20_000);
+
+  const TOOL = 'antseed_load_knowledge';
+  const LARGE = 750_000;
+  // Every call opens with its input, far above what a buyer counts for a short request.
+  const OPENING = {
+    'anthropic-messages': { path: '/v1/messages', call: (isLast: boolean) => sse([
+      ['message_start', { type: 'message_start', message: { id: 'm1', type: 'message', role: 'assistant', content: [], usage: { input_tokens: LARGE, output_tokens: 1 } } }],
+      ['content_block_start', { type: 'content_block_start', index: 0, content_block: isLast ? { type: 'text', text: '' } : { type: 'tool_use', id: 'tu_1', name: TOOL, input: {} } }],
+      ['content_block_delta', { type: 'content_block_delta', index: 0, delta: isLast ? { type: 'text_delta', text: 'It is 42.' } : { type: 'input_json_delta', partial_json: '{"name":"facts"}' } }],
+      ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      ['message_delta', { type: 'message_delta', delta: { stop_reason: isLast ? 'end_turn' : 'tool_use' }, usage: { output_tokens: 20 } }],
+      ['message_stop', { type: 'message_stop' }],
+    ]) },
+    'openai-chat-completions': { path: '/v1/chat/completions', call: (isLast: boolean) => sse([
+      [null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }], usage: { prompt_tokens: LARGE, completion_tokens: 0 } }],
+      [null, { id: 'c1', choices: [{ index: 0, delta: isLast ? { content: 'It is 42.' } : { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: TOOL, arguments: '{"name":"facts"}' } }] }, finish_reason: isLast ? 'stop' : 'tool_calls' }] }],
+      [null, { id: 'c1', choices: [], usage: { prompt_tokens: LARGE, completion_tokens: 20 } }],
+      [null, '[DONE]'],
+    ]) },
+    'openai-responses': { path: '/v1/responses', call: (isLast: boolean) => {
+      const item = isLast ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 42.' }] } : { type: 'function_call', call_id: 'call_1', name: TOOL, arguments: '{"name":"facts"}' };
+      return sse([
+        ['response.created', { type: 'response.created', response: { id: 'r1', status: 'in_progress', output: [], usage: { input_tokens: LARGE, output_tokens: 0 } } }],
+        ['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item }],
+        ['response.completed', { type: 'response.completed', response: { id: 'r1', status: 'completed', output: [item], usage: { input_tokens: LARGE, output_tokens: 20 } } }],
+      ]);
+    } },
+  } as const;
+
+  it.each(Object.keys(OPENING).flatMap((protocol) => [[protocol, 3], [protocol, 1]]) as [keyof typeof OPENING, number][])('a stream (%s, %i calls) that opens with more input than the buyer counts is charged what the buyer signs', async (protocol, callsPerRequest) => {
+    const { path, call } = OPENING[protocol];
+    let calls = 0;
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 0 };
+    const h = setupStack({
+      pricing,
+      protocol,
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        calls += 1;
+        const body = encoder.encode(call(calls % callsPerRequest === 0));
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body };
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: body, done: false });
+        cb?.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return res;
+      },
+    });
+    const question = [{ role: 'user', content: 'hi' }];
+    const body = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, max_tokens: 500, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }) }));
+    let charged = 0n;
+    for (let i = 1; i <= 3; i++) {
+      const startedAt = Date.now();
+      const res = await h.buyerHandler.sendRequest(
+        h.peer,
+        { requestId: `req-${i}`, method: 'POST', path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' }, body },
+        { onResponseStart() {}, onResponseChunk() {} },
+      );
+      const elapsedMs = Date.now() - startedAt;
+      expect(res.statusCode, `request ${i}`).toBe(200);
+      expect(decoder.decode(res.body)).toContain('It is 42.');
+      const usage = parseResponseUsage(res.body);
+      expect(boundedUsage(usage, body.length, elapsedMs), `request ${i}`).toEqual(usage);
+      expect(usage.outputTokens).toBe(20 * callsPerRequest);
+      await h.settle();
+      charged += computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens);
+      expect(h.seller.getCumulativeSpend(h.channelId()), `request ${i}`).toBe(charged);
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId), `request ${i}`).toBe(charged);
+    }
+    expect(calls).toBe(3 * callsPerRequest);
+    expect(h.reserve).toHaveBeenCalledTimes(1);
+    expect(h.responseAuths).toEqual(Array(3).fill({ verified: true, verificationError: null }));
   }, 20_000);
 
   it('preserves text for translated clients when a late chat JSON answer uses array content', async () => {

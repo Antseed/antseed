@@ -382,20 +382,104 @@ describe('ant-agent usage and framing regressions', () => {
     else expect(cost(req.body, received)).toBeLessThan(6600);
   });
 
-  it('a Responses stream never gets a Messages event', async () => {
-    const bodies = [responsesRound, responsesAnswer];
-    const inner: Provider = {
+  /** Every call comes whole with the start of its stream, or all but its last `rest` bytes. */
+  function inStarts(bodies: string[], { rest = 0, isDone = true } = {}): Provider {
+    return {
       ...scripted([]),
-      // The second answer comes whole with the start of its stream.
       handleRequestStream: async (req, callbacks) => {
         const body = encoder.encode(bodies.shift()!);
         const start = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': SSE }, body: new Uint8Array(0) };
-        callbacks.onResponseStart(bodies.length === 0 ? { ...start, body } : start);
-        callbacks.onResponseChunk({ requestId: req.requestId, data: bodies.length === 0 ? new Uint8Array(0) : body, done: true });
+        callbacks.onResponseStart({ ...start, body: body.slice(0, body.length - rest) });
+        if (isDone) callbacks.onResponseChunk({ requestId: req.requestId, data: body.slice(body.length - rest), done: true });
         return { ...start, body };
       },
     };
-    expect((await run(inner, PATHS.responses)).text).not.toContain('message_delta');
+  }
+
+  const chatStream = (delta: unknown, finish_reason: string) => sse([[null, { id: 'c1', choices: [{ index: 0, delta, finish_reason }] }], [null, { id: 'c1', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20 } }], [null, '[DONE]']]);
+  const CALLS_OF = {
+    chat: [chatStream({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] }, 'tool_calls'), chatStream({ role: 'assistant', content: 'It is 42.' }, 'stop')],
+    messages: [messagesRound, messagesAnswer],
+    responses: [responsesRound, responsesAnswer],
+  };
+
+  it.each([
+    ['chat', {}], ['messages', {}], ['responses', {}],
+    ['chat', { rest: 30 }], ['messages', { rest: 30 }], ['responses', { rest: 30 }],
+    ['responses', { isDone: false }],
+  ] as const)('an answer that comes with the start of its stream (%s, %j) reaches the buyer, and every call counts', async (format, options) => {
+    for (const maxIterations of [undefined, 1]) {
+      const { req, received, text, returned } = await run(inStarts([...CALLS_OF[format]], options), PATHS[format], maxIterations);
+      expect(text).toContain('It is 42.');
+      expect(text).not.toContain('antseed_');
+      if (format !== 'messages') expect(text).not.toContain('message_delta');
+      expect(decoder.decode(returned.body)).toBe(text);
+      expect(cost(req.body, received)).toBe(6600);
+    }
+  });
+
+  /** The calls of a format, each with an early report of `input` tokens that its end repeats. */
+  function withEarly(format: 'chat' | 'messages' | 'responses', input: number): string[] {
+    if (format === 'messages') return CALLS_OF.messages.map((body) => body.replace(/"input_tokens":\d+/, `"input_tokens":${input}`));
+    const [name, early] = format === 'chat'
+      ? [null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }], usage: { prompt_tokens: input, completion_tokens: 0 } }]
+      : ['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [], usage: { input_tokens: input, output_tokens: 0 } } }];
+    return CALLS_OF[format].map((body) => sse([[name as string | null, early]]) + body.replace(/"(prompt|input)_tokens":1000/, `"$1_tokens":${input}`));
+  }
+
+  it.each(['chat', 'messages', 'responses'] as const)('no report of a stream is more than a buyer counts, whenever it comes (%s)', async (format) => {
+    for (const calls of [2, 1]) {
+      vi.spyOn(Date, 'now').mockReturnValue(1);
+      const { req, received, text, returned, ends } = await run(scripted(withEarly(format, 750_000).slice(-calls).map((body) => ({ body }))), PATHS[format]);
+      expect(text).toContain('It is 42.');
+      expect(text).not.toContain('750000');
+      expect(ends).toBe(1);
+      expect(decoder.decode(returned.body)).toBe(text);
+      expect(usageForBilling(req.body, { statusCode: 200, body: received }).usage).toMatchObject({ inputTokens: req.body.length + 32_768, outputTokens: 20 * calls });
+      // The answer takes its time: the final count replaces the early one.
+      passMinutes();
+      const slow = await run(scripted(withEarly(format, 1_500_000).slice(-calls).map((body) => ({ body }))), PATHS[format]);
+      expect(usageForBilling(req.body, { statusCode: 200, body: slow.received }).usage.inputTokens).toBe(calls === 1 ? 1_500_000 : req.body.length + 2_000_000);
+    }
+  });
+
+  it('a stream whose reports a buyer counts in full is passed through byte for byte', async () => {
+    for (const format of ['chat', 'messages', 'responses'] as const) {
+      const [, answer] = withEarly(format, 30_000);
+      const { text, returned } = await run(scripted([{ body: answer! }]), PATHS[format]);
+      // Only the agent's prompt, which this upstream repeats, is taken out.
+      expect(text).toBe(answer!.replaceAll('"SECRET"', 'null'));
+      expect(decoder.decode(returned.body)).toBe(text);
+    }
+  });
+
+  it('a single JSON answer reports no more than a buyer counts, and stays as it is below that', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1);
+    const answerOf = (input: number) => JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'It is 42.' }], stop_reason: 'end_turn', usage: { input_tokens: input, output_tokens: 20 } });
+    const req = makeReq(PATHS.messages);
+    const { returned } = await run(scripted([{ body: answerOf(750_000), stream: false }]), PATHS.messages);
+    const buffered = await new AntAgentProvider(scripted([{ body: answerOf(750_000), stream: false }]), agent).handleRequest(req);
+    for (const { body } of [returned, buffered]) {
+      expect(decoder.decode(body)).toContain('It is 42.');
+      expect(usageForBilling(req.body, { statusCode: 200, body }).usage).toMatchObject({ inputTokens: req.body.length + 32_768, outputTokens: 20 });
+    }
+    // Also one without a sum, because it calls a tool of the buyer next to the agent's.
+    const mixed = answerOf(750_000).replace('{"type":"text","text":"It is 42."}', '{"type":"tool_use","id":"tu_1","name":"antseed_load_knowledge","input":{}},{"type":"tool_use","id":"tu_2","name":"get_weather","input":{}}');
+    const hidden = await run(scripted([{ body: mixed, stream: false }]), PATHS.messages);
+    expect(decoder.decode(hidden.returned.body)).toContain('get_weather');
+    expect(usageForBilling(req.body, { statusCode: 200, body: hidden.returned.body }).usage.inputTokens).toBe(req.body.length + 32_768);
+    const small = await run(scripted([{ body: answerOf(30_000), stream: false }]), PATHS.messages);
+    expect(decoder.decode(small.returned.body)).toBe(answerOf(30_000));
+  });
+
+  it('a report next to data that can\'t be read is cut too, and an estimate stays one', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1);
+    const report = (estimated: boolean) => JSON.stringify({ id: 'c1', choices: [], usage: { prompt_tokens: 750_000, completion_tokens: 0, ...(estimated ? { estimated } : {}) } });
+    for (const estimated of [false, true]) {
+      const { req, received, text } = await run(scripted([{ body: `data: ${report(estimated)}\ndata: garbage\n\n${CALLS_OF.chat[1]}` }]), PATHS.chat);
+      expect(text).toContain('It is 42.');
+      expect(usageForBilling(req.body, { statusCode: 200, body: received }).usage.inputTokens).toBe(estimated ? 1000 : req.body.length + 32_768);
+    }
   });
 
   it('a Messages end with an unknown `response` field still gets the total', async () => {

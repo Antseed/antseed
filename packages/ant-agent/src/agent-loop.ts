@@ -7,8 +7,8 @@ import type {
 } from '@antseed/node';
 import { headerValue } from '@antseed/api-adapter';
 import type { AntAgentDefinition } from './loader.js';
-import type { AntAgentTool } from './tools.js';
 import {
+  type AntAgentTool,
   type RequestFormat,
   detectRequestFormat,
   isToolChoiceForced,
@@ -16,10 +16,11 @@ import {
   inspectResponse,
   executeTools,
   appendToolLoop,
+  isInternal,
+  TOOL_PREFIX,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse, payloadOf, separateEvents, SSE_EVENT_DELIMITER } from './sse-parser.js';
-import { isInternal, TOOL_PREFIX } from './tools.js';
 import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
@@ -272,8 +273,34 @@ export async function runAgentLoopStream(
     if (headerValue(res.headers, 'content-type').toLowerCase().includes('json')) end.jsonStart = res;
     if (end.jsonStart || streamHeaders) return;
     streamHeaders = res.headers;
-    sent.push(res.body);
-    callbacks.onResponseStart(res);
+    const start = { ...res, body: new Uint8Array(0) };
+    sent.push(start.body);
+    callbacks.onResponseStart(start);
+  };
+  /** Stream one call, its whole SSE events through `forwardEvent` until `isSuppressing`. A start can carry the first of them, or all. */
+  const streamCall = async (callReq: SerializedHttpRequest, end: AnswerEnd, forwardEvent: (event: string) => void, isSuppressing = (): boolean => false): Promise<SerializedHttpResponse> => {
+    const eventBuffer = createSseEventBuffer();
+    let isDone = false;
+    const onResponseChunk = (chunk: SerializedHttpResponseChunk): void => {
+      if (end.jsonStart) return;
+      isDone ||= chunk.done;
+      end.isUsed ||= chunk.done || chunk.data.length > 0;
+      // Once suppression starts, drop everything of this call, including the provider's done chunk.
+      if (isSuppressing()) return;
+      forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
+        if (!isSuppressing()) end.marker(c);
+      });
+    };
+    const response = await inner.handleRequestStream!(callReq, {
+      onResponseStart: (res) => {
+        onResponseStart(res, end);
+        if (res.body?.length > 0) onResponseChunk({ requestId: req.requestId, data: res.body, done: false });
+      },
+      onResponseChunk,
+    });
+    // Without a done chunk, what follows the last blank line is still to be sent.
+    if (!isDone) for (const event of eventBuffer.flush().flatMap(separateEvents)) forwardEvent(event);
+    return response;
   };
   /** End the loop with a call's response. One without events, after the stream began, is delivered as events. */
   const finish = (requestBody: Uint8Array, response: SerializedHttpResponse, end: AnswerEnd, isHidden = false, isRetry = false): SerializedHttpResponse => {
@@ -306,8 +333,7 @@ export async function runAgentLoopStream(
     // For all formats: suppress antseed_* tool call events.
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
-    const eventBuffer = createSseEventBuffer();
-    const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0, sent);
+    const end = new AnswerEnd(req.requestId, callbacks, format, usage, usage.calls > 0, sent);
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
       if (eventHasInternalToolCall(event, format)) {
@@ -322,18 +348,7 @@ export async function runAgentLoopStream(
       end.event(visible(event));
     };
     try {
-      streamResponse = await inner.handleRequestStream!(augReq, {
-        onResponseStart: (res) => onResponseStart(res, end),
-        onResponseChunk: (chunk) => {
-          if (end.jsonStart) return;
-          end.isUsed ||= chunk.done || chunk.data.length > 0;
-          // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
-          if (suppressingChunks) return;
-          forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) end.marker(c);
-          });
-        },
-      });
+      streamResponse = await streamCall(augReq, end, forwardEvent, () => suppressingChunks);
     } catch (err) {
       // If streaming fails, retry without streaming. What the failed call still held back is dropped with it. A buyer
       // that already has a part of its answer gets a failure instead: a second answer can't follow the first.
@@ -345,7 +360,7 @@ export async function runAgentLoopStream(
       const response = end.hasContent
         ? { requestId: req.requestId, statusCode: 502, headers: {}, body: new Uint8Array(0) }
         : await inner.handleRequest(augReqNonStream);
-      const retryEnd = new AnswerEnd(req.requestId, callbacks, format, true, sent);
+      const retryEnd = new AnswerEnd(req.requestId, callbacks, format, usage, true, sent);
       if (!streamHeaders) retryEnd.jsonStart = response;
       return finish(augReqNonStream.body, response, retryEnd, false, true);
     }
@@ -391,20 +406,12 @@ export async function runAgentLoopStream(
     ...req,
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
-  const finalEventBuffer = createSseEventBuffer();
-  const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0, sent);
+  const end = new AnswerEnd(req.requestId, callbacks, format, usage, usage.calls > 0, sent);
   const forwardFinalEvent = (event: string): void => {
     if (messageStartSent && isStart(event)) return;
     end.event(visible(event));
   };
-  const response = await inner.handleRequestStream!(finalReq, {
-    onResponseStart: (res) => onResponseStart(res, end),
-    onResponseChunk: (chunk) => {
-      if (end.jsonStart) return;
-      end.isUsed ||= chunk.done || chunk.data.length > 0;
-      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { end.marker(c); });
-    },
-  }).catch((err: unknown) => {
+  const response = await streamCall(finalReq, end, forwardFinalEvent).catch((err: unknown) => {
     end.release();
     throw err;
   });

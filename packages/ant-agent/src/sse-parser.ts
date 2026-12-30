@@ -6,11 +6,11 @@
 import { parseJsonObject } from '@antseed/api-adapter';
 import type { RequestFormat } from './tools.js';
 
-type Item = Record<string, unknown>;
+export type Item = Record<string, unknown>;
 
 const decoder = new TextDecoder();
 
-const isItem = (value: unknown): value is Item => typeof value === 'object' && value !== null && !Array.isArray(value);
+export const isItem = (value: unknown): value is Item => typeof value === 'object' && value !== null && !Array.isArray(value);
 const listOf = (value: unknown): Item[] => (Array.isArray(value) ? value.filter(isItem) : []);
 
 export const parseObject = (body: Uint8Array | string): Item | undefined => parseJsonObject(body) ?? undefined;
@@ -308,53 +308,55 @@ export function failureEvent(format: RequestFormat): string {
   return format === 'anthropic' ? eventText('error', { error }) : eventText('response.failed', { response: { object: 'response', status: 'failed', error, output: [] } });
 }
 
-/**
- * A JSON answer as the events of a stream that has already begun: `message_start` and `response.created` are left out.
- * Of the answer itself only named fields are taken, because it can repeat the request.
- */
-export function answerEvents(answer: Item, format: RequestFormat): string {
+function chatAnswerEvents({ id, created, model, service_tier, system_fingerprint, choices: answers, usage }: Item): string {
+  const chunk = { id, object: 'chat.completion.chunk', created, model, service_tier, system_fingerprint };
+  const choices = listOf(answers);
+  const deltas = choices.map(({ message, ...choice }) => {
+    const { tool_calls, ...delta } = isItem(message) ? message : {};
+    // A delta's content is text only, a message's can be a list of parts.
+    if (Array.isArray(delta.content)) delta.content = listOf(delta.content).map((part) => (part.type === 'text' || part.type === 'refusal' ? part[part.type] : '')).filter((part) => typeof part === 'string').join('');
+    const calls = listOf(tool_calls).map((call, index) => ({ ...call, index }));
+    return { ...choice, delta: { ...delta, ...(calls.length > 0 ? { tool_calls: calls } : {}) }, finish_reason: null };
+  });
+  return [
+    eventText(null, { ...chunk, choices: deltas }),
+    eventText(null, { ...chunk, choices: choices.map(({ index, finish_reason }) => ({ index, delta: {}, finish_reason })) }),
+    usage ? eventText(null, { ...chunk, choices: [], usage }) : '',
+    'data: [DONE]\n\n',
+  ].join('');
+}
+
+function responsesAnswerEvents({ id, created_at, model, status = 'completed', incomplete_details, service_tier, output: items, usage }: Item): string {
   let events = '';
   let sequence_number = 0;
-  const add = (type: string | null, data: Item): void => { events += eventText(type, format === 'openai-responses' ? { sequence_number: sequence_number++, ...data } : data); };
-  const { id, created, created_at, model, status = 'completed', incomplete_details, service_tier, system_fingerprint, stop_reason, stop_sequence, usage } = answer;
-  if (format === 'openai') {
-    const chunk = { id, object: 'chat.completion.chunk', created, model, service_tier, system_fingerprint };
-    const choices = listOf(answer.choices);
-    add(null, { ...chunk, choices: choices.map(({ message, ...choice }) => {
-      const { tool_calls, ...delta } = isItem(message) ? message : {};
-      // A delta's content is text only, a message's can be a list of parts.
-      if (Array.isArray(delta.content)) delta.content = listOf(delta.content).map((part) => (part.type === 'text' || part.type === 'refusal' ? part[part.type] : '')).filter((part) => typeof part === 'string').join('');
-      const calls = listOf(tool_calls).map((call, index) => ({ ...call, index }));
-      return { ...choice, delta: { ...delta, ...(calls.length > 0 ? { tool_calls: calls } : {}) }, finish_reason: null };
-    }) });
-    add(null, { ...chunk, choices: choices.map(({ index, finish_reason }) => ({ index, delta: {}, finish_reason })) });
-    if (usage) add(null, { ...chunk, choices: [], usage });
-    return `${events}data: [DONE]\n\n`;
-  }
-  if (format === 'openai-responses') {
-    const output = listOf(answer.output);
-    output.forEach((item, output_index) => {
-      const at = { item_id: item.id, output_index };
-      const isCall = item.type === 'function_call';
-      const isMessage = item.type === 'message';
-      add('response.output_item.added', { output_index, item: { ...item, ...(isCall ? { status: 'in_progress', arguments: '' } : isMessage ? { status: 'in_progress', content: [] } : {}) } });
-      if (isCall) {
-        add('response.function_call_arguments.delta', { ...at, delta: item.arguments });
-        add('response.function_call_arguments.done', { ...at, name: item.name, arguments: item.arguments });
-      }
-      (isMessage ? listOf(item.content) : []).forEach((part, content_index) => {
-        const [name, field] = part.type === 'refusal' ? ['refusal', 'refusal'] : ['output_text', 'text'];
-        add('response.content_part.added', { ...at, content_index, part: { ...part, [field]: '' } });
-        add(`response.${name}.delta`, { ...at, content_index, delta: part[field] });
-        add(`response.${name}.done`, { ...at, content_index, [field]: part[field] });
-        add('response.content_part.done', { ...at, content_index, part });
-      });
-      add('response.output_item.done', { output_index, item });
+  const add = (type: string, data: Item): void => { events += eventText(type, { sequence_number: sequence_number++, ...data }); };
+  const output = listOf(items);
+  output.forEach((item, output_index) => {
+    const at = { item_id: item.id, output_index };
+    const isCall = item.type === 'function_call';
+    const isMessage = item.type === 'message';
+    add('response.output_item.added', { output_index, item: { ...item, ...(isCall ? { status: 'in_progress', arguments: '' } : isMessage ? { status: 'in_progress', content: [] } : {}) } });
+    if (isCall) {
+      add('response.function_call_arguments.delta', { ...at, delta: item.arguments });
+      add('response.function_call_arguments.done', { ...at, name: item.name, arguments: item.arguments });
+    }
+    (isMessage ? listOf(item.content) : []).forEach((part, content_index) => {
+      const [name, field] = part.type === 'refusal' ? ['refusal', 'refusal'] : ['output_text', 'text'];
+      add('response.content_part.added', { ...at, content_index, part: { ...part, [field]: '' } });
+      add(`response.${name}.delta`, { ...at, content_index, delta: part[field] });
+      add(`response.${name}.done`, { ...at, content_index, [field]: part[field] });
+      add('response.content_part.done', { ...at, content_index, part });
     });
-    add(`response.${String(status)}`, { response: { id, object: 'response', created_at, model, status, incomplete_details, service_tier, output, usage } });
-    return events;
-  }
-  listOf(answer.content).forEach((block, index) => {
+    add('response.output_item.done', { output_index, item });
+  });
+  add(`response.${String(status)}`, { response: { id, object: 'response', created_at, model, status, incomplete_details, service_tier, output, usage } });
+  return events;
+}
+
+function messagesAnswerEvents({ content, stop_reason, stop_sequence, usage }: Item): string {
+  let events = '';
+  const add = (type: string, data: Item): void => { events += eventText(type, data); };
+  listOf(content).forEach((block, index) => {
     const empty: Item = block.type === 'tool_use' ? { input: {} } : block.type === 'text' ? { text: '' } : block.type === 'thinking' ? { thinking: '', signature: '' } : {};
     add('content_block_start', { index, content_block: { ...block, ...empty } });
     if (empty.input) add('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) } });
@@ -366,4 +368,13 @@ export function answerEvents(answer: Item, format: RequestFormat): string {
   add('message_delta', { delta: { stop_reason: stop_reason ?? 'end_turn', stop_sequence: stop_sequence ?? null }, usage: usage ?? { output_tokens: 0 } });
   add('message_stop', {});
   return events;
+}
+
+/**
+ * A JSON answer as the events of a stream that has already begun: `message_start` and `response.created` are left out.
+ * Of the answer itself only named fields are taken, because it can repeat the request.
+ */
+export function answerEvents(answer: Item, format: RequestFormat): string {
+  if (format === 'openai') return chatAnswerEvents(answer);
+  return format === 'openai-responses' ? responsesAnswerEvents(answer) : messagesAnswerEvents(answer);
 }

@@ -873,8 +873,14 @@ describe('agent loop usage of an irregular loop', () => {
     expect(cost(received, format)).toBe(expected);
   });
 
-  it.each([['a tool round', 1], ['the answer', 2]])('a Messages loop in which %s ends before message_stop keeps its price', async (_name, cut) => {
-    const bodies = STREAMS.anthropic.map((body, call) => (call === cut ? body.slice(0, body.indexOf('event: message_stop')) : body));
+  it('a Messages loop in which a tool round ends before message_stop costs the other calls', async () => {
+    const bodies = STREAMS.anthropic.map((body, call) => (call === 1 ? body.slice(0, body.indexOf('event: message_stop')) : body));
+    const { received } = await stream(scriptedProvider(bodies), 'anthropic');
+    expectPaid(received, 'anthropic', (2100 + 220) * 3 + 2000 + (30 + 500) * 15);
+  });
+
+  it('a Messages loop in which the answer ends before message_stop keeps its price', async () => {
+    const bodies = STREAMS.anthropic.map((body, call) => (call === 2 ? body.slice(0, body.indexOf('event: message_stop')) : body));
     const { received, text } = await stream(scriptedProvider(bodies), 'anthropic');
     // As before: the first call's input and the last call's output.
     expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
@@ -899,17 +905,18 @@ describe('agent loop usage of an irregular loop', () => {
     expect(cost(received, format)).toBe(expected);
   });
 
-  // A round reports 2,000/100 to the buyer, breaks off after its tool call, and the loop goes on.
+  // A round reports 2,000/100 to the buyer, breaks off after its tool call, and the loop goes on. The other calls count
+  // 4,000/40. A buyer takes the largest count it sees, also the output of the round that failed.
   it.each([
-    ['', { prompt_tokens: 2000, completion_tokens: 100 }, 3000 * 3 + 100 * 15],
-    [' as an estimate', { prompt_tokens: 2000, completion_tokens: 100, estimated: true }, 3000 * 3 + 20 * 15],
-  ])('a failed tool round that reported usage%s leaves the price of the loop as it was', async (_name, early, expected) => {
+    ['', { prompt_tokens: 2000, completion_tokens: 100 }, 4000 * 3 + 100 * 15],
+    [' as an estimate', { prompt_tokens: 2000, completion_tokens: 100, estimated: true }, 4000 * 3 + 40 * 15],
+  ])('a failed tool round that reported usage%s leaves the other calls counted', async (_name, early, expected) => {
     const broken = chatSse(false, null, early).split('\n\n').slice(0, 2).join('\n\n') + `\n\n${ERROR}`;
     const answer = chatSse(true, { prompt_tokens: 3000, completion_tokens: 20 });
     for (const maxIterations of [5, 2]) {
       const { received, text } = await stream(scriptedProvider([chatSse(false, chatUsage), broken, answer]), 'chat', maxIterations);
       expect(cost(received, 'chat')).toBe(expected);
-      expect(text.endsWith(answer)).toBe(true);
+      expect(text).toContain(ANSWER);
     }
   });
 
@@ -918,7 +925,7 @@ describe('agent loop usage of an irregular loop', () => {
   const oneUsage = `"usage":${JSON.stringify(chatUsage)}`;
   const chatCall = chatSse(false, chatUsage);
   const chatAnswer = chatSse(true, chatUsage);
-  const estimate = { ...chatUsage, prompt_tokens: 50_000, estimated: true };
+  const estimate = { ...chatUsage, prompt_tokens: 30_000, estimated: true };
   const estimatedAnswer = chatSse(true, { ...chatUsage, estimated: true });
   const chatEnd = chatAnswer.replace('data: [DONE]\n\n', '');
   const responsesCall = responsesSse(false, usage);
@@ -931,10 +938,8 @@ describe('agent loop usage of an irregular loop', () => {
     ['the answer reports no usage (chat)', 'chat', [chatCall, chatSse(true, null)], null],
     ['the answer reports empty usage (responses)', 'responses', [responsesCall, responsesSse(true, {})], 0],
     ['the answer ends in a flat event, without a response object', 'responses', [responsesCall, responsesSse(true, usage).replace(/(event: response\.completed\ndata: \{"type":"response\.completed"),"response":\{(.*)\}\}/, '$1,$2}')], 3300],
-    ['a tool round reports no usage (responses)', 'responses', [responsesCall, responsesSse(false, {}), responsesSse(true, usage)], 3300],
-    ['a tool round reports no usage (messages)', 'anthropic', [messagesCall, anthropicSse(false, {}, {}), messagesAnswer], 3300],
     ['a tool round only estimates', 'chat', [chatSse(false, estimate), chatAnswer], 3300],
-    ['the answer only estimates, after a visible estimate', 'chat', [chatSse(false, chatUsage, estimate), estimatedAnswer], 50_000 * 3 + 20 * 15],
+    ['the answer only estimates, after a visible estimate', 'chat', [chatSse(false, chatUsage, estimate), estimatedAnswer], 30_000 * 3 + 20 * 15],
     ['the answer only estimates, after a visible real report', 'chat', [chatSse(false, chatUsage, chatUsage), estimatedAnswer], 3300],
     ['the answer is cut inside its usage event', 'chat', [chatCall, chatEnd.replace(/\n$/, '')], 3300],
     ['a tool round is cut inside its usage event', 'chat', [chatCall.replace(/\n\ndata: \[DONE\]\n\n$/, '\n'), chatAnswer], 3300],
@@ -949,6 +954,26 @@ describe('agent loop usage of an irregular loop', () => {
       expect(text).toBe(untotalled(bodies));
       if (price !== null) expect(cost(received, format)).toBe(price);
     }
+  });
+
+  it.each<[format: Format, bodies: string[]]>([
+    ['chat', [chatCall, chatSse(false, null), chatAnswer]],
+    ['responses', [responsesCall, responsesSse(false, {}), responsesSse(true, usage)]],
+    ['anthropic', [messagesCall, anthropicSse(false, {}, {}), messagesAnswer]],
+  ])('a tool round (%s) that reports no usage leaves the two calls that do counted', async (format, bodies) => {
+    for (const calls of [bodies, [bodies[1]!, bodies[0]!, bodies[2]!]]) {
+      for (const maxIterations of [5, 2]) {
+        const { received, returned } = await stream(scriptedProvider(calls), format, maxIterations);
+        expectPaid(received, format, 6600);
+        expect(decoder.decode(returned)).toBe(decoder.decode(received));
+      }
+    }
+  });
+
+  it('a JSON tool round that reports no usage leaves the two calls that do counted', async () => {
+    const bodies = [responsesJson('completed', [toolItem], usage), responsesJson('completed', [toolItem], null), responsesJson('completed', [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] }], usage)];
+    const buffered = await new AntAgentProvider(scriptedProvider(bodies), agent).handleRequest(makeReq('responses'));
+    for (const body of [buffered.body, (await stream(scriptedProvider(bodies), 'responses')).returned]) expectPaid(body, 'responses', 6600);
   });
 
   // The reader buyer and seller bill by ends a line at LF only.
@@ -999,7 +1024,7 @@ describe('agent loop pass-through', () => {
       return { ...start, body: encoder.encode(STREAMS.chat[2]) };
     };
     const { text, returned } = await stream(inner, 'chat', maxIterations);
-    expect(text).toBe(rest.join(''));
+    expect(text).toBe(STREAMS.chat[2]);
     expect(decoder.decode(returned)).toBe(STREAMS.chat[2]);
   });
 
