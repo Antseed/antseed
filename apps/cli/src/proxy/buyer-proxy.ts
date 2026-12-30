@@ -5809,6 +5809,9 @@ export class BuyerProxy {
       let comparisonUsed = false
       // The error of a seller whose 2xx said it failed: the extra seller's empty buffered answer does not replace it.
       let failedReply: DispatchFailure | null = null
+      // Set once a 2xx said it failed: its seller may have charged for it, so
+      // the client's SDK must not repeat the request, whatever error it gets.
+      let mayBeCharged = false
       // A priced model with its own free allowance may still serve a buyer
       // without deposits: the seller answers 402 only when the allowance is out.
       const servesUnfunded = (candidate: (typeof candidates)[number]): boolean =>
@@ -5855,6 +5858,15 @@ export class BuyerProxy {
       // its retry: the client's answer if that seller does not serve either and
       // no other seller is asked after it.
       let heldReply: DispatchFailure | null = null
+      // The buyer's own 402 while other sellers are still tried: what the client
+      // gets, to know it is out of deposits, when those are only busy.
+      let fundingRefusal: DispatchFailure | null = null
+      /** Returns a reply kept from an earlier attempt; the route header names the seller asked last, not that reply's. */
+      const returnKept = (reply: DispatchFailure): DispatchFailure => {
+        res.removeHeader(ROUTE_SELECTION_HEADER)
+        if (mayBeCharged) reply.mayBeCharged = true
+        return reply
+      }
       for (let queued = takeNext(); queued; queued = takeNext()) {
         const { selected, index } = queued
         // A passing TEE check on a required route pins the request to the attested connection.
@@ -5893,7 +5905,7 @@ export class BuyerProxy {
         if (queued.tries === 0) heldReply = null
         // A busy seller is no alternative to this one, whether it waits for its
         // retry or asked this buyer to come back later.
-        const alternatives = queue.remaining().filter((fallback) => fallback.tries === 0 && !isRateLimited(fallback))
+        const hasAlternative = queue.hasUntried((fallback) => !isRateLimited(fallback))
         for (let peerAttempt = queued.tries; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -5925,6 +5937,7 @@ export class BuyerProxy {
               routingConversationKey,
               extraAttempt: !comparisonUsed && queue.hasRemaining(),
               failedReply,
+              mayBeCharged,
               holdsReply: heldReply !== null,
               retryWaiting: queue.nextRetry() !== undefined,
               // A seller the buyer would only ask again on a 429 keeps its own retries: they cover more time.
@@ -5935,7 +5948,7 @@ export class BuyerProxy {
               // seller it stands in for would. Video and image generations keep
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
-              attemptTimeoutMs: alternatives.length > 0 && !nativeVideo && requestProtocol !== 'openai-images'
+              attemptTimeoutMs: hasAlternative && !nativeVideo && requestProtocol !== 'openai-images'
                 ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
                 : null,
               teeBinding,
@@ -5972,11 +5985,11 @@ export class BuyerProxy {
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
           if (result === failedReply) {
-            // It names the extra seller's rank, not that of the seller whose error this is.
-            res.removeHeader(ROUTE_SELECTION_HEADER)
             countFailures(null)
-            return result
+            return returnKept(result)
           }
+          if (result.emptyAnswer && result.statusCode >= 400) mayBeCharged = true
+          else if (mayBeCharged) result.mayBeCharged = true
           if (heldReply && result.emptyAnswer) {
             // Its failure counts if another seller serves, but a reply that was only empty for the client does not.
             if (!result.uncounted) failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure: classifyFailedAttempt(result) })
@@ -5985,13 +5998,13 @@ export class BuyerProxy {
               break
             }
             // The comparison is used: with no retry left, the client gets the reply held for it.
-            res.removeHeader(ROUTE_SELECTION_HEADER)
             countFailures(null)
-            return heldReply
+            return returnKept(heldReply)
           }
           if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
-          else if (failedReply) result.mayBeCharged = true
           lastRetry = result
+          // A seller first asked after the 402 that fails, and is not just busy, is the newer answer.
+          if (queued.tries === 0 && result.statusCode !== 429) fundingRefusal = null
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
             if (!result.uncounted) failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
@@ -6007,6 +6020,7 @@ export class BuyerProxy {
               unfunded = true
               sessionPeers = this._openChannelPeers(buyerIdentity, true)
               if (queue.hasRemaining()) {
+                fundingRefusal = result
                 log(`No deposits to pay peer ${selected.peer.peerId.slice(0, 12)}...; trying only free sellers, free allowances and busy sellers with an open payment session.`)
                 break
               }
@@ -6054,11 +6068,8 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      if (heldReply) {
-        // The header names the seller asked last, not the one whose answer this is.
-        res.removeHeader(ROUTE_SELECTION_HEADER)
-        return heldReply
-      }
+      const kept = heldReply ?? fundingRefusal
+      if (kept) return returnKept(kept)
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
@@ -6457,6 +6468,7 @@ export class BuyerProxy {
       routingConversationKey = null,
       extraAttempt = false,
       failedReply = null,
+      mayBeCharged = false,
       holdsReply = false,
       retryWaiting = false,
       handlesRateLimit = false,
@@ -6469,6 +6481,8 @@ export class BuyerProxy {
       extraAttempt?: boolean
       /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
       failedReply?: DispatchFailure | null
+      /** An earlier seller may have charged for this request: an error sent from here tells the client's SDK not to repeat it. */
+      mayBeCharged?: boolean
       /** The caller has another seller's reply for the client: a buffered answer that is empty for the client is returned to it, not sent. */
       holdsReply?: boolean
       /** A busy seller waits for its retry: a buffered client error, or an answer that is empty for the client, is returned to the caller, not sent. */
@@ -6599,7 +6613,7 @@ export class BuyerProxy {
         if (failedReply && !holdsReply) return failedReply
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), emptyAnswer: true, uncounted: !emptyAutoRoutedAnswer }
       }
-      if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
+      if (mayBeCharged && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
@@ -6839,7 +6853,7 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
-            if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
+            if (mayBeCharged && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
             if (streamResponseAdapter) {
               if (
                 adaptedStartResponse.statusCode >= 200
@@ -7265,7 +7279,7 @@ export class BuyerProxy {
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
-        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null })
+        writeDispatchFailure(res, { ...failureResult, mayBeCharged })
         return fault === 'buyer'
           ? { done: true, outcome: 'buyer-interrupted' }
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }

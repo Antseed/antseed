@@ -26,10 +26,12 @@ test('a seller that can no longer serve is passed over, waiting or not, and repo
   let unfunded = false
   const queue = new SellerQueue(['paid-1', 'paid-2', 'free'], ({ selected }) => !unfunded || selected === 'free')
   queue.retryLater(queue.take(true, () => {})!, 1, 0)
-  assert.equal(queue.remaining().length, 3)
   assert.equal(queue.hasRemaining(), true)
+  assert.equal(queue.hasUntried(({ selected }) => selected === 'paid-2'), true)
+  assert.equal(queue.hasUntried(({ selected }) => selected === 'paid-1'), false, 'it waits for its retry')
   unfunded = true
-  assert.deepEqual(queue.remaining().map(({ selected }) => selected), ['free'])
+  assert.equal(queue.hasUntried(({ selected }) => selected === 'paid-2'), false)
+  assert.equal(queue.hasUntried(() => true), true)
   assert.equal(queue.nextRetry(), undefined)
   assert.equal(queue.nextUntried()?.selected, 'free')
   const passedOver: string[] = []

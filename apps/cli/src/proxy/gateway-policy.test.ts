@@ -1380,6 +1380,34 @@ test('gateway-policy automatic routing without deposits also tries a paid seller
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [paid.peerId, allowance.peerId])
 })
 
+for (const [name, { freeFirst, free: replies }, expected] of [
+  ['stays busy', { freeFirst: true, free: [429, 429, 429] }, { status: 402, asked: ['free', 'paid', 'free', 'free'] }],
+  ['goes down on its retry', { freeFirst: true, free: [429, 503] }, { status: 402, asked: ['free', 'paid', 'free'] }],
+  ['refuses the request on its retry', { freeFirst: true, free: [429, 422] }, { status: 422, asked: ['free', 'paid', 'free'] }],
+  ['was first asked after it and is busy', { freeFirst: false, free: [429, 429, 429] }, { status: 402, asked: ['paid', 'free', 'free', 'free'] }],
+  ['was first asked after it and is down', { freeFirst: false, free: [503] }, { status: 503, asked: ['paid', 'free'] }],
+] as const) {
+  test(`gateway-policy automatic routing: a buyer without deposits gets its 402 or the free seller's newer answer, when the free seller ${name}`, async (t) => {
+    const free = makePeer('e', { input: 0, output: 0, trust: freeFirst ? 95 : 70 })
+    const paid = makePeer('a', { input: 1, output: 1, trust: 90 })
+    const h = await startHarness(t, [free, paid])
+    const asked: string[] = []
+    ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      asked.push(peer.peerId === paid.peerId ? 'paid' : 'free')
+      if (peer.peerId === paid.peerId) return unfunded402(request)
+      const statusCode = replies[asked.filter((seller) => seller === 'free').length - 1]!
+      return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from('{"error":{"message":"free seller"}}') }
+    }
+    const res = await chat(h, withPolicy({ sort: 'trust' }))
+    assert.deepEqual({ status: res.status, asked }, expected)
+    // The gateway reads this body to say where to add credits, and to alert.
+    if (expected.status === 402) {
+      const { error } = await res.json() as { error: { code: string; param: string } }
+      assert.deepEqual([error.code, error.param], ['antseed_buyer_fault', 'insufficient_deposits'])
+    }
+  })
+}
+
 // The buyer's own 402: it holds no deposits to pay this seller.
 const unfunded402 = (request: SerializedHttpRequest) => ({
   requestId: request.requestId, statusCode: 402,

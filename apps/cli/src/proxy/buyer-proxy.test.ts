@@ -9985,6 +9985,41 @@ for (const [name, { first, second }, expected] of [
   })
 }
 
+// Two busy sellers and a held 400; the first one's retry is a 200 that said it failed, which may be charged for.
+for (const [last, stream, status] of [
+  ['a refusal', false, 409], ['an outage, which leaves the held 400', false, 400],
+  ['an error stream', true, 503], ['a broken stream', true, 502],
+] as const) {
+  test(`after a busy seller's retry that said it failed, the client's SDK is told not to retry: the last seller answers with ${last}`, async () => {
+    for (const [failed, expected] of [[true, 'false'], [false, undefined]] as const) {
+      const { cheap, pricier, extra } = makeModelSellers()
+      cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+      const peers = [cheap, pricier, extra]
+      const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, priceAndTrustPreferences)
+      let attempts = 0
+      const reply = (peer: PeerInfo, requestId: string): SerializedHttpResponse => {
+        attempts += 1
+        if (peer.peerId === extra.peerId) return jsonResponse(requestId, 400, { error: { message: 'extra refuses' } })
+        if (attempts <= 2) return tooManyRequests(requestId, '0', 'rate_limited')
+        if (peer.peerId === cheap.peerId) return jsonResponse(requestId, 200, failed ? { status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] } : { status: 'completed', error: null, output: [] })
+        return jsonResponse(requestId, status === 409 ? 409 : 503, { error: { message: 'busy' } })
+      }
+      const whole = wholeResponseSellers([], reply)
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => reply(peer, request.requestId)
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        if (attempts < 4) return whole(peer, request, callbacks)
+        attempts += 1
+        const start = { requestId: request.requestId, statusCode: status === 503 ? 503 : 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(status === 503 ? 'data: {"error":{"message":"busy"}}\n\n' : '') }
+        callbacks.onResponseStart?.(start, { streaming: true })
+        if (status === 502) throw new Error('connection lost')
+        return { ...start, body: Buffer.alloc(0) }
+      }
+      const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream, messages: [] } }))
+      assert.deepEqual({ status: res.statusCode, attempts, retry: res.headers['x-should-retry'] }, { status, attempts: 5, retry: expected }, res.body)
+    }
+  })
+}
+
 test('the seller\'s relay and the buyer name the rate-limit header alike', () => {
   assert.deepEqual([RELAY_RATE_LIMIT_HEADER, RELAY_RATE_LIMIT_BUYER], [RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_HANDLED_BY_BUYER])
 })

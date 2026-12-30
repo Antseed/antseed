@@ -22,15 +22,15 @@ export class SellerQueue<T> {
     this.untried = ranked.map((selected, index) => ({ selected, index, tries: 0, notBefore: 0 }))
   }
 
-  /** Every seller that may still be asked. */
-  remaining(): QueuedSeller<T>[] {
-    return [...this.untried, ...this.waiting].filter((seller) => this.canServe(seller))
-  }
-
   /** Whether any seller may still be asked. */
   hasRemaining(): boolean {
     const canServe = (seller: QueuedSeller<T>): boolean => this.canServe(seller)
     return this.untried.some(canServe) || this.waiting.some(canServe)
+  }
+
+  /** Whether a seller not asked yet may still be asked and passes `accepts`. */
+  hasUntried(accepts: (seller: QueuedSeller<T>) => boolean): boolean {
+    return this.untried.some((seller) => this.canServe(seller) && accepts(seller))
   }
 
   nextUntried(): QueuedSeller<T> | undefined {
