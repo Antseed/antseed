@@ -105,7 +105,7 @@ export type VerificationV2AddressFields = Partial<Record<`${VerificationV2Addres
  * V2 verification (M007) deployment fields: `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
  * `AntseedVerificationRewards`, `AntseedKbfAuditsV2`, and their deployment block floor. All four
  * addresses or none (`verificationV2Addresses`); without them a chain has only V1, if anything.
- * `AntseedEpochBoundaries` and `AntseedBillingAudits` (M008) are optional modules on top of them.
+ * `AntseedEpochBoundaries` and `AntseedBillingAudits` are optional in a config.
  */
 export type VerificationV2ConfigFields = VerificationV2AddressFields & {
   /** Block the auditor registry, the first V2 contract, was deployed at. Floor for V2 event scans. */

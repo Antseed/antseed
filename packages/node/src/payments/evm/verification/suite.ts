@@ -41,9 +41,9 @@ export class VerificationV2Suite {
   readonly registry: VerificationRegistryClient;
   readonly rewards: VerificationRewardsClient;
   readonly kbf: KbfAuditsV2Client;
-  /** Epoch boundaries; null on a deployment without them (M008). */
+  /** Epoch boundaries; null on a deployment without them. */
   readonly boundaries: EpochBoundariesClient | null;
-  /** Billing audits; null on a deployment without the module (M008). */
+  /** Billing audits; null on a deployment without the module. */
   readonly billing: BillingAuditsClient | null;
   private readonly _shared: Omit<VerificationContractClientConfig, 'contractAddress'>;
   private readonly _wired = new Map<boolean, Promise<void>>();
