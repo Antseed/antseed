@@ -657,6 +657,30 @@ describe('AntseedNode incremental discovery enrichment', () => {
       else expect(slow.onChainVerificationFetchedAt).toBeUndefined();
     });
 
+    it.each([
+      { seller: 'without an agent id', next: null, diff: [] },
+      { seller: 'flagged for wash trading, without an agent id', next: { agentId: 0, washFlagged: true }, diff: [] },
+      { seller: 'without an agent id but with a DIFF verdict', next: null, diff: ['model-a'] },
+    ])('an identity check that ends late reports no SAME verdict for a seller $seller', async ({ next, diff }) => {
+      const { node, chain, readChain, verifyIdentity } = setup();
+      chain(async () => new Map([['seller', signals({ agentId: 7 })]]));
+      const slow = claimingPeer();
+      await readChain(slow);
+      const readAt = Date.now() - ON_CHAIN_STATS_TTL_MS;
+      Object.assign(slow, { onChainStatsFetchedAt: readAt, onChainDiffServices: diff, onChainSameServices: ['gpt-4o'], onChainVerificationFetchedAt: readAt,
+        onChainVerificationStatus: { sameCount: 5, diffCount: 0, pointsMultiplierBps: 12_000 } });
+      node._onChainStatsCache.get(slow.peerId).fetchedAt = readAt;
+
+      chain(async () => new Map(next ? [['seller', next]] : []));
+      await readChain(claimingPeer());
+      await verifyIdentity(slow);
+      expect(slow.onChainAgentId).toBeUndefined();
+      expect(slow.onChainSameServices).toBeUndefined();
+      // A DIFF verdict still runs until its read expires, so it keeps the time of that read.
+      expect(slow.onChainVerificationFetchedAt).toBe(diff.length > 0 ? readAt : undefined);
+      expect(slow.onChainDiffServices).toEqual(diff);
+    });
+
     it('keeps a proven wash trader at zero when it gives up its agent id', async () => {
       const { node, chain, readChain, verifyIdentity } = setup();
       chain(async () => new Map([['seller', { agentId: 0, washFlagged: true }]]));

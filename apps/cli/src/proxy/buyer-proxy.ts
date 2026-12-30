@@ -758,6 +758,25 @@ function parseVerificationStatus(value: unknown): PeerInfo['onChainVerificationS
   return { sameCount, diffCount, pointsMultiplierBps: pointsMultiplierBps as number | null }
 }
 
+/** A saved list of service names as verification keys, or undefined when there is none. */
+function parseVerdictServices(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  return [...new Set(value
+    .filter((service): service is string => typeof service === 'string')
+    .map(verificationServiceKey)
+    .filter((service) => service.length > 0))]
+}
+
+function parseAgentVerdicts(value: unknown): NonNullable<PeerInfo['onChainAgentVerdicts']> {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((entry: unknown) => {
+    const { agentId, fetchedAt, diffServices, sameServices, status } = (entry ?? {}) as Record<string, unknown>
+    if (!Number.isSafeInteger(agentId) || !Number.isFinite(fetchedAt)) return []
+    return [{ agentId: agentId as number, fetchedAt: fetchedAt as number, diffServices: parseVerdictServices(diffServices),
+      sameServices: parseVerdictServices(sameServices), status: parseVerificationStatus(status) ?? undefined }]
+  })
+}
+
 function trustPenalty(candidate: {
   reputation: number
   effectiveReputationScore: number | null
@@ -834,7 +853,7 @@ const CHAIN_READ_FIELDS = [
 ] as const satisfies readonly (keyof PeerInfo)[]
 /** One read of the verification verdicts of a seller's agent. */
 const VERDICT_FIELDS = [
-  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt', 'onChainVerificationAgentId',
+  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt', 'onChainAgentVerdicts',
 ] as const satisfies readonly (keyof PeerInfo)[]
 /** What the buyer finds out about a seller itself, each with a time of its own, unlike what the seller announces. */
 const EVIDENCE_FIELDS = [...CHAIN_READ_FIELDS, ...VERDICT_FIELDS, 'verificationResults'] as const
@@ -919,37 +938,67 @@ function mergeResults(known: VerificationResults | undefined, reported: Verifica
 
 const multiplierOf = (status: PeerInfo['onChainVerificationStatus']): number => status?.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS
 
+type AgentVerdicts = NonNullable<PeerInfo['onChainAgentVerdicts']>[number]
+
+const isLiveRead = (read: AgentVerdicts, now: number): boolean => read.fetchedAt <= now && now - read.fetchedAt < VERIFICATION_STATUS_STALE_MAX_MS
+const isPenalty = (read: AgentVerdicts): boolean => multiplierOf(read.status) < VERIFICATION_POINTS_BPS || (read.diffServices?.length ?? 0) > 0
+
+/** The verdict reads `peer` carries, one per agent id. */
+function verdictReadsOf(peer: PeerInfo): AgentVerdicts[] {
+  if (peer.onChainAgentVerdicts) return peer.onChainAgentVerdicts
+  if (peer.onChainVerificationFetchedAt === undefined) return []
+  return [{ agentId: peer.onChainAgentId ?? 0, fetchedAt: peer.onChainVerificationFetchedAt,
+    diffServices: peer.onChainDiffServices, sameServices: peer.onChainSameServices, status: peer.onChainVerificationStatus }]
+}
+
 /**
- * Bring the verification verdicts of `merged`, still those of `prev`, up to date with `read`, the report when it is
- * about the agent id `merged` has now. Verdicts belong to an agent id, and a seller can change its agent id at will:
- * reads of one agent are ordered by time, but no read of another one ends a live DIFF penalty before it expires.
+ * Set the verification fields of `peer` from one read per agent id. Verdicts belong to an agent id, and a seller can
+ * change its agent id at will: everything in the read of its current agent counts, and of the agents it used before
+ * only a DIFF penalty, until that read expires.
  */
-function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, read: PeerInfo | null, outdated: boolean, now: number): void {
-  const verdictAgent = prev.onChainVerificationAgentId ?? prev.onChainAgentId ?? 0
-  const readAt = read?.onChainVerificationFetchedAt
-  // An older announcement can lack a service the seller offers now, and then its read says nothing about that one.
-  const bothDiffs = [...new Set([...(prev.onChainDiffServices ?? []), ...(read?.onChainDiffServices ?? [])])]
+function applyVerdictReads(peer: PeerInfo, reads: readonly AgentVerdicts[], now: number): void {
+  for (const field of VERDICT_FIELDS) delete peer[field]
+  const agentId = peer.onChainAgentId ?? 0
+  const own = reads.find((read) => read.agentId === agentId)
+  const earlier = reads.filter((read) => read.agentId !== agentId && isLiveRead(read, now) && isPenalty(read))
+    .map(({ agentId, fetchedAt, diffServices, status }): AgentVerdicts => ({ agentId, fetchedAt, diffServices,
+      ...(multiplierOf(status) < VERIFICATION_POINTS_BPS ? { status } : {}) }))
 
-  if (verdictAgent === (merged.onChainAgentId ?? 0)) {
-    delete merged.onChainVerificationAgentId
-    if (!read || !replacesKnown(readAt, prev.onChainVerificationFetchedAt, now)) return
-    Object.assign(merged, pickFields(read, VERDICT_FIELDS))
-    if (outdated) merged.onChainDiffServices = bothDiffs
-    if (!read.onChainVerificationStatus && prev.onChainVerificationStatus) merged.onChainVerificationStatus = prev.onChainVerificationStatus
-    return
+  let effective: Partial<AgentVerdicts> = own ?? {}
+  if (earlier.length > 0) {
+    // All of them apply: every DIFF verdict and the strictest multiplier, as long as the latest penalty is live.
+    const ownLive = own && isLiveRead(own, now) ? [own] : []
+    const live = [...ownLive, ...earlier]
+    const diffServices = [...new Set(live.flatMap((read) => read.diffServices ?? []))]
+    effective = {
+      fetchedAt: Math.max(...live.filter(isPenalty).map((read) => read.fetchedAt)),
+      diffServices,
+      sameServices: ownLive[0]?.sameServices?.filter((service) => !diffServices.includes(service)),
+      status: live.map((read) => read.status).reduce((strictest, status) => multiplierOf(status) < multiplierOf(strictest) ? status : strictest),
+    }
+    peer.onChainAgentVerdicts = own ? [own, ...earlier] : earlier
   }
+  if (effective.fetchedAt !== undefined) peer.onChainVerificationFetchedAt = effective.fetchedAt
+  if (effective.diffServices) peer.onChainDiffServices = effective.diffServices
+  if (effective.sameServices) peer.onChainSameServices = effective.sameServices
+  if (effective.status) peer.onChainVerificationStatus = effective.status
+}
 
-  for (const field of VERDICT_FIELDS) delete merged[field]
-  const own = read && readAt !== undefined ? pickFields(read, VERDICT_FIELDS) : {}
-  Object.assign(merged, own)
-  const age = now - (prev.onChainVerificationFetchedAt ?? -Infinity)
-  const penalty = multiplierOf(prev.onChainVerificationStatus) < VERIFICATION_POINTS_BPS ? prev.onChainVerificationStatus : undefined
-  if (age < 0 || age >= VERIFICATION_STATUS_STALE_MAX_MS || (!penalty && !prev.onChainDiffServices?.length)) return
-  // Both apply, the stricter multiplier of the two, until the read of the old agent expires.
-  if (penalty && multiplierOf(own.onChainVerificationStatus) >= multiplierOf(penalty)) merged.onChainVerificationStatus = penalty
-  merged.onChainDiffServices = readAt === undefined ? prev.onChainDiffServices ?? [] : bothDiffs
-  merged.onChainVerificationFetchedAt = prev.onChainVerificationFetchedAt
-  merged.onChainVerificationAgentId = verdictAgent
+/** Bring the verdicts of `merged` up to date: those known for `prev`, with `report` when it is about the agent id `merged` has now. */
+function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo | null, outdated: boolean, now: number): void {
+  let reads = verdictReadsOf(prev)
+  const agentId = merged.onChainAgentId ?? 0
+  const known = reads.find((read) => read.agentId === agentId)
+  const read = report ? verdictReadsOf(report).find((entry) => entry.agentId === agentId) : undefined
+  // Verdicts on a report without an agent id are left over from the agent it had before: they count only when that read is not known.
+  const leftover = agentId === 0 && reads.some((entry) => entry.fetchedAt >= (read?.fetchedAt ?? 0))
+  if (read && !leftover && replacesKnown(read.fetchedAt, known?.fetchedAt, now)) {
+    const latest = { ...read, status: read.status ?? known?.status }
+    // An older announcement can lack a service the seller offers now, and then its read says nothing about that one.
+    if (outdated) latest.diffServices = [...new Set([...(known?.diffServices ?? []), ...(read.diffServices ?? [])])]
+    reads = [latest, ...reads.filter((entry) => entry !== known)]
+  }
+  applyVerdictReads(merged, reads, now)
 }
 
 /** `prev` with what `peer`, a newer or an unsigned report of the same seller, announces. The buyer's own evidence stays that of `prev`. */
@@ -1570,21 +1619,17 @@ export function parsePersistedPeers(
       peer.onChainStatsFetchedAt = entry.onChainStatsFetchedAt
     }
     for (const key of ['onChainDiffServices', 'onChainSameServices'] as const) {
-      const services = entry[key]
-      if (!Array.isArray(services)) continue
-      peer[key] = [...new Set(services
-        .filter((service): service is string => typeof service === 'string')
-        .map(verificationServiceKey)
-        .filter((service) => service.length > 0))]
+      const services = parseVerdictServices(entry[key])
+      if (services) peer[key] = services
     }
     const status = parseVerificationStatus(entry.onChainVerificationStatus)
     if (status) peer.onChainVerificationStatus = status
     if (typeof entry.onChainVerificationFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationFetchedAt)) {
       peer.onChainVerificationFetchedAt = entry.onChainVerificationFetchedAt
     }
-    if (typeof entry.onChainVerificationAgentId === 'number' && Number.isSafeInteger(entry.onChainVerificationAgentId)) {
-      peer.onChainVerificationAgentId = entry.onChainVerificationAgentId
-    }
+    // Some of these reads can have expired since: what is left of them gives the fields above.
+    const verdictReads = parseAgentVerdicts(entry.onChainAgentVerdicts)
+    if (verdictReads.length > 0) applyVerdictReads(peer, verdictReads, nowMs)
     // Carry sellerContract through the persistence layer so the buyer's
     // SellerAddressResolver can return the facade address for facade-fronted
     // peers (e.g. DiemStakingProxy). Without this, the resolver falls back to
@@ -3677,7 +3722,7 @@ export class BuyerProxy {
         onChainSameServices: p.onChainSameServices ?? null,
         onChainVerificationStatus: p.onChainVerificationStatus ?? null,
         onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
-        onChainVerificationAgentId: p.onChainVerificationAgentId ?? null,
+        onChainAgentVerdicts: p.onChainAgentVerdicts ?? null,
         // Persisted so cold-started buyers can still resolve the facade address
         // for channelId derivation. See parsePersistedPeers for the round-trip.
         sellerContract: p.metadata?.sellerContract ?? null,

@@ -206,7 +206,7 @@ function sellerContractOf(p: PeerInfo): string | null {
 /**
  * Drop everything the chain said about a peer that has no agent id now. The fields are set to
  * `undefined`, not deleted, so a caller that merges this peer over an older copy drops them.
- * The service verdicts and their read time stay: a live DIFF penalty runs until it expires. The buyer
+ * DIFF verdicts and their read time stay: a live DIFF penalty runs until it expires. The buyer
  * proxy keeps a live seller-wide penalty the same way, since only it may still know the old status.
  */
 function clearAgentSignals(p: PeerInfo): void {
@@ -216,10 +216,11 @@ function clearAgentSignals(p: PeerInfo): void {
     onChainUsageEpoch: undefined, onChainUsageShareBps: undefined, onChainUsageLastEpochUsdcMicros: undefined,
     onChainPoolStakeAnts: undefined, onChainPoolPowerShareBps: undefined,
     onChainWashFlagged: undefined, onChainWashShareBps: undefined, onChainStatsFetchedAt: undefined,
-    onChainVerificationStatus: undefined,
+    onChainVerificationStatus: undefined, onChainSameServices: undefined,
     onChainSybilRisk: undefined, onChainSybilFlags: undefined,
     onChainReputationScore: undefined, trust: undefined,
   } satisfies Partial<Record<keyof PeerInfo, undefined>>);
+  if (!p.onChainDiffServices?.length) p.onChainVerificationFetchedAt = undefined;
 }
 
 /** Copy one batched trust read onto a peer. */
