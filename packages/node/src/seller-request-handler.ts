@@ -1624,7 +1624,7 @@ export class SellerRequestHandler {
             inputBytes: request.body.length,
             outputBytes: responseForAuth?.streamedBody?.byteLength ?? responseBody.length,
             responseBody,
-            providerUsage: responseUsage,
+            billedUsage: responseUsage,
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
             ...(failureMessage ? { error: failureMessage } : {}),
           });
