@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import test from 'node:test'
 import {
-  continuedRequest,
   deriveSession,
   hasEarlierTurns,
   extractConversationIdentity,
@@ -214,6 +213,16 @@ test('Cursor User-Agent creates identity without a tunnel source header', () => 
   assert.match(identity?.sessionKey ?? '', /^synthetic-[0-9a-f]{32}$/)
 })
 
+test('a gateway\'s mark for a client it can\'t name does not make a plain SDK call a chat', () => {
+  const body = { messages: [{ role: 'user', content: 'Refactor the payment service.' }] }
+  const gateway = { 'user-agent': 'OpenAI/Python 1.99.0', 'x-antseed-system-proxy-source': 'public-tunnel' }
+  assert.equal(extractConversationIdentity(gateway, body), null)
+  // A session the client names, and an app the system proxy names, still make one.
+  assert.equal(extractConversationIdentity({ ...gateway, 'x-session-id': 'chat-1' }, body)?.sessionKey, 'chat-1')
+  assert.equal(extractConversationIdentity(gateway, { ...body, prompt_cache_key: 'chat-2' })?.sessionKey, 'chat-2')
+  assert.match(extractConversationIdentity({ ...gateway, 'x-antseed-system-proxy-source': 'hermes' }, body)?.sessionKey ?? '', /^synthetic-/)
+})
+
 test('synthetic conversation keys ignore title-only housekeeping requests', () => {
   assert.equal(extractConversationIdentity({ originator: 'hermes' }, {
     messages: [{ role: 'user', content: 'Generate a title for this conversation:' }],
@@ -314,7 +323,7 @@ test('upstream session header: the conversation key under session_id, whatever t
   const sessionOf = (headers: Record<string, string>, body: Record<string, unknown> | null) => {
     const identity = extractConversationIdentity(headers, body)
     assert.ok(identity)
-    return withUpstreamSessionHeader(headers, identity)['session_id']
+    return withUpstreamSessionHeader(headers, identity.sessionKey)['session_id']
   }
   // A dash header, as Codex sends it and as a reverse proxy keeps it.
   assert.equal(sessionOf({ 'session-id': 'codex-1' }, null), 'codex-1')
@@ -328,7 +337,7 @@ test('upstream session header: a client session_id is kept as sent', () => {
   const headers = { Session_id: 'client', 'x-session-id': 'other' }
   const identity = extractConversationIdentity(headers, null)
   assert.ok(identity)
-  assert.equal(withUpstreamSessionHeader(headers, identity), headers)
+  assert.equal(withUpstreamSessionHeader(headers, identity.sessionKey), headers)
 })
 
 test('a request carries earlier turns when it has an answered assistant message, a tool call or a previous response', () => {
@@ -346,7 +355,7 @@ test('a request carries earlier turns when it has an answered assistant message,
 
 test('a request with no identity gets a session id derived from its opening, bound to the buyer', () => {
   const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
-  const id = (body: Record<string, unknown>, headers: Record<string, string> = {}, s = scope) => deriveSession(headers, body, s)?.id ?? null
+  const id = (body: Record<string, unknown>, s = scope) => deriveSession(body, s)?.id ?? null
   const opening = [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'What is 2+2?' }]
 
   const first = id({ model: 'model-a', messages: opening })
@@ -362,11 +371,10 @@ test('a request with no identity gets a session id derived from its opening, bou
   assert.notEqual(id({ system: 'A', messages: [opening[1]] }), id({ system: 'B', messages: [opening[1]] }))
 
   // Another buyer or wallet never derives the same id.
-  assert.notEqual(id({ messages: opening }, {}, { secret: randomBytes(32), buyerIdentity: null }), first)
-  assert.notEqual(id({ messages: opening }, {}, { ...scope, buyerIdentity: 'team-a' }), first)
+  assert.notEqual(id({ messages: opening }, { secret: randomBytes(32), buyerIdentity: null }), first)
+  assert.notEqual(id({ messages: opening }, { ...scope, buyerIdentity: 'team-a' }), first)
 
-  // Nothing to derive from: the client's own session_id, a stored Responses conversation, no user message.
-  assert.equal(id({ messages: opening }, { Session_Id: 'client' }), null)
+  // Nothing to derive from: a stored Responses conversation, no user message.
   assert.equal(id({ previous_response_id: 'resp_1', input: 'And 3+3?' }), null)
   assert.equal(id({ conversation: 'conv_1', input: 'And 3+3?' }), null)
   assert.equal(id({ messages: [opening[0]] }), null)
@@ -375,7 +383,7 @@ test('a request with no identity gets a session id derived from its opening, bou
 
 test('a derived session id is the same for one opening in any shape: a string, a text part, a typed message, a moved cache marker', () => {
   const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
-  const id = (body: Record<string, unknown>) => deriveSession({}, body, scope)?.id
+  const id = (body: Record<string, unknown>) => deriveSession(body, scope)?.id
 
   // Responses: a string input, then the same turn replayed as a message in the forms an SDK sends.
   const responses = id({ instructions: 'be concise', input: 'Say hello' })
@@ -413,60 +421,5 @@ test('a derived session id is the same for one opening in any shape: a string, a
 
 test('a derived session id reads the input when the messages list holds no user message', () => {
   const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
-  assert.deepEqual(deriveSession({}, { messages: [], input: 'hello' }, scope), deriveSession({}, { input: 'hello' }, scope))
-})
-
-test('a derived session\'s history tells a request that continues an earlier one from one that only opens alike', () => {
-  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
-  const session = (body: Record<string, unknown>) => deriveSession({}, body, scope)!
-  const answered = (...bodies: Record<string, unknown>[]) => new Map(bodies.map(body => [session(body).history.at(-1)!, true]))
-  const continues = (later: Record<string, unknown>, earlier: Record<string, unknown>) => continuedRequest(session(later), answered(earlier)) !== undefined
-
-  // The first turn comes back in the shapes an SDK sends, then the answer and the next message.
-  const marker = { cache_control: { type: 'ephemeral' } }
-  const first = { input: 'Say hello' }
-  const second = [
-    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Say hello' }] },
-    { type: 'function_call', call_id: 'call_1', name: 'greet', arguments: '{}' },
-    { type: 'function_call_output', call_id: 'call_1', output: 'hello' },
-  ]
-  assert.equal(continues({ input: second }, first), true)
-  assert.equal(continues({ input: [...second, { role: 'assistant', content: 'Hello!' }, { role: 'user', content: 'Again' }] }, { input: second }), true)
-  assert.equal(continues(
-    { messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello!' }, { role: 'user', content: [{ type: 'text', text: 'Again', ...marker }] }] },
-    { messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi', ...marker }] }] },
-  ), true)
-
-  const toolTurn = (mark: object) => [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'ls', input: {} }] },
-    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'a.txt', ...mark }] }]
-  assert.equal(continues({ messages: [...toolTurn({}), { role: 'assistant', content: 'One file.' }, { role: 'user', content: 'Open it' }] }, { messages: toolTurn(marker) }), true)
-
-  // An answer counts as the last message too, and so does any item of the model's; the longest request wins.
-  const user = (content: string) => ({ role: 'user', content })
-  const hi = { messages: [user('Hi')] }
-  const paused = { messages: [user('Hi'), { role: 'assistant', content: 'One moment' }] }
-  assert.equal(continues(paused, hi), true)
-  const resumed = session({ messages: [...paused.messages, { role: 'assistant', content: 'Done' }, user('Thanks')] })
-  assert.equal(continuedRequest(resumed, answered(paused, hi)), session(paused).history.at(-1))
-  // An answered request sent again, alone or with more user messages, continues nothing: not a shorter one either.
-  const asked = { messages: [...paused.messages, user('Go on')] }
-  assert.equal(continuedRequest(session(asked), answered(asked, hi)), undefined)
-  assert.equal(continuedRequest(session({ messages: [...asked.messages, user('Now')] }), answered(asked, hi)), undefined)
-  assert.equal(continues({ messages: [{ role: 'system', content: 'Be brief' }, ...paused.messages] }, { messages: [{ role: 'system', content: 'Be brief' }, user('Hi')] }), true)
-  for (const type of ['reasoning', 'local_shell_call', 'mcp_approval_request', 'some_future_call']) {
-    assert.equal(continues({ input: [user('Hi'), { type }] }, { input: 'Hi' }), true, type)
-  }
-
-  // Only what the client adds: more messages, tool outputs, an approval.
-  for (const added of [user('And this'), { role: 'system', content: 'Be brief' }, { role: 'tool', content: 'ok' }, { type: 'message', content: 'x' },
-    { type: 'function_call_output', output: 'ok' }, { type: 'mcp_approval_response', approve: true }]) {
-    assert.equal(continues({ input: [user('Hi'), added, user('Go')] }, { input: 'Hi' }), false, JSON.stringify(added))
-  }
-
-  // The same request again, a changed message, a dropped message.
-  assert.equal(continues({ input: second }, { input: second }), false)
-  assert.equal(continues({ input: [second[0], { ...second[1], name: 'wave' }, second[2], { role: 'user', content: 'Again' }] }, { input: second }), false)
-  const calling = (name: string) => [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', function: { name } }] }]
-  assert.equal(continues({ messages: [...calling('wave'), { role: 'user', content: 'Again' }] }, { messages: calling('greet') }), false)
-  assert.equal(continues({ input: [second[0], second[2], { role: 'user', content: 'Again' }, { role: 'user', content: 'And again' }] }, { input: second }), false)
+  assert.deepEqual(deriveSession({ messages: [], input: 'hello' }, scope), deriveSession({ input: 'hello' }, scope))
 })

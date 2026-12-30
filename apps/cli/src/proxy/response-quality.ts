@@ -288,7 +288,7 @@ function finishReasonOfEvent(event: Json): FinishReason | null {
   return null
 }
 
-function isSseContentType(contentType: string | undefined): boolean {
+export function isSseContentType(contentType: string | undefined): boolean {
   return (contentType ?? '').toLowerCase().includes('text/event-stream')
 }
 
@@ -444,7 +444,8 @@ export class SseStreamTracker {
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  constructor(contentType: string | undefined) {
+  /** `onEvent` gets each complete event it could parse, with its type. */
+  constructor(contentType: string | undefined, private readonly onEvent?: (event: Json) => void) {
     this.sse = isSseContentType(contentType)
   }
 
@@ -705,6 +706,7 @@ export class SseStreamTracker {
   /** One parsed event of the stream. */
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
+    this.onEvent?.(event)
     this.sawEvent = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)

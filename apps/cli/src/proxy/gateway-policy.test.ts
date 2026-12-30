@@ -1418,6 +1418,9 @@ test('a conversation with no session id returns to its seller only where the buy
   for (const { name, newcomer, next, extra, headers } of cases) {
     const peers = [first]
     const h = await startHarness(t, peers, { routingPreferences: prefs60, ...extra })
+    const node = (h.proxy as any)._node
+    const dispatch = node.sendRequest
+    node.sendRequest = async (...args: unknown[]) => ({ ...await dispatch(...args), body: Buffer.from('{"choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}]}') })
     const send = (messages: unknown[]) => fetch(`${h.url}/v1/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5', messages }),
     })
