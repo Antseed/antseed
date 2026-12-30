@@ -10,8 +10,7 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
 | N+2 | `AntseedVerificationRewards` | `(emissionsGate, V2_MINTER_ID, owner)` |
 | N+3 | `AntseedKbfAuditsV2` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
 | N+4 | `AntseedTeeAttestationAudits` | `(auditorRegistry, identityRegistry, owner)` |
-| N+5 | `AntseedEpochBoundaries` | `(emissionsGate, blockhashStore)` |
-| N+6 | `AntseedBillingAudits` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
+| N+5 | `AntseedBillingAudits` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
 
 - **Auditor registry:** who may audit, in which role, and where their rewards go. A module moves to another
   auditor registry with `setAuditorRegistry`, which also drops the reports still waiting for a quorum. Only
@@ -20,9 +19,8 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
   auditor: they count as one vote, and cannot audit a seller owned by any of them.
 - **Registry:** the module slots, the epoch clock modules share, and the points modifier itself. It starts in shadow
   mode (`policyActive` is false): points pass unchanged.
-- **Rewards:** one shared credit pool per epoch that every approved audit feeds, the claims and the
-  claim delay. Credits for an epoch land only while it is the gate's current epoch; it turns claimable
-  `claimDelayEpochs` whole epochs after it ends (by default 0, so at `e + 1`).
+- **Rewards:** one shared credit pool per epoch that every approved audit feeds, and the claims.
+  Credits for an epoch `e` land only while it is the gate's current epoch; it turns claimable at `e + 1`.
 - **KBF (slot 0):** whether a seller serves the model it names.
 - **TEE attestation audits (slot 1):** auditors with `ROLE_TEE_ATTESTATION` check a seller's attestation off chain
   and report the level it proves. Once two payout addresses agree on the level and the image, the level is confirmed
@@ -32,9 +30,6 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
   With exactly two operators, a revocation can lack a second reporter when the seller later becomes one operator's
   own; the attestation then ends when the owner calls `clearAttestation`, or when it expires, at the latest after two
   epochs by default. For now auditors attest only sellers that sell directly with their own wallet, not seller contracts.
-- **Epoch boundaries:** the first block of each epoch, which anyone proves from two block headers. A billing audit
-  picks its sample with the hash of that block, which nobody knew before the epoch began. The contract is immutable
-  and has no owner.
 - **Billing audits (slot 2):** whether a seller bills what it served. One auditor confirms a tokenizer
   mismatch, which compares exact counts; every other check needs reports from two payout addresses. A live FAULT cuts
   the seller and the buyer alike and cancels every module's bonus. An observe-only check makes no FAULT. The cuts of a seller's faulted services add up, to 100% at most. Billing never gives a bonus.
@@ -53,8 +48,8 @@ The owner changes a check's cut and its number of auditors with `setCheck`. Bits
 `setCheck`, without a new contract.
 
 N is `VERIFICATION_V2_DEPLOYMENT_NONCE`: the deployer's next nonce when M007 first runs, and the
-same N on every later run, never the nonce the deployer has by then. All seven are deployed from
-`VERIFICATION_OWNER`, which owns them (the epoch boundaries have no owner). The emissions gate is read from usage accounting's
+same N on every later run, never the nonce the deployer has by then. All six are deployed from
+`VERIFICATION_OWNER`, which owns them. The emissions gate is read from usage accounting's
 `emissionsGate()`. `V2_MINTER_ID` is `keccak256("antseed.emissions.verification.v2")`, a new gate
 minter id: M003's results layer keeps `keccak256("antseed.emissions.verification.v1")`.
 
@@ -70,11 +65,11 @@ pnpm contracts:deploy -- M007 --network base-mainnet --broadcast --signer verifi
 
 The runner (`scripts/deployments/m007.mjs`) broadcasts only from a clean tree and after a typed
 confirmation. A first broadcast needs the reviewed dry-run plan, and its own build must give the same bytecode
-for all seven contracts as the dry run's; otherwise it stops before it saves or sends anything. A resumed broadcast
+for all six contracts as the dry run's; otherwise it stops before it saves or sends anything. A resumed broadcast
 builds again too, and must match the build the deployment started with. A refused resume leaves the wrong build in
 `out/`, so restore the original Foundry version and settings and run
 `(cd packages/contracts && FOUNDRY_OUT=out forge build --via-ir)` from the repo root before you retry.
-At its first run it pins N (the owner's pending nonce), the owner, the baseline addresses, the block hash store and any optional setting, KBF's slot guardrails included, in a
+At its first run it pins N (the owner's pending nonce), the owner, the baseline addresses and any optional setting, KBF's slot guardrails included, in a
 checkpoint, and every later run passes those to the script. A later run that asks for other values is
 refused. Broadcast well before an epoch ends: if the epoch turns between the simulation and the last
 transaction, setting the rewards start epoch reverts, and a new `--dry-run` and `--broadcast` resume from
@@ -82,8 +77,8 @@ the contracts already deployed. The runner compares each deployed contract's cod
 constructor wiring and owner. Once the history record exists it checks only what can never change, so a
 new owner, or a module moved to another auditor registry, never breaks a later run. The deployment counts as active only once
 KBF, TEE and billing hold slots 0, 1 and 2, the rewards have a start epoch and every optional setting is in place. The runner then writes the history record `007-verification-modules`, adds
-the seven contracts to `current.json` and regenerates the node's contract addresses
-(`verificationV2DeployBlock` is the auditor registry's block, the first of the seven).
+the six contracts to `current.json` and regenerates the node's contract addresses
+(`verificationV2DeployBlock` is the auditor registry's block, the first of the six).
 
 ## Re-runs
 
@@ -136,14 +131,10 @@ The guardrails of slots 1 and 2 are fixed in the script; the owner changes them 
 | `KBF_SLOT_MIN_SELLER_CAP_BPS`, `KBF_SLOT_MIN_BUYER_CAP_BPS` | 0 | Floors on its cuts |
 | `KBF_SLOT_MAX_SELLER_BONUS_BPS`, `KBF_SLOT_MAX_BUYER_BONUS_BPS` | 5,000 | Ceilings on its bonuses |
 | `V2_REWARDS_START_EPOCH` | `rewards.firstEpoch()` | First epoch credits count; the current epoch if it has passed. Rewards cannot be left off |
-| `VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS` | unset (0) | Whole epochs of holdback after an epoch ends, 0 to 8 |
 | `V2_AUDITORS` | none | Comma-separated auditor addresses |
 | `V2_AUDITOR_ROLE_MASK` | KBF, TEE and billing (7) | Role mask for every address in `V2_AUDITORS` |
-| `EPOCH_BOUNDARIES_BLOCKHASH_STORE` | the runner: the store M001's wash-trading registry reads | Block hash source for headers older than the chain itself serves |
-| `EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE` | `false` | `true` lets Base mainnet deploy without a store |
 
-The script checks every range above before it sends anything. Base mainnet refuses a zero block hash store unless it is
-allowed, because the boundaries can never be pointed at another one. A run stops before Forge starts when `packages/contracts/.env`
+The script checks every range above before it sends anything. A run stops before Forge starts when `packages/contracts/.env`
 gives one of these settings another value than the run uses, since Forge reads that file itself; write a list there on one line.
 
 ## Manual owner steps after the broadcast
@@ -163,7 +154,8 @@ change no points. Do them in this order:
    gate.setMinter(keccak256("antseed.emissions.verification.v2"), rewards, v1Share, true);
    ```
 
-   `removeMinter` keeps the V1 controller, so M003's results layer can still claim the epochs it earned.
+   `removeMinter` keeps the V1 controller, so whoever holds it can still mint the budgets of earlier epochs. On Base
+   mainnet that is `VERIFICATION_WALLET`: the minter was never moved to M003's results layer, whose rewards are off.
    Do not call `setMinterController` on the V1 id. Afterwards `rewards.minterIdMatches()` returns true.
    The switch takes effect from the next epoch. Note that the V2 CLI's `antseed verifier rewards` reads
    only `AntseedVerificationRewards` and does not display pre-cutover V1 earnings; auditors with unclaimed

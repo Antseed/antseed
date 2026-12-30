@@ -126,20 +126,15 @@ describe('recognized-usage deployment configuration', () => {
   });
 
   const MODULE_FIELDS = {
-    epochBoundariesAddress: '0x0000000000000000000000000000000000000a05',
     billingAuditsAddress: '0x0000000000000000000000000000000000000a06',
   };
 
-  it('adds the optional V2 modules that are set to the four core addresses', () => {
+  it('adds an optional V2 module that is set to the four core addresses', () => {
     const core = Object.keys(verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS }))!);
     expect(core).toEqual(['auditorRegistry', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2']);
-    const both = verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, ...MODULE_FIELDS }))!;
-    expect(both.epochBoundaries).toBe(MODULE_FIELDS.epochBoundariesAddress);
-    expect(both.billingAudits).toBe(MODULE_FIELDS.billingAuditsAddress);
-    const boundariesOnly = verificationV2Addresses(resolveChainConfig({
-      chainId: 'base-local', ...V2_FIELDS, epochBoundariesAddress: MODULE_FIELDS.epochBoundariesAddress,
-    }))!;
-    expect(Object.keys(boundariesOnly)).toEqual([...core, 'epochBoundaries']);
+    const withBilling = verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, ...MODULE_FIELDS }))!;
+    expect(withBilling.billingAudits).toBe(MODULE_FIELDS.billingAuditsAddress);
+    expect(Object.keys(withBilling)).toEqual([...core, 'billingAudits']);
   });
 
   it('refuses a V2 module without the core', () => {
@@ -153,10 +148,9 @@ describe('recognized-usage deployment configuration', () => {
     try {
       const other = '0x0000000000000000000000000000000000000b06';
       expect(resolveChainConfig({ chainId: 'base-local', billingAuditsAddress: other })).toMatchObject({
-        ...V2_FIELDS, ...MODULE_FIELDS, billingAuditsAddress: other, verificationV2DeployBlock: 7,
+        ...V2_FIELDS, billingAuditsAddress: other, verificationV2DeployBlock: 7,
       });
-      const moved = resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, epochBoundariesAddress: other });
-      expect(moved.epochBoundariesAddress).toBe(other);
+      const moved = resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS });
       expect(moved.billingAuditsAddress).toBeUndefined();
     } finally {
       CHAIN_CONFIGS['base-local'] = local;

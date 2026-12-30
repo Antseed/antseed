@@ -634,8 +634,8 @@ Provider-specific options are configured via each plugin's config schema (see th
 `antseed verifier` runs **KBF audits** (Knowledge Boundary Fingerprinting), which check
 that a seller serves the model it lists, and **billing audits**, which check that it
 bills what was sent and delivered. They are the first of many verification methods
-Antseed is launching; more are coming. They work with four core contracts and two
-optional modules:
+Antseed is launching; more are coming. They work with four core contracts and one
+optional module:
 
 | Contract | `payments.crypto` key | What it holds |
 | --- | --- | --- |
@@ -644,10 +644,9 @@ optional modules:
 | `AntseedVerificationRewards` | `verificationRewardsAddress` | Audit credits and the auditors' share of emissions. |
 | `AntseedKbfAuditsV2` | `kbfAuditsV2Address` | The KBF audits and each seller service's verdict. Auditors submit here. |
 | `AntseedBillingAudits` (optional) | `billingAuditsAddress` | The billing audits: `CLEAN`, `FAULT` or `UNDETERMINED` per seller service. Submitting here takes the billing role. |
-| `AntseedEpochBoundaries` (optional) | `epochBoundariesAddress` | The first block of each epoch. |
 
-The first four addresses are one deployment: set all of them or none. Without the two
-optional ones, billing findings stay in the published evidence and no boundary is recorded. `verificationV2DeployBlock`
+The first four addresses are one deployment: set all of them or none. Without the
+optional one, billing findings stay in the published evidence. `verificationV2DeployBlock`
 is the block they were deployed in, where the CLI starts reading their events. This
 release has no built-in addresses for Base mainnet yet, so set them in
 `payments.crypto`. `antseed verifier v2-status` shows how the contracts are set, and
@@ -924,18 +923,12 @@ or skipped result in the same words as AntScan. `verifier overview [--epoch <n>]
 epoch, whether it is claimable, and the payout address it goes to; the current epoch
 shows 0 until it ends. Every verification method, model and billing audits alike,
 credits one shared pool per epoch, split by credits. `--claim` claims what is claimable on `AntseedVerificationRewards`,
-one transaction per epoch. An epoch becomes claimable once it has ended and the
-contract's claim delay is over (0 by default, so as soon as the next epoch starts). The reward always goes to the auditor's payout address,
-so the auditor key can claim for a separate wallet (`claimAuditorRewardFor`). One payout address gets at most the
+one transaction per epoch. An epoch becomes claimable once it has ended.
+The reward always goes to the auditor's payout address, and only that address can claim it. A separate
+payout wallet claims with `--recipient <its address> --keystore <its keystore>`, or by calling
+`claimAuditorReward(epoch)` itself, and pays the gas. One payout address gets at most the
 per-auditor cap (20% by default); the rest of a capped reward goes to the emissions
 reserve in the same claim.
-
-`verifier epoch record [--epoch <n>] [--force]` records the current epoch's first block on
-`AntseedEpochBoundaries`, where it is configured. Anyone may do it, so the auditors take
-turns: the CLI sends the transaction only when it is this auditor's turn, and `--force`
-sends it anyway. A first block can be proven for about 27 minutes after the epoch starts, so
-the turns change at 13 and 20 minutes. `verifier watch` does it at every tick that submits.
-`verifier epoch show [--epoch <n>]` prints an epoch's start time and recorded first block.
 
 `verifier profile` shows your public auditor profile on the auditor registry;
 `--name`, `--icon` and `--url` set it (each flag replaces its field, `""` clears

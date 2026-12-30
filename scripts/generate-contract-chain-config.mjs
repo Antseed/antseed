@@ -206,7 +206,6 @@ export const contractFields = {
   verificationRewards: 'verificationRewardsAddress',
   kbfAuditsV2: 'kbfAuditsV2Address',
   teeAttestationAudits: 'teeAttestationAuditsAddress',
-  epochBoundaries: 'epochBoundariesAddress',
   billingAudits: 'billingAuditsAddress',
 };
 

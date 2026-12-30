@@ -35,23 +35,22 @@ interface WatchOptions extends Pick<RunOptions,
 
 export const DEFAULT_WATCH_INTERVAL_MINUTES = 10
 
-export type WatchStep = 'epoch record' | 'run' | 'exchange' | 'submit' | 'tee'
+export type WatchStep = 'run' | 'exchange' | 'submit' | 'tee'
 
 /** Longest time between two exchanges with the other auditors, whatever the ticks do. */
 const EXCHANGE_INTERVAL_MS = 10 * 60_000
 
 /**
  * The steps of every tick: `run`, `exchange` (with the auditor channel on), then `submit`, or only `run` with
- * `--no-submit`. The optional contracts add steps to a submitting tick. With the epoch boundaries it starts with
- * `epoch record`: a boundary is provable for only minutes. With the TEE attestation module it ends with `tee`, so
- * unreachable sellers delay none of that tick's model audits, only the next exchange and tick.
+ * `--no-submit`. With the TEE attestation module configured, a submitting tick ends with `tee`, so unreachable sellers
+ * delay none of that tick's model audits, only the next exchange and tick.
  */
 export function watchSteps(
-  options: Pick<WatchOptions, 'submit'>, on: { channel?: boolean; boundaries?: boolean; tee?: boolean } = {},
+  options: Pick<WatchOptions, 'submit'>, on: { channel?: boolean; tee?: boolean } = {},
 ): readonly WatchStep[] {
   if (options.submit === false) return ['run']
   return [
-    ...(on.boundaries ? ['epoch record'] as const : []), 'run', ...(on.channel ? ['exchange'] as const : []), 'submit',
+    'run', ...(on.channel ? ['exchange'] as const : []), 'submit',
     ...(on.tee ? ['tee'] as const : []),
   ]
 }
@@ -77,9 +76,9 @@ export async function runExchangeLoop(input: {
  * other auditors reach (`Exchanger`).
  */
 export function watchStepArgs(step: Exclude<WatchStep, 'exchange'>, globals: Pick<GlobalOptions, 'config' | 'dataDir' | 'verbose'>, options: WatchOptions): string[] {
-  const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', ...step.split(' ')]
-  if (step === 'tee') args.push('attest', '--all')
-  if (step === 'tee' || step === 'epoch record') {
+  const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', step]
+  if (step === 'tee') {
+    args.push('attest', '--all')
     if (options.keystore) args.push('--keystore', options.keystore)
     if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
     return args
@@ -389,9 +388,9 @@ export function configuredWatchSteps(
 ): readonly WatchStep[] {
   try {
     const suite = config.payments?.crypto ? createVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}) : null
-    return watchSteps(options, { channel, boundaries: Boolean(suite?.boundaries), tee: Boolean(suite?.tee) })
+    return watchSteps(options, { channel, tee: Boolean(suite?.tee) })
   } catch (error) {
-    console.warn(chalk.yellow(`recording epoch boundaries and verifier tee are off: ${(error as Error).message}`))
+    console.warn(chalk.yellow(`verifier tee is off: ${(error as Error).message}`))
     return watchSteps(options, { channel })
   }
 }

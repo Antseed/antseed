@@ -513,9 +513,36 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _assertSettles(10_400, "and the new auditor registry's audits count");
 
         _enterEpoch(NOW_EPOCH + 1, 0);
-        assertEq(rewards.claimAuditorRewardFor(NOW_EPOCH, kbfAuditors[0]), 2_000e18, "20% share cap");
+        vm.prank(kbfAuditors[0]);
+        assertEq(rewards.claimAuditorReward(NOW_EPOCH), 2_000e18, "20% share cap");
         vm.prank(newAuditor);
         assertEq(rewards.claimAuditorReward(NOW_EPOCH), 2_000e18);
+    }
+
+    /// @dev A verifier in a TEE signs with a key only its enclave has. Its rewards go to the operator's wallet, which
+    ///      claims them, so a new image with a new key, or a lost enclave, loses none.
+    function test_enclaveKeysArePaidToTheOperatorsWallet() public {
+        gate.setBudget(address(rewards), NOW_EPOCH, 10_000e18);
+        gate.setEmissionsReserve(address(0x5E5E));
+        address operator = address(0x09E8);
+        address[2] memory enclaveKeys = [address(0xE4C1), address(0xE4C2)];
+        uint32 role = registry.ROLE_KBF();
+        for (uint256 i; i < enclaveKeys.length; ++i) {
+            registry.setAuditorPayout(enclaveKeys[i], operator);
+            registry.setAuditorRoles(enclaveKeys[i], role);
+            if (i != 0) registry.setAuditorRoles(enclaveKeys[i - 1], 0);
+            _kbfReport(enclaveKeys[i], bytes32(i + 1), SAME);
+        }
+        _assertSettles(10_400, "the replaced key's verdict stands");
+        assertEq(rewards.recipientCredits(NOW_EPOCH, operator), 2, "both keys credit one wallet");
+
+        _enterEpoch(NOW_EPOCH + 1, 0);
+        vm.prank(enclaveKeys[1]);
+        vm.expectRevert(AntseedVerificationRewards.NothingToClaim.selector);
+        rewards.claimAuditorReward(NOW_EPOCH);
+        vm.prank(operator);
+        assertEq(rewards.claimAuditorReward(NOW_EPOCH), 2_000e18, "20% share cap");
+        assertEq(gate.minted(operator), 2_000e18);
     }
 
     bytes32 private constant RESERVE_AUTH_TYPEHASH =

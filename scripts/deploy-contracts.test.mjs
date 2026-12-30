@@ -68,7 +68,7 @@ import {
 import {
   activationRecords as m007ActivationRecords, DEPLOYMENTS as M007_DEPLOYMENTS, expectedConstructorArguments as m007ConstructorArguments,
   migration as m007, parseOptionalWiring as parseM007OptionalWiring, OPTIONAL_ENV as M007_OPTIONAL_ENV, RELEASE as M007_RELEASE,
-  resolveBlockhashStore, V2_MINTER_ID, wired as m007Wired,
+  V2_MINTER_ID, wired as m007Wired,
 } from './deployments/m007.mjs';
 import { assertDotEnvMatches } from './deployments/runtime/env.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
@@ -2883,7 +2883,6 @@ const M007_ADDRESSES = Object.fromEntries(M007_DEPLOYMENTS.map(([, field], index
   field, `0x00000000000000000000000000000000000005${index.toString(16).padStart(2, '0')}`,
 ]));
 const M007_REWARDS_OFF = '18446744073709551615';
-const M007_STORE = '0x0000000000000000000000000000000000000b10';
 /** What `moduleSlotPlusOne` answers for each module once it is wired. */
 const M007_SLOTS_PLUS_ONE = {
   [M007_ADDRESSES.kbfAuditsV2Address]: '1', [M007_ADDRESSES.teeAttestationAuditsAddress]: '2', [M007_ADDRESSES.billingAuditsAddress]: '3',
@@ -2893,11 +2892,11 @@ function m007Checkpoint(overrides = {}) {
   const config = {
     registry: ADDRESS.registry, identityRegistry: ADDRESS.channels, sellerPools: ADDRESS.sellerRewardsPool,
     usageAccounting: ADDRESS.usageAccounting, pointsPolicyRegistry: ADDRESS.pointsPolicyRegistry, emissionsGate: M003.gate,
-    owner: ADDRESS.ants, deploymentNonce: 40, blockhashStore: M007_STORE, ...M007_ADDRESSES, ...overrides,
+    owner: ADDRESS.ants, deploymentNonce: 40, ...M007_ADDRESSES, ...overrides,
   };
   const constructorArguments = m007ConstructorArguments(config);
   const contracts = Object.fromEntries(M007_DEPLOYMENTS.map(([key, field], index) => [key, {
-    address: config[field], owner: key === 'epochBoundaries' ? null : config.owner, deployedInRelease: true,
+    address: config[field], owner: config.owner, deployedInRelease: true,
     deploymentBlock: 100 + index, runtimeCodeHash: `0x${'cd'.repeat(32)}`,
     constructorArguments: constructorArguments[key], transactionHash: `0x${(index + 1).toString(16).repeat(64).slice(0, 64)}`,
   }]));
@@ -2928,7 +2927,7 @@ test('M007 registers one deploy phase, rehearses where its recorded baseline is 
   assert.throws(() => m007.validateBaseline({ contracts: {} }), /M007 missing registry/);
 });
 
-test('M007 activation records the seven contracts and renders them into chain config', () => {
+test('M007 activation records the six contracts and renders them into chain config', () => {
   const baseline = { chainId: 8453, network: 'base-mainnet', release: '004-legacy-emissions-lock', contracts: {
     registry: { address: ADDRESS.registry }, kbfAudits: { address: M003.kbf },
   }, verificationConfiguration: { verificationRegistry: { kbfAddress: M003.kbf } } };
@@ -2956,9 +2955,6 @@ test('M007 activation records the seven contracts and renders them into chain co
   const otherBilling = structuredClone(record);
   otherBilling.contracts.billingAudits.constructorArguments[1] = ADDRESS.ants;
   assert.ok(m007.recordErrors(otherBilling).includes('M007 billingAudits constructor mismatch'));
-  const noStore = structuredClone(record);
-  noStore.verificationConfiguration.verificationV2.blockhashStore = M004_ZERO;
-  assert.ok(m007.recordErrors(noStore).includes('M007 Base mainnet needs a block hash store'));
   assert.ok(m007.recordErrors({ ...record, contracts: {} }).length);
 });
 
@@ -2971,8 +2967,6 @@ test('M007 binds the deploy environment to the original nonce', () => {
   });
   assert.equal(environment.VERIFICATION_V2_DEPLOYMENT_NONCE, '40', 'always the first run\'s N');
   assert.equal(environment.ANTSEED_REGISTRY, checkpoint.registry);
-  assert.equal(environment.EPOCH_BOUNDARIES_BLOCKHASH_STORE, M007_STORE);
-  assert.equal(environment.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE, 'false');
   assert.doesNotThrow(() => m007.verifyRoles(context, observation, environment));
   assert.throws(() => m007.verifyRoles(context, observation, { ...environment, VERIFICATION_OWNER: ADDRESS.channels }), /wrong verificationOwner/);
   assert.equal(m007.phases[0].guard(observation), true);
@@ -3022,25 +3016,6 @@ test('M007 refuses a changed owner or baseline before sending transactions', asy
   await assert.rejects(m007.observe(context), /checkpoint baseline mismatch/);
 });
 
-test('M007 refuses zero block hash stores on Base mainnet unless allowed', () => {
-  const context = (chainId, contracts = {}) => ({ rpcUrl: 'http://127.0.0.1:0', canonical: { chainId, contracts } });
-  const washTrading = { washTradingRegistry: { address: ADDRESS.registry } };
-  const reads = (value) => (_rpcUrl, address, signature) => {
-    assert.deepEqual([address, signature], [ADDRESS.registry, 'blockhashStore()(address)']);
-    return value;
-  };
-  const allow = { EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'true' };
-  assert.equal(resolveBlockhashStore(context(8453, washTrading), {}, reads(M007_STORE)), M007_STORE, 'the store M001 uses');
-  assert.equal(resolveBlockhashStore(context(8453), { EPOCH_BOUNDARIES_BLOCKHASH_STORE: M007_STORE }), M007_STORE);
-  assert.throws(() => resolveBlockhashStore(context(8453), {}), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
-  assert.throws(() => resolveBlockhashStore(context(8453, washTrading), {}, reads(M004_ZERO)), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
-  assert.throws(() => resolveBlockhashStore(context(8453), { EPOCH_BOUNDARIES_BLOCKHASH_STORE: M004_ZERO }), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
-  assert.throws(() => resolveBlockhashStore(context(8453), { EPOCH_BOUNDARIES_BLOCKHASH_STORE: '0x12' }), /must be an address/);
-  assert.throws(() => resolveBlockhashStore(context(8453), { EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'yes' }), /must be true or false/);
-  assert.equal(resolveBlockhashStore(context(8453, washTrading), allow), M004_ZERO, 'allowed: none, without asking M001');
-  assert.equal(resolveBlockhashStore(context(31337), {}), M004_ZERO, 'fine on other chains');
-});
-
 test('M007 is active only once its modules have their slots and the rewards have started', () => {
   const checkpoint = m007Checkpoint();
   const state = ({ slots = {}, start = '5' }) => (_rpcUrl, address, signature, args = []) => {
@@ -3067,64 +3042,52 @@ test('M007 is active only once its modules have their slots and the rewards have
   assert.equal(isWired({ start: '9' }), true);
 });
 
-test('M007 parses optional wiring and checks pending rewards, timing and auditors before active', () => {
+test('M007 parses optional wiring and checks pending rewards and auditors before active', () => {
   const auditorA = '0x0000000000000000000000000000000000000a01';
   const auditorB = '0x0000000000000000000000000000000000000a02';
   assert.deepEqual(parseM007OptionalWiring({}), {});
   assert.deepEqual(parseM007OptionalWiring({
     V2_REWARDS_START_EPOCH: '5',
-    VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '2',
     V2_AUDITORS: ` ${auditorA} , ${auditorB} `,
     V2_AUDITOR_ROLE_MASK: '17',
   }), {
     rewardsStartEpoch: 5,
-    rewardsClaimDelayEpochs: 2,
     auditors: [auditorA, auditorB],
     auditorRoleMask: 17,
   });
   assert.throws(() => parseM007OptionalWiring({ V2_REWARDS_START_EPOCH: '18446744073709551615' }), /V2_REWARDS_START_EPOCH/);
-  assert.deepEqual(parseM007OptionalWiring({ VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '0' }), { rewardsClaimDelayEpochs: 0 });
-  assert.throws(() => parseM007OptionalWiring({ VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '9' }), /from 0 to 8/);
-  assert.throws(() => parseM007OptionalWiring({ VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS: '-1' }), /from 0 to 8/);
   assert.throws(() => parseM007OptionalWiring({ V2_AUDITORS: M004_ZERO }), /nonzero addresses/);
 
   const base = m007Checkpoint({
     rewardsStartEpoch: 5,
-    rewardsClaimDelayEpochs: 2,
     auditors: [auditorA, auditorB],
     auditorRoleMask: 17,
   });
   const makeReader = (state) => (_rpcUrl, address, signature, args = []) => {
     if (signature.startsWith('moduleSlotPlusOne')) return M007_SLOTS_PLUS_ONE[args[0]];
     if (signature === 'rewardsStartEpoch()(uint64)') return String(state.kbfStart);
-    if (signature === 'claimDelayEpochs()(uint8)') return String(state.claimDelay);
     if (signature === 'revocationNonce()(uint256)') return String(state.revocationNonce);
     if (signature === 'roles(address)(uint32)') return String(state.roles[args[0]] ?? 0);
     assert.fail(`unexpected read ${address} ${signature}`);
   };
 
   const complete = {
-    kbfStart: '5', claimDelay: 2,
+    kbfStart: '5',
     revocationNonce: 0, roles: { [auditorA]: 17, [auditorB]: 17 },
   };
   assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader(complete)), true);
   // Interrupted after the audit, before each optional step:
   assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({ ...complete, kbfStart: M007_REWARDS_OFF })), false, 'pending rewards start epoch');
-  assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({ ...complete, claimDelay: 0 })), false, 'pending claim delay');
   assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({ ...complete, roles: { [auditorA]: 17, [auditorB]: 0 } })), false, 'pending second auditor');
   // Deliberate non-default owner changes stay active:
   assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({
-    kbfStart: '9', claimDelay: 4,
+    kbfStart: '9',
     revocationNonce: 0, roles: { [auditorA]: 25, [auditorB]: 1 },
   })), true, 'non-default owner changes count as wired');
   // Revoked auditor after revocationNonce > 0 is satisfied without re-approving:
   assert.equal(m007Wired('http://127.0.0.1:0', base, makeReader({
     ...complete, revocationNonce: 1, roles: { [auditorA]: 0, [auditorB]: 17 },
   })), true, 'revocationNonce > 0 treats bootstrap auditors as satisfied');
-  // Requested contract defaults need no transaction:
-  assert.equal(m007Wired('http://127.0.0.1:0', m007Checkpoint({
-    rewardsClaimDelayEpochs: 0,
-  }), makeReader({ ...complete, claimDelay: 0 })), true);
 });
 
 /** A mocked chain for `m007.observe`: the test sets what it reads back through `state`. Any command but git and cast fails. */
@@ -3133,10 +3096,9 @@ async function m007ObserveFixture(t) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const envKeys = [
     'VERIFICATION_OWNER', 'V2_REWARDS_START_EPOCH',
-    'VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS', 'V2_AUDITORS', 'V2_AUDITOR_ROLE_MASK',
+    'V2_AUDITORS', 'V2_AUDITOR_ROLE_MASK',
     'KBF_SLOT_ENABLED', 'KBF_SLOT_MIN_SELLER_CAP_BPS', 'KBF_SLOT_MIN_BUYER_CAP_BPS',
     'KBF_SLOT_MAX_SELLER_BONUS_BPS', 'KBF_SLOT_MAX_BUYER_BONUS_BPS', 'KBF_SLOT_CAN_REVOKE_BONUSES',
-    'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE',
   ];
   for (const key of envKeys) {
     const original = process.env[key];
@@ -3149,7 +3111,7 @@ async function m007ObserveFixture(t) {
 
   const M007_ARTIFACTS = [
     'AntseedAuditorRegistry', 'AntseedVerificationRegistry', 'AntseedVerificationRewards', 'AntseedKbfAuditsV2',
-    'AntseedTeeAttestationAudits', 'AntseedEpochBoundaries', 'AntseedBillingAudits',
+    'AntseedTeeAttestationAudits', 'AntseedBillingAudits',
   ];
   const artifactsRoot = path.join(CONTRACTS_ROOT, 'out');
   const artifactFiles = new Map(M007_ARTIFACTS.map((name) => [
@@ -3196,7 +3158,6 @@ async function m007ObserveFixture(t) {
     firstEpoch: 11,
     deployed: false,
     kbfStart: M007_REWARDS_OFF,
-    claimDelay: 0,
     revocationNonce: 0,
     auditorRole: 0,
     /** Replies that replace the defaults, by `<address> <signature>`. */
@@ -3207,7 +3168,7 @@ async function m007ObserveFixture(t) {
     if (command === 'git') return { status: 0, stdout: 'b'.repeat(40), stderr: '' };
     assert.equal(command, 'cast');
     if (args[0] === 'chain-id') return { status: 0, stdout: String(state.chainId), stderr: '' };
-    if (args[0] === 'nonce') return { status: 0, stdout: state.deployed ? '47' : '40', stderr: '' };
+    if (args[0] === 'nonce') return { status: 0, stdout: state.deployed ? '46' : '40', stderr: '' };
     if (args[0] === 'compute-address') {
       const nonce = Number(args[args.indexOf('--nonce') + 1]);
       return { status: 0, stdout: addrOrder[nonce - 40], stderr: '' };
@@ -3228,7 +3189,6 @@ async function m007ObserveFixture(t) {
         'owner()(address)': ADDRESS.ants,
         'pendingOwner()(address)': M004_ZERO,
         'minterId()(bytes32)': V2_MINTER_ID,
-        'blockhashStore()(address)': M007_STORE,
         'auditorRegistry()(address)': M007_ADDRESSES.auditorRegistryAddress,
         'rewards()(address)': M007_ADDRESSES.verificationRewardsAddress,
       };
@@ -3241,7 +3201,6 @@ async function m007ObserveFixture(t) {
       if (signature === 'rewardsStartEpoch()(uint64)') return { status: 0, stdout: String(state.kbfStart), stderr: '' };
       if (signature === 'currentEpoch()(uint256)') return { status: 0, stdout: String(state.currentEpoch), stderr: '' };
       if (signature === 'firstEpoch()(uint64)') return { status: 0, stdout: String(state.firstEpoch), stderr: '' };
-      if (signature === 'claimDelayEpochs()(uint8)') return { status: 0, stdout: String(state.claimDelay), stderr: '' };
       if (signature === 'revocationNonce()(uint256)') return { status: 0, stdout: String(state.revocationNonce), stderr: '' };
       if (signature === 'roles(address)(uint32)') return { status: 0, stdout: String(state.auditorRole), stderr: '' };
       assert.fail(`unexpected call ${address} ${signature}`);
@@ -3263,13 +3222,11 @@ test('M007 observe checkpoints optional wiring and stays ready until it is appli
   assert.equal(plain.state, 'ready');
   assert.equal(Object.hasOwn(plain.deployment.checkpoint, 'kbfShareBps'), false, 'no per-audit share');
   assert.equal(plain.deployment.checkpoint.deploymentNonce, 40);
-  assert.equal(plain.deployment.checkpoint.blockhashStore, M007_STORE, 'the store M001 uses');
   assert.equal(Object.hasOwn(plain.deployment.checkpoint, 'rewardsStartEpoch'), false, 'left to the script');
   assert.equal(plain.deployment.effectiveRewardsStartEpoch, 11, 'fresh deployment plans E+1');
 
   // 2. A first run with optional wiring persists every field and binds it into environment().
   process.env.V2_REWARDS_START_EPOCH = '5';
-  process.env.VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS = '2';
   process.env.V2_AUDITORS = auditorA;
   process.env.V2_AUDITOR_ROLE_MASK = '17';
 
@@ -3277,7 +3234,6 @@ test('M007 observe checkpoints optional wiring and stays ready until it is appli
   const first = await m007.observe(optCtx);
   assert.equal(first.state, 'ready');
   assert.equal(first.deployment.checkpoint.rewardsStartEpoch, 5);
-  assert.equal(first.deployment.checkpoint.rewardsClaimDelayEpochs, 2);
   assert.deepEqual(first.deployment.checkpoint.auditors, [auditorA]);
   assert.equal(first.deployment.checkpoint.auditorRoleMask, 17);
 
@@ -3286,7 +3242,6 @@ test('M007 observe checkpoints optional wiring and stays ready until it is appli
     V2_REWARDS_START_EPOCH: '99', V2_AUDITORS: ADDRESS.registry,
   });
   assert.equal(bound.V2_REWARDS_START_EPOCH, '5');
-  assert.equal(bound.VERIFICATION_REWARDS_CLAIM_DELAY_EPOCHS, '2');
   assert.equal(bound.V2_AUDITORS, auditorA);
   assert.equal(bound.V2_AUDITOR_ROLE_MASK, '17');
 
@@ -3294,33 +3249,27 @@ test('M007 observe checkpoints optional wiring and stays ready until it is appli
   const partialCheckpoint = {
     ...m007Checkpoint({
       rewardsStartEpoch: 5,
-      rewardsClaimDelayEpochs: 2, auditors: [auditorA], auditorRoleMask: 17,
+      auditors: [auditorA], auditorRoleMask: 17,
     }),
   };
   await writeJsonAtomic(optCtx.checkpointFile, partialCheckpoint);
   state.deployed = true;
   // Clear ambient optional env vars to prove resume reads them from the checkpoint.
   for (const key of envKeys) delete process.env[key];
-  assert.equal((await m007.observe(optCtx)).state, 'ready', 'stays ready while optional rewards/timing/auditors are pending');
+  assert.equal((await m007.observe(optCtx)).state, 'ready', 'stays ready while optional rewards/auditors are pending');
 
-  // Applying rewards start + timing still leaves auditors pending -> still ready.
+  // Applying the rewards start still leaves auditors pending -> still ready.
   state.kbfStart = '5';
-  state.claimDelay = 2;
   assert.equal((await m007.observe(optCtx)).state, 'ready', 'stays ready while auditor bootstrap is pending');
 
   // Applying auditor role completes wiring -> active.
   state.auditorRole = 17;
   assert.equal((await m007.observe(optCtx)).state, 'active', 'active once all requested optional wiring is applied');
 
-  // Conflicting optional wiring on resume is rejected, and so is another block hash store.
+  // Conflicting optional wiring on resume is rejected.
   process.env.V2_REWARDS_START_EPOCH = '9';
   await assert.rejects(m007.observe(optCtx), /optional wiring differs/);
   delete process.env.V2_REWARDS_START_EPOCH;
-  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = ADDRESS.ants;
-  await assert.rejects(m007.observe(optCtx), /block hash store differs/);
-  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M007_STORE;
-  process.env.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE = 'true';
-  await assert.rejects(m007.observe(optCtx), /ALLOW_NO_BLOCKHASH_STORE differs/);
 });
 
 const M007_KBF_SLOT_ENV = {
@@ -3437,7 +3386,6 @@ test('M007 stays active once recorded, whatever its owner hands over or swaps, a
     `${kbf} emissionsGate()(address)`, `${kbf} rewards()(address)`,
     `${kbf} identityRegistry()(address)`,
     `${M007_ADDRESSES.teeAttestationAuditsAddress} emissionsGate()(address)`, `${M007_ADDRESSES.teeAttestationAuditsAddress} identityRegistry()(address)`,
-    `${M007_ADDRESSES.epochBoundariesAddress} emissionsGate()(address)`, `${M007_ADDRESSES.epochBoundariesAddress} blockhashStore()(address)`,
     `${M007_ADDRESSES.billingAuditsAddress} rewards()(address)`, `${M007_ADDRESSES.billingAuditsAddress} identityRegistry()(address)`,
   ]) {
     state.replies = { [read]: ADDRESS.ants };
@@ -3837,7 +3785,7 @@ test('M007 never saves an owner it could not read, so an interrupted broadcast s
     ['AntseedAuditorRegistry', 'auditorRegistry', M007_ADDRESSES.auditorRegistryAddress],
     ['AntseedVerificationRegistry', 'verificationRegistry', M007_ADDRESSES.verificationRegistryAddress],
   ];
-  // Two of the seven contracts were mined; the first run stopped before their receipts were collected.
+  // Two of the six contracts were mined; the first run stopped before their receipts were collected.
   await writeJsonAtomic(context.checkpointFile, { ...checkpoint, contracts: {}, transactions: [] });
   await writeJsonAtomic(path.join(context.receiptDirectory, 'broadcast', 'DeployVerificationModules.s.sol', '8453', 'run-latest.json'), {
     transactions: deployed.map(([contractName, key, contractAddress]) => ({

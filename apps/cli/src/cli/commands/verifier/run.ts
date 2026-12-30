@@ -505,7 +505,7 @@ async function sellersAuditedSinceLastEpoch(config: AntseedConfig, epochWindow: 
       if (normalized(event.modelHash) === normalized(modelHash(model)) && event.verdict !== VERIFIER_VERDICT.UNDETERMINED) sellers.add(String(event.agentId))
     }
   }
-  // A source finds the first block of its own epoch only, and the billing one has that epoch's reports alone.
+  // A billing source has the reports of its own epoch alone.
   for (const [of, since] of [[epoch, startedAt], [epoch - 1n, 2 * startedAt - endsAt]] as const) {
     if (of < 0n) continue
     for (const source of await v2ReportSources(suite, of, { dataDir })) {

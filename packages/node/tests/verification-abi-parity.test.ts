@@ -11,7 +11,6 @@ import {
   BILLING_CHECK_BITS,
   BILLING_MAX_RESULTS,
   BILLING_VERDICT,
-  EPOCH_BOUNDARIES_ABI,
   KBF_AUDITS_V2_ABI,
   KBF_V2_CHECK,
   KBF_V2_CHECK_COUNT,
@@ -41,7 +40,6 @@ const CLIENTS: Array<[contract: string, abi: readonly string[], file: string]> =
   ['AntseedVerificationRegistry', VERIFICATION_REGISTRY_ABI, 'verification-registry-client.ts'],
   ['AntseedVerificationRewards', VERIFICATION_REWARDS_ABI, 'verification-rewards-client.ts'],
   ['AntseedKbfAuditsV2', KBF_AUDITS_V2_ABI, 'kbf-audits-v2-client.ts'],
-  ['AntseedEpochBoundaries', EPOCH_BOUNDARIES_ABI, 'epoch-boundaries-client.ts'],
   ['AntseedBillingAudits', BILLING_AUDITS_ABI, 'billing-audits-client.ts'],
   ['AntseedTeeAttestationAudits', TEE_ATTESTATION_AUDITS_ABI, 'tee-attestation-audits-client.ts'],
 ];

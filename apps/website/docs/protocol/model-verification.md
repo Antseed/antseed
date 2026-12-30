@@ -149,7 +149,7 @@ seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2   ◄──
         TEE checks ──► AntseedTeeAttestationAudits
 ```
 
-Seven contracts share the work. The first four are the core, and the last three are optional modules
+Six contracts share the work. The first four are the core, and the last two are optional modules
 of the same deployment:
 
 | Contract | What it does |
@@ -159,7 +159,6 @@ of the same deployment:
 | `AntseedVerificationRewards` | Pays auditors from the verification share of ANTS emissions |
 | `AntseedKbfAuditsV2` | Takes the KBF audits, counts the reports and holds the verdicts |
 | `AntseedBillingAudits` | Takes the billing audits: whether a service bills what was sent and delivered |
-| `AntseedEpochBoundaries` | Records each epoch's first block, proven from the block headers |
 | `AntseedTeeAttestationAudits` | Takes the TEE reports and holds each seller's confirmed level. Optional |
 
 A verification method is a *module*: its own contract, which holds its own verdicts. KBF is the
@@ -233,15 +232,6 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
 [How audits run](/docs/verify/audits) describes the tests behind each check. The auditors' CLI
 records payments above the signed usage in its evidence only and never reports that check.
 
-### Epoch boundaries
-
-`AntseedEpochBoundaries` records the first block of each epoch, so anything that reads an epoch's
-blocks can read the same range. It has no owner. Anyone can record a boundary by sending the headers
-of the epoch's first block and of the block before it. The contract checks both against the chain's
-own block hashes, so a wrong block is refused. Those hashes are available for about 27 minutes on
-Base, so the auditors take turns recording each boundary right after the epoch starts
-(`antseed verifier epoch record`). Nothing on-chain reads the boundaries yet.
-
 ### TEE attestations
 
 `AntseedTeeAttestationAudits` records which sellers proved that they run in a
@@ -299,9 +289,8 @@ budget of the epoch by those credits.
   models or for one. A payout address collects at most 100 credits per epoch across all methods.
 - One payout address gets at most 20% of an epoch's budget. The part above goes to the
   emissions reserve in the same claim.
-- By default an epoch is claimable as soon as it ends, so epoch 40 from the start of epoch 41,
-  and each epoch is claimed on its own. The owner can set a delay of up to 8 epochs, in which it
-  can take back credits for misconduct; until an epoch is claimable, the owner can do so.
+- An epoch is claimable as soon as it ends, so epoch 40 from the start of epoch 41, and each
+  epoch is claimed on its own.
 - Budget of an epoch in which nobody earned credits simply stays unminted.
 - Rewards stay off until the owner sets a first epoch for them, which can't be in the past.
 

@@ -6,49 +6,23 @@ import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { resolveChainConfig } from '@antseed/node'
 import {
   AUDITOR_ROLE, TEE_LEVEL, VERIFICATION_REWARDS_OFF, VERIFIER_VERDICT, multicallRead, readLiveVerificationPolicyState,
-  type EpochBoundariesClient, type ModuleSlot, type TeeAttestationAuditsClient, type VerificationV2Suite,
+  type ModuleSlot, type TeeAttestationAuditsClient, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { loadConfig } from '../../../config/loader.js'
-import type { AntseedConfig } from '../../../config/types.js'
 import { requireTeeVerificationSuite, requireVerificationSuite } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
 import { waitingNones } from './exchange-tee.js'
 import { getGlobalOptions } from '../types.js'
 import { describeChecks } from '../../../verifier/publish/billing.js'
-import { recordEpochBoundary } from '../../../verifier/publish/boundaries.js'
 import { describeModelChecks } from '../../../verifier/publish/kbf-v2.js'
 import type { PublishOutcome } from '../../../verifier/publish/outcome.js'
 import { attestTeeFromProxy, attestTeeSellers } from '../../../verifier/publish/tee-live.js'
 import { submitTeeAttestation, type TeeLevelVerdictLike } from '../../../verifier/publish/tee.js'
 
 /**
- * The V2 verification work beside the audits (`verifier submit`): `verifier epoch` records and shows epoch boundaries,
- * `verifier tee` reports and shows TEE attestations, both of which `verifier watch` does too, and `verifier v2-status`
- * shows how the contracts and this auditor are set.
+ * The V2 verification work beside the audits (`verifier submit`): `verifier tee` reports and shows TEE
+ * attestations, which `verifier watch` does too, and `verifier v2-status` shows how the contracts and this auditor are set.
  */
-
-interface ChainOptions { rpcUrl?: string }
-
-async function boundarySuite(config: AntseedConfig, options: ChainOptions): Promise<VerificationV2Suite & { boundaries: EpochBoundariesClient }> {
-  const suite = requireVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
-  if (!suite.boundaries) {
-    throw new Error(`The epoch boundaries contract is not configured for chain \`${config.payments!.crypto!.chainId}\`. Set epochBoundariesAddress in payments.crypto.`)
-  }
-  await suite.assertWiring()
-  return suite as VerificationV2Suite & { boundaries: EpochBoundariesClient }
-}
-
-async function latestBlockTime(suite: VerificationV2Suite): Promise<number> {
-  const block = await suite.provider.getBlock('latest')
-  if (!block) throw new Error('could not read the latest block')
-  return block.timestamp
-}
-
-export function parseEpoch(value: string | undefined): bigint | undefined {
-  if (value === undefined) return undefined
-  if (!/^\d+$/.test(value.trim())) throw new Error(`invalid epoch: ${value}`)
-  return BigInt(value.trim())
-}
 
 function print(prefix: string, result: PublishOutcome): void {
   const line = `${prefix}: ${result.reason}${result.transactionHash ? ` (${result.transactionHash})` : ''}`
@@ -144,13 +118,13 @@ export async function verificationStatus(
   const [
     roles, payout, listed, kbfAuditors, nonce,
     policyActive, livePolicy, { slotPlusOne, slot },
-    claimDelay, firstEpoch, rewardsStart, kbfIsAudit, shareCap, maxCredits,
+    firstEpoch, rewardsStart, kbfIsAudit, shareCap, maxCredits,
     same, diff, undetermined, replacement, validity,
   ] = await Promise.all([
     suite.auditorRegistry.roles(auditor), suite.auditorRegistry.payoutOfAt(auditor, epoch), suite.auditorRegistry.auditorCount(),
     suite.auditorRegistry.auditorsAt(epoch, AUDITOR_ROLE.KBF), suite.auditorRegistry.revocationNonce(),
     suite.registry.policyActive(), readLivePolicy(), readSlot(suite, audit),
-    suite.rewards.claimDelayEpochs(), suite.rewards.firstEpoch(), suite.rewards.rewardsStartEpoch(), suite.rewards.isAudit(audit),
+    suite.rewards.firstEpoch(), suite.rewards.rewardsStartEpoch(), suite.rewards.isAudit(audit),
     suite.rewards.maxAuditorShareBpsAt(epoch), suite.rewards.maxCreditsPerAuditorPerEpoch(),
     suite.kbf.requiredReports(VERIFIER_VERDICT.SAME), suite.kbf.requiredReports(VERIFIER_VERDICT.DIFF),
     suite.kbf.requiredReports(VERIFIER_VERDICT.UNDETERMINED), suite.kbf.diffReplacementReports(), suite.kbf.validityEpochs(),
@@ -167,21 +141,14 @@ export async function verificationStatus(
     `Auditor registry ${suite.auditorRegistry.contractAddress}: ${listed} auditor(s), ${kbfAuditors.length} with the KBF role; revocation nonce ${nonce}`,
     `Registry ${suite.addresses.verificationRegistry}: epoch ${epoch}; multipliers ${multiplierState}`,
     slotLine('KBF', slotPlusOne, slot),
-    `Rewards ${suite.addresses.verificationRewards}: one pool per epoch shared by every audit's credits; claimable ${claimDelay} epoch(s) after an epoch ends; `
+    `Rewards ${suite.addresses.verificationRewards}: one pool per epoch shared by every audit's credits; claimable once an epoch ends; `
       + `first epoch ${firstEpoch}; ${rewardsStart === VERIFICATION_REWARDS_OFF ? 'rewards off' : `paid from epoch ${rewardsStart}`}; `
       + `KBF ${kbfIsAudit ? 'credits the pool' : 'stopped'}; per auditor at most ${percent(shareCap)} of an epoch and ${maxCredits} credits`,
     `KBF audits ${audit}: reports needed SAME ${same}, DIFF ${diff} per check, UNDETERMINED ${undetermined}, to replace a DIFF ${replacement}; a verdict holds ${validity} epoch(s)`,
     ...describeModelChecks().map((line) => `  ${line}`),
-    ...await boundariesStatus(suite, epoch),
     ...await billingStatus(suite, auditor, epoch),
     ...await teeModuleStatus(suite, auditor),
   ]
-}
-
-async function boundariesStatus(suite: VerificationV2Suite, epoch: bigint): Promise<string[]> {
-  if (!suite.boundaries) return []
-  const block = await suite.boundaries.epochStartBlock(epoch)
-  return [`Epoch boundaries ${suite.addresses.epochBoundaries}: epoch ${epoch}'s first block ${block === 0n ? 'is not recorded yet' : `is ${block}`}`]
 }
 
 async function billingStatus(suite: VerificationV2Suite, auditor: string, epoch: bigint): Promise<string[]> {
@@ -205,51 +172,7 @@ async function billingStatus(suite: VerificationV2Suite, auditor: string, epoch:
   ]
 }
 
-/** What `verifier epoch show` prints of one epoch's boundary. */
-export async function epochBoundaryLines(boundaries: EpochBoundariesClient, epoch: bigint): Promise<string[]> {
-  const [start, block] = await Promise.all([boundaries.epochStartTime(epoch), boundaries.epochStartBlock(epoch)])
-  const lines = [`Epoch ${epoch}: starts at ${new Date(Number(start) * 1000).toISOString()}`]
-  if (block === 0n) return [...lines, 'First block: not recorded']
-  lines.push(`First block: ${block} (${await boundaries.epochStartBlockHash(epoch)})`)
-  const next = await boundaries.epochStartBlock(epoch + 1n)
-  return [...lines, next === 0n ? 'Last block: not known until the next epoch\'s first block is recorded' : `Last block: ${next - 1n}`]
-}
-
 export function registerVerifierV2Commands(verifier: Command): void {
-  const epochCmd = verifier.command('epoch').description('The epoch boundaries: each epoch\'s first block, proven on chain')
-  epochCmd
-    .command('record')
-    .description('Record an epoch\'s first block on the epoch boundaries contract, when it is this auditor\'s turn')
-    .option('--epoch <n>', 'the epoch to record (default: the current one)')
-    .option('--force', 'record without waiting for this auditor\'s turn')
-    .option('--keystore <path>', 'sign with this encrypted JSON keystore')
-    .option('--rpc-url <url>', 'Base JSON-RPC URL override')
-    .action(async (options: ChainOptions & { epoch?: string; keystore?: string; force?: boolean }, command: Command) => {
-      const target = parseEpoch(options.epoch)
-      const globals = getGlobalOptions(command)
-      const config = await loadConfig(globals.config)
-      const suite = await boundarySuite(config, options)
-      const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
-      const result = await recordEpochBoundary({
-        suite, signer: wallet, now: await latestBlockTime(suite), force: options.force === true, ...(target !== undefined ? { epoch: target } : {}),
-      })
-      const line = `epoch boundary: ${result.reason}${result.transactionHash ? ` (${result.transactionHash})` : ''}`
-      if (result.status === 'sent') console.log(chalk.green(line))
-      else if (result.status === 'refused') console.warn(chalk.yellow(line))
-      else console.log(chalk.dim(line))
-      if (result.status === 'refused') process.exitCode = 1
-    })
-  epochCmd
-    .command('show')
-    .description('Show an epoch\'s start time and its recorded first block')
-    .option('--epoch <n>', 'the epoch (default: the current one)')
-    .option('--rpc-url <url>', 'Base JSON-RPC URL override')
-    .action(async (options: ChainOptions & { epoch?: string }, command: Command) => {
-      const target = parseEpoch(options.epoch)
-      const config = await loadConfig(getGlobalOptions(command).config)
-      const suite = await boundarySuite(config, options)
-      for (const line of await epochBoundaryLines(suite.boundaries, target ?? await suite.registry.currentEpoch())) console.log(line)
-    })
   registerTeeCommands(verifier)
 
   verifier

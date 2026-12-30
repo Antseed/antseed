@@ -1302,7 +1302,8 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _enterEpoch(EPOCH + 1, 0);
         vm.prank(auditorA);
         assertEq(rewards.claimAuditorReward(EPOCH), 5_000e18);
-        assertEq(rewards.claimAuditorRewardFor(EPOCH, auditorB), 5_000e18);
+        vm.prank(auditorB);
+        assertEq(rewards.claimAuditorReward(EPOCH), 5_000e18);
     }
 
     // ── bounds & fuzz ────────────────────────────────────────────────

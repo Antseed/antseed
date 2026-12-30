@@ -4,15 +4,12 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
 /**
  * `AntseedVerificationRewards`: the verification share of emissions, one shared credit pool per epoch that
  * every approved audit feeds, split by credits alone. Credits are keyed by the auditor's payout recipient for
- * the audited epoch. `claimAuditorReward` pays the caller; `claimAuditorRewardFor` is permissionless and pays
- * the named recipient (a cold payout wallet). Credits land only while their epoch is current; an epoch is
- * claimable (`isClaimable`) `claimDelayEpochs` whole epochs after it ends (by default 0, so at `e + 1`).
+ * the audited epoch, and only that recipient can claim them (`claimAuditorReward` pays the caller). Credits land only while their epoch is current; an epoch is
+ * claimable (`isClaimable`) as soon as the next one starts.
  */
 export const VERIFICATION_REWARDS_ABI = [
   'function BPS() view returns (uint256)',
   'function claimAuditorReward(uint256 epoch) returns (uint256 claimedAmount)',
-  'function claimAuditorRewardFor(uint256 epoch, address recipient) returns (uint256 claimedAmount)',
-  'function claimDelayEpochs() view returns (uint8)',
   'function claimed(uint256 epoch, address recipient) view returns (bool done)',
   'function DEFAULT_MAX_AUDITOR_SHARE_BPS() view returns (uint16)',
   'function DEFAULT_MAX_CREDITS_PER_AUDITOR_PER_EPOCH() view returns (uint32)',
@@ -20,13 +17,10 @@ export const VERIFICATION_REWARDS_ABI = [
   'function epochBudget(uint256 epoch) view returns (uint256)',
   'function epochTotalCredits(uint256 epoch) view returns (uint256 credits)',
   'function firstEpoch() view returns (uint256)',
-  'function highestClaimableEpochPlusOne() view returns (uint256)',
   'function isAudit(address audit) view returns (bool allowed)',
   'function isClaimable(uint256 epoch) view returns (bool)',
-  'function MAX_CLAIM_DELAY_EPOCHS() view returns (uint8)',
   'function maxAuditorShareBpsAt(uint256 epoch) view returns (uint16)',
   'function maxCreditsPerAuditorPerEpoch() view returns (uint32)',
-  'function MIN_CLAIM_DELAY_EPOCHS() view returns (uint8)',
   'function minterId() view returns (bytes32)',
   'function minterIdMatches() view returns (bool)',
   'function paused() view returns (bool)',
@@ -37,9 +31,6 @@ export const VERIFICATION_REWARDS_ABI = [
   'function setAudit(address audit, bool allowed)',
   'event AuditorRewardClaimed(uint256 indexed epoch, address indexed recipient, uint256 credits, uint256 totalCredits, uint256 grossAmount, uint256 claimableAmount, uint256 reserveAmount)',
   'event AuditSet(address indexed audit, bool allowed)',
-  'event ClaimableEpochFloorSet(uint256 highestClaimableEpochPlusOne)',
-  'event ClaimDelayEpochsSet(uint8 claimDelayEpochs)',
-  'event CreditsForfeited(uint256 indexed epoch, address indexed recipient, uint256 credits)',
   'event CreditsRecorded(address indexed audit, uint256 indexed auditedEpoch, address indexed recipient, uint256 requested, uint256 credited)',
   'event MaxAuditorShareBpsSet(uint16 shareBps, uint256 fromEpoch)',
   'event MaxCreditsPerAuditorPerEpochSet(uint32 maxCredits)',
@@ -52,7 +43,6 @@ export const VERIFICATION_REWARDS_ABI = [
   'error EpochClosed()',
   'error EpochNotClaimable()',
   'error ExpectedPause()',
-  'error ForfeitWindowClosed()',
   'error InvalidAddress()',
   'error InvalidValue()',
   'error NotAudit()',
@@ -75,8 +65,6 @@ export class VerificationRewardsClient extends VerificationContractClient {
 
   async emissionsGate(): Promise<string> { return getAddress(await this.readOne<string>('emissionsGate')); }
   async firstEpoch(): Promise<bigint> { return this.readOne<bigint>('firstEpoch'); }
-  /** Whole epochs between an epoch ending and its credits turning claimable (`e + 1 + delay <= currentEpoch`). */
-  async claimDelayEpochs(): Promise<number> { return Number(await this.readOne('claimDelayEpochs')); }
   /** First audited epoch whose credits are granted; `VERIFICATION_REWARDS_OFF` while rewards are off. */
   async rewardsStartEpoch(): Promise<bigint> { return BigInt(await this.readOne('rewardsStartEpoch')); }
   /** Most credits one recipient collects in one epoch, across all audits. */
@@ -107,10 +95,6 @@ export class VerificationRewardsClient extends VerificationContractClient {
   /** Claims the signer's own reward for `epoch`; it pays the signer. */
   claimAuditorReward(signer: AbstractSigner, epoch: number | bigint): Promise<VerificationWriteResult> {
     return this.write(signer, 'claimAuditorReward', big(epoch));
-  }
-  /** Claims `recipient`'s reward for `epoch` (anyone may send it); it pays `recipient`. */
-  claimAuditorRewardFor(signer: AbstractSigner, epoch: number | bigint, recipient: string): Promise<VerificationWriteResult> {
-    return this.write(signer, 'claimAuditorRewardFor', big(epoch), recipient);
   }
   /** Owner only: lets an audit grant credits into the shared pool, or stops it. */
   setAudit(signer: AbstractSigner, audit: string, allowed: boolean): Promise<VerificationWriteResult> {

@@ -34,8 +34,6 @@ export {
   signBillingAudit, signModelAudit, signTeeAudit, signedAuditBatches,
 } from './signed-audits.js';
 export type { BillingAuditMessage, ModelAuditMessage, SignedBillingAudit, SignedModelAudit, TeeAuditMessage } from './signed-audits.js';
-export { EpochBoundariesClient, EPOCH_BOUNDARIES_ABI, encodeBlockHeader, fetchBlockHeader, sendRawRpc } from './epoch-boundaries-client.js';
-export type { EpochBoundaryProof, RpcBlockHeader } from './epoch-boundaries-client.js';
 export {
   BillingAuditsClient,
   BILLING_AUDITS_ABI,

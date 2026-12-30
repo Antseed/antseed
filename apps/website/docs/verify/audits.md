@@ -491,7 +491,6 @@ antseed verifier watch --ipfs-gateway https://gateway.example.com/ipfs
 
 Every tick runs `verifier run` (your models, plus the confirmations you're responsible for, in up to 3 rounds like a run of your own; what is still left is retried on the next tick), then `verifier exchange`, and then `verifier submit --yes`, which sends only the results that aren't on-chain yet. `exchange` also has its own timer: every 10 minutes, whatever `--interval` says and however long a run takes. A `DIFF` another auditor submits is picked up by its confirmer within one tick. Each tick continues the epoch, so sellers already finished aren't asked again, and a new epoch starts its own assignment on the next tick. A failed step is logged and retried on the next tick. When the epoch ends before the next tick, `watch` waits only until just after it ends, so the new epoch's audits start right away. With less than 45 minutes left in an epoch, a tick opens no new [audit window](#audit-windows). With `--once` there is no next tick, so `watch` exits non-zero when its `run`, `exchange` or `submit` failed, and cron or your supervisor sees it.
 
-- Where the deployment has `AntseedEpochBoundaries`, each tick first records the epoch's first block, when it is your turn. That is possible only for the epoch's first 27 minutes, so the turns are short: the first auditor has 13 minutes, the next until minute 20 and the third until minute 27. The auditors with the KBF role take these turns. `antseed verifier epoch record` does it by hand, and `antseed verifier epoch show` prints what is recorded. With `--no-submit` it is skipped.
 - Signing runs without a terminal. With a keystore (`--keystore` or `verifier.keystore`), set `ANTSEED_KEYSTORE_PASSWORD` or type the password once when `watch` starts. `watch` unlocks the keystore right away, so a wrong password, or a keystore that signs as another address than `--auditor` or `verifier.auditor`, stops it before the first run instead of at the first submit. `--keystore` also decides which auditor's models and confirmations are run, unless `--auditor` is given.
 - `--no-submit` keeps the auditing, retries and confirmations going without signing anything: every tick runs only `verifier run`, nothing is signed, published, shared or sent, and no keystore is unlocked or password asked. The results wait in the evidence folder until you run `antseed verifier submit`, in the same epoch: results not submitted before the epoch ends are lost. The auditor comes from `--auditor` or `verifier.auditor`, or the address a `verifier.keystore` records; `watch` stops at once if the only way to learn it is unlocking a keystore (`--keystore` without `--auditor`, or a `verifier.keystore` that doesn't record its address and no `verifier.auditor`). With `--once --no-submit`, `watch` runs one `run` and exits with its result.
 - After the submit, an auditor with the TEE role also checks sellers for [TEE attestations](#tee-attestations), when the contract for them is configured. With `--no-submit` it is skipped.
@@ -543,12 +542,14 @@ Keep `antseed verifier watch` running (see [Keeping a verifier running](#keeping
 
 Auditors share the verification part of ANTS emissions by credits, in one pool per epoch that every verification method credits: one credit per model audit by default, at most once per payout address, model and epoch, or the amount the contract owner set for that model. An audit earns credit only when at least one seller in it has a staked pool. Billing audits earn credits into the same pool by the same rules, so `verifier rewards` shows and claims them together with the model audits' credits.
 
-By default an epoch can be claimed as soon as it ends, so epoch 40 from the start of epoch 41. Each epoch is claimed on its own:
+An epoch can be claimed as soon as it ends, so epoch 40 from the start of epoch 41. Each epoch is claimed on its own:
 
 ```bash
 antseed verifier rewards --epochs 40            # credits and pending ANTS
-antseed verifier rewards --epochs 40 --claim    # claim to your payout address
+antseed verifier rewards --epochs 40 --claim    # claim them
 ```
+
+Only your payout address can claim. If it is another wallet than your auditor key, claim with that wallet: add `--recipient <its address> --keystore <its keystore>`. It needs a little ETH on Base for gas.
 
 One payout address gets at most 20% of the budget per epoch, and the part above goes to the emissions reserve. See [Auditor rewards](/docs/model-verification#auditor-rewards).
 

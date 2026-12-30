@@ -9,8 +9,6 @@ import {
   BILLING_CHECK,
   BILLING_VERDICT,
   BillingAuditsClient,
-  EPOCH_BOUNDARIES_ABI,
-  EpochBoundariesClient,
   KBF_AUDITS_V2_ABI,
   KBF_V2_CHECK,
   KbfAuditsV2Client,
@@ -51,7 +49,7 @@ const ADDRESSES: VerificationV2Addresses = {
   verificationRewards: address('a3'),
   kbfAuditsV2: address('a4'),
 };
-const MODULES = { epochBoundaries: address('a5'), billingAudits: address('a6') };
+const MODULES = { billingAudits: address('a6') };
 const ALL_ADDRESSES = { ...ADDRESSES, ...MODULES };
 const TEE = address('a7');
 const WITH_TEE: VerificationV2Addresses = { ...ADDRESSES, teeAttestationAudits: TEE };
@@ -65,7 +63,6 @@ const IFACES = {
   verificationRegistry: new Interface(VERIFICATION_REGISTRY_ABI),
   verificationRewards: new Interface(VERIFICATION_REWARDS_ABI),
   kbfAuditsV2: new Interface(KBF_AUDITS_V2_ABI),
-  epochBoundaries: new Interface(EPOCH_BOUNDARIES_ABI),
   billingAudits: new Interface(BILLING_AUDITS_ABI),
   teeAttestationAudits: new Interface(TEE_ATTESTATION_AUDITS_ABI),
 };
@@ -85,8 +82,7 @@ const wired = (): Answers => ({
     sellerPools: [POOLS],
     requiredRole: [AUDITOR_ROLE.KBF],
   },
-  // Read only by a suite that names the modules.
-  epochBoundaries: { emissionsGate: [GATE], blockhashStore: [OTHER] },
+  // Read only by a suite that names the module.
   billingAudits: {
     emissionsGate: [GATE],
     auditorRegistry: [ADDRESSES.auditorRegistry],
@@ -344,10 +340,9 @@ describe('VerificationV2Suite', () => {
   });
 });
 
-describe('VerificationV2Suite with the optional modules', () => {
-  it('has neither on a deployment without them, and reads nothing of them', async () => {
+describe('VerificationV2Suite with the optional billing module', () => {
+  it('has none on a deployment without it, and reads nothing of it', async () => {
     const { suite, call } = stubbedSuite(wired());
-    expect(suite.boundaries).toBeNull();
     expect(suite.billing).toBeNull();
     expect(Object.keys(suite.addresses)).toEqual(Object.keys(ADDRESSES));
     await suite.assertWiring();
@@ -355,31 +350,21 @@ describe('VerificationV2Suite with the optional modules', () => {
     expect(targets).toEqual(new Set(Object.values(ADDRESSES)));
   });
 
-  it('takes each one alone, on the suite provider', async () => {
-    const boundariesOnly = stubbedSuite(wired(), { ...ADDRESSES, epochBoundaries: MODULES.epochBoundaries.toLowerCase() }).suite;
-    expect(boundariesOnly.boundaries).toBeInstanceOf(EpochBoundariesClient);
-    expect(boundariesOnly.boundaries!.provider).toBe(boundariesOnly.provider);
-    expect(boundariesOnly.addresses.epochBoundaries).toBe(MODULES.epochBoundaries);
-    expect(boundariesOnly.billing).toBeNull();
-
+  it('takes it on the suite provider', async () => {
     const { suite } = stubbedSuite(wired(), { ...ADDRESSES, billingAudits: MODULES.billingAudits });
     expect(suite.billing).toBeInstanceOf(BillingAuditsClient);
     expect(suite.billing!.provider).toBe(suite.provider);
-    expect(suite.boundaries).toBeNull();
+    const lowercase = stubbedSuite(wired(), { ...ADDRESSES, billingAudits: MODULES.billingAudits.toLowerCase() }).suite;
+    expect(lowercase.addresses.billingAudits).toBe(MODULES.billingAudits);
     await expect(suite.assertWiring()).resolves.toBeUndefined();
   });
 
-  it('accepts both on one deployment', async () => {
-    await expect(stubbedSuite(wired(), ALL_ADDRESSES).suite.assertWiring()).resolves.toBeUndefined();
-  });
-
   it.each<[string, (answers: Answers) => void, RegExp]>([
-    ['boundaries gate', (a) => { a.epochBoundaries.emissionsGate = [OTHER]; }, /^boundaries\.emissionsGate\(\) is/],
     ['billing gate', (a) => { a.billingAudits.emissionsGate = [OTHER]; }, /^billing\.emissionsGate\(\) is/],
     ['billing auditor registry', (a) => { a.billingAudits.auditorRegistry = [OTHER]; }, /^billing\.auditorRegistry\(\) is/],
     ['billing rewards', (a) => { a.billingAudits.rewards = [OTHER]; }, /^billing\.rewards\(\) is/],
     ['billing identity registry', (a) => { a.billingAudits.identityRegistry = [OTHER]; }, /^billing\.identityRegistry\(\) is/],
-  ])('refuses another %s, and only with the modules configured', async (_name, change, expected) => {
+  ])('refuses another %s, and only with the module configured', async (_name, change, expected) => {
     const answers = wired();
     change(answers);
     const mismatches = await wiringMismatches(answers, ALL_ADDRESSES);
@@ -413,15 +398,11 @@ describe('VerificationV2Suite with the optional modules', () => {
   }
 
   it('refuses modules configured at one another\'s address', async () => {
-    const { kbfAuditsV2, billingAudits, epochBoundaries } = ALL_ADDRESSES;
+    const { kbfAuditsV2, billingAudits } = ALL_ADDRESSES;
     await expect(suiteOver(ALL_ADDRESSES).assertWiring()).resolves.toBeUndefined();
     const swaps: Array<[Partial<VerificationV2Addresses>, RegExp[]]> = [
       [{ kbfAuditsV2: billingAudits, billingAudits: kbfAuditsV2 }, [/^kbf\.requiredRole\(\) is 4, expected 1$/, /^billing\.requiredRole\(\) is 1, expected 4$/]],
       [{ billingAudits: kbfAuditsV2 }, [/^billing\.requiredRole\(\) is 1,/]],
-      [{ epochBoundaries: billingAudits, billingAudits: epochBoundaries }, [/^billing\.requiredRole\(\) is null,/, /^boundaries\.blockhashStore\(\) has no answer/]],
-      // These answer `emissionsGate()` with the right gate, the only link the boundaries have.
-      [{ epochBoundaries: kbfAuditsV2 }, [/^boundaries\.blockhashStore\(\) has no answer/]],
-      [{ epochBoundaries: ADDRESSES.auditorRegistry }, [/^boundaries\.blockhashStore\(\) has no answer/]],
     ];
     for (const [swap, expected] of swaps) {
       const error = await suiteOver({ ...ALL_ADDRESSES, ...swap }).assertWiring().catch((caught: unknown) => caught);
@@ -668,11 +649,9 @@ describe('V2 client writes', () => {
     const rewardsWrites = recordWrites(rewards);
     await rewards.setAudit(signer, OTHER, false);
     await rewards.claimAuditorReward(signer, 3);
-    await rewards.claimAuditorRewardFor(signer, 4n, GATE);
     expect(rewardsWrites).toEqual([
       { name: 'setAudit', args: [OTHER, false] },
       { name: 'claimAuditorReward', args: [3n] },
-      { name: 'claimAuditorRewardFor', args: [4n, GATE] },
     ]);
     const kbfWrites = recordWrites(kbf);
     await kbf.setAuditorRegistry(signer, OTHER);
