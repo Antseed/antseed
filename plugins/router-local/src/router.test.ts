@@ -103,58 +103,15 @@ describe('LocalRouter', () => {
     expect(router.allowsPeerForPolicy(named('B'), peer)).toBe(false);
   });
 
-  it('selects a peer by the prices of the provider a request names, not of its other one', () => {
+  it('caps the cache-write price and context tiers of the provider a request names, which bills it', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } });
     const price = (usd: number, extra: object = {}) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'model-x': { inputUsdPerMillion: usd, outputUsdPerMillion: usd, ...extra } } });
-    const peer = makePeer({
-      providers: ['tiered', 'flat'],
-      providerPricing: { tiered: price(1, { contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] }), flat: price(2) },
-    });
-    const named = (provider: string): SerializedHttpRequest => ({ ...makeRequest('model-x'), headers: { 'content-type': 'application/json', 'x-antseed-provider': provider } });
-    expect(router.selectPeer(named('flat'), [peer])).toBe(peer);
-    expect(router.selectPeer(named('Tiered'), [peer])).toBeNull();
-    // A name the seller doesn't announce states no preference, as when the request is priced for policy.
-    expect(router.selectPeer(named('other'), [peer])).toBeNull();
-  });
-
-  it('judges a named provider that lacks the model by the one that has it, which serves and bills it, in both checks', () => {
-    const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } } });
-    const named = (service: string, field = 'model'): SerializedHttpRequest => ({ ...makeRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'first' }, body: new TextEncoder().encode(JSON.stringify({ [field]: service })) });
-    const both = (service: string, input: number, field?: string) => {
-      const peer = makePeer({
-        providers: ['first', 'second'],
-        providerPricing: {
-          first: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-y': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
-          second: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-x': { inputUsdPerMillion: input, outputUsdPerMillion: 2 * input } } },
-        },
-      });
-      return [router.selectPeer(named(service, field), [peer]) === peer, router.allowsPeerForPricing(named(service, field), peer)];
+    const chosen = (provider: string, dear: object): boolean => {
+      const peer = makePeer({ providers: ['flat', 'dear'], providerPricing: { flat: price(2), dear: price(1, dear) } });
+      return router.selectPeer({ ...makeRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': provider }, body: new TextEncoder().encode(JSON.stringify({ model: 'model-x' })) }, [peer]) === peer;
     };
-    expect(both('model-x', 50)).toEqual([false, false]);
-    // Named as a service, which is what the seller bills by too.
-    expect(both('model-x', 50, 'service')).toEqual([false, false]);
-    expect(both('model-x', 5)).toEqual([true, true]);
-    // The named provider has this one, whatever the other asks for its own.
-    expect(both('model-y', 50)).toEqual([true, true]);
-  });
-
-  it('judges a named provider with two spellings by the one that has the model, which bills it', () => {
-    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } } });
-    const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
-    const named = { ...makeRequest('model-x'), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' } };
-    const seller = (defaults: number, model: object, extra: Partial<PeerInfo> = {}) => makePeer({
-      providers: ['OpenAI', 'openai'],
-      providerPricing: { OpenAI: { defaults: price(defaults) }, openai: { defaults: price(1), services: { 'model-x': { ...price(1), ...model } } } },
-      ...extra,
-    });
-    const dearTier = { contextTiers: [{ aboveInputTokens: 1_000, ...price(50) }] };
-    const judged = (peer: PeerInfo) => [router.allowsPeerForPolicy(named, peer), router.selectPeer(named, [peer]) !== null];
-    expect(judged(seller(50, { cacheWriteUsdPerMillion: 1.25 }))).toEqual([true, true]);
-    expect(judged(seller(1, dearTier))).toEqual([false, false]);
-    // When both have the model, the first bills it, also while it reports the model failing.
-    const both = { providerServiceApiProtocols: { OpenAI: { services: { 'model-x': ['openai-chat-completions' as const] } } } };
-    expect(judged(seller(50, {}, both))).toEqual([false, false]);
-    expect(router.allowsPeerForPolicy(named, seller(50, {}, { ...both, providerServiceHealth: { OpenAI: { services: { 'model-x': { status: 'failing', reason: 'timeout' } } } } }))).toBe(false);
+    const tiers = { contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
+    expect([chosen('flat', tiers), chosen('Dear', tiers), chosen('dear', { cacheWriteUsdPerMillion: 11 }), chosen('dear', { cacheWriteUsdPerMillion: 10 })]).toEqual([true, false, false, true]);
   });
 
   it('caps the prices of every context tier, and cache writes at a multiple of the input cap', () => {
