@@ -43,9 +43,10 @@ library ModelCheckCodes {
 ///         UNDETERMINED 1).
 ///         Replacing a live DIFF requires `diffReplacementReports` (default 1, as in V1) `SAME`
 ///         reports: an `UNDETERMINED` never clears a live `DIFF`. A repeated report adds no support, so it records
-///         again only when one report is enough. A round moves whenever the service's DIFF or
-///         UNDETERMINED state moves, the owner clears the service, any auditor loses a role
-///         (`revocationNonce`) or the owner swaps the auditor registry. SAME and DIFF are counted per
+///         again only when one report is enough. A round moves whenever the service's DIFF state moves, a
+///         SAME replaces an UNDETERMINED, the owner clears the service, any auditor loses a role
+///         (`revocationNonce`) or the owner swaps the auditor registry. Recording an UNDETERMINED never moves
+///         it, so a DIFF that waits for its second reporter keeps waiting. SAME and DIFF are counted per
 ///         expiry epoch, so an agent's status sums only live verdicts. A DIFF counts per service. A SAME
 ///         counts once per model, however many of the agent's services (aliases) hold one.
 ///
@@ -163,8 +164,8 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     mapping(uint256 agentId => mapping(bytes32 modelHash => ModelSames sames)) private _sames;
     /// @dev The latest expiry any of the agent's SAME or DIFF verdicts ever had; 0 while it has none.
     mapping(uint256 agentId => uint64 expiry) private _lastModelExpiry;
-    /// @dev Incremented whenever the service's DIFF or UNDETERMINED state moves or the owner clears
-    ///      the service; part of its report round.
+    /// @dev Incremented whenever the service's DIFF state moves, a SAME replaces an UNDETERMINED or the
+    ///      owner clears the service; part of its report round.
     mapping(uint256 agentId => mapping(bytes32 serviceHash => uint256 nonce)) private _roundNonce;
 
     event RequiredReportsSet(ModelVerdict indexed verdict, uint8 reports);
@@ -404,8 +405,9 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     }
 
     /// @notice The service's report round: only reports made in it count. It moves when the
-    ///         service's DIFF or UNDETERMINED state moves, when the owner clears it, when any auditor
-    ///         loses a role and when the owner swaps the auditor registry. It only ever grows.
+    ///         service's DIFF state moves, when a SAME replaces an UNDETERMINED, when the owner clears
+    ///         it, when any auditor loses a role and when the owner swaps the auditor registry. It only
+    ///         ever grows.
     function reportRound(uint256 agentId, bytes32 serviceHash) external view returns (uint256) {
         return _round(agentId, serviceHash, _auditorRoundNonce());
     }
@@ -698,11 +700,12 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         uint256 epoch
     ) private {
         // Counted for audit writes and owner clears alike, so report rounds start over whenever the
-        // service's DIFF or UNDETERMINED state enters, exits, extends across epochs or adds
-        // confirmed checks, whoever moved it.
+        // service's DIFF state enters, exits, extends across epochs or adds confirmed checks, whoever
+        // moved it. An UNDETERMINED decides nothing, so it leaves a waiting DIFF its reports; only the
+        // SAME that replaces it starts over.
         ModelVerdict current = service.verdict;
         bool roundMoves = previous == ModelVerdict.DIFF || current == ModelVerdict.DIFF
-            || previous == ModelVerdict.UNDETERMINED || current == ModelVerdict.UNDETERMINED;
+            || (previous == ModelVerdict.UNDETERMINED && current == ModelVerdict.SAME);
         if (roundMoves) _roundNonce[agentId][serviceHash] += 1;
         emit ModelServiceStatusChanged(
             agentId,
