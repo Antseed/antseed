@@ -1,9 +1,7 @@
 import type * as http from 'node:http'
-import { Transform } from 'node:stream'
 import type { ServiceApiProtocol } from '@antseed/api-adapter'
-import { isSseContentType } from '../proxy/response-quality.js'
-import { StreamEndHold } from '../proxy/stream-end-hold.js'
-import { addStreamErrorTrailer, type StreamError } from './stream-interruption.js'
+import { HELD_STREAM_LIMIT, StreamEndHold } from '../proxy/stream-end-hold.js'
+import { addStreamErrorTrailer, isSseContentType, type StreamError } from './stream-interruption.js'
 
 /**
  * Passes the buyer proxy's reply on to the client of `res`, and tells it when the reply failed: with the stream error
@@ -40,23 +38,37 @@ export class StreamFailureReport {
     return true
   }
 
-  /** Passes all of `reply` on. `failure`, asked once it has ended, says how it failed; `breakOff` is called when nothing can tell the client. */
-  pipe(reply: http.IncomingMessage, failure: () => StreamError | null, breakOff: () => void): void {
+  /** The reply failed here, whatever the buyer says of it: more had to be held back than fits. The client was told so. */
+  get overflow(): StreamError | null {
+    return this.hold?.overflowed ? HELD_STREAM_LIMIT : null
+  }
+
+  /**
+   * Passes all of `reply` on. `failure`, asked once it has ended, says how it failed, given its `overflow`; `breakOff`
+   * is called when nothing can tell the client.
+   */
+  pipe(reply: http.IncomingMessage, failure: (overflow: StreamError | null) => StreamError | null, breakOff: () => void): void {
     const { hold, res } = this
-    let error: StreamError | null = null
-    // Listens before the pipe does, which ends `res`.
-    reply.once('end', () => {
-      error = failure()
-      if (error && !hold && !addStreamErrorTrailer(res, error)) breakOff()
-    })
     if (!hold) {
+      // Listens before the pipe does, which ends `res`.
+      reply.once('end', () => {
+        const error = failure(null)
+        if (error && !addStreamErrorTrailer(res, error)) breakOff()
+      })
       reply.pipe(res)
       return
     }
-    reply.pipe(new Transform({
-      transform: (chunk: Buffer, _encoding, done) => done(null, this.pass(chunk)),
-      flush: (done) => done(null, this.lastOf(hold, error)),
-    })).pipe(res)
+    // Read as it arrives, not through a pipe that queues it, so that an overflow is known when the reply ends.
+    reply.on('data', (chunk: Buffer) => {
+      const now = this.pass(chunk)
+      if (now.length === 0 || res.destroyed || res.write(now)) return
+      reply.pause()
+      res.once('drain', () => reply.resume())
+    })
+    reply.once('end', () => {
+      const error = failure(this.overflow)
+      if (!res.destroyed) this.end(error)
+    })
   }
 
   private lastOf(hold: StreamEndHold, error: StreamError | null): Buffer {

@@ -5,6 +5,10 @@ export const STREAM_ERROR_CODE_TRAILER = 'x-antseed-stream-error'
 export const STREAM_ERROR_MESSAGE_TRAILER = 'x-antseed-stream-error-message'
 export const STREAM_ERROR_TRAILER_HEADER = `${STREAM_ERROR_CODE_TRAILER}, ${STREAM_ERROR_MESSAGE_TRAILER}`
 
+export function isSseContentType(contentType: string | undefined): boolean {
+  return (contentType ?? '').toLowerCase().includes('text/event-stream')
+}
+
 const MAX_TRAILER_CODE_CHARS = 100
 const MAX_TRAILER_VALUE_CHARS = 500
 

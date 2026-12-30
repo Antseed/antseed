@@ -226,6 +226,7 @@ describe('Desktop chat: how a streamed answer ended', () => {
     const last = text.trimEnd().split('\n\n').at(-1)!;
     for (const [label, frames, options] of [
       ['no bytes', '', {}],
+      ['no bytes and no content type', '', { contentType: '' }],
       ['only blank lines', '\n\n', {}],
       ['only whitespace', '  \t\n\n', {}],
       ['only a comment and whitespace', ': ping\n\n \n', {}],
@@ -255,6 +256,14 @@ describe('Desktop chat: how a streamed answer ended', () => {
     });
 
     for (const seller of (Object.keys(ANSWERS) as Protocol[]).filter((other) => other !== protocol)) {
+      it(`${protocol}, translated from ${seller}: whole, and an upstream lost after its end: one request, and an error`, async () => {
+        const { reply, sellerCalls, reachedEnd } = await chat(protocol, ANSWERS[seller].text + ANSWERS[seller].end, undefined, { seller, relayFails: 'terminated' });
+        expect(sellerCalls).toBe(1);
+        expect(reply.stopReason).toBe('error');
+        expect(reply.errorMessage).toContain('The seller did not finish the answer');
+        expect(reachedEnd).toBe(false);
+      });
+
       it(`${protocol}, translated from ${seller}: half, and an upstream that timed out: one request, and an error`, async () => {
         const { reply, sellerCalls, reachedEnd } = await chat(protocol, ANSWERS[seller].text, undefined, { seller, relayFails: 'Upstream request timed out after 120000ms' });
         expect(sellerCalls).toBe(1);

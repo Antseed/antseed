@@ -839,6 +839,55 @@ test('an HTTP/1.0 client is told once that a stream failed, or its transfer brea
   }
 })
 
+test('an HTTP/1.0 stream with more after its end than the gateway holds back is recorded as failed', { timeout: 60_000 }, async (t) => {
+  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+  const done = 'data: [DONE]\n\n'
+  const large = `data: {"choices":[],"note":"${'x'.repeat(1024 * 1024)}"}\n\n`.repeat(17)
+  const error = 'data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n'
+  for (const resumable of [false, true]) {
+    for (const [label, frames, received, status] of [
+      ['more than it holds', partial + done + large, partial + error, 502],
+      // Nothing is held back before the end, however long the stream is.
+      ['a long stream', partial + large + done, partial + large + done, 200],
+    ] as const) {
+      await t.test(`${label}, ${resumable ? 'kept for a retry' : 'passed on'}`, async () => {
+        const { store, dir, cleanup } = tempDataDir()
+        const buyer = await fakeBuyer((res) => {
+          res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER })
+          res.end(frames)
+        })
+        const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+        const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
+        streamResume.prepare()
+        const gateway = new GatewayServer({
+          store,
+          accounting,
+          buyerPort: buyer.port,
+          identityAddress: async () => null,
+          spendFeedState: () => 'reporting' as const,
+          refreshSpendFeed: async () => {},
+          ...(resumable ? { streamResume } : {}),
+        })
+        try {
+          const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+          const port = await gateway.start()
+          const reply = await postStreamOverHttp10(port, secret, '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}')
+          assert.ok(reply.slice(reply.indexOf('\r\n\r\n') + 4) === received, 'the whole stream, or an error in place of its end')
+          const recorded = await waitForFinishedRequest(store)
+          assert.equal(recorded.status, status)
+          assert.equal(recorded.errorCode, status === 502 ? 'buyer_stream_limit' : null)
+          assert.equal(streamResume.size, 0)
+        } finally {
+          await gateway.stop()
+          await buyer.close()
+          accounting.dispose()
+          cleanup()
+        }
+      })
+    }
+  }
+})
+
 test('a stream that breaks off is a failed transfer for an HTTP/1.0 client too', { timeout: 30_000 }, async (t) => {
   const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
   for (const resumable of [false, true]) {

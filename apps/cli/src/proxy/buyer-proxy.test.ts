@@ -11100,6 +11100,20 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['an error event with no blank line after it', { frames: CHAT_HALF + 'event: error\ndata: Upstream failed' }, 'broken off'],
     ['an error event with no data', { frames: CHAT_HALF + 'event: error' }, 'broken off'],
     ['an error object cut in the middle', { frames: CHAT_HALF + 'event: error\ndata: {"type":"err' }, 'broken off'],
+    // A seller's relay sends plain text when its upstream breaks off: no SDK reads it as an error of its protocol.
+    ...([['Chat', { frames: CHAT_HALF }], ['Messages', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF }], ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF }]] as Array<[string, Parameters<typeof streamOverHttp>[0]]>)
+      .flatMap(([label, options]): typeof cases => (['closes', LOST] as const).map((end) => [`${label}: an error event in plain text, ${end}`, { ...options, frames: options.frames + 'event: error\ndata: terminated\n\n', ...(end === LOST ? { end } : {}) }, 'broken off'])),
+    ['only an error event in plain text', { frames: 'event: error\ndata: terminated\n\n' }, 'broken off'],
+    ['Messages: only an error the SDK skips', { ...NATIVE_MESSAGES, frames: 'data: {"error":{"message":"x"}}\n\n' }, 'broken off'],
+    ['only an error', { frames: 'data: {"error":{"message":"x"}}\n\n' }, 'told'],
+    // SDKs stop reading at the first last frame.
+    ...(['closes', LOST] as const).flatMap((end): typeof cases => ([
+      ['Chat', { frames: CHAT_HALF + CHAT_STOP + DONE + CHAT_HALF + DONE }],
+      ['Messages', { ...NATIVE_MESSAGES, frames: (MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop')).repeat(2) }],
+      ['Responses', { ...NATIVE_RESPONSES, frames: (RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } })).repeat(2) }],
+    ] as Array<[string, Parameters<typeof streamOverHttp>[0]]>).map(([label, options]) => [`${label}: more text after the end, and an end again, ${end}`, { ...options, ...(end === LOST ? { end } : {}) }, 'broken off'])),
+    ['Chat: no bytes at all, and no content type', { frames: '', sellerHeaders: {} }, 'broken off'],
+    ['Messages: no bytes at all, and no content type', { ...NATIVE_MESSAGES, frames: '', sellerHeaders: {} }, 'broken off'],
     ['an error event', { frames: CHAT_HALF + ERROR_EVENT }, 'told'],
     ['an error event after the finish reason', { frames: CHAT_HALF + CHAT_STOP + ERROR_EVENT }, 'told'],
     ['an error event after the stop reason', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + ERROR_EVENT }, 'told'],
@@ -11164,6 +11178,8 @@ test('a native stream that finished ends normally, also when the connection is l
 test('a reply with no bytes ends normally where it is no completion stream', async (t) => {
   for (const [label, options] of [
     ['another content type', { sellerHeaders: { 'content-type': 'application/json' } }],
+    ['plain text', { sellerHeaders: { 'content-type': 'text/plain' } }],
+    ['no content type, not a completion', { path: '/v1/images/generations', seller: 'openai-images', sellerHeaders: {} }],
     ['no content', { statusCode: 204 }],
     ['an error status', { statusCode: 429 }],
     ['not a completion', { path: '/v1/images/generations', seller: 'openai-images' }],
@@ -11325,6 +11341,7 @@ test('a client that asks for it gets the end of a stream only once it is known h
       [`${label}: an event cut, then a lost connection`, { ...options, then: ['data: {"cut\n\n'], end: LOST }, error],
       [`${label}: an error with nothing in it`, { ...options, then: ['data: {"error":{}}\n\n', ''] }, error],
     ]),
+    ['more text after the end, and an end again', { frames: CHAT_HALF + CHAT_STOP + DONE + CHAT_HALF + DONE }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
     ['an event cut, then a whole end', { frames: CHAT_HALF, then: ['data: {"cut\n\n' + CHAT_STOP + DONE, ''] }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
     ['an event cut after a whole answer, then a lost connection', { frames: CHAT_HALF, then: [CHAT_STOP + 'data: {"cut\n\n' + DONE], end: LOST }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
     ['Messages: an error event whose name has a space after it', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + ERROR_EVENT.replace('error\n', 'error \n') }, /\nevent: error\ndata: \{"type":"error","error":\{"type":"api_error","message":"The seller did not finish the answer"/],
@@ -11337,6 +11354,14 @@ test('a client that asks for it gets the end of a stream only once it is known h
         return [
           [`${seller} to ${client}: a failure in plain text`, { ...options, then: ['event: error\ndata: Upstream request timed out after 120000ms\n\n', ''] }, own],
           [`${seller} to ${client}: an error with nothing in it`, { ...options, then: ['data: {"error":{}}\n\n', ''] }, own],
+          // The adapter ends the answer at its stop reason or last frame, and reads no error after it.
+          ...(['closes', LOST] as const).flatMap((end): Array<[string, Parameters<typeof streamOverHttp>[0], RegExp]> => [
+            ['in plain text', 'event: error\ndata: terminated\n\n'], ['of the seller', ERROR_EVENT],
+          ].map(([kind, late]) => [
+            `${seller} to ${client}: whole, then an error ${kind}, ${end}`,
+            { ...options, then: [[CHAT_STOP, messagesStop('end_turn') + namedEvent('message_stop'), responsesEnd('completed')][from]!, late!, ...(end === LOST ? [] : [''])], ...(end === LOST ? { end } : {}) },
+            own,
+          ])),
         ]
       })),
     ['translated, all in the opening frame', { path: '/v1/responses', opening: CHAT_HALF + 'event: error\ndata: Upstream request timed out after 120000ms\n\n', frames: '' }, /"code":"upstream_stream_interrupted"/],
@@ -11369,8 +11394,8 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['Responses', NATIVE_RESPONSES, /^event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted"[^\n]*\n\n$/],
   ] as const) {
     await t.test(`${label}: no bytes at all, or only whitespace`, async () => {
-      for (const frames of ['', '\n\n', '  \t\n\n', ': ping\n\n \n']) {
-        const run = await streamOverHttp({ ...options, frames, clientHeaders })
+      for (const [frames, sellerHeaders] of [['', undefined], ['', {}], ['\n\n', undefined], ['  \t\n\n', undefined], [': ping\n\n \n', undefined]] as const) {
+        const run = await streamOverHttp({ ...options, frames, clientHeaders, ...(sellerHeaders ? { sellerHeaders } : {}) })
         assert.equal(run.ended, 'told')
         assert.match(run.outcome.body.replace(/^(?::.*|\s*)\n\n/, ''), error)
         assert.equal(run.telemetry, 'failed')

@@ -1,6 +1,6 @@
-import { hasErrorDetail, isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner, type ParsedSseEvent, type ServiceApiProtocol } from '@antseed/api-adapter'
+import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner, type ParsedSseEvent, type ServiceApiProtocol } from '@antseed/api-adapter'
 import { SELLER_DID_NOT_FINISH, streamErrorEvent, type StreamError } from '../http/stream-interruption.js'
-import { asObject, endsStream, isStopReason, type Json } from './response-quality.js'
+import { asObject, clientReadsFailure, endsStream, isStopReason, type Json } from './response-quality.js'
 
 /** The most characters kept of an event that is not complete and of what is held back: what the buyer buffers of a stream it does not pass on. */
 const MAX_HELD_CHARS = 16 * 1024 * 1024
@@ -22,21 +22,6 @@ function endingForClient({ event: eventName, data }: ParsedSseEvent, whole: Json
   const ends = events.some((event) => endsStream(event, null)
     || (Array.isArray(event['choices']) && event['choices'].some((choice) => isStopReason(asObject(choice)?.['finish_reason']))))
   return ends ? 'end' : null
-}
-
-/**
- * Whether a client of `protocol` reads this event as a failure, and one that says something: its data is a JSON object
- * with an `error`, or over Responses also a failure by its `type`, and its fields are not all empty. Over Messages the
- * event has to be named exactly `error`. A seller whose upstream broke off sends plain text instead, which is no error
- * of any protocol.
- */
-function clientReadsFailure(protocol: ServiceApiProtocol, { event: name, data }: ParsedSseEvent): boolean {
-  const event = parseJsonObject(data)
-  if (!event) return false
-  if (protocol === 'anthropic-messages') return name === 'error' && hasErrorDetail(event['error'])
-  if (hasErrorDetail(event['error'])) return true
-  return protocol === 'openai-responses' && isStreamErrorType(event['type'])
-    && [event['message'], event['code'], event['response']].some((part) => hasErrorDetail(part))
 }
 
 /** Whether an event's data is cut or broken JSON, on which SDKs throw before they read any error event after it. */
@@ -85,7 +70,7 @@ export class StreamEndHold {
       const whole = event && parseJsonObject(event.data)
       const ending = event && endingForClient(event, whole)
       if (event) this.sawEvent = true
-      if (event && ending === 'failure') return out + (toldAs ? this.fail(toldAs) : this.passFailure(block, event))
+      if (event && ending === 'failure') return out + (toldAs ? this.fail(toldAs) : this.passFailure(block, event, whole))
       if (this.failsOnBroken && event && !whole && isBroken(event.data)) {
         this.broken = true
         return out + this.fail(SELLER_DID_NOT_FINISH)
@@ -118,12 +103,13 @@ export class StreamEndHold {
   failAtEnd(error: StreamError): string {
     const block = this.failed ? null : this.scanner.flush()
     const event = block === null ? null : parseSseBlock(block)
-    return block !== null && event && clientReadsFailure(this.protocol, event) ? this.passFailure(block, event) : this.fail(error)
+    const whole = event && parseJsonObject(event.data)
+    return block !== null && event && whole && clientReadsFailure(this.protocol, event.event, whole) ? this.passFailure(block, event, whole) : this.fail(error)
   }
 
   /** The seller's own failure event, or one of the buyer's for one that clients would skip or could not read. */
-  private passFailure(block: string, event: ParsedSseEvent): string {
-    if (!clientReadsFailure(this.protocol, event)) return this.fail(SELLER_DID_NOT_FINISH)
+  private passFailure(block: string, event: ParsedSseEvent, whole: Json | null): string {
+    if (!whole || !clientReadsFailure(this.protocol, event.event, whole)) return this.fail(SELLER_DID_NOT_FINISH)
     this.noteFailure()
     return this.rewrite(block)
   }

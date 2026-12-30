@@ -9,7 +9,8 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
+import { hasErrorDetail, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner, type ServiceApiProtocol } from '@antseed/api-adapter'
+import { isSseContentType } from '../http/stream-interruption.js'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 export type Json = Record<string, unknown>
@@ -339,10 +340,6 @@ function finishReasonOfEvent(event: Json, protocol: StreamProtocol | null): Fini
   return null
 }
 
-export function isSseContentType(contentType: string | undefined): boolean {
-  return (contentType ?? '').toLowerCase().includes('text/event-stream')
-}
-
 /**
  * What a client got from an SSE stream, to tell a whole answer from one that
  * is not: `unfinished` (recognised, with or without content, but no complete
@@ -362,9 +359,9 @@ export type StreamAnswerState = 'answered' | 'empty' | 'no_events' | 'unfinished
  * - `finished`: its protocol's last frame came (`[DONE]`, `message_stop`, `response.completed` or
  *   `response.incomplete`), and no more of the answer after it.
  * - `stopped`: every part of the answer has its stop reason, but the last frame is missing.
- * - `failed`: it carried an error in a complete event that says something, so the client was told.
+ * - `failed`: it carried an error in a complete event its client can read (`clientReadsFailure`), so the client was told.
  * - `cut_off`: none of these, or some of the answer came in an event clients cannot read. An error in an event with no blank line after it, or on one of several
- *   lines of an event, or with nothing in it (`{"error":null}`), counts here: clients drop it or cannot read it.
+ *   lines of an event, in plain text, or with nothing in it (`{"error":null}`), counts here: clients drop it or cannot read it.
  * - `unknown`: nothing this can judge: no SSE, another format, or parts too large or too many to read.
  */
 export type StreamEnding = 'finished' | 'stopped' | 'failed' | 'cut_off' | 'unknown'
@@ -506,6 +503,8 @@ export class SseStreamTracker {
   private continued = false
   /** It ended with its protocol's last frame, not only a stop reason. */
   private sawLastFrame = false
+  /** More of the answer came after its protocol's last frame: clients stopped reading there, whatever ends the stream later. */
+  private outputAfterLastFrame = false
   /** A complete event was too large to read, and its name does not say what it was. */
   private unread = false
   /** It had a blank line, a comment or a field that brings no data (`event`, `id`, `retry`, an empty `data`). */
@@ -528,6 +527,8 @@ export class SseStreamTracker {
   private expectOptionalSpace = false
   // The event being read.
   private eventName = ''
+  /** Its name has more space before it than the one that is no part of it. */
+  private paddedName = false
   /** Its `data:` lines so far. */
   private dataLineCount = 0
   /** Their text, joined. */
@@ -538,7 +539,8 @@ export class SseStreamTracker {
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  constructor(contentType: string | undefined) {
+  /** `client`: the protocol its client reads it by. Without one, that of the stream itself. */
+  constructor(contentType: string | undefined, private readonly client: ServiceApiProtocol | null = null) {
     this.sse = isSseContentType(contentType)
   }
 
@@ -605,7 +607,7 @@ export class SseStreamTracker {
   }
 
   private streamState(): StreamAnswerState {
-    if (this.lostAnswer) return 'unfinished'
+    if (this.lostAnswer || this.outputAfterLastFrame) return 'unfinished'
     if (!this.sawEvent && this.protocol === null) return this.sawMetadata && !this.sawOther ? 'unfinished' : 'no_events'
     if (this.protocol === null) return 'answered'
     if (!this.ended && !(this.protocol === 'chat' && this.choices.ended) && !this.unread) return 'unfinished'
@@ -632,6 +634,7 @@ export class SseStreamTracker {
   /** The event just read carried more of the answer: the stream goes on. */
   private noteAnswer(): void {
     if (this.endedOnce) this.continued = true
+    if (this.sawLastFrame) this.outputAfterLastFrame = true
     this.ended = false
     this.sawLastFrame = false
   }
@@ -682,7 +685,10 @@ export class SseStreamTracker {
       }
       if (this.lineState === 'event') {
         if (this.eventName.length === 0) {
-          while (i < end && isAsciiWhitespace(text.charCodeAt(i))) i += 1
+          while (i < end && isAsciiWhitespace(text.charCodeAt(i))) {
+            i += 1
+            this.paddedName = true
+          }
         }
         const room = MAX_EVENT_NAME_CHARS - this.eventName.length
         if (room > 0 && i < end) this.eventName += detachSlice(text, i, Math.min(end, i + room))
@@ -719,6 +725,7 @@ export class SseStreamTracker {
       this.lineState = 'event'
       this.expectOptionalSpace = true
       this.eventName = ''
+      this.paddedName = false
     } else {
       // A comment (`:` first), or a field this does not read.
       if (this.fieldName === '') this.sawMetadata = true
@@ -765,9 +772,9 @@ export class SseStreamTracker {
   /** A blank line: the event read so far is complete. */
   private dispatch(): void {
     const name = this.eventName.trim()
-    if (this.dataLineCount > 0 && isStreamErrorType(name)) this.errorDelivered = true
     this.consumePendingEvent(name, true)
     this.eventName = ''
+    this.paddedName = false
     this.dataLineCount = 0
     this.readingLine = false
     this.lines = null
@@ -784,12 +791,12 @@ export class SseStreamTracker {
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
     if (pending?.kind === 'json') {
-      if (isStreamError(pending.event)) {
-        this.hasError = true
-        if (closed && tellsError(pending.event)) this.errorDelivered = true
-      }
+      if (isStreamError(pending.event)) this.hasError = true
       if (closed) {
         this.feedEvent(pending.event, name)
+        // An error event of another protocol, or with nothing to read in it, tells its client nothing.
+        const client = this.client ?? (this.protocol && CLIENT_PROTOCOLS[this.protocol])
+        if (this.hasError && clientReadsFailure(client, this.paddedName ? ` ${this.eventName}` : this.eventName, pending.event)) this.errorDelivered = true
       } else {
         const { protocol, content, ends, finishReason } = readEvent(typedEvent(pending.event, name))
         this.protocol ??= protocol
@@ -922,6 +929,8 @@ export class SseStreamTracker {
     this.protocol ??= protocol
     if (isStreamErrorType(eventName)) {
       this.hasError = true
+      // Too large to tell what it says.
+      this.errorDelivered = true
       this.sawEvent = true
       if (eventName === 'response.failed') {
         this.content.recognised = true
@@ -962,10 +971,19 @@ export class SseStreamTracker {
   }
 }
 
-/** Whether clients take an error event for one: an `error` with nothing in it is no error to many of them. */
-function tellsError(event: Json): boolean {
-  const error = event['error']
-  return isStreamErrorType(event['type']) || (error !== null && typeof error === 'object' ? Object.keys(error).length > 0 : Boolean(error))
+const CLIENT_PROTOCOLS = { chat: 'openai-chat-completions', messages: 'anthropic-messages', responses: 'openai-responses' } as const
+
+/**
+ * Whether a client of `protocol` (null: of any) reads the event `name` with the JSON object `event` as a failure, and
+ * one that says something: it has an `error`, or over Responses is also a failure by its `type`, and its fields are not
+ * all empty. Over Messages the event has to be named exactly `error`. A seller whose upstream broke off sends plain
+ * text instead, which is no error of any protocol.
+ */
+export function clientReadsFailure(protocol: ServiceApiProtocol | null, name: string | null, event: Json): boolean {
+  if (protocol === 'anthropic-messages') return name === 'error' && hasErrorDetail(event['error'])
+  if (hasErrorDetail(event['error'])) return true
+  return (protocol === 'openai-responses' || protocol === null) && isStreamErrorType(event['type'])
+    && [event['message'], event['code'], event['response']].some((part) => hasErrorDetail(part))
 }
 
 /** One parsed event with its type: its own, or the one its `event:` line gives it (`typeFromEventName`). */

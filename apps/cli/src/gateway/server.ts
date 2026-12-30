@@ -1184,8 +1184,9 @@ export class GatewayServer {
             return
           }
           res.writeHead(status, withStreamErrorTrailer(status, responseHeaders, upstreamRes, res))
-          const finishCompleteStream = (): StreamError | null => {
-            const streamError = readStreamErrorTrailer(upstreamRes)
+          // `overflow`: the client was told that its answer failed here, although the buyer's reply did not.
+          const finishCompleteStream = (overflow: StreamError | null): StreamError | null => {
+            const streamError = overflow ?? readStreamErrorTrailer(upstreamRes)
             if (streamError) {
               gatewayError = streamError
               finish!(status >= 400 ? status : 502, buyerRequestId, status)
@@ -1202,12 +1203,12 @@ export class GatewayServer {
             upstreamRes.on('data', (chunk: Buffer) => kept.append(chunk))
             upstreamRes.once('end', () => {
               if (upstreamInterrupted) return
-              kept.end(finishCompleteStream())
+              kept.end(finishCompleteStream(kept.overflow))
             })
             return
           }
           const report = new StreamFailureReport(res, responseHeaders, protocol)
-          report.pipe(upstreamRes, () => (upstreamInterrupted ? null : finishCompleteStream()), () => abortReply(res))
+          report.pipe(upstreamRes, (overflow) => (upstreamInterrupted ? null : finishCompleteStream(overflow)), () => abortReply(res))
         })
 
         upstream.on('error', (error) => {

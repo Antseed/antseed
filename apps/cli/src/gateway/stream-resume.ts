@@ -232,6 +232,11 @@ export class ResumableStream {
     return !this._disposed && this._recording && this._target === null
   }
 
+  /** The answer failed for the client being served, which has to get it held back (`StreamFailureReport`). */
+  get overflow(): StreamError | null {
+    return this._target ? this._report?.overflow ?? null : null
+  }
+
   /** Delivers the answer to the client that asked for it; its headers are already sent. */
   attach(res: http.ServerResponse): void {
     this._target = res
@@ -380,6 +385,8 @@ export class ResumableStream {
   }
 
   private _endReply(res: http.ServerResponse): void {
+    // The request was recorded as answered before the replay came this far.
+    if (!this._error && this._report?.overflow) this._store.log(`gateway could not replay stream ${this.tag}: ${this._report.overflow.message}`)
     if (!this._report?.end(this._error)) abortReply(res)
   }
 
