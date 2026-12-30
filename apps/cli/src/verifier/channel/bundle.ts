@@ -64,9 +64,10 @@ export interface AuditBundle {
 }
 
 /**
- * The signed audits to send now (`audits`: those that may go out, `withoutUnsentDiffs`), one bundle per model: all of a model's once each of their DIFFs is answered by the
- * reports (the chain's and the channel's together) or has nobody left who could answer it; otherwise, once one is overdue,
- * that one with every audit that waits for nothing. An UNDETERMINED never goes out before the DIFF it answers.
+ * The signed audits to send now, of those that may go out (`withoutUnsentDiffs`), one bundle per model: all of a model's
+ * once each of their DIFFs is answered by the reports (the chain's and the channel's together) or has nobody left who
+ * could answer it; otherwise, once one is overdue, that one with every audit that waits for nothing. An UNDETERMINED never
+ * goes out before the DIFF it answers.
  */
 export function auditsToSend(
   audits: readonly SignedKbfAudit[], { reports, pending }: Pick<ModuleReports, 'reports' | 'pending'>, now: number, epochEndsAt: number,
