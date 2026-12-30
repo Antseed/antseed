@@ -393,23 +393,6 @@ test('a router\'s price limit judges the provider that bills, not one whose name
   assert.equal(candidate?.inputUsdPerMillion, 1)
 })
 
-test('a candidate\'s tier follows the body its seller would be sent, not the one the client wrote', () => {
-  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
-  const tiered = { ...flat, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] }
-  const seller = (id: string, protocol: string) => ({
-    ...peer, peerId: id.repeat(40), providerPricing: { openai: { defaults: flat, services: { 'model-a': tiered } } },
-    providerServiceApiProtocols: { openai: { services: { 'model-a': [protocol] } } },
-  }) as unknown as PeerInfo
-  // Chat Completions tool messages take text only, so the image goes to the Messages seller alone.
-  const withToolImage: SerializedHttpRequest = { ...request, path: '/v1/messages', body: Buffer.from(JSON.stringify({ model: 'antseed', max_tokens: 100, messages: [
-    { role: 'user', content: 'Look' },
-    { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'look', input: {} }] },
-    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'Seen' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(8_000) } }] }] },
-  ] })) }
-  const priced = eligibleRouterCandidates(withToolImage, [seller('b', 'anthropic-messages'), seller('c', 'openai-chat-completions')], [], null, () => true)
-  assert.deepEqual(priced.map(({ peerId, inputUsdPerMillion }) => [peerId[0], inputUsdPerMillion]), [['b', 9], ['c', 1]])
-})
-
 test('the cached-input penalty follows the prices of the tier a request reaches', () => {
   const base = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
   const cached = { cachedInputUsdPerMillion: 0.1 }

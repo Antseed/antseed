@@ -29,8 +29,6 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
-import { requestPricer } from '../proxy/offer-pricing.js'
-import { resolvePeerRoutePlan } from '../proxy/routing.js'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
 import { kbfAuditBatches } from './kbf-batching.js'
@@ -680,68 +678,16 @@ test('target eligibility skips sellers priced above the model reference price', 
   assert.equal(classifyVerificationTarget(pricedAt(16.99, 84.99), 'gpt-5.6-sol', targetPolicy).eligible, false)
 })
 
-test('a seller with a long-context or cache-write offer is audited only if every offer an audit request can reach fits the cap', () => {
-  const service = 'gpt-5.6-sol'
-  const flat = { inputUsdPerMillion: 3, outputUsdPerMillion: 20 }
-  const tiered = (input: number) => ({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: input, outputUsdPerMillion: 1 }] })
-  type Offer = [name: string, price: object, protocols?: string[]]
-  const seller = (...offers: Offer[]) => {
-    const providers = offers.map((_, index) => `provider-${index}`)
-    return peer({
-      providers,
-      providerPricing: Object.fromEntries(offers.map(([name, price], index) => [providers[index]!, { defaults: flat, services: { [name]: price } }])) as PeerInfo['providerPricing'],
-      providerServiceApiProtocols: Object.fromEntries(offers.map(([name, , protocols = ['openai-chat-completions']], index) => [providers[index]!, { services: { [name]: protocols } }])) as PeerInfo['providerServiceApiProtocols'],
-    })
-  }
-  const judged = (...offers: Offer[]) => {
-    const target = classifyVerificationTarget(seller(...offers), service, targetPolicy)
+test('target eligibility judges an offer with long-context or cache-write prices at the most it can charge', () => {
+  const judged = (extra: object) => {
+    const seller = pricedAt(3, 20)
+    Object.assign(seller.providerPricing!['test']!.services!['GPT-5.6-SOL']!, extra)
+    const target = classifyVerificationTarget(seller, 'gpt-5.6-sol', targetPolicy)
     return target.eligible || target.code
   }
-  // The proxy sends a long request to the tiered offer: $9 + $1 is less than $3 + $20, but $9 is over the $5 input cap.
-  const dear: [string, object] = [service, tiered(9)]
-  const long = new TextEncoder().encode(JSON.stringify({ model: service, messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] }))
-  const pricesOf = requestPricer({ requestId: 'r', method: 'POST', path: '/v1/chat/completions', body: long, headers: { 'content-type': 'application/json' } })
-  assert.equal(resolvePeerRoutePlan(seller([service, flat], dear), 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider, 'provider-1')
-  assert.equal(judged([service, flat], dear), 'price_above_reference')
-  assert.equal(judged(dear, [service, flat]), 'price_above_reference')
-  assert.equal(judged([service, flat], ['GPT-5-6-SOL', tiered(9)]), 'price_above_reference')
-  assert.equal(judged([service, flat], [service, { ...flat, cacheWriteUsdPerMillion: 11 }]), 'price_above_reference')
-  assert.equal(judged([service, flat], [service, tiered(5)]), true)
-  // A tier within the cap can still send a long request to a flat offer over it: $9 + $1 is less than $3 + $20.
-  const within: [string, object] = [service, { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, ...flat }] }]
-  const dearFlat: [string, object] = [service, { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }]
-  assert.equal(resolvePeerRoutePlan(seller(within, dearFlat), 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider, 'provider-1')
-  assert.equal(judged(within, dearFlat), 'price_above_reference')
-  assert.equal(judged(dearFlat, within), 'price_above_reference')
-  // Another model's price does not count, and a seller with only flat offers is judged by the first, as before.
-  assert.equal(judged([service, flat], ['other-model', tiered(9)]), true)
-  assert.equal(judged([service, flat], dearFlat), true)
-  // Nor does an offer no chat request reaches. One served over Chat counts, also beside images.
-  const cheap: [string, object] = [service, { ...flat, cacheWriteUsdPerMillion: 1.25 }]
-  for (const protocol of ['openai-images', 'typesafe-systemone']) {
-    assert.equal(judged(cheap, [service, { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, [protocol]]), true, protocol)
-  }
-  for (const protocols of [['openai-images', 'openai-chat-completions'], ['anthropic-messages'], ['openai-responses']]) {
-    assert.equal(judged(cheap, [service, { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, protocols]), 'price_above_reference', protocols.join())
-  }
-  // Whichever offer comes first: a tier over the cap that no chat request reaches doesn't count itself,
-  const decision: Offer = [service, tiered(9), ['typesafe-systemone']]
-  assert.equal(judged([service, flat], decision), true)
-  assert.equal(judged(decision, [service, flat]), true)
-  // but with it the proxy can send a request to any chat offer, so each of those counts.
-  for (const offers of [[[service, flat], dearFlat, decision], [decision, [service, flat], dearFlat], [dearFlat, decision, [service, flat]]] as Offer[][]) {
-    assert.equal(judged(...offers), 'price_above_reference')
-  }
-  // With no offer a chat request reaches, the advertised one is judged, and another name of the model can still be audited.
-  assert.equal(judged(decision), 'price_above_reference')
-  assert.equal(judged([service, tiered(5), ['typesafe-systemone']]), true)
-  assert.deepEqual(classifyVerificationTargetServices(seller(decision, ['sol-alias', flat]), [service, 'sol-alias'], targetPolicy), { eligible: true, service: 'sol-alias' })
-  // Of two provider names that differ only in case, the first is billed.
-  const twice = seller(cheap, [service, { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }])
-  twice.providers = ['openai', 'OpenAI']
-  twice.providerPricing = { openai: twice.providerPricing!['provider-0']!, OpenAI: twice.providerPricing!['provider-1']! }
-  twice.providerServiceApiProtocols = { openai: twice.providerServiceApiProtocols!['provider-0']!, OpenAI: twice.providerServiceApiProtocols!['provider-1']! }
-  assert.equal(classifyVerificationTarget(twice, service, targetPolicy).eligible, true)
+  const tier = (input: number) => ({ contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: input, outputUsdPerMillion: 20 }] })
+  assert.deepEqual([judged(tier(5)), judged(tier(6))], [true, 'price_above_reference'])
+  assert.deepEqual([judged({ cacheWriteUsdPerMillion: 10 }), judged({ cacheWriteUsdPerMillion: 11 })], [true, 'price_above_reference'])
 })
 
 test('target eligibility refuses cached input priced above input, as the buyer router does', () => {

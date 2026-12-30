@@ -99,7 +99,7 @@ async function priceBuyersRead(p: Provider, version = 22): Promise<ServiceTokenP
 }
 
 /** Serves one streamed request through the real seller handler to a buyer with these capabilities. */
-async function serve(p: Provider | Provider[], capabilities: string[], channelId = '0x' + 'ab'.repeat(32), headers: Record<string, string> = {}, announcer: PeerAnnouncer | null = null, deps: object = {}) {
+async function serve(p: Provider | Provider[], capabilities: string[], channelId = '0x' + 'ab'.repeat(32), headers: Record<string, string> = {}, announcer: PeerAnnouncer | null = null, deps: object = {}, sent = { path: '/v1/messages', body: REQUEST_BODY }) {
   let spent = 0n;
   const paymentSteps = vi.fn();
   const manager = {
@@ -125,7 +125,7 @@ async function serve(p: Provider | Provider[], capabilities: string[], channelId
   await mux.handleFrame({
     type: MessageType.HttpRequest,
     messageId: 1,
-    payload: encodeHttpRequest({ requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', ...headers }, body: REQUEST_BODY }),
+    payload: encodeHttpRequest({ requestId: 'req-1', method: 'POST', headers: { 'content-type': 'application/json', ...headers }, ...sent }),
   });
   const frames = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message);
   const response = decodeHttpResponse(frames.find((message) => message.type === MessageType.HttpResponse)!.payload);
@@ -205,7 +205,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   });
 
   /** The buyer receives the seller's answer, prices it itself, then judges the seller's bill for it. */
-  async function settle(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>): Promise<{ owed: bigint; verified: bigint; signed: bigint }> {
+  async function settle(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, requestBody = LONG_BODY): Promise<{ owed: bigint; verified: bigint; signed: bigint }> {
     const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
     Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
     // Priced the same when the caller doesn't pass the request's body.
@@ -214,7 +214,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     const withoutBody = lastCost.get(SELLER.peerId)!.costUsdc;
     const deliver = vi.spyOn(buyer, 'recordDeliveredResponse');
     buyer.beginPaidRequest(SELLER.peerId);
-    negotiator.estimateCostFromResponse({ peerId: SELLER.peerId } as never, served.response, SERVICE, 'req-1', LONG_BODY);
+    negotiator.estimateCostFromResponse({ peerId: SELLER.peerId } as never, served.response, SERVICE, 'req-1', requestBody);
     expect(lastCost.get(SELLER.peerId)!.costUsdc).toBe(withoutBody);
     buyer.endPaidRequest(SELLER.peerId, 'req-1');
     await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
@@ -591,6 +591,23 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     it('owes no more than the request and a prompt of the seller come to', () => {
       expect(owed(PRICED, chat('Hi'), 900_000_000, 900_000_000)).toBe((sizeOf(chat('Hi')) + 32_768) * 2);
       expect(owed(PRICED, chat([image]), 900_000_000)).toBe(sizeOf(chat([{ type: 'image_url' }])) + 5_160 + 32_768);
+    });
+
+    const usage = { input_tokens: 200_001, input_tokens_details: { cache_write_tokens: 30_000 }, output_tokens: 1_000 };
+    const event = (type: string, reported: object) => `event: ${type}\ndata: ${JSON.stringify({ type, response: { usage: reported } })}\n\n`;
+    it.each([
+      ['whole, in chunks', 'application/json', JSON.stringify({ object: 'response.compaction', output: [{ type: 'compaction', encrypted_content: 'a'.repeat(100 * 1024) }], usage })],
+      ['as a stream that corrects its input count', 'text/event-stream', event('response.in_progress', { ...usage, input_tokens: 250_000 }) + event('response.completed', usage)],
+    ])('bills a compaction answered %s at its cache-write and tier prices, and the buyer signs the same, up to what its request comes to', async (_name, contentType, answer) => {
+      const compaction = (text: string) => ({ model: SERVICE, input: [{ role: 'user', content: [{ type: 'input_text', text }] }] });
+      const body = encoder.encode(JSON.stringify(compaction('word '.repeat(40_000))));
+      const seller: Provider = { ...provider(PRICED, []), handleRequestStream: undefined, handleRequest: async ({ requestId }) => ({ requestId, statusCode: 200, headers: { 'content-type': contentType }, body: encoder.encode(answer) }) };
+      await openChannel(PRICED);
+      const served = await serve(seller, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, {}, null, {}, { path: '/v1/responses/compact', body });
+      // 170,001 × $2 + 30,000 writes × $4 + 1,000 out × $1.
+      expect([served.spent, [...served.response.body.toString().matchAll(/"estimated_cost":([^,}]+)/g)].at(-1)![1]]).toEqual([461_002n, '0.461002']);
+      expect(await settle(PRICED, served, body)).toEqual({ owed: 461_002n, verified: 461_002n, signed: 461_002n });
+      expect(owed(PRICED, compaction('Hi'), 200_001, 30_000)).toBe(sizeOf(compaction('Hi')) + 32_768 + 30_000);
     });
   });
 
