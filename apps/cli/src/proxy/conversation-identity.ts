@@ -374,12 +374,14 @@ export function storedContinuation(body: Record<string, unknown> | null): Stored
  */
 function isStoredItem(item: unknown): boolean {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return true
-  const { type, id, role, content, result } = item as Record<string, unknown>
+  const { type, id, role, content, result, tools } = item as Record<string, unknown>
   if (type != null && typeof type !== 'string') return true
   const namesItem = type
     ? type === 'item_reference' || (type === 'image_generation_call' && (typeof result !== 'string' || !result))
     : id != null && (typeof role !== 'string' || !role || content == null)
-  return namesItem || namesFile(item) || (type === 'tool_search_output' && namesResource((item as Record<string, unknown>)['tools'], 0, true))
+  if (namesItem) return true
+  // The tools a search found are read as a request's own `tools` are: what a client's tool says is its own.
+  return type === 'tool_search_output' ? namesFile({ ...item, tools: null }) || namesResource(tools, 0, true) : namesFile(item)
 }
 
 /** Deeper than any input item goes. */
@@ -392,10 +394,11 @@ const ITEM_ID_FIELDS = new Set(['file_id', 'container_id'])
 
 /**
  * What the `file_id` or `container_id` of an object is: a `file` to read; the `source` of a text
- * that is sent whole, from which nothing is read; or one of the `fields` a JSON
- * Schema describes.
+ * that is sent whole, from which nothing is read, as in the `result` of a file
+ * search, whose `attributes` are the client's own; or one of the `fields` a
+ * JSON Schema describes.
  */
-type FileIdMeaning = 'file' | 'source' | 'fields'
+type FileIdMeaning = 'file' | 'source' | 'result' | 'fields'
 
 /** Whether the entries of a list can be the sources of a text: the citations of an answer, and the results of a file search that is done. */
 function listsSources({ type, status }: Record<string, unknown>, name: string, depth: number): boolean {
@@ -403,9 +406,10 @@ function listsSources({ type, status }: Record<string, unknown>, name: string, d
     || (name === 'results' && depth === 0 && type === 'file_search_call' && status === 'completed')
 }
 
-function isSource(entry: unknown, list: string): boolean {
+function entryMeaning(entry: unknown, list: string): FileIdMeaning {
   const { type, text } = (entry ?? {}) as Record<string, unknown>
-  return list === 'annotations' ? FILE_CITATIONS.has(type) : type === undefined && typeof text === 'string'
+  if (list === 'annotations') return FILE_CITATIONS.has(type) ? 'source' : 'file'
+  return type === undefined && typeof text === 'string' ? 'result' : 'file'
 }
 
 /**
@@ -421,10 +425,11 @@ function namesFile(value: unknown, depth = 0, fileId: FileIdMeaning = 'file'): b
   return Object.entries(value).some(([name, field]: [string, unknown]) => {
     const isId = ITEM_ID_FIELDS.has(name)
     if (isId && Array.isArray(field)) return true
-    if (isId && typeof field !== 'object') return field !== '' && fileId !== 'source' && !(fileId === 'fields' && typeof field === 'boolean')
+    if (isId && typeof field !== 'object') return field !== '' && fileId !== 'source' && fileId !== 'result' && !(fileId === 'fields' && typeof field === 'boolean')
     if (Array.isArray(field) && listsSources(value as Record<string, unknown>, name, depth)) {
-      return field.some((entry) => namesFile(entry, depth + 2, isSource(entry, name) ? 'source' : 'file'))
+      return field.some((entry) => namesFile(entry, depth + 2, entryMeaning(entry, name)))
     }
+    if (fileId === 'result' && name === 'attributes') return namesFile(field, depth + 1, 'source')
     return namesFile(field, depth + 1, name === 'properties' ? 'fields' : 'file')
   })
 }

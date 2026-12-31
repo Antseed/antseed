@@ -2197,6 +2197,33 @@ test('a container that an earlier call names is never asked for with a gateway k
   }
 })
 
+test('a history whose own tools and search results have a field called container_id goes out with a gateway key, and one that names a container does not', async (t) => {
+  const h = await startHarness(t, [sellerOf('a', { openai: { 'gpt-5': { usd: 5 } } })], { routingPreferences: prefs60 })
+  const send = storeResponses(h)
+  const found = (tool: object) => ({ type: 'tool_search_output', call_id: 'call_1', status: 'completed', tools: [tool] })
+  const searched = (more: object) => ({ type: 'file_search_call', id: 'fs_1', status: 'completed', queries: ['title'], results: [{ file_id: 'file-1', filename: 'a.txt', score: 1, text: 'Title', ...more }] })
+  const parameters = { type: 'object', properties: { container_id: { type: 'string' } }, examples: [{ container_id: 'box-1' }] }
+  const environment = { type: 'container_reference', container_id: 'cntr_1' }
+  const cases: Array<[name: string, item: object, goesOut: boolean]> = [
+    ['a header of an MCP tool', found({ type: 'mcp', server_label: 'files', server_url: 'https://example.com/mcp', headers: { container_id: 'mine' } }), true],
+    ['an example of a function', found({ type: 'function', name: 'move', parameters }), true],
+    ['an attribute of a search result', searched({ attributes: { container_id: 'warehouse-4' } }), true],
+    ['a shell that was found', found({ type: 'shell', environment }), false],
+    ['a code interpreter that was found', found({ type: 'code_interpreter', container: 'cntr_1' }), false],
+    ['a shell among found tools', found({ type: 'namespace', name: 'box', tools: [{ type: 'function', name: 'move', parameters }, { type: 'shell', environment }] }), false],
+    ['a file search that was found', found({ type: 'file_search', vector_store_ids: ['vs_1'] }), false],
+    ['a code interpreter call', { type: 'code_interpreter_call', id: 'ci_1', status: 'completed', code: 'print(1)', outputs: null, container_id: 'cntr_1' }, false],
+    ['a shell call', { type: 'shell_call', call_id: 'call_1', status: 'completed', action: { commands: ['ls'] }, environment }, false],
+    ['a container beside the attributes', searched({ attributes: {}, source: { container_id: 'cntr_1' } }), false],
+  ]
+  for (const [name, item, goesOut] of cases) {
+    const before = h.dispatched.length
+    const response = await send({ input: [{ role: 'user', content: 'Count.' }, item, { role: 'user', content: 'Again.' }] }, ofKey('key-1'))
+    const { error } = await response.json() as { error?: Record<string, unknown> }
+    assert.deepEqual([response.status, error?.['code'], error?.['param'], h.dispatched.length - before], goesOut ? [200, undefined, undefined, 1] : [400, 'unsupported_parameter', 'input', 0], name)
+  }
+})
+
 test('a stored response with nothing in it goes on for the key that got it, and still counts as no answer', async (t) => {
   const response = { id: 'resp_1', object: 'response', status: 'completed', store: true, output: [] }
   for (const stream of [false, true]) {

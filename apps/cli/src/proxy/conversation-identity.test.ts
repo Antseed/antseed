@@ -394,6 +394,7 @@ test('an input names something stored when a file id is anywhere in an item, how
   const searched = (result: unknown, more = {}) => ({ type: 'file_search_call', id: 'fs_1', status: 'completed', queries: ['title'], results: [result], ...more })
   const found = { file_id: 'file-1', filename: 'a.txt', score: 1, text: 'Title', attributes: { page: 1 } }
   const schema = (properties: unknown) => ({ type: 'tool_search_output', tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties } }] })
+  const listed = (properties: unknown) => ({ type: 'mcp_list_tools', id: 'mcpl_1', server_label: 'files', tools: [{ name: 'read', input_schema: { type: 'object', properties } }] })
   const cite = (annotation: unknown, type = 'output_text') => ({ type: 'message', role: 'assistant', content: [{ type, text: 'See the plan.', annotations: [annotation] }] })
 
   for (const item of [
@@ -410,11 +411,14 @@ test('an input names something stored when a file id is anywhere in an item, how
     // So for a result of a file search: one that has its text, in a search that is done.
     searched({ ...found, extra: [file] }), searched({ ...found, text: undefined }), searched({ ...found, type: 'input_file' }), searched([found]),
     searched(found, { status: 'in_progress' }), searched(found, { type: 'web_search_call' }), searched(found, { file_id: 'file-1' }), output(searched(found)),
-    schema({ file_id: 'file-1' }), schema({ file: { default: file } }), output({ file_id: true }),
+    // The attributes of a result are the client's own, and nothing else in it is.
+    searched({ ...found, attributes: { file } }), searched({ ...found, attributes: { container_id: ['cntr_1'] } }), searched({ ...found, extra: { container_id: 'cntr_1' } }),
+    searched({ ...found, text: undefined, file_id: undefined, attributes: { container_id: 'cntr_1' } }), cite({ type: 'file_citation', file_id: 'file-1', attributes: { container_id: 'cntr_1' } }),
+    listed({ file_id: 'file-1' }), listed({ container_id: 'cntr_1' }), { ...schema({}), extra: file }, output(schema({ file_id: 'file-1' })), output({ file_id: true }),
     // A container of an earlier call, which a tool that makes its own may go on in.
     ran({ container_id: 'cntr_1' }), ran({ container_id: 'cntr_1', container: { type: 'auto' } }), ran({ container_id: ['cntr_1'] }),
     { type: 'shell_call', call_id: 'call_1', action: { commands: ['ls'] }, environment: { type: 'container_reference', container_id: 'cntr_1' } },
-    cite({ type: 'container_file_citation', container_id: 'cntr_1', extra: ran({ container_id: 'cntr_1' }) }), schema({ container_id: 'cntr_1' }),
+    cite({ type: 'container_file_citation', container_id: 'cntr_1', extra: ran({ container_id: 'cntr_1' }) }),
   ]) assert.equal(named(item), 'input', JSON.stringify(item).slice(0, 200))
   // Too deep for `JSON.stringify` on a small stack, so it is not in the list above.
   assert.equal(named(output(nested(5_000))), 'input', 'nested too deep to read')
@@ -428,6 +432,9 @@ test('an input names something stored when a file id is anywhere in an item, how
     { type: 'tool_search_output', tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties: { file_id: { type: 'string' } }, required: ['file_id'] } }] },
     output([{ type: 'input_text', text: 'ok', extra: nested(20) }]),
     ran({}), ran({ container_id: null }), ran({ container_id: '', container: { type: 'auto' } }), schema({ container_id: true }), schema({ container_id: { type: 'string' } }),
+    searched({ ...found, attributes: { container_id: 'warehouse-4', file_id: 'mine' } }), listed({ file_id: true, container_id: { type: 'string' } }),
+    // A tool found by a search is the client's own, as one in `tools` is.
+    schema({ file_id: 'file-1' }), schema({ container_id: 'cntr_1' }), schema({ file: { default: file } }),
     searched(found), searched(found, { results: [found, { ...found, file_id: 'file-2' }] }), searched(found, { results: null }), schema({ file_id: true }), schema({ file_id: false, path: { type: 'object', properties: { file_id: true } } }),
   ]) assert.equal(named(item), null, JSON.stringify(item))
 })
@@ -446,15 +453,14 @@ test('a request names something stored when a tool the upstream runs, or its pro
     { type: 'namespace', name: 'crm', tools: [{ type: 'file_search', vector_store_ids: ['vs_1'] }] }, { type: 'web_search', filters: deep },
   ]) assert.deepEqual([byTool(tool), byFoundTool(tool)], ['tools', 'input'], JSON.stringify(tool).slice(0, 200))
 
-  const parameters = { type: 'object', properties: { file_id: { type: 'string' }, container: { type: 'string', default: 'x' }, vector_store_ids: { type: 'array' } }, required: ['file_id'] }
+  const parameters = { type: 'object', examples: [{ container_id: 'box-1', file_id: 'mine' }], properties: { file_id: { type: 'string' }, container_id: { type: 'string' }, container: { type: 'string', default: 'x' }, vector_store_ids: { type: 'array' } }, required: ['file_id'] }
   for (const tool of [
     { type: 'function', name: 'read', parameters }, { type: 'custom', name: 'patch', format: { type: 'text' } }, { type: 'namespace', name: 'crm', tools: [{ type: 'function', name: 'read', parameters }] },
     { type: 'mcp', server_label: 'files', server_url: 'https://example.com/mcp', headers: { container_id: 'mine' } }, { type: 'web_search', filters: { allowed_domains: ['example.com'] } },
     { type: 'code_interpreter', container: { type: 'auto', memory_limit: '4g' } }, { type: 'code_interpreter', container: { type: 'auto', file_ids: [] } },
     { type: 'image_generation', input_image_mask: { image_url: 'data:image/png;base64,AA==', file_id: null } },
     { type: 'shell', environment: { type: 'local', skills: [{ name: 'a', description: 'b', path: '/c' }] } }, { type: 'shell', environment: { type: 'container_auto' } },
-  ]) assert.deepEqual([byTool(tool), byTool({ ...tool, description: 'a file_id' })], [null, null], JSON.stringify(tool))
-  assert.equal(byFoundTool({ type: 'function', name: 'read', parameters }), null)
+  ]) assert.deepEqual([byTool(tool), byTool({ ...tool, description: 'a file_id' }), byFoundTool(tool)], [null, null, null], JSON.stringify(tool))
 
   assert.equal(storedReference({ input: 'Hi', prompt: { id: 'pmpt_1' } }), 'prompt')
   for (const prompt of [undefined, null, '', {}]) assert.equal(storedReference({ input: 'Hi', prompt, tools: null }), null)
