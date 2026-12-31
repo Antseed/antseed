@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TypedDataEncoder, Wallet } from 'ethers';
+import { keccak256, TypedDataEncoder, Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeOneOffChannelPlan, type SpendingAuthPayload } from '@antseed/protocol/messages';
 import {
@@ -9,6 +9,7 @@ import {
   encodeMetadata,
   makeChannelsDomain,
   RESERVE_AUTH_TYPES,
+  SPENDING_AUTH_TYPES,
   signReserveAuth,
   signSpendingAuth,
   ZERO_METADATA,
@@ -325,9 +326,14 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     }
     return btoa(JSON.stringify(header));
   };
-  /** The reserve batch of such a header, its ReserveAuth signed by this wallet. */
+  const NO_METADATA = { metadataHash: keccak256('0x'), metadata: '0x' };
+  /** The two signatures of the reserve batch of such a header, by this wallet unless `signer` is another. */
+  const signSpend = (channelId: string, cumulativeAmount: string, signer = wallet): string => (
+    signer.signingKey.sign(TypedDataEncoder.hash(channelsDomain, SPENDING_AUTH_TYPES, { channelId, cumulativeAmount: BigInt(cumulativeAmount), metadataHash: NO_METADATA.metadataHash })).serialized
+  );
   const batch = (maxAmount: string, cumulativeAmount: string, { channelId = EXTERNAL, deadline = Math.floor(Date.now() / 1000) + 900 } = {}) => ({
-    cumulativeAmount, metadataHash: `0x${'00'.repeat(32)}`, metadata: '0x', spendingAuthSig: `0x${'55'.repeat(65)}`, maxAmount, deadline,
+    cumulativeAmount, ...NO_METADATA, maxAmount, deadline,
+    spendingAuthSig: /^\d+$/.test(cumulativeAmount) ? signSpend(channelId, cumulativeAmount) : `0x${'55'.repeat(65)}`,
     reserveAuthSig: /^\d+$/.test(maxAmount)
       ? wallet.signingKey.sign(TypedDataEncoder.hash(channelsDomain, RESERVE_AUTH_TYPES, { channelId, maxAmount: BigInt(maxAmount), deadline: BigInt(deadline) })).serialized
       : `0x${'66'.repeat(65)}`,
@@ -418,7 +424,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
   it('counts a batch signed elsewhere in full, also after a restart', async () => {
     const reserveBatch = batch('400000', '50000');
     await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '100000', reserveBatch }));
-    expect(store.getChannel(EXTERNAL)).toMatchObject({ reserveMaxAmount: '400000', latestReserveAuthSig: reserveBatch.reserveAuthSig, authMax: '50000', latestSpendingAuthSig: `0x${'55'.repeat(65)}` });
+    expect(store.getChannel(EXTERNAL)).toMatchObject({ reserveMaxAmount: '400000', latestReserveAuthSig: reserveBatch.reserveAuthSig, authMax: '50000', latestSpendingAuthSig: reserveBatch.spendingAuthSig });
     startBuyer();
     expect(await manager.reserveBudgetLeft()).toBe(100_000n);
   });
@@ -1104,6 +1110,107 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(await Promise.all(real.answers)).toEqual(['reserved', 'accepted', 'accepted']);
   }));
 
+  describe.each([undefined, CAP])('a batch whose spend this wallet did not sign, in a header it did (cap %s)', (cap) => {
+    const other = Wallet.createRandom();
+    const forged: Array<[string, () => object]> = [
+      ['has no valid signature', () => ({ spendingAuthSig: `0x${'55'.repeat(65)}` })],
+      ['is signed by another wallet', () => ({ spendingAuthSig: signSpend(EXTERNAL, '400000', other as unknown as typeof wallet) })],
+      ['is signed for another channel', () => ({ spendingAuthSig: signSpend(`0x${'12'.repeat(32)}`, '400000') })],
+      ['is signed for another amount', () => ({ spendingAuthSig: signSpend(EXTERNAL, '10000') })],
+      ['has metadata that is not what was signed', () => ({ metadata: '0x01' })],
+      ['has a metadata hash that was not signed', () => ({ metadata: '0x01', metadataHash: keccak256('0x01') })],
+    ];
+
+    it.each(forged)('is never stored or signed as spent when it %s', async (_what, fields) => {
+      startBuyer({ maxTotalBudgetUsdc: cap });
+      const send = (header: object): Promise<void> => startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere(header));
+      await send({ reserveMaxAmount: '400000' });
+      await manager.handleAuthAck(SELLER_B, { channelId: EXTERNAL });
+      const spend = { ...NO_METADATA, cumulativeAmount: '10000', spendingAuthSig: signSpend(EXTERNAL, '10000') };
+      await send({ ...spend, reserveSalt: undefined, reserveBatch: { ...batch('400000', '400000'), ...fields() } });
+
+      for (const restart of [false, true]) {
+        if (restart) startBuyer({ maxTotalBudgetUsdc: cap });
+        expect(store.getChannel(EXTERNAL)).toMatchObject({ authMax: '10000' });
+        expect(manager.getCumulativeAmount(SELLER_B)).toBe(10_000n);
+        expect(await manager.buildCloseChannelRequest(SELLER_B)).toMatchObject({ channelId: EXTERNAL, cumulativeAmount: '10000' });
+      }
+      await prompt(SELLER_B, EXTERNAL, 20_000n);
+      expect(manager.getCumulativeAmount(SELLER_B)).toBeLessThanOrEqual(20_000n);
+    });
+
+    it.each(forged)('is not sent as spent with a replay of its opening when it %s', async (_what, fields) => {
+      startBuyer({ maxTotalBudgetUsdc: cap });
+      await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '100000', reserveBatch: { ...batch('400000', '400000'), ...fields() } }));
+      await manager.resendReserveAuth(SELLER_B, mux);
+      expect(sent.at(-1)).toMatchObject({ channelId: EXTERNAL, cumulativeAmount: '0', reserveMaxAmount: '100000' });
+    });
+
+    it('is not replayed with a reserve this wallet did not sign either', async () => {
+      startBuyer({ maxTotalBudgetUsdc: cap });
+      await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '100000', reserveBatch: { ...batch('400000', '0'), reserveAuthSig: `0x${'66'.repeat(65)}` } }));
+      await manager.resendPendingReserveAuth(SELLER_B, mux);
+      expect(sent.at(-1)).toMatchObject({ channelId: EXTERNAL, reserveMaxAmount: '100000' });
+    });
+  });
+
+  describe('when the same store is used on another deployment', () => {
+    const OTHER = { channelsContractAddress: `0x${'c2'.repeat(20)}` };
+    /** A channel confirmed on the first deployment. The next one's chain does not know it. */
+    const earlier = async (): Promise<string> => {
+      const channelId = await open(SELLER_A, 400_000n);
+      manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
+      chain.set(channelId, NO_CHANNEL);
+      return channelId;
+    };
+
+    it.each([
+      ['another Channels contract', OTHER],
+      ['another chain', { chainId: 8453 }],
+    ])('does not count a channel confirmed on the earlier one (%s)', async (_what, deployment) => {
+      await earlier();
+      startBuyer(deployment);
+      expect(await manager.reserveBudgetLeft()).toBe(CAP);
+      await open(SELLER_B, STEP);
+      startBuyer(deployment);
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+      // Back on the first one, only its own channel counts.
+      startBuyer();
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - 400_000n);
+    });
+
+    it('takes the contract address in any case as the same deployment', async () => {
+      await earlier();
+      startBuyer({ channelsContractAddress: `0x${'CC'.repeat(20)}` });
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - 400_000n);
+    });
+
+    it('counts a channel from a header signed elsewhere on its own deployment only', async () => {
+      await startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere({ reserveMaxAmount: '100000' }));
+      startBuyer(OTHER);
+      expect(await manager.reserveBudgetLeft()).toBe(CAP);
+      startBuyer();
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - 100_000n);
+    });
+
+    it('counts an earlier channel again once its reserve is signed for the new one', async () => {
+      await open(SELLER_A, STEP);
+      startBuyer(OTHER);
+      expect(await manager.reserveBudgetLeft()).toBe(CAP);
+      await manager.resendReserveAuth(SELLER_A, mux);
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+      startBuyer(OTHER);
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+    });
+
+    it('still counts a channel stored before the deployment was recorded', async () => {
+      const channelId = await earlier();
+      store.upsertChannel({ ...store.getChannel(channelId)!, channelsAddress: undefined, channelsChainId: undefined });
+      startBuyer(OTHER);
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - 400_000n);
+    });
+  });
+
   describe('a header signed elsewhere that is stored before the cap is set', () => {
     const send = (fields: object): Promise<void> => startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere(fields));
     beforeEach(() => startBuyer({ maxTotalBudgetUsdc: undefined }));
@@ -1137,8 +1244,9 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     });
 
     it('counts with the spend of its batch', async () => {
-      await send({ reserveMaxAmount: '100000', reserveBatch: batch('400000', '350000') });
-      expect(store.getChannel(EXTERNAL)).toMatchObject({ authMax: '350000', latestSpendingAuthSig: `0x${'55'.repeat(65)}` });
+      const reserveBatch = batch('400000', '350000');
+      await send({ reserveMaxAmount: '100000', reserveBatch });
+      expect(store.getChannel(EXTERNAL)).toMatchObject({ authMax: '350000', latestSpendingAuthSig: reserveBatch.spendingAuthSig });
     });
 
     it('may still land until the deadline of its batch', async () => {
@@ -1156,8 +1264,9 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     });
 
     it('takes nothing from a batch without amounts or a time in it', async () => {
-      await send({ reserveMaxAmount: '100000', reserveBatch: { ...batch('-1', 'x'), deadline: 'soon' } });
-      expect(store.getChannel(EXTERNAL)).toMatchObject({ authMax: '0', highestReserveAmount: '100000', deadline: Math.floor(Date.now() / 1000) + 900 });
+      const reserveDeadline = Math.floor(Date.now() / 1000) + 900;
+      await send({ reserveMaxAmount: '100000', reserveDeadline, reserveBatch: { ...batch('-1', 'x'), deadline: 'soon' } });
+      expect(store.getChannel(EXTERNAL)).toMatchObject({ authMax: '0', highestReserveAmount: '100000', deadline: reserveDeadline });
     });
   });
 

@@ -391,6 +391,7 @@ export class ChannelStore {
         oneOffVideoJob: channel.oneOffVideoJob,
         workerCreditDue: channel.workerCreditDue,
         channelsAddress: channel.channelsAddress,
+        channelsChainId: channel.channelsChainId,
       }),
       oneOffRequestId: channel.oneOffRequestId ?? null,
       createdAt: channel.createdAt,

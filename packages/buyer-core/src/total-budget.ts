@@ -52,7 +52,22 @@ export function withReserveOf(channel: StoredChannel, stored: StoredChannel): St
     reserveAuthPending: stored.reserveAuthPending,
     confirmedReserveAmount: stored.confirmedReserveAmount,
     highestReserveAmount: stored.highestReserveAmount,
+    channelsAddress: stored.channelsAddress,
+    channelsChainId: stored.channelsChainId,
   };
+}
+
+/** The settlement deployment a buyer signs for, as its channels store it. */
+export type ChannelsDeployment = Required<Pick<StoredChannel, 'channelsAddress' | 'channelsChainId'>>;
+
+/**
+ * Whether the channel is, or may be, on this deployment. The chain read here
+ * says nothing about one of another contract or chain. A channel stored before
+ * the deployment was recorded may be on this one, so it is taken as such.
+ */
+export function mayBeOnDeployment(row: StoredChannel, deployment: ChannelsDeployment): boolean {
+  return (row.channelsAddress ?? deployment.channelsAddress)?.toLowerCase() === deployment.channelsAddress?.toLowerCase()
+    && (row.channelsChainId ?? deployment.channelsChainId) === deployment.channelsChainId;
 }
 
 /** Whether nothing stored says what was reserved for the channel, so that it counts with a whole reserve step. No channel reserves zero. */
@@ -66,7 +81,8 @@ type ChannelClaims = { readonly open: Set<{ readonly amount: bigint }>; committe
 /**
  * The optional cap on what one buyer wallet's channels may cost in total
  * (`BuyerPaymentConfig.maxTotalBudgetUsdc`). It is counted from the stored
- * channels, so it holds across sellers, replaced channels and restarts.
+ * channels of one deployment, so it holds across sellers, replaced channels and
+ * restarts.
  *
  * A channel counts with its whole signed reserve until the chain shows it
  * closed, and with what it settled from then on. The stored status alone frees

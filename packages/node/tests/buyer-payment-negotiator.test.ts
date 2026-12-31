@@ -259,12 +259,11 @@ describe('BuyerPaymentNegotiator', () => {
         expect(closeSent()).toBe(true);
       });
 
-      it('a close goes on without it when the total budget or an unreadable balance refuses it', async () => {
-        for (const code of ['buyer-budget-too-low', 'chain-rpc-unavailable'] as const) {
-          (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValueOnce(buyerFault('refused', code));
-          await expect(close()).rejects.toThrow(/did not answer/);
-          expect(closeSent()).toBe(true);
-        }
+      it.each(['buyer-budget-too-low', 'chain-rpc-unavailable'] as const)('a close goes on without it when it is refused with %s', async (code) => {
+        (bpm.topUpReserve as ReturnType<typeof vi.fn>).mockRejectedValue(buyerFault('refused', code));
+        await expect(close()).rejects.toThrow(/did not answer/);
+        expect(bpm.topUpReserve).toHaveBeenCalledOnce();
+        expect(closeSent()).toBe(true);
       });
 
       it('a close stops on any other top-up failure', async () => {

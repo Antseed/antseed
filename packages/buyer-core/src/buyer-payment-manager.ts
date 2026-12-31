@@ -1,4 +1,4 @@
-import { hexlify, randomBytes, verifyTypedData } from 'ethers';
+import { hexlify, keccak256, randomBytes, verifyTypedData } from 'ethers';
 import { type AbstractSigner } from 'ethers';
 import type { BuyerIdentity } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -15,6 +15,7 @@ import {
   signReserveAuth,
   makeChannelsDomain,
   RESERVE_AUTH_TYPES,
+  SPENDING_AUTH_TYPES,
   computeMetadataHash,
   encodeMetadata,
   OUTPUT_IMAGE_TOKEN_EQUIVALENT,
@@ -30,7 +31,7 @@ import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import type { ChannelInfo } from './channels-client.js';
 import { runQueued } from './run-queued.js';
-import { NO_CLAIM, TotalBudget, withHighestReserve, withReserveOf, type BudgetClaim } from './total-budget.js';
+import { mayBeOnDeployment, NO_CLAIM, TotalBudget, withHighestReserve, withReserveOf, type BudgetClaim, type ChannelsDeployment } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
@@ -123,7 +124,8 @@ export interface BuyerPaymentConfig {
    * buyer restarts. A channel counts with its whole reserve until the chain
    * shows it closed, then with what it settled. A ReserveAuth or SpendingAuth
    * past the cap is not signed, nor is a ReserveAuth while the deposits cannot
-   * be read. Default: no cap.
+   * be read. Channels known to be on another Channels contract or chain do not
+   * count (see `mayBeOnDeployment`). Default: no cap.
    */
   maxTotalBudgetUsdc?: bigint;
   /**
@@ -536,7 +538,7 @@ export class BuyerPaymentManager {
       }
       this._budget = new TotalBudget(
         config.maxTotalBudgetUsdc,
-        () => channelStore.getBuyerPaymentChannels!(identity.wallet.address),
+        () => channelStore.getBuyerPaymentChannels!(identity.wallet.address).filter((row) => mayBeOnDeployment(row, this.deployment)),
         (channelId) => channelStore.getChannel(channelId),
         config.maxReserveAmountUsdc,
       );
@@ -1356,6 +1358,30 @@ export class BuyerPaymentManager {
     }
   }
 
+  /**
+   * Whether the SpendingAuth is signed by this buyer's wallet for the channel,
+   * over the hash of exactly these metadata bytes, as the seller checks it.
+   */
+  isOwnSpendingAuth(channelId: string, auth: Pick<SpendingAuthPayload, 'cumulativeAmount' | 'metadataHash' | 'metadata' | 'spendingAuthSig'>): boolean {
+    try {
+      const recovered = verifyTypedData(
+        this._channelsDomain,
+        SPENDING_AUTH_TYPES,
+        { channelId, cumulativeAmount: BigInt(auth.cumulativeAmount), metadataHash: auth.metadataHash },
+        auth.spendingAuthSig,
+      );
+      return recovered.toLowerCase() === this._identity.wallet.address.toLowerCase()
+        && keccak256(auth.metadata).toLowerCase() === auth.metadataHash.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  /** The contract and chain this buyer signs for, stored with each channel whose reserve it signs. */
+  get deployment(): ChannelsDeployment {
+    return { channelsAddress: this._config.channelsContractAddress, channelsChainId: this._config.chainId };
+  }
+
   /** The reserve ceiling `resendReserveAuth` would sign for this seller: what the seller's reserve() then locks. */
   replayReserveAmount(sellerPeerId: string): bigint {
     const replayAmount = this._initialReserveAmount.get(sellerPeerId)
@@ -1636,6 +1662,7 @@ export class BuyerPaymentManager {
       latestReserveDeadline: pending.deadline,
       reserveAuthPending: true,
       confirmedReserveAmount: pending.confirmedAmount.toString(),
+      ...this.deployment,
       updatedAt: Date.now(),
     }, metadata);
     // Retired while it was stored: not sent, but counted until the channel closes, as the row may hold more by now.
@@ -1863,6 +1890,7 @@ export class BuyerPaymentManager {
       latestReserveDeadline: terms.deadline,
       reserveAuthPending: true,
       confirmedReserveAmount: '0',
+      ...this.deployment,
       createdAt: now,
       updatedAt: now,
       ...overrides,
