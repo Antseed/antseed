@@ -381,13 +381,22 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
     }
   });
 
-  it('closes a channel store that could not close at first when it is stopped again', async () => {
-    await startPayingBuyer({});
-    const close = vi.spyOn(ChannelStore.prototype, 'close').mockImplementationOnce(() => { throw new Error('busy'); });
+  it('keeps its data directory while its channel store cannot close, and gives it back when it is stopped again', async () => {
+    const { payments } = await startPayingBuyer({}).then(() => node!['_config']);
     await node!.stop();
-    await node!.stop();
-    await node!.stop();
-    expect(close).toHaveBeenCalledTimes(2);
+    const capped = { payments: { ...payments, maxTotalBudgetUsdc: '500000' } };
+    await startPayingBuyer(capped);
+    const stopped = node!;
+    const rows = stopped['_channelStore']!['_db'].prepare('SELECT 1 UNION ALL SELECT 2').iterate();
+    rows.next();
+    await stopped.stop();
+    rows.return!();
+    try {
+      await expect(startPayingBuyer(capped)).rejects.toThrow('maxTotalBudgetUsdc');
+    } finally {
+      await stopped.stop();
+    }
+    await startPayingBuyer(capped);
   });
 
   it('applies the node\'s colony pool trust policy to every buyer identity', async () => {

@@ -584,9 +584,9 @@ export class BuyerPaymentManager {
     if (this._underWay === 0) this._releaseStore();
   }
 
-  /** Run something `close` waits for. New work is refused once closed; what was under way then may finish. */
-  private async _untilDone<T>(run: () => Promise<T>): Promise<T> {
-    if (this._closed && this._underWay === 0) throw closedFault();
+  /** Run something that signs or stores, which `close` waits for. Refused once closed, also while others finish. */
+  async whileOpen<T>(run: () => Promise<T>): Promise<T> {
+    if (this._closed) throw closedFault();
     this._underWay += 1;
     try {
       return await run();
@@ -1477,7 +1477,7 @@ export class BuyerPaymentManager {
   /** Reconcile the locally usable ceiling with an authoritative on-chain read. */
   async reconcileReserveAmount(sellerPeerId: string, onChainAmount: bigint): Promise<void> {
     const session = this.getActiveSession(sellerPeerId);
-    if (!session) return;
+    if (!session || this._closed) return;
 
     const pending = this._pendingReserveAuth.get(sellerPeerId);
     // A channel's deposit only grows: a read below the deposit already
@@ -1502,11 +1502,11 @@ export class BuyerPaymentManager {
       if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
     }
 
-    await this._commitAuthorization(session, {
+    await this.whileOpen(() => this._commitAuthorization(session, {
       reserveAuthPending: pending != null && !applied,
       confirmedReserveAmount: deposit.toString(),
       updatedAt: Date.now(),
-    });
+    }));
   }
 
   private _reopenOverdraftWindowIfCollapsed(
@@ -1617,38 +1617,42 @@ export class BuyerPaymentManager {
    * Store `channel` with `fields`, and `metadata` when a spend signs it. Under
    * a total budget the fields go over the row as it is stored by then, one
    * commit at a time: a store may show a commit only once it resolves, and a
-   * copy read before that would undo a signed spend or reserve.
+   * copy read before that would undo a signed spend or reserve. Runs within
+   * `whileOpen`, so that what a closed buyer had begun to sign is still stored.
    */
-  private _commitAuthorization(
+  private async _commitAuthorization(
     channel: StoredChannel,
     fields: Partial<StoredChannel>,
     metadata?: SpendingAuthMetadata,
   ): Promise<void> {
-    return this._untilDone(async () => {
-      const inMemory = (): SpendingAuthMetadata | undefined => metadata ?? this._metadata.get(channel.peerId);
-      if (!this._budget) return this._writeAuthorization({ ...channel, ...fields }, inMemory());
-      return runQueued(this._commitQueues, channel.sessionId, async () => {
-        const stored = this._channelStore.getChannel(channel.sessionId);
-        // A higher spend was stored first: it stays, with its own signature.
-        if (stored && fields.authMax !== undefined && BigInt(fields.authMax) < BigInt(stored.authMax)) return;
-        await this._writeAuthorization(
-          withHighestReserve({ ...(stored ?? channel), ...fields }, stored),
-          metadata ?? (stored ? this._channelStore.getChannelMetadata(stored) : inMemory()),
-        );
-      });
+    const inMemory = (): SpendingAuthMetadata | undefined => metadata ?? this._metadata.get(channel.peerId);
+    if (!this._budget) return this._writeAuthorization({ ...channel, ...fields }, inMemory());
+    return runQueued(this._commitQueues, channel.sessionId, async () => {
+      const stored = this._channelStore.getChannel(channel.sessionId);
+      // A higher spend was stored first: it stays, with its own signature.
+      if (stored && fields.authMax !== undefined && BigInt(fields.authMax) < BigInt(stored.authMax)) return;
+      await this._writeAuthorization(
+        withHighestReserve({ ...(stored ?? channel), ...fields }, stored),
+        metadata ?? (stored ? this._channelStore.getChannelMetadata(stored) : inMemory()),
+      );
     });
   }
 
-  /** Write fields nothing signs. Behind a commit under way they wait for it, or one would undo the other. */
+  /**
+   * Write fields nothing signs. Under a total budget they take their turn among
+   * the channel's commits and keep it until they are flushed, or one would undo
+   * the other. Null when nothing is left to wait for.
+   */
   private _updateChannel(channel: StoredChannel, fields: Partial<StoredChannel>): Promise<void> | null {
+    if (this._closed) throw closedFault();
     const write = (row: StoredChannel): void => { this._channelStore.upsertChannel({ ...row, ...fields, updatedAt: Date.now() }); };
-    if (this._commitQueues.has(channel.sessionId)) {
-      return this._untilDone(() => runQueued(this._commitQueues, channel.sessionId, async () => {
-        write(this._channelStore.getChannel(channel.sessionId) ?? channel);
-      }));
-    }
-    write(channel);
-    return null;
+    const behind = this._commitQueues.has(channel.sessionId);
+    if (!behind) write(channel);
+    if (!this._budget || (!behind && !this._channelStore.flush)) return null;
+    return this.whileOpen(() => runQueued(this._commitQueues, channel.sessionId, async () => {
+      if (behind) write(this._channelStore.getChannel(channel.sessionId) ?? channel);
+      await this._channelStore.flush?.();
+    }));
   }
 
   private async _writeAuthorization(channel: StoredChannel, metadata: SpendingAuthMetadata | undefined): Promise<void> {
@@ -2003,12 +2007,6 @@ export class BuyerPaymentManager {
     });
   }
 
-  /** `_untilDone` for a signature: refused once closed, also while others finish. */
-  async whileOpen<T>(run: () => Promise<T>): Promise<T> {
-    if (this._closed) throw closedFault();
-    return this._untilDone(run);
-  }
-
   /** Before a SpendingAuth is capped: read how retired channels ended when the budget leaves less than the reserve. */
   private async _refreshBudgetIfShort(sellerPeerId: string): Promise<void> {
     await this._budget?.refreshIfShort(this.getActiveSession(sellerPeerId)?.sessionId, this._getCeiling(sellerPeerId));
@@ -2058,6 +2056,7 @@ export class BuyerPaymentManager {
   // ── AuthAck handler ───────────────────────────────────────────
 
   async handleAuthAck(sellerPeerId: string, payload: AuthAckPayload): Promise<void> {
+    if (this._closed) return;
     const oneOff = this._oneOffChannels.get(payload.channelId);
     if (oneOff) {
       if (oneOff.sellerPeerId !== sellerPeerId) return;
@@ -2082,11 +2081,11 @@ export class BuyerPaymentManager {
     if (pending?.confirmedAmount === 0n) {
       this._currentReserveCeiling.set(sellerPeerId, pending.maxAmount);
       this._pendingReserveAuth.delete(sellerPeerId);
-      await this._commitAuthorization(session, {
+      await this.whileOpen(() => this._commitAuthorization(session, {
         reserveAuthPending: false,
         confirmedReserveAmount: pending.maxAmount.toString(),
         updatedAt: Date.now(),
-      });
+      }));
     }
     debugLog(`[BuyerPayment] AuthAck confirmed: channel=${session.sessionId.slice(0, 18)}...`);
   }
@@ -3012,10 +3011,10 @@ export class BuyerPaymentManager {
         if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
           const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
           if (!stored) return;
-          await this._commitAuthorization(
+          await this.whileOpen(() => this._commitAuthorization(
             stored,
             { workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
-          );
+          ));
           if (!this._isLive(session!)) return;
         }
         // The seller bills it after all, so a zero-cost frame that came first no
@@ -3478,7 +3477,7 @@ export class BuyerPaymentManager {
    */
   async confirmOneOffChannelOnChain(channelId: string, onChainDeposit: bigint, required?: bigint): Promise<void> {
     const state = this._oneOffChannels.get(channelId);
-    if (!state) return;
+    if (!state || this._closed) return;
     const needed = required != null && required > 0n && required < state.price ? required : state.price;
     if (onChainDeposit >= needed) await this._confirmOneOffChannel(channelId, state);
   }
@@ -3581,11 +3580,10 @@ export class BuyerPaymentManager {
     if (!state.confirmed) {
       const channel = this._channelStore.getChannel(channelId);
       if (channel) {
-        await this._updateChannel(channel, {
+        await (this._updateChannel(channel, {
           reserveAuthPending: false,
           confirmedReserveAmount: channel.reserveMaxAmount ?? state.price.toString(),
-        });
-        await this._channelStore.flush?.();
+        }) ?? this._channelStore.flush?.());
       }
       // Re-checked after the flush: an AuthAck and an on-chain confirmation
       // can both get here.
@@ -3701,7 +3699,7 @@ export class BuyerPaymentManager {
    */
   recordAndPersistTokens(sellerPeerId: string, inputTokens: number, outputTokens: number): void {
     const session = this.getActiveSession(sellerPeerId);
-    if (!session) return;
+    if (!session || this._closed) return;
 
     const prev = this._responseTokenTotals.get(sellerPeerId) ?? {
       input: Number(session.tokensDelivered),
@@ -3918,10 +3916,12 @@ export class BuyerPaymentManager {
     try {
       const channel = this._channelStore.getChannel(channelId);
       if (!channel) return true;
+      // Written in its turn, which may still fail: not stored yet.
+      const behind = this._commitQueues.has(channelId);
       this._updateChannel(channel, {
         oneOffVideoJob: job ? JSON.stringify(job, (_key, value) => typeof value === 'bigint' ? { $bigint: value.toString() } : value) : null,
       })?.catch(failed);
-      return true;
+      return !behind;
     } catch (err) {
       failed(err);
       return false;

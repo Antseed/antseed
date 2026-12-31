@@ -1,11 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import Database from 'better-sqlite3';
 import { Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { CHANNEL_STATUS, ChannelStore, type BuyerChannelStore } from '../src/payments/channel-store.js';
@@ -192,16 +194,70 @@ describe('one buyer per data directory while maxTotalBudgetUsdc is set', () => {
     expect(() => startBuyer(openStore(), undefined)).toThrow(expect.objectContaining(REFUSED));
   });
 
-  it('gives the directory back when the store cannot close yet, and closes it on a second try', () => {
+  it('takes the directory alone on the lock file it has open, also when that cannot be opened again', () => {
     const store = openStore();
-    startBuyer(store, CAP).close();
+    startBuyer(store, undefined).close();
+    chmodSync(join(dir, 'buyer.lock'), 0);
+    try {
+      startBuyer(store, CAP);
+    } finally {
+      chmodSync(join(dir, 'buyer.lock'), 0o600);
+    }
+    expect(() => startBuyer(openStore(), undefined)).toThrow(expect.objectContaining(REFUSED));
+  });
+
+  it('says why it could not take the directory alone, also when it cannot share it again', () => {
+    const [store, other] = [openStore(), openStore()];
+    startBuyer(store, undefined).close();
+    startBuyer(other, undefined);
+    const exec = Database.prototype.exec;
+    const failing = vi.spyOn(Database.prototype, 'exec').mockImplementation(function (this: Database.Database, sql: string) {
+      if (sql.startsWith('BEGIN;')) throw Object.assign(new Error('taken meanwhile'), { code: 'SQLITE_IOERR' });
+      return exec.call(this, sql);
+    });
+    try {
+      expect(() => startBuyer(store, CAP)).toThrow(expect.objectContaining(REFUSED));
+    } finally {
+      failing.mockRestore();
+    }
+    // It holds nothing now, and can start over.
+    other.close();
+    startBuyer(openStore(), CAP).close();
+    stores.pop()!.close();
+    startBuyer(store, CAP);
+  });
+
+  it('keeps the directory while its store cannot close, as a payment it was signing can still be stored', async () => {
+    const buyer = Wallet.createRandom();
+    const sent: SpendingAuthPayload[] = [];
+    const mux = { sendSpendingAuth: (auth: SpendingAuthPayload) => { sent.push(auth); } } as unknown as PaymentMux;
+    const store = openStore();
+    const manager = startBuyer(store, CAP, buyer);
+    const sign = buyer.signTypedData.bind(buyer);
+    let finish = (): void => {};
+    const signing = new Promise<void>((started) => {
+      vi.spyOn(buyer, 'signTypedData').mockImplementationOnce(async (...args) => {
+        started();
+        await new Promise<void>((resolve) => { finish = resolve; });
+        return sign(...args);
+      });
+    });
+    const opening = manager.authorizeSpending(SELLER_A, mux, 10_000n, 300_000n);
+    await signing;
+    manager.close();
     const rows = store['_db'].prepare('SELECT 1 UNION ALL SELECT 2').iterate();
     rows.next();
-    expect(() => store.close()).toThrow();
-    startBuyer(openStore(), CAP);
+    expect(() => store.close()).toThrow('busy');
     rows.return!();
+    for (const cap of [CAP, undefined]) {
+      expect(() => startBuyer(openStore(), cap, buyer)).toThrow(expect.objectContaining(REFUSED));
+    }
+    finish();
+    await opening;
+    expect(sent.map((auth) => auth.reserveMaxAmount)).toEqual(['300000']);
+
     store.close();
-    expect(store['_db'].open).toBe(false);
+    expect(await startBuyer(openStore(), CAP, buyer).reserveBudgetLeft()).toBe(200_000n);
   });
 
   describe.each([

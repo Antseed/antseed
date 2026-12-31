@@ -126,6 +126,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     store = Object.create(real, {
       commitAuthorization: { value: (...args: Parameters<ChannelStore['commitAuthorization']>) => queued(() => real.commitAuthorization(...args)) },
       upsertChannel: { value: (channel: StoredChannel) => { void queued(() => real.upsertChannel(channel)); } },
+      flush: { value: () => last },
     }) as ChannelStore;
     return { begun: () => vi.waitFor(() => expect(writes).toBeGreaterThan(0)), land };
   }
@@ -193,6 +194,24 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(store.getChannel(a)).toMatchObject({ authMax: '10000', latestSpendingAuthSig: sent.at(-1)!.spendingAuthSig });
     });
 
+    it('keeps a spend while a closed buyer on the same store still gets the tokens of a response', async () => {
+      startBuyer({ maxTotalBudgetUsdc: undefined });
+      const [a, b] = [await open(SELLER_A), await open(SELLER_B)];
+      const { begun, land } = delayWrites();
+      startBuyer();
+      const closed = manager;
+      startBuyer();
+      const spend = prompt(SELLER_A, a, STEP);
+      await begun();
+      closed.recordAndPersistTokens(SELLER_A, 10, 5);
+      land();
+      await spend;
+      await settle();
+      expect(store.getChannel(a)).toMatchObject({ authMax: '300000' });
+      await prompt(SELLER_B, b, STEP);
+      expect(manager.getCumulativeAmount(SELLER_B)).toBe(200_000n);
+    });
+
     it.each(['spend', 'top-up'])('keeps counting a top-up that overlaps a spend, the %s first', async (first) => {
       const config = { maxReserveAmountUsdc: 200_000n };
       startBuyer(config);
@@ -211,6 +230,30 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       startBuyer(config);
       await expectRefused(() => open(SELLER_B, 200_000n));
     });
+  });
+
+  it.each([CAP, undefined])('stores nothing new once closed with cap %s, only what it was signing', async (maxTotalBudgetUsdc) => {
+    startBuyer({ maxTotalBudgetUsdc });
+    const a = await manager.authorizeSpending(SELLER_A, mux, 10_000n, STEP);
+    const before = store.getChannel(a);
+    const { opened: signing, open: started } = gate();
+    const { opened: finished, open: finish } = gate();
+    const sign = wallet.signTypedData.bind(wallet);
+    vi.spyOn(wallet, 'signTypedData').mockImplementationOnce(async (...args) => {
+      started();
+      await finished;
+      return sign(...args);
+    });
+    const opening = manager.authorizeSpending(SELLER_B, mux, 10_000n, 200_000n);
+    await signing;
+    manager.close();
+    await manager.handleAuthAck(SELLER_A, { channelId: a });
+    await manager.reconcileReserveAmount(SELLER_A, STEP);
+    manager.recordAndPersistTokens(SELLER_A, 10, 5);
+    expect(store.getChannel(a)).toEqual(before);
+    finish();
+    expect(store.getChannel(await opening)).toMatchObject({ reserveMaxAmount: '200000' });
+    expect(sent).toHaveLength(2);
   });
 
   it('signs no more than the opening when it is replayed over a pending top-up during a deposit read', async () => {
@@ -808,6 +851,74 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       await askForPrice(requestId, channelId);
       return sent.slice(before).at(-1)?.cumulativeAmount;
     }
+
+    describe('on a store that shows a write only once it has landed', () => {
+      let channelId: string;
+      let land: () => void;
+      const job = ['venice-video', 'job-v'] as const;
+      const row = (): StoredChannel => store.getChannel(channelId)!;
+      const CONFIRMED = { reserveAuthPending: false, confirmedReserveAmount: PRICE.toString() };
+
+      // Opened, and not confirmed by the seller yet.
+      beforeEach(async () => {
+        manager.trackRequestBilling('v', video);
+        channelId = await manager.openOneOffChannel(SELLER_B, 'v', plan, mux);
+      });
+
+      function restartOnDelayedStore(): void {
+        ({ land } = delayWrites());
+        startVideoBuyer();
+      }
+
+      it('keeps the confirmation of a video channel that is paid meanwhile', async () => {
+        manager.trackVideoJob(SELLER_B, ...job, video, 'v');
+        restartOnDelayedStore();
+        deliver('v');
+        const steps = [manager.handleAuthAck(SELLER_B, { channelId }), askForPrice('v', channelId)];
+        await settle();
+        land();
+        await Promise.all(steps);
+        expect(row()).toMatchObject({ ...CONFIRMED, authMax: PRICE.toString(), latestSpendingAuthSig: sent.at(-1)!.spendingAuthSig, oneOffVideoJob: null });
+      });
+
+      it('keeps a video job that is stored while its channel is confirmed', async () => {
+        restartOnDelayedStore();
+        manager.trackVideoJob(SELLER_B, ...job, video, 'v');
+        const confirmed = manager.handleAuthAck(SELLER_B, { channelId });
+        await settle();
+        land();
+        await confirmed;
+        expect(row()).toMatchObject({ ...CONFIRMED, oneOffVideoJob: expect.stringContaining('job-v') });
+      });
+
+      it('calls a delivery unsaved until its job is cleared behind the confirmation of its channel', async () => {
+        manager.trackVideoJob(SELLER_B, ...job, video, 'v');
+        restartOnDelayedStore();
+        const confirmed = manager.handleAuthAck(SELLER_B, { channelId });
+        expect(manager.recordVideoDelivered(SELLER_B, ...job, 'get-v')).toBe('unsaved');
+        expect(manager.videoDeliveryUnsaved(SELLER_B, ...job)).toBe(true);
+        land();
+        await confirmed;
+        await vi.waitFor(() => expect(row()).toMatchObject({ ...CONFIRMED, oneOffVideoJob: null }));
+        await settle();
+        expect(manager.videoDeliveryUnsaved(SELLER_B, ...job)).toBe(false);
+      });
+    });
+
+    it('stores no confirmation and no job of a video once closed, while it is still signing', async () => {
+      manager.trackRequestBilling('v', video);
+      const channelId = await manager.openOneOffChannel(SELLER_B, 'v', plan, mux);
+      const before = store.getChannel(channelId);
+      const { opened: finished, open: finish } = gate();
+      const signing = manager.whileOpen(() => finished);
+      manager.close();
+      await manager.handleAuthAck(SELLER_B, { channelId });
+      await manager.confirmOneOffChannelOnChain(channelId, PRICE);
+      manager.trackVideoJob(SELLER_B, 'venice-video', 'job-v', video, 'v');
+      expect(store.getChannel(channelId)).toEqual(before);
+      finish();
+      await signing;
+    });
 
     it('pays for a delivered video after an earlier open failed at its balance read', async () => {
       deposits = async () => { throw new Error('RPC unavailable'); };

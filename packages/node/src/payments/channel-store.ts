@@ -916,17 +916,24 @@ export class ChannelStore {
    * every lock the process has on it, and another buyer could then start.
    */
   lockForBuyer(capped: boolean): void {
-    if (this._buyerLock && (this._buyerLock.capped || !capped)) return;
-    // The own shared lock would block the exclusive one. It is taken again when that is refused.
-    const shared = this._buyerLock !== null;
-    this._releaseBuyerLock();
-    // The wait lets two buyers that start at once settle who is first.
-    const db = new Database(join(this._dataDir, 'buyer.lock'), { timeout: 250 });
+    const held = this._buyerLock;
+    if (held && (held.capped || !capped)) return;
+    const share = 'BEGIN; SELECT * FROM sqlite_master';
+    // An upgrade stays on the connection it has. The wait lets two buyers that start at once settle who is first.
+    const db = held?.db ?? new Database(join(this._dataDir, 'buyer.lock'), { timeout: 250 });
     try {
-      db.exec(capped ? 'BEGIN EXCLUSIVE' : 'BEGIN; SELECT * FROM sqlite_master');
+      // The own shared lock would block the exclusive one.
+      if (held) db.exec('ROLLBACK');
+      db.exec(capped ? 'BEGIN EXCLUSIVE' : share);
     } catch (err) {
-      db.close();
-      if (shared) this.lockForBuyer(false);
+      try {
+        // A refused upgrade shares again, unless another buyer took the directory alone meanwhile.
+        if (!held) throw err;
+        db.exec(share);
+      } catch {
+        db.close();
+        this._buyerLock = null;
+      }
       if (!String((err as { code?: string }).code).startsWith('SQLITE_BUSY')) throw err;
       throw buyerFault(
         `Another buyer is running on ${this._dataDir}. With maxTotalBudgetUsdc set for either, only one may run per data directory: stop the other one, or start this one with a separate --data-dir`,
@@ -936,16 +943,12 @@ export class ChannelStore {
     this._buyerLock = { db, capped };
   }
 
-  /** Throws while a statement still runs on the database: call it again then. The buyer lock is given back either way. */
+  /**
+   * Throws while a statement still runs on the database: call it again then.
+   * Until it succeeds the store can still be written, so the buyer lock stays.
+   */
   close(): void {
-    try {
-      this._db.close();
-    } finally {
-      this._releaseBuyerLock();
-    }
-  }
-
-  private _releaseBuyerLock(): void {
+    this._db.close();
     this._buyerLock?.db.close();
     this._buyerLock = null;
   }
