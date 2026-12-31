@@ -106,6 +106,98 @@ describe('StreamOutcome', () => {
     expect(responses.firstTokenAt).toBe(5);
   });
 
+  it.each([
+    ['data: {"code":"busy","message":"failed"}', true],
+    ['data: {"code":"busy",\r\ndata: "message":"failed"}', true],
+    ['data: {"metadata":\ndata: {"code":"busy","message":"failed"}\ndata: }', false],
+    ['data: {"choices":[{"delta":{"content":"error"}}]}', false],
+    ['data: {"choices":[{"finish_reason":"stop"}]}', false],
+  ] as const)('agrees on buffered and split chat frames after a token: %s', (frame, failed) => {
+    const bytes = sse('data: {"choices":[{"delta":{"content":"hi"}}]}\r\n\r\n' + frame);
+    const live = new StreamOutcome('all');
+    for (const byte of bytes) live.observe(Uint8Array.of(byte));
+    live.finish();
+    expect(live.failed).toBe(failed);
+    expect(StreamOutcome.bufferedChatFailure(bytes, 'all') !== null).toBe(failed);
+  });
+
+  it.each([
+    [{}, true],
+    ['unavailable', true],
+    [{ code: 429 }, true],
+    [{ message: 'unavailable' }, true],
+    [{ type: 'insufficient_quota' }, true],
+    [null, false],
+    ['', false],
+  ] as const)('classifies error %j consistently in JSON and SSE', (error, failed) => {
+    const first = { index: 0, finish_reason: 'stop' };
+    const cases = [
+      { payload: { error }, probeFailed: failed },
+      { payload: { choices: [{ error }] }, probeFailed: failed },
+      { payload: { choices: [first, { index: 1, error }] }, probeFailed: false },
+    ];
+    for (const { payload, probeFailed } of cases) {
+      const json = JSON.stringify(payload);
+      const frame = 'data: ' + json + '\n\n';
+      for (const body of [json, frame]) {
+        expect(StreamOutcome.bufferedChatFailure(sse(body), 'first') !== null, body).toBe(probeFailed);
+        expect(StreamOutcome.bufferedChatFailure(sse(body), 'all') !== null, body).toBe(failed);
+      }
+      const live = new StreamOutcome('all');
+      live.observe(sse('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+      live.observe(sse(frame));
+      live.finish();
+      expect(live.failed, json).toBe(failed);
+    }
+  });
+
+  it('keeps error details from a later choice after an empty error', () => {
+    const json = '{"choices":[{"error":{}},{"error":{"type":"insufficient_quota"}}]}';
+    for (const body of [json, 'data: ' + json + '\n\n']) {
+      expect(StreamOutcome.bufferedChatFailure(sse(body), 'all')).toMatchObject({ type: 'insufficient_quota' });
+    }
+  });
+
+  it('recognizes a typed error without details in JSON and SSE', () => {
+    const payload = '{"type":"error","error":{}}';
+    for (const body of [payload, 'data: ' + payload + '\n\n']) {
+      expect(StreamOutcome.bufferedChatFailure(sse(body), 'all')).toEqual({});
+    }
+  });
+
+  it('keeps a named error when the next event arrives without a blank line', () => {
+    const live = new StreamOutcome('all');
+    live.observe(sse('event: error\ndata: {}\n'));
+    live.observe(sse('event: done\ndata: [DONE]\n'));
+    live.finish();
+    expect(live.failed).toBe(true);
+  });
+
+  it.each(['\n\n', '\n'])('keeps first-token timing when another choice fails (separator %j)', (separator) => {
+    const output = { delta: { content: 'Hello' } };
+    const failure = { finish_reason: 'error' };
+    for (const choices of [[output, failure], [failure, output]]) {
+      const outcome = new StreamOutcome('all');
+      outcome.observe(sse(`data: ${JSON.stringify({ choices })}${separator}`), 10);
+      outcome.observe(sse('data: [DONE]\n\n'), 20);
+      outcome.finish();
+      expect(outcome.failed).toBe(true);
+      expect(outcome.firstTokenAt).toBe(10);
+    }
+  });
+
+  it('keeps buffered stream output separate from failure details', () => {
+    const token = 'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n';
+    const failure = 'data: {"choices":[{"finish_reason":"error"}]}\n\n';
+    const details = 'data: {"error":{"code":"insufficient_quota"}}\n\n';
+    expect(StreamOutcome.bufferedChatOutcome(sse(token + failure + details), 'all')).toMatchObject({
+      hasOutput: true, failure: { code: 'insufficient_quota' },
+    });
+    expect(StreamOutcome.bufferedChatOutcome(sse(failure + details), 'all')).toMatchObject({
+      hasOutput: false, failure: { code: 'insufficient_quota' },
+    });
+  });
+
   it('marks a 200 stream failed when it reports an error, from the upstream or the relay', () => {
     for (const text of [
       'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n',
@@ -434,6 +526,32 @@ describe('seller request handler', () => {
       ...overrides,
     };
   }
+
+  it('checks the single probe choice but counts a partial buyer failure once', async () => {
+    const body = new TextEncoder().encode(JSON.stringify({ choices: [
+      { index: 0, finish_reason: 'stop' },
+      { index: 1, finish_reason: 'error' },
+      { index: 2, error: { code: 10042 } },
+    ] }));
+    expect(StreamOutcome.bufferedChatFailure(body, 'first')).toBeNull();
+    expect(StreamOutcome.bufferedChatFailure(body, 'all')).toMatchObject({ code: '10042' });
+    const tracker = new ServicePerformanceTracker();
+    await serve(provider({
+      handleRequest: async ({ requestId }) => ({ requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body }),
+    }), tracker);
+    expect(tracker.performance('openai', 'test-model')).toMatchObject({ requests: 1, successRate: 0 });
+  });
+
+  it('counts a buffered 200 chat error as a failed performance sample', async () => {
+    const tracker = new ServicePerformanceTracker();
+    await serve(provider({
+      handleRequest: async ({ requestId }) => ({
+        requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode('{"error":{"message":"unavailable"}}'),
+      }),
+    }), tracker);
+    expect(tracker.performance('openai', 'test-model')).toMatchObject({ requests: 1, successRate: 0 });
+  });
 
   it('records a streamed answer\'s first-token time and an upstream failure', async () => {
     const tracker = new ServicePerformanceTracker();
