@@ -1,11 +1,11 @@
 import type { Command } from 'commander'
 import chalk from 'chalk'
 import { ANTSEED_MODEL_CONTEXT_WINDOW, ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/node/types'
-import { resolveExecutablePath } from '@antseed/provider-core'
 import { spawn } from 'node:child_process'
+import { accessSync, constants } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { getGlobalOptions } from './types.js'
 
 type ToolName = 'codex' | 'claude' | 'opencode'
@@ -224,12 +224,26 @@ function resolveModel(model: string | null, toolName: ToolName): string {
 }
 
 function resolveExecutable(command: string): string | null {
-  // A bare command resolves to an absolute path here (resolveExecutablePath resolves a
-  // separator-containing one against the cwd); the caller only ever passed a relative
-  // command through unresolved before, so keep returning the original `command` for that
-  // case rather than its now-absolute form, which no caller here actually needs.
-  if (command.includes('/') || command.includes('\\')) return command
-  return resolveExecutablePath(command)
+  if (command.includes('/') || command.includes('\\')) {
+    return command
+  }
+  const pathEnv = process.env['PATH'] ?? ''
+  const extensions = process.platform === 'win32'
+    ? (process.env['PATHEXT'] ?? '.EXE;.CMD;.BAT;.COM').split(';')
+    : ['']
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue
+    for (const ext of extensions) {
+      const candidate = join(dir, `${command}${ext}`)
+      try {
+        accessSync(candidate, constants.X_OK)
+        return candidate
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+  return null
 }
 
 async function spawnInteractive(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<number> {

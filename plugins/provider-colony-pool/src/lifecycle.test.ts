@@ -9,7 +9,7 @@ import { signTestWorkerPayment } from '@antseed/node/worker-e2e/testing';
 import { generateWorkerEncryptionKey, INTERRUPTED_WINDOW_MS, requestBindingHash, sealRequest, workerKeyHex, type WorkerEncryptionKey, type WorkerLedgerSnapshot, type WorkerLedgerStore, type WorkerPayment } from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
-import { COLONY_POOL_PROTOCOL_VERSION, encodeBody } from './protocol.js';
+import { COLONY_POOL_PROTOCOL_VERSION, encodeBody, type ServicePrice } from './protocol.js';
 import { ColonyPoolProvider } from './provider.js';
 import { closedChannelNote, PoolWorker, trustedChannelVerifier, upstreamChatUrl, type ChannelVerifier, type PoolCode } from './worker.js';
 
@@ -67,9 +67,7 @@ function answer(res: ServerResponse): void {
 }
 
 /** A pool stand-in: drives one worker frame by frame. */
-interface FakePoolPrice { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number }
-
-async function startFakePool(opts: { prices?: Record<string, FakePoolPrice> } = {}) {
+async function startFakePool(opts: { prices?: Record<string, ServicePrice> } = {}) {
   const server = new WebSocketServer({ port: 0 });
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
   const frames: Array<Record<string, unknown>> = [];

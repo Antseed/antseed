@@ -26,6 +26,14 @@ describe('externalReadinessProbe', () => {
     await expect(externalReadinessProbe(url)()).resolves.toBe(false);
   });
 
+  it('is false for a redirect, even one that leads to a 2xx page', async () => {
+    const url = await startServer((req, res) => {
+      if (req.url === '/health') res.writeHead(302, { location: '/login' });
+      res.end();
+    });
+    await expect(externalReadinessProbe(url)()).resolves.toBe(false);
+  });
+
   it('is false, not thrown, when nothing is listening', async () => {
     await expect(externalReadinessProbe('http://127.0.0.1:1')()).resolves.toBe(false);
   });

@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter as pathDelimiter, dirname, join } from 'node:path';
+import { delimiter as pathDelimiter, dirname, join, relative } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { resolveBinaryPath, TensorFoldEngine } from './tensorfold-driver.js';
+import { TensorFoldEngine } from './tensorfold-driver.js';
 
 /** Polls `predicate` until it is true, or throws once `timeoutMs` passes without one. */
 async function waitUntil(predicate: () => boolean, timeoutMs = 2_000, intervalMs = 20): Promise<void> {
@@ -91,12 +91,10 @@ describe('TensorFoldEngine', () => {
   it('spawns a verified binary, waits for its socket, and bridges it to a loopback HTTP origin', async () => {
     const binaryPath = writeFakeBinary(dir);
     const expectedSha256 = await sha256File(binaryPath);
-    const socketPath = join(dir, 'engine.sock');
     engine = await TensorFoldEngine.start({
       binaryPath,
       expectedSha256,
       model: 'org/repo',
-      socketPath,
       extraArgs: ['--name', 'local-model'],
     });
     expect(engine.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
@@ -141,54 +139,42 @@ describe('TensorFoldEngine', () => {
     expect(() => readFileSync(markerPath)).toThrow();
   });
 
-  it('verifies and spawns the same resolved executable for a bare name, not whatever a separate cwd-relative hash happened to open', async () => {
-    // Reproduces the gap directly: `verifyBinary` used to open a bare name as a
-    // filesystem path (resolved against the current working directory), while
-    // `spawn` searches PATH for the very same bare name, with no requirement
-    // that the two land on the same file. Pin the hash of the file that is
-    // only reachable via PATH, and put nothing of that name in the cwd at all:
-    // the old code would fail to even open the file to hash it (ENOENT,
-    // relative to the process cwd, not "Refusing to run"); the fixed code
-    // resolves the same way `spawn` does and hashes and runs that one file.
-    const pathDir = mkdtempSync(join(tmpdir(), 'tensorfold-path-'));
-    const emptyCwd = mkdtempSync(join(tmpdir(), 'tensorfold-empty-cwd-'));
-    const name = 'dupe-tensorfold-native';
-    writeFakeBinary(pathDir, name);
-    const expectedSha256 = await sha256File(join(pathDir, name));
-    const originalCwd = process.cwd();
+  it('takes a bare name as a file path, never looking it up on PATH', async () => {
+    const pathDir = mkdtempSync(join(dir, 'on-path-'));
+    const name = 'only-on-path-tensorfold-native';
+    const expectedSha256 = await sha256File(writeFakeBinary(pathDir, name));
     const originalPath = process.env['PATH'];
-    process.chdir(emptyCwd);
     process.env['PATH'] = `${pathDir}${pathDelimiter}${originalPath ?? ''}`;
     try {
-      engine = await TensorFoldEngine.start({
-        binaryPath: name,
-        expectedSha256,
-        model: 'org/repo',
-      });
+      // Kept if it does start, so the afterEach stops it.
+      const start = TensorFoldEngine.start({ binaryPath: name, expectedSha256, model: 'org/repo' }).then((started) => { engine = started; });
+      await expect(start).rejects.toThrow(/ENOENT/);
     } finally {
-      process.chdir(originalCwd);
       process.env['PATH'] = originalPath;
     }
-    const res = await fetch(`${engine.baseUrl}/health`, { headers: engine.bridgeHeaders });
-    expect(await res.json()).toMatchObject({ status: 'ok' });
-    rmSync(pathDir, { recursive: true, force: true });
-    rmSync(emptyCwd, { recursive: true, force: true });
   });
 
-  it('resolveBinaryPath resolves a bare name via PATH and a path with a separator relative to the cwd', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'tensorfold-resolve-'));
-    const name = 'resolve-check-binary';
-    const path = writeFakeBinary(dir, name);
-    const originalPath = process.env['PATH'];
-    process.env['PATH'] = `${dir}${pathDelimiter}${originalPath ?? ''}`;
-    try {
-      expect(resolveBinaryPath(name)).toBe(path);
-    } finally {
-      process.env['PATH'] = originalPath;
-    }
-    expect(resolveBinaryPath(path)).toBe(path);
-    expect(() => resolveBinaryPath('definitely-not-a-real-binary-xyz')).toThrow(/was not found on PATH/);
-    rmSync(dir, { recursive: true, force: true });
+  it('opens the file the filesystem means by a `..` that follows a symlink', async () => {
+    const base = mkdtempSync(join(dir, 'symlink-'));
+    mkdirSync(join(base, 'releases', 'v1'), { recursive: true });
+    symlinkSync(join(base, 'releases', 'v1'), join(base, 'current'));
+    const expectedSha256 = await sha256File(writeFakeBinary(join(base, 'releases'), 'engine-binary'));
+    // Written out by hand: `join` would collapse `current/..` to `base` before the filesystem saw it.
+    const binaryPath = `${relative(process.cwd(), base)}/current/../engine-binary`;
+    engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo' });
+    await expect(engine.capabilities()).resolves.toMatchObject({ ready: true });
+  });
+
+  it('says to move TMPDIR when the system refuses to execute the verified copy', async () => {
+    // An interpreter without execute permission makes exec fail with EACCES, as a noexec mount does.
+    const interpreter = join(dir, 'not-executable');
+    writeFileSync(interpreter, '', { mode: 0o600 });
+    const binaryPath = join(dir, 'refused-binary');
+    writeFileSync(binaryPath, `#!${interpreter}\n`, { mode: 0o755 });
+    const before = runtimeDirs();
+    await expect(TensorFoldEngine.start({ binaryPath, expectedSha256: await sha256File(binaryPath), model: 'org/repo' }))
+      .rejects.toThrow(/noexec, set TMPDIR/);
+    expect(runtimeDirs()).toEqual(before);
   });
 
   it('keeps the binary and an owner-only socket in one private directory, and stop() removes it', async () => {

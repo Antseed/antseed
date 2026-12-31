@@ -2,8 +2,9 @@
  * `--compute-windows`: a worker serves only within configured local-time
  * windows. Outside one it is paused (no new work, as `PoolWorker.setPaused`
  * already does for "the owner is using the machine"); a window ending gives
- * work already in flight up to `drainMs` (default 2 minutes) before this
- * worker is told to stop fully, and a window starting does not resume new
+ * work already in flight up to `drainMs` (default 2 minutes) before the drain
+ * callback cancels any requests still in flight (the worker stays joined and
+ * paused), and a window starting does not resume new
  * work until `isReady` says so, so a cold engine is never handed a request
  * before it can answer one.
  */
@@ -47,6 +48,7 @@ function parseDays(text: string): number[] {
       days.add(day);
     }
   }
+  if (days.size === 0) throw new Error(`Invalid day list "${text}"`);
   return [...days];
 }
 
@@ -59,7 +61,9 @@ function parseDays(text: string): number[] {
  * `mon-fri 22:00-24:00;tue-sat 00:00-06:00`.
  */
 export function parseComputeWindows(raw: string): ComputeWindow[] {
-  return raw.split(';').map((part) => part.trim()).filter(Boolean).map((entry) => {
+  const entries = raw.split(';').map((part) => part.trim()).filter(Boolean);
+  if (entries.length === 0) throw new Error('--compute-windows needs at least one "<days> <HH:MM>-<HH:MM>" entry');
+  return entries.map((entry) => {
     const parsed = /^(\S+)\s+(\S+)-(\S+)$/.exec(entry);
     if (!parsed) throw new Error(`Invalid --compute-windows entry "${entry}"; expected "<days> <HH:MM>-<HH:MM>"`);
     const [, daysText, startText, endText] = parsed as unknown as [string, string, string, string];

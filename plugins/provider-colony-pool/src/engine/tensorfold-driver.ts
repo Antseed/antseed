@@ -7,7 +7,6 @@ import { join as pathJoin } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { resolveExecutablePath } from '@antseed/provider-core';
 import { probeCapabilities, type EngineCapabilities } from './capabilities.js';
 import { createUnixSocketHttpBridge, waitForOwnerOnlySocket, type UnixSocketHttpBridge } from './unix-socket.js';
 
@@ -16,21 +15,6 @@ export const BRIDGE_AUTH_HEADER = 'x-colony-engine-bridge-token';
 
 /** How long a stopping engine gets after SIGTERM before SIGKILL. */
 const STOP_GRACE_MS = 5_000;
-
-/**
- * Resolves `command` to one absolute path: the same file `child_process.spawn`
- * would run. Hashing `command` as a bare filesystem path (relative to the
- * working directory) while `spawn` searches `PATH` for the very same bare
- * name can verify one file and run a different one found earlier on `PATH`
- * with the same name; resolving once, the same way `spawn` would, and using
- * that exact path as the one source `start()` reads to stage and hash,
- * closes that gap. Throws when a bare name is not found on `PATH`.
- */
-export function resolveBinaryPath(command: string): string {
-  const resolved = resolveExecutablePath(command);
-  if (resolved === null) throw new Error(`${command} was not found on PATH`);
-  return resolved;
-}
 
 function normalizeSha256Hex(expectedSha256Hex: string): string {
   const expected = expectedSha256Hex.trim().toLowerCase();
@@ -71,7 +55,7 @@ async function terminate(child: ChildProcess, signal: NodeJS.Signals): Promise<v
 }
 
 export interface TensorFoldEngineOptions {
-  /** Path to the tensorfold-native binary. */
+  /** Path to the tensorfold-native binary, as a file path: it is never looked up on `PATH`. */
   binaryPath: string;
   /** Its expected SHA-256, hex (case-insensitive): refused unless it matches, never run unverified. */
   expectedSha256: string;
@@ -140,13 +124,12 @@ export class TensorFoldEngine {
   static async start(opts: TensorFoldEngineOptions): Promise<TensorFoldEngine> {
     const log = opts.log ?? ((): void => {});
     opts.signal?.throwIfAborted();
-    const sourcePath = resolveBinaryPath(opts.binaryPath);
     const runtimeDir = mkdtempSync(pathJoin(tmpdir(), 'colony-tf-'));
     const socketPath = pathJoin(runtimeDir, 'engine.sock');
     let child: ChildProcess | undefined;
     let bridge: UnixSocketHttpBridge | undefined;
     try {
-      const stagedPath = await stageVerifiedBinary(sourcePath, opts.expectedSha256, runtimeDir, opts.signal);
+      const stagedPath = await stageVerifiedBinary(opts.binaryPath, opts.expectedSha256, runtimeDir, opts.signal);
       opts.signal?.throwIfAborted();
       child = spawn(stagedPath, ['serve', opts.model, '--unix-socket', socketPath, ...(opts.extraArgs ?? [])], { stdio: ['ignore', 'pipe', 'pipe'] });
       for (const stream of [child.stdout, child.stderr]) {
@@ -154,7 +137,10 @@ export class TensorFoldEngine {
       }
       const died = new AbortController();
       child.once('exit', (code, signal) => died.abort(new Error(`tensorfold-native exited before its socket was ready (code ${code ?? 'null'}, signal ${signal ?? 'null'})`)));
-      child.once('error', (err) => died.abort(err));
+      child.once('error', (err: NodeJS.ErrnoException) => died.abort(err.code !== 'EACCES' ? err : new Error(
+        `Could not execute the verified copy in ${runtimeDir} (${err.message}). If the system temp directory is mounted noexec, set TMPDIR to a short directory that allows execution`,
+        { cause: err },
+      )));
       const startup = opts.signal ? AbortSignal.any([opts.signal, died.signal]) : died.signal;
       await waitForOwnerOnlySocket(socketPath, opts.startupTimeoutMs ?? 30_000, { signal: startup });
       const bridgeToken = randomBytes(32).toString('hex');

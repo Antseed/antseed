@@ -118,16 +118,16 @@ export interface UnixSocketHttpBridgeOptions {
  */
 export async function createUnixSocketHttpBridge(socketPath: string, opts: UnixSocketHttpBridgeOptions = {}): Promise<UnixSocketHttpBridge> {
   assertOwnerOnlySocket(socketPath);
-  const requiredHeaderName = opts.requiredHeader?.name.toLowerCase();
+  const requiredHeader = opts.requiredHeader && { name: opts.requiredHeader.name.toLowerCase(), value: opts.requiredHeader.value };
   return new Promise((resolve, reject) => {
     const server: Server = createServer((clientReq, clientRes) => {
-      if (opts.requiredHeader && clientReq.headers[requiredHeaderName!] !== opts.requiredHeader.value) {
+      if (requiredHeader && clientReq.headers[requiredHeader.name] !== requiredHeader.value) {
         clientRes.writeHead(403, { 'content-type': 'application/json' });
         clientRes.end(JSON.stringify({ error: { message: 'Refusing an unauthenticated request to the local engine bridge' } }));
         return;
       }
       const forwardedHeaders: Record<string, string | string[] | undefined> = { ...clientReq.headers, host: 'localhost' };
-      if (requiredHeaderName) delete forwardedHeaders[requiredHeaderName];
+      if (requiredHeader) delete forwardedHeaders[requiredHeader.name];
       const upstream = httpRequest({
         socketPath,
         agent: false,

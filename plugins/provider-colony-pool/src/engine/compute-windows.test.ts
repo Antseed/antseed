@@ -31,6 +31,11 @@ describe('parseComputeWindows', () => {
     expect(() => parseComputeWindows('mon-fri 25:00-26:00')).toThrow(/Invalid time of day/);
     expect(() => parseComputeWindows('funday 09:00-10:00')).toThrow(/Invalid day/);
   });
+
+  it('refuses a spec with no usable window', () => {
+    for (const spec of ['', '  ', ' ; ; ']) expect(() => parseComputeWindows(spec)).toThrow(/at least one/);
+    expect(() => parseComputeWindows(', 09:00-10:00')).toThrow(/Invalid day list/);
+  });
 });
 
 describe('isWithinWindows', () => {

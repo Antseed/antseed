@@ -12,7 +12,7 @@ import { fileLedgerStore } from './worker-ledger-store.js';
 import { ALWAYS_WINDOW, ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
 import { applyRamOnly, resolveRamOnly } from './engine/ram-ledger.js';
 import { externalReadinessProbe } from './engine/readiness-probe.js';
-import { TensorFoldEngine } from './engine/tensorfold-driver.js';
+import { TensorFoldEngine, type TensorFoldEngineOptions } from './engine/tensorfold-driver.js';
 
 const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --services <service[=localModel],...> [options]
        antseed-pool-worker --link-payout <wallet> --pool-contract <address> [--key-file, --chain-id, --rpc-url]
@@ -30,9 +30,11 @@ Options:
                         another machine needs https, since it gets decrypted prompts.
                         Ignored with --tensorfold-binary
   --tensorfold-binary <path>
-                        Run this TensorFold binary as the local engine instead of
-                        --base-url, reached only over an owner-only Unix socket
-                        in a private directory under the system temp directory.
+                        Run this TensorFold binary (a file path, not looked up on
+                        PATH) as the local engine instead of --base-url, reached
+                        only over an owner-only Unix socket in a private directory
+                        under the system temp directory. A verified copy runs from
+                        there: if it is mounted noexec, point TMPDIR elsewhere.
                         Needs --tensorfold-sha256 and --tensorfold-model;
                         --services must name exactly one service, served as that
                         service's local model name. This worker always starts
@@ -193,10 +195,17 @@ async function main(): Promise<void> {
   const log = (line: string): void => console.log(line);
 
   if (values['ram-only'] && values['allow-paid-channels']) throw new Error('--ram-only and --allow-paid-channels conflict: pick one');
+  let tensorFoldOptions: Pick<TensorFoldEngineOptions, 'binaryPath' | 'expectedSha256' | 'model' | 'extraArgs'> | undefined;
   if (values['tensorfold-binary'] !== undefined) {
     if (!values['tensorfold-sha256']) throw new Error('--tensorfold-binary needs --tensorfold-sha256');
     if (!values['tensorfold-model']) throw new Error('--tensorfold-binary needs --tensorfold-model');
     if (Object.keys(services).length !== 1) throw new Error('--tensorfold-binary serves one checkpoint per process: --services must name exactly one service');
+    tensorFoldOptions = {
+      binaryPath: values['tensorfold-binary'],
+      expectedSha256: values['tensorfold-sha256'],
+      model: values['tensorfold-model'],
+      extraArgs: ['--name', Object.values(services)[0]!, ...values['tensorfold-arg']!],
+    };
   }
   // Parsed up front, before anything that needs cleanup on failure starts: a malformed spec must
   // never leave an already-running engine behind with nothing left to stop it.
@@ -217,13 +226,9 @@ async function main(): Promise<void> {
     let baseUrl = values['base-url']!;
     let upstreamHeaders: Record<string, string> | undefined;
     let isReady: (() => Promise<boolean>) | undefined;
-    if (values['tensorfold-binary'] !== undefined) {
-      const serviceNames = Object.keys(services);
+    if (tensorFoldOptions !== undefined) {
       const started = await TensorFoldEngine.start({
-        binaryPath: values['tensorfold-binary'],
-        expectedSha256: values['tensorfold-sha256']!,
-        model: values['tensorfold-model']!,
-        extraArgs: ['--name', services[serviceNames[0]!]!, ...values['tensorfold-arg']!],
+        ...tensorFoldOptions,
         signal: stopping.signal,
         onUnexpectedExit: (err) => {
           if (stopping.signal.aborted) return;

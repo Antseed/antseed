@@ -10,7 +10,8 @@ import { requestOverUnixSocket } from './unix-socket.js';
  */
 
 /** Backends TensorFold's native server is built with. */
-export type TensorFoldBackend = 'metal' | 'cuda' | 'hip' | 'xpu';
+const TENSORFOLD_BACKENDS = ['metal', 'cuda', 'hip', 'xpu'] as const;
+export type TensorFoldBackend = (typeof TENSORFOLD_BACKENDS)[number];
 
 export interface TensorFoldHealth {
   status: string;
@@ -67,7 +68,7 @@ export async function probeHealth(socketPath: string, timeoutMs?: number): Promi
     model: typeof body['model'] === 'string' ? body['model'] : undefined,
     modelIds: Array.isArray(body['model_ids']) ? body['model_ids'].filter((id): id is string => typeof id === 'string') : undefined,
     maxBatchSize: num(body['max_batch_size']),
-    backend: (['metal', 'cuda', 'hip', 'xpu'] as const).includes(body['backend'] as TensorFoldBackend) ? (body['backend'] as TensorFoldBackend) : undefined,
+    backend: TENSORFOLD_BACKENDS.find((backend) => backend === body['backend']),
     device: typeof body['device'] === 'string' ? body['device'] : undefined,
     version: typeof body['version'] === 'string' ? body['version'] : undefined,
     memory: memorySource ? {
