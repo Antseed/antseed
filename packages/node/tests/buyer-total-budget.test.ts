@@ -1047,6 +1047,51 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     expect(await manager.reserveBudgetLeft()).toBe(CAP - 400_000n);
   }));
 
+  describe.each([
+    { cap: undefined, restart: false },
+    { cap: undefined, restart: true },
+    { cap: CAP, restart: false },
+    { cap: CAP, restart: true },
+  ])('an opening that names its reserve as its cumulativeAmount (cap $cap, restart $restart)', ({ cap, restart }) => {
+    it.each([
+      { then: 'nothing', headers: [], answers: [] },
+      { then: 'a spend with the salt', headers: ['salted spend'], answers: ['accepted'] },
+      { then: 'a spend with the salt and the reserve', headers: ['salted spend with reserve'], answers: ['accepted'] },
+      { then: 'its reserve named again without a spend', headers: ['reserve'], answers: ['rejected'] },
+      { then: 'a second opening', headers: ['second opening'], answers: ['rejected'] },
+      { then: 'a signed spend and the opening again', headers: ['spend', 'opening'], answers: ['accepted', 'rejected'] },
+    ] as const)('is not signed as spent after $then', ({ headers, answers }) => withRealSeller(async (real) => {
+      const reserve = { reserveSalt: real.salt, reserveDeadline: real.deadline };
+      const opening = { ...reserve, cumulativeAmount: '400000', spendingAuthSig: await real.signReserve(400_000n) };
+      const spend = { cumulativeAmount: '50000', spendingAuthSig: await real.signSpend(50_000n) };
+      const fields = {
+        opening,
+        spend,
+        'salted spend': { ...spend, ...reserve },
+        'salted spend with reserve': { ...spend, ...reserve, reserveMaxAmount: '400000' },
+        reserve: { ...opening, cumulativeAmount: '0', reserveMaxAmount: '400000' },
+        'second opening': { ...reserve, cumulativeAmount: '100000', spendingAuthSig: await real.signReserve(100_000n) },
+      };
+      startBuyer({ maxTotalBudgetUsdc: cap });
+      await real.apply(opening);
+      // The buyer also learns of a header the seller rejects.
+      for (const name of headers) await real.apply(fields[name]).catch(() => {});
+      expect(await Promise.all(real.answers)).toEqual(['reserved', ...answers]);
+
+      if (restart) startBuyer({ maxTotalBudgetUsdc: cap });
+      const before = sent.length;
+      await manager.handleNeedAuth(real.sellerPeerId, {
+        channelId: real.channelId, requiredCumulativeAmount: '60000', currentAcceptedCumulative: '0', deposit: '400000',
+      }, real.buyerMux);
+      for (const auth of sent.slice(before)) expect(BigInt(auth.cumulativeAmount)).toBeLessThanOrEqual(60_000n);
+      await Promise.all(real.answers);
+
+      // The whole reserve still counts, also under a cap set only now.
+      startBuyer();
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - 400_000n);
+    }));
+  });
+
   describe('a header signed elsewhere that is stored before the cap is set', () => {
     const send = (fields: object): Promise<void> => startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere(fields));
     beforeEach(() => startBuyer({ maxTotalBudgetUsdc: undefined }));

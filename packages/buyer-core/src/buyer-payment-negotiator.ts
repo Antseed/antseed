@@ -206,7 +206,7 @@ function externalAmounts(payload: SpendingAuthPayload): ExternalAmounts {
 function withHighestSpend(row: StoredChannel, existing: StoredChannel | null, payload: SpendingAuthPayload): StoredChannel {
   const { reserveBatch: batch } = payload;
   const merged: StoredChannel = { ...row };
-  const spend = amountOf(payload.cumulativeAmount);
+  const spend = amountOf(row.authMax);
   const spent = amountOf(existing?.authMax);
   // At the same amount a reserve header, which signs no spend, does not replace a signed spend.
   // A higher amount stored without a spend signature came from such a header: a signed spend replaces it.
@@ -1737,7 +1737,8 @@ export class BuyerPaymentNegotiator {
         sellerEvmAddr: sellerEvmAddrExternal,
         buyerEvmAddr: this._identity.wallet.address,
         nonce: 0,
-        authMax: payload.cumulativeAmount,
+        // An opening signed without a `reserveMaxAmount` names its reserve here, and signs no spend.
+        authMax: payload.reserveSalt && payload.reserveMaxAmount === undefined && signedReserveDeadline !== undefined ? '0' : payload.cumulativeAmount,
         deadline: reserveDeadline,
         previousSessionId: '0x' + '0'.repeat(64),
         previousConsumption: '0',
