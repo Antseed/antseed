@@ -752,7 +752,8 @@ workers serve requests it never pays for.
   most of it. So it counts against the channel instead: a worker serves a
   channel at most 2 such answers in 30 minutes, and serves it again once they
   are older, so cancelling each answer before it completes gets only a few,
-  and an honest buyer whose answers broke off is never stuck.
+  and an honest buyer whose answers broke off is never stuck. An answer the
+  worker's own compute window drain cuts off is neither owed nor counted.
 - **No free allowance.** A seller's free allowance on a priced service never
   covers a colony pool's requests: the buyer never signs a payment for an
   answer an allowance covered, so its worker would wait for one forever. Each
