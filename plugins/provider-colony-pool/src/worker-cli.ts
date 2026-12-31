@@ -9,6 +9,9 @@ import { generateWorkerEncryptionKey, type WorkerEncryptionKey } from '@antseed/
 import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
 import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
+import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
+import { RamLedger } from './engine/ram-ledger.js';
+import { TensorFoldEngine } from './engine/tensorfold-driver.js';
 
 const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --services <service[=localModel],...> [options]
        antseed-pool-worker --link-payout <wallet> --pool-contract <address> [--key-file, --chain-id, --rpc-url]
@@ -23,8 +26,39 @@ Options:
   --models <list>       The model each service runs, as service=repo@revision with a
                         pinned revision; reported to the pool, which may require it
   --base-url <url>      Local model server (default http://127.0.0.1:8080); one on
-                        another machine needs https, since it gets decrypted prompts
+                        another machine needs https, since it gets decrypted prompts.
+                        Ignored with --tensorfold-binary
+  --tensorfold-binary <path>
+                        Run this TensorFold binary as the local engine instead of
+                        --base-url, reached only over an owner-only Unix socket.
+                        Needs --tensorfold-sha256 and --tensorfold-model;
+                        --services must name exactly one service, served as that
+                        service's local model name
+  --tensorfold-sha256 <hex>
+                        The SHA-256 --tensorfold-binary must match; refused otherwise,
+                        never run unverified
+  --tensorfold-model <repo>
+                        The checkpoint the engine loads (a Hugging Face repo id or
+                        local path), as "tensorfold-native serve" takes it
+  --tensorfold-socket <path>
+                        Where to bind the engine's Unix socket (default next to --key-file)
+  --tensorfold-arg <flag>
+                        An extra flag passed to "tensorfold-native serve", e.g.
+                        --tensorfold-arg=--context=8192; repeatable
   --concurrency <n>     Requests to run at once (default 1)
+  --allow-paid-channels
+                        Accept paid, channel-bound buyer requests too. By default this
+                        worker runs "--ram-only": it refuses them and serves only free
+                        requests, until an operator opts in with this flag
+  --compute-windows <spec>
+                        Serve only within these local-time windows; semicolon-separated
+                        "<days> <HH:MM>-<HH:MM>" entries, days a comma list of day names
+                        (mon..sun), ranges (mon-fri) or "daily", e.g.
+                        "mon-fri 09:00-18:00;sat,sun 10:00-14:00". Outside a window the
+                        worker stays joined but takes no new work; a window ending gives
+                        work in flight 2 minutes before new work stays refused, and a
+                        window starting waits for the engine to report ready before
+                        taking new work. Serves continuously without this flag
   --key-file <path>     Worker key; created on first run (default ~/.antseed-worker/key).
                         The encryption key is kept next to it as <path>.p256, and
                         what each channel paid this worker as <path>.payments.json.
@@ -91,6 +125,13 @@ async function main(): Promise<void> {
       'channels-address': { type: 'string' },
       'no-serve-free': { type: 'boolean', default: false },
       'free-per-hour': { type: 'string' },
+      'tensorfold-binary': { type: 'string' },
+      'tensorfold-sha256': { type: 'string' },
+      'tensorfold-model': { type: 'string' },
+      'tensorfold-socket': { type: 'string' },
+      'tensorfold-arg': { type: 'string', multiple: true, default: [] },
+      'allow-paid-channels': { type: 'boolean', default: false },
+      'compute-windows': { type: 'string' },
       stats: { type: 'boolean', default: false },
       'link-payout': { type: 'string' },
       'pool-contract': { type: 'string' },
@@ -131,9 +172,35 @@ async function main(): Promise<void> {
 
   const services = parseServices(values.services!);
   const models = parseWorkerModels(values.models, Object.keys(services));
-  const worker = new PoolWorker({
+  const log = (line: string): void => console.log(line);
+
+  let engine: TensorFoldEngine | undefined;
+  let baseUrl = values['base-url']!;
+  if (values['tensorfold-binary'] !== undefined) {
+    if (!values['tensorfold-sha256']) throw new Error('--tensorfold-binary needs --tensorfold-sha256');
+    if (!values['tensorfold-model']) throw new Error('--tensorfold-binary needs --tensorfold-model');
+    const serviceNames = Object.keys(services);
+    if (serviceNames.length !== 1) throw new Error('--tensorfold-binary serves one checkpoint per process: --services must name exactly one service');
+    const socketPath = values['tensorfold-socket'] ?? `${values['key-file']!}.tensorfold.sock`;
+    engine = await TensorFoldEngine.start({
+      binaryPath: values['tensorfold-binary'],
+      expectedSha256: values['tensorfold-sha256'],
+      model: values['tensorfold-model'],
+      socketPath,
+      extraArgs: ['--name', services[serviceNames[0]!]!, ...values['tensorfold-arg']!],
+      log,
+    });
+    baseUrl = engine.baseUrl;
+    const capabilities = await engine.capabilities().catch(() => ({ ready: false }));
+    log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
+  }
+
+  const ramLedger = new RamLedger(!values['allow-paid-channels']);
+  if (!ramLedger.allowsPaidChannels) log('--ram-only: refusing paid, channel-bound buyer requests; pass --allow-paid-channels to accept them');
+
+  const worker = new PoolWorker(ramLedger.apply({
     poolUrl: values.pool,
-    baseUrl: values['base-url']!,
+    baseUrl,
     services,
     ...(Object.keys(models).length > 0 ? { models } : {}),
     privateKey: loadOrCreateKey(values['key-file']!),
@@ -146,14 +213,27 @@ async function main(): Promise<void> {
     maxConcurrency: concurrency,
     serveFree: !values['no-serve-free'],
     ...(freePerHour !== undefined ? { freePerHour } : {}),
-    log: (line) => console.log(line),
-  });
+    log,
+  }));
   console.log(`worker address: ${worker.address} (earnings go here until you link a payout wallet with --link-payout)`);
   worker.start();
 
+  let scheduler: ComputeWindowScheduler | undefined;
+  if (values['compute-windows'] !== undefined) {
+    scheduler = new ComputeWindowScheduler({
+      windows: parseComputeWindows(values['compute-windows']),
+      setPaused: (paused) => worker.setPaused(paused),
+      isReady: engine ? async () => (await engine!.capabilities().catch(() => ({ ready: false }))).ready : undefined,
+      log,
+    });
+    scheduler.start();
+  }
+
   const shutdown = (): void => {
+    scheduler?.stop();
     worker.stop();
-    process.exit(0);
+    if (engine) void engine.stop().finally(() => process.exit(0));
+    else process.exit(0);
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

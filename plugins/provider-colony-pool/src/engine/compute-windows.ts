@@ -1,0 +1,224 @@
+/**
+ * `--compute-windows`: a worker serves only within configured local-time
+ * windows. Outside one it is paused (no new work, as `PoolWorker.setPaused`
+ * already does for "the owner is using the machine"); a window ending gives
+ * work already in flight up to `drainMs` (default 2 minutes) before this
+ * worker is told to stop fully, and a window starting does not resume new
+ * work until `isReady` says so, so a cold engine is never handed a request
+ * before it can answer one.
+ */
+
+/** Sunday is 0, Saturday is 6 (`Date.getDay()`). */
+export interface ComputeWindow {
+  /** Minutes since local midnight the window opens, 0-1439. */
+  startMinute: number;
+  /** Minutes since local midnight the window closes, exclusive; must be greater than `startMinute` (a window never spans midnight). */
+  endMinute: number;
+  /** Days this window applies; every day when absent. */
+  days?: readonly number[];
+}
+
+const DAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
+const MINUTES_PER_DAY = 24 * 60;
+
+function parseTimeOfDay(text: string): number {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(text);
+  if (!match) throw new Error(`Invalid time of day "${text}"; expected HH:MM`);
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function parseDays(text: string): number[] {
+  const days = new Set<number>();
+  for (const part of text.split(',').map((p) => p.trim().toLowerCase()).filter(Boolean)) {
+    const range = part.split('-');
+    if (range.length === 2) {
+      const [from, to] = range.map((name) => DAY_NAMES.indexOf(name as (typeof DAY_NAMES)[number]));
+      if (from === undefined || to === undefined || from === -1 || to === -1) throw new Error(`Invalid day range "${part}"`);
+      for (let d = from; ; d = (d + 1) % 7) {
+        days.add(d);
+        if (d === to) break;
+      }
+    } else {
+      const day = DAY_NAMES.indexOf(part as (typeof DAY_NAMES)[number]);
+      if (day === -1) throw new Error(`Invalid day "${part}"`);
+      days.add(day);
+    }
+  }
+  return [...days];
+}
+
+/**
+ * Parses `--compute-windows`: semicolon-separated windows, each
+ * `<days> <start>-<end>` (`days` a comma list of day names or ranges, e.g.
+ * `mon-fri`, or `daily`), times as `HH:MM` in the machine's local time. A
+ * window never spans midnight; schedule two for an overnight shift, e.g.
+ * `mon-fri 22:00-23:59;tue-sat 00:00-06:00`.
+ */
+export function parseComputeWindows(raw: string): ComputeWindow[] {
+  return raw.split(';').map((part) => part.trim()).filter(Boolean).map((entry) => {
+    const parsed = /^(\S+)\s+(\S+)-(\S+)$/.exec(entry);
+    if (!parsed) throw new Error(`Invalid --compute-windows entry "${entry}"; expected "<days> <HH:MM>-<HH:MM>"`);
+    const [, daysText, startText, endText] = parsed as unknown as [string, string, string, string];
+    const startMinute = parseTimeOfDay(startText);
+    const endMinute = parseTimeOfDay(endText);
+    if (endMinute <= startMinute) throw new Error(`Invalid --compute-windows entry "${entry}": its window must end after it starts (it may not cross midnight; split it into two)`);
+    const days = daysText.toLowerCase() === 'daily' || daysText === '*' ? undefined : parseDays(daysText);
+    return { startMinute, endMinute, ...(days ? { days } : {}) };
+  });
+}
+
+export function isWithinWindows(windows: readonly ComputeWindow[], at: Date): boolean {
+  const day = at.getDay();
+  const minute = at.getHours() * 60 + at.getMinutes();
+  return windows.some((w) => (w.days === undefined || w.days.includes(day)) && minute >= w.startMinute && minute < w.endMinute);
+}
+
+/** The next minute-of-day, with its day, that could change `isWithinWindows`'s answer; null for no windows at all. */
+function minutesUntilNextEdge(windows: readonly ComputeWindow[], at: Date): number | null {
+  if (windows.length === 0) return null;
+  const day = at.getDay();
+  const minute = at.getHours() * 60 + at.getMinutes() + at.getSeconds() / 60;
+  let best: number | null = null;
+  for (let offset = 0; offset <= 7; offset += 1) {
+    const d = (day + offset) % 7;
+    for (const w of windows) {
+      if (w.days !== undefined && !w.days.includes(d)) continue;
+      for (const edge of [w.startMinute, w.endMinute]) {
+        const atMinute = offset * MINUTES_PER_DAY + edge;
+        const delta = atMinute - minute;
+        if (delta > 1e-9 && (best === null || delta < best)) best = delta;
+      }
+    }
+  }
+  return best;
+}
+
+export interface ComputeWindowSchedulerOptions {
+  windows: readonly ComputeWindow[];
+  /** Stop or resume taking new work; called with `true` the instant a window ends, and `false` once a new one both started and `isReady` (below) agrees. */
+  setPaused: (paused: boolean) => void;
+  /** Resolves true once the engine can take new work; polled at the start of a window. Always ready when absent. */
+  isReady?: () => Promise<boolean>;
+  /** How long work already running gets after a window ends before `onDrainComplete` fires (default 2 minutes). */
+  drainMs?: number;
+  /** Called once `drainMs` elapses after a window ended, unless a new window opened first. */
+  onDrainComplete?: () => void;
+  /** How often `isReady` is retried while waiting for a window's start (default 5s). */
+  readyPollMs?: number;
+  now?: () => Date;
+  log?: (line: string) => void;
+}
+
+/**
+ * Drives `setPaused` on `windows`' schedule. `start()` sets the correct
+ * initial state at once (paused outside every window, serving and already
+ * ready within one); after that, call `evaluateNow()` on a timer (or let
+ * `start()` run its own) to react to a window opening or closing.
+ */
+export class ComputeWindowScheduler {
+  private readonly opts: ComputeWindowSchedulerOptions;
+  private inWindow = false;
+  private serving = false;
+  private readying = false;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private drainTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(opts: ComputeWindowSchedulerOptions) {
+    this.opts = opts;
+  }
+
+  /** Whether `setPaused(false)` has been called and no later pause has overridden it. */
+  get isServing(): boolean {
+    return this.serving;
+  }
+
+  start(): void {
+    this.inWindow = isWithinWindows(this.opts.windows, this.clock());
+    if (this.inWindow) void this.beginServing();
+    else this.pause();
+    this.timer = setInterval(() => this.evaluateNow(), this.tickMs());
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    if (this.drainTimer) clearTimeout(this.drainTimer);
+    this.drainTimer = null;
+  }
+
+  /**
+   * Re-checks the schedule against the current clock now, instead of
+   * waiting for the next tick; safe to call from a test. Returns at once:
+   * a window's start waits for `isReady` in the background (so a window
+   * closing again while that wait runs is still noticed right away,
+   * instead of queuing behind it), and `isServing` and `setPaused` report
+   * the outcome once it is known.
+   */
+  evaluateNow(): void {
+    const within = isWithinWindows(this.opts.windows, this.clock());
+    if (within === this.inWindow) return;
+    this.inWindow = within;
+    if (within) void this.beginServing();
+    else this.endServing();
+  }
+
+  private pause(): void {
+    this.serving = false;
+    this.opts.setPaused(true);
+  }
+
+  private endServing(): void {
+    this.log('compute window ended; refusing new work');
+    this.pause();
+    if (this.drainTimer) clearTimeout(this.drainTimer);
+    const drainMs = this.opts.drainMs ?? 2 * 60_000;
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = null;
+      this.opts.onDrainComplete?.();
+    }, drainMs);
+    this.drainTimer.unref?.();
+  }
+
+  private async beginServing(): Promise<void> {
+    if (this.drainTimer) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = null;
+    }
+    if (this.readying) return;
+    this.readying = true;
+    this.log('compute window starting; waiting for the engine to be ready');
+    try {
+      const isReady = this.opts.isReady;
+      while (isReady && this.inWindow) {
+        const ready = await isReady().catch(() => false);
+        if (ready) break;
+        await this.sleep(this.opts.readyPollMs ?? 5_000);
+      }
+      if (!this.inWindow) return; // the window closed again before the engine became ready
+      this.log('compute window ready; serving');
+      this.serving = true;
+      this.opts.setPaused(false);
+    } finally {
+      this.readying = false;
+    }
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private clock(): Date {
+    return this.opts.now?.() ?? new Date();
+  }
+
+  private tickMs(): number {
+    const next = minutesUntilNextEdge(this.opts.windows, this.clock());
+    // Never further than a minute out, so the schedule is never late by more than that; never under a second.
+    return next === null ? 60_000 : Math.max(1_000, Math.min(60_000, Math.ceil(next * 60_000)));
+  }
+
+  private log(line: string): void {
+    this.opts.log?.(`[compute-windows] ${line}`);
+  }
+}
