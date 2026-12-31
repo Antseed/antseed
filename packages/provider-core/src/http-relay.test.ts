@@ -745,6 +745,43 @@ describe('HttpRelay', () => {
       expect(await Promise.race([answer, waiting])).toMatchObject({ status: 503, skipped: undefined });
     });
 
+    describe('with a second backup upstream', () => {
+      const withBackups = { ...retries, fallbackUpstreams: [{ baseUrl: 'https://backup.example' }, { baseUrl: 'https://last.example' }] };
+      const down = () => new Response('{}', { status: 503 });
+      const stalled = (bytes = 1) => new ReadableStream<Uint8Array>({ start: (controller) => { controller.enqueue(new Uint8Array(bytes)); } });
+      const backupLimited = (body = 'backup limited') => new Response(body, { status: 429, headers: { 'retry-after': '3' } });
+      const atOnce = async (upstream: Response[]) => Promise.race([
+        answerOf(withBackups, toBuyer, [...upstream, down(), down()]),
+        new Promise((resolve) => { setTimeout(resolve, 2_000, 'still waiting'); }),
+      ]);
+      const signalOf = (call: number) => (fetchMock.mock.calls[call] as [string, RequestInit])[1].signal!;
+
+      it.each([
+        ['stalls', () => stalled()],
+        ['is over 64 KiB', () => new Blob(['x'.repeat(64 * 1024 + 1)]).stream()],
+      ])('gives way to the first backup\'s complete 429 when its own body %s', async (_name, body) => {
+        expect(await atOnce([new Response(body(), { status: 429, headers: { 'retry-after': '7' } }), backupLimited()]))
+          .toEqual({ status: 429, skipped: '1', retryAfter: '3', body: 'backup limited' });
+        expect(signalOf(0).aborted).toBe(true);
+      });
+
+      it('is still the answer when the first backup\'s 429 stalls', async () => {
+        const slow = new Response(new ReadableStream<Uint8Array>({
+          start: (controller) => { setTimeout(() => { controller.enqueue(new TextEncoder().encode('slow')); controller.close(); }, 0); },
+        }), { status: 429, headers: { 'retry-after': '7' } });
+        expect(await atOnce([slow, new Response(stalled(), { status: 429 })]))
+          .toEqual({ status: 429, skipped: '1', retryAfter: '7', body: 'slow' });
+        expect(signalOf(1).aborted).toBe(true);
+      });
+
+      it('shares its 64 KiB with the first backup\'s 429', async () => {
+        const half = 32 * 1024;
+        expect(await atOnce([new Response(stalled(half), { status: 429 }), backupLimited('x'.repeat(half))])).toMatchObject({ status: 429, skipped: '1' });
+        fetchMock.mockReset();
+        expect(await atOnce([new Response(stalled(half), { status: 429 }), backupLimited('x'.repeat(half + 1))])).toMatchObject({ status: 503, skipped: undefined });
+      });
+    });
+
     it('is sent whole when its body was an event stream', async () => {
       const events = new Response('event: error\ndata: {}\n\n', { status: 429, headers: { 'content-type': 'text/event-stream', 'retry-after': '7' } });
       expect(await answerOf(withBackup, toBuyer, [events, new Error('refused'), new Error('refused')]))

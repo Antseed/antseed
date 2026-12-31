@@ -1380,6 +1380,12 @@ for (const [name, { freeFirst, free: replies }, expected] of [
   ['refuses the request on its retry', { freeFirst: true, free: [429, 422] }, { status: 422, asked: ['free', 'paid', 'free'] }],
   ['was first asked after it and is busy', { freeFirst: false, free: [429, 429, 429] }, { status: 402, asked: ['paid', 'free', 'free', 'free'] }],
   ['was first asked after it and is down', { freeFirst: false, free: [503] }, { status: 503, asked: ['paid', 'free'] }],
+  ['answers nothing on its retry', { freeFirst: true, free: [429, 'empty'] }, { status: 402, asked: ['free', 'paid', 'free'] }],
+  ['sends no body on its retry', { freeFirst: true, free: [429, 'no body'] }, { status: 402, asked: ['free', 'paid', 'free'] }],
+  ['answers on its retry', { freeFirst: true, free: [429, 200] }, { status: 200, asked: ['free', 'paid', 'free'] }],
+  ['was first asked after it, is busy and then answers nothing', { freeFirst: false, free: [429, 'empty'] }, { status: 402, asked: ['paid', 'free', 'free'] }],
+  ['was first asked after it, is busy and then goes down', { freeFirst: false, free: [429, 503] }, { status: 503, asked: ['paid', 'free', 'free'] }],
+  ['was first asked after it and answers nothing', { freeFirst: false, free: ['empty'] }, { status: 200, asked: ['paid', 'free'] }],
 ] as const) {
   test(`gateway-policy automatic routing: a buyer without deposits gets its 402 or the free seller's newer answer, when the free seller ${name}`, async (t) => {
     const free = makePeer('e', { input: 0, output: 0, trust: freeFirst ? 95 : 70 })
@@ -1389,8 +1395,7 @@ for (const [name, { freeFirst, free: replies }, expected] of [
     ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
       asked.push(peer.peerId === paid.peerId ? 'paid' : 'free')
       if (peer.peerId === paid.peerId) return unfunded402(request)
-      const statusCode = replies[asked.filter((seller) => seller === 'free').length - 1]!
-      return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from('{"error":{"message":"free seller"}}') }
+      return freeReply(request, replies[asked.filter((seller) => seller === 'free').length - 1]!)
     }
     const res = await chat(h, withPolicy({ sort: 'trust' }))
     assert.deepEqual({ status: res.status, asked }, expected)
@@ -1400,6 +1405,46 @@ for (const [name, { freeFirst, free: replies }, expected] of [
       assert.deepEqual([error.code, error.param], ['antseed_buyer_fault', 'insufficient_deposits'])
     }
   })
+}
+
+for (const [name, { paidReplies, first, second, limited }, expected] of [
+  ['one free seller answers nothing on its retry and another stays busy', { paidReplies: [402], first: [429, 'empty'], second: [429, 429, 429] }, { status: 402, asked: ['first', 'second', 'paid', 'first', 'second', 'second'] }],
+  ['a free seller answered nothing before it and another stays busy', { paidReplies: [429, 402], first: [429, 429, 429], second: ['empty'] }, { status: 402, asked: ['first', 'paid', 'second', 'first', 'paid', 'first'] }],
+  ['a free seller answers nothing on its retry and one not asked yet serves', { paidReplies: [402], first: [429, 'empty'], second: [200], limited: true }, { status: 200, asked: ['first', 'paid', 'first', 'second'] }],
+] as [string, { paidReplies: number[]; first: FreeReply[]; second: FreeReply[]; limited?: boolean }, { status: number; asked: string[] }][]) {
+  test(`gateway-policy automatic routing: a buyer without deposits gets its 402 only if no free seller serves, when ${name}`, async (t) => {
+    const paidTrust = expected.asked.indexOf('paid') < expected.asked.indexOf('second') ? 90 : 70
+    const sellers = {
+      first: makePeer('e', { input: 0, output: 0, trust: 95 }),
+      second: makePeer('d', { input: 0, output: 0, trust: 80 }),
+      paid: makePeer('a', { input: 1, output: 1, trust: paidTrust }),
+    }
+    const h = await startHarness(t, Object.values(sellers))
+    // Asked by an earlier request to come back later, so it goes after the retries.
+    if (limited) (h.proxy as any)._rateLimitedUntil.set(['', sellers.second.peerId.toLowerCase(), 'openai', 'gpt-5'].join('\u0000'), { until: Date.now() + 60_000, short: true })
+    const left: Record<string, FreeReply[]> = { first: [...first], second: [...second], paid: [...paidReplies] }
+    const asked: string[] = []
+    ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      const name = Object.entries(sellers).find(([, seller]) => seller.peerId === peer.peerId)![0]
+      asked.push(name)
+      const reply = left[name]!.shift()!
+      return reply === 402 ? unfunded402(request) : freeReply(request, reply)
+    }
+    ;(h.proxy as any)._node.getActiveBuyerChannels = () => [{ peerId: sellers.paid.peerId, live: true }]
+    const res = await chat(h, withPolicy({ sort: 'trust' }))
+    assert.deepEqual({ status: res.status, asked }, expected)
+  })
+}
+
+type FreeReply = number | 'empty' | 'no body'
+
+/** A free seller's answer or error; `'empty'` is a 200 with a completion that says nothing. */
+function freeReply(request: SerializedHttpRequest, reply: FreeReply) {
+  const body = reply === 'no body' ? ''
+    : reply === 'empty' ? '{"choices":[{"message":{"role":"assistant","content":""}}]}'
+      : reply === 200 ? '{"choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+        : '{"error":{"message":"free seller"}}'
+  return { requestId: request.requestId, statusCode: typeof reply === 'number' ? reply : 200, headers: { 'content-type': 'application/json', 'retry-after': '0' }, body: Buffer.from(body) }
 }
 
 // The buyer's own 402: it holds no deposits to pay this seller.

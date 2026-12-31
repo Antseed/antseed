@@ -379,16 +379,23 @@ export class HttpRelay {
     // Increment active count
     this._activeCount++;
 
-    // A 429 whose retries were left to the buyer: the answer when no other upstream serves. Its body is
-    // read while they are tried and never waited for: until it is whole, the last upstream's failure goes out.
-    let skipped429: UpstreamAttempt | undefined;
+    // The 429s whose retries were left to the buyer: the first one read whole is the answer when no other
+    // upstream serves. Their bodies are read while the others are tried, within one limit, and never waited
+    // for: until one is whole, the last upstream's failure goes out.
+    const held429s: UpstreamAttempt[] = [];
+    const heldBudget = { bytesLeft: MAX_HELD_BODY_BYTES };
+    const whole429 = (): UpstreamAttempt | undefined => held429s.find((held) => held.body);
+    const dispose429s = (except?: UpstreamAttempt): void => {
+      for (const held of held429s) if (held !== except) held.dispose();
+    };
     const holdSkipped429 = (held: UpstreamAttempt): void => {
-      skipped429 = held;
-      readUpstreamBody(held, MAX_HELD_BODY_BYTES).then((body) => { held.body = body; }, () => { held.dispose(); });
+      held429s.push(held);
+      readUpstreamBody(held, heldBudget).then((body) => { held.body = body; dispose429s(held); }, () => { held.dispose(); });
     };
     const deliverSkipped429 = async (): Promise<boolean> => {
-      if (!skipped429?.body) return false;
-      await this._deliver(request, skipped429);
+      const whole = whole429();
+      if (!whole) return false;
+      await this._deliver(request, whole);
       return true;
     };
     try {
@@ -412,7 +419,7 @@ export class HttpRelay {
           if (!isLast && FAILOVER_STATUS_CODES.has(attempt.response.status)) {
             this._coolDown(index, service, attempt.response.headers.get('retry-after'));
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, `HTTP ${attempt.response.status}`);
-            if (attempt.skipped429Retries && !skipped429) {
+            if (attempt.skipped429Retries && !whole429()) {
               holdSkipped429(attempt);
               attempt = undefined;
             }
@@ -438,7 +445,7 @@ export class HttpRelay {
           if (attempt.response.status < 400) {
             this._cooldownUntil.delete(`${index}:${service}`);
           }
-          skipped429?.dispose();
+          dispose429s();
           await this._deliver(request, attempt);
           return;
         } finally {
@@ -453,7 +460,7 @@ export class HttpRelay {
       const sanitized = errMsg.replace(/sk-ant-[a-zA-Z0-9_-]+/g, 'sk-***');
       this._sendError(request.requestId, 502, `Upstream error: ${sanitized}`);
     } finally {
-      skipped429?.dispose();
+      dispose429s();
       this._activeCount--;
     }
   }
@@ -866,7 +873,8 @@ interface UpstreamAttempt {
   skipped429Retries?: boolean;
 }
 
-async function readUpstreamBody(attempt: UpstreamAttempt, maxBytes = Infinity): Promise<Uint8Array> {
+/** `budget` bounds what all the reads that share it hold; a read that fails gives its bytes back. */
+async function readUpstreamBody(attempt: UpstreamAttempt, budget = { bytesLeft: Infinity }): Promise<Uint8Array> {
   if (!attempt.response.body) return new Uint8Array(0);
   const reader = attempt.response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -878,8 +886,12 @@ async function readUpstreamBody(attempt: UpstreamAttempt, maxBytes = Infinity): 
       attempt.refreshTimeout();
       chunks.push(value);
       size += value.byteLength;
-      if (size > maxBytes) throw new Error(`Upstream body is over ${maxBytes} bytes`);
+      budget.bytesLeft -= value.byteLength;
+      if (budget.bytesLeft < 0) throw new Error('Upstream body is over the size limit');
     }
+  } catch (err) {
+    budget.bytesLeft += size;
+    throw err;
   } finally {
     reader.releaseLock();
   }
