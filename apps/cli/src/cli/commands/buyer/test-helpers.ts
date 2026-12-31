@@ -81,6 +81,7 @@ export interface BuyerCommandHarness {
   channel(sessionId: string): StoredChannel | null;
   /**
    * Run `antseed buyer <args>` against the chain given per channel id (an Error makes that read fail).
+   * A buyer with a total budget holds the data directory meanwhile, which no command may wait for.
    * The buyer is its own authorized wallet unless `authorizedWallet` names another (zero address: none set).
    */
   run(
@@ -128,7 +129,13 @@ export async function buyerCommandHarness(context: TestContext): Promise<BuyerCo
         .option('--data-dir <path>', '', dataDir)
         .option('--config <path>', '', configPath);
       register(program.command('buyer'));
-      await program.parseAsync(['buyer', ...args], { from: 'user' });
+      const running = openChannelStore(dataDir);
+      running.lockForBuyer(true);
+      try {
+        await program.parseAsync(['buyer', ...args], { from: 'user' });
+      } finally {
+        running.close();
+      }
       const text = (output: typeof log): string => output.mock.calls.map((call) => call.arguments.join(' ')).join('\n');
       return { stdout: text(log), stderr: [text(warn), text(error)].filter(Boolean).join('\n') };
     },

@@ -116,8 +116,7 @@ export interface StoredChannelServiceTotal {
  * backing store.
  */
 export interface BuyerChannelStore {
-  /** `admit`, given under a total budget, is as for `commitAuthorization`. */
-  upsertChannel(channel: StoredChannel, admit?: (channel: StoredChannel) => StoredChannel | null): void;
+  upsertChannel(channel: StoredChannel): void;
   getChannel(sessionId: string): StoredChannel | null;
   getActiveChannelByPeerAndBuyer(
     peerId: string,
@@ -137,6 +136,14 @@ export interface BuyerChannelStore {
     channelKind?: ChannelKind,
   ): StoredChannel[];
   /**
+   * Called once for each payment manager that opens on this store. `capped`,
+   * under a total budget, takes the data for this store alone; otherwise it is
+   * shared with other uncapped buyers. Held until the store closes. Throws when
+   * another store on the same data holds what this one may not share. A store
+   * must have it when other processes can open its data.
+   */
+  lockForBuyer?(capped: boolean): void;
+  /**
    * Every paid and one-off channel of this buyer, in any status. Needed only
    * for a total budget (`BuyerPaymentConfig.maxTotalBudgetUsdc`).
    */
@@ -152,16 +159,10 @@ export interface BuyerChannelStore {
   /**
    * Atomically persist a signed authorization and its service totals. Stores
    * without an asynchronous durability boundary may omit this method.
-   *
-   * `admit`, given under a total budget, returns the channel to store instead,
-   * or null to store nothing, or throws. It reads this store, so it runs inside
-   * the transaction that writes, with no other writer of the same data in
-   * between. A total budget needs this method.
    */
   commitAuthorization?(
     channel: StoredChannel,
     services?: readonly SpendingAuthServiceMetadata[],
-    admit?: (channel: StoredChannel) => StoredChannel | null,
   ): void | Promise<void>;
   /**
    * Durability barrier, awaited after a signed authorization is persisted and

@@ -334,6 +334,24 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
     expect(names()).toEqual(['third', 'second']);
   });
 
+  it('starts one buyer with a total budget per data directory, whose identities can be removed and added again', async () => {
+    const { payments } = await startPayingBuyer({}).then(() => node!['_config']);
+    const capped = { payments: { ...payments, maxTotalBudgetUsdc: '500000' } };
+    const uncapped = node!;
+    await expect(startPayingBuyer(capped)).rejects.toThrow('maxTotalBudgetUsdc');
+    await uncapped.stop();
+
+    await startPayingBuyer(capped);
+    const running = node!;
+    const identity = buyerIdentity();
+    await running.addBuyerIdentity('alt', identity);
+    await running.removeBuyerIdentity('alt');
+    await running.addBuyerIdentity('alt', identity);
+    await expect(startPayingBuyer({})).rejects.toThrow('maxTotalBudgetUsdc');
+    await running.stop();
+    await startPayingBuyer({});
+  }, 60_000);
+
   it('applies the node\'s colony pool trust policy to every buyer identity', async () => {
     await startPayingBuyer({ requireAppleVerifiedBoundMacs: true });
     await node!.addBuyerIdentity('alt', buyerIdentity());

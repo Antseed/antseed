@@ -58,6 +58,10 @@ export interface ChainCryptoOverrides {
  * `discoverPeers()`. The seller-pools, usage-accounting and wash-trading
  * registry addresses feed the `TrustSignalsClient` behind the buyer trust
  * score; without them the usage, stake and wash parts of `peer.trust` stay null.
+ *
+ * No deposits address: these nodes only read, and with it they would open a
+ * payment manager and so be refused while a buyer with
+ * `payments.maxTotalBudgetUsdc` runs on the same data directory.
  */
 export function buildPaymentsConfig(
   cryptoOverrides: ChainCryptoOverrides | undefined,
@@ -77,7 +81,6 @@ export function buildPaymentsConfig(
       enabled: true,
       rpcUrl: resolved.rpcUrl,
       ...(resolved.fallbackRpcUrls ? { fallbackRpcUrls: resolved.fallbackRpcUrls } : {}),
-      depositsAddress: resolved.depositsContractAddress,
       channelsAddress: resolved.channelsContractAddress,
       ...(resolved.freeUsageContractAddress ? { freeUsageAddress: resolved.freeUsageContractAddress } : {}),
       usdcAddress: resolved.usdcContractAddress,

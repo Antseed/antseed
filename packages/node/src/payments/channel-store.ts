@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { runMigrations } from '../storage/migrate.js';
 import { channelMigrations } from '../storage/migrations/channels/index.js';
 import type { SpendingAuthMetadata, SpendingAuthServiceMetadata } from './evm/signatures.js';
+import { buyerFault } from '../errors.js';
 
 // Channel constants/types + BuyerChannelStore interface moved to @antseed/buyer-core.
 export {
@@ -79,6 +80,8 @@ function rowToEndedNotice(row: EndedNoticeRow): EndedChannelNotice {
 
 export class ChannelStore {
   private _db: Database.Database;
+  /** What `lockForBuyer` holds. */
+  private _buyerLock: { readonly db: Database.Database; readonly capped: boolean } | null = null;
 
   // ── Cached prepared statements (compiled once, reused every call) ──
   /** Cached transaction function for updateDeliveredAndInsertReceipt (compiled once). */
@@ -89,7 +92,7 @@ export class ChannelStore {
     receipt: Omit<StoredReceipt, 'id'>,
   ) => void;
   private readonly _replaceServiceTotalsTxn: (sessionId: string, totals: StoredChannelServiceTotal[]) => void;
-  private readonly _commitAuthorizationTxn: Database.Transaction<(channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel | null) => void>;
+  private readonly _commitAuthorizationTxn: (channel: StoredChannel, totals: StoredChannelServiceTotal[]) => void;
   private readonly _endChannelWithNoticeTxn: (
     sessionId: string,
     status: ChannelStatus,
@@ -136,9 +139,9 @@ export class ChannelStore {
     getServiceTotals: Database.Statement;
   };
 
-  constructor(dataDir: string) {
-    mkdirSync(dataDir, { recursive: true });
-    this._db = new Database(join(dataDir, 'sessions.db'));
+  constructor(private readonly _dataDir: string) {
+    mkdirSync(_dataDir, { recursive: true });
+    this._db = new Database(join(_dataDir, 'sessions.db'));
     this._db.pragma('journal_mode = WAL');
     runMigrations(this._db, channelMigrations);
     this._stmts = this._prepareStatements();
@@ -169,10 +172,8 @@ export class ChannelStore {
     };
     this._replaceServiceTotalsTxn = this._db.transaction(replaceServiceTotals);
     this._commitAuthorizationTxn = this._db.transaction(
-      (channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel | null) => {
-        const row = admit ? admit(channel) : channel;
-        if (!row) return;
-        this._writeChannel(row);
+      (channel: StoredChannel, totals: StoredChannelServiceTotal[]) => {
+        this.upsertChannel(channel);
         replaceServiceTotals(channel.sessionId, totals);
       },
     );
@@ -359,16 +360,7 @@ export class ChannelStore {
 
   // ── Channel CRUD ──────────────────────────────────────────────
 
-  /** With `admit`, what it returns is stored, if anything. It reads this store, in the transaction that writes. */
-  upsertChannel(channel: StoredChannel, admit?: (channel: StoredChannel) => StoredChannel | null): void {
-    if (!admit) return this._writeChannel(channel);
-    this._db.transaction(() => {
-      const row = admit(channel);
-      if (row) this._writeChannel(row);
-    }).immediate();
-  }
-
-  private _writeChannel(channel: StoredChannel): void {
+  upsertChannel(channel: StoredChannel): void {
     this._stmts.upsert.run({
       sessionId: channel.sessionId,
       peerId: channel.peerId,
@@ -763,11 +755,10 @@ export class ChannelStore {
     this.replaceServiceTotals(sessionId, this._metadataTotals(services));
   }
 
-  /** Persist the signed channel snapshot, as `admit` returns it, and its exact service totals atomically. */
+  /** Persist the signed channel snapshot and its exact service totals atomically. */
   commitAuthorization(
     channel: StoredChannel,
     services: readonly SpendingAuthServiceMetadata[] = [],
-    admit?: (channel: StoredChannel) => StoredChannel | null,
   ): void {
     const updatedAt = Date.now();
     const totals = this._metadataTotals(services).map((total) => ({
@@ -775,8 +766,7 @@ export class ChannelStore {
       ...total,
       updatedAt,
     }));
-    // Immediate: no other process can write between what `admit` reads and the write.
-    this._commitAuthorizationTxn.immediate(channel, totals, admit);
+    this._commitAuthorizationTxn(channel, totals);
   }
 
   getServiceTotals(sessionId: string): StoredChannelServiceTotal[] {
@@ -914,8 +904,33 @@ export class ChannelStore {
 
   // ── Lifecycle ─────────────────────────────────────────────────
 
+  /**
+   * Take the data directory for the buyer that signs from this store: alone
+   * when it is `capped` by a total budget, else shared with other uncapped
+   * ones. The lock is an open transaction on a file of its own (as in
+   * `withFileLock`), so commands that only open the store never wait for it,
+   * and the operating system drops it when its holder exits or crashes.
+   */
+  lockForBuyer(capped: boolean): void {
+    if (this._buyerLock && (this._buyerLock.capped || !capped)) return;
+    // The wait lets two buyers that start at once settle who is first.
+    const db = new Database(join(this._dataDir, 'buyer.lock'), { timeout: 250 });
+    try {
+      db.exec(capped ? 'BEGIN EXCLUSIVE' : 'BEGIN; SELECT * FROM sqlite_master');
+    } catch (err) {
+      db.close();
+      if (!String((err as { code?: string }).code).startsWith('SQLITE_BUSY')) throw err;
+      throw buyerFault(
+        `Another buyer is running on ${this._dataDir}. With maxTotalBudgetUsdc set for either, only one may run per data directory: stop the other one, or start this one with a separate --data-dir`,
+        'buyer-reserve-misconfigured',
+      );
+    }
+    this._buyerLock = { db, capped };
+  }
+
   close(): void {
     this._db.close();
+    this._buyerLock?.db.close();
   }
 }
 

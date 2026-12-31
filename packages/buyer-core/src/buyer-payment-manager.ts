@@ -28,7 +28,8 @@ import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
-import { TotalBudget, type BudgetChannelReader, type ChannelUpdate, type ReleaseClaim } from './total-budget.js';
+import { openBuyer } from './buyer-store-guard.js';
+import { TotalBudget, withHighestReserve, type BudgetChannelReader, type ReleaseClaim } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
@@ -121,7 +122,8 @@ export interface BuyerPaymentConfig {
    * buyer restarts. A channel counts with its whole reserve until a finalized
    * block shows it closed, then with what it settled. A ReserveAuth or
    * SpendingAuth past the cap is not signed, nor is a ReserveAuth while the
-   * deposits cannot be read. Default: no cap.
+   * deposits cannot be read. Only one manager of the wallet, and one process on
+   * the store's data, may be open while it is set. Default: no cap.
    */
   maxTotalBudgetUsdc?: bigint;
   /**
@@ -416,10 +418,9 @@ export class BuyerPaymentManager {
   private readonly _depositsClient: DepositsClient;
   private readonly _config: BuyerPaymentConfig;
   private readonly _channelStore: BuyerChannelStore;
-  /** Under a total budget, the stored channel each seller's in-memory state reflects. See `_syncWithStore`. */
-  private readonly _synced = new Map<string, StoredChannel>();
   /** Set only with `maxTotalBudgetUsdc`. */
   private readonly _budget: TotalBudget | null = null;
+  private readonly _releaseStore: () => void;
   /** In-memory map of active confirmed sessions by seller peerId for fast lookups. */
   private readonly _confirmedPeers = new Set<string>();
   /** Peers that explicitly rejected our spending auth. */
@@ -549,9 +550,6 @@ export class BuyerPaymentManager {
       if (!channelStore.getBuyerPaymentChannels) {
         throw buyerFault('maxTotalBudgetUsdc needs a channel store that lists every channel of the buyer', 'buyer-reserve-misconfigured');
       }
-      if (!channelStore.commitAuthorization) {
-        throw buyerFault('maxTotalBudgetUsdc needs a channel store that checks and stores an authorization in one step (commitAuthorization)', 'buyer-reserve-misconfigured');
-      }
       this._budget = new TotalBudget(
         config.maxTotalBudgetUsdc,
         () => channelStore.getBuyerPaymentChannels!(identity.wallet.address),
@@ -560,8 +558,25 @@ export class BuyerPaymentManager {
     }
     this._channelsDomain = makeChannelsDomain(config.chainId, config.channelsContractAddress);
 
-    // Hydrate cumulative maps from persisted active sessions
-    this._hydrateFromStore();
+    // First, so that what is read below is not changed by another buyer.
+    this._releaseStore = openBuyer(channelStore, identity.wallet.address, this._budget !== null);
+    try {
+      // Hydrate cumulative maps from persisted active sessions
+      this._hydrateFromStore();
+    } catch (err) {
+      this._releaseStore();
+      throw err;
+    }
+  }
+
+  /**
+   * Let another manager of this wallet open on the same store. Under a total
+   * budget nothing more is signed from now on, and the other one may open once
+   * what is being signed is stored. A lock on the store's data goes with the store.
+   */
+  close(): void {
+    if (this._budget) this._budget.close(this._releaseStore);
+    else this._releaseStore();
   }
 
   /** Hydrate cumulative tracking maps from persisted active buyer sessions. */
@@ -621,12 +636,6 @@ export class BuyerPaymentManager {
   }
 
   private _hydrateChannel(channel: StoredChannel, persistServiceMetadata: boolean): void {
-    this._hydrateAuthorization(channel, persistServiceMetadata);
-    this._hydrateReserve(channel);
-    if (this._budget) this._synced.set(channel.peerId, channel);
-  }
-
-  private _hydrateAuthorization(channel: StoredChannel, persistServiceMetadata: boolean): void {
     const peerId = channel.peerId;
     const persistedCumulative = BigInt(channel.authMax);
     this._cumulativeAmount.set(peerId, persistedCumulative);
@@ -635,8 +644,7 @@ export class BuyerPaymentManager {
     const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
     const metadata = this._sanitizeMetadata(workers ? { ...stored, workers } : stored);
     this._metadata.set(peerId, metadata);
-    // Under a total budget only a signed payment writes totals: another process may be signing one now.
-    if (persistServiceMetadata && !this._disableMetadataV2Services && !this._budget) {
+    if (persistServiceMetadata && !this._disableMetadataV2Services) {
       this._persistServiceMetadata(channel.sessionId, metadata);
     }
     // Hydrate verifiedCost to authMax so _maxSignable can grow beyond maxPerRequestUsdc.
@@ -656,15 +664,6 @@ export class BuyerPaymentManager {
         this._verifiedCost.set(peerId, credit.verifiedCost);
       }
     }
-    this._responseTokenTotals.set(peerId, {
-      input: Number(channel.tokensDelivered),
-      output: Number(channel.previousConsumption),
-      requests: channel.requestCount,
-    });
-  }
-
-  private _hydrateReserve(channel: StoredChannel): void {
-    const peerId = channel.peerId;
     // Stores predating browser recovery (including the current sqlite node
     // store) omit these optional fields. Preserve their historical default
     // ceiling instead of interpreting missing recovery state as a confirmed
@@ -703,6 +702,11 @@ export class BuyerPaymentManager {
     if (channel.reserveSalt) {
       this._reserveSalt.set(peerId, channel.reserveSalt);
     }
+    this._responseTokenTotals.set(peerId, {
+      input: Number(channel.tokensDelivered),
+      output: Number(channel.previousConsumption),
+      requests: channel.requestCount,
+    });
   }
 
   get signer(): AbstractSigner {
@@ -1055,7 +1059,6 @@ export class BuyerPaymentManager {
 
   /** Clean up all in-memory state for a seller when the session ends. */
   cleanupSession(sellerPeerId: string): void {
-    this._synced.delete(sellerPeerId);
     this._cumulativeAmount.delete(sellerPeerId);
     this._sellerAccepted.delete(sellerPeerId);
     this._metadata.delete(sellerPeerId);
@@ -1077,37 +1080,7 @@ export class BuyerPaymentManager {
   }
 
   getActiveSession(sellerPeerId: string): StoredChannel | null {
-    const session = this._channelStore.getActiveChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, this._identity.wallet.address);
-    if (this._budget) this._syncWithStore(sellerPeerId, session);
-    return session;
-  }
-
-  /**
-   * Every payment step starts by reading the session, so what is kept in memory
-   * for the seller is brought in line here with what another process stored:
-   * a channel it retired or replaced, a payment it signed, a reserve it signed
-   * or saw confirmed. What this buyer itself received and has not paid for stays
-   * owed on the same channel.
-   */
-  private _syncWithStore(sellerPeerId: string, session: StoredChannel | null): void {
-    const known = this._synced.get(sellerPeerId);
-    if (known && known.sessionId !== session?.sessionId) this.cleanupSession(sellerPeerId);
-    if (!session) return;
-    if (known?.sessionId !== session.sessionId) {
-      this._hydrateChannel(session, false);
-      return;
-    }
-    if (!sameAuthorization(known, session)) {
-      const owed = this._requestLedgers.get(sellerPeerId);
-      this._hydrateAuthorization(session, false);
-      if (owed) this._requestLedgers.set(sellerPeerId, owed);
-    }
-    if (!sameReserve(known, session)) {
-      this._pendingReserveAuth.delete(sellerPeerId);
-      this._confirmedPeers.delete(sellerPeerId);
-      this._hydrateReserve(session);
-    }
-    this._synced.set(sellerPeerId, session);
+    return this._channelStore.getActiveChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, this._identity.wallet.address);
   }
 
   /**
@@ -1122,27 +1095,12 @@ export class BuyerPaymentManager {
       : this.getActiveSession(channel.peerId)?.sessionId === channel.sessionId;
   }
 
-  /**
-   * Commit a SpendingAuth to a live channel, unless a higher one was committed
-   * while it was signed. Under a total budget also unless another process signed
-   * any since `base`, the row it was made from: its amount and metadata do not
-   * include that one. Superseded too when another process signed on top of it
-   * right after: the requests it paid (`paid`) are paid by that one then.
-   */
-  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata, base: StoredChannel, paid: readonly string[] = []): Promise<CommitOutcome> {
+  /** Commit a SpendingAuth to a live channel, unless a higher one was committed while it was signed. */
+  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     if (BigInt(channel.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
-    const stored = await this._commitAuthorization(channel, metadata, base);
-    if (!this._isLive(channel)) return 'retired';
-    if (!stored) return 'superseded';
-    if (!this._budget) return 'committed';
-    const current = this._channelStore.getChannel(channel.sessionId);
-    if (current && sameAuthorization(current, stored)) return 'committed';
-    for (const requestId of paid) {
-      this._requestLedgers.get(channel.peerId)?.delete(requestId);
-      this._retireWorkerDeliveryIfPaid(channel.peerId, requestId);
-    }
-    return 'superseded';
+    await this._commitAuthorization(channel, metadata);
+    return this._isLive(channel) ? 'committed' : 'retired';
   }
 
   /** The highest cumulative signed on a live channel: in memory, or committed to the store. */
@@ -1296,7 +1254,6 @@ export class BuyerPaymentManager {
       nextCumulative,
       credit.metadata,
       { due: credit.due, verifiedCost: reopened.verifiedCost },
-      counted.map(([countedId]) => countedId),
     );
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // A SpendingAuth committed while this one was signed already signed past the target.
@@ -1392,7 +1349,7 @@ export class BuyerPaymentManager {
         latestMetadata: encodedMetadata,
         workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: this._verifiedCost.get(sellerPeerId) ?? 0n }, cumulativeAmount),
         updatedAt: Date.now(),
-      }, currentMeta, session);
+      }, currentMeta);
     });
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
     if (!capped && credit.metadata.workers !== this._metadata.get(sellerPeerId)?.workers) {
@@ -1449,8 +1406,8 @@ export class BuyerPaymentManager {
       throw buyerFault(`[BuyerPayment] No replayable reserve for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
     }
 
-    // Force a fresh AuthAck after replaying the reserve path. Under a total budget once the replay is stored: it can be refused.
-    if (!this._budget) this._confirmedPeers.delete(sellerPeerId);
+    // Force a fresh AuthAck after replaying the reserve path.
+    this._confirmedPeers.delete(sellerPeerId);
 
     const maxAmount = this.replayReserveAmount(sellerPeerId);
     const deadline = this._authDeadline();
@@ -1466,7 +1423,6 @@ export class BuyerPaymentManager {
     };
     const live = await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, release, {
       initialReserveAmount: maxAmount.toString(),
-      replaysOpening: true,
     });
     if (!live) throw writeDropped(sellerPeerId);
 
@@ -1515,11 +1471,10 @@ export class BuyerPaymentManager {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) return;
 
-    const stored = this._budget ? await this._storeConfirmedReserve(session, onChainAmount) : session;
     const pending = this._pendingReserveAuth.get(sellerPeerId);
     // A channel's deposit only grows: a read below the deposit already
     // confirmed comes from an RPC behind the chain, not from the chain.
-    const confirmed = BigInt(stored.confirmedReserveAmount ?? '0');
+    const confirmed = BigInt(session.confirmedReserveAmount ?? '0');
     const deposit = onChainAmount > confirmed ? onChainAmount : confirmed;
     const applied = pending != null && deposit >= pending.maxAmount;
     // The chain is authoritative even when it is ahead of our latest locally
@@ -1538,7 +1493,6 @@ export class BuyerPaymentManager {
       // post-reload request is allowed through.
       if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
     }
-    if (this._budget) return;
 
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     await this._commitAuthorization({
@@ -1547,26 +1501,6 @@ export class BuyerPaymentManager {
       confirmedReserveAmount: deposit.toString(),
       updatedAt: Date.now(),
     }, metadata);
-  }
-
-  /**
-   * Under a total budget, store that `amount` of the reserve is confirmed before
-   * anything in memory says so. A higher confirmation stays, and so does a
-   * top-up above it that is still pending. Returns the channel as it is then.
-   */
-  private async _storeConfirmedReserve(session: StoredChannel, amount: bigint): Promise<StoredChannel> {
-    const stored = await this._commitFields(session, (row) => {
-      const known = BigInt(row.confirmedReserveAmount ?? '0');
-      const confirmed = amount > known ? amount : known;
-      return {
-        reserveAuthPending: row.reserveAuthPending === true && confirmed < BigInt(row.reserveMaxAmount ?? '0'),
-        confirmedReserveAmount: confirmed.toString(),
-        updatedAt: Date.now(),
-      };
-    });
-    const current = this.getActiveSession(session.peerId);
-    if (!stored || current?.sessionId !== session.sessionId) throw writeDropped(session.peerId);
-    return current;
   }
 
   private _reopenOverdraftWindowIfCollapsed(
@@ -1673,68 +1607,27 @@ export class BuyerPaymentManager {
     this._channelStore.replaceMetadataServiceTotals(sessionId, this._sanitizeMetadata(metadata).services);
   }
 
-  /** Store the fields one operation owns. Under a total budget they are written into the row as it is then. */
-  private _storeFields(session: StoredChannel, update: (stored: StoredChannel) => Partial<StoredChannel>): void {
-    if (this._budget) this._channelStore.upsertChannel(session, this._admission(update, false).admit);
-    else this._channelStore.upsertChannel({ ...session, ...update(session) });
-  }
-
-  /** `_storeFields` of a live channel under a total budget, durably. Null, with nothing written, when `update` finds them stale. */
-  private async _commitFields(session: StoredChannel, update: ChannelUpdate): Promise<StoredChannel | null> {
-    const { admit, publish } = this._admission(update);
-    this._channelStore.upsertChannel(session, admit);
-    await this._channelStore.flush?.();
-    return publish();
-  }
-
-  /**
-   * `admit` for a store. `publish`, once the write has succeeded, returns what
-   * was let through, null when nothing was or the store never asked, and keeps
-   * `_synced` at what this buyer wrote itself: any other difference is another
-   * process's.
-   */
-  private _admission(update: ChannelUpdate, live = true): { admit: (channel: StoredChannel) => StoredChannel | null; publish: () => StoredChannel | null } {
-    let stored: StoredChannel | null = null;
-    let own: Partial<StoredChannel> | null = null;
-    return {
-      admit: (channel) => {
-        own = channel;
-        stored = this._budget!.admit(channel, (current) => (own = update(current)), live);
-        return stored;
-      },
-      publish: () => {
-        if (!stored || stored.channelKind === CHANNEL_KIND.ONE_OFF) return stored;
-        const known = this._synced.get(stored.peerId);
-        this._synced.set(stored.peerId, known?.sessionId === stored.sessionId ? { ...known, ...own } : stored);
-        return stored;
-      },
-    };
-  }
-
-  /** What was stored: under a total budget null when another process signed on the channel since `base`. */
   private async _commitAuthorization(
     channel: StoredChannel,
     metadata: SpendingAuthMetadata,
-    base?: StoredChannel,
-  ): Promise<StoredChannel | null> {
+  ): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
     const snapshot: StoredChannel = {
-      ...channel,
+      // A stale copy or a replay must not hide a reserve signed before.
+      ...(this._budget ? withHighestReserve(channel, this._channelStore.getChannel(channel.sessionId)) : channel),
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
     };
-    const admission = this._budget && this._admission((current) => (!base || sameAuthorization(current, base) ? authorizationOf(snapshot) : null));
     if (this._channelStore.commitAuthorization) {
-      await this._channelStore.commitAuthorization(snapshot, services, admission?.admit);
-      return admission ? admission.publish() : snapshot;
+      await this._channelStore.commitAuthorization(snapshot, services);
+      return;
     }
     this._channelStore.replaceMetadataServiceTotals(snapshot.sessionId, services);
     this._channelStore.upsertChannel(snapshot);
     await this._channelStore.flush?.();
-    return snapshot;
   }
 
   /**
@@ -1751,7 +1644,7 @@ export class BuyerPaymentManager {
     pending: PendingReserveAuthorization,
     paymentMux: PaymentMux,
     release: ReleaseClaim,
-    options: { initialReserveAmount?: string; replaysOpening?: boolean } = {},
+    options: { initialReserveAmount?: string } = {},
   ): Promise<boolean> {
     const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
     if (!current) {
@@ -1760,8 +1653,11 @@ export class BuyerPaymentManager {
     }
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
     const encodedMetadata = encodeMetadata(metadata);
-    const reserve = {
+    await this._commitClaimed(release, {
+      ...current,
       deadline: pending.deadline,
+      latestBuyerSig: pending.signature,
+      latestMetadata: encodedMetadata,
       reserveSalt: pending.salt,
       ...(options.initialReserveAmount !== undefined
         ? { initialReserveAmount: options.initialReserveAmount }
@@ -1772,27 +1668,7 @@ export class BuyerPaymentManager {
       reserveAuthPending: true,
       confirmedReserveAmount: pending.confirmedAmount.toString(),
       updatedAt: Date.now(),
-    };
-    if (this._budget) {
-      try {
-        const stored = await this._commitFields(current, (row) => {
-          // Lowers the reserve on purpose, but not one another process signed or saw confirmed meanwhile.
-          if (options.replaysOpening) return sameReserve(row, session) ? reserve : null;
-          const confirmed = BigInt(row.confirmedReserveAmount ?? '0');
-          if (BigInt(row.reserveMaxAmount ?? '0') > pending.maxAmount || confirmed >= pending.maxAmount) return null;
-          return confirmed > pending.confirmedAmount ? { ...reserve, confirmedReserveAmount: confirmed.toString() } : reserve;
-        });
-        const now = this.getActiveSession(sellerPeerId);
-        // Not when another process changed the reserve since: what is in memory follows that already.
-        if (!stored || now?.sessionId !== session.sessionId || !sameReserve(now, stored)) return false;
-        pending = { ...pending, confirmedAmount: BigInt(stored.confirmedReserveAmount ?? '0') };
-        if (pending.confirmedAmount === 0n) this._confirmedPeers.delete(sellerPeerId);
-      } finally {
-        release();
-      }
-    } else {
-      await this._commitClaimed(release, { ...current, ...reserve, latestBuyerSig: pending.signature, latestMetadata: encodedMetadata }, metadata);
-    }
+    }, metadata);
     if (!this._isLive(session)) return false;
     this._pendingReserveAuth.set(sellerPeerId, pending);
 
@@ -1817,7 +1693,6 @@ export class BuyerPaymentManager {
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
     workerCredit?: WorkerCreditState,
-    paid?: readonly string[],
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const spendingAuth = await this._signAndCommitSpendingAuth(
@@ -1825,7 +1700,6 @@ export class BuyerPaymentManager {
       cumulativeAmount,
       sanitizedMetadata,
       workerCredit,
-      paid,
     );
     if (typeof spendingAuth === 'string') return spendingAuth;
 
@@ -1842,7 +1716,6 @@ export class BuyerPaymentManager {
     cumulativeAmount: bigint,
     metadata: SpendingAuthMetadata,
     workerCredit?: WorkerCreditState,
-    paid?: readonly string[],
   ): Promise<SpendingAuthPayload | DroppedCommit> {
     const sanitizedMetadata = this._sanitizeMetadata(metadata);
     const metadataHash = computeMetadataHash(sanitizedMetadata);
@@ -1859,7 +1732,7 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       ...(workerCredit ? { workerCreditDue: this._encodeWorkerCredit(channel.peerId, workerCredit, cumulativeAmount) } : {}),
       updatedAt: Date.now(),
-    }, sanitizedMetadata, channel, paid));
+    }, sanitizedMetadata));
     if (outcome !== 'committed') return outcome;
 
     return {
@@ -1962,11 +1835,7 @@ export class BuyerPaymentManager {
       confirmedAmount: 0n,
     });
 
-    await this._commitClaimed(release, this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata), initialMetadata).catch((err: unknown) => {
-      // Refused for the total budget: there is no channel whose reserve would have to be recovered.
-      if (this._budget) this._pendingReserveAuth.delete(sellerPeerId);
-      throw err;
-    });
+    await this._commitClaimed(release, this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata), initialMetadata);
     this._sendOpeningReserveAuth(paymentMux, terms, maxAmount, reserveAuthSig, initialMetadata);
     this._currentReserveCeiling.set(sellerPeerId, maxAmount);
 
@@ -2083,8 +1952,7 @@ export class BuyerPaymentManager {
 
   /** `_commitAuthorization` of what was signed under a budget claim: from then on the stored row counts. */
   private async _commitClaimed(release: ReleaseClaim, channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<void> {
-    const stored = await this._commitAuthorization(channel, metadata).finally(release);
-    if (!stored) throw buyerFault('The channel store did not check a new channel against maxTotalBudgetUsdc', 'buyer-reserve-misconfigured');
+    await this._commitAuthorization(channel, metadata).finally(release);
   }
 
   /** The only place a SpendingAuth is signed, except in an opening's batch: refused when it does not fit the total budget. `commit` stores it. */
@@ -2160,12 +2028,6 @@ export class BuyerPaymentManager {
       return;
     }
 
-    const opening = this._pendingReserveAuth.get(sellerPeerId);
-    if (this._budget && opening?.confirmedAmount === 0n) {
-      await this._storeConfirmedReserve(session, opening.maxAmount);
-      // Another process changed the reserve since: what is in memory follows that already.
-      if (this._pendingReserveAuth.get(sellerPeerId) !== opening) return;
-    }
     this._confirmedPeers.add(sellerPeerId);
     const pending = this._pendingReserveAuth.get(sellerPeerId);
     // Existing sellers acknowledge initial reserve/recovery, but top-ups have
@@ -2175,7 +2037,7 @@ export class BuyerPaymentManager {
       this._currentReserveCeiling.set(sellerPeerId, pending.maxAmount);
       this._pendingReserveAuth.delete(sellerPeerId);
       const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-      if (!this._budget) await this._commitAuthorization({
+      await this._commitAuthorization({
         ...session,
         reserveAuthPending: false,
         confirmedReserveAmount: pending.maxAmount.toString(),
@@ -2683,7 +2545,7 @@ export class BuyerPaymentManager {
       latestMetadata: encodedMetadata,
       workerCreditDue: this._encodeWorkerCredit(sellerPeerId, { due: credit.due, verifiedCost: nextVerifiedCost }, newAmount),
       updatedAt: Date.now(),
-    }, newMeta, session, counted.map(([requestId]) => requestId)));
+    }, newMeta));
     if (outcome !== 'committed') throw writeDropped(sellerPeerId);
 
     this._cumulativeAmount.set(sellerPeerId, newAmount);
@@ -3107,20 +2969,10 @@ export class BuyerPaymentManager {
         if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
           const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
           if (!stored) return;
-          const credited = { workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() };
-          if (this._budget) {
-            // From memory as of `session`: stale once another process signed since.
-            const written = await this._commitFields(stored, (row) => (sameAuthorization(row, session!) ? credited : null));
-            const current = this.getActiveSession(sellerPeerId);
-            if (!written || current?.sessionId !== session!.sessionId) return;
-            if (!sameAuthorization(current, written)) {
-              // Counted, and signed on by another process since.
-              ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true, sellerBilledNothing: false });
-              return;
-            }
-          } else {
-            await this._commitAuthorization({ ...stored, ...credited }, this._sanitizeMetadata(this._metadata.get(sellerPeerId)));
-          }
+          await this._commitAuthorization(
+            { ...stored, workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
+            this._sanitizeMetadata(this._metadata.get(sellerPeerId)),
+          );
           if (!this._isLive(session!)) return;
         }
         // The seller bills it after all, so a zero-cost frame that came first no
@@ -3247,7 +3099,6 @@ export class BuyerPaymentManager {
       effectiveAmount,
       newMeta,
       { due: credit.due, verifiedCost: nextVerifiedCost },
-      countedCosts.map(([requestId]) => requestId),
     );
     if (typeof spendingAuth === 'string') return false;
     recordCommittedNeedAuth(credit, countedCosts);
@@ -3290,7 +3141,7 @@ export class BuyerPaymentManager {
     response: { requestId: string | null; usage: NonNullable<DeliveredResponse['usage']>; paymentMux: PaymentMux; onCommitted: () => void },
   ): Promise<void> {
     const amount = this._amountWithWorkerCredit(sellerPeerId, currentCumulative, currentCumulative, true);
-    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit, response.requestId ? [response.requestId] : []);
+    const signed = await this._commitUpdatedSpendingAuth(session, sellerPeerId, amount, metadata, workerCredit);
     if (typeof signed === 'string') return;
     response.onCommitted();
     // The base unit that carries the credit is spent like any other, with the usage now signed.
@@ -3685,11 +3536,12 @@ export class BuyerPaymentManager {
     if (!state.confirmed) {
       const channel = this._channelStore.getChannel(channelId);
       if (channel) {
-        this._storeFields(channel, (row) => ({
+        this._channelStore.upsertChannel({
+          ...channel,
           reserveAuthPending: false,
-          confirmedReserveAmount: row.reserveMaxAmount ?? state.price.toString(),
+          confirmedReserveAmount: channel.reserveMaxAmount ?? state.price.toString(),
           updatedAt: Date.now(),
-        }));
+        });
         await this._channelStore.flush?.();
       }
       // Re-checked after the flush: an AuthAck and an on-chain confirmation
@@ -3824,14 +3676,13 @@ export class BuyerPaymentManager {
     };
     this._responseTokenTotals.set(sellerPeerId, totals);
 
-    // Another process counts its own responses on the same row.
-    const counted = (stored: number, total: number): number => (this._budget ? Math.max(stored, total) : total);
-    this._storeFields(session, (row) => ({
-      tokensDelivered: String(counted(Number(row.tokensDelivered), totals.input)),
-      previousConsumption: String(counted(Number(row.previousConsumption), totals.output)),
-      requestCount: counted(row.requestCount, totals.requests),
+    this._channelStore.upsertChannel({
+      ...session,
+      tokensDelivered: String(totals.input),
+      previousConsumption: String(totals.output),
+      requestCount: totals.requests,
       updatedAt: Date.now(),
-    }));
+    });
   }
 
   /** Register which service the buyer requested for a given requestId. */
@@ -4021,10 +3872,11 @@ export class BuyerPaymentManager {
     try {
       const channel = this._channelStore.getChannel(channelId);
       if (!channel) return true;
-      this._storeFields(channel, () => ({
+      this._channelStore.upsertChannel({
+        ...channel,
         oneOffVideoJob: job ? JSON.stringify(job, (_key, value) => typeof value === 'bigint' ? { $bigint: value.toString() } : value) : null,
         updatedAt: Date.now(),
-      }));
+      });
       return true;
     } catch (err) {
       debugWarn(`[BuyerPayment] Failed to persist video job for ${channelId.slice(0, 18)}...: ${err instanceof Error ? err.message : String(err)}`);
@@ -4127,7 +3979,6 @@ export class BuyerPaymentManager {
 
   /** Check if a session has been confirmed via AuthAck. */
   isAuthorized(sellerPeerId: string): boolean {
-    if (this._budget) this.getActiveSession(sellerPeerId); // Another process may have replaced the session.
     return this._confirmedPeers.has(sellerPeerId);
   }
 
@@ -4176,24 +4027,6 @@ export class BuyerPaymentManager {
   }
 
   // parseResponseCost removed — cost data now flows through NeedAuth on PaymentMux.
-}
-
-/** What a signed payment writes: the rest of the row is not its own. */
-function authorizationOf(row: StoredChannel): Partial<StoredChannel> {
-  const { authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata, workerCreditDue, tokensDelivered, previousConsumption, requestCount, updatedAt } = row;
-  return { authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata, workerCreditDue, tokensDelivered, previousConsumption, requestCount, updatedAt };
-}
-
-function sameAuthorization(a: StoredChannel, b: StoredChannel): boolean {
-  return a.authMax === b.authMax
-    && (a.latestSpendingAuthSig ?? null) === (b.latestSpendingAuthSig ?? null)
-    && (a.workerCreditDue ?? null) === (b.workerCreditDue ?? null);
-}
-
-function sameReserve(a: StoredChannel, b: StoredChannel): boolean {
-  return (a.latestReserveAuthSig ?? null) === (b.latestReserveAuthSig ?? null)
-    && (a.confirmedReserveAmount ?? null) === (b.confirmedReserveAmount ?? null)
-    && (a.reserveAuthPending ?? null) === (b.reserveAuthPending ?? null);
 }
 
 function writeDropped(sellerPeerId: string): Error {

@@ -13,8 +13,19 @@ export type BudgetChannelReader = Pick<ChannelsClient, 'getSession' | 'getFinali
 /** Gives back what was claimed. Calling it again does nothing. */
 export type ReleaseClaim = () => void;
 
-/** The fields one operation writes, from the channel as it is stored now. Null when that makes the operation stale. */
-export type ChannelUpdate = (stored: StoredChannel) => Partial<StoredChannel> | null;
+/**
+ * `channel` as it is to be stored over `stored`: with the highest reserve and
+ * the last deadline either of them knows of. The other reserve fields are what
+ * can be replayed, and a replay of the opening lowers them on purpose.
+ */
+export function withHighestReserve(channel: StoredChannel, stored: StoredChannel | null): StoredChannel {
+  const highest = maxOf([channel, stored].flatMap((row) => (row ? reservesOf(row) : [])));
+  return {
+    ...channel,
+    deadline: Math.max(channel.deadline, stored?.deadline ?? 0),
+    ...(highest > 0n ? { highestReserveAmount: highest.toString() } : {}),
+  };
+}
 
 /**
  * The optional cap on what one buyer wallet's channels may cost in total
@@ -28,11 +39,13 @@ export type ChannelUpdate = (stored: StoredChannel) => Partial<StoredChannel> | 
  * word that it closed it.
  */
 export class TotalBudget {
-  /** channelId -> the last finalized reading of a retired channel. Whether it is final depends on the row too: see `_finalCost`. */
+  /** channelId -> the last finalized reading of a retired channel. */
   private readonly _readings = new Map<string, ChainReading>();
   /** What is being signed and not stored yet. */
   private readonly _claims = new Set<{ readonly limit: Limit; readonly channelId: string; readonly amount: bigint }>();
   private _reader: BudgetChannelReader | null = null;
+  /** Set once closed: runs when nothing is being signed any more. */
+  private _onIdle: (() => void) | null = null;
 
   constructor(
     private readonly _cap: bigint,
@@ -43,6 +56,12 @@ export class TotalBudget {
 
   setChannelReader(reader: BudgetChannelReader): void {
     this._reader = reader;
+  }
+
+  /** Refuse every further claim, and call `onIdle` once those under way are released. */
+  close(onIdle: () => void): void {
+    this._onIdle = onIdle;
+    if (this._claims.size === 0) onIdle();
   }
 
   /**
@@ -87,53 +106,21 @@ export class TotalBudget {
    * always be signed again.
    */
   claim(limit: Limit, channelId: string, amount: bigint): ReleaseClaim {
+    if (this._onIdle) throw buyerFault('This buyer is closed and signs no more payments', 'buyer-session-state');
     const resigned = limit === 'spend' && this._channels().some((row) => row.sessionId === channelId && amount <= BigInt(row.authMax || '0'));
-    if (!resigned) this._assertFits(limit, channelId, amount);
+    const room = this.room(limit, channelId);
+    if (!resigned && amount > room) {
+      throw buyerFault(
+        `Signing a ${limit} of ${amount} on channel ${channelId.slice(0, 18)}... would exceed the total budget of ${this._cap} USDC base units: ${room} left for it`,
+        'buyer-budget-too-low',
+      );
+    }
     const claim = { limit, channelId, amount };
     this._claims.add(claim);
-    return () => { this._claims.delete(claim); };
-  }
-
-  /**
-   * The row to store for `channel`: a new one as it is, a stored one with only
-   * what `update` changes, so that nothing another process stored meanwhile is
-   * undone. Claims are known to this buyer only, so an amount signed for the
-   * first time is checked again here, before it is sent. What the chain says
-   * was reserved is stored whatever it is. Null when `update` is stale. Throws
-   * when the amount no longer fits or, with `live`, the channel was retired.
-   */
-  admit(channel: StoredChannel, update: ChannelUpdate, live = true): StoredChannel | null {
-    const stored = this._stored(channel.sessionId);
-    if (live && stored && stored.status !== CHANNEL_STATUS.ACTIVE) {
-      throw buyerFault(`Channel ${channel.sessionId.slice(0, 18)}... was retired while a payment on it was being signed`, 'buyer-session-state');
-    }
-    const fields = stored ? update(stored) : null;
-    if (stored && !fields) return null;
-    const row: StoredChannel = stored ? { ...stored, ...fields } : channel;
-    const signed = { reserve: BigInt(row.reserveMaxAmount ?? '0'), spend: BigInt(row.authMax || '0') };
-    for (const limit of ['reserve', 'spend'] as const) {
-      if (!stored || signed[limit] > this._costOf(stored, limit)) this._assertFits(limit, row.sessionId, signed[limit]);
-    }
-    // A replay of the opening lowers the other reserve fields on purpose; what was signed before can still land.
-    const highest = maxOf([row, ...(stored ? [stored] : [])].flatMap(reservesOf));
-    return {
-      ...row,
-      deadline: Math.max(row.deadline, stored?.deadline ?? 0),
-      ...(highest > 0n ? { highestReserveAmount: highest.toString() } : {}),
+    return () => {
+      this._claims.delete(claim);
+      if (this._claims.size === 0) this._onIdle?.();
     };
-  }
-
-  private _stored(channelId: string): StoredChannel | null {
-    return this._channels().find((row) => row.sessionId === channelId) ?? null;
-  }
-
-  private _assertFits(limit: Limit, channelId: string, amount: bigint): void {
-    const room = this.room(limit, channelId);
-    if (amount <= room) return;
-    throw buyerFault(
-      `A ${limit} of ${amount} on channel ${channelId.slice(0, 18)}... would exceed the total budget of ${this._cap} USDC base units: ${room} left for it`,
-      'buyer-budget-too-low',
-    );
   }
 
   private _costOf(row: StoredChannel, limit: Limit): bigint {
@@ -145,7 +132,7 @@ export class TotalBudget {
     return maxOf([spent, maxOf(reservesOf(row)) || this._defaultReserve]);
   }
 
-  /** What a retired channel that can never move money again cost. A missing channel is judged by the deadline its row has now. */
+  /** What a retired channel that can never move money again cost. One the chain never had is judged by the deadline its row has now. */
   private _finalCost(row: StoredChannel): bigint | undefined {
     const reading = row.status === CHANNEL_STATUS.ACTIVE ? undefined : this._readings.get(row.sessionId);
     const closure = reading && closureFromChain(row, reading);
