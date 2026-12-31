@@ -102,8 +102,9 @@ The pool returns up to `recipients` distinct workers, best-ranked first (see
 [Routing and failover](#routing-and-failover)). For each one the buyer checks
 that the certificate recovers to `worker`, that `pool` is the seller it is
 paying, and that it has not expired. A buyer with
-`colonyPoolPins` for the seller also requires the worker or `key` to be one it
-lists, and sends that seller no client request unencrypted. When an attestation is present it must
+`colonyPoolPins` for the seller also requires the worker to be in `workers` and
+its `key` to be in `keys`, for each of the two lists the entry holds, and sends
+that seller no client request unencrypted. When an attestation is present it must
 verify (see [Hardened Macs](#hardened-macs)), but its hardening is never a
 requirement: the worker signs it with a key it chose. A buyer configured with
 `requireAppleVerifiedBoundMacs` also requires Apple's attestation of the Mac

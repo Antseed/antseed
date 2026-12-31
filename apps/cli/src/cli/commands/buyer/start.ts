@@ -164,6 +164,14 @@ function isAddrInUseError(error: unknown): boolean {
   return error instanceof Error && error.message.includes('EADDRINUSE')
 }
 
+/**
+ * Whether `buyer start` may leave a taken port to the buyer already on it. Never with colony pool
+ * pins: that buyer's pins can't be checked.
+ */
+export async function canReuseBuyerProxy(error: unknown, port: number, colonyPoolPins: object | undefined): Promise<boolean> {
+  return colonyPoolPins === undefined && isAddrInUseError(error) && await isCompatibleBuyerProxy(port)
+}
+
 async function isPortReachable(port: number, timeoutMs = 700): Promise<boolean> {
   return await new Promise((resolve) => {
     const socket = createConnection({ host: '127.0.0.1', port: Math.floor(port) })
@@ -640,11 +648,14 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           console.log(chalk.dim('  Verifier: disabled'))
         }
       } catch (err) {
-        if (isAddrInUseError(err) && await isCompatibleBuyerProxy(proxyPort)) {
+        if (await canReuseBuyerProxy(err, proxyPort, effectiveBuyerConfig.colonyPoolPins)) {
           proxySpinner.succeed(chalk.yellow(`Proxy port ${proxyPort} already in use; reusing existing local proxy.`))
           console.log(chalk.yellow('Proxy request logs will be emitted by the process that already owns this port.'))
         } else {
           proxySpinner.fail(chalk.red(`Failed to start proxy: ${(err as Error).message}`))
+          if (isAddrInUseError(err) && effectiveBuyerConfig.colonyPoolPins !== undefined) {
+            console.error(chalk.red('buyer.colonyPoolPins is set, so a proxy already on this port is not reused: stop it, or use another --port.'))
+          }
           await node.stop()
           process.exit(1)
         }

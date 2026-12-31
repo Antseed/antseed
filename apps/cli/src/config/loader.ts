@@ -746,7 +746,7 @@ function normalizeBooleanConfigValue(value: unknown, defaultValue: boolean, path
 
 /**
  * Load configuration from a JSON file.
- * Returns default configuration if the file does not exist.
+ * Returns default configuration if the file does not exist; throws if it is not valid JSON.
  */
 export async function loadConfig(configPath: string): Promise<AntseedConfig> {
   const resolved = resolveConfigPath(configPath);
@@ -765,12 +765,8 @@ export async function loadConfig(configPath: string): Promise<AntseedConfig> {
   try {
     parsedRaw = JSON.parse(raw);
   } catch {
-    // The defaults pin nothing, so a broken file that holds pins is an error.
-    if (raw.includes('colonyPoolPins')) {
-      throw new Error(`Could not parse config at ${resolved}. It sets buyer.colonyPoolPins, so defaults are not used: fix the file.`);
-    }
-    console.warn(`Warning: Could not parse config at ${resolved}. Using defaults.`);
-    return createDefaultConfig();
+    // Never the defaults: they would drop the file's restrictions, such as buyer.colonyPoolPins.
+    throw new Error(`Could not parse config at ${resolved}: fix the file, or remove it to use the defaults.`);
   }
 
   return configFromObject(parsedRaw);

@@ -742,9 +742,17 @@ describe('buyer requests to colony pools', () => {
     expect(dec(other.wire[0]!.body)).toContain(PROMPT);
   });
 
+  it('refuses more pinned worker addresses than a pool accepts in one assignment', () => {
+    const addresses = Array.from({ length: 1025 }, (_, i) => `0x${i.toString(16).padStart(40, '0')}`);
+    const client = (workers: string[]) => new NodeWorkerE2EClient(Wallet.createRandom(), { pins: { [peer.peerId]: { workers } } });
+    expect(() => client(addresses)).toThrow(/at most 1024/);
+    // Repeats count once, as in the list the pool is sent.
+    expect(() => client([...addresses.slice(1), addresses[1]!])).not.toThrow();
+  });
+
   it('refuses pins it does not fully understand', () => {
     const id = peer.peerId;
-    for (const pins of [{ worker: {} }, { [id]: {} }, { [id]: { key: [] } }, { [id]: { keys: ['04abcd'] } }, { [id]: { workers: ['worker-1'] } }, { [id]: { keys: [] }, [`0x${id}`]: { keys: [] } }]) {
+    for (const pins of [{ worker: {} }, { [id]: {} }, { [id]: { key: [] } }, { [id]: { keys: undefined } }, { [id]: { keys: [], workers: undefined } }, { [id]: { keys: ['04abcd'] } }, { [id]: { workers: ['worker-1'] } }, { [id]: { keys: [] }, [`0x${id}`]: { keys: [] } }]) {
       expect(() => new NodeWorkerE2EClient(Wallet.createRandom(), { pins: pins as never })).toThrow(/colonyPoolPins/);
     }
   });

@@ -1790,8 +1790,11 @@ test('colony pool pins are kept as written and refused when malformed', () => {
   }
 });
 
-test('a broken config file that sets colony pool pins is an error, not replaced by the defaults', async () => {
-  await withTempConfig('{"buyer":{"colonyPoolPins":{', async (configPath) => {
-    await assert.rejects(loadConfig(configPath), /colonyPoolPins/);
-  });
+test('a broken config file is an error, not replaced by the defaults', async () => {
+  // The second spells the key with a JSON escape.
+  for (const contents of ['{"buyer":{"colonyPoolPins":{', '{"buyer":{"colonyPool\\u0050ins":{', '{not json']) {
+    await withTempConfig(contents, async (configPath) => {
+      await assert.rejects(loadConfig(configPath), /Could not parse config/);
+    });
+  }
 });

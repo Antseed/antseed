@@ -14,6 +14,7 @@ import {
   buyerToolHintLines,
   ignoreBrokenPipes,
   isCompatibleBuyerProxy,
+  canReuseBuyerProxy,
   isSupervisedProcess,
   resolveBuyerRouterName,
 } from './start.js';
@@ -185,6 +186,18 @@ test('buyer start recognizes current proxies by Antseed response header', async 
     res.end(JSON.stringify({ object: 'list', data: [] }));
   }, async (port) => {
     assert.equal(await isCompatibleBuyerProxy(port), true);
+  });
+});
+
+test('buyer start never reuses a proxy when colony pool pins are set', async () => {
+  await withProbeServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json', 'x-antseed-request-id': 'test' });
+    res.end(JSON.stringify({ object: 'list', data: [] }));
+  }, async (port) => {
+    const inUse = new Error('listen EADDRINUSE');
+    assert.equal(await canReuseBuyerProxy(inUse, port, undefined), true);
+    assert.equal(await canReuseBuyerProxy(inUse, port, { ['ab'.repeat(20)]: { keys: [] } }), false);
+    assert.equal(await canReuseBuyerProxy(inUse, port, {}), false);
   });
 });
 

@@ -46,6 +46,10 @@ interface PinnedWorkers {
   keys: Set<string> | null;
 }
 
+const WORKER_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+/** A pool refuses a longer address list in an assignment request (provider-colony-pool's MAX_POLICY_ENTRIES). */
+const MAX_PINNED_WORKERS = 1024;
+
 function pinList(value: unknown, pattern: RegExp, message: string): Set<string> | null {
   if (value === undefined) return null;
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || !pattern.test(entry))) throw new Error(message);
@@ -65,11 +69,14 @@ export function parseWorkerPins(value: unknown): Map<string, PinnedWorkers> {
     const peerId = id.toLowerCase().replace(/^0x/, '');
     if (!/^[0-9a-f]{40}$/.test(peerId) || pins.has(peerId)) throw new Error('colonyPoolPins must be keyed by distinct pool seller peer ids (40 hex digits)');
     const fields = isObject(entry) ? Object.keys(entry) : [];
-    if (!isObject(entry) || fields.length === 0 || fields.some((field) => field !== 'workers' && field !== 'keys')) {
+    // A list that is present but undefined would pin nothing.
+    if (!isObject(entry) || fields.length === 0 || fields.some((field) => (field !== 'workers' && field !== 'keys') || entry[field] === undefined)) {
       throw new Error('colonyPoolPins entries must hold `workers`, `keys` or both, and nothing else');
     }
+    const workers = pinList(entry.workers, WORKER_ADDRESS_PATTERN, 'colonyPoolPins workers must be a list of worker addresses (0x and 40 hex digits)');
+    if (workers && workers.size > MAX_PINNED_WORKERS) throw new Error(`colonyPoolPins workers must list at most ${MAX_PINNED_WORKERS} addresses per seller`);
     pins.set(peerId, {
-      workers: pinList(entry.workers, /^0x[0-9a-fA-F]{40}$/, 'colonyPoolPins workers must be a list of worker addresses (0x and 40 hex digits)'),
+      workers,
       keys: pinList(entry.keys, /^04[0-9a-fA-F]{128}$/, 'colonyPoolPins keys must be a list of P-256 public keys (130 hex digits starting 04, no 0x)'),
     });
   }
@@ -265,7 +272,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     }
     this.recipients = wanted;
     this.reassign = options.reassign === true;
-    if (options.allowedWorkers?.some((worker) => !/^0x[0-9a-fA-F]{40}$/.test(worker))) {
+    if (options.allowedWorkers?.some((worker) => !WORKER_ADDRESS_PATTERN.test(worker))) {
       throw new Error('colonyPoolAllowedWorkers must be worker addresses (0x and 40 hex digits)');
     }
     this.allowedWorkers = options.allowedWorkers ? new Set(options.allowedWorkers.map((worker) => worker.toLowerCase())) : null;
@@ -476,7 +483,8 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     // This buyer's policy goes with it, so the pool cuts its ranked list to `wanted` only after
     // leaving out workers this buyer would refuse. Every one it sends is still checked below.
     const pinned = this.pins.get(peer.peerId.toLowerCase())?.workers;
-    const workerAllowlist = pinned && this.allowedWorkers ? [...pinned].filter((worker) => this.allowedWorkers!.has(worker)) : pinned ?? this.allowedWorkers;
+    const allowed = this.allowedWorkers;
+    const workerAllowlist = pinned && allowed ? [...pinned].filter((worker) => allowed.has(worker)) : pinned ?? allowed;
     const policy = {
       ...(workerAllowlist ? { workers: [...workerAllowlist] } : {}),
       ...(this.allowedTeamIds ? { teamIds: [...this.allowedTeamIds] } : {}),
