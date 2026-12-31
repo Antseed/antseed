@@ -167,6 +167,8 @@ interface ForwardedRequest {
   endUser: string | null
   startedAt: number
   body: Buffer
+  /** What the buyer gets of the client's headers (`buyerHeaders`). */
+  headers: http.OutgoingHttpHeaders
   /** The routing policy and the secret that vouches for it; empty without a policy. */
   policyHeaders: Record<string, string>
   /**
@@ -508,8 +510,9 @@ export class GatewayServer {
     // A client that lost its connection mid-stream sends the same request again: replay the
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
+    const forwarded = buyerHeaders(req)
     const resumeKey = streamResume && route.paid && !video && method === 'POST'
-      ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
+      ? streamFingerprint(key.id, method, route.path, generationRequirements(forwarded, policy.headers), body)
       : null
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
     if (resumed) {
@@ -560,6 +563,7 @@ export class GatewayServer {
         endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
         startedAt: Date.now(),
         body,
+        headers: forwarded,
         policyHeaders: policy.headers,
         modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
         hideVideoModels: route.prefix === MODELS_PATH && policy.hasZeroBudget,
@@ -1012,14 +1016,12 @@ export class GatewayServer {
         })
       }
 
-      const headers: http.OutgoingHttpHeaders = { ...forwardedHeaders(req.headers), ...request.policyHeaders }
+      const headers: http.OutgoingHttpHeaders = { ...request.headers, ...request.policyHeaders }
       headers.host = `127.0.0.1:${buyerPort}`
       headers.connection = 'close'
       headers['content-length'] = String(body.length)
       headers['x-antseed-system-proxy-source'] = tunnelRequestSource(req.headers)
       headers[SPEND_ATTRIBUTION_HEADER] = tag
-      // To an HTTP/1.0 client a reply that breaks off can look whole, or make its reverse proxy hide why: the buyer tells it in the stream.
-      if (req.httpVersion === '1.0') headers[ANTSEED_HOLD_STREAM_END_HEADER] = '1'
       // The buyer prices the video and refuses one that costs more than the key has left.
       if (request.video?.action === 'create' && request.remainingUsdc !== null) {
         headers[MAX_VIDEO_COST_HEADER] = String(Math.max(0, Math.floor(request.remainingUsdc)))
@@ -1815,6 +1817,14 @@ function forwardedHeaders(incoming: http.IncomingHttpHeaders): http.OutgoingHttp
   return headers
 }
 
+/** The client's headers as the buyer gets them, with how the reply to its HTTP version tells of a failure. */
+function buyerHeaders(req: http.IncomingMessage): http.OutgoingHttpHeaders {
+  const headers = forwardedHeaders(req.headers)
+  // To an HTTP/1.0 client a reply that breaks off can look whole, or make its reverse proxy hide why: the buyer tells it in the stream.
+  if (req.httpVersion === '1.0') headers[ANTSEED_HOLD_STREAM_END_HEADER] = '1'
+  return headers
+}
+
 /**
  * What decides which seller generates a request and how, besides its body: the
  * effective routing policy sent to the buyer, and the forwarded headers that
@@ -1823,11 +1833,11 @@ function forwardedHeaders(incoming: http.IncomingHttpHeaders): http.OutgoingHttp
  * generated under the same ones. Headers a client changes between attempts
  * (ids, retry counts) are not among them.
  */
-function generationRequirements(incoming: http.IncomingHttpHeaders, policyHeaders: Record<string, string>): string[] {
+function generationRequirements(forwarded: http.OutgoingHttpHeaders, policyHeaders: Record<string, string>): string[] {
   const requirements: string[] = []
   const policy = policyHeaders[ROUTING_POLICY_HEADER]
   if (policy) requirements.push(`policy:${policy}`)
-  for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
+  for (const [name, value] of Object.entries(forwarded)) {
     const normalized = name.toLowerCase()
     if (value === undefined || (!normalized.startsWith('x-antseed-') && !normalized.startsWith('anthropic-'))) continue
     requirements.push(`${normalized}:${Array.isArray(value) ? value.join(',') : String(value)}`)

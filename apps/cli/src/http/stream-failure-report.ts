@@ -26,7 +26,7 @@ export class StreamFailureReport {
     // The client did not ask for the hold: events that no SDK reads stay as they are.
     const plain = !res.chunkedEncoding && headers['content-length'] === undefined
     this.hold = plain && answers && protocol !== null && isSseContentType(String(headers['content-type'] ?? ''))
-      ? new StreamEndHold(protocol, undefined, false)
+      ? new StreamEndHold(protocol, { failsOnBroken: false })
       : null
   }
 

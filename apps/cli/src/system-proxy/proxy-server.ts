@@ -1001,7 +1001,7 @@ export class ConversationSseAdapter {
 
 export class ResponsesSseNormalizer {
   /** The buyer's trailer can still say the reply failed after its last event. */
-  private readonly hold = new StreamEndHold('openai-responses', (block, frame, parsed) => this.normalizeBlock(block, frame, parsed))
+  private readonly hold = new StreamEndHold('openai-responses', { rewrite: (block, frame, parsed) => this.normalizeBlock(block, frame, parsed) })
   /** Nothing of the reply has arrived. */
   private nothing = true
   /** Reads the reply until its first event: one that ends before it may be of another format, or have nothing in it. */

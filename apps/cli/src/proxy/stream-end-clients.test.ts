@@ -5,7 +5,7 @@ import https from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import type { ServiceApiProtocol } from '@antseed/api-adapter'
 import { AntseedRequestError, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest } from '@antseed/node'
 import { GatewayAccounting } from '../gateway/accounting.js'
@@ -79,7 +79,11 @@ function readToTheEnd(send: (onResponse: (res: http.IncomingMessage) => void) =>
   })
 }
 
-test('an app that stops reading at the last event sees a stream that failed after it as failed', { timeout: 60_000 }, async (t) => {
+const WAYS = ['the buyer proxy', 'the gateway', 'the system proxy'] as const
+const PARTS = ['answers', 'large events', 'several choices'] as const
+
+/** An app that stops reading at the last event sees a stream that failed after it as failed: one `part` of the cases, over one `way` to the buyer. */
+async function checkEnds(t: TestContext, way: typeof WAYS[number], part: typeof PARTS[number]): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-stream-end-'))
   let seller: Protocol = 'openai-chat-completions'
   let after: string | null = null
@@ -153,13 +157,14 @@ test('an app that stops reading at the last event sees a stream that failed afte
   type Send = (path: string, length: number, onResponse: (res: http.IncomingMessage) => void) => http.ClientRequest
   let hold = false
   const headers = (length: number) => ({ 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': length, ...(hold ? { 'x-antseed-hold-stream-end': '1' } : {}) })
-  const ways: Record<string, Send> = {
+  const ways: Record<typeof WAYS[number], Send> = {
     'the buyer proxy': (path, length, onResponse) => http.request({ host: '127.0.0.1', port: buyerPort, path, method: 'POST', headers: headers(length) }, onResponse),
     'the gateway': (path, length, onResponse) => http.request({ host: '127.0.0.1', port: gatewayPort, path, method: 'POST', headers: { ...headers(length), authorization: `Bearer ${secret}` } }, onResponse),
     'the system proxy': (path, length, onResponse) => https.request({ host: '127.0.0.1', port: systemProxy.innerTlsPort, servername: 'api.example.test', ca: caKeys.certPem, path, method: 'POST', headers: { ...headers(length), host: 'api.example.test' } }, onResponse),
   }
   try {
-    for (const [way, send] of Object.entries(ways)) {
+    const send = ways[way]
+    if (part === 'answers') {
       for (const from of Object.keys(PROTOCOLS) as Protocol[]) {
         for (const to of Object.keys(PROTOCOLS) as Protocol[]) {
           for (const [how, then] of Object.entries(SELLERS)) {
@@ -194,6 +199,7 @@ test('an app that stops reading at the last event sees a stream that failed afte
         }
         contentType = 'text/event-stream'
       }
+    } else if (part === 'large events') {
       const large = chunk({ role: 'assistant', content: `an answer${'x'.repeat(4 * 1024 * 1024 + 65_536)}` })
       const { text: answer, end } = PROTOCOLS['openai-chat-completions']
       const LARGE: Array<[label: string, type: string, frames: string, stalls: boolean, finishes: boolean]> = [
@@ -248,6 +254,7 @@ test('an app that stops reading at the last event sees a stream that failed afte
           assert.equal(text.includes('[DONE]'), finishes)
         })
       }
+    } else {
       for (hold of [false, true]) {
         await t.test(`${way}: two choices, one of which ends while the other goes on${hold ? ', held' : ''}`, async () => {
           const choices = (...parts: Array<[index: number, content: string, finish: string | null]>) =>
@@ -274,4 +281,10 @@ test('an app that stops reading at the last event sees a stream that failed afte
     await new Promise<void>((resolve) => buyer.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })
   }
-})
+}
+
+for (const way of WAYS) {
+  for (const part of PARTS) {
+    test(`an app that stops reading at the last event sees a stream that failed after it as failed: ${way}, ${part}`, { timeout: 60_000 }, (t) => checkEnds(t, way, part))
+  }
+}

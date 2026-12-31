@@ -11129,12 +11129,12 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['Chat: no bytes at all, and no content type', { frames: '', sellerHeaders: {} }, 'broken off'],
     ['Messages: no bytes at all, and no content type', { ...NATIVE_MESSAGES, frames: '', sellerHeaders: {} }, 'broken off'],
     ...(['closes', LOST] as const).flatMap((end): typeof cases => ([
-      ['Chat: [DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }],
-      ['Chat: a usage chunk and [DONE] before the answer', { frames: CHAT_USAGE + DONE + CHAT_HALF + CHAT_STOP + DONE }],
-      ['Chat: an error after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + 'data: {"error":{"message":"upstream failed"}}\n\n' }],
-      ['Chat: an error event after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + ERROR_EVENT }],
-      ['Responses: an error after [DONE]', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + DONE + ERROR_EVENT }],
-    ] as Array<[string, Parameters<typeof streamOverHttp>[0]]>).map(([label, options]) => [`${label}, ${end}`, { ...options, ...(end === LOST ? { end } : {}) }, label.includes('error') ? 'told' : 'broken off'])),
+      ['Chat: [DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }, 'broken off'],
+      ['Chat: a usage chunk and [DONE] before the answer', { frames: CHAT_USAGE + DONE + CHAT_HALF + CHAT_STOP + DONE }, 'broken off'],
+      ['Chat: an error after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + 'data: {"error":{"message":"upstream failed"}}\n\n' }, 'told'],
+      ['Chat: an error event after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + ERROR_EVENT }, 'told'],
+      ['Responses: an error after [DONE]', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + DONE + ERROR_EVENT }, 'told'],
+    ] as typeof cases).map(([label, options, ended]) => [`${label}, ${end}`, { ...options, ...(end === LOST ? { end } : {}) }, ended])),
     // What an error says cannot be told when it is no text, or too large to read.
     ...([['Chat', { frames: CHAT_HALF }], ['Messages', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF }], ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF }]] as Array<[string, Parameters<typeof streamOverHttp>[0]]>)
       .flatMap(([label, options]): typeof cases => ([
@@ -11371,11 +11371,76 @@ test('a [DONE] after more than 4 MiB of spaces in a native completion sent with 
   }
 })
 
+test('a [DONE] after more than 4 MiB of blanks that are not ASCII ends a native event stream', async () => {
+  for (const blank of ['\u00a0', '\u3000']) {
+    const blanks = `data: ${blank.repeat(TOO_LARGE)}`
+    const then = [...Array.from({ length: Math.ceil(blanks.length / 65_536) }, (_, index) => blanks.slice(index * 65_536, (index + 1) * 65_536)), ...'[DONE]\n\n', CHAT_HALF, CHAT_STOP, DONE]
+    const run = await streamOverHttp({ frames: '', then })
+    assert.equal(run.ended, 'broken off', JSON.stringify(blank))
+    assert.equal(run.outcome.body.includes('[DONE]'), false)
+    assert.equal(run.telemetry, 'failed')
+    assert.deepEqual(run.routerResults, [false])
+  }
+})
+
+test('a native stream with another content type that only has an error in plain text fails', async (t) => {
+  for (const [label, native, name] of [['Chat', {}, 'error'], ['Messages', NATIVE_MESSAGES, 'error'], ['Responses', NATIVE_RESPONSES, 'response.failed']] as const) {
+    for (const chunks of ['one', 'bytes', 'last'] as const) {
+      await t.test(`${label}, seller chunks: ${chunks}`, async () => {
+        const frames = `event: ${name}\ndata: upstream failed\n\n`
+        const run = await streamOverHttp({ ...native, frames, chunks, sellerHeaders: { 'content-type': 'text/plain' } })
+        assert.equal(run.ended, 'broken off')
+        assert.equal(run.telemetry, 'failed')
+        assert.deepEqual(run.routerResults, [false])
+      })
+    }
+  }
+})
+
+test('a client of a native stream gets a comment as soon as its line is complete', async (t) => {
+  const comment = ': keepalive\n'
+  const event = 'data: {"id":"c1","object":"chat.completion.chunk","model":"example-model",\n'
+  const eventEnd = 'data: "choices":[{"index":0,"delta":{"content":"half"},"finish_reason":null}]}\n\n'
+  const end = CHAT_STOP + DONE
+  for (const [label, frames, now, then, body] of [
+    ['before the first event', comment, comment, CHAT_HALF + end, comment + CHAT_HALF + end],
+    ['between two events', CHAT_HALF + comment, CHAT_HALF + comment, CHAT_HALF + end, CHAT_HALF + comment + CHAT_HALF + end],
+    // Ahead of the event it is in, which stays one event.
+    ['in an event', event + comment, comment, eventEnd + end, comment + event + eventEnd + end],
+    ['in the last event', `${CHAT_HALF}data: [DONE]\n${comment}`, CHAT_HALF + comment, '\n', `${CHAT_HALF}${comment}${DONE}`],
+    ['after the end', CHAT_HALF + end + comment, CHAT_HALF, '\n', CHAT_HALF + end],
+  ] as const) {
+    for (const chunks of ['one', 'bytes'] as const) {
+      await t.test(`${label}, seller chunks: ${chunks}`, async () => {
+        let received = ''
+        let whileSilent = ''
+        const run = await streamOverHttp({
+          frames, chunks, then: [then, ''],
+          silent: async () => {
+            for (let i = 0; i < 50 && !received.includes(now); i += 1) await new Promise((resolve) => setTimeout(resolve, 10))
+            whileSilent = received
+          },
+          request: (port, path, sent) => collectStreamingHttpOutcome(
+            (onResponse) => httpRequest({ hostname: '127.0.0.1', port, path, method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': Buffer.byteLength(sent) } }, onResponse),
+            { body: sent, onData: (chunk) => { received += chunk } },
+          ),
+        })
+        assert.equal(whileSilent, now)
+        assert.equal(run.outcome.body, body)
+        assert.equal(run.ended, 'whole')
+        assert.equal(run.telemetry, 'success')
+      })
+    }
+  }
+})
+
 test('a native completion that is no event stream keeps every byte, also where a line looks like a field', async (t) => {
   for (const [type, body] of [
     ['text/plain', Buffer.from('summary\nevent: tomorrow\n')],
     ['text/plain', Buffer.from('event: tomorrow\ndata: at noon\n\nand then')],
     ['text/plain', Buffer.from('event: error\nsee the trace: 12\ndata: {"a":1}\n\n')],
+    ['text/plain', Buffer.from('event: error\nnot sse\n')],
+    ['text/plain', Buffer.from('event: error\n\n')],
     ['application/octet-stream', Buffer.from('ff000a646174613a20fe0d0a', 'hex')],
   ] as const) {
     for (const chunks of ['one', 'bytes', 'last'] as const) {

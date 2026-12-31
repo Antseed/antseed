@@ -46,7 +46,7 @@ test('a held stream starts at the first event any client takes for the end', () 
     ['a stop on a line of its own', `${chatFrame({ content: 'x' }).trimEnd()}\n${chatFrame({}, 'stop')}`, true],
     ['the name of a last event whose data is broken', 'event: response.completed\ndata: {\n\n', true],
   ] as const) {
-    const hold = new StreamEndHold('openai-responses', undefined, false)
+    const hold = new StreamEndHold('openai-responses', { failsOnBroken: false })
     assert.equal(hold.push(Buffer.from(text + end + text)), text, label)
     assert.equal(hold.release(), end + text, label)
     // The SDKs throw on data that is no JSON: such an event fails a stream whose client asked for the hold.
@@ -84,7 +84,7 @@ test('no choice of a chat answer changes its order when one event ends a choice 
     assert.equal(push(whole, first + mixed + chunk([2, 'x'])), first + chunk([2, 'x']))
     assert.equal(push(whole, chunk([1, 'C'], [2, 'y']) + chunk([2, 'z']) + rest), '')
     assert.equal(whole.release(), mixed + chunk([1, 'C'], [2, 'y']) + chunk([2, 'z']) + rest)
-    const failed = new StreamEndHold('openai-chat-completions', undefined, false, false)
+    const failed = new StreamEndHold('openai-chat-completions', { failsOnBroken: false, tellsFailures: false })
     assert.equal(push(failed, first + mixed + chunk([1, 'C'])), first)
     assert.equal(failed.fail({ code: 'c', message: 'it failed' }), '')
     // SDKs read `1` and `"1"` as the same choice.
@@ -101,7 +101,7 @@ test('a hold that tells of no failure itself passes on only what the seller says
   const error = 'data: {"error":{"message":"refused"}}\n\n'
   const plain = 'event: error\ndata: terminated\n\n'
   for (const [frames, passed, told] of [[error, error, true], [plain, plain, false], ['data: [DONE]\n\n', '', false]] as const) {
-    const hold = new StreamEndHold('openai-chat-completions', undefined, false, false)
+    const hold = new StreamEndHold('openai-chat-completions', { failsOnBroken: false, tellsFailures: false })
     assert.equal(hold.push(Buffer.from(chatFrame({ content: 'x' }) + frames)), chatFrame({ content: 'x' }) + passed)
     assert.equal(hold.fail({ code: 'c', message: 'it failed' }), '')
     assert.deepEqual([hold.failed, hold.told, hold.release()], [true, told, ''])
@@ -251,5 +251,32 @@ test('a held Messages stream passes on what its client skips, and is held at its
     assert.equal(new StreamEndHold(protocol).push(Buffer.from('data: [DONE]\n\n' + text)), '', protocol)
     const hold = new StreamEndHold(protocol)
     assert.match(hold.push(Buffer.from(ping('still here'))), /The seller did not finish the answer/, protocol)
+  }
+})
+
+test('a comment passes on at once, and never splits an event, until something is held back', () => {
+  const text = chatFrame({ content: 'x' })
+  const end = 'data: [DONE]\n\n'
+  const cut = 'data: {"choices":\n'
+  for (const [label, body, passed, held] of [
+    ['on its own', ': a\n', ': a\n', ''],
+    ['with a blank line after it', `: a\n\n: b\n: c\n\n${text}`, `: a\n\n: b\n: c\n\n${text}`, ''],
+    ['right before an event', `: a\n${text}`, `: a\n${text}`, ''],
+    ['in an event', `${cut}: a\ndata: []}\n\n${text}`, `: a\n${cut}data: []}\n\n${text}`, ''],
+    ['not complete', `${text}: a`, text, ': a'],
+    ['in the last event', `${text}data: [DONE]\n: a\n\n`, `${text}: a\n`, end],
+    ['after the end', `${text}${end}: a\n\n: b\n${text}`, text, end + text],
+    ['before the end, with its blank line after it', `: a\n${end}\n: b\n\n`, ': a\n', end],
+  ] as const) {
+    for (const lineBreak of ['\n', '\r\n', '\r']) {
+      const bytes = body.replaceAll('\n', lineBreak)
+      for (const size of [1, bytes.length]) {
+        const hold = new StreamEndHold('openai-chat-completions')
+        let out = ''
+        for (let at = 0; at < bytes.length; at += size) out += hold.push(Buffer.from(bytes.slice(at, at + size)))
+        assert.equal(out, passed, `${label}, ${JSON.stringify(lineBreak)}, ${size}`)
+        assert.equal(hold.release(), held, label)
+      }
+    }
   }
 })

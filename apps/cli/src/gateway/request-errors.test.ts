@@ -41,10 +41,10 @@ test('stream error trailer sanitization strips CR/LF and non-ASCII, truncates, a
   assert.equal(sanitizeStreamErrorTrailerValue('x'.repeat(800), 'fallback').length, 500)
 })
 
-async function fakeBuyer(respond: (res: http.ServerResponse) => void, port = 0): Promise<{ port: number; close: () => Promise<void> }> {
+async function fakeBuyer(respond: (res: http.ServerResponse, req: http.IncomingMessage) => void, port = 0): Promise<{ port: number; close: () => Promise<void> }> {
   const server = http.createServer((req, res) => {
     req.resume()
-    req.on('end', () => respond(res))
+    req.on('end', () => respond(res, req))
   })
   await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve))
   return { port: (server.address() as { port: number }).port, close: () => new Promise((resolve) => server.close(() => resolve())) }
@@ -742,7 +742,7 @@ test('how a stream ended reaches the client, also one that takes it up again', {
         const port = await gateway.start()
         if (retried) {
           await new Promise<void>((resolve) => {
-            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream' } }, (res) => {
+            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream', ...(http10 ? { 'x-antseed-hold-stream-end': '1' } : {}) } }, (res) => {
               res.once('data', () => {
                 first.destroy()
                 resolve()
@@ -772,6 +772,76 @@ test('how a stream ended reaches the client, also one that takes it up again', {
         assert.equal(calls, 1, 'one generation')
         const recorded = await waitForFinishedRequest(store)
         assert.equal(recorded.status, failed ? 502 : 200)
+      } finally {
+        release()
+        await gateway.stop()
+        await buyer.close()
+        accounting.dispose()
+        cleanup()
+      }
+    })
+  }
+})
+
+test('a retry over another HTTP version gets an answer that tells of a failure as its own version needs', { timeout: 30_000 }, async (t) => {
+  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+  const error = 'data: {"error":{"message":"The seller did not finish the answer"}}\n\n'
+  const body = '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+  for (const [first, retry] of [['1.1', '1.0'], ['1.0', '1.1']] as const) {
+    await t.test(`HTTP/${first}, then HTTP/${retry}`, async () => {
+      const { store, dir, cleanup } = tempDataDir()
+      const holds: Array<string | string[] | undefined> = []
+      let release!: () => void
+      const finishing = new Promise<void>((resolve) => { release = resolve })
+      const buyer = await fakeBuyer((res, req) => {
+        const hold = req.headers['x-antseed-hold-stream-end']
+        holds.push(hold)
+        res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER })
+        res.write(partial)
+        // As the buyer ends a stream that its seller cuts.
+        void finishing.then(() => { if (hold === '1') res.end(error); else res.destroy() })
+      })
+      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
+      streamResume.prepare()
+      const logs: string[] = []
+      const gateway = new GatewayServer({
+        store,
+        accounting,
+        buyerPort: buyer.port,
+        identityAddress: async () => null,
+        spendFeedState: () => 'reporting' as const,
+        refreshSpendFeed: async () => {},
+        streamResume,
+        onLog: (line) => { logs.push(line) },
+      })
+      try {
+        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+        const port = await gateway.start()
+        // The reply to one request; with `leave`, only up to its first text.
+        const send = (version: string, leave: boolean): Promise<{ text: string; broken: boolean }> => new Promise((resolve) => {
+          let text = ''
+          let broken = false
+          const socket = net.connect(port, '127.0.0.1', () => {
+            socket.write(`POST /v1/chat/completions HTTP/${version}\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer ${secret}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
+          })
+          socket.setEncoding('utf8')
+          socket.setTimeout(5_000, () => socket.destroy(new Error('no reply in time')))
+          socket.on('data', (chunk) => {
+            text += chunk
+            if (!text.includes('partial')) return
+            if (leave) socket.destroy()
+            else release()
+          })
+          socket.once('error', () => { broken = true })
+          socket.once('close', () => resolve({ text, broken: broken || (version === '1.1' && !text.includes('\r\n0\r\n')) }))
+        })
+        await send(first, true)
+        for (let i = 0; i < 200 && !logs.some((line) => line.includes('kept for its retry')); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+        const { text, broken } = await send(retry, false)
+        assert.deepEqual(holds, first === '1.1' ? [undefined, '1'] : ['1', undefined], 'the retry is a request of its own')
+        assert.equal(text.includes(error.trim()), retry === '1.0', 'told in the stream')
+        assert.equal(broken, retry === '1.1', 'broken off')
       } finally {
         release()
         await gateway.stop()
@@ -938,7 +1008,7 @@ test('an HTTP/1.0 client that leaves once it is told of more than the gateway ho
         const port = await gateway.start()
         if (retried) {
           await new Promise<void>((resolve) => {
-            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream' } }, (res) => {
+            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream', 'x-antseed-hold-stream-end': '1' } }, (res) => {
               res.once('data', () => {
                 first.destroy()
                 resolve()

@@ -432,10 +432,18 @@ const DONE_MARKER = '[DONE]'
 class BoundedText {
   text = ''
   overflowed = false
-  /** It is too long to keep, and begins with `[DONE]`. */
-  longDone = false
+  /** Its first characters after any blanks, as many as a `[DONE]` has: also those that come once it is too long to keep. */
+  private first = ''
+
+  /** It is too long to keep, and begins with `[DONE]`, after any blanks. */
+  get longDone(): boolean {
+    return this.overflowed && this.first === DONE_MARKER
+  }
 
   append(source: string, start = 0, end = source.length): void {
+    for (let at = start; at < end && this.first.length < DONE_MARKER.length; at += 1) {
+      if (this.first !== '' || !/\s/.test(source[at]!)) this.first += source[at]
+    }
     if (this.overflowed || start >= end) return
     let from = start
     // Skip leading whitespace while empty so whitespace-padded payloads (e.g. `[DONE]`) do not consume the cap.
@@ -444,7 +452,6 @@ class BoundedText {
       if (from === end) return
     }
     if (this.text.length + (end - from) > MAX_SSE_EVENT_CHARS) {
-      this.longDone = (this.text.slice(0, DONE_MARKER.length) + source.slice(from, from + DONE_MARKER.length)).startsWith(DONE_MARKER)
       this.text = ''
       this.overflowed = true
       return
@@ -455,7 +462,7 @@ class BoundedText {
   reset(): void {
     this.text = ''
     this.overflowed = false
-    this.longDone = false
+    this.first = ''
   }
 }
 
@@ -809,7 +816,8 @@ export class SseStreamTracker {
     if (this.data.overflowed) return { kind: this.data.longDone && clientStopsAtDone(this.client) ? 'done' : 'overflow' }
     const payload = this.data.text.trim()
     if (payload === '[DONE]' || isDoneMarker(this.client, payload)) return { kind: 'done' }
-    const event = payload.startsWith('{') ? parseJsonObject(payload) : null
+    // Clients cannot read JSON after a blank that is not ASCII, which `trim` removes.
+    const event = this.data.text.startsWith('{') ? parseJsonObject(this.data.text) : null
     return event ? { kind: 'json', event } : null
   }
 
@@ -895,7 +903,7 @@ export class SseStreamTracker {
     const { lines } = this
     const whole = pending?.kind !== 'overflow'
     // Its first line says whether it is one object that never closed, or one object per line.
-    if (whole && lines?.firstLineStatus !== 'parsed' && this.data.text.startsWith('{')) this.noteBroken(name, closed)
+    if (whole && lines?.firstLineStatus !== 'parsed' && this.data.text.trimStart().startsWith('{')) this.noteBroken(name, closed)
     if (!lines) return
     if (whole && lines.content.recognised) this.linesOpen = lines.open
     if (lines.error) this.hasError = true
@@ -982,7 +990,7 @@ export class SseStreamTracker {
       return false
     }
     // Not a whole JSON object on its own: part of one event spread over lines.
-    const event = text.startsWith('{') ? parseJsonObject(text) : null
+    const event = line.text.startsWith('{') ? parseJsonObject(line.text) : null
     if (!event) {
       if (trackNonJson) lines.hasNonJsonLine = true
       if (text.startsWith('{')) lines.open = true
@@ -1115,13 +1123,12 @@ function typedEvent(data: Json, eventName: string): Json {
   return type === null ? data : { ...data, type }
 }
 
-/** Whether an event can only be one of a completion stream, in any protocol: `[DONE]`, or JSON with a part of an answer, an error (also by its name alone) or a ping. */
+/** Whether an event can only be one of a completion stream, in any protocol: `[DONE]`, or JSON with a part of an answer, an error or a ping, or any data under the name of an error, such as a relay's plain text. */
 export function isCompletionEvent({ event, data }: ParsedSseEvent): boolean {
-  if (isDoneMarker(null, data)) return true
+  const name = event?.trim() ?? ''
+  if (isDoneMarker(null, data) || isStreamErrorType(name)) return true
   const parsed = parseJsonObject(data)
   if (!parsed) return false
-  const name = event?.trim() ?? ''
-  if (isStreamErrorType(name)) return true
   const typed = typedEvent(parsed, name)
   return protocolOf(typed) !== null || Array.isArray(typed['choices']) || isStreamError(typed) || isHeartbeat(parsed, name)
 }

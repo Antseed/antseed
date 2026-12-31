@@ -42,16 +42,28 @@ function isFinished(choice: Json): boolean {
   return isStopReason(choice['finish_reason'])
 }
 
+export interface StreamEndHoldOptions {
+  /** Gives each event as the client gets it, from its text and its fields as they were read (`whole`: its data as one object). */
+  rewrite?: (block: string, event: ParsedSseEvent | null, whole: Json | null) => string
+  /** Whether an event whose JSON is broken is a failure, unless the client skips it (default). Else it passes on as it is. */
+  failsOnBroken?: boolean
+  /**
+   * Whether the client is told of a failure by one of the buyer's own error events (default). Else only the seller's
+   * tell it: when it was not `told`, its reader breaks the stream off.
+   */
+  tellsFailures?: boolean
+}
+
 /**
  * Passes a stream on to a client of `protocol` event by event, and holds back its end, with all that comes after,
  * until its reader knows how the stream went on. Of a chat answer with several choices, those of which nothing is held
- * go on passing while the end of another is. The client is told of one failure at most, and nothing after it. Line breaks come out as
- * LF; `rewrite` gives each event as the client gets it, from its text and its fields as they were read (`whole`: its
- * data as one object). An event whose JSON is broken is a failure, unless the client skips it or `failsOnBroken` is
- * false: it then passes on as it is. With `tellsFailures` false, only the seller's own error events tell the client of
- * a failure, never one of the buyer's: when it was not `told`, its reader breaks the stream off.
+ * go on passing while the end of another is. A comment passes on at once, ahead of an event it is in, until something
+ * is held back. The client is told of one failure at most, and nothing after it. Line breaks come out as LF.
  */
 export class StreamEndHold {
+  private readonly rewrite: NonNullable<StreamEndHoldOptions['rewrite']>
+  private readonly failsOnBroken: boolean
+  private readonly tellsFailures: boolean
   /** The stream failed, and nothing more of it passes on. */
   failed = false
   /** An error event that the client can read told it so. */
@@ -64,7 +76,7 @@ export class StreamEndHold {
   sawFailure = false
   /** It had an event, so it is one whatever its content type says. */
   sawEvent = false
-  private scanner = new SseBlockScanner()
+  private scanner = new SseBlockScanner(true)
   private readonly decoder = new TextDecoder()
   /** The end of the whole stream is held back. */
   private ended = false
@@ -72,18 +84,22 @@ export class StreamEndHold {
   private readonly heldChoices = new Set<string>()
   private held = ''
 
-  constructor(
-    private readonly protocol: ServiceApiProtocol,
-    private readonly rewrite: (block: string, event: ParsedSseEvent | null, whole: Json | null) => string = (block) => `${block}\n\n`,
-    private readonly failsOnBroken = true,
-    private readonly tellsFailures = true,
-  ) {}
+  constructor(private readonly protocol: ServiceApiProtocol, options: StreamEndHoldOptions = {}) {
+    this.rewrite = options.rewrite ?? ((block) => `${block}\n\n`)
+    this.failsOnBroken = options.failsOnBroken ?? true
+    this.tellsFailures = options.tellsFailures ?? true
+  }
 
   /** What of the stream passes on now. A failure in `chunk` is told as `toldAs`, when that is given. */
   push(chunk: Uint8Array, toldAs?: StreamError): string {
     if (this.failed) return ''
     let out = ''
     for (const block of this.scanner.push(this.decoder.decode(chunk, { stream: true }))) {
+      if (block.endsWith('\n')) {
+        // A comment, or the blank line after one.
+        if (!this.scanner.dropComments) out += block
+        continue
+      }
       const event = parseSseBlock(block)
       const { whole, broken } = event ? readData(event.data) : { whole: null, broken: false }
       const ending = event && endingForClient(this.protocol, event, whole)

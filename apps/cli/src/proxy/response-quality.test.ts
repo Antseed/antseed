@@ -662,6 +662,13 @@ test('how a stream ended for its client', () => {
     ['chat, no [DONE] after the usage chunk', half + stop + usage, 'stopped'],
     ['chat, a finish reason on every chunk', chatFrame({ content: 'a' }, 'stop') + chatFrame({ content: 'b' }, 'stop'), 'stopped'],
     ['chat, half', half, 'cut_off'],
+    // SDKs throw on JSON after a blank that is not ASCII.
+    ...['\u00a0', '\u3000', '\ufeff'].flatMap((blank): typeof cases => [
+      [`chat, whole, its text after ${JSON.stringify(blank)}`, half.replace('data: ', `data: ${blank}`) + stop + done, 'cut_off'],
+      [`chat, whole, ${JSON.stringify(blank)} before its last [DONE]`, `${half}${stop}data: ${blank}[DONE]\n\n`, 'finished'],
+      [`chat, over 4 MiB of ${JSON.stringify(blank)} and [DONE] before the answer`, `data: ${blank.repeat(5 * 1024 * 1024)}[DONE]\n\n${half}${stop}${done}`, 'cut_off'],
+      [`chat, over 4 MiB of ${JSON.stringify(blank)} and other text before the answer`, `data: ${blank.repeat(5 * 1024 * 1024)}[DONT]\n\n${half}${stop}${done}`, 'unknown'],
+    ]),
     ['chat, half with an empty finish reason', chatFrame({ content: 'half' }, ''), 'cut_off'],
     ['chat, more text after the finish reason', half + stop + half, 'cut_off'],
     ['chat, more text after [DONE]', half + stop + done + half, 'cut_off'],

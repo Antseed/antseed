@@ -6809,7 +6809,7 @@ export class BuyerProxy {
       stream.start.tracker = new SseStreamTracker(streamContentType(undefined), requestProtocol)
       if (skippedEvent) stream.start.tracker.noteUnreadEvent()
       stream.start.tracker.feed(found.events)
-      endHold = new StreamEndHold(requestProtocol, undefined, false, false)
+      endHold = new StreamEndHold(requestProtocol, { failsOnBroken: false, tellsFailures: false })
       if (startedInLine) {
         // The client has the start of that line, so nothing that follows can reach it as an event.
         endHold.broken = true
@@ -6864,7 +6864,7 @@ export class BuyerProxy {
               // did not say itself that it failed. An aborted transfer makes apps repeat a request too.
               endHold = holdAsked
                 ? new StreamEndHold(requestProtocol)
-                : new StreamEndHold(requestProtocol, undefined, false, streamResponseAdapter !== null)
+                : new StreamEndHold(requestProtocol, { failsOnBroken: false, tellsFailures: streamResponseAdapter !== null })
             }
             else if (requestProtocol && streamsAnswer && isCompletion) sseStart = new SseStart(isDoneMarker(requestProtocol, '[DONE]'))
             if (holdAsked && endHold) {
