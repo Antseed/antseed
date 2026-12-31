@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, VERIFIER_VERDICT, kbfV2CheckFlag, type BillingCheckConfig } from '@antseed/node/payments'
+import { INTEGRITY_CHECK, INTEGRITY_VERDICT, KBF_V2_CHECK, VERIFIER_VERDICT, integrityFlag, kbfV2CheckFlag, type IntegrityCheckConfig } from '@antseed/node/payments'
 import { AUDIT_CHECK_IDS, type CheckReading } from '../audit-checks.js'
 import { ALL_MODEL_CHECKS, BILLING_BIT_SOURCES, billingCheckFlags, describeBits, modelCheckFlag, projectBilling, projectModel, raisedBillingBits } from './projection.js'
 
@@ -40,20 +40,21 @@ test('a DIFF no check flagged is sent as UNDETERMINED, so it never reverts the b
   assert.deepEqual([model.verdict, model.value, model.checks], ['UNDETERMINED', VERIFIER_VERDICT.UNDETERMINED, 0])
 })
 
-const OFF: BillingCheckConfig = { enabled: false, penaltyBps: 0, requiredReports: 0 }
-const OBSERVE: BillingCheckConfig = { enabled: true, penaltyBps: 0, requiredReports: 2 }
-const cut = (penaltyBps: number, requiredReports = 2): BillingCheckConfig => ({ enabled: true, penaltyBps, requiredReports })
+const OFF: IntegrityCheckConfig = { enabled: false, penaltyBps: 0, requiredReports: 0 }
+const OBSERVE: IntegrityCheckConfig = { enabled: true, penaltyBps: 0, requiredReports: 2 }
+const cut = (penaltyBps: number, requiredReports = 2): IntegrityCheckConfig => ({ enabled: true, penaltyBps, requiredReports })
 /** By bit: input 10%, output 50%, cache 50%, claim observe-only, and tokenizer 50% with one report. */
 const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000, 1)]
 const billed = (check: CheckReading['check'], outcome: CheckReading['outcome']) => reading(check, outcome, 'billing')
 const PASSED = [billed('billing', 'pass'), billed('input-overhead', 'pass')]
 const found = (...diffFindings: string[]): { diffFindings: string[]; findings: string[] } => ({ diffFindings, findings: [] })
 
-test('the billing audits have the five check bits 0 to 4, each with a source', () => {
-  assert.deepEqual(Object.values(BILLING_CHECK), [0, 1, 2, 3, 4])
-  assert.deepEqual(Object.keys(BILLING_BIT_SOURCES), ['0', '1', '2', '3', '4'])
+test('the integrity audits have the eight check bits 0 to 7, each with a source', () => {
+  assert.deepEqual(Object.values(INTEGRITY_CHECK), [0, 1, 2, 3, 4, 5, 6, 7])
+  assert.deepEqual(Object.keys(BILLING_BIT_SOURCES), ['0', '1', '2', '3', '4', '5', '6', '7'])
   assert.equal(describeBits(0b11111), 'INPUT_OVERBILL, OUTPUT_OVERBILL, IMPOSSIBLE_CACHE, CLAIM_OVERCHARGE, TOKENIZER')
-  assert.equal(describeBits(1 << 5), 'bit 5')
+  assert.equal(describeBits(0b11100000), 'SIGNATURE_ANTHROPIC, SIGNATURE_OPENAI, SIGNATURE_GOOGLE')
+  assert.equal(describeBits(1 << 8), 'bit 8')
   assert.equal(describeBits(0), '')
 })
 
@@ -63,7 +64,15 @@ test('a billing flag never makes a model DIFF, and a model flag never reaches bi
   const swapped = [...PASSED, reading('kbf', 'flag')]
   assert.equal(projectModel({ readings: swapped, questions: 'DIFF', confirming: null }).value, VERIFIER_VERDICT.DIFF)
   const clean = projectBilling({ readings: swapped, billing: found(), checks: DEFAULT })
-  assert.deepEqual([clean.verdict, clean.flags], [BILLING_VERDICT.CLEAN, 0])
+  assert.deepEqual([clean.verdict, clean.flags], [INTEGRITY_VERDICT.CLEAN, 0])
+})
+
+test('a CLEAN from the billing tests never speaks for the signature checks', () => {
+  const { verdict, unjudged } = projectBilling({ readings: PASSED, billing: found(), checks: DEFAULT })
+  assert.equal(verdict, INTEGRITY_VERDICT.CLEAN)
+  for (const check of [INTEGRITY_CHECK.SIGNATURE_ANTHROPIC, INTEGRITY_CHECK.SIGNATURE_OPENAI, INTEGRITY_CHECK.SIGNATURE_GOOGLE]) {
+    assert.notEqual(unjudged & integrityFlag(check), 0, describeBits(integrityFlag(check)))
+  }
 })
 
 test('each billing finding raises its check bit', () => {
@@ -96,14 +105,14 @@ test('the bits a test can stand for cover every bit it raises', () => {
 test('a FAULT carries every enabled raised bit; a disabled one is dropped', () => {
   const readings = [billed('billing', 'flag'), billed('input-overhead', 'flag'), billed('tokens', 'flag')]
   const fault = projectBilling({ readings, billing: found('OUTPUT_INFLATED'), checks: [OFF, cut(5_000), cut(5_000), OBSERVE, OBSERVE] })
-  assert.equal(fault.verdict, BILLING_VERDICT.FAULT)
+  assert.equal(fault.verdict, INTEGRITY_VERDICT.FAULT)
   assert.deepEqual([fault.flags, fault.fault, fault.disabled], [(1 << 1) | (1 << 4), 1 << 1, 1 << 0])
 })
 
 test('an observe-only finding never makes a FAULT', () => {
   const observing = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, OBSERVE]
   const observed = projectBilling({ readings: [...PASSED, billed('tokens', 'flag')], billing: found(), checks: observing })
-  assert.deepEqual([observed.verdict, observed.flags], [BILLING_VERDICT.UNDETERMINED, 1 << 4])
+  assert.deepEqual([observed.verdict, observed.flags], [INTEGRITY_VERDICT.UNDETERMINED, 1 << 4])
 })
 
 test('a pass the buyer paid nothing for clears no bit, and leaves the verdict as it is', () => {
@@ -114,8 +123,8 @@ test('a pass the buyer paid nothing for clears no bit, and leaves the verdict as
     return [verdict, 0xffff & ~unjudged]
   }
   const tests = ['input-overhead', 'output-echo', 'output-offset', 'tokens'] as const
-  assert.deepEqual(judged(...tests.map((check) => billed(check, 'pass'))), [BILLING_VERDICT.CLEAN, 0b10011])
-  assert.deepEqual(judged(...tests.map(free)), [BILLING_VERDICT.CLEAN, 0])
+  assert.deepEqual(judged(...tests.map((check) => billed(check, 'pass'))), [INTEGRITY_VERDICT.CLEAN, 0b10011])
+  assert.deepEqual(judged(...tests.map(free)), [INTEGRITY_VERDICT.CLEAN, 0])
 })
 
 test('a flag on replies the buyer paid nothing for raises no bit, on a first look and on a confirmation', () => {
@@ -126,48 +135,48 @@ test('a flag on replies the buyer paid nothing for raises no bit, on a first loo
     for (const confirming of [null, [check]]) {
       const of = (flag: CheckReading) => projectBilling({ readings: passedBeside(flag), billing: found(), checks: DEFAULT, confirming })
       const paid = of(billed(check, 'flag'))
-      assert.deepEqual([paid.verdict, paid.flags], [BILLING_VERDICT.FAULT, 1 << bit], check)
+      assert.deepEqual([paid.verdict, paid.flags], [INTEGRITY_VERDICT.FAULT, 1 << bit], check)
       const unpaid = of(free(check))
       // As if the test had decided nothing: a first look still rests on the billing and input overhead tests.
       const undecided = of(billed(check, 'inconclusive'))
       assert.deepEqual(unpaid, undecided, check)
       assert.deepEqual([unpaid.raised, unpaid.fault, unpaid.flags, unpaid.flaggedBy], [0, 0, 0, []], check)
-      assert.equal(unpaid.verdict, confirming || check === 'input-overhead' ? BILLING_VERDICT.UNDETERMINED : BILLING_VERDICT.CLEAN, check)
+      assert.equal(unpaid.verdict, confirming || check === 'input-overhead' ? INTEGRITY_VERDICT.UNDETERMINED : INTEGRITY_VERDICT.CLEAN, check)
     }
   }
   // A paid finding beside a free one still makes the FAULT, with its own bit alone.
   const beside = projectBilling({ readings: [billed('billing', 'flag'), free('tokens')], billing: found('INFLATED_INPUT'), checks: DEFAULT })
-  assert.deepEqual([beside.verdict, beside.flags], [BILLING_VERDICT.FAULT, 1 << 0])
+  assert.deepEqual([beside.verdict, beside.flags], [INTEGRITY_VERDICT.FAULT, 1 << 0])
 })
 
 test('a flag whose only bit is disabled leaves UNDETERMINED with no flags', () => {
   const result = projectBilling({ readings: [billed('input-overhead', 'flag'), billed('billing', 'pass')], billing: found(), checks: [OFF, ...DEFAULT.slice(1)] })
-  assert.deepEqual([result.verdict, result.flags, result.disabled], [BILLING_VERDICT.UNDETERMINED, 0, 1 << 0])
+  assert.deepEqual([result.verdict, result.flags, result.disabled], [INTEGRITY_VERDICT.UNDETERMINED, 0, 1 << 0])
 })
 
 test('CLEAN needs both the billing and the input-overhead test passed, and no verdict without any billing test', () => {
   const verdict = (readings: CheckReading[]) => projectBilling({ readings, billing: null, checks: DEFAULT }).verdict
-  assert.equal(verdict(PASSED), BILLING_VERDICT.CLEAN)
-  assert.equal(verdict([billed('billing', 'pass'), billed('input-overhead', 'not-run')]), BILLING_VERDICT.UNDETERMINED)
-  assert.equal(verdict([billed('input-overhead', 'pass'), billed('output-echo', 'pass')]), BILLING_VERDICT.UNDETERMINED)
+  assert.equal(verdict(PASSED), INTEGRITY_VERDICT.CLEAN)
+  assert.equal(verdict([billed('billing', 'pass'), billed('input-overhead', 'not-run')]), INTEGRITY_VERDICT.UNDETERMINED)
+  assert.equal(verdict([billed('input-overhead', 'pass'), billed('output-echo', 'pass')]), INTEGRITY_VERDICT.UNDETERMINED)
   assert.equal(verdict([reading('kbf', 'pass'), billed('billing', 'not-run')]), null)
 })
 
 test('the only seller of a model passes input-overhead without a crowd on a first look, never on a confirmation', () => {
   const readings = [billed('billing', 'pass'), billed('input-overhead', 'inconclusive')]
   const lone = { ...found(), loneInputClean: true as const }
-  assert.equal(projectBilling({ readings, billing: lone, checks: DEFAULT }).verdict, BILLING_VERDICT.CLEAN)
-  assert.equal(projectBilling({ readings, billing: found(), checks: DEFAULT }).verdict, BILLING_VERDICT.UNDETERMINED)
-  assert.equal(projectBilling({ readings, billing: lone, checks: DEFAULT, confirming: ['input-overhead'] }).verdict, BILLING_VERDICT.UNDETERMINED)
+  assert.equal(projectBilling({ readings, billing: lone, checks: DEFAULT }).verdict, INTEGRITY_VERDICT.CLEAN)
+  assert.equal(projectBilling({ readings, billing: found(), checks: DEFAULT }).verdict, INTEGRITY_VERDICT.UNDETERMINED)
+  assert.equal(projectBilling({ readings, billing: lone, checks: DEFAULT, confirming: ['input-overhead'] }).verdict, INTEGRITY_VERDICT.UNDETERMINED)
 })
 
 test('a tokenizer mismatch needs no second auditor, and counts in an audit made to confirm another check', () => {
-  const [tokenizer, input] = [1 << BILLING_CHECK.TOKENIZER, 1 << BILLING_CHECK.INPUT_OVERBILL]
+  const [tokenizer, input] = [1 << INTEGRITY_CHECK.TOKENIZER, 1 << INTEGRITY_CHECK.INPUT_OVERBILL]
   const of = (readings: CheckReading[], confirming: CheckReading['check'][] | null = null, checks = DEFAULT, billing = found('INFLATED_INPUT')) => {
     const { verdict, flags, provenAlone } = projectBilling({ readings, billing, checks, confirming })
     return [verdict, flags, provenAlone]
   }
-  const { CLEAN, FAULT } = BILLING_VERDICT
+  const { CLEAN, FAULT } = INTEGRITY_VERDICT
   assert.deepEqual(of([...PASSED, billed('tokens', 'flag')]), [FAULT, tokenizer, true])
   assert.deepEqual(of([billed('billing', 'flag'), billed('tokens', 'pass')]), [FAULT, input, false])
   assert.deepEqual(of([billed('billing', 'flag'), billed('tokens', 'flag')]), [FAULT, input | tokenizer, false], 'the other check still waits')
@@ -186,7 +195,7 @@ test('a confirmation of a billing report is decided by the tests it repeats alon
     const { verdict, flags, flaggedBy, passedBy } = projectBilling({ readings, billing, checks, confirming })
     return [verdict, flags, flaggedBy, passedBy]
   }
-  const { CLEAN, FAULT, UNDETERMINED } = BILLING_VERDICT
+  const { CLEAN, FAULT, UNDETERMINED } = INTEGRITY_VERDICT
   const alsoOverbills = [billed('billing', 'flag'), billed('input-overhead', 'pass')]
   // The tokenizer passed on the repeat while another billing test flagged: the waiting report is cleared.
   assert.deepEqual(confirm(['tokens'], [...alsoOverbills, billed('tokens', 'pass')]), [CLEAN, 0, [], ['tokens']])

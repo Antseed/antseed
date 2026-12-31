@@ -30,7 +30,7 @@ import {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/node'
-import { BILLING_CHECK, BILLING_VERDICT, billingFlag } from '@antseed/node/payments'
+import { INTEGRITY_CHECK, INTEGRITY_VERDICT, integrityFlag } from '@antseed/node/payments'
 import { BuyerProxy } from '../../../proxy/buyer-proxy.js'
 import { createReferencePriceSource } from '../../../proxy/reference-prices.js'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
@@ -394,7 +394,7 @@ test('local buyer: an honest seller whose channel step also pays another request
     { check: 'billing' as const, subject: 'billing' as const, outcome: 'pass' as const },
     { check: 'input-overhead' as const, subject: 'billing' as const, outcome: 'pass' as const },
   ]
-  assert.equal(raisedBillingBits({ readings, billing: billingSummary }) & billingFlag(BILLING_CHECK.CLAIM_OVERCHARGE), 0)
+  assert.equal(raisedBillingBits({ readings, billing: billingSummary }) & integrityFlag(INTEGRITY_CHECK.CLAIM_OVERCHARGE), 0)
   const projected = projectBilling({
     readings,
     billing: billingSummary,
@@ -407,7 +407,7 @@ test('local buyer: an honest seller whose channel step also pays another request
       { enabled: true, penaltyBps: 5_000, requiredReports: 2 },
     ],
   })
-  assert.equal(projected.verdict, BILLING_VERDICT.CLEAN)
+  assert.equal(projected.verdict, INTEGRITY_VERDICT.CLEAN)
   assert.equal(projected.flags, 0)
 })
 

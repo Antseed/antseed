@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress } from 'ethers'
-import { AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, VERIFIER_VERDICT, billingFlag, modelHash, serviceHash, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import { AUDITOR_ROLE, INTEGRITY_CHECK, INTEGRITY_VERDICT, VERIFIER_VERDICT, integrityFlag, modelHash, serviceHash, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import { readModuleReports } from './module-reports.js'
 import { UNKNOWN_AGENT } from './own-agents.test-support.js'
 import { v2BillingSource, v2CanAct, v2Payouts, v2ReportSource, v2ReportSources, v2RevokedAuditors, v2Rosters } from './run-chain.js'
@@ -86,8 +86,8 @@ test('a waiting DIFF is confirmed by the next operator, never the reporter\'s ot
   assert.deepEqual([await mine(A), await mine(B), await mine(C)], [[true], [false], [false]])
 })
 
-const INPUT = billingFlag(BILLING_CHECK.INPUT_OVERBILL)
-const CLAIM = billingFlag(BILLING_CHECK.CLAIM_OVERCHARGE)
+const INPUT = integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL)
+const CLAIM = integrityFlag(INTEGRITY_CHECK.CLAIM_OVERCHARGE)
 
 /** A submission to the billing audits: its service report, then the model event that names the epoch. */
 function billingSubmission(auditor: string, epoch: bigint, transaction: number, faultFlags = INPUT, reporter = auditor) {
@@ -95,7 +95,7 @@ function billingSubmission(auditor: string, epoch: bigint, transaction: number, 
   const common = { auditor, modelHash: modelHash(MODEL), blockNumber: 10 + transaction, transactionHash }
   return {
     service: {
-      ...common, agentId: 7n, serviceHash: serviceHash(MODEL), reporter, verdict: BILLING_VERDICT.FAULT, faultFlags, round: 2n, reports: 1, required: 2, logIndex: 0,
+      ...common, agentId: 7n, serviceHash: serviceHash(MODEL), reporter, verdict: INTEGRITY_VERDICT.FAULT, faultFlags, round: 2n, reports: 1, required: 2, logIndex: 0,
     },
     model: { ...common, epoch, evidenceHash: '0x' + '00'.repeat(32), evidenceUri: 'ipfs://example', resultCount: 1, logIndex: 1 },
   }
@@ -104,25 +104,25 @@ function billingSubmission(auditor: string, epoch: bigint, transaction: number, 
 /** `fakeSuite` with the billing audits: A and C hold their role. */
 function billingSuite(submissions: Array<ReturnType<typeof billingSubmission>>, payouts?: Map<string, string>) {
   const base = fakeSuite(payouts ? { payouts } : {}) as unknown as Record<string, object>
-  const roles = new Map<number, string[]>([[AUDITOR_ROLE.KBF, [A, B]], [AUDITOR_ROLE.BILLING, [A, C]]])
+  const roles = new Map<number, string[]>([[AUDITOR_ROLE.KBF, [A, B]], [AUDITOR_ROLE.INTEGRITY, [A, C]]])
   return {
     ...base,
-    addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20), billingAudits: '0x' + '0b'.repeat(20) },
+    addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20), integrityAudits: '0x' + '0b'.repeat(20) },
     auditorRegistry: {
       ...base.auditorRegistry,
       auditorsAt: async (_epoch: bigint, role: number) => roles.get(role) ?? [],
       canActAt: async (auditor: string, _epoch: bigint, role: number) => (roles.get(role) ?? []).includes(getAddress(auditor)),
     },
-    billing: {
+    integrity: {
       deploymentBlock: 3,
       observeChecks: async () => CLAIM,
       checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps, bit) => ({ enabled: true, penaltyBps, requiredReports: bit === 4 ? 1 : 2 })),
       latestBlockNumber: async () => 50n,
-      queryServiceBillingAudits: async () => submissions.map((entry) => entry.service),
-      queryBillingModelAudits: async (filter: { epoch?: bigint }) => submissions.map((entry) => entry.model)
+      queryServiceIntegrityAudits: async () => submissions.map((entry) => entry.service),
+      queryIntegrityModelAudits: async (filter: { epoch?: bigint }) => submissions.map((entry) => entry.model)
         .filter((event) => filter.epoch === undefined || event.epoch === filter.epoch),
       reportRound: async () => 2n,
-      serviceStatus: async () => ({ verdict: BILLING_VERDICT.FAULT, epoch: 9n, modelHash: modelHash(MODEL), faultFlags: INPUT, observedFlags: 0, updatedAt: 78n }),
+      serviceStatus: async () => ({ verdict: INTEGRITY_VERDICT.FAULT, epoch: 9n, modelHash: modelHash(MODEL), faultFlags: INPUT, observedFlags: 0, updatedAt: 78n }),
     },
   } as unknown as VerificationV2Suite
 }
@@ -139,7 +139,7 @@ test('the billing source reads the audited epoch\'s reports alone', async () => 
   assert.equal((await billing.recordedStatus(7n, serviceHash(MODEL))).flags, INPUT | CLAIM, 'an observe-only bit counts as recorded')
 })
 
-test('a waiting billing FAULT asks a holder of the billing role with another payout address', async () => {
+test('a waiting billing FAULT asks a holder of the integrity role with another payout address', async () => {
   const pendingFor = async (suite: VerificationV2Suite, auditor: string) => (await readModuleReports(v2BillingSource(suite, 9n)!, {
     epoch: 9n, epochStartedAt: 0, now: REPORTED_AT + 60, auditor, auditedModels: [MODEL],
   })).pending.map((entry) => [entry.confirmer, entry.mine])
@@ -158,13 +158,13 @@ test('each contract\'s roster holds its own role, and the run\'s gate takes eith
   assert.deepEqual([...await v2BillingSource(suite, 9n)!.revokedAuditors([A, B, C])], [B])
 })
 
-test('a billing contract the owner took out asks for no work: no source, no roster, no auditor of its role alone', async () => {
-  const suite = Object.assign(billingSuite([billingSubmission(A, 9n, 1)]), { billingAttached: async () => false })
+test('an integrity contract the owner took out asks for no work: no source, no roster, no auditor of its role alone', async () => {
+  const suite = Object.assign(billingSuite([billingSubmission(A, 9n, 1)]), { integrityAttached: async () => false })
   assert.deepEqual((await v2ReportSources(suite, 9n)).map((source) => source.label), ['KBF V2'])
   assert.deepEqual(await v2Rosters(suite, 9n), [[B, A]])
   assert.deepEqual([await v2CanAct(suite, A, 9n), await v2CanAct(suite, B, 9n), await v2CanAct(suite, C, 9n)], [true, true, false])
-  // Unreadable: KBF V2 is planned for alone, and an auditor of the billing role alone is not taken for a removed one.
-  const unreadable = Object.assign(billingSuite([billingSubmission(A, 9n, 1)]), { billingAttached: async () => { throw new Error('rpc down') } })
+  // Unreadable: KBF V2 is planned for alone, and an auditor of the integrity role alone is not taken for a removed one.
+  const unreadable = Object.assign(billingSuite([billingSubmission(A, 9n, 1)]), { integrityAttached: async () => { throw new Error('rpc down') } })
   assert.deepEqual((await v2ReportSources(unreadable, 9n)).map((source) => source.label), ['KBF V2'])
   assert.deepEqual(await v2Rosters(unreadable, 9n), [[B, A]])
   assert.equal(await v2CanAct(unreadable, A, 9n), true)

@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import chalk from 'chalk'
 import { getAddress, isError, recoverAddress, type AbstractSigner, type TypedDataDomain } from 'ethers'
-import { VERIFIER_VERDICT, modelHash, signedAuditBatches, type KbfAuditsV2Client, type SignedBillingAudit, type SignedModelAudit, type VerificationV2Suite } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, modelHash, signedAuditBatches, type KbfAuditsV2Client, type SignedIntegrityAudit, type SignedModelAudit, type VerificationV2Suite } from '@antseed/node/payments'
 import { fetchIpfsBytes } from '@antseed/model-verifier'
 import { acquirePidFileLock, LockHeldError, writeBytesAtomic } from '../../../verifier/atomic-files.js'
 import { answersChannel, auditsToSend, isThirdOpinion, mayAuditorSend, withoutUnsentDiffs, type AuditBundle } from '../../../verifier/channel/bundle.js'
@@ -49,7 +49,7 @@ export interface ServiceExchangeSpec<K extends ServiceAuditKind> {
   client: (suite: VerificationV2Suite) => AuditClient<K>
   sign: (signer: AbstractSigner, domain: TypedDataDomain, input: {
     expectedEpoch: bigint; modelHash: string; evidenceHash: string; results: PreparedItem<K>['results']
-  }) => Promise<SignedModelAudit | SignedBillingAudit>
+  }) => Promise<SignedModelAudit | SignedIntegrityAudit>
   hash: (domain: TypedDataDomain, audit: SignedServiceAudit<K>) => string
   submit: (suite: VerificationV2Suite, signer: AbstractSigner, audits: ReadonlyArray<Submission<K>>) => Promise<{ hash: string; blockNumber: number | null }>
 }
@@ -531,7 +531,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
 /** Both contracts' reports on-chain, without the billing audits' while the owner has them in no registry slot. */
 async function attachedSources({ suite, window, dataDir }: ExchangeContext): Promise<V2ReportSource[]> {
   const sources = v2ConfiguredSources(suite, window.epoch, { dataDir })
-  return sources.length === 1 || await suite.billingAttached() ? sources : sources.slice(0, 1)
+  return sources.length === 1 || await suite.integrityAttached() ? sources : sources.slice(0, 1)
 }
 
 function epochStartBlock(context: ExchangeContext, chain: V2ReportSource): Promise<number> {

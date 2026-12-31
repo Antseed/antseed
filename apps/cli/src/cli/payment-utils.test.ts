@@ -46,21 +46,21 @@ test('a command that needs the verification contracts says which addresses to se
 
 test('the billing module is optional, and joins the suite when configured', () => {
   const core = requireVerificationSuite(configWith(v2Addresses));
-  assert.equal(core.billing, null);
+  assert.equal(core.integrity, null);
 
   // The suite reports checksummed addresses.
-  const billingAuditsAddress = getAddress(`0x${'b'.repeat(40)}`);
-  const config = configWith({ ...v2Addresses, billingAuditsAddress });
-  assert.equal(requireCryptoConfig(config).billingAuditsAddress, billingAuditsAddress);
+  const integrityAuditsAddress = getAddress(`0x${'b'.repeat(40)}`);
+  const config = configWith({ ...v2Addresses, integrityAuditsAddress });
+  assert.equal(requireCryptoConfig(config).integrityAuditsAddress, integrityAuditsAddress);
   const suite = requireVerificationSuite(config);
-  assert.equal(suite.addresses.billingAudits, billingAuditsAddress);
-  assert.ok(suite.billing);
+  assert.equal(suite.addresses.integrityAudits, integrityAuditsAddress);
+  assert.ok(suite.integrity);
   assert.equal(
-    buildPaymentsConfig({ ...config.payments!.crypto!, chainId: 'base-local' })?.verificationV2?.billingAudits,
-    billingAuditsAddress,
+    buildPaymentsConfig({ ...config.payments!.crypto!, chainId: 'base-local' })?.verificationV2?.integrityAudits,
+    integrityAuditsAddress,
   );
 
-  assert.throws(() => requireVerificationSuite(configWith({ billingAuditsAddress })), /partly configured/);
+  assert.throws(() => requireVerificationSuite(configWith({ integrityAuditsAddress })), /partly configured/);
 });
 
 test('the TEE module is optional: only a command that needs it refuses to run without its address', () => {

@@ -1,11 +1,12 @@
 import { getAddress, type AbstractSigner } from 'ethers';
 import { positionOf, type EventPosition, type ModelAuditedEvent } from './common.js';
 import type { AuditorRegistrySetEvent } from './kbf-audits-v2-client.js';
-import type { BillingAuditMessage } from './signed-audits.js';
+import type { IntegrityAuditMessage } from './signed-audits.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
- * `AntseedBillingAudits`: billing audits (does the seller bill what it served).
+ * `AntseedIntegrityAudits`: the checks that are not statistical (does the seller bill what it served, are the
+ * reasoning signatures it returns genuine).
  * One result per (agent, service) with a verdict and a mask of check bits. Each bit has a config
  * (`checkConfig`): whether it is enabled, and the penalty one confirmed fault of it costs; penalty 0
  * makes it observe-only (recorded, never penalizing). Any bit, observe-only or not, is confirmed once its own
@@ -22,7 +23,7 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  * enabled bits; a CLEAN or UNDETERMINED carries only observe-only bits; results strictly
  * ascending by (agentId, serviceHash), 1 to 256 of them.
  */
-export const BILLING_AUDITS_ABI = [
+export const INTEGRITY_AUDITS_ABI = [
   'function auditorRegistry() view returns (address)',
   'function checkConfig(uint8 checkBit) view returns ((bool enabled, uint16 penaltyBps, uint8 requiredReports))',
   'function configRound() view returns (uint64)',
@@ -53,19 +54,19 @@ export const BILLING_AUDITS_ABI = [
   'function sellerPools() view returns (address)',
   'function serviceStatus(uint256 agentId, bytes32 serviceHash) view returns ((bytes32 modelHash, uint8 verdict, uint16 penaltyBps, uint16 faultFlags, uint16 observedFlags, uint64 epoch, uint64 validUntilEpoch, uint64 updatedAt))',
   'function setAuditorRegistry(address newRegistry)',
-  'function submitBillingAudits((address auditor, uint256 epoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 faultFlags)[] serviceResults, bytes signature)[] audits)',
+  'function submitIntegrityAudits((address auditor, uint256 epoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 faultFlags)[] serviceResults, bytes signature)[] audits)',
   'function validityEpochs() view returns (uint8)',
   'event AuditorRegistrySet(address indexed auditorRegistry)',
-  'event BillingCheckObserved(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint16 observedFlags)',
-  'event BillingModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)',
-  'event BillingServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce)',
-  'event BillingServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 verdict, uint8 previous, uint16 penaltyBps, uint16 faultFlags, uint64 validUntilEpoch)',
+  'event IntegrityCheckObserved(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint16 observedFlags)',
+  'event IntegrityModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)',
+  'event IntegrityServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce)',
+  'event IntegrityServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 verdict, uint8 previous, uint16 penaltyBps, uint16 faultFlags, uint64 validUntilEpoch)',
   'event CheckConfigSet(uint8 indexed checkBit, (bool enabled, uint16 penaltyBps, uint8 requiredReports) config, uint64 configRound)',
   'event CreditsPerAuditSet(uint32 credits)',
   'event MaxCreditsPerModelPerEpochSet(uint32 maxCredits)',
   'event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits)',
   'event ReportParamsSet(uint8 requiredCleanReports, uint8 requiredUndeterminedReports, uint8 faultReplacementReports, uint8 validityEpochs)',
-  'event ServiceBillingAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, address reporter, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)',
+  'event ServiceIntegrityAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, address reporter, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)',
   'error EpochChanged()',
   'error GateMismatch()',
   'error InvalidAddress()',
@@ -79,29 +80,32 @@ export const BILLING_AUDITS_ABI = [
   'error UnknownAgent()',
 ] as const;
 
-/** `AntseedBillingAudits.BillingVerdict`. */
-export const BILLING_VERDICT = { NONE: 0, CLEAN: 1, FAULT: 2, UNDETERMINED: 3 } as const;
-export type BillingVerdict = (typeof BILLING_VERDICT)[keyof typeof BILLING_VERDICT];
-/** `BillingCodes.CHECK_*`: the check bits; a fault flag is `1 << bit`. */
-export const BILLING_CHECK = {
+/** `AntseedIntegrityAudits.IntegrityVerdict`. */
+export const INTEGRITY_VERDICT = { NONE: 0, CLEAN: 1, FAULT: 2, UNDETERMINED: 3 } as const;
+export type IntegrityVerdict = (typeof INTEGRITY_VERDICT)[keyof typeof INTEGRITY_VERDICT];
+/** `IntegrityCodes.CHECK_*`: the check bits; a fault flag is `1 << bit`. */
+export const INTEGRITY_CHECK = {
   INPUT_OVERBILL: 0,
   OUTPUT_OVERBILL: 1,
   IMPOSSIBLE_CACHE: 2,
   CLAIM_OVERCHARGE: 3,
   TOKENIZER: 4,
+  SIGNATURE_ANTHROPIC: 5,
+  SIGNATURE_OPENAI: 6,
+  SIGNATURE_GOOGLE: 7,
 } as const;
-export type BillingCheckBit = (typeof BILLING_CHECK)[keyof typeof BILLING_CHECK];
-/** Every check bit the contract names, in order. The owner may configure bits 5 to 15 too. */
-export const BILLING_CHECK_BITS: readonly BillingCheckBit[] = [0, 1, 2, 3, 4];
-/** Most service results one billing audit submission may carry (`AntseedBillingAudits.MAX_RESULTS_PER_AUDIT`). */
-export const BILLING_MAX_RESULTS = 256;
+export type IntegrityCheckBit = (typeof INTEGRITY_CHECK)[keyof typeof INTEGRITY_CHECK];
+/** Every check bit the contract names, in order. The owner may configure bits 8 to 15 too. */
+export const INTEGRITY_CHECK_BITS: readonly IntegrityCheckBit[] = [0, 1, 2, 3, 4, 5, 6, 7];
+/** Most service results one integrity audit submission may carry (`AntseedIntegrityAudits.MAX_RESULTS_PER_AUDIT`). */
+export const INTEGRITY_MAX_RESULTS = 256;
 
-export function billingFlag(bit: BillingCheckBit): number {
+export function integrityFlag(bit: IntegrityCheckBit): number {
   return 1 << bit;
 }
 
-/** `AntseedBillingAudits.CheckConfig`: penalty 0 on an enabled check makes it observe-only. */
-export interface BillingCheckConfig {
+/** `AntseedIntegrityAudits.CheckConfig`: penalty 0 on an enabled check makes it observe-only. */
+export interface IntegrityCheckConfig {
   enabled: boolean;
   /** Cut one confirmed fault of this check costs while live, in basis points (0..10,000). */
   penaltyBps: number;
@@ -110,36 +114,36 @@ export interface BillingCheckConfig {
 }
 
 /** What a check does on chain: not submittable, recorded only, or penalizing. */
-export type BillingCheckMode = 'disabled' | 'observe' | 'penalty';
+export type IntegrityCheckMode = 'disabled' | 'observe' | 'penalty';
 
-export function billingCheckMode(config: BillingCheckConfig | undefined): BillingCheckMode {
+export function integrityCheckMode(config: IntegrityCheckConfig | undefined): IntegrityCheckMode {
   if (!config?.enabled) return 'disabled';
   return config.penaltyBps === 0 ? 'observe' : 'penalty';
 }
 
 /** A check's config as one short word for logs: `disabled`, `observe` or the penalty (`50%`). */
-export function billingCheckLabel(config: BillingCheckConfig | undefined): string {
-  const mode = billingCheckMode(config);
+export function integrityCheckLabel(config: IntegrityCheckConfig | undefined): string {
+  const mode = integrityCheckMode(config);
   return mode === 'penalty' ? `${config!.penaltyBps / 100}%` : mode;
 }
 
-export interface BillingServiceResult {
+export interface IntegrityServiceResult {
   agentId: bigint;
   serviceHash: string;
-  verdict: BillingVerdict;
+  verdict: IntegrityVerdict;
   faultFlags: number;
 }
 
-/** One audit as `submitBillingAudits` takes it, with the link to its evidence, which its sender adds. */
-export interface BillingAuditSubmission extends BillingAuditMessage {
+/** One audit as `submitIntegrityAudits` takes it, with the link to its evidence, which its sender adds. */
+export interface IntegrityAuditSubmission extends IntegrityAuditMessage {
   evidenceUri: string;
-  /** Its auditor's (`signBillingAudit`), or `0x` when the auditor itself sends it. */
+  /** Its auditor's (`signIntegrityAudit`), or `0x` when the auditor itself sends it. */
   signature: string;
 }
 
-export interface BillingServiceStatus {
+export interface IntegrityServiceStatus {
   modelHash: string;
-  verdict: BillingVerdict;
+  verdict: IntegrityVerdict;
   /** For a FAULT: the highest penalty among its confirmed checks, frozen when it was confirmed; 0 otherwise. */
   penaltyBps: number;
   faultFlags: number;
@@ -149,8 +153,8 @@ export interface BillingServiceStatus {
   updatedAt: bigint;
 }
 
-/** `ServiceBillingAudited`: one auditor's report on one seller service. */
-export interface ServiceBillingAuditedEvent extends EventPosition {
+/** `ServiceIntegrityAudited`: one auditor's report on one seller service. */
+export interface ServiceIntegrityAuditedEvent extends EventPosition {
   agentId: bigint;
   serviceHash: string;
   /** The key that submitted the report. */
@@ -158,7 +162,7 @@ export interface ServiceBillingAuditedEvent extends EventPosition {
   /** The auditor's payout address in the audited epoch. Quorums count reporters, so auditors sharing a payout are one. */
   reporter: string;
   modelHash: string;
-  verdict: BillingVerdict;
+  verdict: IntegrityVerdict;
   faultFlags: number;
   /** The service's report round; only reports of the current round count. */
   round: bigint;
@@ -168,9 +172,9 @@ export interface ServiceBillingAuditedEvent extends EventPosition {
   required: number;
 }
 
-export class BillingAuditsClient extends VerificationContractClient {
+export class IntegrityAuditsClient extends VerificationContractClient {
   constructor(config: VerificationContractClientConfig) {
-    super(config, BILLING_AUDITS_ABI);
+    super(config, INTEGRITY_AUDITS_ABI);
   }
 
   async currentEpoch(): Promise<bigint> { return this.readOne<bigint>('currentEpoch'); }
@@ -183,13 +187,13 @@ export class BillingAuditsClient extends VerificationContractClient {
   async enabledChecks(): Promise<number> { return Number(await this.readOne('enabledChecks')); }
   async observeChecks(): Promise<number> { return Number(await this.readOne('observeChecks')); }
   async configRound(): Promise<bigint> { return this.readOne<bigint>('configRound'); }
-  async checkConfig(bit: BillingCheckBit): Promise<BillingCheckConfig> {
+  async checkConfig(bit: IntegrityCheckBit): Promise<IntegrityCheckConfig> {
     const [config] = await this.read('checkConfig', bit);
     return { enabled: Boolean(config[0]), penaltyBps: Number(config[1]), requiredReports: Number(config[2]) };
   }
   /** Every check bit's config, in bit order. */
-  async checkConfigs(): Promise<BillingCheckConfig[]> {
-    return Promise.all(BILLING_CHECK_BITS.map((bit) => this.checkConfig(bit)));
+  async checkConfigs(): Promise<IntegrityCheckConfig[]> {
+    return Promise.all(INTEGRITY_CHECK_BITS.map((bit) => this.checkConfig(bit)));
   }
   async requiredCleanReports(): Promise<number> { return Number(await this.readOne('requiredCleanReports')); }
   async requiredUndeterminedReports(): Promise<number> { return Number(await this.readOne('requiredUndeterminedReports')); }
@@ -200,15 +204,15 @@ export class BillingAuditsClient extends VerificationContractClient {
     return this.readOne<string>('reportKey', big(epoch), big(agentId), serviceHash, modelHash, big(round));
   }
   /** The report under `key` of `reporter`: an auditor's payout address (`payoutOfAt`), not its key. */
-  async reportOf(key: string, reporter: string): Promise<{ verdict: BillingVerdict; faultFlags: number }> {
+  async reportOf(key: string, reporter: string): Promise<{ verdict: IntegrityVerdict; faultFlags: number }> {
     const [verdict, flags] = await this.read('reportOf', key, reporter);
-    return { verdict: Number(verdict) as BillingVerdict, faultFlags: Number(flags) };
+    return { verdict: Number(verdict) as IntegrityVerdict, faultFlags: Number(flags) };
   }
-  async serviceStatus(agentId: number | bigint, serviceHash: string): Promise<BillingServiceStatus> {
+  async serviceStatus(agentId: number | bigint, serviceHash: string): Promise<IntegrityServiceStatus> {
     const [status] = await this.read('serviceStatus', big(agentId), serviceHash);
     return {
       modelHash: String(status[0]),
-      verdict: Number(status[1]) as BillingVerdict,
+      verdict: Number(status[1]) as IntegrityVerdict,
       penaltyBps: Number(status[2]),
       faultFlags: Number(status[3]),
       observedFlags: Number(status[4]),
@@ -224,31 +228,31 @@ export class BillingAuditsClient extends VerificationContractClient {
     return this.readOne<bigint>('creditedAudits', big(epoch), reporter, modelHash);
   }
 
-  /** `eth_call` of `submitBillingAudits` as `from`: throws the revert a send would hit. */
-  async simulateSubmit(from: string, audits: readonly BillingAuditSubmission[]): Promise<void> {
-    await this.simulate(from, 'submitBillingAudits', audits);
+  /** `eth_call` of `submitIntegrityAudits` as `from`: throws the revert a send would hit. */
+  async simulateSubmit(from: string, audits: readonly IntegrityAuditSubmission[]): Promise<void> {
+    await this.simulate(from, 'submitIntegrityAudits', audits);
   }
   /**
    * Sends audits in one transaction, all or none: the signer's own, and others that their auditors signed. The signer
-   * must be a billing auditor itself. `signedAuditBatches` splits more than one transaction can carry.
+   * must be an integrity auditor itself. `signedAuditBatches` splits more than one transaction can carry.
    */
-  submitBillingAudits(signer: AbstractSigner, audits: readonly BillingAuditSubmission[]): Promise<VerificationWriteResult> {
-    return this.write(signer, 'submitBillingAudits', audits);
+  submitIntegrityAudits(signer: AbstractSigner, audits: readonly IntegrityAuditSubmission[]): Promise<VerificationWriteResult> {
+    return this.write(signer, 'submitIntegrityAudits', audits);
   }
   /** Owner only: moves the module to another auditor registry on the same emissions gate; open reports stop counting. */
   setAuditorRegistry(signer: AbstractSigner, newRegistry: string): Promise<VerificationWriteResult> {
     return this.write(signer, 'setAuditorRegistry', newRegistry);
   }
 
-  async queryServiceBillingAudits(filter: { agentId?: bigint; serviceHash?: string; auditor?: string } = {}, fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<ServiceBillingAuditedEvent[]> {
-    const logs = await this.queryEvents('ServiceBillingAudited', [filter.agentId ?? null, filter.serviceHash ?? null, filter.auditor ?? null], fromBlock, toBlock);
+  async queryServiceIntegrityAudits(filter: { agentId?: bigint; serviceHash?: string; auditor?: string } = {}, fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<ServiceIntegrityAuditedEvent[]> {
+    const logs = await this.queryEvents('ServiceIntegrityAudited', [filter.agentId ?? null, filter.serviceHash ?? null, filter.auditor ?? null], fromBlock, toBlock);
     return logs.map((log) => ({
       agentId: BigInt(log.args[0]),
       serviceHash: String(log.args[1]),
       auditor: getAddress(String(log.args[2])),
       reporter: getAddress(String(log.args[3])),
       modelHash: String(log.args[4]),
-      verdict: Number(log.args[5]) as BillingVerdict,
+      verdict: Number(log.args[5]) as IntegrityVerdict,
       faultFlags: Number(log.args[6]),
       round: BigInt(log.args[7]),
       reports: Number(log.args[8]),
@@ -263,8 +267,8 @@ export class BillingAuditsClient extends VerificationContractClient {
     return logs.map((log) => ({ auditorRegistry: getAddress(String(log.args[0])), ...positionOf(log) }));
   }
 
-  async queryBillingModelAudits(filter: { modelHash?: string; auditor?: string; epoch?: bigint } = {}, fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<ModelAuditedEvent[]> {
-    const logs = await this.queryEvents('BillingModelAudited', [filter.modelHash ?? null, filter.auditor ?? null, filter.epoch ?? null], fromBlock, toBlock);
+  async queryIntegrityModelAudits(filter: { modelHash?: string; auditor?: string; epoch?: bigint } = {}, fromBlock?: number, toBlock: number | 'latest' = 'latest'): Promise<ModelAuditedEvent[]> {
+    const logs = await this.queryEvents('IntegrityModelAudited', [filter.modelHash ?? null, filter.auditor ?? null, filter.epoch ?? null], fromBlock, toBlock);
     return logs.map((log) => ({
       modelHash: String(log.args[0]),
       auditor: getAddress(String(log.args[1])),

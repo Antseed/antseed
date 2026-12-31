@@ -1,6 +1,6 @@
 import { TypedDataEncoder, type AbstractSigner, type BigNumberish, type TypedDataDomain } from 'ethers';
 import { RESULTS_PER_AUDIT_TRANSACTION, sortServiceResults } from './common.js';
-import type { BillingServiceResult } from './billing-audits-client.js';
+import type { IntegrityServiceResult } from './integrity-audits-client.js';
 import type { KbfV2ServiceResult } from './kbf-audits-v2-client.js';
 import type { TeeAuditSubmission } from './tee-attestation-audits-client.js';
 
@@ -26,16 +26,16 @@ export const MODEL_AUDIT_TYPES = {
   ],
 };
 
-/** `AntseedBillingAudits.BILLING_AUDIT_TYPEHASH`. */
-export const BILLING_AUDIT_TYPES = {
-  BillingAudit: [
+/** `AntseedIntegrityAudits.INTEGRITY_AUDIT_TYPEHASH`. */
+export const INTEGRITY_AUDIT_TYPES = {
+  IntegrityAudit: [
     { name: 'auditor', type: 'address' },
     { name: 'epoch', type: 'uint256' },
     { name: 'modelHash', type: 'bytes32' },
     { name: 'evidenceHash', type: 'bytes32' },
-    { name: 'serviceResults', type: 'ServiceBillingResult[]' },
+    { name: 'serviceResults', type: 'ServiceIntegrityResult[]' },
   ],
-  ServiceBillingResult: [
+  ServiceIntegrityResult: [
     { name: 'agentId', type: 'uint256' },
     { name: 'serviceHash', type: 'bytes32' },
     { name: 'verdict', type: 'uint8' },
@@ -67,8 +67,8 @@ export interface ModelAuditMessage {
   serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string; verdict: number; checks: number }>;
 }
 
-/** What a billing auditor reports, and signs for another to send. */
-export interface BillingAuditMessage extends Omit<ModelAuditMessage, 'serviceResults'> {
+/** What an integrity auditor reports, and signs for another to send. */
+export interface IntegrityAuditMessage extends Omit<ModelAuditMessage, 'serviceResults'> {
   /** In contract order (`sortServiceResults`). The order is signed, so nobody may change it afterwards. */
   serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string; verdict: number; faultFlags: number }>;
 }
@@ -92,7 +92,7 @@ export interface SignedModelAudit extends ModelAuditMessage {
   signature: string;
 }
 
-export interface SignedBillingAudit extends BillingAuditMessage {
+export interface SignedIntegrityAudit extends IntegrityAuditMessage {
   signature: string;
 }
 
@@ -102,8 +102,8 @@ export function hashModelAudit(domain: TypedDataDomain, audit: ModelAuditMessage
 }
 
 /** As `hashModelAudit`, for a billing audit. */
-export function hashBillingAudit(domain: TypedDataDomain, audit: BillingAuditMessage): string {
-  return TypedDataEncoder.hash(domain, BILLING_AUDIT_TYPES, audit);
+export function hashIntegrityAudit(domain: TypedDataDomain, audit: IntegrityAuditMessage): string {
+  return TypedDataEncoder.hash(domain, INTEGRITY_AUDIT_TYPES, audit);
 }
 
 /** As `hashModelAudit`, for a TEE report. */
@@ -128,11 +128,11 @@ export async function signModelAudit(
 }
 
 /** As `signModelAudit`, for a billing audit. */
-export async function signBillingAudit(
+export async function signIntegrityAudit(
   signer: AbstractSigner,
   domain: TypedDataDomain,
-  input: { expectedEpoch: bigint; modelHash: string; evidenceHash: string; results: readonly BillingServiceResult[] },
-): Promise<SignedBillingAudit> {
+  input: { expectedEpoch: bigint; modelHash: string; evidenceHash: string; results: readonly IntegrityServiceResult[] },
+): Promise<SignedIntegrityAudit> {
   const message = {
     auditor: await signer.getAddress(),
     epoch: input.expectedEpoch,
@@ -140,7 +140,7 @@ export async function signBillingAudit(
     evidenceHash: input.evidenceHash,
     serviceResults: sortServiceResults(input.results).map(({ agentId, serviceHash, verdict, faultFlags }) => ({ agentId, serviceHash, verdict, faultFlags })),
   };
-  return { ...message, signature: await signer.signTypedData(domain, BILLING_AUDIT_TYPES, message) };
+  return { ...message, signature: await signer.signTypedData(domain, INTEGRITY_AUDIT_TYPES, message) };
 }
 
 /** Signs `input` as a TEE report of `signer`. Nothing in it can be filled in later: it has no evidence link. */

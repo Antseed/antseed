@@ -6,8 +6,8 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { Wallet, getAddress } from 'ethers'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, ReceiptWaitTimeoutError, VERIFIER_VERDICT, billingFlag, modelHash, serviceHash,
-  type BillingAuditSubmission, type BillingCheckBit, type BillingServiceStatus, type KbfV2ServiceStatus, type ModelAuditSubmission, type ModelAuditedEvent, type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerificationV2Suite,
+  AUDITOR_ROLE, INTEGRITY_CHECK, INTEGRITY_VERDICT, ReceiptWaitTimeoutError, VERIFIER_VERDICT, integrityFlag, modelHash, serviceHash,
+  type IntegrityAuditSubmission, type IntegrityCheckBit, type IntegrityServiceStatus, type KbfV2ServiceStatus, type ModelAuditSubmission, type ModelAuditedEvent, type ServiceAuditedEvent, type ServiceIntegrityAuditedEvent, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { writeVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
 import { FIXTURE_CONFIG, freshReferenceFixture, peerIdOf, referenceFixture, signedBilling, signedInputOverhead, writeSignedAuditRun, type FixtureAudit } from '../../../verifier/model-audit-fixtures.test-support.js'
@@ -49,18 +49,18 @@ function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunMa
 }
 
 const KBF_AUDITS = getAddress('0x' + '0a'.repeat(20))
-const BILLING_AUDITS = getAddress('0x' + '0b'.repeat(20))
+const INTEGRITY_AUDITS = getAddress('0x' + '0b'.repeat(20))
 
 /** The billing audits beside KBF V2, where a test configures them. */
 interface MockBilling {
-  submit?: (audit: BillingAuditSubmission) => Promise<{ hash: string; blockNumber: number; logs: [] }>
+  submit?: (audit: IntegrityAuditSubmission) => Promise<{ hash: string; blockNumber: number; logs: [] }>
   canAct?: () => boolean
   /** In a verification registry slot; default true. */
   attached?: () => boolean
   /** Read on every call, so a test can change the chain between the preparation and a send. */
-  serviceEvents?: () => ServiceBillingAuditedEvent[]
+  serviceEvents?: () => ServiceIntegrityAuditedEvent[]
   /** The service's recorded billing status; none by default. */
-  status?: () => Partial<BillingServiceStatus>
+  status?: () => Partial<IntegrityServiceStatus>
   modelEvents?: ModelAuditedEvent[]
   /** The check settings can't be read. */
   checksUnreadable?: boolean
@@ -94,12 +94,12 @@ function mockV2Suite(input: {
   blockTime?: (block: number | string) => number
 }) {
   const calls: ModelAuditSubmission[] = []
-  const billingCalls: BillingAuditSubmission[] = []
+  const billingCalls: IntegrityAuditSubmission[] = []
   const sellerOwner = getAddress('0x' + '9'.repeat(40))
   const billing = input.billing
   const penalties = billing?.penalties ?? [1_000, 5_000, 5_000, 0, 5_000]
   const suite = {
-    addresses: { kbfAuditsV2: KBF_AUDITS, ...(billing ? { billingAudits: BILLING_AUDITS } : {}) },
+    addresses: { kbfAuditsV2: KBF_AUDITS, ...(billing ? { integrityAudits: INTEGRITY_AUDITS } : {}) },
     provider: {
       getNetwork: async () => ({ chainId: 8453n }),
       getBlock: async (block: number | string) => ({ timestamp: input.blockTime?.(block) ?? Math.floor(Date.parse('2026-10-07T02:00:00.000Z') / 1_000) }),
@@ -110,7 +110,7 @@ function mockV2Suite(input: {
       },
     },
     assertWiring: async () => {},
-    billingAttached: async () => billing?.attached?.() ?? true,
+    integrityAttached: async () => billing?.attached?.() ?? true,
     firstBlockAtOrAfter: async () => 10n,
     agentOwner: async () => sellerOwner,
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => sellerOwner),
@@ -121,7 +121,7 @@ function mockV2Suite(input: {
       moduleSlotPlusOne: async () => 1,
     },
     auditorRegistry: {
-      canActAt: async (_auditor: string, _epoch: bigint, role: number) => (role === AUDITOR_ROLE.BILLING ? billing?.canAct?.() : input.canAct) ?? true,
+      canActAt: async (_auditor: string, _epoch: bigint, role: number) => (role === AUDITOR_ROLE.INTEGRITY ? billing?.canAct?.() : input.canAct) ?? true,
       payoutOfAt: async (addr: string) => input.payouts?.get(getAddress(addr)) ?? addr,
       auditorsAt: async () => input.roster ?? [],
     },
@@ -144,29 +144,29 @@ function mockV2Suite(input: {
         return input.kbfSubmit ? input.kbfSubmit() : { hash: '0x' + '11'.repeat(32), blockNumber: 20, logs: [] }
       },
     },
-    billing: !billing ? null : {
+    integrity: !billing ? null : {
       deploymentBlock: 1,
       latestBlockNumber: async () => 100,
       enabledChecks: async () => (1 << penalties.length) - 1,
       observeChecks: async () => penalties.reduce((mask, penalty, bit) => (penalty === 0 ? mask | (1 << bit) : mask), 0),
       checkConfigs: async () => {
         if (billing.checksUnreadable) throw new Error('billing rpc down')
-        return penalties.map((penaltyBps, bit) => ({ enabled: true, penaltyBps, requiredReports: bit === BILLING_CHECK.TOKENIZER ? 1 : 2 }))
+        return penalties.map((penaltyBps, bit) => ({ enabled: true, penaltyBps, requiredReports: bit === INTEGRITY_CHECK.TOKENIZER ? 1 : 2 }))
       },
       reportRound: async () => 0n,
       serviceStatus: async () => ({
-        modelHash: '0x' + '00'.repeat(32), verdict: BILLING_VERDICT.NONE, penaltyBps: 0, faultFlags: 0, observedFlags: 0, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n,
+        modelHash: '0x' + '00'.repeat(32), verdict: INTEGRITY_VERDICT.NONE, penaltyBps: 0, faultFlags: 0, observedFlags: 0, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n,
         ...billing.status?.(),
       }),
       reportKey: async () => '0x' + '00'.repeat(32),
-      reportOf: async () => ({ verdict: BILLING_VERDICT.NONE, faultFlags: 0 }),
-      queryServiceBillingAudits: async () => billing.serviceEvents?.() ?? [],
-      queryBillingModelAudits: async (filter: { epoch?: bigint } = {}) => (
+      reportOf: async () => ({ verdict: INTEGRITY_VERDICT.NONE, faultFlags: 0 }),
+      queryServiceIntegrityAudits: async () => billing.serviceEvents?.() ?? [],
+      queryIntegrityModelAudits: async (filter: { epoch?: bigint } = {}) => (
         (billing.modelEvents ?? []).filter((event) => filter.epoch === undefined || event.epoch === filter.epoch)
       ),
       simulateSubmit: async () => {},
       errorName: () => null,
-      submitBillingAudits: async (_signer: unknown, audits: readonly BillingAuditSubmission[]) => {
+      submitIntegrityAudits: async (_signer: unknown, audits: readonly IntegrityAuditSubmission[]) => {
         billingCalls.push(...audits)
         return billing.submit ? billing.submit(audits[0]!) : { hash: '0x' + '22'.repeat(32), blockNumber: 21, logs: [] }
       },
@@ -417,7 +417,7 @@ test('a DIFF or a billing FAULT holds the whole model on both contracts, and so 
   const channel = channelWith(true)
   const waiting: ChannelView['reports']['audits'][number] = {
     kind: 'billing', epoch: 7, modelHash: c, auditor: OTHER_AUDITOR, finishedAt: dayStart, evidenceHash: '0x' + 'e7'.repeat(32), signature: '0x',
-    serviceResults: [{ agentId: '9', serviceHash: serviceHash('model-c'), verdict: BILLING_VERDICT.FAULT, faultFlags: INPUT_OVERBILL }],
+    serviceResults: [{ agentId: '9', serviceHash: serviceHash('model-c'), verdict: INTEGRITY_VERDICT.FAULT, faultFlags: INPUT_OVERBILL }],
   }
   assert.deepEqual(await submit({ ...channel, reports: { ...channel.reports, audits: [waiting] } }), [[], []])
   // An audit's evidence shows what its auditor found for the other contract too, so it waits until that can be shared.
@@ -930,8 +930,8 @@ async function billingRuns(t: test.TestContext, runs: Array<{ epoch: string; ove
   return { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
 }
 
-const INPUT_OVERBILL = billingFlag(BILLING_CHECK.INPUT_OVERBILL)
-const billingRows = (calls: readonly BillingAuditSubmission[]) => calls.map((call) => [call.epoch, call.serviceResults.map((row) => [row.agentId, row.verdict, row.faultFlags])])
+const INPUT_OVERBILL = integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL)
+const billingRows = (calls: readonly IntegrityAuditSubmission[]) => calls.map((call) => [call.epoch, call.serviceResults.map((row) => [row.agentId, row.verdict, row.faultFlags])])
 
 test('one run goes to both contracts, each with its own verdicts, ledger and evidence file', async (t) => {
   const fixture = await billingRuns(t, [{ epoch: '7', overbills: true }])
@@ -942,9 +942,9 @@ test('one run goes to both contracts, each with its own verdicts, ledger and evi
   assert.deepEqual(asked, [2], 'asked once for both')
   // Overbilling is no finding about the model: a SAME for KBF V2, and a FAULT naming its check for the billing audits.
   assert.deepEqual(mock.calls.map((call) => call.serviceResults.map((row) => [row.agentId, row.verdict, row.checks])), [[[1n, VERIFIER_VERDICT.SAME, 0]]])
-  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[1n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
+  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[1n, INTEGRITY_VERDICT.FAULT, INPUT_OVERBILL]]]])
   assert.deepEqual([tally?.submitted, billing.map((sent) => sent.submitted), dropped], [1, [1], []])
-  const ledgers = await Promise.all([KBF_AUDITS, BILLING_AUDITS].map(async (contract) => (
+  const ledgers = await Promise.all([KBF_AUDITS, INTEGRITY_AUDITS].map(async (contract) => (
     JSON.parse(await readFile(modelAuditLedgerPath(fixture.evidenceDir, 'run-7', 8453n, contract), 'utf8')) as ModelAuditLedgerV1
   )))
   assert.deepEqual(ledgers.map((ledger) => ledger.models['model-a']?.transactionHash), ['0x' + '11'.repeat(32), '0x' + '22'.repeat(32)])
@@ -970,9 +970,9 @@ test('one run goes to both contracts, each with its own verdicts, ledger and evi
 })
 
 /** A billing FAULT report, by default on agent 1 of `model-a` for overbilled input. */
-function billingEvent(auditor: string, overrides: Partial<ServiceBillingAuditedEvent> = {}): ServiceBillingAuditedEvent {
+function billingEvent(auditor: string, overrides: Partial<ServiceIntegrityAuditedEvent> = {}): ServiceIntegrityAuditedEvent {
   return {
-    agentId: 1n, serviceHash: serviceHash('model-a'), auditor, reporter: auditor, modelHash: modelHash('model-a'), verdict: BILLING_VERDICT.FAULT,
+    agentId: 1n, serviceHash: serviceHash('model-a'), auditor, reporter: auditor, modelHash: modelHash('model-a'), verdict: INTEGRITY_VERDICT.FAULT,
     faultFlags: INPUT_OVERBILL, round: 0n, reports: 1, required: 2, blockNumber: 15, logIndex: 1, transactionHash: '0x' + 'a1'.repeat(32), ...overrides,
   }
 }
@@ -980,16 +980,16 @@ function billingEvent(auditor: string, overrides: Partial<ServiceBillingAuditedE
 test('a CLEAN whose audit could not judge what a live FAULT is about stays here, while KBF V2 goes out', async (t) => {
   // This Messages seller itemises no reasoning: its output is not judged, its input and cache reads are.
   const [fixture, freeCount] = await Promise.all([1, 0].map((tokenizerInputPrice) => billingRuns(t, [{ epoch: '7', inputClean: true, tokenizerInputPrice }])))
-  const submitBeside = async (check: BillingCheckBit, validUntilEpoch: bigint, of = fixture!) => {
-    const mock = mockV2Suite({ epoch: 7n, billing: { status: () => ({ verdict: BILLING_VERDICT.FAULT, faultFlags: billingFlag(check), epoch: 6n, validUntilEpoch }) } })
+  const submitBeside = async (check: IntegrityCheckBit, validUntilEpoch: bigint, of = fixture!) => {
+    const mock = mockV2Suite({ epoch: 7n, billing: { status: () => ({ verdict: INTEGRITY_VERDICT.FAULT, faultFlags: integrityFlag(check), epoch: 6n, validUntilEpoch }) } })
     const { dropped } = await submitFixture(of, mock.suite, { runId: 'run-7', target: { kind: 'local-test' as const, directory: join(of.evidenceDir, '..', `published-${check}-${validUntilEpoch}`) } })
     return [mock.calls.length, billingRows(mock.billingCalls), dropped.map((row) => row.code)]
   }
-  const CLEAN = [[7n, [[1n, BILLING_VERDICT.CLEAN, 0]]]]
-  assert.deepEqual(await submitBeside(BILLING_CHECK.OUTPUT_OVERBILL, 8n), [1, [], ['live-fault-unjudged']])
-  assert.deepEqual((await submitBeside(BILLING_CHECK.IMPOSSIBLE_CACHE, 8n))[1], CLEAN)
-  assert.deepEqual((await submitBeside(BILLING_CHECK.TOKENIZER, 8n))[1], CLEAN)
-  assert.deepEqual(await submitBeside(BILLING_CHECK.TOKENIZER, 8n, freeCount), [1, [], ['live-fault-unjudged']], 'the buyer paid nothing for the count that matched')
+  const CLEAN = [[7n, [[1n, INTEGRITY_VERDICT.CLEAN, 0]]]]
+  assert.deepEqual(await submitBeside(INTEGRITY_CHECK.OUTPUT_OVERBILL, 8n), [1, [], ['live-fault-unjudged']])
+  assert.deepEqual((await submitBeside(INTEGRITY_CHECK.IMPOSSIBLE_CACHE, 8n))[1], CLEAN)
+  assert.deepEqual((await submitBeside(INTEGRITY_CHECK.TOKENIZER, 8n))[1], CLEAN)
+  assert.deepEqual(await submitBeside(INTEGRITY_CHECK.TOKENIZER, 8n, freeCount), [1, [], ['live-fault-unjudged']], 'the buyer paid nothing for the count that matched')
 })
 
 test('a first look raises no billing FAULT on replies the buyer paid nothing for, and does on the paid ones after a free allowance', async (t) => {
@@ -1003,11 +1003,11 @@ test('a first look raises no billing FAULT on replies the buyer paid nothing for
     sent({ overheadAt: 0 }), sent({ cache: 'blind', freeReplies: true }), sent({ overheadAt: 1 }), sent({ cache: 'blind' }), sent({ overbills: true, freeReplies: 10 }),
     sent({ overread: 1.5, freeReplies: 10 }),
   ])
-  for (const rows of [free, freeCache]) assert.deepEqual(rows, [[7n, [[1n, BILLING_VERDICT.UNDETERMINED, 0]]]])
+  for (const rows of [free, freeCache]) assert.deepEqual(rows, [[7n, [[1n, INTEGRITY_VERDICT.UNDETERMINED, 0]]]])
   // More tokens reported as cached than were sent, on each paid reply too, which the input finding does not see.
-  for (const rows of [paidCache, overread]) assert.deepEqual(rows, [[7n, [[1n, BILLING_VERDICT.FAULT, billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)]]]])
-  assert.deepEqual(paid, [[7n, [[1n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
-  assert.deepEqual(allowance, [[7n, [[1n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]], 'the first ten replies were free')
+  for (const rows of [paidCache, overread]) assert.deepEqual(rows, [[7n, [[1n, INTEGRITY_VERDICT.FAULT, integrityFlag(INTEGRITY_CHECK.IMPOSSIBLE_CACHE)]]]])
+  assert.deepEqual(paid, [[7n, [[1n, INTEGRITY_VERDICT.FAULT, INPUT_OVERBILL]]]])
+  assert.deepEqual(allowance, [[7n, [[1n, INTEGRITY_VERDICT.FAULT, INPUT_OVERBILL]]]], 'the first ten replies were free')
 })
 
 test('--run-id of the epoch before is an error, for the billing audits too', async (t) => {
@@ -1019,12 +1019,12 @@ test('--run-id of the epoch before is an error, for the billing audits too', asy
   assert.deepEqual([mock.calls.length, billingRows(mock.billingCalls).map(([epoch]) => epoch)], [1, [7n]], 'only this epoch\'s run is sent')
 })
 
-test('a missing billing role or a failing billing read never stops KBF V2', async (t) => {
+test('a missing integrity role or a failing billing read never stops KBF V2', async (t) => {
   const refused = await billingRuns(t, [{ epoch: '7' }])
   const noRole = mockV2Suite({ epoch: 7n, billing: { canAct: () => false } })
   const { value, lines } = await captured(() => submitFixture(refused, noRole.suite))
   assert.deepEqual([noRole.calls.length, noRole.billingCalls.length, value.tally?.submitted, value.billing], [1, 0, 1, []])
-  assert.ok(lines.some((line) => /has no billing role in epoch 7/.test(line)))
+  assert.ok(lines.some((line) => /has no integrity role in epoch 7/.test(line)))
   assert.equal(await unsentEpochRuns(refused.evidenceDir, '7'), null, 'a role this auditor does not hold leaves nothing unsent')
 
   const broken = await billingRuns(t, [{ epoch: '7' }])
@@ -1097,7 +1097,7 @@ test('one contract\'s audits are prepared without reading the other one\'s repor
   await assert.rejects(prepare('kbf', { kbfReadFails: () => true }), /kbf rpc down/)
 })
 
-test('an auditor with the billing role alone sends its billing audits while the KBF V2 reports cannot be read', async (t) => {
+test('an auditor with the integrity role alone sends its billing audits while the KBF V2 reports cannot be read', async (t) => {
   const fixture = await billingRuns(t, [{ epoch: '7' }])
   const mock = mockV2Suite({ epoch: 7n, canAct: false, billing: {}, kbfReadFails: () => true })
   const sent = await submitFixture(fixture, mock.suite)
@@ -1240,10 +1240,10 @@ test('a billing confirmation offered beside the seller\'s latest result answers 
   clean.billing = await signedBilling({ audit: clean, behaviour: { protocols: ['anthropic-messages'], cache: 'exact' } })
   const { mock, dropped } = await submit([clean, await overbilled({ auditSalt: 'report', offeredAsAlternate: true, ...confirming })])
   assert.deepEqual(dropped, [])
-  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
+  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, INTEGRITY_VERDICT.FAULT, INPUT_OVERBILL]]]])
   // KBF V2 has no report waiting, so it gets the latest result.
   assert.deepEqual(mock.calls.map((call) => call.serviceResults.map((row) => [row.agentId, row.verdict])), [[[2n, VERIFIER_VERDICT.SAME]]])
-  const ledger = JSON.parse(await readFile(modelAuditLedgerPath(evidenceDir, 'run-1', 8453n, BILLING_AUDITS), 'utf8')) as ModelAuditLedgerV1
+  const ledger = JSON.parse(await readFile(modelAuditLedgerPath(evidenceDir, 'run-1', 8453n, INTEGRITY_AUDITS), 'utf8')) as ModelAuditLedgerV1
   const { results } = JSON.parse(await readFile(ledger.models[WAITING_MODEL]!.evidencePath, 'utf8')) as PreparedModelAudit['evidence']
   assert.deepEqual(results.map((row) => [row.agentId, row.confirmation?.auditor, row.confirmation?.sameCheck]), [['2', first.address, 'billing']])
 })
@@ -1267,8 +1267,8 @@ test('a billing confirmation whose every reply was free never clears the input F
   assert.deepEqual(await confirmedBy('run-1', free), [[], ['repeated-test-open']])
   // Nor does an input overhead pass of a seller whose price was 0, with no allowance named.
   assert.deepEqual(await confirmedBy('run-1b', free, 0), [[], ['repeated-test-open']])
-  assert.deepEqual(await confirmedBy('run-1c', free, 1), [[[7n, [[2n, BILLING_VERDICT.CLEAN, 0]]]], []], 'a paid one does')
-  assert.deepEqual(await confirmedBy('run-2', {}), [[[7n, [[2n, BILLING_VERDICT.CLEAN, 0]]]], []], 'an honest one the buyer paid clears it')
+  assert.deepEqual(await confirmedBy('run-1c', free, 1), [[[7n, [[2n, INTEGRITY_VERDICT.CLEAN, 0]]]], []], 'a paid one does')
+  assert.deepEqual(await confirmedBy('run-2', {}), [[[7n, [[2n, INTEGRITY_VERDICT.CLEAN, 0]]]], []], 'an honest one the buyer paid clears it')
 })
 
 test('a billing confirmation that raised another bit than the waiting FAULT never takes the place of a result that confirms it', async (t) => {
@@ -1277,23 +1277,23 @@ test('a billing confirmation that raised another bit than the waiting FAULT neve
   const otherBit: FixtureAudit = { ...base, verdict: 'DIFF', questionsVerdict: 'SAME', auditSalt: 'report', offeredAsAlternate: true, ...confirming }
   otherBit.billing = await signedBilling({ audit: otherBit, behaviour: { protocols: ['anthropic-messages'], cache: 'blind' } })
   const { mock, dropped } = await submit([await overbilled(), otherBit])
-  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
+  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, INTEGRITY_VERDICT.FAULT, INPUT_OVERBILL]]]])
   assert.deepEqual(dropped.filter((row) => row.audit === 'billing'), [])
 })
 
 test('a confirmation repeats the test that proved the bit waiting, also when the billing test flagged only an observed bit', async (t) => {
   const { overbilled, submit, firstFlags } = await waitingBillingFault(t, { outputObserved: true })
-  assert.equal(firstFlags, INPUT_OVERBILL | billingFlag(BILLING_CHECK.OUTPUT_OVERBILL))
+  assert.equal(firstFlags, INPUT_OVERBILL | integrityFlag(INTEGRITY_CHECK.OUTPUT_OVERBILL))
   // The first evidence has both tests flagged, but the FAULT waits for the input alone: `verifier run` asks for that test only.
   const confirming = { confirmsDiff: true as const, confirming: { checks: ['input-overhead' as const], reportedAt: atEpochTime('00:10:00') } }
   const { mock, dropped, unsent } = await submit([await overbilled(confirming)])
   assert.deepEqual([dropped.filter((row) => row.audit === 'billing'), unsent], [[], []])
-  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
+  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, INTEGRITY_VERDICT.FAULT, INPUT_OVERBILL]]]])
 })
 
 test('a billing FAULT that names a bit its evidence does not prove is not confirmed, read before the preparation or right before the send', async (t) => {
   const { overbilled, confirming, submit } = await waitingBillingFault(t)
-  const unproven = INPUT_OVERBILL | billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
+  const unproven = INPUT_OVERBILL | integrityFlag(INTEGRITY_CHECK.IMPOSSIBLE_CACHE)
   const early = await submit([await overbilled(confirming)], undefined, { runId: 'run-1', completedAt: '01:30:00', names: () => unproven })
   assert.deepEqual([early.mock.billingCalls, early.dropped.filter((row) => row.audit === 'billing').map((row) => [row.code, row.held])], [[], [['confirmation-hold', true]]])
   assert.match(early.dropped.find((row) => row.audit === 'billing')!.reason, /does not support every check its report names/)
@@ -1312,13 +1312,13 @@ test('an offered result no billing test ran for never takes the place of the sel
     // Its questions say SAME, but a confirmation of a billing report is decided by the billing test alone.
     { ...base, verdict: 'UNDETERMINED', questionsVerdict: 'SAME', auditSalt: 'report', offeredAsAlternate: true, ...confirming },
   ], '23:50:00')
-  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, BILLING_VERDICT.FAULT, INPUT_OVERBILL]]]])
+  assert.deepEqual(billingRows(mock.billingCalls), [[7n, [[2n, INTEGRITY_VERDICT.FAULT, INPUT_OVERBILL]]]])
   assert.deepEqual(dropped.filter((row) => row.audit === 'billing'), [])
 })
 
 for (const [name, decided, open, sent] of [
-  ['the questions flag again and the billing test stays open', 'kbf', 'billing', { kbf: VERIFIER_VERDICT.DIFF, billing: BILLING_VERDICT.UNDETERMINED }],
-  ['the billing test flags again and the questions stay open', 'billing', 'kbf', { kbf: VERIFIER_VERDICT.UNDETERMINED, billing: BILLING_VERDICT.FAULT }],
+  ['the questions flag again and the billing test stays open', 'kbf', 'billing', { kbf: VERIFIER_VERDICT.DIFF, billing: INTEGRITY_VERDICT.UNDETERMINED }],
+  ['the billing test flags again and the questions stay open', 'billing', 'kbf', { kbf: VERIFIER_VERDICT.UNDETERMINED, billing: INTEGRITY_VERDICT.FAULT }],
 ] as const) {
   test(`a confirmation for both contracts, ${name}: asked again with the decided part kept, held on both, and sent whole at its last attempt`, async (t) => {
     const { base, overbilled, submit, evidenceDir } = await waitingBillingFault(t, { kbfToo: true })
@@ -1350,7 +1350,7 @@ for (const [name, decided, open, sent] of [
 }
 
 for (const [name, failure, sent] of [
-  ['the seller did not answer the billing test', { unavailable: true }, [BILLING_VERDICT.UNDETERMINED]],
+  ['the seller did not answer the billing test', { unavailable: true }, [INTEGRITY_VERDICT.UNDETERMINED]],
   // This auditor's own failure says nothing about the seller, also when another billing test passed.
   ['this auditor had no reference for the billing test', { referenceFails: true }, []],
 ] as const) test(`a confirmation for both contracts whose questions an extra set decided is final when ${name}: no second audit, and its DIFF is sent`, async (t) => {
@@ -1385,7 +1385,7 @@ test('a confirmation for both contracts whose questions the auditor itself could
   const [cell] = [...(await loadEpochState(evidenceDir, '7')).reportCells!.values()]
   assert.deepEqual([cell!.blame, cell!.attempts], ['auditor', 0])
   const { mock } = await submit([], '23:50:00', { runId: 'run-2', completedAt: '01:46:00', merged: true })
-  assert.deepEqual([mock.calls, mock.billingCalls.flatMap((call) => call.serviceResults.map((row) => row.verdict))], [[], [BILLING_VERDICT.FAULT]])
+  assert.deepEqual([mock.calls, mock.billingCalls.flatMap((call) => call.serviceResults.map((row) => row.verdict))], [[], [INTEGRITY_VERDICT.FAULT]])
 })
 
 test('a dry run counts a row as sent when either contract takes it', () => {

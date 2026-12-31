@@ -188,8 +188,8 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
     throw new Error(`${auditor} holds no auditor role in epoch ${epoch}`)
   }
   // While the owner has the billing audits in no registry slot, an auditor of theirs still passes the others' posts on.
-  const attached = suite.billing !== null && await suite.billingAttached()
-  const isAudited = ({ role }: ExchangeModule) => (role === AUDITOR_ROLE.BILLING ? attached : role !== AUDITOR_ROLE.TEE_ATTESTATION || suite.tee !== null)
+  const attached = suite.integrity !== null && await suite.integrityAttached()
+  const isAudited = ({ role }: ExchangeModule) => (role === AUDITOR_ROLE.INTEGRITY ? attached : role !== AUDITOR_ROLE.TEE_ATTESTATION || suite.tee !== null)
   const modules: ExchangeModule[] = []
   for (const module of MODULES) if (isAudited(module) && await holds(module.role)) modules.push(module)
   if (!(signer instanceof BaseWallet)) throw new Error('the auditor channel needs the signer\'s own key')
