@@ -6,7 +6,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-## 2026-12-31 — CLI 0.1.294, Node 0.2.216, Desktop 0.2.122
+## 2026-12-31 — CLI 0.1.294, Node 0.2.216
 
 ### Packages
 
@@ -36,10 +36,6 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/provider-venice-video@0.1.46`
 - `@antseed/relay@0.1.5`
 - `@antseed/web-sdk@0.1.71`
-
-### Desktop
-
-- `@antseed/desktop@0.2.122`
 
 ### Added
 
@@ -94,10 +90,6 @@ This project uses selective package publishing. Each release entry lists the pub
   - Mixed versions keep working: a seller bills the lower, corrected count, which an older buyer accepts. A buyer judges an older seller's charge for such an answer by the older count, including an answer the corrected count prices at zero, and an older colony-pool seller's charge by the worker's authenticated usage read the older way, so neither is refused with HTTP 402 once the overdraft window is used up.
   - Verifier evidence stored before the change, with the cached tokens added, still validates and can be submitted when every count in it was read the same way. The audit rules move to verifier compat 6.
 - Verifiers (CLI): a seller that lists an audited model under two spellings, such as `gpt-6.2-sol` and `gpt-6-2-sol`, is no longer `UNDETERMINED` with `response_auth_invalid`. The buyer may send the audit's request under the seller's other spelling, and the seller signs the name it was sent. The signature check now accepts any spelling of the audited model, by the same rule that finds its sellers.
-- Desktop: chat answers hide Nano addresses (`nano_...` and the older `xrb_...`) until you click them, on screen and in a copy, as they do for other wallet addresses. (#2289, @alexanderludwig)
-- Desktop: chat answers show git commits and MD5, SHA-1 and SHA-256 checksums in hex. About 1 in 13 commits and 1 in 8 MD5 checksums were shown and copied as `[address hidden]`. (#2292, @alexanderludwig)
-- Desktop: in manual approval mode, chat runs a shell or git command without asking only when it is read-only, judged on the arguments the program receives (however they are quoted). A read-only pipeline, such as `git log --format='%h %s' | head` or `grep 'a|b' f | wc -l`, still runs without asking. A pipeline with a stage that is not read-only or not recognized, a chained command, a redirect, an env prefix, a computed word, a shell glob that may expand to an option, a git glob outside pathspecs after `--`, and forms that write or run a program (`sed -i`, `awk` pipes, `rg --pre`, `find -exec`) ask every time, and no saved grant covers them. `git log --output` and `git diff --ext-diff` are not treated as git reads. (#2266, @kotevcode)
-- Desktop: a git command that changes something (a `git config` write, `git branch <name>`, `git remote add`, a commit or a push) is no longer auto-approved as a read. It asks first, and a saved "always allow git changes" still covers it when it runs on its own. A recognized transport command (clone, fetch, pull, push, ls-remote, archive, `remote add -f`, `submodule add`) with an explicit ssh destination falls under the network grant instead; a named remote is not resolved, so it stays a git change. A git command with an option the policy can't read, or given twice or with its opposite, asks every time. A plain `git config <key>` read no longer asks, and a Telegram approval offers "Always allow" only when it can be saved. (#2266, @kotevcode)
 
 ## 2026-12-28 — CLI 0.1.293, Node 0.2.215
 
