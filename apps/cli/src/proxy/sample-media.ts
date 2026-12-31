@@ -19,11 +19,14 @@ const SAMPLE_MP4 = Buffer.from(
 const VIDEO_INPUT_FIELDS: Record<VideoInputKind, readonly string[]> = {
   first_frame: ['image_url', 'start_image_url', 'first_frame_url', 'first_image_url'],
   last_frame: ['end_image_url', 'tail_image_url', 'last_frame_url', 'last_image_url'],
-  reference_image: ['reference_image_urls', 'reference_image_url', 'ref_image_urls', 'image_urls', 'image_url'],
+  reference_image: ['reference_image_urls', 'reference_image_url', 'ref_image_urls', 'image_urls', 'image_url', 'elements'],
   video: ['video_url'],
   reference_video: ['reference_video_urls', 'video_urls'],
   audio: ['audio_url', 'reference_audio_urls', 'audio_urls'],
 }
+
+/** The longest video a seller can list. */
+const MAX_SECONDS = 3600
 
 function uint32(value: number): Buffer {
   const bytes = Buffer.alloc(4)
@@ -56,14 +59,33 @@ function sampleAudio(seconds: number): string {
   return `data:audio/wav;base64,${wav.toString('base64')}`
 }
 
-/** The media a seller's video model requires on every create, each in the field the seller announces for it. */
-export function sampleVideoInputs(capabilities: CatalogServiceCapabilities | undefined, seconds: number): Record<string, string | string[]> {
-  return Object.fromEntries((capabilities?.video?.requiredInputs ?? []).map((kind) => {
+/**
+ * The media a seller's video model requires on every create, each in the field the seller announces for it.
+ * Throws on options no seller can announce, which a saved peer may still hold.
+ */
+export function sampleVideoInputs(capabilities: CatalogServiceCapabilities | undefined, seconds: number): Record<string, unknown> {
+  const required = capabilities?.video?.requiredInputs ?? []
+  if (!Array.isArray(required) || !required.every((kind) => Object.hasOwn(VIDEO_INPUT_FIELDS, kind))) throw new Error('invalid video.requiredInputs')
+  if (required.length === 0) return {}
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_SECONDS) throw new Error('invalid video.durationsSeconds')
+
+  const fieldFor = (kind: VideoInputKind, imageUrlLast = false) => {
     const fields = VIDEO_INPUT_FIELDS[kind]
-    const field = fields.find((name) => capabilities?.supportedParameters?.includes(name)) ?? fields[0]!
+    const ordered = imageUrlLast ? [...fields.filter((name) => name !== 'image_url'), 'image_url'] : fields
+    return ordered.find((name) => capabilities?.supportedParameters?.includes(name)) ?? fields[0]!
+  }
+  // `image_url` is the character or style of an edit and the opening frame of any other video, unless the seller lists no other field.
+  const isEdit = required.includes('video')
+  const referenceField = fieldFor('reference_image', !isEdit)
+  const image = `data:image/png;base64,${SAMPLE_PNG.toString('base64')}`
+  return Object.fromEntries(required.map((kind) => {
+    const field = kind === 'reference_image' ? referenceField
+      : kind === 'first_frame' ? fieldFor(kind, isEdit || (required.includes('reference_image') && referenceField === 'image_url'))
+        : fieldFor(kind)
+    if (field === 'elements') return [field, [{ frontal_image_url: image, reference_image_urls: [image] }]]
     const media = kind === 'audio' ? sampleAudio(seconds)
       : kind === 'video' || kind === 'reference_video' ? sampleVideo(seconds)
-        : `data:image/png;base64,${SAMPLE_PNG.toString('base64')}`
+        : image
     return [field, field.endsWith('_urls') ? [media] : media]
   }))
 }

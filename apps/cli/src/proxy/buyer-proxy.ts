@@ -2205,7 +2205,8 @@ export class BuyerProxy {
   /**
    * The buyer's router's answer with no request to judge, for a list or a preview: it is asked about a sample
    * one, of the offer's own kind unless `protocol` names it. An image model that takes an input image is usable
-   * when either image request is. A sample the router fails on is refused, so one offer can't fail a whole list.
+   * when either image request is. An offer no sample can be made for, or whose sample the router fails on, is
+   * refused, so one can't fail a whole list.
    */
   private _sampleCheck(protocol: ServiceApiProtocol | null = null): OfferCheck {
     const router = this._node.router as BuyerPolicyRouter | null
@@ -2215,11 +2216,14 @@ export class BuyerProxy {
         return { request, allowed: guardedRouterCheck(request, peer, () => peerAllowedByPolicy(router, request, peer), false) }
       }
       const kind = protocol ?? offer.protocol
-      const first = ask(sampleRequest(offer.serviceId, kind, offer.capabilities))
-      if (first.allowed || kind !== 'openai-images'
-        || findMissingRequiredParameters(peer, offer.provider, offer.serviceId, ['image'], true).length > 0) return first
-      const edit = ask(sampleImageEdit(offer.serviceId))
-      return edit.allowed ? edit : first
+      const plain = withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider)
+      return guardedRouterCheck(plain, peer, () => {
+        const first = ask(sampleRequest(offer.serviceId, kind, offer.capabilities))
+        if (first.allowed || kind !== 'openai-images'
+          || findMissingRequiredParameters(peer, offer.provider, offer.serviceId, ['image'], true).length > 0) return first
+        const edit = ask(sampleImageEdit(offer.serviceId))
+        return edit.allowed ? edit : first
+      }, { request: plain, allowed: false })
     }
   }
 

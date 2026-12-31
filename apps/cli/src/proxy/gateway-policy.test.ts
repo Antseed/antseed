@@ -2935,6 +2935,71 @@ test('a router that reads what a request of each kind needs lists and previews i
 })
 
 for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5], ['venice-video', '/api/v1/video/queue', '5s']] as const) {
+  for (const [name, requiredInputs, media] of [
+    ['a reference and a first frame', ['video', 'reference_image', 'first_frame'], { image_url: 'a', start_image_url: 'b' }],
+    ['a first frame beside an optional reference', ['video', 'first_frame'], { start_image_url: 'b' }],
+    ['reference elements', ['video', 'reference_image'], { elements: [{ frontal_image_url: 'a' }] }],
+  ] as Array<[string, string[], Record<string, unknown>]>) {
+    test(`a router that needs every input a ${protocol} edit requires lists, previews and routes it: ${name}`, async (t) => {
+      const seller = {
+        ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+        providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } },
+        providerServiceCapabilities: { openai: { services: { 'some-model': {
+          video: { inputs: ['video', 'reference_image', 'first_frame'], requiredInputs, durationsSeconds: [5] },
+          supportedParameters: ['prompt', 'duration', 'video_url', ...('elements' in media ? ['elements'] : ['image_url', 'start_image_url'])],
+        } } } },
+      } as PeerInfo
+      const h = await startHarness(t, [seller, makePeer('c', { input: 1, output: 1, trust: 80 })])
+      h.node.router = {
+        allowsPeerForPolicy: (req: SerializedHttpRequest) => {
+          const body = JSON.parse(Buffer.from(req.body).toString('utf8'))
+          return req.path === '/v1/chat/completions'
+            || (!!body.video_url && Object.keys(media).every((field) => field === 'elements' ? !!body.elements?.[0]?.frontal_image_url : typeof body[field] === 'string'))
+        },
+        onResult: () => {},
+      }
+      const list = await (await fetch(`${h.url}/v1/models`)).json() as { data: Array<{ id: string }> }
+      assert.deepEqual(list.data.map((entry) => entry.id).sort(), ['gpt-5', 'some-model'])
+      assert.deepEqual(await previewed(h, 'some-model'), [true])
+      for (const pin of [{}, { 'x-antseed-pin-peer': seller.peerId }] as Array<Record<string, string>>) {
+        const res = await fetch(`${h.url}${path}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...pin },
+          body: JSON.stringify({ model: 'some-model', prompt: 'An ant', duration, video_url: 'v', ...media }),
+        })
+        assert.equal(res.status, 200, await res.text())
+      }
+    })
+  }
+
+  for (const [name, video] of [
+    ['an unknown required input', { requiredInputs: ['other'] }],
+    ['a required input that is no list', { requiredInputs: 'video' }],
+    ['a negative source length', { requiredInputs: ['video'], durationsSeconds: [-1] }],
+    ['a source length past 32 bits', { requiredInputs: ['video'], durationsSeconds: [4294967296] }],
+    ['a negative audio length', { requiredInputs: ['audio'], durationsSeconds: [-1] }],
+    ['a huge audio length', { requiredInputs: ['audio'], durationsSeconds: [1e20] }],
+    ['a fraction of a second', { requiredInputs: ['audio'], durationsSeconds: [1.5] }],
+  ] as Array<[string, object]>) {
+    test(`a saved ${protocol} offer with ${name} is left out after a restart, and the other models stay listed`, async (t) => {
+      const h = await startHarness(t, [])
+      const saved = {
+        ...makePeer('a', { input: 1, output: 1, trust: 80 }),
+        providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } },
+        providerServiceCapabilities: { openai: { services: { 'some-model': { video } } } },
+      }
+      const proxy = h.proxy as any
+      await writeFile(proxy._stateFile, JSON.stringify({ peersUpdatedAt: Date.now(), discoveredPeers: [saved, makePeer('c', { input: 1, output: 1, trust: 80 })] }))
+      await proxy._hydratePeersFromStateFile()
+      delete proxy._getPeers
+      const list = await fetch(`${h.url}/v1/models`)
+      assert.equal(list.status, 200, await list.clone().text())
+      assert.deepEqual((await list.json() as { data: Array<{ id: string }> }).data.map((entry) => entry.id), ['gpt-5'])
+      assert.deepEqual(await previewed(h, 'some-model'), [false])
+      assert.deepEqual(await previewed(h, 'gpt-5'), [true])
+    })
+  }
+
   test(`a router that needs the media a ${protocol} model requires lists, previews and routes it`, async (t) => {
     const chatSeller = makePeer('c', { input: 1, output: 1, trust: 80 })
     const isImage = (value: unknown) => typeof value === 'string' && value.startsWith('data:image/png;base64,') && value.length > 60
@@ -2952,6 +3017,9 @@ for (const [protocol, path, duration] of [['fal-video', '/fal/v1/video/queue', 5
       // The seller measures these: each is as long as the duration beside it.
       [['video'], undefined, (body) => isVideo(body.video_url)],
       [['first_frame', 'audio'], undefined, (body) => isImage(body.image_url) && isAudio(body.audio_url)],
+      // Two images in one create go in two fields, whichever input is listed first.
+      [['first_frame', 'reference_image'], ['image_url', 'start_image_url'], (body) => isImage(body.image_url) && isImage(body.start_image_url)],
+      [['first_frame', 'reference_image'], ['image_url', 'elements'], (body) => isImage(body.image_url) && isImage(body.elements[0].frontal_image_url)],
     ] as Array<[string[], string[] | undefined, (body: any) => boolean, object?]>) {
       const seller = {
         ...makePeer('a', { input: 1, output: 1, trust: 80 }),
