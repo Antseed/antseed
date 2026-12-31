@@ -1716,7 +1716,9 @@ describe('ant-agent usage and framing regressions', () => {
 
   it.each((['stops', 'fails'] as const).flatMap((end) => [undefined, { prompt_tokens: 10, completion_tokens: 2 }].map((own) => [end, own] as const)))('an answer (chat) that %s after two tool rounds costs what it reported itself, or the estimate of its text: %j', async (end, own) => {
     const last = sse([[null, chatEvent({ delta: { role: 'assistant', content: 'It is 42.' }, finish_reason: null }, own ? { usage: own } : {})]]) + (end === 'fails' ? sse([[null, { error: { message: 'busy' } }]]) : '');
-    for (const provide of [scripted([chatRound, chatRound, last].map((body) => ({ body }))), returning([chatRound, chatRound, last]), returning([chatRound, chatRound, last], 1)]) {
+    // Some upstreams report usage in every chunk, also before the call.
+    const round = sse([[null, chatEvent({ delta: { role: 'assistant', content: '' }, finish_reason: null }, chatUsage)]]) + chatRound;
+    for (const provide of [scripted([round, round, last].map((body) => ({ body }))), returning([round, round, last]), returning([round, round, last], 1)]) {
       const { req, returned, received } = await run(provide, PATHS.chat, 2);
       const price = own ? 60 : cost(req.body, encoder.encode(last));
       expect(price).toBeLessThan(1000);
