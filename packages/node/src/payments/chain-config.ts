@@ -195,6 +195,17 @@ export function getChainConfig(chainId?: ChainId | string): ChainConfig {
 }
 
 /**
+ * Whether `channelsAddress` is the AntseedChannels contract a chain config
+ * deploys on `evmChainId`. Any other address may be a seller facade in front
+ * of it, which only a probe of the contract tells.
+ */
+export function isDeployedChannelsContract(evmChainId: number, channelsAddress: string): boolean {
+  const address = channelsAddress.toLowerCase();
+  return Object.values(CHAIN_CONFIGS).some((chain) =>
+    chain.evmChainId === evmChainId && chain.channelsContractAddress.toLowerCase() === address);
+}
+
+/**
  * The recognized-usage stack is recorded in the deployment ledger as soon as
  * it is deployed (before cutover). Expose those addresses through the
  * individual `*Address` fields so clients can read the new contracts in both

@@ -9,6 +9,7 @@ import {
   type KeyObject,
 } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
+import { extractUsageBeforeDetailsSubset } from '@antseed/api-adapter';
 import { type ResponseUsage, UsageTally } from '@antseed/buyer-core/response-usage';
 import { getAddress, getBytes, keccak256, solidityPacked, verifyMessage } from 'ethers';
 import type { DeviceAttestation } from './apple-attestation.js';
@@ -633,6 +634,8 @@ export class ResponseOpener {
   private buffer = '';
   private complete = false;
   private readonly authenticatedUsage = new UsageTally();
+  /** The same authenticated usage as a seller from before the details subset reads it (`extractUsageBeforeDetailsSubset`). */
+  private readonly authenticatedUsageBeforeDetailsSubset = new UsageTally(extractUsageBeforeDetailsSubset);
   private readonly clearUsage = new UsageTally();
 
   /** The response's own key, once its worker and salt arrived. */
@@ -665,10 +668,15 @@ export class ResponseOpener {
   /**
    * The tokens the usage inside the ciphertext reports, and those the usage the pool saw in the clear
    * reports (they should match), each read as the seller bills it (UsageTally); null where none.
+   * `authenticatedBeforeDetailsSubset` is the ciphertext's usage as a pool seller on an older release bills it.
    */
-  get usage(): { authenticated: ResponseUsage | null; clear: ResponseUsage | null } {
+  get usage(): { authenticated: ResponseUsage | null; authenticatedBeforeDetailsSubset: ResponseUsage | null; clear: ResponseUsage | null } {
     const read = (tally: UsageTally) => (tally.reported ? tally.usage : null);
-    return { authenticated: read(this.authenticatedUsage), clear: read(this.clearUsage) };
+    return {
+      authenticated: read(this.authenticatedUsage),
+      authenticatedBeforeDetailsSubset: read(this.authenticatedUsageBeforeDetailsSubset),
+      clear: read(this.clearUsage),
+    };
   }
 
   /**
@@ -694,7 +702,10 @@ export class ResponseOpener {
     this.answeredBy = named.worker;
     this.complete = true;
     const usage = usageOf(plaintext.toString('utf-8'));
-    if (usage) this.authenticatedUsage.add({ usage });
+    if (usage) {
+      this.authenticatedUsage.add({ usage });
+      this.authenticatedUsageBeforeDetailsSubset.add({ usage });
+    }
     if (parsed.usage && typeof parsed.usage === 'object') this.clearUsage.add({ usage: parsed.usage });
     return new Uint8Array(plaintext);
   }
@@ -737,7 +748,10 @@ export class ResponseOpener {
       }
       const innerData = eventData(plaintext);
       const usage = innerData ? usageOf(innerData) : null;
-      if (usage) this.authenticatedUsage.add({ usage });
+      if (usage) {
+        this.authenticatedUsage.add({ usage });
+        this.authenticatedUsageBeforeDetailsSubset.add({ usage });
+      }
       out += `${plaintext}\n\n`;
     }
     return new TextEncoder().encode(out);
