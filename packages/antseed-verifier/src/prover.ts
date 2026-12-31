@@ -9,6 +9,8 @@ import { withProviderCode } from './provider-code.js'
 import { loadAdapter } from './adapters/index.js'
 import {
   CHANNEL_BINDING_HEADER,
+  MAX_ATTEST_RESPONSE_BYTES,
+  SELLER_BOUND_CAP_ID,
   VERIFIER_ID,
   decodeAttestRequest,
   encodeAttestResponse,
@@ -50,10 +52,10 @@ const PROVIDER_CLAIMS_FIELD = 'ANTSEED_VERIFIER_PROVIDER_CLAIMS_FIELD'
 const PROVIDER_BINDING_SCHEME = 'ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME'
 const PROVIDER_BINDING_PUBKEY_FIELD = 'ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD'
 
-const SELLER_BOUND_ID = 'seller-bound'
-
 /** How old a round may get while it waits for the proof of the provider's code. Buyers give up after 30 s. */
 const PROOF_DEADLINE_MS = 8_000
+/** What the seller-bound entry adds to a response, with room to spare. */
+const SIGNATURE_ROOM_BYTES = 1024
 
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -254,6 +256,10 @@ const prover: Prover = {
     const addProof = async (): Promise<void> => {
       if (!proving) return
       const bytes = await proving
+      if (encodeAttestResponse({ ...evidence, [PROVIDER_TEE_CAP_ID]: bytes }).length > MAX_ATTEST_RESPONSE_BYTES - SIGNATURE_ROOM_BYTES) {
+        log.push(`[${VERIFIER_ID}] provider code proof left out: the response would be too large for buyers\n`)
+        return
+      }
       evidence[PROVIDER_TEE_CAP_ID] = bytes
       config[evidenceConfigKey(PROVIDER_TEE_CAP_ID)] = Buffer.from(bytes).toString('base64')
     }
@@ -263,7 +269,7 @@ const prover: Prover = {
       if (!caps.includes(cap.id) || !cap.collect) continue
       shape += ` ${cap.id}`
       if (evidence[cap.id]) continue // already provided by the adapter
-      if (cap.id === SELLER_BOUND_ID) await addProof() // it signs over the whole bundle
+      if (cap.id === SELLER_BOUND_CAP_ID) await addProof() // it signs over the whole bundle
       try {
         const bytes = await cap.collect({ nonce, peerId, config, sign })
         evidence[cap.id] = bytes
@@ -277,7 +283,7 @@ const prover: Prover = {
       }
     }
 
-    if (!evidence[SELLER_BOUND_ID]) await addProof()
+    if (!evidence[SELLER_BOUND_CAP_ID]) await addProof()
 
     // One-line collection summary, so the seller sees which caps produced evidence this round.
     const collected = Object.keys(evidence)

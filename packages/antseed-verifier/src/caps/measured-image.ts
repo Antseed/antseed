@@ -35,7 +35,7 @@ export interface ApprovedMeasurement {
 }
 
 export interface MeasuredImagePolicy {
-  approvedMeasurements?: readonly ApprovedMeasurement[]
+  approvedMeasurements?: ApprovedMeasurement[]
 }
 
 function hex(b: Uint8Array): string {
@@ -90,7 +90,9 @@ export const measuredImageCapability: Capability = {
     const failed: string[] = []
     for (const { code, origins, provider: name = 'provider' } of found) {
       // Part of the proof is only the word of the seller node that fetched it, so it must be verified.
-      const checked = origins === undefined ? { error: 'its entry names no origins' } : await checkProviderCode(code!, p, p.td.rtMr3)
+      const checked = origins === undefined || code === undefined
+        ? { error: 'its entry names no origins' }
+        : await checkProviderCode(code, p, p.td.rtMr3)
       if ('runs' in checked) return { claim, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
       failed.push(`${name}: its origin and base system match, but not its public code: ${checked.error}`)
     }

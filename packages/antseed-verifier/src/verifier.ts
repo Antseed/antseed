@@ -18,6 +18,7 @@ import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { readApprovedNodeBuilds } from './approved-node-measurements.js'
 import {
   NONCE_BYTES,
+  SELLER_BOUND_CAP_ID,
   VERIFIER_ID,
   claimId,
   decodeAttestResponse,
@@ -34,7 +35,6 @@ import {
 
 /** measured-image derives from (targets) the provider quote; it has no own evidence. */
 const MEASURED_IMAGE_ID = 'seller-provider-measured-image'
-const SELLER_BOUND_ID = 'seller-bound'
 
 /**
  * The caps that must pass for ok=true. It defaults to the seller node's genuine TDX hardware
@@ -45,7 +45,7 @@ const SELLER_BOUND_ID = 'seller-bound'
  * Note: requiring the provider TEE proves genuine, round-bound provider hardware, not that
  * the seller node kept the buyer's data private (a non-TEE seller node still sees plaintext).
  */
-const DEFAULT_REQUIRED_CAPS = [NODE_TEE_CAP_ID, SELLER_BOUND_ID]
+const DEFAULT_REQUIRED_CAPS = [NODE_TEE_CAP_ID, SELLER_BOUND_CAP_ID]
 
 /**
  * Buyer's required-cap set. Reads ANTSEED_VERIFIER_REQUIRED_CAPS (comma-separated), else the
@@ -82,7 +82,7 @@ function msg(err: unknown): string {
 export function readMeasuredImagePolicy(): MeasuredImagePolicy | undefined {
   const raw = process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY']?.trim()
   // A copy, so that a caller that edits the policy doesn't change what later rounds trust.
-  if (!raw) return readRequiredCaps().includes(MEASURED_IMAGE_ID) ? undefined : { approvedMeasurements: structuredClone(APPROVED_PROVIDERS) }
+  if (!raw) return readRequiredCaps().includes(MEASURED_IMAGE_ID) ? undefined : { approvedMeasurements: structuredClone([...APPROVED_PROVIDERS]) }
   try {
     const json = raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw
     return JSON.parse(json) as MeasuredImagePolicy

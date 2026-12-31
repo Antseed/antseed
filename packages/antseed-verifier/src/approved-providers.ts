@@ -47,6 +47,7 @@ export const APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
       kind: 'published-release',
       repository: '0gfoundation/0g-pc-e2ee',
       asset: 'docker-compose.release.yml',
+      service: 'gateway',
       image: 'ghcr.io/0gfoundation/0g-pc-e2ee-gateway',
       workflow: 'https://github.com/0gfoundation/0g-pc-e2ee/.github/workflows/docker.yml@refs/heads/main',
       builtAfter: '2026-12-15T00:00:00Z',

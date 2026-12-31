@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { parse as parseYaml } from 'yaml'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import { measuredAppFromEventLog, rtmr3Events, type DstackEvent } from './dstack-event-log.js'
@@ -35,6 +36,8 @@ export interface PublishedReleaseRule {
   repository: string
   /** The compose file's name in the release. */
   asset: string
+  /** The service that receives prompts. It must run `image` with the image's own start command. */
+  service: string
   image: string
   /** The workflow that must have built the image. */
   workflow: string
@@ -78,12 +81,29 @@ function splitAppCompose(appCompose: string): { composeFile: string; settings: s
   return { composeFile, settings: sha256(around.join('""')), initScripts }
 }
 
-/** The one SHA-256 digest (hex) a compose file pins an image to. */
-function pinnedImage(composeFile: string, image: string): string {
-  const digests = new Set(composeFile.split(`${image}@`).slice(1).map((rest) => /^sha256:[0-9a-f]{64}(?![0-9a-f])/.exec(rest)?.[0]))
-  const [digest] = digests
-  if (digests.size !== 1 || !digest) throw new Error(`the compose file does not pin one ${image} image`)
-  return digest.slice('sha256:'.length)
+const PINNED_IMAGE = /^([a-z0-9][a-z0-9._/:-]*?)(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?@sha256:([0-9a-f]{64})$/
+
+/**
+ * The SHA-256 digest (hex) of the image the prompt service runs. Read from the parsed compose file, so
+ * an image that is only mentioned, as in a comment, doesn't count. Every service has to name a literal
+ * image by digest, or what runs next to the prompt service could change without a new release.
+ */
+function promptImage(composeFile: string, rule: PublishedReleaseRule): string {
+  const compose: unknown = parseYaml(composeFile, { logLevel: 'error' })
+  if (!isObj(compose) || !isObj(compose['services']) || compose['include'] !== undefined) throw new Error('the compose file is not self-contained')
+  const digests = new Map<string, string>()
+  for (const [name, service] of Object.entries(compose['services'])) {
+    // These bring in an image or settings from elsewhere.
+    if (!isObj(service) || ['build', 'extends', '<<'].some((key) => key in service)) throw new Error(`service ${name} is not self-contained`)
+    const [, image, digest] = (typeof service['image'] === 'string' && PINNED_IMAGE.exec(service['image'])) || []
+    if (!image || !digest) throw new Error(`service ${name} does not pin its image by digest`)
+    if (image === rule.image) digests.set(name, digest)
+    if (name === rule.service && ('entrypoint' in service || 'command' in service)) throw new Error(`service ${name} replaces its image's start command`)
+  }
+  const digest = digests.get(rule.service)
+  if (!digest) throw new Error(`service ${rule.service} does not run ${rule.image}`)
+  if ([...digests.values()].some((other) => other !== digest)) throw new Error(`the compose file runs two versions of ${rule.image}`)
+  return digest
 }
 
 /** Check that a GitHub record is signed as the rule says and names `digest`. Returns what it says was released. Throws otherwise. */
@@ -118,7 +138,7 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
     if (rule.kind === 'signed-release') return { runs: await verifyRecord(rule, code['record'], app.composeHash) }
     if (rule.kind !== 'published-release') return { error: 'unknown code rule' }
     if (!rule.settings.includes(settings)) return { error: 'the start scripts or settings around the compose file were not reviewed' }
-    const built = await verifyRecord(rule, code['record'], pinnedImage(composeFile, rule.image))
+    const built = await verifyRecord(rule, code['record'], promptImage(composeFile, rule))
     const release = code['release']
     if (typeof release !== 'string' || !release) return { error: `the compose file is in no GitHub release of ${rule.repository}` }
     return { runs: `${release} of ${rule.repository}, ${built}` }
@@ -179,7 +199,7 @@ async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: {
 
   const { composeFile } = splitAppCompose(appCompose)
   const fileHash = sha256(composeFile)
-  const digest = rule.kind === 'signed-release' ? app.composeHash : pinnedImage(composeFile, rule.image)
+  const digest = rule.kind === 'signed-release' ? app.composeHash : promptImage(composeFile, rule)
   const [record, release] = await Promise.all([
     remember(`record ${rule.repository} ${digest}`, () => signedRecord(rule, digest, fetchImpl), now),
     rule.kind === 'published-release'

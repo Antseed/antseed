@@ -72,7 +72,7 @@ export function normalizeChannelBinding(binding: string): string {
 export const CHANNEL_BINDING_HEADER = 'x-antseed-channel-binding'
 
 /** The dependent capability whose own evidence is excluded from the bundle it signs over. */
-const SELLER_BOUND_CAP_ID = 'seller-bound'
+export const SELLER_BOUND_CAP_ID = 'seller-bound'
 
 /**
  * Canonical digest over the whole attestation bundle — every cap's evidence entry
@@ -165,7 +165,7 @@ export function encodeAttestRequest(nonce: Uint8Array, caps: string[], bindChann
  * can take over 500 KiB of it.
  */
 const MAX_ATTEST_REQUEST_BYTES = 512 * 1024
-const MAX_ATTEST_RESPONSE_BYTES = 2 * 1024 * 1024
+export const MAX_ATTEST_RESPONSE_BYTES = 2 * 1024 * 1024
 
 function assertBodySize(body: Uint8Array, limit: number, what: string): void {
   if (body.length > limit) {

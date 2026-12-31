@@ -6,7 +6,7 @@ import type { ClaimResult } from './antseed-node-types.js'
 import { checkProviderCode } from './provider-code.js'
 import { publicBoot } from './provider-code.fixture.js'
 import prover from './prover.js'
-import { decodeAttestResponse, encodeAttestRequest } from './shared.js'
+import { MAX_ATTEST_RESPONSE_BYTES, decodeAttestResponse, encodeAttestRequest } from './shared.js'
 
 vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
 
@@ -29,9 +29,9 @@ afterEach(() => {
 })
 
 /** The provider's gateway for one boot, and GitHub answering `github`. */
-function serve(github: (record: unknown) => Promise<Response>) {
+function serve(github: (record: unknown) => Promise<Response>, quoteBytes = 700) {
   const boot = publicBoot(phala!)
-  const quote = Buffer.alloc(700)
+  const quote = Buffer.alloc(quoteBytes)
   quote.writeUInt16LE(4, 0)
   Buffer.from(boot.rtmr3).copy(quote, 520)
   vi.stubGlobal('fetch', async (url: string) => {
@@ -76,6 +76,14 @@ describe('prover: proof of the provider\'s code', () => {
     const boot = serve(async (record) => new Response(JSON.stringify({ attestations: [{ bundle: record }] })))
     const { evidence, bound } = await attest()
     expect(await checkProviderCode(phala!.code, evidence, boot.rtmr3)).toHaveProperty('runs')
+    expect(bound.ok).toBe(true)
+  })
+
+  it('leaves it out when the response would be too large for the buyer', async () => {
+    // Base64 twice: the quote inside the evidence, and the evidence inside the response.
+    serve(async (record) => new Response(JSON.stringify({ attestations: [{ bundle: record }] })), Math.floor((MAX_ATTEST_RESPONSE_BYTES - 8_000) * 9 / 16))
+    const { evidence, bound } = await attest()
+    expect(evidence.code).toBeUndefined()
     expect(bound.ok).toBe(true)
   })
 })

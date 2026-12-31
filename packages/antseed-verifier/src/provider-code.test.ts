@@ -58,8 +58,28 @@ describe('a published release (0G)', () => {
   it('refuses another image, a second one, or one that is not pinned', async () => {
     const other = ZERO_G_IMAGE.replace(/.{4}$/, '0000')
     expect(await booted(zeroGApp(ZERO_G_COMPOSE.replace(ZERO_G_IMAGE, other)))).toEqual(fails(/for another image/))
-    expect(await booted(zeroGApp(`${ZERO_G_COMPOSE}  second:\n    image: ${other}\n`))).toEqual(fails(/does not pin one/))
-    expect(await booted(zeroGApp(ZERO_G_COMPOSE.replace(/@sha256.*/, ':latest')))).toEqual(fails(/does not pin one/))
+    expect(await booted(zeroGApp(`${ZERO_G_COMPOSE}  second:\n    image: ${other}\n`))).toEqual(fails(/runs two versions/))
+    expect(await booted(zeroGApp(ZERO_G_COMPOSE.replace(/@sha256.*/, ':latest')))).toEqual(fails(/does not pin its image/))
+  })
+
+  it('reads the image the prompt service runs, not one the file only mentions', async () => {
+    const other = ZERO_G_IMAGE.replace(/.{4}$/, '0000')
+    const running = (gateway: string, rest = '') => booted(zeroGApp(`# was ${ZERO_G_IMAGE}\nservices:\n  gateway:\n${gateway}${rest}`))
+    const signedImage = `    image: ${ZERO_G_IMAGE}\n`
+    expect(await running(signedImage)).toHaveProperty('runs')
+    expect(await running(signedImage.replace('-gateway@', '-gateway:1.2@'))).toHaveProperty('runs')
+    expect(await running(`    image: ${other}\n`)).toEqual(fails(/for another image/))
+    expect(await running(`    image: ghcr.io/example/other@sha256:${'a'.repeat(64)}\n`, `  side:\n${signedImage}`)).toEqual(fails(/gateway does not run/))
+    expect(await running('    image: ${IMAGE}\n')).toEqual(fails(/does not pin its image/))
+    expect(await running(signedImage, '  side:\n    image: ghcr.io/example/other:latest\n')).toEqual(fails(/side does not pin its image/))
+    for (const line of ['build: .', 'extends: { file: other.yml, service: gateway }', '<<: { user: root }']) {
+      expect(await running(`${signedImage}    ${line}\n`), line).toEqual(fails(/not self-contained/))
+    }
+    for (const line of ['command: [sh]', 'entrypoint: [sh]']) {
+      expect(await running(`${signedImage}    ${line}\n`), line).toEqual(fails(/replaces its image's start command/))
+    }
+    expect(await running(signedImage, 'include: [other.yml]\n')).toEqual(fails(/not self-contained/))
+    expect(await running(`${signedImage}    image: ${other}\n`)).toHaveProperty('error')
   })
 
   it('refuses a compose file the seller node found in no release', async () => {
