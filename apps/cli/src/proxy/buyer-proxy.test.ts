@@ -9784,13 +9784,14 @@ test('two calls with one prompt and different answers each go back to the seller
 test('plain SDK calls through a gateway are derived sessions: no tracked chat, a secret id, and calls that share an opening spread', async () => {
   const gateway = { ...SDK_HEADERS, 'x-antseed-system-proxy-source': 'public-tunnel' }
   let draw = 0
-  const { proxy, forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+  const { proxy, forwarded, send, conversation, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
   await send({ messages: OPENING }, gateway)
   draw = 0.99
+  conversation.name = 'Another'
   await send({ messages: OPENING }, gateway)
   await send({ messages: [...OPENING, { role: 'user', content: 'And be brief.' }] }, gateway)
   draw = 0
-  await send({ messages: laterTurn(OPENING) }, gateway)
+  await send({ messages: laterTurn(OPENING, 1, 'Another') }, gateway)
   const [a, b] = [cheap.peerId, pricier.peerId]
   assert.deepEqual(forwarded.map(entry => entry.peerId), [a, b, b, b], 'the same prompt again is no conversation; a turn that continues one is')
   assert.deepEqual((proxy as any)._conversations.list(), [])
@@ -10037,18 +10038,32 @@ test('a chained Responses request goes back to the seller that stored the respon
   }
 })
 
+test('a turn that sends back an answer two sellers gave to the same request is routed freely', async () => {
+  for (const [next, name] of [[0, 'a draw for the first'], [0.99, 'a draw for the second']] as const) {
+    let draw = 0
+    const { forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+    await send({ messages: OPENING })
+    draw = 0.99
+    await send({ messages: OPENING })
+    draw = next
+    await send({ messages: laterTurn(OPENING) })
+    assert.deepEqual(forwarded.map(entry => entry.peerId), [cheap.peerId, pricier.peerId, next ? pricier.peerId : cheap.peerId], name)
+  }
+})
+
 test('a turn sent again, or with only user messages added, is routed freely, not to the seller of the shared opening', async () => {
   for (const again of [[], [{ role: 'user', content: 'And be brief.' }]]) {
     let draw = 0
-    const { forwarded, send, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
+    const { forwarded, send, conversation, cheap, pricier } = makeSpreadingProxy({ random: () => draw, explorationRate: 0 })
     await send({ messages: OPENING })
     await send({ messages: laterTurn(OPENING, 1) })
     // A free draw goes to the other seller, and the next turn stays there.
     draw = 0.99
+    conversation.name = 'Another'
     const retry = [...laterTurn(OPENING, 1), ...again]
     await send({ messages: retry })
     draw = 0
-    await send({ messages: [...retry, { role: 'assistant', content: 'answer 1' }, { role: 'user', content: 'turn 3' }] })
+    await send({ messages: [...retry, { role: 'assistant', content: 'Another answer 1' }, { role: 'user', content: 'turn 3' }] })
     const [a, b] = [cheap.peerId, pricier.peerId]
     assert.deepEqual(forwarded.map(entry => entry.peerId), [a, a, b, b], again.length ? 'one more user message' : 'the same turn')
   }
