@@ -566,7 +566,7 @@ export function initChatModule({
         uiState.chatSelectedModelId = own;
         void refreshPermissionModeForModel(own);
       }
-      saveChatModel(key, own, { keepImageRetry: true });
+      saveChatModel(key, own, { keepStopNotice: true });
     }
     notifyUiStateChanged();
   }
@@ -717,10 +717,13 @@ export function initChatModule({
 
   /**
    * Saves `id` as the chat's model (a draft has no chat yet: nothing to save but the selection).
-   * `keepImageRetry`: only the text model changes, so an image request to try again stays one.
+   * `keepStopNotice`: the user didn't pick it, so a request to try again (an image, or one that
+   * lacked funds) stays one.
    */
-  function saveChatModel(convId: string | null, id: string, options: { keepImageRetry?: boolean } = {}): void {
-    if (convId && !(options.keepImageRetry && imageRetryByConversation.has(convId))) carryStopNotice(convId, id);
+  function saveChatModel(convId: string | null, id: string, options: { keepStopNotice?: boolean } = {}): void {
+    const kept = convId && options.keepStopNotice
+      && (imageRetryByConversation.has(convId) || 'funds' in (stopNoticeByConversation.get(convId) ?? {}));
+    if (convId && !kept) carryStopNotice(convId, id);
     if (convId) modelChoices.set(convId, { revision: (modelChoices.get(convId)?.revision ?? 0) + 1, modelId: id });
     if (convId) {
       if (activeConversation?.id === convId) activeConversation.service = id;

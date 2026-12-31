@@ -664,6 +664,35 @@ describe('Sealed and Private', () => {
     }
   });
 
+  it('a pin that comes back after a request that lacked funds leaves its note and Try again, which a model picked by hand ends', async () => {
+    for (const [mode, usdc, pick] of [['sealed', '5', false], ['sealed', '0', false], ['anonymous', '5', false], ['sealed', '5', true]] as const) {
+      const { api, uiState, bridge, pinned, list } = await pinnedChatFromPrivateToSealed([B], true);
+      uiState.creditsTotalOwnedUsdc = usdc;
+      const answer = deferred<unknown>();
+      const send = vi.mocked(bridge.chatAiSendStream).mockImplementation(() => answer.promise as never);
+      api.sendMessage('hello');
+      await tick(20);
+      list([sold([B, PIN], [PIN]), open]);
+      if (mode === 'anonymous') {
+        privacyResource.setData(privacy('anonymous'));
+        // Nothing to agree to: only what comes after the refusal is tested here.
+        api.privacyModeChosen('anonymous', { keepPrivateHistory: true, conversationId: 'conv-a' });
+        await api.privacySwitchLanded('anonymous');
+      } else await api.refreshChatModels({ force: true });
+      answer.resolve(lowFunds);
+      await tick(20);
+      expect(uiState.chatSelectedModelId).toBe(pinned);
+      expect(uiState.chatFundsNotice, `${mode} ${usdc}`).toMatchObject({ message: 'Too low.' });
+
+      if (pick) api.selectChatModel('open-model');
+      else expect(uiState.chatMessages).toHaveLength(1);
+      expect(uiState.chatFundsNotice === null).toBe(pick);
+      api.retryAfterPayment();
+      await tick(20);
+      expect(send.mock.calls.map((call) => (call as unknown[]).slice(0, 3))).toEqual([['conv-a', 'hello', 'closed-model'], ...(pick ? [] : [['conv-a', 'hello', pinned]])]);
+    }
+  });
+
   it('without funds a paid pin stays away, whether or not another seller is free, and a free one comes back', async () => {
     const { api, uiState, pinned, list } = await pinnedChatFromPrivateToSealed([B], true);
     uiState.creditsTotalOwnedUsdc = '0';
