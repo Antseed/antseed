@@ -104,7 +104,7 @@ export function registerPiChatHandlers({
   const gitBranches = new GitBranchCache();
   const activeRunsByConversation = new Map<string, ActiveRun>();
   const pendingRuns = new PendingRuns();
-  const activeImageRunsByConversation = new Map<string, AbortController>();
+  const imageRuns = new PendingRuns();
   const pendingToolApprovals = new Map<string, { conversationId: string; resolve: (decision: ToolApprovalDecision) => void }>();
   /** Entries from the last successful `/v1/models` read, for telemetry context. */
   let lastEntries: GatewayModelEntry[] = [];
@@ -420,7 +420,7 @@ export function registerPiChatHandlers({
     if (!id) return { ok: false, error: 'Conversation not found' };
     // First: a chat still running would go on sending, and write its file again.
     await abortConversations(id);
-    await pendingRuns.ended(id);
+    await Promise.all([pendingRuns.ended(id), imageRuns.ended(id)]);
     await store.delete(id);
     try {
       await organization.forget(id);
@@ -523,17 +523,16 @@ export function registerPiChatHandlers({
     if (sourceImageAttachmentId && !isSafeId(sourceImageAttachmentId)) {
       return { ok: false, error: 'Invalid source image.' };
     }
-    if (activeRunsByConversation.has(conversationId) || activeImageRunsByConversation.has(conversationId)) {
+    if (activeRunsByConversation.has(conversationId) || imageRuns.has(conversationId)) {
       return { ok: false, error: 'A request is already in progress for this conversation.' };
     }
-    const controller = new AbortController();
-    activeImageRunsByConversation.set(conversationId, controller);
+    const run = imageRuns.begin(conversationId);
     try {
       // An image goes out under whichever policy the switch settles on, like a text send.
       // An image edit sends an earlier image of the chat, so its history counts too.
       const mustBePrivate = requiresPrivate(
         { requirePrivate: request.requirePrivate === true, allowPrivateHistory: request.allowPrivateHistory === true },
-        (await store.get(conversationId))?.messages ?? [],
+        (await store.get(conversationId))?.hasPrivateHistory === true,
       );
       const refused = await passPrivacyGate(privacyGate, mustBePrivate);
       if (refused) return { ok: false, error: refused };
@@ -545,13 +544,11 @@ export function registerPiChatHandlers({
         ...(moderation ? { moderation } : {}),
         service,
         ...(sourceImageAttachmentId ? { sourceImageAttachmentId } : {}),
-      }, { signal: controller.signal, sellerName, privacyMode: currentPrivacyMode });
+      }, { signal: run.signal, sellerName, privacyMode: currentPrivacyMode });
     } catch (error) {
       return { ok: false, error: asErrorMessage(error) };
     } finally {
-      if (activeImageRunsByConversation.get(conversationId) === controller) {
-        activeImageRunsByConversation.delete(conversationId);
-      }
+      run.end();
     }
   });
 
@@ -562,10 +559,7 @@ export function registerPiChatHandlers({
     const activeRuns = trimmedConversationId
       ? [activeRunsByConversation.get(trimmedConversationId)].filter((run): run is ActiveRun => Boolean(run))
       : Array.from(activeRunsByConversation.values());
-    const imageRuns = trimmedConversationId
-      ? [activeImageRunsByConversation.get(trimmedConversationId)].filter((run): run is AbortController => Boolean(run))
-      : Array.from(activeImageRunsByConversation.values());
-    for (const controller of imageRuns) controller.abort();
+    imageRuns.abort(trimmedConversationId || undefined);
     pendingRuns.abort(trimmedConversationId || undefined);
     await Promise.all(activeRuns.map((run) => abortAndClearActiveRun(run)));
   };

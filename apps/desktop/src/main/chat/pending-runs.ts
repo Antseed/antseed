@@ -27,6 +27,10 @@ export class PendingRuns {
     };
   }
 
+  has(conversationId: string): boolean {
+    return this.runs.has(conversationId);
+  }
+
   /** Cancels the conversation's pending run, or every pending run without an id. */
   abort(conversationId?: string): void {
     const controllers = conversationId

@@ -255,8 +255,6 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
         role: 'user',
         content: convertPiMessageToUiBlocks(message),
         createdAt: normalizeTokenCount(message.timestamp),
-        // Only on a question stopped before it was sent: its privacy mode.
-        ...('meta' in message ? { meta: message.meta as AiMessageMeta } : {}),
       });
       continue;
     }
@@ -296,30 +294,28 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   return converted;
 }
 
+/** What each reply and each summary the chat asked for used, with its cost, or 0 when that is unknown. */
+const usedBy = (entries: SessionEntry[]) => entries.flatMap((entry) => {
+  const reply = entry.type === 'message' && entry.message.role === 'assistant' ? entry.message as AssistantMessage & { meta?: AiMessageMeta } : undefined;
+  const used = reply ? reply.usage : entry.type === 'custom' && entry.customType === SUMMARY_USAGE_ENTRY ? entry.data : undefined;
+  if (used === undefined) return [];
+  const { input, output, totalTokens, cost } = toUsage(used);
+  return [{ inputTokens: input, outputTokens: output, totalTokens, cost: Number(reply?.meta?.estimatedCostUsd ?? cost.total) }];
+});
+
 /** The tokens of every reply and every summary the chat asked for. */
 export function deriveUsage(entries: SessionEntry[]): AiUsageTotals {
-  let total: AiUsageTotals = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-  for (const entry of entries) {
-    const used = entry.type === 'message' && entry.message.role === 'assistant' ? entry.message.usage
-      : entry.type === 'custom' && entry.customType === SUMMARY_USAGE_ENTRY ? entry.data : undefined;
-    if (used === undefined) continue;
-    const { input, output, totalTokens } = toUsage(used);
-    total = mergeUsage(total, { inputTokens: input, outputTokens: output, totalTokens });
-  }
-  return total;
+  return usedBy(entries).reduce<AiUsageTotals>(mergeUsage, { inputTokens: 0, outputTokens: 0, totalTokens: 0 });
 }
 
-/** What the replies cost, or undefined when none has a cost. */
-export function deriveCost(messages: AiChatMessage[]): number | undefined {
+/** What those tokens cost, or undefined unless all of them have a cost: a part of it would look like the whole. */
+export function deriveCost(entries: SessionEntry[]): number | undefined {
   let sum = 0;
-  let hasCost = false;
-  for (const message of messages) {
-    const cost = message.role === 'assistant' ? Number(message.meta?.estimatedCostUsd) : 0;
-    if (!Number.isFinite(cost) || cost <= 0) continue;
-    sum += cost;
-    hasCost = true;
+  for (const { totalTokens, cost } of usedBy(entries)) {
+    if (Number.isFinite(cost) && cost > 0) sum += cost;
+    else if (totalTokens > 0) return undefined;
   }
-  return hasCost ? sum : undefined;
+  return sum > 0 ? sum : undefined;
 }
 
 export function deriveTitle(messages: AiChatMessage[]): string {

@@ -80,6 +80,10 @@ export type AiConversation = {
   createdAt: number;
   updatedAt: number;
   usage: AiUsageTotals;
+  /** What `usage` cost; absent unless all of it has a cost: the gateway names none. */
+  totalEstimatedCostUsd?: number;
+  /** A message went out in Private, also one that only a summary still tells of. */
+  hasPrivateHistory: boolean;
   workspacePath?: string;
   studioProjectId?: string;
 };
@@ -93,7 +97,7 @@ export type AiConversationSummary = {
   updatedAt: number;
   usage: AiUsageTotals;
   totalTokens: number;
-  /** Absent when no reply has a cost: the gateway names none. */
+  /** As in `AiConversation`. */
   totalEstimatedCostUsd?: number;
   workspacePath?: string;
   studioProjectId?: string;

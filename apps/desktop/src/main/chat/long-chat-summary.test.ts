@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -21,6 +21,7 @@ process.env.ANTSEED_DESKTOP_CONNECT_DATA_DIR = home;
 const { gateway } = await import('../gateway/service.js') as unknown as { gateway: typeof testGateway };
 const { CHAT_AGENT_DIR, CHAT_SESSIONS_DIR, PiConversationStore } = await import('./conversation-store.js');
 const { registerPiChatHandlers } = await import('./engine.js');
+const { PRIVATE_REQUIRED_ERROR } = await import('./privacy-gate.js');
 assert.ok(CHAT_SESSIONS_DIR.startsWith(home));
 after(() => rmSync(home, { recursive: true, force: true }));
 
@@ -50,6 +51,14 @@ type Seller = {
   silent?: boolean;
   /** The window of the seller that answers, when it is not the model's smallest. Null when it announces none, beside a seller with the model's. */
   sellerWindow?: number | null;
+  /** Whether the reply to this message, from 1, names its seller. */
+  sellerNamed?: (message: number) => boolean;
+  /** How many of the oldest questions went out in Private. */
+  oldPrivate?: number;
+  /** What each old reply cost. */
+  oldCost?: number;
+  /** Where the seller puts an image, instead of sending it. */
+  imageUrl?: string;
   /** How long the list of models takes, in ms. */
   listMs?: number;
   /** The chat has no title yet, and one takes this long, in ms. */
@@ -89,10 +98,10 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, silent, sellerWindow, listMs = 0, titleMs, cached = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, silent, sellerWindow, sellerNamed = () => true, oldPrivate = 0, oldCost = 0, imageUrl, listMs = 0, titleMs, cached = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
-  const shown: string[] = [];
+  const shown: Array<{ channel: string; payload: unknown }> = [];
   /** Everything each message carried. */
   const bodies: string[] = [];
   /** The longest reply each message asked for. */
@@ -118,7 +127,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     if (req.url === '/v1/images/generations') {
       requests.push('image');
       await sleep(replyMs);
-      return json(200, { data: [{ b64_json: PIXEL }] });
+      return json(200, { data: [imageUrl ? { url: imageUrl } : { b64_json: PIXEL }] });
     }
     if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
     const parts: Buffer[] = [];
@@ -167,7 +176,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     const input = windows ? tokens : long ? used : 21_000;
     const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength, ' s') : `reply to ${question}`.padEnd(replyLength, ' b');
-    res.writeHead(200, { 'content-type': 'text/event-stream', ...(sellerWindow !== undefined ? { 'x-antseed-peer-id': 'abc' } : {}) });
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...(sellerWindow !== undefined && sellerNamed(bodies.length) ? { 'x-antseed-peer-id': 'abc' } : {}) });
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
     reported += input + 50;
@@ -193,7 +202,8 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `old ${i} `.padEnd(sizes?.[i] ?? 36_000, 'a') }, ...Array.from({ length: images }, () => ({ type: 'image' as const, data: 'A'.repeat(4_800), mimeType: 'image/png' }))], timestamp: start + i * 2_000 });
     manager.appendMessage({
       role: 'assistant', content: [{ type: 'text', text: `old reply ${i}` }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'stop', timestamp: start + i * 2_000 + 1_000,
-      usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: i === old - 1 ? counted : 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: i === old - 1 ? counted : 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: oldCost } },
+      ...(i < oldPrivate ? { meta: { privacy: 'private' } } : {}),
     });
   }
   const id = manager.getSessionId();
@@ -206,7 +216,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     ipcMain: { handle: (channel: string, handler: (event: null, ...args: unknown[]) => Promise<unknown>) => handlers.set(channel, handler) } as unknown as RegisterPiChatHandlersOptions['ipcMain'],
     configPath: path.join(home, 'config.json'),
     sendToRenderer: (channel, payload) => {
-      shown.push(`${channel} ${JSON.stringify(payload)}`);
+      shown.push({ channel, payload: structuredClone(payload) });
       if (channel === 'chat:ai-stream-done') replyShown();
       onShown(channel);
     },
@@ -214,7 +224,8 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   });
   return {
     requests,
-    shown,
+    /** What the window got over this channel. */
+    events: (channel: string) => shown.filter((event) => event.channel === channel).map(({ payload }) => payload as { message: { content: unknown[] }; replacedTurns?: number[] }),
     summarized,
     /** How often the list of models was asked for. */
     lists: () => lists,
@@ -233,10 +244,14 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     engine,
     /** As the Telegram bridge sends: without the window's privacy options. */
     send: (question: string) => engine.sendMessageStream(id, question),
+    /** As the window sends, once the user chose to carry what went out in Private into Anonymous. */
+    sendAllowed: (question: string) => handlers.get('chat:ai-send-stream')!(null, id, question, undefined, undefined, undefined, { allowPrivateHistory: true }) as Promise<{ ok: boolean }>,
     /** As the window sends a message with this many images. */
     sendImages: (question: string, images: number) => handlers.get('chat:ai-send-stream')!(null, id, question, undefined, Array.from({ length: images }, (_, n) => ({
       id: `image-${n}`, name: `${n}.png`, mimeType: 'image/png', size: 70, kind: 'image', status: 'ready', image: { type: 'image', data: PIXEL, mimeType: 'image/png' },
     }))) as Promise<{ ok: boolean }>,
+    /** The images saved for the chat. */
+    savedImages: () => { const folder = path.join(CHAT_SESSIONS_DIR, '..', 'attachments', id); return existsSync(folder) ? readdirSync(folder) : undefined; },
     /** Resolves once the window shows the reply and can send again. */
     sendUntilShown: (question: string) => new Promise<void>((resolve, reject) => {
       replyShown = resolve;
@@ -253,7 +268,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     stop: () => engine.abort(id),
     /** Deletes this chat, or what the window sends in place of its id. */
     remove: (sent: unknown = id) => handlers.get('chat:ai-delete-conversation')!(null, sent) as Promise<{ ok: boolean }>,
-    generateImage: () => handlers.get('chat:generate-image')!(null, { conversationId: id, prompt: 'draw a cat', model: 'an-image-model' }) as Promise<{ ok: boolean }>,
+    generateImage: () => handlers.get('chat:generate-image')!(null, { conversationId: id, prompt: 'draw a cat', model: 'an-image-model' }) as Promise<{ ok: boolean; error?: string }>,
     /** The chat, read again as after a restart. */
     messages: async () => (await new PiConversationStore().get(id))!.messages,
     /** The tokens it used, in the chat and in the list of chats. */
@@ -288,8 +303,8 @@ test('a message refused as too long is sent once more after a summary, and its r
   assert.equal((await chat.send('question A')).ok, true);
   await sleep(300);
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
-  assert.ok(!chat.shown.some((event) => event.startsWith('chat:ai-stream-error')));
-  assert.match(chat.shown.find((event) => event.startsWith('chat:ai-done'))!, /reply to question A/);
+  assert.deepEqual(chat.events('chat:ai-stream-error'), []);
+  assert.match(JSON.stringify(chat.events('chat:ai-done')), /reply to question A/);
   assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
   assert.equal((await chat.send('question B')).ok, true);
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question B']);
@@ -316,11 +331,11 @@ test('a turn whose tools fill the window is summarized and goes on, each time it
     assert.equal(chat.requests.filter((request, n) => request === 'summary' && chat.requests[n - 1] !== 'summary').length, summaries, chat.requests.join());
     // No tool ran twice, and the reply shows all of them.
     assert.equal(chat.results().length, rounds);
-    const done = chat.shown.filter((event) => event.startsWith('chat:ai-done'));
+    const done = chat.events('chat:ai-done').map(({ message }) => JSON.stringify(message.content));
     assert.equal(done.length, 1);
     assert.equal(done[0]!.split('"tool_use"').length - 1, rounds);
     assert.match(done[0]!, /reply to question A/);
-    assert.ok(!chat.shown.some((event) => event.startsWith('chat:ai-stream-error')));
+    assert.deepEqual(chat.events('chat:ai-stream-error'), []);
     await sleep(300);
     assert.equal(chat.requests.at(-1), 'question A');
   }
@@ -365,8 +380,8 @@ test('when the seller is overloaded, also before or after such a summary, the ru
     const chat = await longChat(t, seller);
     assert.equal((await chat.send('question A')).ok, true, name);
     assert.deepEqual(chat.requests, requests, name);
-    assert.match(chat.shown.find((event) => event.startsWith('chat:ai-done')) ?? '', /reply to question A/, name);
-    assert.ok(!chat.shown.some((event) => event.startsWith('chat:ai-stream-error')), name);
+    assert.match(JSON.stringify(chat.events('chat:ai-done')), /reply to question A/, name);
+    assert.deepEqual(chat.events('chat:ai-stream-error'), [], name);
     assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A'], name);
   }
 });
@@ -402,8 +417,7 @@ test('the words of a try that broke off go once the next one answers, and what t
     const chat = await longChat(t, { old: 1, ...seller });
     assert.equal((await chat.send('question A')).ok, true, name);
     // The window hears which tries to take away.
-    const metas = chat.shown.filter((event) => event.startsWith('chat:ai-reply-meta')).map((event) => JSON.parse(event.slice(event.indexOf('{'))) as { replacedTurns?: number[] });
-    assert.deepEqual(metas.flatMap(({ replacedTurns }) => (replacedTurns ? [replacedTurns] : [])), replaced, name);
+    assert.deepEqual(chat.events('chat:ai-reply-meta').flatMap(({ replacedTurns }) => (replacedTurns ? [replacedTurns] : [])), replaced, name);
     assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A'], name);
     assert.equal((await chat.messages()).filter((message) => JSON.stringify(message.content).includes('"tool_use"')).length, 'tools' in seller ? 1 : 0, name);
   }
@@ -437,13 +451,13 @@ test('a chat counts all tokens it used, also those of a summary, those a summary
   assert.equal(total, 20 * 1_010 + chat.reported());
 });
 
-test('the list of chats names a cost only for a chat with a reply that has one', async (t) => {
-  const chat = await longChat(t, { old: 1 });
+test('the list of chats names a cost only when all the tokens it counts have one', async (t) => {
+  const chat = await longChat(t, { old: 2, oldCost: 0.25 });
+  await chat.addImage({ estimatedCostUsd: 0.5 });
+  assert.equal(await chat.cost(), 1);
   assert.equal((await chat.send('question A')).ok, true);
-  assert.ok((await chat.usage())[1] > 0);
+  assert.ok((await chat.usage())[1] > 2 * 1_010);
   assert.equal(await chat.cost(), undefined);
-  await chat.addImage({ estimatedCostUsd: 0.25 });
-  assert.equal(await chat.cost(), 0.25);
 });
 
 test('both halves of a split summary count in the tokens of the chat', async (t) => {
@@ -488,9 +502,8 @@ test('a reply from a seller that silently left out part of the chat is replaced 
   assert.deepEqual(chat.requests, ['question A', 'question A', 'summary', 'summary', 'question A']);
   assert.ok(!chat.bodies.at(-1)!.includes('reply to question A'));
   // Only the new reply shows, in the window and when opened again, after what the tools did.
-  const events = (name: string) => chat.shown.filter((event) => event.startsWith(`${name} `)).map((event) => JSON.parse(event.slice(name.length)));
-  assert.deepEqual(events('chat:ai-reply-meta').flatMap(({ replacedTurns }) => (replacedTurns ? [replacedTurns] : [])), [[1]]);
-  const [done, ...more] = events('chat:ai-done').map(({ message }) => JSON.stringify(message.content));
+  assert.deepEqual(chat.events('chat:ai-reply-meta').flatMap(({ replacedTurns }) => (replacedTurns ? [replacedTurns] : [])), [[1]]);
+  const [done, ...more] = chat.events('chat:ai-done').map(({ message }) => JSON.stringify(message.content));
   assert.equal(more.length, 0);
   assert.equal(done!.split('reply to question A').length, 2);
   assert.equal(done!.split('"tool_use"').length, 3);
@@ -512,7 +525,7 @@ test('such a reply stays when nothing replaces it', async (t) => {
   }
   assert.deepEqual(long.requests, ['question A', 'question B']);
   assert.ok(long.bodies.at(-1)!.includes('reply to question A'));
-  assert.ok(!long.shown.some((event) => event.startsWith('chat:ai-stream-error')));
+  assert.deepEqual(long.events('chat:ai-stream-error'), []);
 
   // The summary fails, or the request after it.
   const unsummarized = await partialChat(t, { failSummaries: true });
@@ -553,6 +566,33 @@ test('a reply stays when its seller announces no window, whatever another seller
   assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
 });
 
+test('a reply that names no seller is not judged by the window of the one before it', async (t) => {
+  const chat = await partialChat(t, { sellerWindow: 32_000, sellerNamed: (message) => message === 1 });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.deepEqual(chat.requests, ['question A', 'question A']);
+  assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
+  // Named, the same reply is replaced.
+  const named = await partialChat(t, { sellerWindow: 32_000 });
+  assert.equal((await named.send('question A')).ok, true);
+  assert.ok(named.requests.includes('summary'));
+});
+
+test('a chat stays out of Anonymous when only its summary still tells of what went out in Private', async (t) => {
+  const chat = await longChat(t, { oldPrivate: 5 });
+  assert.equal((await chat.sendAllowed('question A')).ok, true);
+  assert.equal((await chat.sendAllowed('question B')).ok, true);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question B']);
+  assert.ok((await chat.messages()).every((message) => message.meta?.privacy !== 'private'));
+  // As the Telegram bridge sends, and for an image.
+  assert.equal((await chat.send('question C')).error, PRIVATE_REQUIRED_ERROR);
+  assert.equal((await chat.generateImage()).error, PRIVATE_REQUIRED_ERROR);
+  assert.equal(chat.requests.length, 3);
+  assert.equal((await chat.sendAllowed('question D')).ok, true);
+  gateway.privacy = 'private';
+  assert.equal((await chat.send('question E')).ok, true);
+  assert.deepEqual(chat.requests.slice(3), ['question D', 'question E']);
+});
+
 test('a later summary is not written from a reply that was replaced', async (t) => {
   const chat = await partialChat(t);
   assert.equal((await chat.send('question A')).ok, true);
@@ -573,7 +613,7 @@ test('a chat deleted at any moment of a message sends nothing more, and its file
     ['before it is sent', { listMs: 200 }, (chat) => chat.lists() > 0, []],
     ['its summary', { counted: 190_000, summaryMs: [300] }, (chat) => chat.requests.includes('summary'), ['summary']],
     ['its reply', { replyMs: 300 }, (chat) => chat.requests.length > 0, ['question A']],
-    ['an open approval', { tools: [command, command] }, (chat) => chat.shown.some((event) => event.startsWith('chat:tool-approval-requested')), ['question A']],
+    ['an open approval', { tools: [command, command] }, (chat) => chat.events('chat:tool-approval-requested').length > 0, ['question A']],
     ['its title', { titleMs: 4_000 }, (chat) => chat.requests.includes('title'), ['question A', 'title']],
   ];
   for (const [moment, seller, reached, requests] of moments) {
@@ -588,7 +628,7 @@ test('a chat deleted at any moment of a message sends nothing more, and its file
     await sleep(500);
     assert.deepEqual(chat.requests, requests, moment);
     assert.equal(chat.exists(), false, moment);
-    assert.equal(chat.shown.filter((event) => event.startsWith('chat:tool-approval-requested')).length, moment === 'an open approval' ? 1 : 0, moment);
+    assert.equal(chat.events('chat:tool-approval-requested').length, moment === 'an open approval' ? 1 : 0, moment);
   }
 });
 
@@ -613,6 +653,35 @@ test('a chat deleted while its image is made ends that request', async (t) => {
   assert.deepEqual(await ended(chat.remove()), { ok: true });
   assert.deepEqual(await image, { ok: false, error: 'Request aborted' });
   assert.equal(chat.exists(), false);
+});
+
+test('an image still being downloaded is not saved once its chat is deleted or stopped', async (t) => {
+  const imageUrl = 'https://8.8.8.8/cat.png';
+  const originalFetch = globalThis.fetch;
+  let download: AbortSignal | undefined;
+  t.mock.method(globalThis, 'fetch', (async (input, init) => {
+    if (String(input) !== imageUrl) return originalFetch(input, init);
+    download = init!.signal!;
+    // What was already on its way still arrives.
+    return new Response(new ReadableStream({ start: async (stream) => { await sleep(200); stream.enqueue(Buffer.from(PIXEL, 'base64')); stream.close(); } }), { headers: { 'content-type': 'image/png' } });
+  }) as typeof fetch);
+  for (const how of ['Delete', 'Stop'] as const) {
+    download = undefined;
+    const chat = await longChat(t, { old: 1, imageUrl });
+    const image = chat.generateImage();
+    await until(() => download !== undefined);
+    const before = chat.saved();
+    if (how === 'Stop') await chat.stop();
+    else {
+      assert.equal((await ended(chat.remove())).ok, true);
+      // It had ended before that.
+      assert.equal((await Promise.race([image, sleep(0)]))?.ok, false);
+    }
+    assert.equal(download!.aborted, true, how);
+    assert.deepEqual(await image, { ok: false, error: 'Request aborted' }, how);
+    assert.equal(chat.savedImages(), undefined, how);
+    if (how === 'Stop') assert.equal(chat.saved(), before);
+  }
 });
 
 test('Delete stops only the chat it names', async (t) => {
@@ -642,7 +711,7 @@ test('the words of a try that broke off stay when no later one answers, as do th
   await stopped.stop();
   assert.equal((await sent).ok, false);
   assert.deepEqual(await stopped.reopened(), ['question A', 'partial question A WRONG']);
-  assert.ok(![...failed.shown, ...stopped.shown].some((event) => event.includes('replacedTurns')));
+  assert.ok(![...failed.events('chat:ai-reply-meta'), ...stopped.events('chat:ai-reply-meta')].some((event) => 'replacedTurns' in event));
 });
 
 test('with summaries turned off in the settings, a refused message fails without one', async (t) => {
@@ -821,7 +890,7 @@ test('Stop during the summary ends with the error when the question cannot be sa
   assert.equal(ok, false);
   assert.match(error!, /Could not save the stopped message: no space left on the disk/);
   assert.notEqual(stopReason?.kind, 'aborted');
-  assert.equal(chat.shown.filter((event) => event.startsWith('chat:ai-stream-error')).length, 1);
+  assert.equal(chat.events('chat:ai-stream-error').length, 1);
   await sleep(500);
   assert.deepEqual(chat.requests, ['summary']);
 });

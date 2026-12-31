@@ -48,11 +48,18 @@ test('a total counts what was read from and written to the cache', () => {
   assert.deepEqual(deriveUsage([reply, reply].map((message, n) => ({ type: 'message', id: `${n}`, parentId: null, timestamp: '', message }))), { inputTokens: 200, outputTokens: 20, totalTokens: 1_500 });
 });
 
-test('a chat has a cost only if one of its replies has', () => {
-  const reply = (estimatedCostUsd?: number) => ({ role: 'assistant' as const, content: '', meta: { totalTokens: 700, estimatedCostUsd } });
-  assert.equal(deriveCost([reply(), reply(0)]), undefined);
-  assert.equal(deriveCost([reply(0.25), reply(), reply(0.5)]), 0.75);
-  // Only a real amount is one.
-  for (const none of [-1, Number.NaN, Infinity]) assert.equal(deriveCost([reply(none)]), undefined);
-  assert.equal(deriveCost([{ ...reply(0.25), role: 'user' }]), undefined);
+test('a chat has a cost only when all the tokens it counts have one', () => {
+  const entry = (tokens: number, cost?: number, meta?: object) => ({ type: 'message', message: { role: 'assistant', usage: { input: tokens, output: 0, cost: { total: cost } }, ...(meta ? { meta } : {}) } });
+  const summary = (cost?: number) => ({ type: 'custom', customType: 'antseed-summary-usage', data: { input: 700, output: 0, cost: { total: cost } } });
+  const cost = (...entries: object[]) => deriveCost(entries as never);
+  assert.equal(cost(entry(700, 0.25), entry(700, 0.5), summary(0.25)), 1);
+  assert.equal(cost(entry(700, 0, { estimatedCostUsd: 0.25 })), 0.25);
+  // Part of it would look like the whole.
+  assert.equal(cost(entry(700, 0.25), entry(700)), undefined);
+  assert.equal(cost(entry(700, 0.25), summary()), undefined);
+  // What used no tokens, or is no reply, has nothing to name.
+  assert.equal(cost(entry(700, 0.25), entry(0), { type: 'message', message: { role: 'user', content: 'a' } }, { type: 'compaction' }), 0.25);
+  assert.equal(cost(entry(0)), undefined);
+  // Only a real amount is a cost.
+  for (const none of [0, -1, Number.NaN, Infinity]) assert.equal(cost(entry(700, 0.25), entry(700, 0, { estimatedCostUsd: none })), undefined, String(none));
 });

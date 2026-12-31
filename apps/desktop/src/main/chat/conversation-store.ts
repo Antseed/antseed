@@ -22,7 +22,7 @@ import {
   deriveTitle,
   deriveUsage,
 } from './message-projection.js';
-import type { AiConversation, AiConversationSummary } from './conversation-types.js';
+import type { AiConversation, AiConversationSummary, AiMessageMeta } from './conversation-types.js';
 import { studioProjectIdForFolder } from '../studio/store.js';
 
 export const CHAT_SESSIONS_DIR = path.join(CHAT_DATA_DIR, 'sessions');
@@ -43,7 +43,6 @@ type CachedSummary = {
 };
 
 function summarizeConversation(conversation: AiConversation): AiConversationSummary {
-  const cost = deriveCost(conversation.messages);
   return {
     id: conversation.id,
     title: conversation.title,
@@ -53,7 +52,7 @@ function summarizeConversation(conversation: AiConversation): AiConversationSumm
     updatedAt: conversation.updatedAt,
     usage: conversation.usage,
     totalTokens: conversation.usage.totalTokens,
-    ...(cost === undefined ? {} : { totalEstimatedCostUsd: cost }),
+    ...(conversation.totalEstimatedCostUsd === undefined ? {} : { totalEstimatedCostUsd: conversation.totalEstimatedCostUsd }),
     ...(conversation.workspacePath ? { workspacePath: conversation.workspacePath } : {}),
     ...(conversation.studioProjectId ? { studioProjectId: conversation.studioProjectId } : {}),
   };
@@ -158,6 +157,7 @@ export class PiConversationStore {
     const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), entries);
     // Also the replies a summary replaced and the tries that failed: they aren't shown, but their tokens were used all the same.
     const usage = deriveUsage(entries);
+    const cost = deriveCost(entries);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
     const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.floor(createdAtRaw) : Date.now();
@@ -191,6 +191,8 @@ export class PiConversationStore {
       createdAt,
       updatedAt,
       usage,
+      ...(cost === undefined ? {} : { totalEstimatedCostUsd: cost }),
+      hasPrivateHistory: entries.some((entry) => entry.type === 'message' && (entry.message as { meta?: AiMessageMeta }).meta?.privacy === 'private'),
       ...(sessionCwd ? { workspacePath: sessionCwd } : {}),
       ...(studioProjectId ? { studioProjectId } : {}),
     };
@@ -206,10 +208,13 @@ export class PiConversationStore {
     return this.pathCache.get(id) ?? null;
   }
 
+  private openSessionFile(sessionPath: string): SessionManager {
+    return restoreReplaced(SessionManager.open(sessionPath, this.sessionsDir));
+  }
+
   private async readConversationFromPath(sessionPath: string): Promise<AiConversation | null> {
     try {
-      const manager = restoreReplaced(SessionManager.open(sessionPath, this.sessionsDir));
-      return await this.buildConversationFromManager(manager);
+      return await this.buildConversationFromManager(this.openSessionFile(sessionPath));
     } catch {
       return null;
     }
@@ -334,7 +339,7 @@ export class PiConversationStore {
     if (!sessionPath) {
       return null;
     }
-    return restoreReplaced(SessionManager.open(sessionPath, this.sessionsDir));
+    return this.openSessionFile(sessionPath);
   }
 
   markPersistedIfAvailable(id: string): void {

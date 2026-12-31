@@ -386,3 +386,15 @@ test('an image made in Private is saved as Private, so a later edit in Anonymous
     globalThis.fetch = originalFetch;
   }
 });
+
+test('an image stopped while its file is saved is not added to the chat', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ data: [{ b64_json: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]).toString('base64') }] })));
+  const controller = new AbortController();
+  let added = false;
+  const result = await generateChatImage({ appendImageGeneration: async () => { added = true; throw new Error('added'); } }, ENDPOINT, { conversationId: 'conversation-1', prompt: 'A cat', service: 'image-model' }, {
+    signal: controller.signal,
+    persistAttachment: async () => { controller.abort(); return '/tmp/generated.png'; },
+  });
+  assert.deepEqual(result, { ok: false, error: 'Request aborted' });
+  assert.equal(added, false);
+});

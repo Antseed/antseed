@@ -132,12 +132,12 @@ async function assertPublicHostname(url: URL): Promise<void> {
   }
 }
 
-async function downloadImage(value: unknown): Promise<{ bytes: Buffer; mimeType: string }> {
+async function downloadImage(value: unknown, signal?: AbortSignal): Promise<{ bytes: Buffer; mimeType: string }> {
   const url = validateRemoteImageUrl(value);
   await assertPublicHostname(url);
   const response = await fetch(url, {
     redirect: 'error',
-    signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+    signal: AbortSignal.any([AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS), ...(signal ? [signal] : [])]),
     headers: { accept: 'image/png,image/jpeg,image/webp,image/gif' },
   });
   if (!response.ok) throw new Error(`Could not download generated image (HTTP ${String(response.status)}).`);
@@ -263,15 +263,18 @@ export async function generateChatImage(
       bytes = decoded.bytes;
       mimeType = decoded.mimeType;
     } else {
-      const downloaded = await downloadImage(image.url);
+      const downloaded = await downloadImage(image.url, dependencies.signal);
       bytes = downloaded.bytes;
       mimeType = downloaded.mimeType;
     }
 
+    // Stopped or deleted meanwhile: nothing is saved, as it could hide a newer message.
+    dependencies.signal?.throwIfAborted();
     const attachmentId = randomUUID();
     const extension = ALLOWED_IMAGE_MIME_TYPES.get(mimeType) ?? 'png';
     const fileName = `generated-${attachmentId.slice(0, 8)}.${extension}`;
     await (dependencies.persistAttachment ?? saveAttachment)(conversationId, attachmentId, fileName, bytes);
+    dependencies.signal?.throwIfAborted();
     const persistedMarker = `<generated-image id="${attachmentId}" mime="${mimeType}" name="${fileName}">`;
     const persisted = await store.appendImageGeneration(
       conversationId,

@@ -1,11 +1,14 @@
 /**
  * When a chat is summarized, and how much of it a summary leaves as it is, read
  * from the chat's own entries. pi writes the summary; the run decides when to
- * ask for one (`streaming-run.ts`).
+ * ask for one (`streaming-run.ts`, with `summarizeChat`).
  */
 
 import { isContextOverflow, type AssistantMessage, type Model, type UserMessage } from '@mariozechner/pi-ai';
 import { calculateContextTokens, estimateTokens, findCutPoint, shouldCompact, type AgentSession, type SessionEntry, type SessionManager } from '@mariozechner/pi-coding-agent';
+import { asErrorMessage } from '../utils.js';
+import type { GatewayChatModel } from './gateway-model.js';
+import { endedBy } from './gateway-provider.js';
 
 /** The session entry with the tokens of one request for a summary, which pi doesn't save. */
 export const SUMMARY_USAGE_ENTRY = 'antseed-summary-usage';
@@ -156,16 +159,16 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   const lastSummaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : 0;
   const summaryTokens = lastSummaryTokens || SUMMARY_TOKENS;
   const around = fixedTokens(session) + summaryTokens + questionTokens;
-  /** The tokens of the messages from each entry on; `text` without the images people attached, as `findCutPoint` counts them, and `read` as a summary gets them. */
-  const from = Array<number>(entries.length + 1).fill(0);
-  const text = [...from];
-  const read = [...from];
+  /** The tokens of the messages from each entry on: as a prompt sends them, as `findCutPoint` counts them (without the images people attached), and as a summary gets them. */
+  const promptTokens = Array<number>(entries.length + 1).fill(0);
+  const cutPointTokens = [...promptTokens];
+  const summaryInputTokens = [...promptTokens];
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
     const tokens = entry.type === 'message' ? estimateTokens(entry.message) : 0;
-    text[index] = text[index + 1]! + tokens;
-    read[index] = read[index + 1]! + (entry.type !== 'message' || isPartialReply(entry.message) ? 0 : entry.message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens);
-    from[index] = from[index + 1]! + tokens + (entry.type === 'message' ? imageTokens(model, entry.message) : 0);
+    cutPointTokens[index] = cutPointTokens[index + 1]! + tokens;
+    summaryInputTokens[index] = summaryInputTokens[index + 1]! + (entry.type !== 'message' || isPartialReply(entry.message) ? 0 : entry.message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens);
+    promptTokens[index] = promptTokens[index + 1]! + tokens + (entry.type === 'message' ? imageTokens(model, entry.message) : 0);
   }
 
   /** The longest prompt that leaves room for a full reply, and the longest that leaves room for a useful one. */
@@ -178,22 +181,21 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
   if (refused) {
     const refusedAt = entries.findIndex((entry) => entry.type === 'message' && entry.message === refused);
     // The messages it refused. If they seemed to fit, the seller counts more tokens, or the reply too.
-    const sent = refusedAt < 0 ? 0 : from[start]! - from[refusedAt]!;
+    const sent = refusedAt < 0 ? 0 : promptTokens[start]! - promptTokens[refusedAt]!;
     if (sent > 0 && around - questionTokens + sent <= model.contextWindow) keep = Math.min(keep, Math.floor(sent / 2));
   }
   /** What pi has to be told to keep, so that it keeps `tokens` with the images. */
   const asText = (tokens: number) => {
     let index = entries.length;
-    while (index >= 0 && from[index]! < tokens) index--;
-    return text[index] ?? tokens;
+    while (index >= 0 && promptTokens[index]! < tokens) index--;
+    return cutPointTokens[index] ?? tokens;
   };
-  const cutAt = (tokens: number) => findCutPoint(entries, start, entries.length, asText(tokens));
-  const firstKept = (tokens: number) => cutAt(tokens).firstKeptEntryIndex;
-  /** The longest request for a summary that leaves `tokens`. pi asks about the start of a split turn on its own, if anything comes before it. */
-  const toRead = (tokens: number) => {
-    const { firstKeptEntryIndex: cut, turnStartIndex, isSplitTurn } = cutAt(tokens);
-    const turn = isSplitTurn && read[turnStartIndex]! < read[start]! ? turnStartIndex : cut;
-    return SUMMARY_PROMPT_TOKENS + Math.max(lastSummaryTokens + read[start]! - read[turn]!, read[turn]! - read[cut]!);
+  /** The cut that leaves `keep` tokens: the first entry it keeps, and the longest request for its summary. pi asks about the start of a split turn on its own, if anything comes before it. */
+  const cutAt = (keep: number) => {
+    const { firstKeptEntryIndex: first, turnStartIndex, isSplitTurn } = findCutPoint(entries, start, entries.length, asText(keep));
+    const turn = isSplitTurn && summaryInputTokens[turnStartIndex]! < summaryInputTokens[start]! ? turnStartIndex : first;
+    const toRead = SUMMARY_PROMPT_TOKENS + Math.max(lastSummaryTokens + summaryInputTokens[start]! - summaryInputTokens[turn]!, summaryInputTokens[turn]! - summaryInputTokens[first]!);
+    return { keep, first, toRead };
   };
   // The refused turn goes on from its question, or from its last tool calls and what they answered: a summary is no replacement.
   let latest = entries.length;
@@ -202,31 +204,94 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     while (latest > start && !['user', 'toolResult'].includes(role()!)) latest--;
     while (latest > start && !['user', 'assistant'].includes(role()!)) latest--;
   }
-  let first = firstKept(keep);
-  if (first > latest) {
-    keep = from[latest]!;
-    first = latest;
-  }
-  while (around + from[first]! > withReply) {
+  let cut = cutAt(keep);
+  if (cut.first > latest) cut = cutAt(promptTokens[latest]!);
+  while (around + promptTokens[cut.first]! > withReply) {
     // From the next question on, so a reply stays with its own; in the last turn, past the first message it keeps.
-    const kept = entries.findIndex((entry, index) => index >= first && entry.type === 'message');
+    const kept = entries.findIndex((entry, index) => index >= cut.first && entry.type === 'message');
     const next = entries.findIndex((entry, index) => index > kept && entry.type === 'message' && entry.message.role === 'user');
-    const less = from[next < 0 ? kept + 1 : next]!;
-    const later = firstKept(less);
-    if (later <= first || later > latest || toRead(less) > readable) break;
-    keep = less;
-    first = later;
+    const later = cutAt(promptTokens[next < 0 ? kept + 1 : next]!);
+    if (later.first <= cut.first || later.first > latest || later.toRead > readable) break;
+    cut = later;
   }
-  if (toRead(keep) > readable) {
+  if (cut.toRead > readable) {
     // Too much to read at once: the summary leaves more, if that fits with a useful reply. From an earlier question on, or else from any earlier message.
-    const earlier = entries.flatMap((entry, index) => (index < first && entry.type === 'message' ? [index] : [])).reverse();
+    const earlier = entries.flatMap((entry, index) => (index < cut.first && entry.type === 'message' ? [index] : [])).reverse();
     const questions = earlier.filter((index) => { const entry = entries[index]!; return entry.type === 'message' && entry.message.role === 'user'; });
-    const cut = [...questions, ...earlier].find((index) => around + from[index]! <= limit && toRead(from[index]!) <= readable);
-    if (cut !== undefined) {
-      keep = from[cut]!;
-      first = firstKept(keep);
+    for (const index of [...questions, ...earlier]) {
+      if (around + promptTokens[index]! > limit) continue;
+      const sooner = cutAt(promptTokens[index]!);
+      if (sooner.toRead > readable) continue;
+      cut = sooner;
+      break;
     }
   }
-  if (around + from[first]! > limit || toRead(keep) > readable || from[start]! - from[first]! <= SUMMARY_TOKENS) return undefined;
-  return { keepRecentTokens: asText(keep), maxTokens: replyRoom(model, toRead(keep), USEFUL_REPLY_TOKENS) };
+  if (around + promptTokens[cut.first]! > limit || cut.toRead > readable || promptTokens[start]! - promptTokens[cut.first]! <= SUMMARY_TOKENS) return undefined;
+  return { keepRecentTokens: asText(cut.keep), maxTokens: replyRoom(model, cut.toRead, USEFUL_REPLY_TOKENS) };
+}
+
+export type SummaryOutcome = 'summarized' | 'failed' | 'nothing';
+
+/**
+ * Summarizes the chat so that `question` fits after it, or without it the turn that was just refused, if a summary can do
+ * that. Leaves the session on `model`, with room for the reply. Throws once `signal` stops it.
+ */
+export async function summarizeChat(session: AgentSession, { model, question, signal, log }: {
+  model: GatewayChatModel;
+  question: (() => UserMessage) | undefined;
+  signal: AbortSignal;
+  log: (line: string) => void;
+}): Promise<SummaryOutcome> {
+  const { sessionManager, settingsManager } = session;
+  const { keepRecentTokens } = settingsManager.getCompactionSettings();
+  let outcome: SummaryOutcome = 'failed';
+  let nextModel = model;
+  let unsaved: Error | undefined;
+  const stop = () => {
+    session.abortCompaction();
+    // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
+    try {
+      if (question) sessionManager.appendMessage(question());
+    } catch (error) {
+      // Thrown below, once the summary has ended: nothing would catch it here.
+      unsaved = new Error(`Could not save the stopped message: ${asErrorMessage(error)}`);
+      log(unsaved.message);
+    }
+  };
+  const attempt = new AbortController();
+  const replied = ({ usage }: AssistantMessage) => {
+    // After a Stop, it could hide a newer message, or bring a deleted chat's file back.
+    if (signal.aborted) return;
+    try {
+      sessionManager.appendCustomEntry(SUMMARY_USAGE_ENTRY, usage);
+    } catch (error) {
+      log(`Could not save the tokens of a summary: ${asErrorMessage(error)}`);
+    }
+  };
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    const plan = planSummary(session, question?.());
+    if (!plan) outcome = 'nothing';
+    else {
+      settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan.keepRecentTokens } });
+      // On the agent only: the session's own `setModel` would save it as the chat's model.
+      const writer: GatewayChatModel = { ...endedBy(model, attempt.signal), maxTokens: plan.maxTokens, replied };
+      session.agent.setModel(writer);
+      await session.compact();
+      outcome = 'summarized';
+      // The summary's own limit is not the reply's.
+      session.agent.setModel(model);
+      nextModel = { ...model, maxTokens: replyLimit(session, question?.()) };
+    }
+  } catch (error) {
+    if (!signal.aborted) log(`Could not summarize the chat${question ? ', sending all of it' : ''}: ${asErrorMessage(error)}`);
+  } finally {
+    attempt.abort();
+    session.agent.setModel(nextModel);
+    settingsManager.applyOverrides({ compaction: { keepRecentTokens } });
+    signal.removeEventListener('abort', stop);
+  }
+  if (unsaved) throw unsaved;
+  if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+  return outcome;
 }

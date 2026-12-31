@@ -38,9 +38,9 @@ export async function passPrivacyGate(gate: PrivacyGate | undefined, requirePriv
  */
 export function requiresPrivate(
   options: { requirePrivate?: boolean; allowPrivateHistory?: boolean },
-  messages: ReadonlyArray<{ meta?: { privacy?: unknown } | null }>,
+  hasPrivateHistory: boolean,
 ): boolean {
   if (options.requirePrivate === true) return true;
   if (options.allowPrivateHistory === true) return false;
-  return messages.some((message) => message.meta?.privacy === 'private');
+  return hasPrivateHistory;
 }

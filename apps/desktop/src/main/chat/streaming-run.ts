@@ -72,12 +72,11 @@ import {
   makeGatewayModel,
   setChatModel,
   type ChatModel,
-  type GatewayChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, isPartialReply, justRefusedAsTooLong, needsSummary, planSummary, replyLimit, saveReplaced, SUMMARY_USAGE_ENTRY, takePartialReply } from './chat-compaction.js';
+import { answeredSinceSummary, isPartialReply, justRefusedAsTooLong, needsSummary, saveReplaced, summarizeChat, takePartialReply, type SummaryOutcome } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
-import { endedBy, registerGatewayProvider } from './gateway-provider.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -253,8 +252,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
     // Nothing goes out under a policy that is still changing, and a chat sent
     // in Private doesn't go out once Private is off.
-    const priorMessages = (await store.get(conversationId))?.messages ?? [];
-    const mustBePrivate = requiresPrivate(options, priorMessages);
+    const conversation = await store.get(conversationId);
+    const mustBePrivate = requiresPrivate(options, conversation?.hasPrivateHistory === true);
     const refused = await passPrivacyGate(ctx.privacy, mustBePrivate);
     if (signal.aborted) return stoppedBeforeSend(conversationId, options);
     if (refused) return { ok: false, error: refused };
@@ -290,7 +289,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       return { ok: false, error: 'Choose a model for this chat.' };
     }
 
-    const { model: chatModel, offers, preferredPeerId } = await resolveModel(endpoint, serviceId, lastServingSeller(priorMessages));
+    const { model: chatModel, offers, preferredPeerId } = await resolveModel(endpoint, serviceId, lastServingSeller(conversation?.messages ?? []));
     if (chatModel && chatModel.type !== 'text') {
       return {
         ok: false,
@@ -504,6 +503,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let attemptHadOutput = false;
     let attemptStartedAt = Date.now();
     let firstTokenMs: number | null = null;
+    /** The seller of the last response, or null when it named none. */
     let answeringPeerId: string | null = null;
     const requestId = randomUUID();
     const requestStartedAt = Date.now();
@@ -878,67 +878,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       const images = effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined;
       // The question, counted before it is sent, and saved when it isn't, with the privacy mode a stopped reply would name.
       const question = (): UserMessage => Object.assign({ role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() }, { meta: routeMeta() });
-      type SummaryOutcome = 'summarized' | 'failed' | 'nothing';
-      /** Summarizes the chat so that `next` fits after it, or without it the turn that was just refused, if a summary can do that. */
-      const summarize = async (next?: typeof question): Promise<SummaryOutcome> => {
-        let outcome: SummaryOutcome = 'failed';
-        let nextModel = gatewayModel;
-        let unsaved: Error | undefined;
-        const stop = () => {
-          session.abortCompaction();
-          // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
-          try {
-            if (next) sessionManager.appendMessage(next());
-          } catch (error) {
-            // Thrown below, once the summary has ended: nothing would catch it here.
-            unsaved = new Error(`Could not save the stopped message: ${asErrorMessage(error)}`);
-            appendSystemLog(unsaved.message);
-          }
-        };
-        const attempt = new AbortController();
-        const replied = ({ usage }: AssistantMessage) => {
-          // After a Stop, it could hide a newer message, or bring a deleted chat's file back.
-          if (signal.aborted) return;
-          try {
-            sessionManager.appendCustomEntry(SUMMARY_USAGE_ENTRY, usage);
-          } catch (error) {
-            appendSystemLog(`Could not save the tokens of a summary: ${asErrorMessage(error)}`);
-          }
-        };
-        signal.addEventListener('abort', stop, { once: true });
-        try {
-          const plan = planSummary(session, next?.());
-          if (!plan) outcome = 'nothing';
-          else {
-            settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan.keepRecentTokens } });
-            // On the agent only: the session's own `setModel` would save it as the chat's model.
-            const writer: GatewayChatModel = { ...endedBy(gatewayModel, attempt.signal), maxTokens: plan.maxTokens, replied };
-            session.agent.setModel(writer);
-            await session.compact();
-            outcome = 'summarized';
-            // The summary's own limit is not the reply's.
-            session.agent.setModel(gatewayModel);
-            nextModel = { ...gatewayModel, maxTokens: replyLimit(session, next?.()) };
-          }
-        } catch (error) {
-          if (!signal.aborted) appendSystemLog(`Could not summarize the chat${next ? ', sending all of it' : ''}: ${asErrorMessage(error)}`);
-        } finally {
-          attempt.abort();
-          session.agent.setModel(nextModel);
-          settingsManager.applyOverrides({ compaction: { keepRecentTokens: compaction.keepRecentTokens } });
-          signal.removeEventListener('abort', stop);
-        }
-        if (unsaved) throw unsaved;
-        if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
-        return outcome;
-      };
+      const summarize = (next?: typeof question) => summarizeChat(session, { model: gatewayModel, question: next, signal, log: appendSystemLog });
       let summary: SummaryOutcome = needsSummary(session, compaction, question()) ? await summarize(question) : 'nothing';
-      /** The last reply, if the model wrote it from only part of the chat. */
-      let partial: AssistantMessage | undefined;
+      /** Resolves to the last reply if the model wrote it from only part of the chat. */
       const track = (request: () => Promise<void>) => trackChatRun((peerId, servedModel) => {
+        answeringPeerId = peerId;
+        if (!peerId) return;
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
-        answeringPeerId = peerId;
         emitReplyMeta({ meta: { service: replyModel, ...routeMeta() } });
       }, async () => {
         await request();
@@ -946,10 +893,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         await session['waitForRetry']();
         await session['_agentEventQueue'];
         // By the window its own seller announces: the model's is the smallest of all sellers, and a guessed one proves nothing.
-        partial = takePartialReply(session, answeringWindow(chatModel, serviceId, answeringPeerId));
+        return takePartialReply(session, answeringWindow(chatModel, serviceId, answeringPeerId));
       });
       let chatRun = track(() => session.prompt(promptText || ' ', { images }));
-      await chatRun.result;
+      let partial = await chatRun.result;
       // Refused as too long, or answered from only part of the chat, as the seller counts more tokens or the tools' answers
       // filled the window: the turn goes on after a summary. Again only once the model has answered since the last one.
       for (let first = true; compaction.enabled && !signal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || answeredSinceSummary(session)); first = false) {
@@ -974,7 +921,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         terminalStreamFailure = null;
         startRetry();
         chatRun = track(() => session.agent.continue());
-        await chatRun.result;
+        partial = await chatRun.result;
         automaticRetrySucceeded = terminalStreamFailure === null;
       }
       // No tokens counted is the sign, but some sellers never report them, so the stream decides.

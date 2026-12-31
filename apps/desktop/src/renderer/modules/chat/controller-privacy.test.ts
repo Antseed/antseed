@@ -79,6 +79,16 @@ describe('privacy at the moment a request leaves', () => {
     expect(uiState.chatPrivateConversationIds).toContain('conv-1');
   });
 
+  it('keeps a chat out of Anonymous whose Private messages are only in its summary', async () => {
+    const { api, uiState, chatAiSendStream } = setup({ conversations: [{ ...conv('conv-1', 'model-b'), hasPrivateHistory: true } as never] });
+    privacyResource.setData(privacy('anonymous'));
+    await api.openConversation('conv-1');
+    api.sendMessage('hello');
+    await tick();
+    expect(chatAiSendStream).not.toHaveBeenCalled();
+    expect(uiState.chatPrivateConversationIds).toContain('conv-1');
+  });
+
   it('a held send that is stopped never goes out', async () => {
     const { api, chatAiSendStream } = setup();
     await api.openConversation('conv-1');

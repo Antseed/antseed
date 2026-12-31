@@ -23,20 +23,18 @@ test('a request that needs Private is refused once Private is off, and others go
 });
 
 test('a chat with replies sent in Private needs Private, whoever sends, unless the user chose to keep it in Anonymous', async () => {
-  const sentPrivately = [{ meta: { privacy: 'private' } }, { meta: { privacy: 'anonymous' } }];
   // A caller that knows nothing of the history (the Telegram bridge) passes no options.
-  assert.equal(requiresPrivate({}, sentPrivately), true);
-  assert.equal(requiresPrivate({ allowPrivateHistory: true }, sentPrivately), false);
-  assert.equal(requiresPrivate({}, [{ meta: { privacy: 'anonymous' } }, { meta: null }]), false);
-  assert.equal(requiresPrivate({ requirePrivate: true }, []), true);
+  assert.equal(requiresPrivate({}, true), true);
+  assert.equal(requiresPrivate({ allowPrivateHistory: true }, true), false);
+  assert.equal(requiresPrivate({}, false), false);
+  assert.equal(requiresPrivate({ requirePrivate: true, allowPrivateHistory: true }, false), true);
   // So a Telegram turn on that chat is refused once Private is off.
   const anonymous = { whenSettled: async () => undefined, mode: () => 'anonymous' as const };
-  assert.equal(await passPrivacyGate(anonymous, requiresPrivate({}, sentPrivately)), PRIVATE_REQUIRED_ERROR);
+  assert.equal(await passPrivacyGate(anonymous, requiresPrivate({}, true)), PRIVATE_REQUIRED_ERROR);
 });
 
 test('a Telegram turn on a chat sent in Private is refused on a remote gateway, even one that would accept it', async () => {
   const remote = { whenSettled: async () => undefined, mode: () => null };
-  const sentPrivately = [{ meta: { privacy: 'private' } }];
-  assert.equal(await passPrivacyGate(remote, requiresPrivate({}, sentPrivately)), REMOTE_PRIVATE_ERROR);
-  assert.equal(await passPrivacyGate(remote, requiresPrivate({}, [{ meta: { privacy: 'anonymous' } }])), null);
+  assert.equal(await passPrivacyGate(remote, requiresPrivate({}, true)), REMOTE_PRIVATE_ERROR);
+  assert.equal(await passPrivacyGate(remote, requiresPrivate({}, false)), null);
 });

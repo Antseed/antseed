@@ -19,7 +19,7 @@ async function streamEnded(body: () => string | ReadableStream): Promise<boolean
 
 test('reports the seller for requests inside a run, and only those', async () => {
   respond = () => new Response('{}', { headers: { 'x-antseed-peer-id': 'abc123' } });
-  const seen: string[] = [];
+  const seen: Array<string | null> = [];
   await trackChatRun((peerId) => seen.push(peerId), async () => {
     await new Promise((resolve) => setTimeout(resolve, 1));
     await fetch('http://gateway.test/v1/chat/completions');
@@ -30,7 +30,7 @@ test('reports the seller for requests inside a run, and only those', async () =>
 
 test('reports the model the seller served with it, as a router picked it', async () => {
   respond = () => new Response('{}', { headers: { 'x-antseed-peer-id': 'abc123', 'x-antseed-service': 'glm-5.3-flash' } });
-  const seen: Array<[string, string | null]> = [];
+  const seen: Array<[string | null, string | null]> = [];
   await trackChatRun((peerId, servedModel) => seen.push([peerId, servedModel]), async () => {
     await fetch('http://gateway.test/v1/chat/completions');
   }).result;
@@ -39,6 +39,17 @@ test('reports the model the seller served with it, as a router picked it', async
     await fetch('http://gateway.test/v1/chat/completions');
   }).result;
   assert.deepEqual(seen, [['abc123', 'glm-5.3-flash'], ['abc123', null]]);
+});
+
+test('reports a response that names no seller, so the one before it is not taken for its own', async () => {
+  const seen: Array<string | null> = [];
+  await trackChatRun((peerId) => seen.push(peerId), async () => {
+    respond = () => new Response('{}', { headers: { 'x-antseed-peer-id': 'abc123' } });
+    await fetch('http://gateway.test/v1/chat/completions');
+    respond = () => new Response('{}');
+    await fetch('http://gateway.test/v1/chat/completions');
+  }).result;
+  assert.deepEqual(seen, ['abc123', null]);
 });
 
 for (const end of ['data: [DONE]', 'data: {"choices":[{"finish_reason":"stop"}]}', 'event: response.completed', 'event: message_stop']) {
