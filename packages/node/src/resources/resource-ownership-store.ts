@@ -38,24 +38,26 @@ export class ResourceOwnershipStore {
     return row?.buyer_peer_id ?? null;
   }
 
+  /** Save the owner of an accepted job, and its charge. Returns false when the job already has an owner, who keeps it. */
   recordAcceptedCreate(
     protocol: string,
     resourceId: string,
     buyerPeerId: string,
     charge?: PendingResourceCharge,
-  ): void {
+  ): boolean {
     const createdAt = this._now();
-    this._db.transaction(() => {
+    return this._db.transaction(() => {
       if (charge) {
         this._db.prepare(`
           INSERT INTO resource_charges (protocol, resource_id, buyer_peer_id, channel_id, service, amount, billing_usage_json, duration_seconds, charged_at, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(protocol, resource_id) DO NOTHING
         `).run(protocol, resourceId, buyerPeerId, charge.channelId, charge.service, charge.amount.toString(), JSON.stringify(charge.billingUsage), charge.durationSeconds ?? null, createdAt);
       }
-      this._db.prepare(`
+      const result = this._db.prepare(`
         INSERT INTO resource_owners (protocol, resource_id, buyer_peer_id, created_at)
         VALUES (?, ?, ?, ?) ON CONFLICT(protocol, resource_id) DO NOTHING
       `).run(protocol, resourceId, buyerPeerId, createdAt);
+      return result.changes > 0;
     })();
   }
 

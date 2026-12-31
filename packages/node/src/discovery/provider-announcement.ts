@@ -2,8 +2,9 @@ import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing"
 import { PEER_MAPS, routableProviders, SERVICE_MAPS, withListedProviderNames, type AnnouncedNames } from "@antseed/protocol/listing";
 import { isKnownServiceApiProtocol } from "../types/service-api.js";
 import type { AnnouncerConfig } from "./announcer.js";
+import { getMetadataCodec, SERVED_METADATA_VERSIONS } from "./metadata-codec.js";
 import { serviceMap } from "./metadata/wire.js";
-import type { ProviderAnnouncement, ProviderServiceMatrices } from "./peer-metadata.js";
+import { mergeProviderAnnouncements, METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from "./peer-metadata.js";
 import type { PeerInfo } from "../types/peer.js";
 
 const UNPRICED: ProviderPricingMatrixEntry = { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } };
@@ -59,10 +60,31 @@ export function describeProvider(
   };
 }
 
-/** The services buyers bill at this provider when a request names it, by the maps they merge its listing into (`providerOffersService` in buyer-core). */
-export function billableServices(matrices: ProviderServiceMatrices, provider: string): string[] {
-  return [matrices.providerPricing, matrices.providerServiceCategories, matrices.providerServiceApiProtocols, matrices.providerServiceUnitBillingModels]
-    .flatMap((matrix) => Object.keys(matrix[provider]?.services ?? {}));
+/** A listing of these providers in every version a buyer can be served, unsigned. */
+export function listingVersions(providers: ProviderAnnouncement[]): PeerMetadata[] {
+  const latest = { peerId: "" as PeerMetadata["peerId"], version: METADATA_VERSION, providers, region: "", timestamp: 0, signature: "" };
+  return SERVED_METADATA_VERSIONS.map((version) => getMetadataCodec(version).fromLatest(latest));
+}
+
+/**
+ * The services buyers bill at each announced provider when a request names it, in any of these versions
+ * of a listing (`providerOffersService` in buyer-core). Each is read on its own, as its buyers read it:
+ * an older one can leave out the very upstream or health that keeps an offer hidden in the newest.
+ */
+export function billableServices(versions: Iterable<PeerMetadata>): Map<string, Set<string>> {
+  const billable = new Map<string, Set<string>>();
+  for (const metadata of versions) {
+    const announcements = routableProviders(metadata.providers);
+    const { providerPricing, providerServiceCategories, providerServiceApiProtocols, providerServiceUnitBillingModels } = mergeProviderAnnouncements(announcements);
+    for (const provider of new Set(announcements.map((announcement) => announcement.provider))) {
+      const services = billable.get(provider) ?? new Set();
+      billable.set(provider, services);
+      for (const matrix of [providerPricing, providerServiceCategories, providerServiceApiProtocols, providerServiceUnitBillingModels]) {
+        for (const service of Object.keys(matrix[provider]?.services ?? {})) services.add(service);
+      }
+    }
+  }
+  return billable;
 }
 
 /** What a saved peer keeps for one provider in one service map. */

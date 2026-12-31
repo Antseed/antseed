@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AntseedNode } from '../src/node.js';
-import type { PeerAnnouncer } from '../src/discovery/announcer.js';
+import { PeerAnnouncer } from '../src/discovery/announcer.js';
 import { DHTNode } from '../src/discovery/dht-node.js';
+import { METADATA_VERSION } from '../src/discovery/peer-metadata.js';
 import { DEFAULT_LOOKUP_CONFIG, PeerLookup } from '../src/discovery/peer-lookup.js';
 import { ServicePerformanceTracker } from '../src/health/service-performance.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
@@ -392,8 +393,9 @@ describe('seller providers', () => {
         });
         const ask = (named?: string, model?: string) => _sellerHandler.matchProvider(request(named, model));
         /** What a buyer that finds this listing would pay for the request, and to which provider. */
-        const billed = async (named?: string) => {
-          const listing = (node as unknown as { _announcer: PeerAnnouncer })._announcer.getLatestMetadata()!;
+        const billed = async (named?: string, version = METADATA_VERSION) => {
+          const listing = (node as unknown as { _announcer: PeerAnnouncer })._announcer.getMetadataForVersion(version)!;
+          expect(listing.version).toBe(version);
           const dht = { lookup: async () => [{ host: '127.0.0.1', port: 6882 }] } as unknown as DHTNode;
           const buyer = Object.assign(new AntseedNode({ role: 'buyer' }), {
             _peerLookup: new PeerLookup({ ...DEFAULT_LOOKUP_CONFIG, dht, metadataResolver: { resolve: async () => listing } }),
@@ -497,7 +499,7 @@ describe('seller providers', () => {
         expect(ask(alpha)).toBe(dear);
       });
 
-      it('but only for models it listed or served, not one it had for a moment', async () => {
+      it('but only for models it listed, not one it had for a moment', async () => {
         const [first, other] = [upstream('alpha', 1, ['model-q']), upstream('beta', 5)];
         const { node, names: [alpha], ask } = await run(first, other);
         first.services.push('model-a');
@@ -506,9 +508,58 @@ describe('seller providers', () => {
         expect(ask(alpha)).toBe(other);
         await node.refreshSellerMetadata();
         expect(ask(alpha)).toBe(other);
-        first.services.push('model-a');
-        expect(ask(alpha)).toBe(first);
-        first.services.pop();
+      });
+
+      it.each<[string, string[]]>([['listed', ['model-a']], ['only described', []]])('when a model it %s at the start goes before the first listing is out', async (_how, services) => {
+        let answer = (_stats: object) => {};
+        const read = vi.spyOn(PeerAnnouncer.prototype as unknown as { _onChainReputation(): Promise<object> }, '_onChainReputation')
+          .mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+        try {
+          const [cheap, dear] = [upstream('AlPhA', 1, services), upstream('beta', 50)];
+          cheap.serviceApiProtocols = { 'model-a': ['openai-chat-completions'] };
+          const node = await startSeller([cheap, dear], useIds);
+          const { _announcer, _sellerHandler } = node as unknown as { _announcer: PeerAnnouncer; _sellerHandler: SellerRequestHandler };
+          expect(_announcer.getLatestMetadata()).toBeNull();
+          // As a buyer names it by the listing of the seller's previous run.
+          const ask = (model: string) => _sellerHandler.matchProvider({
+            requestId: 'r', method: 'POST', path: '/v1/chat/completions',
+            headers: { 'content-type': 'application/json', 'x-antseed-provider': _sellerHandler.announcedProviderName('AlPhA').toUpperCase() },
+            body: new TextEncoder().encode(JSON.stringify({ model })),
+          });
+          cheap.serviceApiProtocols = {};
+          cheap.services.splice(0, cheap.services.length, 'model-q');
+          expect([ask('model-a'), ask('model-q')]).toEqual([undefined, cheap]);
+          answer({});
+          await published(node);
+          expect([ask('model-a'), ask('model-q')]).toEqual([undefined, cheap]);
+        } finally { read.mockRestore(); }
+      });
+
+      it.each<[string, () => { cheap: ReturnType<typeof upstream>; sellers: Provider[]; sees: number[]; blind: number[] }]>([
+        ['a protocol of the first one of its name', () => {
+          const [speech, cheap] = [upstream('AlPhA', 1, ['model-q']), upstream('AlPhA', 1, [])];
+          speech.serviceApiProtocols = { 'model-q': ['openai-audio-speech'] };
+          return { cheap, sellers: [speech, cheap], sees: [12, 13, 14], blind: [15, METADATA_VERSION] };
+        }],
+        ['its failing health', () => {
+          const [cheap, same] = [upstream('AlPhA', 1, []), upstream('AlPhA', 1, ['model-q'])];
+          cheap.serviceHealth = { 'model-a': { status: 'failing' } } as unknown as Provider['serviceHealth'];
+          return { cheap, sellers: [cheap, same], sees: [12], blind: [METADATA_VERSION] };
+        }],
+      ])('when only a listing of an older version offers the model there, without %s', async (_what, make) => {
+        const { cheap, sellers, sees, blind } = make();
+        const { node, names, billed, ask } = await run(...sellers, upstream('beta', 50));
+        const alpha = names[0]!.toUpperCase();
+        // Described only now, so what it offered at the start does not count.
+        expect(ask(alpha)?.name).toBe('beta');
+        cheap.serviceApiProtocols = { 'model-a': ['openai-chat-completions'] };
+        await node.refreshSellerMetadata();
+        for (const version of sees) expect((await billed(alpha, version))!.tokenPricing.inputUsdPerMillion, `v${version}`).toBe(1);
+        for (const version of blind) expect((await billed(alpha, version))!.tokenPricing.inputUsdPerMillion, `v${version}`).toBe(50);
+        expect(ask(alpha)).toBeUndefined();
+        cheap.serviceApiProtocols = {};
+        cheap.name = 'bad,name';
+        await node.refreshSellerMetadata();
         expect(ask(alpha)).toBeUndefined();
       });
     });

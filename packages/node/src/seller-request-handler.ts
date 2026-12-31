@@ -78,7 +78,8 @@ import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestS
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
-import { announcedProviderId, serviceProtocolsOf } from './discovery/provider-id.js';
+import { announcedProviderId, serviceProtocolsOf, withDefaultServiceApiProtocols } from './discovery/provider-id.js';
+import { billableServices, describeProvider, listingVersions } from './discovery/provider-announcement.js';
 import { isNativeVideoProtocol, serviceApiProtocolsOf, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
@@ -129,12 +130,22 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
  * by a listing it may have read earlier, so a provider the listing leaves out gets no requests either.
  */
 export class SellerOffers {
-  /** The services listed or served under each provider name (lowercase) since the start: what a buyer can hold a price for. */
+  /** The services offered under each provider name (lowercase) at the start, listed since or served: what a buyer can hold a price for. */
   readonly offered = new Map<string, Set<string>>();
   private readonly _started: Map<RoutingProtocol, ReturnType<SellerOffers['_read']>>;
 
   constructor(private readonly _providers: readonly Provider[], private readonly _useIds = false) {
     this._started = new Map(ROUTING_PROTOCOLS.map((protocol) => [protocol, this._read(protocol)]));
+    // Buyers may still hold the listing of the previous run, and the first of this one can take a while.
+    const listing = this.providers().map((provider) => {
+      const { name, services, serviceCategories, serviceUnitBillingModels, serviceHealth, pricing, maxConcurrency } = provider;
+      const announced = { provider: _useIds ? name.toLowerCase() : name, services, maxConcurrency };
+      // A colony pool without workers offers nothing yet.
+      if (services.length === 0 && provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)) return describeProvider({ ...announced, pricing: { defaults: pricing.defaults } });
+      const serviceApiProtocols = _useIds ? withDefaultServiceApiProtocols(provider) : provider.serviceApiProtocols;
+      return describeProvider({ ...announced, pricing, serviceCategories, serviceApiProtocols, serviceUnitBillingModels, serviceHealth: () => serviceHealth });
+    });
+    for (const [name, services] of billableServices(listingVersions(listing))) this.recordOffered(name, services);
   }
 
   /** Why each provider may not be announced now, in their order (see `providerProblems`). */
@@ -142,7 +153,7 @@ export class SellerOffers {
     return providerProblems(this._providers, this._useIds);
   }
 
-  /** Remember services that buyers got a listing of, or an answer from, under this provider name. */
+  /** Remember services that buyers got a listing of, or that their requests were sent upstream for, under this provider name. */
   recordOffered(name: string, services: Iterable<string>): void {
     const offered = this.offered.get(name.toLowerCase()) ?? new Set();
     for (const service of services) offered.add(service);
@@ -1496,6 +1507,8 @@ export class SellerRequestHandler {
           const signal = isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined;
           // A compaction's answer is held up to the largest request this seller takes: one past that is refused, never buffered on.
           const maxHeldBytes = this._deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES;
+          // From here on the buyer has been served by this provider, listed or not. A retrieve is no offer.
+          if (!isVideoRetrieve) this._offers.recordOffered(provider.name, [requestedModel]);
           let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {
             signal,
             onResponseStart: (streamResponseStart) => {
@@ -2002,10 +2015,9 @@ export class SellerRequestHandler {
       };
     }
     try {
-      this._deps.resourceOwnershipStore?.recordAcceptedCreate(route.protocol, resourceId, buyerPeerId.toLowerCase(), charge);
-      // The store keeps the first owner of a job ID, so this keeps its first provider.
-      const job = videoJobKey(route.protocol, resourceId);
-      if (!this._videoJobProviders.has(job)) this._videoJobProviders.set(job, provider);
+      // An ID the store already has stays with its first owner, and so with the provider that made that job.
+      const isNew = this._deps.resourceOwnershipStore?.recordAcceptedCreate(route.protocol, resourceId, buyerPeerId.toLowerCase(), charge);
+      if (isNew) this._videoJobProviders.set(videoJobKey(route.protocol, resourceId), provider);
       if (charge) this._deps.sellerPaymentManager?.markOneOffCreateAccepted(charge.channelId);
       else this._closeOneOffBestEffort(channelId, 'free video');
       return response;
@@ -2272,7 +2284,6 @@ export class SellerRequestHandler {
     if (!provider && !(requestedProvider && (videoRoute || this._isWithdrawn(providers, requestedProvider, requestedService)))) {
       provider = pick(serving);
     }
-    if (provider) this._offers.recordOffered(provider.name, [requestedService]);
     return provider;
   }
 

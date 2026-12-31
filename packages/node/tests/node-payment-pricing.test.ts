@@ -4,7 +4,7 @@ import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
-import { SellerOffers, SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
+import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
 import { BuyerRequestHandler, type BuyerRequestHandlerConfig } from '../src/buyer-request-handler.js';
 import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { ConnectionState } from '../src/types/connection.js';
@@ -991,6 +991,53 @@ describe('native video job ownership', () => {
     } finally { store.close(); }
   });
 
+  it.each([false, true])('keeps the provider of a job made before a restart when another one returns its ID again, provider IDs: %s', async (announceProviderIds) => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), 'antseed-resources-')), 'metering.db');
+    const video = (name: string) => {
+      const upstream = makeProvider(0, 0, { name, services: ['video'], serviceApiProtocols: { video: ['venice-video'] }, serviceUnitBillingModels: { video: { 'venice-video': pricing } } });
+      upstream.handleRequest = vi.fn(async request => ({
+        requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"queue_id":"task-1","status":"PENDING"}'),
+      }));
+      return upstream;
+    };
+    let messageId = 0;
+    const start = () => {
+      const [alpha, beta] = [video('AlPhA'), video('beta')];
+      const store = new ResourceOwnershipStore(dbPath);
+      const handler = makeSellerRequestHandler({
+        providers: [alpha, beta], announceProviderIds, sellerPaymentManager: makeSpmMock(),
+        channelsClient: {} as any, sessionTracker: null, announcer: null, emit: () => false, resourceOwnershipStore: store,
+      });
+      const frames: Uint8Array[] = [];
+      const send = async (peer: string, named: Provider, path: string, body: object) => {
+        const { mux } = handler.handleConnection(makeConn(frames), peer, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+        const requestId = `r-${++messageId}`;
+        await mux.handleFrame({ type: MessageType.HttpRequest, messageId, payload: encodeHttpRequest({
+          requestId, method: 'POST', path,
+          headers: { 'content-type': 'application/json', 'x-antseed-service': 'video', 'x-antseed-provider': handler.announcedProviderName(named.name).toUpperCase() },
+          body: Buffer.from(JSON.stringify({ model: 'video', ...body })),
+        }) });
+        return responseFor(frames, requestId)!.statusCode;
+      };
+      return {
+        alpha, beta, store,
+        create: (peer: string, named: Provider) => send(peer, named, '/api/v1/video/queue', { duration: '8s' }),
+        retrieve: (peer: string, named: Provider) => send(peer, named, '/api/v1/video/retrieve', { queue_id: 'task-1' }),
+      };
+    };
+    const first = start();
+    expect(await first.create(buyer, first.alpha)).toBe(200);
+    first.store.close();
+    const { alpha, beta, store, create, retrieve } = start();
+    try {
+      expect(await retrieve(buyer, alpha)).toBe(200);
+      await create(other, beta);
+      expect([await retrieve(buyer, alpha), await retrieve(other, beta)]).toEqual([200, 404]);
+      expect(alpha.handleRequest).toHaveBeenCalledTimes(2);
+      expect(beta.handleRequest).toHaveBeenCalledOnce();
+    } finally { store.close(); }
+  });
+
   it('does not charge or remember upstream rejections as accepted jobs', async () => {
     const { provider, recordSpend, create, store } = setup();
     provider.handleRequest = vi.fn(async request => ({
@@ -1582,10 +1629,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
     const [dear, cheap] = [makeProvider(50, 50, { name: 'beta', services: ['m'] }), makeProvider(1, 1, { name: 'alpha', services: ['m', 'n'] })];
     const other = makeProvider(9, 9, { name: 'gamma', services: ['m'] });
     for (const upstream of [dear, cheap, other]) upstream.handleRequest = vi.fn(upstream.handleRequest);
-    const offers = new SellerOffers([dear, cheap, other]);
-    // As the announcer does once its listing is served.
-    for (const { name, services } of [dear, cheap, other]) offers.recordOffered(name, services);
-    const handler = makeSellerRequestHandler({ providers: [dear, cheap, other], offers, sellerPaymentManager: makeSpmMock({ hasSession: () => false }), sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const handler = makeSellerRequestHandler({ providers: [dear, cheap, other], sellerPaymentManager: makeSpmMock({ hasSession: () => false }), sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
     const frames: Uint8Array[] = [];
     const payment = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
     const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), payment);
@@ -1604,6 +1648,39 @@ describe('SellerRequestHandler payment pricing selection', () => {
     (cheap as { name: string }).name = 'alpha';
     await send('restored');
     expect(payment.sendPaymentRequired).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('remembers a service it never listed once a request for it was sent upstream, not when it was refused, provider IDs: %s', async (announceProviderIds) => {
+    const upstream = (name: string, services: string[]) => {
+      const provider = makeProvider(0, 0, { name, services });
+      provider.handleRequest = vi.fn(async (request) => ({ requestId: request.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }));
+      delete (provider as Partial<Provider>).handleRequestStream;
+      return provider;
+    };
+    const [first, second] = [upstream('AlPhA', ['q']), upstream('beta', ['m'])];
+    const handler = makeSellerRequestHandler({ providers: [first, second], announceProviderIds, sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => false });
+    const frames: Uint8Array[] = [];
+    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+    const ask = async (requestId: string) => {
+      await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+        requestId, method: 'POST', path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-provider': handler.announcedProviderName('AlPhA').toUpperCase() }, body: Buffer.from('{"model":"m","messages":[]}'),
+      }) });
+      return [responseFor(frames, requestId)!.statusCode, vi.mocked(first.handleRequest).mock.calls.length, vi.mocked(second.handleRequest).mock.calls.length];
+    };
+    /** `first` offers m for one request. */
+    const briefly = async (requestId: string) => {
+      first.services.push('m');
+      const answer = await ask(requestId);
+      first.services.pop();
+      return answer;
+    };
+    first.checkRequest = () => ({ statusCode: 400, code: 'declined', message: 'no' });
+    expect(await briefly('declined')).toEqual([400, 0, 0]);
+    expect(await ask('after a refusal')).toEqual([200, 0, 1]);
+    delete first.checkRequest;
+    expect(await briefly('served')).toEqual([200, 1, 1]);
+    expect(await ask('after an answer')).toEqual([400, 1, 1]);
   });
 
   it('still hands out a paid video job after its provider is withdrawn, but takes no new one', () => {
