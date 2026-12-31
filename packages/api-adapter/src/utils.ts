@@ -1009,13 +1009,20 @@ const WORDS = /[\p{L}\p{N}]\s+[\p{L}\p{N}]|(?![\x00-\x7f])\p{L}/u;
 /** A text without the characters that show nothing, such as NUL, a zero-width space or a variation selector. */
 const visible = (text: string): string => text.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?!\s)\p{Cc}/gu, '').trim();
 
-const explains = (text: string): boolean => WORDS.test(visible(text));
+/** A bare HTTP status, such as `HTTP/1.1 503`: a code, though it has a blank in it. */
+const HTTP_STATUS = /\bHTTP(?:\/\d+(?:\.\d+)?)?\s+\d{3}\b/gi;
+
+const explains = (text: string): boolean => WORDS.test(visible(text).replace(HTTP_STATUS, ''));
+
+/** One plain word, such as `refused` or `Invalid.`, and no code such as `server_error`, `HTTP/503` or `TIMEOUT`. */
+const isWord = (text: string): boolean => /^\p{L}\p{Ll}*[.!?]*$/u.test(visible(text));
 
 const isText = (value: unknown): value is string => typeof value === 'string' && visible(value) !== '';
 
 /**
  * What an error body in any of the standards says; null when it says nothing. The first place there is where the
  * standards put a text, the `message` of its `error`, its own `message` or its `error`, says it, whatever the text is.
+ * A text that is only deeper in the `message` of its `error` does not come before a word in its own `message`.
  * When that place says nothing, it is what explains the error in a later one, in its `message` or in its `error`,
  * without the codes beside it. `explained` is false when there are only codes.
  */
@@ -1023,7 +1030,7 @@ export function readErrorText(parsed: Record<string, unknown>): { text: string |
   const { error, message } = parsed;
   const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
   if (isText(direct)) return { text: direct, explained: true };
-  if (isText(message) && ((direct ?? null) === null || explains(message))) return { text: message, explained: true };
+  if (isText(message) && ((direct ?? null) === null || explains(message) || (isWord(message) && textsOf(direct).length > 0))) return { text: message, explained: true };
   if (isText(error) && (message ?? null) === null) return { text: error, explained: true };
   const inMessage = textsOf(message);
   const inError = textsOf(error);

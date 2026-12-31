@@ -688,8 +688,9 @@ export class SseStreamTracker {
     this.end = 'open'
   }
 
-  /** The event just read is no whole JSON: cut, or never closed. */
+  /** The event just read is no whole JSON: cut, never closed, or after a blank that is not ASCII. */
   private noteBroken(eventName: string, closed: boolean): void {
+    this.noteUnreadableError(this.data.text, eventName)
     const event = readBrokenEvent(this.data.text, eventName)
     const protocol = protocolOf(event)
     this.protocol ??= protocol
@@ -697,6 +698,12 @@ export class SseStreamTracker {
     const noAnswer = Array.isArray(event['choices']) ? event['choices'].length === 0 : typeof type === 'string' && EVENTS_WITHOUT_ANSWER.has(type)
     // Cut at the end of the stream, it may be too short to tell what it was; a complete one may be of another format.
     if (!noAnswer && (!closed || protocol !== null)) this.lostEvent = true
+  }
+
+  /** An error after a blank that is not ASCII is the seller's, though no client can read it. */
+  private noteUnreadableError(text: string, eventName: string): void {
+    const event = parseJsonObject(text.trim())
+    if (event && isStreamError(typedEvent(event, eventName))) this.hasError = true
   }
 
   private feedText(text: string): void {
@@ -929,6 +936,7 @@ export class SseStreamTracker {
       return
     }
     if (this.lines?.error) this.hasError = true
+    this.noteUnreadableError(this.data.text, '')
     if (pending?.kind === 'overflow' || this.lines?.content.recognised || protocolOf(readBrokenEvent(this.data.text, '')) !== null) this.lostEvent = true
   }
 
@@ -993,7 +1001,11 @@ export class SseStreamTracker {
     const event = line.text.startsWith('{') ? parseJsonObject(line.text) : null
     if (!event) {
       if (trackNonJson) lines.hasNonJsonLine = true
-      if (text.startsWith('{')) lines.open = true
+      if (text.startsWith('{')) {
+        lines.open = true
+        const unreadable = parseJsonObject(text)
+        if (unreadable && isStreamError(unreadable)) lines.error = true
+      }
       return false
     }
     lines.parsedAny = true
@@ -1123,11 +1135,11 @@ function typedEvent(data: Json, eventName: string): Json {
   return type === null ? data : { ...data, type }
 }
 
-/** Whether an event can only be one of a completion stream, in any protocol: `[DONE]`, or JSON with a part of an answer, an error or a ping, or any data under the name of an error, such as a relay's plain text. */
+/** Whether an event can only be one of a completion stream, in any protocol: `[DONE]`, or JSON with a part of an answer, an error or a ping, or any data under the name of an error, such as a relay's plain text. JSON after a blank that is not ASCII counts, though no client can read it. */
 export function isCompletionEvent({ event, data }: ParsedSseEvent): boolean {
   const name = event?.trim() ?? ''
   if (isDoneMarker(null, data) || isStreamErrorType(name)) return true
-  const parsed = parseJsonObject(data)
+  const parsed = parseJsonObject(data.trim())
   if (!parsed) return false
   const typed = typedEvent(parsed, name)
   return protocolOf(typed) !== null || Array.isArray(typed['choices']) || isStreamError(typed) || isHeartbeat(parsed, name)

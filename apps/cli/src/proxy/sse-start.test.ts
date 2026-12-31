@@ -31,6 +31,8 @@ test('an event stream starts at its first event of a completion, however the bod
     ['', 'event: error\ntrace.id: 12\ndata: {"message":"invalid input"}\n\n'], ['', `event: error\n${'x-'.repeat(60)}id: 12\ndata: {"message":"invalid input"}\n\n`],
     ['', 'event: error\ntrace.id\ndata: {"message":"invalid input"}\n\n'], ['', 'event: error\r\nx-id\r\ndata: {"message":"invalid input"}\r\n\r\n'],
     ['', 'event: error\ndata: upstream failed\n\n'], ['', 'event: error\nx-id: 12\ndata: at noon'], ['event: tomorrow\ndata: at noon\n\n', 'event: response.failed\r\ndata: upstream failed\r\n\r\n'],
+    // JSON after a blank that is not ASCII, though no client can read it.
+    ...['\u00a0', '\u3000', '\ufeff'].flatMap((blank) => [['', `data: ${blank}${CHAT.slice('data: '.length)}\n\n`], ['', `data: ${blank}{"error":{"message":"refused"}}\n\n`]] as const),
     // Lines that end in CRLF.
     ['', 'event: error\r\ndata: {"error":{"type":"api_error","message":"busy"}}\r\n\r\n'], ['', 'event: content_block_delta\r\nid: 1\r\ndata: {"delta":{"text":"hi"}}\r\n\r\n'],
     ['', 'event: error\r\ndata: {"message":"refused"}\r\n\r\n'], ['', 'event: ping\r\ndata: {}\r\n\r\n'], ['', 'data: {"choices":\r\ndata: []}\r\n\r\n'],
@@ -56,7 +58,7 @@ test('a body with no event of a completion passes on byte for byte', () => {
     Buffer.from([0x49, 0x44, 0x33, 0xff, 0x00, 0x0a, 0xef, 0xbb, 0x80, 0x0d, 0xc3]),
     Buffer.from('summary\nevent: tomorrow\n'), Buffer.from('event: tomorrow\ndata: at noon\n\nevent: later\r\ndata: {"a":1}\r\n\r\ndata: ['), Buffer.from('data: 1\rdata: null\r\r'),
     Buffer.from('event: tomorrow\r\ndata: at noon\r\n\r\n'), Buffer.from('event: tomorrow\r\ndata: at noon'), Buffer.from('ff0d0a646174613a20fe0d0a0d0a00', 'hex'),
-    Buffer.from('ff000a646174613a20fe0d0a', 'hex'), Buffer.from('event: error\n\ndata: at noon\n\n'), Buffer.from('event: error\nnot sse\n'), Buffer.from('event: error\nat noon: later\ndata: {"a":1}\n\n'), Buffer.from('event: error\nat noon\ndata: {"message":"x"}\n\n'),
+    Buffer.from('ff000a646174613a20fe0d0a', 'hex'), Buffer.from('event: error\n\ndata: at noon\n\n'), Buffer.from('event: error\nnot sse\n'), Buffer.from('data: \u00a0{"a":1}\n\ndata: \u3000at noon\n\n'), Buffer.from('event: error\nat noon: later\ndata: {"a":1}\n\n'), Buffer.from('event: error\nat noon\ndata: {"message":"x"}\n\n'),
     Buffer.from('Note: foo\nhttps://example.com/x\n{"a":1}\nword\n'), Buffer.from('event: tomorrow\nhttps://example.com/x\nword\n\nand then'), Buffer.from('data: {"choices":'), Buffer.from('event: message_stop\ndata: tomorrow\n\n'),
   ]) {
     for (const size of [1, 3, body.length]) {

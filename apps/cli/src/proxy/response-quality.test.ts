@@ -665,6 +665,13 @@ test('how a stream ended for its client', () => {
     // SDKs throw on JSON after a blank that is not ASCII.
     ...['\u00a0', '\u3000', '\ufeff'].flatMap((blank): typeof cases => [
       [`chat, whole, its text after ${JSON.stringify(blank)}`, half.replace('data: ', `data: ${blank}`) + stop + done, 'cut_off'],
+      ...(['chat', 'Messages', 'Responses'] as const).flatMap((protocol, index): typeof cases => [
+        [`${protocol}, an error after ${JSON.stringify(blank)}`, `${[half, messages, responses][index]}data: ${blank}{"error":{"message":"boom"}}\n\n`, 'cut_off'],
+      ]),
+      [`chat, whole, then an error after ${JSON.stringify(blank)}`, half + stop + done + error.replace('data: ', `data: ${blank}`), 'cut_off'],
+      [`chat, whole, then an error after ${JSON.stringify(blank)} on a line of its own`, `${half}${stop}${done}data: {"a":1}\n${error.replace('data: ', `data: ${blank}`)}`, 'cut_off'],
+      [`chat, whole, then an event with no error after ${JSON.stringify(blank)}`, `${half}${stop}${done}data: ${blank}{"error":null,"a":1}\n\n`, 'finished'],
+      [`only an error after ${JSON.stringify(blank)}`, error.replace('data: ', `data: ${blank}`), 'cut_off'],
       [`chat, whole, ${JSON.stringify(blank)} before its last [DONE]`, `${half}${stop}data: ${blank}[DONE]\n\n`, 'finished'],
       [`chat, over 4 MiB of ${JSON.stringify(blank)} and [DONE] before the answer`, `data: ${blank.repeat(5 * 1024 * 1024)}[DONE]\n\n${half}${stop}${done}`, 'cut_off'],
       [`chat, over 4 MiB of ${JSON.stringify(blank)} and other text before the answer`, `data: ${blank.repeat(5 * 1024 * 1024)}[DONT]\n\n${half}${stop}${done}`, 'unknown'],

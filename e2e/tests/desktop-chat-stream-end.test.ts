@@ -420,9 +420,21 @@ describe('Desktop chat: how a streamed answer ended', () => {
     });
   }
 
+  for (const [status, message] of [['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.']] as const) for (const client of ['anthropic-messages', 'openai-responses'] as const) {
+    it(`${client}, translated from openai-chat-completions: half, then ${message} beside ${status}: one request, and the message`, async () => {
+      const { text } = ANSWERS['openai-chat-completions'];
+      const usage = 'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n';
+      const { reply, later } = await chat(client, `${text}${usage}data: ${JSON.stringify({ error: { message: [status] }, message })}\n\n`, undefined, { seller: 'openai-chat-completions' });
+      expect(reply.stopReason).toBe('error');
+      expect(reply.errorMessage).toContain(message);
+      expect(later().sellerCalls).toBe(1);
+    });
+  }
+
   for (const client of ['anthropic-messages', 'openai-responses'] as const) {
     for (const failure of [
       { error: ['server_error'] },
+      { error: ['HTTP/1.1 503'] },
       { error: { error: 'server_error' } },
       { error: ['HTTP/503'] },
       { error: { error: 'upstream/timeout' } },

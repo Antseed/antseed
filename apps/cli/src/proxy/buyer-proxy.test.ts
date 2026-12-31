@@ -11383,6 +11383,29 @@ test('a [DONE] after more than 4 MiB of blanks that are not ASCII ends a native 
   }
 })
 
+test('a native stream with an event after a blank that is not ASCII, which no app can read, never ends like a whole answer', async (t) => {
+  for (const type of ['text/event-stream', 'text/plain']) {
+    for (const blank of ['\u00a0', '\u3000', '\ufeff']) {
+      const error = `data: ${blank}{"error":{"message":"upstream failed"}}\n\n`
+      for (const [label, frames] of [
+        ['an error after the end', CHAT_HALF + CHAT_STOP + DONE + error],
+        ['only an error', error],
+        ['the first text', CHAT_HALF.replace('data: ', `data: ${blank}`) + CHAT_STOP + DONE],
+      ] as const) {
+        for (const chunks of ['one', 'bytes'] as const) {
+          await t.test(`${type}, ${JSON.stringify(blank)}: ${label}, seller chunks: ${chunks}`, async () => {
+            const run = await streamOverHttp({ frames, chunks, sellerHeaders: { 'content-type': type } })
+            assert.equal(run.ended, 'broken off')
+            assert.equal(run.outcome.body.includes('[DONE]'), false)
+            assert.equal(run.telemetry, 'failed')
+            assert.deepEqual(run.routerResults, [false])
+          })
+        }
+      }
+    }
+  }
+})
+
 test('a native stream with another content type that only has an error in plain text fails', async (t) => {
   for (const [label, native, name] of [['Chat', {}, 'error'], ['Messages', NATIVE_MESSAGES, 'error'], ['Responses', NATIVE_RESPONSES, 'response.failed']] as const) {
     for (const chunks of ['one', 'bytes', 'last'] as const) {
@@ -11808,6 +11831,13 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['[DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
     ['[DONE] before the answer, with more data in its event', { frames: 'data: [DONE]\ndata: garbage\n\n' + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
     ['Responses translated, an error in a list', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":["invalid input"]}\n\n` }, /event: response\.failed\ndata: .*"error":\{"code":"upstream_error","message":"invalid input"\}/],
+    ...([['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.']] as const).flatMap(([status, message]): typeof failures => {
+      const frames = `${CHAT_HALF}${CHAT_USAGE}data: ${JSON.stringify({ error: { message: [status] }, message })}\n\n`
+      return [
+        [`Responses translated, ${message} beside ${status}`, { path: '/v1/responses', frames }, new RegExp(`event: response\\.failed\\ndata: .*"error":\\{"code":"upstream_error","message":"${message}"\\}`)],
+        [`Messages translated, ${message} beside ${status}`, { path: '/v1/messages', seller: 'openai-chat-completions', frames }, new RegExp(`event: error\\ndata: .*"message":"${message}"`)],
+      ]
+    }),
     ['Responses translated, a server_error that says why', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":{"code":"server_error","message":"invalid input"}}\n\n` }, /event: response\.failed\ndata: .*"error":\{"code":"upstream_error","message":"invalid input"\}/],
     ['Responses translated, an error of which no client gets anything', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":{"code":"unknown_vendor_code"}}\n\n` }, /event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted"/],
     ['a usage chunk and [DONE] before the answer', { frames: CHAT_USAGE + DONE + CHAT_HALF + CHAT_STOP + DONE }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
