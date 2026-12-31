@@ -237,6 +237,20 @@ test('a Responses stream ending with a response.incomplete or response.failed la
   assert.equal(failedSummary.hasError, true)
   assert.equal(classifySellerStream(failedSummary, false), 'error')
   assert.equal(classifySellerStream(failedSummary, true), 'error')
+
+  // With no event name its own type says it, or an error beside the response. A null error is none.
+  const long = { output: [bigMessage(5 * 1024)] }
+  for (const [event, failed] of [
+    [{ type: 'response.failed', response: long }, true],
+    [{ response: long, type: 'error' }, true],
+    [{ type: 'response.completed', response: long, error: { message: 'boom' } }, true],
+    [{ type: 'response.completed', response: { ...long, error: null }, error: null }, false],
+    [{ type: 'response.completed', response: long, note: { error: { message: 'boom' } } }, false],
+  ] as const) {
+    const text = LONG_RESPONSES + `data: ${JSON.stringify(event)}\n\n`
+    assert.equal(summarize(text).hasError, failed, Object.keys(event).join())
+    assert.equal(summarize(text.slice(0, -1)).hasError, failed, 'with no blank line after it')
+  }
 })
 
 test('oversized opening events (>4 MiB) do not fake completion or content', () => {

@@ -159,7 +159,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   const config = await loadConfig(options.configPath)
   const buyerPort = options.buyerPort ?? config.buyer.proxyPort
   const store = new GatewayStore(options.dataDir)
-  const controlSecret = loadOrCreateControlSecret(options.dataDir)
+  let controlSecret: string
 
   try {
     if (options.environmentApiKey) {
@@ -171,6 +171,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     if (store.countActiveKeys() === 0 && !options.createConsole) {
       throw new Error('No active API keys. Create one with `antseed gateway key create --label <name>`.')
     }
+    controlSecret = loadOrCreateControlSecret(options.dataDir)
     await requireKeyScopeSupport({ port: buyerPort, controlSecret })
   } catch (error) {
     store.close()

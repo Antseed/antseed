@@ -9,9 +9,9 @@ const CLOSE_BRACKET = 0x5d
 const OPEN_BRACE = 0x7b
 const CLOSE_BRACE = 0x7d
 
-const FIELDS = new Set(['id', 'store', 'output', 'type', 'response'])
+const FIELDS = new Set(['id', 'store', 'output', 'type', 'response', 'error'])
 /** What one of these names can start with: an escape, or its first letter. */
-const NAME_STARTS = '\\isotr'
+const NAME_STARTS = '\\isotre'
 /** The longest one of these names can be: `"response"` with every letter escaped. */
 const MAX_NAME_CHARS = 50
 /** The longest value of one of them, and the longest number. A longer one is refused. */
@@ -24,9 +24,9 @@ const SLICE_BYTES = 64 * 1024
 
 /**
  * Reads a Responses reply, or an event with one in it, that is too long to
- * buffer, as it arrives. Kept are the `id`, `store`, `output`, `type` and
- * `response` of the object, and the same fields of that `response`; an array,
- * and any other object, is left empty. Everything else is passed over and
+ * buffer, as it arrives. Kept are the `id`, `store`, `output`, `type`,
+ * `error` and `response` of the object, and the same fields of that `response`;
+ * an array, and any other object, is left empty. Everything else is passed over and
  * never copied: an error there goes unseen, unless a bracket doesn't match.
  */
 export class LongReplyReader {

@@ -14,6 +14,7 @@ import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './bu
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
+import { StoredResponses } from './stored-responses.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import { encodeKeyScope, GATEWAY_KEY_SCOPE_HEADER } from '../routing-policy/key-scope.js'
 import {
@@ -2351,6 +2352,37 @@ test('a streamed response whose last event is longer than 4 MiB goes on for the 
       await end()
       assert.equal(await next('key-1'), expected, label)
       assert.equal(await next('key-2'), UNKNOWN_RESPONSE, label)
+    }
+  }
+})
+
+test('a failure longer than 4 MiB in a stream leaves no response to continue', async (t) => {
+  const output = [{ type: 'image_generation_call', id: 'ig_1', status: 'completed', result: 'A'.repeat(4 * 1024 * 1024 + 1) }]
+  const response = { id: 'resp_1', object: 'response' }
+  const frame = (event: Record<string, unknown>) => `data: ${JSON.stringify(event)}\n\n`
+  const completed = eventOf('response.completed', { output: [] })
+  const cases: Array<[name: string, events: string[], continued: boolean]> = [
+    ['a failed response', [frame({ type: 'response.failed', response: { ...response, output } }), completed], false],
+    ['a named failed response', [eventOf('response.failed', { output }), completed], false],
+    ['an error', [frame({ type: 'error', message: 'boom', output }), completed], false],
+    ['an error of no type', [frame({ output, error: { message: 'boom' } }), completed], false],
+    ['a completed response with an error', [frame({ type: 'response.completed', response: { ...response, output }, error: { message: 'boom' } })], false],
+    ['no failure', [frame({ type: 'response.completed', response: { ...response, error: null, output }, error: null })], true],
+  ]
+  const record = t.mock.method(StoredResponses.prototype, 'record')
+  const written = () => record.mock.calls.filter((call) => call.arguments[2] === 'resp_1').length
+  for (const [name, events, continued] of cases) {
+    // In one part, and each event in its own.
+    for (const parts of [[events.join('')], events]) {
+      const before = written()
+      const { next, end } = await openStream(t, parts)
+      const label = `${name}, ${parts.length} part(s)`
+      assert.equal(written() - before, continued ? 1 : 0, label)
+      const expected = continued ? 'a/openai' : UNKNOWN_RESPONSE
+      assert.equal(await next('key-1'), expected, `${label}, before the stream closes`)
+      await end()
+      assert.equal(await next('key-1'), expected, label)
+      if (!continued) assert.equal(written(), before, label)
     }
   }
 })

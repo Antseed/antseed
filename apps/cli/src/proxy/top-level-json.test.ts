@@ -50,6 +50,7 @@ test('an event is read the same however it is cut into parts, and nothing of its
     // As in `JSON.parse`, the last of two fields with one name counts, whole.
     [`{"type":"response.completed","response":{"store":false},"response":${JSON.stringify(response)}}`, kept],
     ['{"response":{"id":"resp_1"},"response":7}', { response: 7 }],
+    ['{"error":{"message":"boom"},"response":{"error":null}}', { error: {}, response: { error: null } }],
     ['{"type":"response.completed","response":{"id":"resp_1","output":[}]}}', null],
     ['{"type":"response.completed","response":{"id":"resp_1"}', null],
     ['{"type":"response.completed","response":{"id":"resp_1",}}', null],

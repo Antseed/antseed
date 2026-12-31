@@ -439,7 +439,7 @@ export class SseStreamTracker {
   private dataLineCount = 0
   /** Their text, joined. */
   private readonly data = new BoundedText()
-  /** Reads that text once it is too long to buffer, when anyone is told of it. */
+  /** Reads that text once it is too long to buffer. */
   private longData: LongReplyReader | null = null
   /** The current `data:` line after the first, while it is read on its own. */
   private readonly line = new BoundedText()
@@ -547,7 +547,7 @@ export class SseStreamTracker {
   private appendData(source: string, start = 0, end = source.length): void {
     const { text, overflowed } = this.data
     this.data.append(source, start, end)
-    if (!this.data.overflowed || !this.onEvent) return
+    if (!this.data.overflowed) return
     if (!overflowed) {
       this.longData = new LongReplyReader()
       this.longData.push(text)
@@ -651,7 +651,9 @@ export class SseStreamTracker {
       return
     }
     if (pending?.kind === 'overflow') {
-      if (closed) this.dispatchOverflow(name)
+      const event = typedEvent(this.longData?.finish() ?? {}, name)
+      if (isStreamError(event)) this.hasError = true
+      if (closed) this.dispatchOverflow(event, name)
       else this.loose.answered = true
     }
   }
@@ -742,16 +744,18 @@ export class SseStreamTracker {
   }
 
   /**
-   * A complete single event larger than `MAX_SSE_EVENT_CHARS`: judged by its
-   * SSE `event:` name when known, otherwise fails open so an unreadable event
-   * never falsely blames its seller.
+   * A complete single event larger than `MAX_SSE_EVENT_CHARS`, of which `event`
+   * holds what `LongReplyReader` keeps: a failure by its type or its name.
+   * Otherwise judged by its SSE `event:` name when known, or else it fails open
+   * so an unreadable event never falsely blames its seller.
    */
-  private dispatchOverflow(eventName: string): void {
-    this.onEvent?.(typedEvent(this.longData?.finish() ?? {}, eventName), true)
-    if (isStreamErrorType(eventName)) {
+  private dispatchOverflow(event: Json, eventName: string): void {
+    this.onEvent?.(event, true)
+    const failure = [event['type'], eventName].find(isStreamErrorType)
+    if (failure) {
       this.hasError = true
       this.sawEvent = true
-      if (eventName === 'response.failed') {
+      if (failure === 'response.failed') {
         this.content.recognised = true
         this.ended = true
       }

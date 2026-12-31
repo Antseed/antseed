@@ -13,6 +13,8 @@ export interface BuyerCapabilityProbeOptions {
   port: number
   controlSecret?: string | null
   signal?: AbortSignal
+  /** How long to wait for the whole answer. */
+  timeoutMs?: number
 }
 
 /** One live connection to the buyer process that announced `capabilities`. The caller destroys an `agent` it does not use. */
@@ -29,11 +31,23 @@ export interface BoundBuyer {
  * and refuses to open any second connection, so the forwarded request can only
  * reach the exact buyer process that answered. Returns `null` (and destroys
  * the agent) when the buyer answers anything else (it is too old, or has
- * another control secret), and `'unreachable'` when it doesn't answer: on a
- * timeout, an abort or a connection error.
+ * another control secret), and `'unreachable'` when it doesn't answer, on a
+ * timeout, an abort or a connection error, or when it closed the connection
+ * after its answer.
  */
 export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOptions): Promise<BoundBuyer | null | 'unreachable'> {
-  const { port, controlSecret, signal } = options
+  const answer = await askCapabilities(options)
+  if (!answer || answer === 'unreachable') return answer
+  const { agent, socket, capabilities } = answer
+  if (options.signal?.aborted || socket.destroyed || !socket.writable) {
+    agent.destroy()
+    return 'unreachable'
+  }
+  return { agent, capabilities }
+}
+
+/** What the buyer announces, also when its connection is closed by now. The caller destroys the `agent` it does not use. */
+async function askCapabilities({ port, controlSecret, signal, timeoutMs = PROBE_DEADLINE_MS }: BuyerCapabilityProbeOptions): Promise<BoundBuyer & { socket: Socket } | null | 'unreachable'> {
   if (signal?.aborted) return 'unreachable'
   let connected = false
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
@@ -67,7 +81,7 @@ export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOption
         resolve(value)
       }
       const onAbort = (): void => settle('unreachable')
-      const deadline = setTimeout(() => settle('unreachable'), PROBE_DEADLINE_MS)
+      const deadline = setTimeout(() => settle('unreachable'), timeoutMs)
       deadline.unref?.()
       signal?.addEventListener('abort', onAbort, { once: true })
       probe = http.request({
@@ -80,7 +94,7 @@ export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOption
           connection: 'keep-alive',
           ...(controlSecret ? { [GATEWAY_CONTROL_HEADER]: controlSecret } : {}),
         },
-        timeout: PROBE_DEADLINE_MS,
+        timeout: timeoutMs,
       }, (probeRes) => {
         probeResRef = probeRes
         const responseSocket = probeRes.socket
@@ -111,15 +125,11 @@ export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOption
       probe.on('error', () => settle('unreachable'))
       probe.end()
     })
-    if (!answer) {
+    if (!answer || answer === 'unreachable') {
       agent.destroy()
-      return null
+      return answer
     }
-    if (signal?.aborted || answer === 'unreachable' || answer.socket.destroyed || !answer.socket.writable) {
-      agent.destroy()
-      return 'unreachable'
-    }
-    return { agent, capabilities: answer.capabilities }
+    return { agent, ...answer }
   } catch {
     agent.destroy()
     return 'unreachable'
@@ -129,18 +139,21 @@ export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOption
 /**
  * For the start of a gateway: throws when the buyer that runs on `port` does
  * not keep the gateway's API keys apart, so every chat request would be
- * refused. A buyer that can't be reached is no reason: it may start later, and
- * each request asks it again.
+ * refused. A buyer that never answers is no reason: it may start later, and
+ * each request asks it again. One that has answered without confirming has to
+ * confirm in time.
  */
-export async function requireKeyScopeSupport({ port, controlSecret, waitMs = CONFIRM_WAIT_MS }: { port: number; controlSecret: string; waitMs?: number }): Promise<void> {
-  const deadline = Date.now() + waitMs
-  for (;;) {
-    const buyer = await probeBuyerCapabilities({ port, controlSecret })
-    if (buyer === 'unreachable') return
-    buyer?.agent.destroy()
-    if (buyer?.capabilities.includes(GATEWAY_KEY_SCOPE_CAPABILITY)) return
-    if (Date.now() >= deadline) break
-    await new Promise((resolve) => setTimeout(resolve, CONFIRM_RETRY_MS))
+export async function requireKeyScopeSupport({ port, controlSecret }: { port: number; controlSecret: string }): Promise<void> {
+  const deadline = Date.now() + CONFIRM_WAIT_MS
+  let answered = false
+  for (let left = CONFIRM_WAIT_MS; left > 0; left = deadline - Date.now()) {
+    const buyer = await askCapabilities({ port, controlSecret, timeoutMs: Math.min(left, PROBE_DEADLINE_MS) })
+    if (buyer !== 'unreachable') {
+      buyer?.agent.destroy()
+      if (buyer?.capabilities.includes(GATEWAY_KEY_SCOPE_CAPABILITY)) return
+      answered = true
+    } else if (!answered) return
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(CONFIRM_RETRY_MS, deadline - Date.now()))))
   }
   throw new Error(`The buyer on port ${port} can't serve this gateway: it did not confirm that it keeps the chats and stored responses of the gateway's API keys apart (${GATEWAY_KEY_SCOPE_CAPABILITY}). `
     + 'It is older than the gateway, or has another control secret. First upgrade the buyer and restart it with the same --data-dir as the gateway, then start the gateway.')
