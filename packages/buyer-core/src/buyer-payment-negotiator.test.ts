@@ -50,11 +50,11 @@ describe('BuyerPaymentNegotiator', () => {
     const peer: BuyerPeerView = { peerId: toPeerId('4'.repeat(40)) };
     const wallet = new Wallet(`0x${'11'.repeat(32)}`);
     const domain = makeChannelsDomain(8453, `0x${'7'.repeat(40)}`);
-    // Only the ReserveAuth check of the real payment manager is used.
+    // Only the ReserveAuth and deployment checks of the real payment manager are used.
     const bpm = Object.assign(Object.create(BuyerPaymentManager.prototype) as object, {
       _channelsDomain: domain,
       _identity: { wallet },
-      _config: { maxReserveAmountUsdc: 1_000_000n },
+      _config: { maxReserveAmountUsdc: 1_000_000n, channelsContractAddress: `0x${'7'.repeat(40)}`, chainId: 8453 },
       adoptPersistedAuthorization: vi.fn(),
     });
     const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() } as unknown as BuyerConnection;
