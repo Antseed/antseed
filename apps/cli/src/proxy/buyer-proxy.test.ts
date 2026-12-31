@@ -6821,23 +6821,43 @@ function answerRequests(running: ReturnType<typeof discoveringProxy>, whileAnswe
   })
 }
 
-/** The node's own choice of connection, over simulated ones: `connect` returns the address its connection to `peer` leads to. */
-async function simulatedDialer() {
-  const { getOrOpenOutboundConnection } = await import(new URL('./p2p/outbound-connection.js', import.meta.resolve('@antseed/node')).href)
+/**
+ * The node's own choice of connection, over simulated ones: `connect` returns the address its connection to `peer` leads
+ * to. One to an address in `opensLater` opens when `open` is called, one to `blocked` is refused as a private address.
+ */
+async function simulatedDialer({ opensLater = [], blocked }: { opensLater?: string[]; blocked?: string } = {}) {
+  const load = (file: string) => import(new URL(file, import.meta.resolve('@antseed/node')).href)
+  const { getOrOpenOutboundConnection } = await load('./p2p/outbound-connection.js')
+  const { BlockedAddressError } = await load('./discovery/address-guard.js')
+  class Connection extends EventEmitter {
+    readonly transportDescription = 'simulated'
+    failureReason?: Error
+    constructor(readonly address: string, public state: string) { super() }
+    turn(state: string) { this.state = state; this.emit('stateChange', state) }
+    close() { this.turn('closed') }
+  }
   let target = ''
-  let open: { state: string; address: string } | undefined
+  let latest: Connection | undefined
+  const waiting: Connection[] = []
   const manager = {
-    getConnection: () => open,
+    getConnection: () => latest,
     registerPeerEndpoint: (_peerId: string, endpoint: { host: string; port: number }) => { target = `${endpoint.host}:${endpoint.port}` },
     createConnection: () => {
-      const conn = { state: 'open', address: target, transportDescription: 'simulated', close() { conn.state = 'closed' } }
-      open = conn
-      return conn
+      latest = new Connection(target, target === blocked ? 'failed' : opensLater.includes(target) ? 'connecting' : 'open')
+      if (latest.state === 'connecting') waiting.push(latest)
+      if (target === blocked) latest.failureReason = new BlockedAddressError('blocked')
+      return latest
     },
   }
-  return async (peer: PeerInfo): Promise<string> =>
-    (await getOrOpenOutboundConnection(manager, peer, new Map(), () => {}, { allowPrivateAddresses: true })).address
+  return {
+    connect: async (peer: PeerInfo): Promise<string> =>
+      (await getOrOpenOutboundConnection(manager, peer, new Map(), () => {}, { allowPrivateAddresses: blocked === undefined })).address,
+    open: () => { for (const conn of waiting.splice(0)) conn.turn('open') },
+  }
 }
+
+/** Lets every step run that waits for no timer. */
+const settled = () => new Promise<void>((resolve) => setImmediate(resolve))
 
 for (const restarted of [false, true]) {
   const when = restarted ? 'after a restart' : 'in one run'
@@ -7030,7 +7050,7 @@ for (const restarted of [false, true]) {
     })
 
     test(`a seller that moved with a new payment contract is asked there, not over the open connection to its endpoint before, by a ${kind} request (${when})`, async (t) => {
-      const connect = await simulatedDialer()
+      const { connect } = await simulatedDialer()
       const running = start(t, NOW - 2_000)
       const asked: string[] = []
       answerRequests(running, async (peer) => { asked.push(await connect(peer)) })
@@ -7047,7 +7067,7 @@ for (const restarted of [false, true]) {
     })
 
     test(`a seller found elsewhere after the clock was set back is asked there, not over the connection opened before, by a ${kind} request (${when})`, async (t) => {
-      const connect = await simulatedDialer()
+      const { connect } = await simulatedDialer()
       let running = start(t, NOW + 300_500)
       const asked: string[] = []
       const answer = async (peer: PeerInfo) => { asked.push(await connect(peer)) }
@@ -7065,7 +7085,7 @@ for (const restarted of [false, true]) {
     })
 
     test(`a ${kind} answer over a connection to another endpoint does not hold the seller at the one it is listed at (${when})`, async (t) => {
-      const connect = await simulatedDialer()
+      const { connect } = await simulatedDialer()
       const running = start(t, NOW - 1_000)
       answerRequests(running, async (peer) => { assert.equal(await connect(peer), third) })
       running.discovered(sighting(NOW - 60_000, NOW - 10_000, offline, before, chatOffer))
@@ -7080,6 +7100,21 @@ for (const restarted of [false, true]) {
       discovered(sighting(NOW - 60_000, NOW - 4_000, third, before))
       discovered(sighting(NOW - 60_000, NOW - 3_000, reachable, before))
       assert.deepEqual(endpointOf(seller()), [third, undefined, NOW - 4_000])
+    })
+  }
+
+  for (const streamed of [false, true]) {
+    test(`an answer over the discovery address does not hold the seller at its advertised one, by a ${streamed ? 'streamed' : 'buffered'} request (${when})`, async (t) => {
+      const [hostname, discovery] = ['split-horizon.seller.example:6882', '34.134.97.133:6882']
+      t.mock.timers.enable({ apis: ['Date'], now: NOW })
+      const { connect } = await simulatedDialer({ blocked: hostname })
+      const running = discoveringProxy()
+      answerRequests(running, async (peer) => { assert.equal(await connect(peer), discovery) })
+      running.discovered(sighting(NOW - 60_000, NOW - 6_000, hostname, {}, { ...chatOffer, discoveryAddress: discovery }))
+      assert.equal((await askSeller(running, streamed)).statusCode, 200)
+      const { discovered, seller } = goOn(running)
+      discovered(sighting(NOW - 60_000, NOW - 3_000, reachable))
+      assert.deepEqual([...endpointOf(seller()), seller().lastReachedAt], [reachable, undefined, NOW - 3_000, NOW])
     })
   }
 
@@ -7194,6 +7229,110 @@ for (const restarted of [false, true]) {
     t.mock.timers.setTime(NOW + 2_000)
     discovered(latest())
     assert.deepEqual([...endpointOf(seller()), seller().metadata?.sellerContract], [reachable, undefined, NOW + 2_000, 'd'.repeat(40)])
+  })
+}
+
+for (const streamed of [false, true]) {
+  const kind = streamed ? 'streamed' : 'buffered'
+  const [a, b] = ['198.51.100.10:14532', '198.51.100.20:14532']
+  const [x, y] = ['c'.repeat(40), 'd'.repeat(40)]
+  const seen = (publicAddress: string, sellerContract: string, timestamp: number, lastSeen: number) =>
+    announcedSeller(timestamp, { sellerContract, resolvedAtMs: lastSeen }, { lastSeen, publicAddress, ...chatOffer })
+
+  for (const connecting of [false, true]) {
+    test(`a ${kind} request held since before the clock was set back does not take a newer one off the ${connecting ? 'dial to' : 'connection to'} the new endpoint`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: NOW + 300_500 })
+      const { connect, open } = await simulatedDialer({ opensLater: connecting ? [b] : [] })
+      const running = discoveringProxy()
+      const asked: string[] = []
+      let release = () => {}
+      const held = new Promise<void>((resolve) => { release = resolve })
+      let requests = 0
+      answerRequests(running, async (peer) => {
+        if (requests++ === 0) await held
+        asked.push(await connect(peer))
+      })
+      running.discovered(seen(a, x, NOW - 60_000, NOW + 300_500))
+      const first = askSeller(running, streamed)
+      await settled()
+      t.mock.timers.setTime(NOW)
+      running.discovered(seen(b, x, NOW - 60_000, NOW))
+      const second = askSeller(running, streamed)
+      await settled()
+      release()
+      await settled()
+      if (connecting) open()
+      await Promise.all([first, second])
+      assert.deepEqual(asked, [b, b])
+      await askSeller(running, streamed)
+      assert.deepEqual(asked, [b, b, b])
+    })
+  }
+
+  test(`a contract change that joins the dial to the same endpoint counts for its connection, by a ${kind} request`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW - 3_000 })
+    const { connect, open } = await simulatedDialer({ opensLater: [a] })
+    const running = discoveringProxy()
+    const asked: string[] = []
+    answerRequests(running, async (peer) => { asked.push(await connect(peer)) })
+    running.discovered(seen(a, x, NOW - 65_000, NOW - 3_000))
+    const first = askSeller(running, streamed)
+    await settled()
+    running.discovered(seen(a, y, NOW - 60_000, NOW - 7_000))
+    const second = askSeller(running, streamed)
+    await settled()
+    open()
+    await Promise.all([first, second])
+    running.discovered(seen(b, x, NOW - 55_000, NOW - 5_000))
+    await askSeller(running, streamed)
+    assert.deepEqual(asked, [a, a, b])
+  })
+
+  test(`a signed contract change is followed off a connection opened from state without an announcement time, by a ${kind} request`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const { connect } = await simulatedDialer()
+    const { announcedAt: _, ...row } = persisted(seen(a, x, NOW - 65_000, NOW + 3_000)) as Record<string, unknown>
+    const running = discoveringProxy(parsePersistedPeers({ discoveredPeers: [row] }))
+    running.proxy._cacheLastUpdatedAtMs = NOW
+    const asked: string[] = []
+    answerRequests(running, async (peer) => { asked.push(await connect(peer)) })
+    await askSeller(running, streamed)
+    running.discovered(seen(b, y, NOW - 60_000, NOW + 1_000))
+    await askSeller(running, streamed)
+    assert.deepEqual(asked, [a, b])
+  })
+}
+
+for (const [outcome, title] of [
+  ['failed write', 'times that loading discards are saved at the stop when the write at the start failed'],
+  ['port taken', 'a buyer that finds its port taken does not save the times it discarded on loading'],
+] as const) {
+  test(title, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW + 301_000 })
+    const dir = await mkdtemp(join(tmpdir(), 'buyer-proxy-clock-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const known = announcedSeller(NOW - 60_000, {}, { lastSeen: NOW + 300_500, publicAddress: '198.51.100.10:14532' })
+    reached(known, NOW + 301_000)
+    const file = join(dir, 'buyer.state.json')
+    const saved = JSON.stringify({ discoveredPeers: [persisted(known)] })
+    await writeFile(file, saved)
+
+    t.mock.timers.setTime(NOW)
+    const running = createServer()
+    t.after(() => new Promise((resolve) => running.close(resolve)))
+    if (outcome === 'port taken') {
+      await new Promise<void>((resolve) => running.listen(0, '127.0.0.1', resolve))
+      await assert.rejects(makeStartableProxy(dir, (running.address() as AddressInfo).port).start(), { code: 'EADDRINUSE' })
+      assert.equal(await readFile(file, 'utf8'), saved)
+      return
+    }
+    const proxy = makeStartableProxy(dir, 0) as any
+    const write = proxy._mergeStateFile.bind(proxy)
+    proxy._mergeStateFile = async (patch: Record<string, unknown>) => patch.state === 'connected' ? false : write(patch)
+    await proxy.start()
+    await proxy.stop()
+    const [row] = JSON.parse(await readFile(file, 'utf8')).discoveredPeers
+    assert.deepEqual([row.lastSeen, row.lastReachedAt, row.retainedAt], [0, 0, NOW])
   })
 }
 

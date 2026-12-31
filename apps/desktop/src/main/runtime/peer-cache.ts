@@ -256,7 +256,9 @@ export async function refreshPeerCache(): Promise<void> {
   const now = Date.now();
   // Use a shorter debounce until we've found at least one peer (startup phase).
   const interval = peerCache.size === 0 ? 1_000 : REFRESH_MIN_INTERVAL_MS;
-  if (now - peerCacheLastRefreshAt < interval) {
+  const elapsed = now - peerCacheLastRefreshAt;
+  // Negative once the clock was set back.
+  if (elapsed >= 0 && elapsed < interval) {
     return;
   }
   peerCacheLastRefreshAt = now;

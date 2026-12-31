@@ -78,13 +78,38 @@ type PeerVersion = {
 
 /** Whether `peer` is an older state than `current`, so that its endpoint must not replace the one of `current`. */
 function isOlderVersion(peer: PeerVersion, current: PeerVersion): boolean {
-  // The clock was set back since: a sighting from before cannot be compared.
-  if (peer.retainedAt !== undefined && peer.retainedAt !== current.retainedAt) return false;
-  // The newest announcement says where the peer is paid, also when it was seen before the older one.
-  if (peer.sellerContract !== current.sellerContract && peer.announcedAt > 0 && current.announcedAt > 0 && peer.announcedAt !== current.announcedAt) {
+  // The clock was set back between the two: their sightings cannot be compared, and the state from before is the older one.
+  if (peer.retainedAt !== current.retainedAt) {
+    if (peer.retainedAt === undefined || current.retainedAt === undefined) return peer.retainedAt === undefined;
+    // Set back twice. A time that is still to come is from before the second one.
+    const now = Date.now();
+    if ((peer.retainedAt > now) !== (current.retainedAt > now)) return peer.retainedAt > now;
+    return peer.retainedAt < current.retainedAt;
+  }
+  // The newest announcement says where the peer is paid, also when it was seen before the older one. State saved by
+  // older versions has no announcement time (0).
+  if (peer.sellerContract !== current.sellerContract && peer.announcedAt !== current.announcedAt) {
     return peer.announcedAt < current.announcedAt;
   }
   return peer.lastSeen < current.lastSeen;
+}
+
+/** Whether the sightings of the two can be compared. */
+function isComparable(a: PeerVersion, b: PeerVersion): boolean {
+  return a.sellerContract === b.sellerContract && a.retainedAt === b.retainedAt;
+}
+
+/**
+ * Take over `peer`, a state not older than `current` that names the same endpoint, so that later ones are compared with
+ * it. Returns whether sightings from before it no longer count.
+ */
+function adoptVersion(current: PeerVersion, peer: PeerVersion): boolean {
+  if (isComparable(current, peer)) {
+    current.announcedAt = Math.max(current.announcedAt, peer.announcedAt);
+    return false;
+  }
+  Object.assign(current, peer);
+  return true;
 }
 
 type RecordedEndpoints = PeerVersion & {
@@ -119,7 +144,9 @@ type DialAttempt = {
   seenFallbacks: Set<string>;
 };
 
-type InFlightDial = PeerVersion & {
+type InFlightDial = {
+  /** The latest state among the callers that share the dial. */
+  version: PeerVersion;
   endpointKey: string;
   attempt: DialAttempt;
   promise: Promise<PeerConnection>;
@@ -210,10 +237,11 @@ export async function getOrOpenOutboundConnection(
 ): Promise<PeerConnection> {
   const conn = await openOrReuse(connectionManager, peer, peerCapabilities, onOpened, options);
   const recorded = connectionReuseEndpoints.get(conn);
+  const viaFallback = recorded && !sameEndpoint(recorded.dialed, recorded.advertised);
   const isOwn = recorded && peer.publicAddress !== undefined && sameEndpoint(recorded.advertised, parsePeerAddress(peer.publicAddress));
   connectedContacts.set(peer, recorded
     ? {
-      publicAddress: isOwn ? peer.publicAddress : recorded.publicAddress,
+      publicAddress: viaFallback ? endpointKey(recorded.dialed) : isOwn ? peer.publicAddress : recorded.publicAddress,
       sellerContract: isOwn ? sellerContractKey(peer.metadata) : recorded.sellerContract,
     }
     : null);
@@ -269,9 +297,13 @@ async function openOrReuse(
       : undefined;
 
     const existingInFlight = managerInFlight.get(peer.peerId);
-    if (existingInFlight && (followedReplacement || existingInFlight.endpointKey === targetKey || isOlderVersion(version, existingInFlight))) {
+    if (existingInFlight && (followedReplacement || existingInFlight.endpointKey === targetKey || isOlderVersion(version, existingInFlight.version))) {
       if (existingInFlight.endpointKey === targetKey) {
-        recordFallback(existingInFlight.attempt, usableDiscovery, advertisedEndpoint, peerLastSeen);
+        const { attempt, version: shared } = existingInFlight;
+        if (!isOlderVersion(version, shared) && adoptVersion(shared, version)) attempt.fallbackLastSeen = -Infinity;
+        if (!attempt.fallback || isComparable(version, shared)) {
+          recordFallback(attempt, usableDiscovery, advertisedEndpoint, peerLastSeen);
+        }
       }
       let conn: PeerConnection;
       try {
@@ -325,10 +357,8 @@ async function openOrReuse(
         existing.close();
         peerCapabilities.set(peer.peerId, capabilities);
         endpointChanged = true;
-      } else if (current && sameEndpoint(current.advertised, advertisedEndpoint) && !isOlderVersion(version, current)
-        && (version.sellerContract !== current.sellerContract || version.retainedAt !== current.retainedAt)) {
-        // The peer changed its contract at the same endpoint: later states are compared with this one.
-        Object.assign(current, version);
+      } else if (current && sameEndpoint(current.advertised, advertisedEndpoint) && !isOlderVersion(version, current)) {
+        adoptVersion(current, version);
       }
     }
 
@@ -361,7 +391,7 @@ async function openOrReuse(
     recordFallback(attempt, usableDiscovery, advertisedEndpoint, peerLastSeen);
 
     const entry: InFlightDial = {
-      ...version,
+      version: { ...version },
       endpointKey: targetKey,
       attempt,
       promise: undefined as unknown as Promise<PeerConnection>,
@@ -405,6 +435,9 @@ async function openOrReuse(
         });
       }
       await waitForOpen(conn, peer.peerId);
+      // A caller that joined meanwhile can have brought a later state of the peer.
+      const recorded = connectionReuseEndpoints.get(conn);
+      if (recorded) adoptVersion(recorded, entry.version);
       if (!isCurrentEntry() || (shouldAccept && !shouldAccept())) {
         conn.close();
         return null;

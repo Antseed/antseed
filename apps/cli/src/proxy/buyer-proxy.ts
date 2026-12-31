@@ -3392,7 +3392,10 @@ export class BuyerProxy {
       },
       ...sessionOverrides,
     })
-    if (withPeers && !written) this._peersPersistPending = true
+    if (withPeers && !written) {
+      this._peersPersistPending = true
+      this._schedulePeerStatePersist()
+    }
   }
 
   private _startIncrementalDiscoverySweep(): void {

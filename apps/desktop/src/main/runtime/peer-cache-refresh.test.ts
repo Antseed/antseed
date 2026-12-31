@@ -61,8 +61,8 @@ test('a seller whose times the buyer discarded is not shown as seen or online', 
   };
   assert.deepEqual(await refreshed(now + 301_000, { lastSeen: now + 300_500, lastReachedAt: now + 301_000 }), { lastSeen: now + 300_500, lastReachedAt: now + 301_000, online: true });
   const discarded = { lastSeen: 0, lastReachedAt: 0, retainedAt: now };
-  // The clock is set back, so the refresh interval counts from the time before.
-  for (const at of [now + 360_000, now + 2 * 60 * 60_000 + 1]) {
+  // At once when the clock is set back, though the last refresh is then still to come.
+  for (const at of [now, now + 2 * 60 * 60_000 + 1]) {
     assert.deepEqual(await refreshed(at, discarded), { lastSeen: 0, lastReachedAt: null, online: false });
   }
   const seenAt = now + 3 * 60 * 60_000;

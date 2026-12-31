@@ -684,7 +684,7 @@ describe('SSRF address guard integration', () => {
       ...(retainedAt === undefined ? {} : { retainedAt }),
     });
     /** `connect` returns the address its connection leads to. */
-    const dialer = ({ opens = () => true }: { opens?: (address: string) => boolean } = {}) => {
+    const dialer = ({ opens = () => true, blocks }: { opens?: (address: string) => boolean; blocks?: string } = {}) => {
       let active: PeerConnection | undefined;
       let target = '';
       const addresses = new Map<PeerConnection, string>();
@@ -696,11 +696,13 @@ describe('SSRF address guard integration', () => {
           conn.on('error', () => {});
           active = conn;
           addresses.set(conn, target);
-          if (opens(target)) queueMicrotask(() => conn.setState(ConnectionState.Open));
+          if (target === blocks) queueMicrotask(() => conn.fail(new BlockedAddressError('blocked')));
+          else if (opens(target)) queueMicrotask(() => conn.setState(ConnectionState.Open));
           return conn;
         },
       } as unknown as ConnectionManager;
-      return async (peer: PeerInfo) => addresses.get(await getOrOpenOutboundConnection(manager, peer, new Map(), () => {}));
+      const connect = async (peer: PeerInfo) => addresses.get(await getOrOpenOutboundConnection(manager, peer, new Map(), () => {}));
+      return Object.assign(connect, { open: () => active!.setState(ConnectionState.Open) });
     };
 
     it('is dialed where its newest announcement says, though it was seen there earlier', async () => {
@@ -739,6 +741,60 @@ describe('SSRF address guard integration', () => {
       expect(await connect(state(first, NOW + 300_500, 'c', NOW - 60_000))).toBe(first);
       expect(await connect(state(second, NOW, 'c', NOW - 60_000, NOW))).toBe(second);
       expect(await connect(state(third, NOW - 1_000, 'c', NOW - 60_000, NOW))).toBe(second);
+    });
+
+    it('is not dialed at an earlier endpoint again by a caller from before the clock was set back, also twice', async () => {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(NOW);
+      try {
+        const connect = dialer();
+        const held = state(first, NOW + 300_500, 'c', NOW - 60_000);
+        const once = state(second, NOW, 'c', NOW - 60_000, NOW);
+        expect(await connect(once)).toBe(second);
+        expect(await connect(held)).toBe(second);
+        // Set back again to an hour before, and then again after that hour has passed.
+        clock.mockReturnValue(NOW - 3_600_000);
+        const twice = state(third, NOW - 3_600_000, 'c', NOW - 7_200_000, NOW - 3_600_000);
+        expect(await connect(twice)).toBe(third);
+        expect(await connect(once)).toBe(third);
+        clock.mockReturnValue(NOW + 60_000);
+        const later = state(first, NOW + 60_000, 'c', NOW - 60_000, NOW + 60_000);
+        expect(await connect(later)).toBe(first);
+        expect(await connect(twice)).toBe(first);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('does not lose the latest state that joined a dial to the same endpoint', async () => {
+      const connect = dialer({ opens: (address) => address !== first });
+      const dials = [state(first, NOW - 3_000, 'c', NOW - 65_000), state(first, NOW - 7_000, 'd', NOW - 60_000)].map(connect);
+      connect.open();
+      expect(await Promise.all(dials)).toEqual([first, first]);
+      expect(await connect(state(second, NOW - 5_000, 'c', NOW - 55_000))).toBe(second);
+    });
+
+    it('is dialed at the fallback address of the latest state that joined, not of one from before the clock was set back', async () => {
+      const [before, after] = ['34.134.97.133:6882', '34.134.97.200:6882'];
+      const old = { ...state(first, NOW + 300_500, 'c', NOW - 60_000), discoveryAddress: before };
+      const latest = { ...state(first, NOW, 'c', NOW - 60_000, NOW), discoveryAddress: after };
+      for (const callers of [[old, latest], [latest, old]]) {
+        expect(await Promise.all(callers.map(dialer({ blocks: first })))).toEqual([after, after]);
+      }
+    });
+
+    it.each([[true, 'connection'], [false, 'dial']])('follows a signed contract change off a state without an announcement time (open: %s, %s)', async (opens) => {
+      const connect = dialer({ opens: (address) => opens || address !== first });
+      const undated = connect(state(first, NOW + 3_000, 'c', 0)).catch(() => undefined);
+      if (opens) await undated;
+      expect(await connect(state(second, NOW + 1_000, 'd', NOW - 60_000))).toBe(second);
+      expect(await connect(state(first, NOW + 3_000, 'c', 0))).toBe(second);
+    });
+
+    it('is known to have answered at the discovery address when that was dialed', async () => {
+      const fallback = '34.134.97.133:6882';
+      const peer = { ...state(first, NOW, 'c', NOW - 60_000), discoveryAddress: fallback };
+      expect(await dialer({ blocks: first })(peer)).toBe(fallback);
+      expect(connectedContact(peer)).toEqual({ publicAddress: fallback, sellerContract: 'c' });
     });
   });
 
