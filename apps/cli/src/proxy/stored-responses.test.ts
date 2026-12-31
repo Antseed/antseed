@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import Database from 'better-sqlite3'
 import { sessionDigest, StoredResponses, type ResponseHolder } from './stored-responses.js'
 
 const holder: ResponseHolder = { buyerIdentity: 'team-wallet', keyScope: 'scope-of-key-1' }
@@ -58,4 +59,27 @@ test('a file that can\'t be used costs what it held, not the replies', (t) => {
   responses.close()
   responses.record(holder, null, 'resp_2', route)
   assert.deepEqual(responses.ownersOf(holder, 'resp_1'), [])
+})
+
+test('a file with another table by that name is left as it is, and the buyer remembers without it', (t) => {
+  const route = { peerId: 'seller', provider: 'openai', serviceId: null }
+  for (const columns of ['id TEXT', 'response_key TEXT, owners TEXT']) {
+    const { path } = tempFile(t)
+    const file = new Database(path)
+    file.exec(`CREATE TABLE stored_responses (${columns}); INSERT INTO stored_responses DEFAULT VALUES`)
+    file.close()
+
+    const logs: string[] = []
+    const responses = new StoredResponses(path, (message) => logs.push(message))
+    responses.record(holder, null, 'resp_1', route)
+    assert.equal(responses.ownersOf(holder, 'resp_1').length, 1, columns)
+    responses.close()
+    assert.equal(logs.length, 1, columns)
+    assert.match(logs[0]!, /cannot use .*stored-responses\.db \(.*no .*column.*will not survive a restart/, columns)
+
+    const after = new Database(path, { readonly: true })
+    t.after(() => after.close())
+    assert.deepEqual(after.prepare('SELECT COUNT(*) AS rows, (SELECT sql FROM sqlite_master WHERE name = \'stored_responses\') AS sql FROM stored_responses').get(),
+      { rows: 1, sql: `CREATE TABLE stored_responses (${columns})` })
+  }
 })

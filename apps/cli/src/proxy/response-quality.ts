@@ -289,7 +289,7 @@ function finishReasonOfEvent(event: Json): FinishReason | null {
   return null
 }
 
-export function isSseContentType(contentType: string | undefined): boolean {
+function isSseContentType(contentType: string | undefined): boolean {
   return (contentType ?? '').toLowerCase().includes('text/event-stream')
 }
 
