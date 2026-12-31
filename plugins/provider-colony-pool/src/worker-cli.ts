@@ -267,7 +267,7 @@ async function main(): Promise<void> {
       };
     } else if (sealed) {
       // Also before the first join: the worker starts paused until the service serves.
-      isReady = async () => (await sealed.key().catch(() => ({ serving: false }))).serving;
+      isReady = async () => (await sealed.key()).serving;
     } else if (values['readiness-url'] !== undefined) {
       isReady = externalReadinessProbe(values['readiness-url']);
     }

@@ -48,6 +48,8 @@ const CANARY_TIMEOUT_MS = 60_000;
  */
 const DEFAULT_CHECK_RETRY_MS = 5_000;
 const DEFAULT_MAX_CHECK_RETRY_MS = 5 * 60_000;
+/** A retried check's end when a buyer needed its slot: not a failure. */
+const CHECK_PREEMPTED = new Error('The check made way for a buyer');
 const PING_INTERVAL_MS = 15_000;
 /** A worker that misses this many pings in a row is disconnected (a sleeping Mac, a dropped path). */
 const MAX_MISSED_PINGS = 2;
@@ -332,6 +334,8 @@ interface InFlight {
   streamed: boolean;
   /** The HTTP status the worker answered with, once it started. */
   status: number | null;
+  /** Gives its slot to a buyer who needs it: a retried check, which a failed service can wait for. */
+  yields: boolean;
 }
 
 export interface RequestTiming {
@@ -769,7 +773,8 @@ export class ColonyPool {
     if (this.priority(worker.address) === 0) return refused('the operator routes nothing to it');
     if (now < worker.rank.benchedUntil) return refused('benched after failing to answer');
     if (worker.renewing) return RENEWING;
-    if (worker.inflight.size >= worker.maxConcurrency || this.buyerInflight >= (this.opts.maxConcurrency ?? Infinity)) return AT_CAPACITY;
+    const held = [...worker.inflight.values()].filter((entry) => !entry.yields).length;
+    if (held >= worker.maxConcurrency || this.buyerInflight >= (this.opts.maxConcurrency ?? Infinity)) return AT_CAPACITY;
     return null;
   }
 
@@ -784,7 +789,7 @@ export class ColonyPool {
     return this.sealedRoundTrip(worker, body, requestId, path, this.opts.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS);
   }
 
-  private async sealedRoundTrip(worker: ConnectedWorker, body: Uint8Array, requestId: string, path: string, timeoutMs: number): Promise<PlainResponse> {
+  private async sealedRoundTrip(worker: ConnectedWorker, body: Uint8Array, requestId: string, path: string, timeoutMs: number, yields = false): Promise<PlainResponse> {
     const sealed = await sealRequest({ body, worker: worker.address, workerKey: worker.certificate.key, route: { method: 'POST', path } });
     const req: DispatchRequest = { requestId, method: 'POST', path, headers: { 'content-type': 'application/json' }, body: sealed.body };
     const bytes = requestFrameBytes(req, true);
@@ -807,7 +812,7 @@ export class ColonyPool {
           }
         },
         onError: reject,
-      }, undefined, { firstByteTimeoutMs: timeoutMs, maxBytes: MAX_CHECK_RESPONSE_BYTES, check: true });
+      }, undefined, { firstByteTimeoutMs: timeoutMs, maxBytes: MAX_CHECK_RESPONSE_BYTES, check: true, yields });
     });
   }
 
@@ -916,13 +921,17 @@ export class ColonyPool {
     req: DispatchRequest,
     handlers: DispatchHandlers,
     signal?: AbortSignal,
-    opts: { firstByteTimeoutMs?: number; maxBytes?: number; ranked?: boolean; check?: boolean } = {},
+    opts: { firstByteTimeoutMs?: number; maxBytes?: number; ranked?: boolean; check?: boolean; yields?: boolean } = {},
   ): string {
     if (signal?.aborted) {
       handlers.onError(new Error('Request aborted'));
       return '';
     }
     const table = worker.inflight;
+    // A buyer's request takes the slot of a retried check.
+    if (opts.ranked && table.size >= worker.maxConcurrency) {
+      [...table.values()].find((other) => other.yields)?.cancel(CHECK_PREEMPTED);
+    }
     const firstByteTimeoutMs = opts.firstByteTimeoutMs ?? this.opts.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS;
     const acceptTimeoutMs = Math.min(firstByteTimeoutMs, this.opts.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS);
     const idleTimeoutMs = this.opts.responseIdleTimeoutMs ?? DEFAULT_RESPONSE_IDLE_TIMEOUT_MS;
@@ -944,6 +953,7 @@ export class ColonyPool {
       started: false,
       accepted: false,
       ranked: opts.ranked ?? false,
+      yields: opts.yields ?? false,
       timer: null,
       accept: () => {
         entry.accepted = true;
@@ -1562,10 +1572,16 @@ export class ColonyPool {
       max_tokens: 16,
       stream: false,
     }));
-    const passed = await this.sealedRoundTrip(worker, body, `canary-${randomUUID()}`, '/v1/chat/completions', CANARY_TIMEOUT_MS)
+    // Only a retry yields to buyers: it keeps its full time to answer, so a slow model still passes.
+    const retry = worker.failedChecks.has(service);
+    const passed = await this.sealedRoundTrip(worker, body, `canary-${randomUUID()}`, '/v1/chat/completions', CANARY_TIMEOUT_MS, retry)
       .then((response) => response.status === 200 && saysReady(Buffer.from(response.body)))
-      .catch(() => false);
+      .catch((err: unknown) => (err === CHECK_PREEMPTED ? null : false));
     if (this.workers.get(worker.address) !== worker || !worker.offered.has(service)) return;
+    if (passed === null) {
+      this.scheduleCheckRetry(worker);
+      return;
+    }
     if (passed) {
       worker.failedChecks.delete(service);
       this.resetCheckRetry(worker);

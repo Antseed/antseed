@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -39,6 +40,12 @@ class FakeSealedService {
   badChecks: Array<{ status: number; content: string }> = [];
   /** Checks answered that way. */
   badChecksSeen = 0;
+  /** A model whose checks are accepted and never answered. */
+  stallModel: string | null = null;
+  stalled = 0;
+  private held: { socket: Socket; answer: () => void } | null = null;
+  dropStalled(): void { this.held!.socket.destroy(); }
+  answerStalled(): void { this.stallModel = null; this.held!.answer(); }
   /** Ends answers after their status, with no data. */
   empty = false;
   /** What it opened: the worker's `check` flag and the buyer's body. */
@@ -84,6 +91,17 @@ class FakeSealedService {
       const opened = openRequest(decodeBody(request['body'] as string), request['worker'] as string, this.key);
       const body = JSON.parse(dec(opened.body)) as Record<string, unknown>;
       this.opened.push({ check: request['check'] as boolean, body });
+      if (request['check'] && body['model'] === this.stallModel) {
+        this.stalled++;
+        line({ accepted: true });
+        this.held = { socket, answer: () => {
+          line({ status: 200, contentType: 'application/json' });
+          line({ data: encodeBody(opened.sealer.sealBody(enc({ choices: [{ message: { role: 'assistant', content: 'Ready.' } }] }), 200)) });
+          line({ end: true });
+          socket.end();
+        } };
+        return;
+      }
       line({ accepted: true });
       if (body['stream'] === true) {
         line({ status: 200, contentType: 'text/event-stream' });
@@ -102,8 +120,8 @@ class FakeSealedService {
     socket.end();
   }
 
-  async start(): Promise<string> {
-    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+  async start(port = 0): Promise<string> {
+    await new Promise<void>((resolve) => this.server.listen(port, '127.0.0.1', resolve));
     return `127.0.0.1:${(this.server.address() as AddressInfo).port}`;
   }
 
@@ -121,7 +139,8 @@ describe('worker in front of a sealed service', () => {
   let provider: ColonyPoolProvider;
   let service: FakeSealedService;
   let worker: PoolWorker;
-  let startWorker: (checksPerHour?: number) => void;
+  let startWorker: (checksPerHour?: number, services?: Record<string, string>) => void;
+  let address: string;
   const buyer = Wallet.createRandom();
   const lines: string[] = [];
 
@@ -130,22 +149,22 @@ describe('worker in front of a sealed service', () => {
     dir = mkdtempSync(join(tmpdir(), 'colony-sealed-'));
     ledger = new WorkerLedger(join(dir, 'ledger.db'));
     service = new FakeSealedService();
-    const address = await service.start();
+    address = await service.start();
     const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
     const paid = { inputUsdPerMillion: 1, outputUsdPerMillion: 4 };
     pool = new ColonyPool({
-      poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'paid-model'], prices: { [SERVICE]: free, 'paid-model': paid },
+      poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'paid-model', 'other-model'], prices: { [SERVICE]: free, 'paid-model': paid, 'other-model': free },
       workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1', verifyOnJoin: true, checkRetryMs: 100, maxCheckRetryMs: 400,
     });
     provider = new ColonyPoolProvider({
       pool, ledger, pricing: { defaults: paid, services: { [SERVICE]: free } }, workerShareBps: 9000, maxConcurrency: 8,
     });
     const poolUrl = `ws://127.0.0.1:${await pool.start()}`;
-    startWorker = (checksPerHour) => {
+    startWorker = (checksPerHour, services = { [SERVICE]: SERVICE, 'paid-model': 'paid-model' }) => {
       worker = new PoolWorker({
         poolUrl: poolUrl,
         sealedService: sealedService(address),
-        services: { [SERVICE]: SERVICE, 'paid-model': 'paid-model' },
+        services,
         privateKey: Wallet.createRandom().privateKey,
         // Would be accepted if the worker asked: it must not serve paid requests at all.
         channelVerifier: async () => true,
@@ -295,10 +314,44 @@ describe('worker in front of a sealed service', () => {
     expect(service.badChecksSeen).toBe(seen);
   });
 
+  it.each([
+    ['stops listening', async () => { await service.stop(); }, async () => { await service.start(Number(address.split(':')[1])); }],
+    ['stops serving', async () => { service.serving = false; }, async () => { service.serving = true; }],
+  ])('leaves the pool while a service it joined with %s, and comes back', async (_, fail, recover) => {
+    const { request } = await freeRequest('free-outage');
+    await fail();
+    await expect(provider.handleRequest(request).then((r) => r.statusCode >= 400, () => true)).resolves.toBe(true);
+    await expect.poll(() => provider.services, WAIT).not.toContain(SERVICE);
+    await recover();
+    await expect.poll(() => provider.services, { timeout: 10_000 }).toContain(SERVICE);
+  }, 20_000);
+
+  it('gives a buyer the slot a retried check holds, and lets a slow check pass later', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    service.stallModel = 'other-model';
+    startWorker(undefined, { [SERVICE]: SERVICE, 'other-model': 'other-model' });
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
+    // The join check is stalled; drop it so that what holds the only slot next is a retry.
+    await vi.waitFor(() => expect(service.stalled).toBe(1), WAIT);
+    service.dropStalled();
+    await vi.waitFor(() => expect(service.stalled).toBe(2), WAIT);
+    const { sealed, request } = await freeRequest('free-during-retry');
+    const response = await provider.handleRequest(request);
+    expect(dec(sealed.opener.openBody(response.body, response.statusCode))).toContain(ANSWER);
+    // The slow model answers now, however long it takes: the check is not cut short.
+    await vi.waitFor(() => expect(service.stalled).toBeGreaterThanOrEqual(3), WAIT);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    service.answerStalled();
+    await expect.poll(() => provider.services, WAIT).toContain('other-model');
+  }, 15_000);
+
   it('fails a request whose answer ends with no data', async () => {
     const { request } = await freeRequest('free-empty');
     service.empty = true;
     await expect(provider.handleRequest(request)).rejects.toThrow(/sent no answer/);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(provider.services).toContain(SERVICE);
   });
 });
 
@@ -313,6 +366,19 @@ describe('sealed service configuration', () => {
       expect(() => sealedService(address), address).toThrow(/on this machine/);
     }
     for (const address of ['127.0.0.1:8898', 'localhost:8898', '[::1]:8898']) expect(() => sealedService(address), address).not.toThrow();
+  });
+
+  it('connects to localhost without asking the resolver where it is', async () => {
+    const service = new FakeSealedService();
+    const port = (await service.start()).split(':')[1];
+    const lookup = vi.spyOn(dns, 'lookup');
+    try {
+      await sealedService(`localhost:${port}`).key();
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+      await service.stop();
+    }
   });
 
   it('takes a sealed service or a key of its own, never both', () => {

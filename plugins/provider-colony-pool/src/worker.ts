@@ -37,7 +37,7 @@ import {
   type WorkerStats,
 } from './protocol.js';
 import { parseModelPins } from './model-pins.js';
-import { SealedKeyChangedError, type SealedService } from './sealed-service.js';
+import type { SealedService } from './sealed-service.js';
 
 const MAX_BACKOFF_MS = 60_000;
 const CERTIFICATE_LIFETIME_S = 24 * 60 * 60;
@@ -504,16 +504,21 @@ export class PoolWorker {
   private readonly poolUrl: string;
 
   constructor(opts: PoolWorkerOptions) {
-    if (!opts.encryptionKey === !opts.sealedService) throw new Error('A worker takes an encryption key or a sealed service, not both or neither');
-    // An attestation says who holds the encryption key, which this machine does not.
-    if (opts.sealedService && opts.attester) throw new Error('A worker in front of a sealed service cannot attest its key');
-    if (opts.sealedService && Object.entries(opts.services).some(([service, model]) => service !== model)) {
-      throw new Error('A sealed service picks its own model: give it plain service names, not service=localModel');
+    const invalidUpstream = 'A worker takes an encryption key or a sealed service, not both or neither';
+    if (opts.sealedService) {
+      if (opts.encryptionKey) throw new Error(invalidUpstream);
+      // An attestation says who holds the encryption key, which this machine does not.
+      if (opts.attester) throw new Error('A worker in front of a sealed service cannot attest its key');
+      if (Object.entries(opts.services).some(([service, model]) => service !== model)) {
+        throw new Error('A sealed service picks its own model: give it plain service names, not service=localModel');
+      }
+      this.opts = { ...opts, servePaid: false };
+      this.upstream = { kind: 'sealed', service: opts.sealedService };
+    } else {
+      if (!opts.encryptionKey) throw new Error(invalidUpstream);
+      this.opts = opts;
+      this.upstream = { kind: 'local', key: opts.encryptionKey, chat: opts.chat ?? httpChat(upstreamChatUrl(opts.baseUrl ?? '')) };
     }
-    this.opts = opts.sealedService ? { ...opts, servePaid: false } : opts;
-    this.upstream = opts.sealedService
-      ? { kind: 'sealed', service: opts.sealedService }
-      : { kind: 'local', key: opts.encryptionKey!, chat: opts.chat ?? httpChat(upstreamChatUrl(opts.baseUrl ?? '')) };
     this.poolUrl = poolSocketUrl(opts.poolUrl);
     this.wallet = new Wallet(opts.privateKey);
     this.payments = new WorkerPaymentLedger(opts.ledgerStore, opts.now);
@@ -1025,7 +1030,8 @@ export class PoolWorker {
       fail('Duplicate request id');
       return;
     }
-    if (this.active.size >= (this.opts.maxConcurrency ?? 1)) {
+    // A cancelled request's slot is free at once, though it may still be unwinding.
+    if ([...this.active.values()].filter((other) => !other.signal.aborted).length >= (this.opts.maxConcurrency ?? 1)) {
       fail('Worker is at capacity');
       return;
     }
@@ -1217,6 +1223,23 @@ export class PoolWorker {
   }
 
   /**
+   * After a request the sealed service failed: leave the pool unless it still
+   * serves with the key certified, so buyers are not sent to one that is down,
+   * not ready or rebooted. The reconnect joins again once it serves.
+   */
+  private async leaveUnlessSealedServes(service: SealedService): Promise<void> {
+    const ws = this.ws;
+    const certified = this.sealedKey;
+    const problem = await service.key().then(
+      ({ key, serving }) => (key !== certified ? 'has a new key' : serving ? null : 'is not serving'),
+      () => 'is unreachable',
+    );
+    if (problem === null || ws !== this.ws || ws?.readyState !== WebSocket.OPEN) return;
+    this.log(`the sealed service ${problem}; rejoining the pool once it serves`);
+    ws.close(1000, 'sealed service unavailable');
+  }
+
+  /**
    * Hand an admitted request to the sealed service and send on its sealed
    * answer. `bound` is the free request's buyer binding, or null for a pool
    * check. Nothing is owed for either, and neither is read here.
@@ -1259,10 +1282,7 @@ export class PoolWorker {
       if (!answered) throw new Error('The sealed service sent no answer');
       send({ t: 'response-end', id });
     } catch (err) {
-      if (err instanceof SealedKeyChangedError) {
-        this.log('the sealed service has a new key (it rebooted); rejoining the pool with it');
-        this.ws?.close(1000, 'new encryption key');
-      }
+      if (!signal.aborted) void this.leaveUnlessSealedServes(service);
       if (deadline.didTimeOut() && !signal.aborted) throw new Error('The sealed service timed out');
       throw err;
     } finally {

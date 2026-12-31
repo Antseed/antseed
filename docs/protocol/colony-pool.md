@@ -426,7 +426,8 @@ seal under its response key.
   `<think>` block). A failed check is retried while the worker stays connected
   and offers the service: after 5 seconds, doubling to at most 5 minutes, one
   retry at a time per worker, so retries stay well within the checks a worker
-  answers in an hour. A check that passes resets the wait.
+  answers in an hour. A check that passes resets the wait. A buyer who needs a
+  retry's slot takes it, and the check is tried again later.
 - Workers may report the model each service runs (`models` in `hello` and
   `services`, `service → repo@revision`; `antseed-pool-worker --models`). With
   `COLONY_POOL_MODELS=service=repo@revision,…` the pool routes a pinned
@@ -1288,8 +1289,8 @@ a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
   answer. It reads only the clear fields. It can open neither;
 - it serves free requests and pool checks only, and refuses paid ones: it
   cannot tell what an answer it cannot open is owed. It does not attest;
-- when the service has a new key (it rebooted), the worker fails that request
-  and rejoins with the new one;
+- when a request fails and the service is unreachable, not serving or has a
+  new key (it rebooted), the worker leaves the pool and rejoins once it serves;
 - the address must be on the worker's machine (`localhost`, `127.0.0.0/8` or
   `[::1]`). The service's key answer is not authenticated and the worker
   certifies whatever it says, so it is never read over a network. A worker on

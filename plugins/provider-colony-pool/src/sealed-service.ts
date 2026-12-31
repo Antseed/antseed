@@ -33,13 +33,6 @@ export type SealedServiceEvent =
   | { type: 'start'; status: number; contentType: string }
   | { type: 'data'; data: Uint8Array };
 
-/** The service no longer has the key the worker certified: rejoin the pool with the new one. */
-export class SealedKeyChangedError extends Error {
-  constructor() {
-    super('The sealed service has a new key');
-  }
-}
-
 /** Above the largest line it sends: a whole buffered answer, base64. */
 const MAX_LINE_CHARS = 16 * 1024 * 1024;
 const KEY_TIMEOUT_MS = 10_000;
@@ -61,8 +54,11 @@ export function sealedService(address: string): SealedService {
     throw new Error(`The sealed service must be on this machine (localhost, 127.0.0.1 or [::1]), not ${host}: reach another through an authenticated tunnel such as ssh -L`);
   }
 
+  // Never asks the resolver, which could point the name at another machine.
+  const target = host === 'localhost' ? '127.0.0.1' : host;
+
   async function* lines(request: Record<string, unknown>, signal: AbortSignal): AsyncGenerator<Record<string, unknown>> {
-    const socket = connect({ host, port, signal });
+    const socket = connect({ host: target, port, signal });
     socket.setEncoding('utf8');
     socket.write(`${JSON.stringify(request)}\n`);
     try {
@@ -75,7 +71,6 @@ export function sealedService(address: string): SealedService {
           if (end === -1) break;
           const reply = JSON.parse(buffered.slice(0, end)) as Record<string, unknown>;
           buffered = buffered.slice(end + 1);
-          if (reply['error'] === 'key_changed') throw new SealedKeyChangedError();
           if (typeof reply['error'] === 'string') throw new Error(`The sealed service refused the request (${reply['error']})`);
           yield reply;
         }
