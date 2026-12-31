@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -69,14 +69,13 @@ async function sha256File(path: string): Promise<string> {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-/** Whether a process with this ID is still there. */
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+/**
+ * Whether the process with this ID can still run. A zombie cannot, though its
+ * ID stays taken until whoever adopted it reaps it, so `kill(pid, 0)` would not do.
+ */
+function running(pid: number): boolean {
+  const state = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf-8' }).stdout.trim();
+  return state !== '' && !state.startsWith('Z');
 }
 
 /** A stand-in engine that writes its process ID to `pidPath` and then never creates its socket. */
@@ -158,7 +157,10 @@ describe('TensorFoldEngine', () => {
     await expect(chat(engine)).rejects.toThrow(/^Could not get an answer from the local engine$/);
   });
 
-  it('kills the engine when the worker process dies without stopping it', async () => {
+  it.each([
+    ['of an uncaught error', "throw new Error('boom')"],
+    ['of a SIGKILL', "process.kill(process.pid, 'SIGKILL')"],
+  ])('kills the engine when the worker process dies %s without stopping it', async (_how, die) => {
     const pidPath = join(dir, 'reaped.pid');
     const binaryPath = writeFakeBinary(dir, 'reaped-binary');
     writeFileSync(binaryPath, FAKE_ENGINE_SCRIPT
@@ -168,20 +170,32 @@ describe('TensorFoldEngine', () => {
     const script = join(dir, 'crashing-worker.ts');
     writeFileSync(script, `import { TensorFoldEngine } from ${JSON.stringify(fileURLToPath(new URL('./tensorfold-driver.ts', import.meta.url)))};
 void TensorFoldEngine.start({ binaryPath: ${JSON.stringify(binaryPath)}, expectedSha256: '${await sha256File(binaryPath)}', model: 'org/repo' })
-  .then(() => setTimeout(() => { throw new Error('boom'); }, 50));
+  .then(() => setTimeout(() => { ${die}; }, 50));
 `);
     // Its engine's directory stays behind, so it gets a temp root of its own (short: a socket path is limited).
     const tmp = mkdtempSync(join(tmpdir(), 'cr-'));
     const crashed = spawnSync(process.execPath, [VITE_NODE, '--root', fileURLToPath(new URL('../..', import.meta.url)), script], { env: { ...process.env, TMPDIR: tmp }, encoding: 'utf-8', timeout: 20_000 });
-    expect(crashed.stderr).toContain('boom');
+    expect(die.includes('SIGKILL') ? crashed.signal : crashed.stderr).toContain(die.includes('SIGKILL') ? 'SIGKILL' : 'boom');
     const pid = Number(readFileSync(pidPath, 'utf-8'));
     try {
-      await waitUntil(() => !alive(pid));
+      await waitUntil(() => !running(pid));
     } finally {
-      if (alive(pid)) process.kill(pid, 'SIGKILL');
+      if (running(pid)) process.kill(pid, 'SIGKILL');
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('counts a zombie as no longer running', async () => {
+    // The shell's child exits at once, and the `sleep` the shell turns into never reaps it.
+    const parent = spawn('/bin/sh', ['-c', 'true & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const pid = Number(await new Promise((resolve) => parent.stdout!.once('data', resolve)));
+      await waitUntil(() => !running(pid));
+      expect(() => process.kill(pid, 0)).not.toThrow();
+    } finally {
+      parent.kill('SIGKILL');
+    }
+  });
 
   it('reports capabilities probed over the engine\'s own Unix socket', async () => {
     const binaryPath = writeFakeBinary(dir);
@@ -297,7 +311,7 @@ void TensorFoldEngine.start({ binaryPath: ${JSON.stringify(binaryPath)}, expecte
     await waitUntil(() => existsSync(pidPath) && readFileSync(pidPath, 'utf-8') !== '');
     controller.abort();
     await rejected;
-    expect(alive(Number(readFileSync(pidPath, 'utf-8')))).toBe(false);
+    expect(running(Number(readFileSync(pidPath, 'utf-8')))).toBe(false);
     expect(runtimeDirs()).toEqual(before);
   });
 

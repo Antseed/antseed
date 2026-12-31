@@ -295,7 +295,7 @@ async function main(): Promise<void> {
         windows: explicitWindows ?? [ALWAYS_WINDOW],
         setPaused: (paused) => poolWorker.setPaused(paused),
         isReady,
-        onDrainComplete: () => poolWorker.cancelActiveWork(),
+        onDrainComplete: () => poolWorker.drainActiveWork(),
         log,
       });
       scheduler.start();

@@ -7,6 +7,7 @@ import { join as pathJoin } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import type { Socket } from 'node:net';
 import { WORKER_CHAT_ROUTE } from '@antseed/node/worker-e2e';
 import type { LocalChat } from '../worker.js';
 import { probeCapabilities, type EngineCapabilities } from './capabilities.js';
@@ -57,6 +58,19 @@ async function stageVerifiedBinary(sourcePath: string, expectedSha256Hex: string
   const actual = hash.digest('hex');
   if (actual !== expected) throw new Error(`Refusing to run ${sourcePath}: its staged copy's SHA-256 is ${actual}, not the pinned ${expected}`);
   return stagedPath;
+}
+
+/**
+ * Kills `pid` once this process is gone, however it went: a SIGKILL, an OOM
+ * kill or a crash runs no handler here, but each closes the pipe the shell
+ * reads. It gets a process group of its own, so a signal to the worker's group
+ * does not take it first. Kill it once `pid` has exited, before the ID is reused.
+ */
+function killWithThisProcess(pid: number): ChildProcess {
+  const guard = spawn('/bin/sh', ['-c', 'read -r _; kill -9 "$1"', 'sh', String(pid)], { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+  guard.unref();
+  (guard.stdin as Socket | null)?.unref();
+  return guard;
 }
 
 /** Ends `child` with `signal`, then SIGKILL if it is still there after the grace period, and waits for it to be gone. */
@@ -110,7 +124,6 @@ export class TensorFoldEngine {
     readonly socketPath: string,
     private readonly runtimeDir: string,
     private readonly output: { muted: boolean },
-    private readonly reap: () => void,
   ) {}
 
   /**
@@ -126,18 +139,21 @@ export class TensorFoldEngine {
     const runtimeDir = mkdtempSync(pathJoin(tmpdir(), 'colony-tf-'));
     const socketPath = pathJoin(runtimeDir, 'engine.sock');
     let child: ChildProcess | undefined;
-    // A worker that dies without stopping the engine (an uncaught error) must not leave it holding the GPU.
-    const reap = (): void => { child?.kill('SIGKILL'); };
-    process.once('exit', reap);
     const output = { muted: false };
     try {
       const stagedPath = await stageVerifiedBinary(opts.binaryPath, opts.expectedSha256, runtimeDir, opts.signal);
       opts.signal?.throwIfAborted();
       child = spawn(stagedPath, ['serve', opts.model, '--unix-socket', socketPath, ...(opts.extraArgs ?? [])], { env: engineEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      const died = new AbortController();
+      // A worker that dies without stopping the engine must not leave it holding the GPU.
+      if (child.pid !== undefined) {
+        const guard = killWithThisProcess(child.pid);
+        child.once('exit', () => guard.kill('SIGKILL'));
+        guard.once('error', (err) => died.abort(new Error(`Could not start the engine's guard: ${err.message}`, { cause: err })));
+      }
       for (const stream of [child.stdout, child.stderr]) {
         if (stream) createInterface({ input: stream }).on('line', (line) => { if (!output.muted) log(`[tensorfold] ${line}`); });
       }
-      const died = new AbortController();
       child.once('exit', (code, signal) => died.abort(new Error(`tensorfold-native exited before its socket was ready (code ${code ?? 'null'}, signal ${signal ?? 'null'})`)));
       child.once('error', (err: NodeJS.ErrnoException) => died.abort(err.code !== 'EACCES' ? err : new Error(
         `Could not execute the verified copy in ${runtimeDir} (${err.message}). If the system temp directory is mounted noexec, set TMPDIR to a short directory that allows execution`,
@@ -147,7 +163,7 @@ export class TensorFoldEngine {
       await waitForOwnerOnlySocket(socketPath, opts.startupTimeoutMs ?? 30_000, { signal: startup });
       // Nothing awaits between this check and the exit listener below, so no exit or abort is missed.
       startup.throwIfAborted();
-      const engine = new TensorFoldEngine(child, socketPath, runtimeDir, output, reap);
+      const engine = new TensorFoldEngine(child, socketPath, runtimeDir, output);
       // From here, an exit the engine did not ask for itself (a crash, an OOM kill) is reported so a
       // caller can withdraw whatever it was advertising; `stopping` is already set by the time a
       // deliberate `stop()` lets the child exit, so that path never reaches the callback.
@@ -159,7 +175,6 @@ export class TensorFoldEngine {
       return engine;
     } catch (err) {
       if (child) await terminate(child, 'SIGKILL');
-      process.off('exit', reap);
       await rm(runtimeDir, { recursive: true, force: true }).catch(() => {});
       throw err;
     }
@@ -191,7 +206,6 @@ export class TensorFoldEngine {
   stop(): Promise<void> {
     this.stopping ??= (async () => {
       await terminate(this.child, 'SIGTERM');
-      process.off('exit', this.reap);
       await rm(this.runtimeDir, { recursive: true, force: true }).catch(() => {});
     })();
     return this.stopping;
