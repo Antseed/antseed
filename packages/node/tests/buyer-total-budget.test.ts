@@ -1020,12 +1020,11 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
   });
 
   it.each([
-    // Without a cap, the running buyer does not know the reserve after the spend and asks for a top-up first.
-    { cap: undefined, restart: false, signs: 50_000n },
-    { cap: undefined, restart: true, signs: 60_000n },
-    { cap: CAP, restart: false, signs: 60_000n },
-    { cap: CAP, restart: true, signs: 60_000n },
-  ])('does not sign the reserve of an opening as spent after a signed spend (cap $cap, restart $restart)', ({ cap, restart, signs }) => withRealSeller(async (real) => {
+    { cap: undefined, restart: false },
+    { cap: undefined, restart: true },
+    { cap: CAP, restart: false },
+    { cap: CAP, restart: true },
+  ])('does not sign the reserve of an opening as spent after a signed spend (cap $cap, restart $restart)', ({ cap, restart }) => withRealSeller(async (real) => {
     startBuyer({ maxTotalBudgetUsdc: cap });
     // The opening names no reserveMaxAmount: its cumulativeAmount is what the seller reserves.
     await real.apply({ cumulativeAmount: '400000', reserveSalt: real.salt, reserveDeadline: real.deadline, spendingAuthSig: await real.signReserve(400_000n) });
@@ -1039,8 +1038,8 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       channelId: real.channelId, requiredCumulativeAmount: '60000', currentAcceptedCumulative: '50000', deposit: '400000',
     }, real.buyerMux);
     const signed = sent.filter((auth) => !auth.reserveSalt && !auth.reserveMaxAmount).map((auth) => BigInt(auth.cumulativeAmount));
-    expect(signed.reduce((most, amount) => (amount > most ? amount : most))).toBe(signs);
-    await Promise.all(real.answers);
+    expect(signed.reduce((most, amount) => (amount > most ? amount : most))).toBe(60_000n);
+    expect(await Promise.all(real.answers)).not.toContain('rejected');
 
     // The whole reserve still counts, also under a cap set only now.
     startBuyer();
@@ -1084,13 +1083,26 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
         channelId: real.channelId, requiredCumulativeAmount: '60000', currentAcceptedCumulative: '0', deposit: '400000',
       }, real.buyerMux);
       for (const auth of sent.slice(before)) expect(BigInt(auth.cumulativeAmount)).toBeLessThanOrEqual(60_000n);
-      await Promise.all(real.answers);
+      const answered = await Promise.all(real.answers);
+      const signed = sent.slice(before).map((auth, i) => [auth.cumulativeAmount, auth.reserveMaxAmount, answered[before + i]]);
+      // With a cap, and for the opening alone, the seller is paid, with no top-up yet.
+      if (cap !== undefined || headers.length === 0) expect(signed).toEqual([['60000', undefined, 'accepted']]);
 
       // The whole reserve still counts, also under a cap set only now.
       startBuyer();
       expect(await manager.reserveBudgetLeft()).toBe(CAP - 400_000n);
     }));
   });
+
+  it('tops up from the reserve an opening names as its cumulativeAmount once that is nearly spent', () => withRealSeller(async (real) => {
+    startBuyer({ maxTotalBudgetUsdc: undefined });
+    await real.apply({ cumulativeAmount: '400000', reserveSalt: real.salt, reserveDeadline: real.deadline, spendingAuthSig: await real.signReserve(400_000n) });
+    await manager.handleNeedAuth(real.sellerPeerId, {
+      channelId: real.channelId, requiredCumulativeAmount: '390000', currentAcceptedCumulative: '0', deposit: '400000',
+    }, real.buyerMux);
+    expect(sent.slice(1).map((auth) => [auth.cumulativeAmount, auth.reserveMaxAmount])).toEqual([['390000', undefined], ['390000', '700000']]);
+    expect(await Promise.all(real.answers)).toEqual(['reserved', 'accepted', 'accepted']);
+  }));
 
   describe('a header signed elsewhere that is stored before the cap is set', () => {
     const send = (fields: object): Promise<void> => startNegotiator().applyExternalSpendingAuth(peer, conn, signedElsewhere(fields));

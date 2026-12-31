@@ -1730,6 +1730,9 @@ export class BuyerPaymentNegotiator {
       const reserveDeadline = signedReserveDeadline
         ?? this._channelStore.getChannel(payload.channelId)?.deadline
         ?? (Math.floor(Date.now() / 1000) + 3600);
+      // An opening signed without a `reserveMaxAmount` names its reserve as its `cumulativeAmount`, and signs no spend.
+      const unnamedReserve = payload.reserveSalt && payload.reserveMaxAmount === undefined && signedReserveDeadline !== undefined;
+      const openingReserve = (unnamedReserve ? payload.cumulativeAmount : payload.reserveMaxAmount) ?? null;
       const headerChannel: StoredChannel = {
         sessionId: payload.channelId,
         peerId: peer.peerId,
@@ -1737,8 +1740,7 @@ export class BuyerPaymentNegotiator {
         sellerEvmAddr: sellerEvmAddrExternal,
         buyerEvmAddr: this._identity.wallet.address,
         nonce: 0,
-        // An opening signed without a `reserveMaxAmount` names its reserve here, and signs no spend.
-        authMax: payload.reserveSalt && payload.reserveMaxAmount === undefined && signedReserveDeadline !== undefined ? '0' : payload.cumulativeAmount,
+        authMax: unnamedReserve ? '0' : payload.cumulativeAmount,
         deadline: reserveDeadline,
         previousSessionId: '0x' + '0'.repeat(64),
         previousConsumption: '0',
@@ -1754,8 +1756,8 @@ export class BuyerPaymentNegotiator {
         ...(payload.reserveSalt
           ? {
               reserveSalt: payload.reserveSalt,
-              initialReserveAmount: payload.reserveMaxAmount ?? null,
-              reserveMaxAmount: payload.reserveMaxAmount ?? null,
+              initialReserveAmount: openingReserve,
+              reserveMaxAmount: openingReserve,
               latestReserveAuthSig: payload.spendingAuthSig,
               latestReserveDeadline: reserveDeadline,
               reserveAuthPending: true,

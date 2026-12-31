@@ -8,3 +8,4 @@
 ### Fixed
 
 - buyer-core, Node and CLI: a channel opened with an `x-antseed-spending-auth` header is no longer dropped as never opened when the header claims a deadline in the past that isn't signed. A later header with a lower amount no longer lowers the spend stored for its channel.
+- buyer-core, Node and CLI: when an opening `x-antseed-spending-auth` header names its reserve only as its `cumulativeAmount`, that reserve is recorded as the channel's reserve and no longer stored as spent. The buyer could sign the whole reserve when the seller asked for less.
