@@ -3464,3 +3464,190 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
   assert.equal(refused.status, 409)
   assert.deepEqual(await refused.json(), { ok: false, code: 'credit-limit', maxBaseUnits: '3050000' })
 })
+
+function makeMultiModelPeer(
+  seed: string,
+  services: Record<string, { input: number; output: number; cached?: number }>,
+  trust = 80,
+): PeerInfo {
+  const pricing: Record<string, { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number }> = {}
+  const protocols: Record<string, ['openai-chat-completions']> = {}
+  for (const [serviceId, price] of Object.entries(services)) {
+    pricing[serviceId] = {
+      inputUsdPerMillion: price.input,
+      outputUsdPerMillion: price.output,
+      ...(price.cached !== undefined ? { cachedInputUsdPerMillion: price.cached } : {}),
+    }
+    protocols[serviceId] = ['openai-chat-completions']
+  }
+  return {
+    peerId: seed.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: trust,
+    displayName: `Test seller ${seed}`,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 }, services: pricing } },
+    providerServiceApiProtocols: { openai: { services: protocols } },
+  }
+}
+
+test('automatic conversation affinity does not cross a model switch and respects price ordering', async (t) => {
+  const sellerA = makeMultiModelPeer('a', {
+    'deepseek-v4.1-flash': { input: 0.1, output: 0.1 },
+    'gpt-6.2-sol': { input: 20, output: 20 },
+  })
+  const sellerB = makeMultiModelPeer('b', {
+    'deepseek-v4.1-flash': { input: 5, output: 5 },
+    'gpt-6.2-sol': { input: 0.5, output: 0.5 },
+  })
+  const h = await startHarness(t, [sellerA, sellerB])
+  const headers = { ...withPolicy({ sort: 'price' }), 'x-antseed-chat-session-id': 'model-switch-price' }
+
+  const first = await chat(h, headers, 'deepseek-v4.1-flash')
+  assert.equal(first.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, sellerA.peerId)
+  const afterFirst = (h.proxy as any)._conversations.get('antseed-chat:model-switch-price')
+  assert.equal(afterFirst?.peerSource, 'auto')
+  assert.equal(afterFirst?.pinnedModel, `${sellerA.peerId}@deepseek-v4.1-flash`)
+
+  const second = await chat(h, headers, 'gpt-6.2-sol')
+  assert.equal(second.status, 200)
+  assert.equal(h.dispatched[1]?.peerId, sellerB.peerId)
+  const secondSelection = decodeServedSelection(second.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)
+  assert.equal(secondSelection?.ordering, 'price')
+  assert.equal(secondSelection?.pick, 'order')
+  const afterSecond = (h.proxy as any)._conversations.get('antseed-chat:model-switch-price')
+  assert.equal(afterSecond?.peerSource, 'auto')
+  assert.equal(afterSecond?.pinnedModel, `${sellerB.peerId}@gpt-6.2-sol`)
+
+  const third = await chat(h, headers, 'gpt-6.2-sol')
+  assert.equal(third.status, 200)
+  assert.equal(h.dispatched[2]?.peerId, sellerB.peerId)
+  assert.equal(decodeServedSelection(third.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)?.pick, 'conversation')
+})
+
+test('automatic conversation affinity stays intact on the same model alias and does not cross coding-only', async (t) => {
+  const sellerA = makeMultiModelPeer('a', {
+    'Kimi K3': { input: 5, output: 5 },
+    'claude-sonnet-4-6-coding-only': { input: 0.1, output: 0.1 },
+    'claude-sonnet-4-6': { input: 20, output: 20 },
+  })
+  const sellerB = makeMultiModelPeer('b', {
+    'kimi-k3': { input: 0.5, output: 0.5 },
+    'claude-sonnet-4-6-coding-only': { input: 5, output: 5 },
+    'claude-sonnet-4-6': { input: 0.5, output: 0.5 },
+  })
+  const h = await startHarness(t, [sellerA, sellerB])
+  const pricePolicy = withPolicy({ sort: 'price' })
+
+  // Turn 1 picks sellerA via soft preference; turn 2 asks for the same model via alias spelling.
+  const aliasTurn1 = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'same-model-alias', 'x-antseed-prefer-peer': sellerA.peerId }, 'kimi-k3')
+  assert.equal(aliasTurn1.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, sellerA.peerId)
+  assert.equal((h.proxy as any)._conversations.get('antseed-chat:same-model-alias')?.pinnedModel, `${sellerA.peerId}@Kimi K3`)
+
+  const aliasTurn2 = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'same-model-alias' }, 'kimi-k3')
+  assert.equal(aliasTurn2.status, 200)
+  assert.equal(h.dispatched[1]?.peerId, sellerA.peerId)
+  assert.equal(decodeServedSelection(aliasTurn2.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)?.pick, 'conversation')
+
+  // Switching from coding-only to unrestricted must not carry sellerA across the boundary.
+  const codingTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'coding-only-switch' }, 'claude-sonnet-4-6-coding-only')
+  assert.equal(codingTurn.status, 200)
+  assert.equal(h.dispatched[2]?.peerId, sellerA.peerId)
+
+  const unrestrictedTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'coding-only-switch' }, 'claude-sonnet-4-6')
+  assert.equal(unrestrictedTurn.status, 200)
+  assert.equal(h.dispatched[3]?.peerId, sellerB.peerId)
+  assert.equal(decodeServedSelection(unrestrictedTurn.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)?.pick, 'order')
+})
+
+test('explicit user pins still apply while automatic conversation pins do not cross models', async (t) => {
+  const sellerA = makeMultiModelPeer('a', {
+    'deepseek-v4.1-flash': { input: 0.1, output: 0.1 },
+    'gpt-6.2-sol': { input: 20, output: 20 },
+  })
+  const sellerB = makeMultiModelPeer('b', {
+    'deepseek-v4.1-flash': { input: 5, output: 5 },
+    'gpt-6.2-sol': { input: 0.5, output: 0.5 },
+  })
+  const h = await startHarness(t, [sellerA, sellerB])
+  const pricePolicy = withPolicy({ sort: 'price' })
+
+  // Explicit request-level model pin and header pin still route to sellerA.
+  const modelPin = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'explicit-pins' }, `${sellerA.peerId}@gpt-6.2-sol`)
+  assert.equal(modelPin.status, 200)
+  assert.equal(h.dispatched[0]?.peerId, sellerA.peerId)
+
+  const headerPin = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'explicit-pins-2', 'x-antseed-pin-peer': sellerA.peerId }, 'gpt-6.2-sol')
+  assert.equal(headerPin.status, 200)
+  assert.equal(h.dispatched[1]?.peerId, sellerA.peerId)
+
+  // Chat-level user pin still drives the `antseed` alias, without hijacking an explicit request for another model.
+  const seedTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'user-pin-chat' }, 'deepseek-v4.1-flash')
+  assert.equal(seedTurn.status, 200)
+  const update = await fetch(`${h.url}/_antseed/conversations/update`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'antseed-chat:user-pin-chat', pinnedModel: `${sellerA.peerId}@deepseek-v4.1-flash`, peerSource: 'user' }),
+  })
+  assert.equal(update.status, 200)
+
+  const aliasTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'user-pin-chat' }, 'antseed')
+  assert.equal(aliasTurn.status, 200)
+  assert.equal(h.dispatched[3]?.peerId, sellerA.peerId)
+
+  const switchedTurn = await chat(h, { ...pricePolicy, 'x-antseed-chat-session-id': 'user-pin-chat' }, 'gpt-6.2-sol')
+  assert.equal(switchedTurn.status, 200)
+  assert.equal(h.dispatched[4]?.peerId, sellerB.peerId)
+})
+
+test('automatic conversation affinity does not carry across a model switch without a gateway policy or via a model router', async (t) => {
+  const sellerA = makeMultiModelPeer('a', {
+    'deepseek-v4.1-flash': { input: 0.1, output: 0.1 },
+    'gpt-6.2-sol': { input: 20, output: 20 },
+  })
+  const sellerB = makeMultiModelPeer('b', {
+    'deepseek-v4.1-flash': { input: 5, output: 5 },
+    'gpt-6.2-sol': { input: 0.5, output: 0.5 },
+  })
+
+  // Without a gateway policy (adaptive expected-cost ordering).
+  const adaptiveHarness = await startHarness(t, [sellerA, sellerB], { routingPreferences: DEFAULT_MODEL_ROUTING_PREFERENCES })
+  const adaptiveTurn1 = await chat(adaptiveHarness, { 'x-antseed-chat-session-id': 'adaptive-switch' }, 'deepseek-v4.1-flash')
+  assert.equal(adaptiveTurn1.status, 200)
+  assert.equal(adaptiveHarness.dispatched[0]?.peerId, sellerA.peerId)
+
+  const adaptiveTurn2 = await chat(adaptiveHarness, { 'x-antseed-chat-session-id': 'adaptive-switch' }, 'gpt-6.2-sol')
+  assert.equal(adaptiveTurn2.status, 200)
+  assert.equal(adaptiveHarness.dispatched[1]?.peerId, sellerB.peerId)
+
+  // Via a model router that recommends a different model without pinning a peer.
+  const router = makeRoutingPeer('d')
+  const modelOnlyRouter = {
+    listModels: async () => [{ id: 'gpt-6.2-sol' }],
+    async selectRoute(_request: SerializedHttpRequest, peers: PeerInfo[], context: any) {
+      const peer = peers.find((candidate) => candidate.peerId === context.routingService.peerId)
+      assert.ok(peer)
+      await context.sendRequest(peer, { requestId: 'rank-switch', method: 'POST', path: '/v1/routing/rank', headers: {}, body: new Uint8Array() })
+      const routes = [{ serviceId: 'gpt-6.2-sol', provider: 'openai' }]
+      assert.equal(context.acceptRecommendations(routes), true)
+      return routes
+    },
+  }
+  const routerHarness = await startHarness(t, [sellerA, sellerB, router], { modelRoutingClient: modelOnlyRouter as any })
+  const pricePolicy = withPolicy({ sort: 'price' })
+
+  const routerTurn1 = await chat(routerHarness, { ...pricePolicy, 'x-antseed-chat-session-id': 'router-switch' }, 'deepseek-v4.1-flash')
+  assert.equal(routerTurn1.status, 200)
+  assert.equal(routerHarness.dispatched[0]?.peerId, sellerA.peerId)
+
+  const routerTurn2 = await chat(
+    routerHarness,
+    { ...pricePolicy, 'x-antseed-chat-session-id': 'router-switch', 'x-antseed-prefer-peer': sellerA.peerId },
+    `${router.peerId}@alpha-route`,
+  )
+  assert.equal(routerTurn2.status, 200, await routerTurn2.text())
+  // Dispatch 1 is the routing rank call; dispatch 2 is the inference call, which must go to sellerB.
+  assert.deepEqual(routerHarness.dispatched.map((entry) => entry.peerId), [sellerA.peerId, router.peerId, sellerB.peerId])
+})
