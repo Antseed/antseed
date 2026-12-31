@@ -7134,13 +7134,14 @@ export class BuyerProxy {
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         // A stream of a seller tried early that ended with nothing for the client: the request moves on.
         const nothingSent = probe && streamed && !res.headersSent
+        // A stream's first frame (Anthropic's message_start) can carry the
+        // input and cache counts, so its usage is read from the whole body.
+        const readFullTelemetry = (): ResponseTelemetry => started && started.body.length > 0
+          ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+          : telemetry
         const usageTrace = responseForClient.statusCode < 400 && !nothingSent ? traceFor(res) : undefined
         if (usageTrace) {
-          // A stream's first frame (Anthropic's message_start) can carry the
-          // input and cache counts, so its usage is read from the whole body.
-          const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
-            : telemetry
+          const fullTelemetry = readFullTelemetry()
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
             finishReason: sellerSummary?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),
@@ -7196,7 +7197,9 @@ export class BuyerProxy {
 
         if (nothingSent) {
           pendingStreamHead = null
-          return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...(answerBytes ? { mayBeCharged: true } : {}) }
+          // A stream that came to its end says what it cost. After an error or a cut-off, whatever arrived may be charged.
+          const charged = adapterOutcome === 'no_answer' ? readFullTelemetry().estimatedCostUsd !== 0 : answerBytes
+          return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...(charged ? { mayBeCharged: true } : {}) }
         }
         if (started) {
           // Already sent, so there is nothing to compare against: an empty

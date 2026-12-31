@@ -8083,6 +8083,59 @@ test('a request is not repeated by the client after a seller tried early charged
   }
 })
 
+test('a request may be repeated by the client after a seller tried early streamed an empty answer that costs nothing', async () => {
+  const event = (type: string, response: object) => Buffer.from(`data: ${JSON.stringify({ type, response: { id: 'resp_1', output: [], usage: { input_tokens: 20, output_tokens: 1, total_tokens: 21 }, ...response } })}\n\n`)
+  const empty = event('response.completed', { status: 'completed' })
+  const failed = event('response.failed', { status: 'failed', error: { code: 'server_error', message: 'backend failed' } })
+  const covered = { 'x-antseed-free-tier': 'covered' }
+  const none = Buffer.alloc(0)
+  type Case = { name: string; opening?: Buffer; data: Buffer; headers?: Record<string, string>; price?: number; shouldRetry: string | undefined }
+  const cases: Case[] = [
+    { name: 'covered by a free allowance', data: empty, headers: covered, shouldRetry: undefined },
+    { name: 'covered, all in the opening frame', opening: empty, data: none, headers: covered, shouldRetry: undefined },
+    { name: 'free', data: empty, price: 0, shouldRetry: undefined },
+    { name: 'a price that rounds to nothing', data: empty, price: 0.001, shouldRetry: undefined },
+    { name: 'no bytes', data: none, shouldRetry: undefined },
+    { name: 'paid', data: empty, shouldRetry: 'false' },
+    { name: 'paid, all in the opening frame', opening: empty, data: none, shouldRetry: 'false' },
+    { name: 'an error, whose cost is unknown', data: failed, headers: covered, shouldRetry: 'false' },
+  ]
+  for (const { name, opening = none, data, headers = {}, price, shouldRetry } of cases) {
+    for (const streamedError of [false, true]) {
+      const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller('openai-responses')
+      if (price !== undefined) {
+        const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
+        cheap.providerPricing = { openai: { defaults: pricing, services: { 'gpt-5': pricing } } }
+      }
+      const replies = (proxy as any)._node.sendRequest
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+        await replies(peer, request)
+        return jsonResponse(request.requestId, 200, wholeResponses)
+      }
+      await goDown()
+      clock.advance(10_000)
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        attempts.push(peer.peerId)
+        const early = peer.peerId === cheap.peerId
+        const busy = jsonResponse(requestId, 503, { error: { message: 'usual busy' } })
+        if (!early && !streamedError) return busy
+        const start = { requestId, statusCode: early ? 200 : 503, headers: { 'content-type': 'text/event-stream', ...(early ? headers : {}) }, body: early ? opening : none }
+        const rest = early ? data : Buffer.from(`data: ${busy.body.toString()}\n\n`)
+        callbacks.onResponseStart?.(start, { streaming: true })
+        if (rest.length > 0) callbacks.onResponseChunk?.({ requestId, data: rest, done: false })
+        callbacks.onResponseChunk?.({ requestId, data: none, done: true })
+        return { ...start, body: rest }
+      }
+      attempts.length = 0
+      const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', stream: true, messages: [] } }))
+      const label = `${name}, then a ${streamedError ? 'streamed' : 'buffered'} 503`
+      assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], label)
+      assert.deepEqual([res.statusCode, res.headers['x-should-retry']], [503, shouldRetry], label)
+      assert.match(res.body, /usual busy/, label)
+    }
+  }
+})
+
 test('what a request may cost counts the output limit its translation adds, and is unknown without prices', async () => {
   type Channel = { reserveCeiling: string | null; cumulativeSigned: string }
   for (const [name, protocol, change, early, price] of [
