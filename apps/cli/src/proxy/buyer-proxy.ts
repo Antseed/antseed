@@ -211,7 +211,7 @@ import {
 } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
-import { classifyTeeOutcome, TeeVerification } from './tee-verification.js'
+import { teeOutcomeClassifier, TeeVerification } from './tee-verification.js'
 import { TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
@@ -6559,8 +6559,9 @@ export class BuyerProxy {
           ...(outcome.transient ? {} : { teeBlock: block('attestation_failed', `TEE attestation failed: ${reason}`) }),
         }
       }
+      const classify = teeOutcomeClassifier(peer.peerId, outcome)
       const judgeTee = (judged: TeeServiceRef): TeeBlock | null =>
-        teeBlock(teeLevel, { teeCapable: true, ...classificationFacts(classifyTeeOutcome(peer.peerId, outcome, judged)) })
+        teeBlock(teeLevel, { teeCapable: true, ...classificationFacts(classify(judged)) })
       const tee = judgeTee(service)
       if (tee) return { ...outcome, ok: false, reason: tee.detail, teeBlock: tee, judgeTee }
     }

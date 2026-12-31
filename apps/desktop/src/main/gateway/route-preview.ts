@@ -6,7 +6,7 @@
  * (the gateway refuses a pinned seller the policy excludes anyway).
  */
 import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
-import { isValidTeeRequirement } from '@antseed/node/tee-status';
+import { parseTeeResponseFields } from '@antseed/node/tee-status';
 import { finiteNumber, record } from './response-fields.js';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../shared/chat-gateway-types.js';
 import type { GatewayEndpoint } from './service.js';
@@ -56,18 +56,6 @@ function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
-/** The tier the buyer's attestation check gave the offer, and what it rests on; nothing until it is attested. */
-function teeFields(candidate: Record<string, unknown>): Pick<RouteCandidate, 'teeTier' | 'teeUpstreams' | 'teeDisclosures' | 'teePlatform'> {
-  const { teeTier, teePlatform } = candidate;
-  if (!isValidTeeRequirement(teeTier)) return {};
-  return {
-    teeTier,
-    teeUpstreams: strings(candidate['teeUpstreams']),
-    teeDisclosures: strings(candidate['teeDisclosures']),
-    ...(teePlatform === 'dstack' || teePlatform === 'confidential-space' ? { teePlatform } : {}),
-  };
-}
-
 export function parseRoutePreview(body: unknown): RoutePreview {
   const data = record(body);
   const policy = record(data['policy']);
@@ -97,7 +85,7 @@ export function parseRoutePreview(body: unknown): RoutePreview {
         ...(candidate['teeOnly'] === true ? { teeOnly: true as const } : {}),
         ...(selection['coolingDown'] === true ? { coolingDown: true as const } : {}),
         ...(finiteNumber(selection['routeChainPosition']) !== null ? { routeChain: true as const } : {}),
-        ...teeFields(candidate),
+        ...parseTeeResponseFields(candidate),
       };
     })
     // Eligible sellers in Auto's order, then the excluded ones.

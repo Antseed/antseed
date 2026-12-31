@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { test } from 'vitest';
 import type { ChatRouteCandidate } from '../../../types/bridge';
-import { expectedAutoSeller, sellerSaving } from './ChatSellerPicker';
+import { autoSummary, expectedAutoSeller, sellerSaving } from './ChatSellerPicker';
+import { TeeCard } from './TeeTag';
 
 test('a seller shows its saving against the retail price as the old VPN did: input and output together', () => {
   const reference = { inputUsdPerMillion: 0.4, outputUsdPerMillion: 3.4 };
@@ -22,7 +24,7 @@ const candidate = (peerId: string, extra: Partial<ChatRouteCandidate> = {}): Cha
 test('Auto expects the seller that answered last, with its own tier, not the policy\'s first pick', () => {
   const first = candidate('aa', { teeTier: 'private', teeUpstreams: ['tee.example'] });
   const last = candidate('bb', { rank: 2, teeTier: 'sealed', teeUpstreams: ['api.example.com'] });
-  const pick = (lastSellerId: string | null, sellers = [first, last], freeSellerId: string | null = null) => expectedAutoSeller(sellers, { lastSellerId, freeSellerId });
+  const pick = (lastSellerId: string | null, sellers = [first, last]) => expectedAutoSeller(sellers, { lastSellerId, freeSellerIds: null });
 
   assert.equal(pick(null), first);
   assert.equal(pick('bb'), last);
@@ -40,6 +42,46 @@ test('Auto expects the seller that answered last, with its own tier, not the pol
 test('without funds Auto expects the free seller over a paid one that answered last', () => {
   const free = candidate('ff', { rank: 3, inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
   const paid = candidate('bb');
-  assert.equal(expectedAutoSeller([paid, free], { lastSellerId: 'bb', freeSellerId: 'ff' }), free);
-  assert.equal(expectedAutoSeller([paid, free], { lastSellerId: 'bb', freeSellerId: null }), paid);
+  assert.equal(expectedAutoSeller([paid, free], { lastSellerId: 'bb', freeSellerIds: ['ff'] }), free);
+  assert.equal(expectedAutoSeller([paid, free], { lastSellerId: 'bb', freeSellerIds: null }), paid);
+});
+
+const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+
+test('without funds Auto expects the first free seller in the policy\'s order, not in the catalog\'s', () => {
+  const second = candidate('aa', { ...free, rank: 3, name: 'Second Seller', teeTier: 'sealed', teeUpstreams: ['api.example.com'] });
+  const first = candidate('bb', { ...free, rank: 2, name: 'First Seller', teeTier: 'private', teeUpstreams: ['tee.example'] });
+  const sellers = [candidate('cc'), first, second];
+  const freeSellerIds = ['aa', 'bb'];
+  const pick = (lastSellerId: string | null, list = sellers) => expectedAutoSeller(list, { lastSellerId, freeSellerIds });
+
+  assert.equal(pick(null), first);
+  const card = renderToStaticMarkup(<TeeCard seller={pick(null)!} name={pick(null)!.name!} expected />);
+  assert.match(card, /Auto’s expected seller, not pinned: First Seller/);
+  assert.match(card, /Private \(TEE\)/);
+  assert.match(autoSummary({ model: 'm', modelAllowed: true, sort: null, candidates: sellers }, pick(null), null), /now First Seller$/);
+
+  // The one that answered last goes first only where the buyer would grant it.
+  assert.equal(pick('aa'), second);
+  assert.equal(pick('0xAA'), second);
+  assert.equal(pick('cc'), first, 'a paid one is out of reach');
+  assert.equal(pick('aa', [first, { ...second, failing: true }]), first);
+  assert.equal(pick('aa', [first, { ...second, coolingDown: true }]), first);
+  assert.equal(pick('aa', [{ ...first, routeChain: true }, second])?.peerId, 'bb');
+  assert.equal(pick('aa', [first, { ...second, eligible: false }]), first);
+});
+
+test('without funds Auto names no seller when none is known to be free', () => {
+  const none = (candidates: ChatRouteCandidate[], freeSellerIds: string[]) => assert.equal(expectedAutoSeller(candidates, { lastSellerId: 'aa', freeSellerIds }), null);
+  none([candidate('aa'), candidate('bb')], []);
+  // $0 tokens alone don't make it free: for stakers only, or priced per image, as the catalog knows.
+  none([candidate('aa', free)], []);
+  // The preview prices it, or can't.
+  none([candidate('aa')], ['aa']);
+  none([candidate('aa', { inputUsdPerMillion: null, outputUsdPerMillion: null })], ['aa']);
+  none([candidate('aa', { ...free, eligible: false })], ['aa']);
+
+  const preview = (eligible: boolean) => ({ model: 'm', modelAllowed: true, sort: 'price', candidates: [candidate('aa', { eligible })] });
+  assert.equal(autoSummary(preview(true), null, null), 'Your gateway\'s routing policy picks the seller.');
+  assert.equal(autoSummary(preview(false), null, null), 'No seller passes your routing policy for this model right now.');
 });

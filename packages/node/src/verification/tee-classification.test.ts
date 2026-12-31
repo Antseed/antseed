@@ -9,6 +9,8 @@ import {
   isValidTeeRequirement,
   maxTeeRequirement,
   parseAttestedTeeFacts,
+  parseTeeResponseFields,
+  prepareTeeEvidence,
   requestedTeeLevel,
   resolveAttestedDestinations,
   teeProofRows,
@@ -148,6 +150,14 @@ describe('attested destinations', () => {
     reads = 0;
     expect(classify(item, { serviceId: 'claude' }).tier).toBe('sealed');
     expect(reads).toBe(1);
+    // A listing judges every service of a seller by one verdict.
+    reads = 0;
+    const judge = prepareTeeEvidence(item);
+    const services = [{ serviceId: 'claude' }, { serviceId: 'gpt', provider: 'openai' }, { serviceId: 'nobody-serves-this' }, {}];
+    const judged = services.map((service) => judge(service, NOW));
+    expect(reads).toBe(1);
+    expect(judged).toEqual(services.map((service) => classify(item, service)));
+    expect(judge({ serviceId: 'claude' }, item.expiresAt)).toMatchObject({ tier: 'none', reason: 'The attestation is out of date' });
   });
   it('fails closed on a config it cannot read', () => {
     for (const configJson of ['nonsense', '[]', '{}', '{"seller":{"providers":[]}}',
@@ -157,6 +167,18 @@ describe('attested destinations', () => {
     }
     const broken = config({ a: { plugin: 'openai', fallbackUpstreams: 'https://my-vps.example' } });
     expect(classify(evidence(broken)).tier).toBe('none');
+  });
+});
+
+describe('the TEE fields of a response', () => {
+  it('are read as sent, without what is malformed', () => {
+    const fields = { teeTier: 'sealed', teeUpstreams: ['api.example.com'], teeDisclosures: ['upstream_receives_plaintext'], teePlatform: 'dstack' };
+    expect(parseTeeResponseFields({ ...fields, peerId: '<peerId>' })).toEqual(fields);
+    expect(parseTeeResponseFields({ teeTier: 'none', teeUpstreams: ['relay.example', 7], teeDisclosures: 'x', teePlatform: 'other' }))
+      .toEqual({ teeTier: 'none', teeUpstreams: ['relay.example'], teeDisclosures: [] });
+  });
+  it('are none without a tier this buyer knows', () => {
+    for (const teeTier of [undefined, null, 'platinum', 1]) expect(parseTeeResponseFields({ teeTier, teeUpstreams: ['api.example.com'], teePlatform: 'dstack' })).toEqual({});
   });
 });
 

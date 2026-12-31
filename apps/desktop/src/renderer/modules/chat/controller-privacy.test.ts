@@ -459,6 +459,119 @@ describe('Sealed and Private', () => {
     expect(chatAiSendStream).not.toHaveBeenCalled();
   });
 
+  const picture = { type: 'file', generated: true, attachmentId: 'image-1', mimeType: 'image/png', name: 'cat.png' };
+  const imageModels = [model('model-a'), model('model-b'), { ...model('image-model', 'image'), supportsImages: true }, model('image-plain', 'image'), { ...model('image-edits', 'image'), supportsImages: true }];
+  /** An image request for conv-1 refused in Private; with `editing`, one that edits the chat's last image. Later requests succeed. */
+  async function refusedImage({ editing = false } = {}) {
+    let refusals = 1;
+    const chat = { ...conv('conv-1', 'model-b'), messages: (editing ? [{ role: 'user', content: 'a cat', createdAt: 1 }, { role: 'assistant', content: [picture], createdAt: 2 }] : []) as never[] };
+    const context = setup({
+      models: imageModels, conversations: [chat],
+      image: async () => (refusals-- > 0 ? blocked : { ok: true, user: { role: 'user', content: 'x' }, assistant: { role: 'assistant', content: 'done' } }),
+    });
+    privacyResource.setData(privacy('private'));
+    await context.api.openConversation('conv-1');
+    context.api.selectChatModel('image-model');
+    context.api.generateImage('make it blue');
+    await tick(20);
+    expect(context.chatGenerateImage).toHaveBeenCalledTimes(1);
+    expect(context.uiState.chatTeeNotice).toEqual({ model: 'image-model', block });
+    return context;
+  }
+
+  it('an image refused for its TEE level can be tried again on another image model, once', async () => {
+    const { api, uiState, chatGenerateImage, chatAiSendStream } = await refusedImage();
+    api.selectChatModel('image-plain');
+    expect(uiState.chatImageModelId).toBe('image-plain');
+    expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block, modelChanged: true });
+    api.retryAfterPayment();
+    await tick(20);
+    expect(chatGenerateImage).toHaveBeenCalledTimes(2);
+    expect((chatGenerateImage.mock.calls as unknown[][])[1]![0]).toEqual({ conversationId: 'conv-1', prompt: 'make it blue', model: 'image-plain', requirePrivacy: 'private' });
+    expect(uiState.chatTeeNotice).toBeNull();
+    expect(uiState.chatMessages.filter((message) => (message as { role: string }).role === 'user')).toHaveLength(1);
+    api.retryAfterPayment();
+    await tick(20);
+    expect(chatGenerateImage).toHaveBeenCalledTimes(2);
+    expect(chatAiSendStream).not.toHaveBeenCalled();
+  });
+
+  it('an image model picked while the refused request was still out is the one tried again', async () => {
+    const answer = deferred<unknown>();
+    const { api, uiState, chatGenerateImage } = setup({ models: imageModels, image: () => answer.promise });
+    privacyResource.setData(privacy('private'));
+    await api.openConversation('conv-1');
+    api.selectChatModel('image-model');
+    api.generateImage('a cat');
+    await tick(20);
+    api.selectChatModel('image-plain');
+    answer.resolve(blocked);
+    await tick(20);
+    expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block, modelChanged: true });
+    api.retryAfterPayment();
+    await tick(20);
+    expect((chatGenerateImage.mock.calls as unknown[][])[1]![0]).toMatchObject({ prompt: 'a cat', model: 'image-plain' });
+  });
+
+  it('back on the image model it was refused on, the notice reads as it did', async () => {
+    const { api, uiState } = await refusedImage();
+    api.selectChatModel('image-plain');
+    api.selectChatModel('image-model');
+    expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block });
+  });
+
+  it('a refused image is over once the chat picks a model that makes none', async () => {
+    const { api, uiState, chatGenerateImage, chatAiSendStream } = await refusedImage();
+    api.selectChatModel('model-a');
+    expect(uiState.chatTeeNotice).toBeNull();
+    api.retryAfterPayment();
+    await tick(20);
+    expect(chatGenerateImage).toHaveBeenCalledTimes(1);
+    expect(chatAiSendStream).not.toHaveBeenCalled();
+  });
+
+  it('a refused edit goes only to an image model that can edit, with its source image', async () => {
+    const { api, uiState, chatGenerateImage } = await refusedImage({ editing: true });
+    api.selectChatModel('image-plain');
+    api.retryAfterPayment();
+    await tick(20);
+    expect(chatGenerateImage).toHaveBeenCalledTimes(1);
+    expect(uiState.chatError).toBe("image-plain can't edit images, so this request wasn't sent. Pick an image model that can, then try again.");
+    expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block, modelChanged: true });
+
+    api.selectChatModel('image-edits');
+    expect(uiState.chatError).toBeNull();
+    const listed = uiState.chatModels;
+    uiState.chatModels = listed.filter((entry) => entry.id !== 'image-edits');
+    api.retryAfterPayment();
+    await tick(20);
+    expect(chatGenerateImage).toHaveBeenCalledTimes(1);
+    expect(uiState.chatError).toBe("Can't tell right now whether image-edits can edit images, so this request wasn't sent. Try again in a moment, or pick another image model.");
+
+    uiState.chatModels = listed;
+    api.retryAfterPayment();
+    await tick(20);
+    expect(chatGenerateImage).toHaveBeenCalledTimes(2);
+    expect((chatGenerateImage.mock.calls as unknown[][])[1]![0]).toMatchObject({ prompt: 'make it blue', model: 'image-edits', sourceImageAttachmentId: 'image-1' });
+  });
+
+  it('a refused edit is checked again after a privacy switch it waited for, and stays one to try again', async () => {
+    const { api, uiState, bridge, chatGenerateImage } = await refusedImage({ editing: true });
+    api.selectChatModel('image-edits');
+    // The list on screen is Sealed's; Private's sellers of the replacement take no image input.
+    uiState.chatModelsPrivacyMode = 'sealed';
+    (bridge as { chatListModels?: unknown }).chatListModels = async () => ({ ok: true, privacy: 'private', data: [model('model-b'), model('image-edits', 'image')] });
+    const settle = holdSwitchToPrivate();
+    api.retryAfterPayment();
+    await tick();
+    settle();
+    await tick(20);
+    expect(chatGenerateImage).toHaveBeenCalledTimes(1);
+    expect(uiState.chatError).toMatch(/^image-edits can't edit images/);
+    expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block, modelChanged: true });
+    expect(uiState.chatSending).toBe(false);
+  });
+
   const tier = (id: string, extra: object) => ({ ...model(id), ...extra });
   const closed = tier('closed-model', { teeTier: 'sealed', teeHasSealed: true });
   const open = tier('open-model', { teeTier: 'private', teeHasPrivate: true });

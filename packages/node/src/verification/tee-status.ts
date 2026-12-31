@@ -204,6 +204,11 @@ export function parseAttestedTeeFacts(raw: unknown): AttestedTeeFacts | undefine
  * - `sealed`: the seller node does, and it sends the prompt straight to upstreams the buyer's policy
  *   approves, which receive it in plaintext.
  * - `none`: anything else, including a genuine TEE that forwards to an unapproved host.
+ *
+ * `private` requires the seller node's attested config to forward only to that single attested
+ * provider origin, whereas `sealed` evaluates each model's reachable upstreams individually. This is
+ * on purpose: a buyer from before the tiers reads the provider's claim for the whole seller
+ * (`teeScope`), so one more upstream would let it take that seller's plaintext models for end-to-end.
  */
 export type TeeTier = 'private' | 'sealed' | 'none'
 /** The least a request accepts, ordered `none` < `sealed` < `private`. */
@@ -213,6 +218,27 @@ const TEE_ORDER: Readonly<Record<TeeRequirement, number>> = { none: 0, sealed: 1
 
 export function isValidTeeRequirement(value: unknown): value is TeeRequirement {
   return value === 'none' || value === 'sealed' || value === 'private'
+}
+
+/** The TEE fields of a seller or an offer in the buyer's and the gateway's JSON. */
+export interface TeeResponseFields {
+  teeTier?: TeeTier
+  teeUpstreams?: string[]
+  teeDisclosures?: string[]
+  teePlatform?: AttestedSellerConfig['platform']
+}
+
+/** Reads those fields from untrusted JSON; empty while the seller is not attested, or the sender is older than tiers. */
+export function parseTeeResponseFields(row: Readonly<Record<string, unknown>>): TeeResponseFields {
+  const { teeTier, teePlatform } = row
+  if (!isValidTeeRequirement(teeTier)) return {}
+  const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [])
+  return {
+    teeTier,
+    teeUpstreams: strings(row['teeUpstreams']),
+    teeDisclosures: strings(row['teeDisclosures']),
+    ...(teePlatform === 'dstack' || teePlatform === 'confidential-space' ? { teePlatform } : {}),
+  }
 }
 
 export function maxTeeRequirement(a: TeeRequirement, b: TeeRequirement): TeeRequirement {
@@ -564,9 +590,26 @@ function claimedOrigins(claims: readonly TeeClaim[]): string[] {
  * rests on its passed claims and the attested config alone, so buyers keep working while verifiers
  * update. `private` always needs the facts. Facts that are present and deny the node
  * (`nodeVerified: false`) fail closed whatever the claims say.
+ *
+ * `Private (TEE)` requires the seller node's attested config to forward only to that single attested
+ * provider origin, whereas `Sealed (TEE)` evaluates each model's reachable upstreams individually.
  */
 export function classifyTeeEvidence(evidence: TeeEvidence | null | undefined, options: ClassifyTeeOptions = {}): TeeClassification {
-  const { now = Date.now(), policy = DEFAULT_TEE_UPSTREAM_POLICY, ignoreExpiry = false } = options
+  return prepareTeeEvidence(evidence, options)(options, options.now)
+}
+
+/** Judges one service of the seller the evidence is about; `now` decides whether the evidence is still in date. */
+export type TeeEvidenceClassifier = (service?: TeeServiceRef, now?: number) => TeeClassification
+
+/**
+ * `classifyTeeEvidence` for many services of one seller: the attested config is read once, on first
+ * use, and each call only looks at the service. The classifications share their proof and
+ * destinations, so treat them as read-only.
+ */
+export function prepareTeeEvidence(
+  evidence: TeeEvidence | null | undefined,
+  { policy = DEFAULT_TEE_UPSTREAM_POLICY, ignoreExpiry = false }: Pick<ClassifyTeeOptions, 'policy' | 'ignoreExpiry'> = {},
+): TeeEvidenceClassifier {
   const claims = evidence?.claims ?? []
   const facts = evidence?.teeFacts
   const platform = evidence?.sellerConfig?.platform
@@ -595,32 +638,17 @@ export function classifyTeeEvidence(evidence: TeeEvidence | null | undefined, op
     technicalProof,
   })
 
-  if (!evidence) return result('none', [], [], 'This seller has not been attested yet')
-  if (evidence.checking) return result('none', [], [], 'The attestation check is still running')
-  if (evidence.unavailable) return result('none', [], [], evidence.reason ?? 'The attestation check could not be completed')
-  if (!technicalProof.sellerNodeVerified || facts?.nodeVerified === false) {
-    return result('none', [], [], evidence.reason ?? 'The seller node\'s attestation did not pass')
+  const readConfig = (sellerConfig: AttestedSellerConfig | undefined) => {
+    const providers = sellerConfig ? attestedProviders(sellerConfig, policy) : []
+    return {
+      providers,
+      inject: sellerConfig ? inspectAttestedBodyInject(sellerConfig) : undefined,
+      everywhere: new Set(destinationsServing(providers, {}).map((destination) => destination.origin)),
+    }
   }
-  if (!ignoreExpiry && !(evidence.expiresAt > now)) return result('none', [], [], 'The attestation is out of date')
-
-  const { sellerConfig } = evidence
-  const providers = sellerConfig ? attestedProviders(sellerConfig, policy) : []
-  const destinations = destinationsServing(providers, options)
-  if (facts?.malformedPolicy) {
-    return result('none', destinations, ['malformed_policy'], 'This buyer\'s approved-measurement policy cannot be read')
-  }
-  if (facts?.providerGpuCcStatus === 'failed' || claims.some((claim) => claim.claim === TEE_PROVIDER_GPU_CC_CLAIM && claim.ok !== true)) {
-    return result('none', destinations, ['provider_gpu_cc_failed'], 'The model provider\'s GPU attestation did not pass')
-  }
-  if (!sellerConfig) return result('none', [], ['seller_config_missing'], 'The seller\'s attested config was not returned, so where it sends prompts is unknown')
-  const inject = inspectAttestedBodyInject(sellerConfig)
-  if (!inject.ok) return result('none', destinations, [inject.disclosure], `Not sealed: ${inject.reason}`)
-  if (destinations.length === 0) return result('none', [], ['unapproved_upstream'], 'The seller\'s attested config names no upstream for this model')
-
-  const origins = [...new Set(destinations.map((destination) => destination.origin))]
-  const [origin] = origins
-  const knownPlugins = destinations.every((destination) => Object.hasOwn(TEE_PLUGIN_DEFAULT_URLS, destination.plugin))
+  let config: ReturnType<typeof readConfig> | undefined
   const claimed = claimedOrigins(claims)
+  const gpuFailed = facts?.providerGpuCcStatus === 'failed' || claims.some((claim) => claim.claim === TEE_PROVIDER_GPU_CC_CLAIM && claim.ok !== true)
   // Everything the provider's own TEE still lacks for `private`, when it brought one at all.
   const shortfalls: TeeDisclosure[] = passedClaim(claims, TEE_PROVIDER_CLAIM)
     ? [
@@ -628,30 +656,55 @@ export function classifyTeeEvidence(evidence: TeeEvidence | null | undefined, op
         ...(technicalProof.providerMeasured ? [] : ['provider_image_unmeasured'] as const),
       ]
     : []
-  if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins
-    && origins.length === 1 && origin !== '' && origin === facts?.providerOrigin
-    && claimed.length > 0 && claimed.every((item) => item === origin)) {
-    return result('private', destinations.map((destination) => ({ ...destination, destinationClass: 'tee_provider', approved: true })), [])
-  }
-  const multiple: TeeDisclosure[] = origins.length > 1 ? ['multiple_upstreams'] : []
-  if (destinations.every((destination) => destination.approved)) {
-    // The claim lists every upstream of the measured config, so one it leaves out means the returned
-    // config is not the measured one, and so does one the whole returned config doesn't name.
-    const everywhere = new Set(destinationsServing(providers, {}).map((destination) => destination.origin))
-    if (claimed.length === 0 || !origins.every((item) => claimed.includes(item)) || !claimed.every((item) => everywhere.has(item))) {
-      return result('none', destinations, [...multiple, ...shortfalls],
-        'The seller\'s attestation does not confirm the upstreams its attested config names')
+
+  return (service = {}, now = Date.now()) => {
+    if (!evidence) return result('none', [], [], 'This seller has not been attested yet')
+    if (evidence.checking) return result('none', [], [], 'The attestation check is still running')
+    if (evidence.unavailable) return result('none', [], [], evidence.reason ?? 'The attestation check could not be completed')
+    if (!technicalProof.sellerNodeVerified || facts?.nodeVerified === false) {
+      return result('none', [], [], evidence.reason ?? 'The seller node\'s attestation did not pass')
     }
-    return result('sealed', destinations, [
-      'upstream_receives_plaintext',
-      ...(destinations.some((destination) => destination.destinationClass === 'managed_cloud') ? ['managed_cloud_account_logging_possible'] as const : []),
-      ...multiple,
-      ...shortfalls,
-    ])
+    if (!ignoreExpiry && !(evidence.expiresAt > now)) return result('none', [], [], 'The attestation is out of date')
+
+    const { providers, inject, everywhere } = config ??= readConfig(evidence.sellerConfig)
+    const destinations = destinationsServing(providers, service)
+    if (facts?.malformedPolicy) {
+      return result('none', destinations, ['malformed_policy'], 'This buyer\'s approved-measurement policy cannot be read')
+    }
+    if (gpuFailed) {
+      return result('none', destinations, ['provider_gpu_cc_failed'], 'The model provider\'s GPU attestation did not pass')
+    }
+    if (!inject) return result('none', [], ['seller_config_missing'], 'The seller\'s attested config was not returned, so where it sends prompts is unknown')
+    if (!inject.ok) return result('none', destinations, [inject.disclosure], `Not sealed: ${inject.reason}`)
+    if (destinations.length === 0) return result('none', [], ['unapproved_upstream'], 'The seller\'s attested config names no upstream for this model')
+
+    const origins = [...new Set(destinations.map((destination) => destination.origin))]
+    const [origin] = origins
+    const knownPlugins = destinations.every((destination) => Object.hasOwn(TEE_PLUGIN_DEFAULT_URLS, destination.plugin))
+    if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins
+      && origins.length === 1 && origin !== '' && origin === facts?.providerOrigin
+      && claimed.length > 0 && claimed.every((item) => item === origin)) {
+      return result('private', destinations.map((destination) => ({ ...destination, destinationClass: 'tee_provider', approved: true })), [])
+    }
+    const multiple: TeeDisclosure[] = origins.length > 1 ? ['multiple_upstreams'] : []
+    if (destinations.every((destination) => destination.approved)) {
+      // The claim lists every upstream of the measured config, so one it leaves out means the returned
+      // config is not the measured one, and so does one the whole returned config doesn't name.
+      if (claimed.length === 0 || !origins.every((item) => claimed.includes(item)) || !claimed.every((item) => everywhere.has(item))) {
+        return result('none', destinations, [...multiple, ...shortfalls],
+          'The seller\'s attestation does not confirm the upstreams its attested config names')
+      }
+      return result('sealed', destinations, [
+        'upstream_receives_plaintext',
+        ...(destinations.some((destination) => destination.destinationClass === 'managed_cloud') ? ['managed_cloud_account_logging_possible'] as const : []),
+        ...multiple,
+        ...shortfalls,
+      ])
+    }
+    const unapproved = [...new Set(destinations.filter((destination) => !destination.approved).map((destination) => destination.host))]
+    return result('none', destinations, ['unapproved_upstream', ...multiple, ...shortfalls],
+      `The seller runs in a TEE but sends prompts to ${unapproved.join(', ')}, which is not an approved upstream`)
   }
-  const unapproved = [...new Set(destinations.filter((destination) => !destination.approved).map((destination) => destination.host))]
-  return result('none', destinations, ['unapproved_upstream', ...multiple, ...shortfalls],
-    `The seller runs in a TEE but sends prompts to ${unapproved.join(', ')}, which is not an approved upstream`)
 }
 
 export interface TeeBadge {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, ShuffleIcon } from '@hugeicons/core-free-icons';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../../types/bridge';
-import { findChatModel, isFreeOffer, offerPriceLabel, retailSavingsPct, sellerImagePriceLabel } from '../../../modules/chat/models';
+import { findChatModel, freeSellersOf, isFreeOffer, offerPriceLabel, retailSavingsPct, sellerImagePriceLabel } from '../../../modules/chat/models';
 import { normalizeSellerId, splitPinnedModel } from '../../../../shared/pinned-model.js';
 import { useDropdownDismiss } from '../../hooks/useDropdownDismiss';
 import { usePrivacySwitch } from '../../../modules/app/vpr-resources';
@@ -65,22 +65,43 @@ function stats(candidate: ChatRouteCandidate): string {
 /**
  * The seller Auto is expected to use, by the rules a send follows: the one that answered the chat last
  * (`streaming-run.ts` asks for it again, and the buyer grants that to a healthy seller the policy allows,
- * unless the policy routes the model itself), else the policy's first. Without funds the buyer falls
- * through to the free sellers, so a paid one is never expected.
+ * unless the policy routes the model itself), else the policy's first.
+ *
+ * `freeSellerIds`: for a user without funds, the sellers the catalog lists as free to everyone; null
+ * with funds. The buyer then falls through to its first free seller in the policy's order. A seller
+ * is expected only when the preview prices it at $0 too; null when none is known to be free.
  */
 export function expectedAutoSeller(
   candidates: readonly ChatRouteCandidate[],
-  { lastSellerId, freeSellerId }: { lastSellerId?: string | null | undefined; freeSellerId: string | null },
+  { lastSellerId, freeSellerIds }: { lastSellerId?: string | null | undefined; freeSellerIds: readonly string[] | null },
 ): ChatRouteCandidate | null {
   const eligible = candidates.filter((candidate) => candidate.eligible);
-  const byId = (id: string | null | undefined) => (id
-    ? eligible.find((candidate) => normalizeSellerId(candidate.peerId) === normalizeSellerId(id))
-    : undefined);
-  const last = byId(lastSellerId);
-  const free = byId(freeSellerId);
-  if (last && !last.failing && !last.coolingDown && !eligible.some((candidate) => candidate.routeChain)
-    && (!free || isFreeOffer(last))) return last;
-  return free ?? eligible[0] ?? null;
+  const usable = freeSellerIds
+    ? eligible.filter((candidate) => isFreeOffer(candidate) && freeSellerIds.includes(normalizeSellerId(candidate.peerId)))
+    : eligible;
+  const last = lastSellerId
+    ? usable.find((candidate) => normalizeSellerId(candidate.peerId) === normalizeSellerId(lastSellerId))
+    : undefined;
+  if (last && !last.failing && !last.coolingDown && !eligible.some((candidate) => candidate.routeChain)) return last;
+  return usable[0] ?? null;
+}
+
+/** The line under Auto. */
+export function autoSummary(
+  preview: ChatRoutePreview | null,
+  autoPick: ChatRouteCandidate | null,
+  lastSellerId: string | null | undefined,
+): string {
+  if (!autoPick) {
+    return preview && !preview.candidates.some((candidate) => candidate.eligible)
+      ? 'No seller passes your routing policy for this model right now.'
+      : 'Your gateway\'s routing policy picks the seller.';
+  }
+  if (lastSellerId && normalizeSellerId(autoPick.peerId) === normalizeSellerId(lastSellerId)) {
+    return `Stays with ${sellerName(autoPick)}, which answered last, while your routing policy allows it`;
+  }
+  const sortLabel = preview?.sort ? SORT_LABELS[preview.sort] ?? preview.sort : null;
+  return `Your gateway's routing policy picks${sortLabel ? ` the ${sortLabel}` : ''} — now ${sellerName(autoPick)}`;
 }
 
 const SORT_LABELS: Record<string, string> = {
@@ -109,15 +130,15 @@ export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, on
   const requestRef = useRef(0);
   // The privacy mode changes the key's routing policy, so which sellers pass it.
   const privacyMode = usePrivacyMode();
-  const freeSellerId = useUiSelector((state) => (selectHasFunds(state)
-    ? null
-    : findChatModel(state.chatModels, listedId)?.freeSellerId ?? null));
+  const hasFunds = useUiSelector(selectHasFunds);
 
   // One lookup for the pricing fields; field-level comparison keeps re-renders to real changes.
   // An image model charges per image (its token prices read $0); the retail reference price gives each seller's saving.
-  const { stakersOnlyFreeIds, imagePrices, referencePrice } = useUiSelector((state) => {
+  const { freeSellerId, freeSellerIds, stakersOnlyFreeIds, imagePrices, referencePrice } = useUiSelector((state) => {
     const model = findChatModel(state.chatModels, listedId);
     return {
+      freeSellerId: model?.freeSellerId ?? null,
+      freeSellerIds: model?.freeSellerIds,
       stakersOnlyFreeIds: model?.stakersOnlyFreeSellerIds,
       imagePrices: model?.imageUsdBySeller,
       referencePrice: model?.referencePrice,
@@ -191,12 +212,10 @@ export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, on
   const candidates = preview?.candidates ?? [];
   const eligible = candidates.filter((candidate) => candidate.eligible);
   const excluded = candidates.filter((candidate) => !candidate.eligible);
-  const autoPick = expectedAutoSeller(candidates, { lastSellerId, freeSellerId });
-  const staysWithLast = Boolean(autoPick && lastSellerId && normalizeSellerId(autoPick.peerId) === normalizeSellerId(lastSellerId));
+  const autoPick = expectedAutoSeller(candidates, { lastSellerId, freeSellerIds: hasFunds ? null : freeSellersOf({ freeSellerId, freeSellerIds }) });
   const pinned = pinnedPeerId ? candidates.find((candidate) => candidate.peerId === pinnedPeerId) ?? null : null;
   const pinnedExcluded = pinned !== null && !pinned.eligible;
   const inUse = pinnedPeerId ? pinned : autoPick;
-  const sortLabel = preview?.sort ? SORT_LABELS[preview.sort] ?? preview.sort : null;
 
   const triggerText = pinnedPeerId
     ? pinned ? sellerName(pinned) : shortId(pinnedPeerId)
@@ -268,11 +287,7 @@ export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, on
                 )}
               </span>
               <span className={styles.itemMeta}>
-                {autoPick
-                  ? staysWithLast
-                    ? `Stays with ${sellerName(autoPick)}, which answered last, while your routing policy allows it`
-                    : `Your gateway's routing policy picks${sortLabel ? ` the ${sortLabel}` : ''} — now ${sellerName(autoPick)}`
-                  : preview ? 'No seller passes your routing policy for this model right now.' : 'Your gateway\'s routing policy picks the seller.'}
+                {autoSummary(preview, autoPick, lastSellerId)}
               </span>
             </button>
           )}

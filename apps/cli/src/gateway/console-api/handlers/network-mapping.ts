@@ -4,8 +4,8 @@ import { collectPeerVerificationLinks } from '@antseed/node/discovery'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { freeTierProgramForService, isPricedService, normalizeFreeTierProgram, parseFreeTierProgram } from '@antseed/node/free-tier-program'
 import { modelTagsFor } from '@antseed/node/model-metadata'
-import { TEE_VERIFIER_ID, isValidTeeRequirement, teeScope, teeUpstreams, type TeeClaim, type TeeScope } from '@antseed/node/tee-status'
-import type { ModelCheckView, NetworkModel, NetworkModelCapability, NetworkModelOffer, NetworkModelType, NetworkRouter, NetworkRouterOption, Peer, RoutePreview, ServiceHealthView, ServicePerformanceView, TeeTierView, TrustBreakdownView } from '../types.js'
+import { TEE_VERIFIER_ID, parseTeeResponseFields, teeScope, teeUpstreams, type TeeClaim, type TeeScope } from '@antseed/node/tee-status'
+import type { ModelCheckView, NetworkModel, NetworkModelCapability, NetworkModelOffer, NetworkModelType, NetworkRouter, NetworkRouterOption, Peer, RoutePreview, ServiceHealthView, ServicePerformanceView, TrustBreakdownView } from '../types.js'
 import { parseRouteSelection } from '../../../proxy/route-selection.js'
 
 type Row = Record<string, unknown>
@@ -53,19 +53,6 @@ export function servicePerformanceField(value: unknown): { performance?: Service
     firstTokenMsP90: performance.firstTokenMsP90 ?? null,
     tokensPerSecondP50: performance.tokensPerSecondP50 ?? null,
   } }
-}
-
-/** The buyer's TEE tier for a seller or an offer; empty while the seller is not attested, or the buyer is older than tiers. */
-export function teeTierFields(row: Row): TeeTierView {
-  const tier = row['teeTier']
-  if (!isValidTeeRequirement(tier)) return {}
-  const platform = row['teePlatform']
-  return {
-    teeTier: tier,
-    teeUpstreams: strings(row['teeUpstreams']),
-    teeDisclosures: strings(row['teeDisclosures']),
-    ...(platform === 'dstack' || platform === 'confidential-space' ? { teePlatform: platform } : {}),
-  }
 }
 
 function peerKey(peerId: string): string {
@@ -164,7 +151,7 @@ export function peerServices(row: Row): Peer['services'] {
         ...servicePerformanceField(asRecord(asRecord(performance[provider])['services'])[service]),
         ...(voices.length > 0 ? { voices } : {}),
         ...(perMillionCharacters !== null ? { usdPerMillionCharacters: perMillionCharacters } : {}),
-        ...teeTierFields(asRecord(asRecord(asRecord(tee[provider])['services'])[service])),
+        ...parseTeeResponseFields(asRecord(asRecord(asRecord(tee[provider])['services'])[service])),
       })
     }
   }
@@ -252,7 +239,7 @@ export function mapPeers(input: {
       verificationLinks: collectPeerVerificationLinks(row),
       tee,
       teeScope: attestation?.scope ?? null,
-      ...(tee ? teeTierFields(row) : {}),
+      ...(tee ? parseTeeResponseFields(row) : {}),
       // A tier can come without hosts; what the attestation itself named still stands then.
       ...(attestation?.upstreams.length && strings(row['teeUpstreams']).length === 0 ? { teeUpstreams: attestation.upstreams } : {}),
       stakeAnts: stake === null ? null : String(stake),
@@ -343,7 +330,7 @@ export function enrichCandidates(candidates: unknown, peers: unknown): RoutePrev
       trustScore: num(row['trustScore']) ?? trust,
       ...(num(row['trustScoreBeforeCut']) !== null ? { trustScoreBeforeCut: num(row['trustScoreBeforeCut'])! } : {}),
       selection: parseRouteSelection(row['selection']),
-      ...teeTierFields(row),
+      ...parseTeeResponseFields(row),
       ...serviceHealthField(row['health']),
     }]
   })
@@ -452,7 +439,7 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
         verificationLinks: peer?.verificationLinks ?? [],
         tee: strings(offer['advertisedVerifierIds']).includes(TEE_VERIFIER_ID) || (peer?.tee ?? false),
         teeScope: peer?.teeScope ?? null,
-        ...teeTierFields(offer),
+        ...parseTeeResponseFields(offer),
         latencyMsP50: peer?.latencyMsP50 ?? null,
         firstTokenMsP50: peer?.firstTokenMsP50 ?? null,
         tokensPerSecondP50: peer?.tokensPerSecondP50 ?? null,

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { QueryClient } from '@tanstack/query-core'
 import {
-  classifyTeeEvidence, TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, teeScope,
-  type TeeClassification, type TeeEvidence, type TeeScope, type TeeServiceRef, type TeeSnapshot,
+  prepareTeeEvidence, TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, teeScope,
+  type TeeClassification, type TeeEvidence, type TeeEvidenceClassifier, type TeeScope, type TeeServiceRef, type TeeSnapshot,
 } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
@@ -31,16 +31,16 @@ function settledEntry(entry: Entry | undefined): Entry | undefined {
 }
 
 /**
- * The tier a check's own outcome earns for one service. The caller vouches that the outcome is
- * current: the request gate passes the one its connection was just checked with.
+ * Judges the seller's services by a check's own outcome, reading its attested config once. The
+ * caller vouches that the outcome is current: the request gate passes the one its connection was
+ * just checked with.
  */
-export function classifyTeeOutcome(
+export function teeOutcomeClassifier(
   peerId: string,
   outcome: Omit<VerifyOutcome, 'ok'>,
-  service: TeeServiceRef,
   { checkedAt = 0, expiresAt = 0 }: { checkedAt?: number; expiresAt?: number } = {},
-): TeeClassification {
-  return classifyTeeEvidence({
+): TeeEvidenceClassifier {
+  return prepareTeeEvidence({
     peerId, verifierId: TEE_VERIFIER_ID, fingerprint: '', checkedAt, expiresAt,
     ...(outcome.version ? { verifierVersion: outcome.version } : {}),
     sellerNodeVerified: outcome.sellerNodeVerified === true,
@@ -49,7 +49,12 @@ export function classifyTeeOutcome(
     ...(outcome.teeFacts ? { teeFacts: outcome.teeFacts } : {}),
     ...(outcome.reason ? { reason: outcome.reason } : {}),
     unavailable: outcome.transient === true,
-  }, { provider: service.provider, serviceId: service.serviceId, ignoreExpiry: true })
+  }, { ignoreExpiry: true })
+}
+
+/** The tier a check's own outcome earns for one service. */
+export function classifyTeeOutcome(peerId: string, outcome: Omit<VerifyOutcome, 'ok'>, service: TeeServiceRef): TeeClassification {
+  return teeOutcomeClassifier(peerId, outcome)(service)
 }
 
 export interface TeeSnapshotOptions {
@@ -75,7 +80,7 @@ export class TeeVerification {
   private checksStarted = 0
   private readonly records = new Map<string, SellerRecord>()
   /** A listing asks for hundreds of services of the same verdict; each is worked out once. */
-  private readonly classified = new WeakMap<Entry, Map<string, TeeClassification>>()
+  private readonly classified = new WeakMap<Entry, { classify: TeeEvidenceClassifier; known: Map<string, TeeClassification> }>()
 
   constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
 
@@ -251,14 +256,18 @@ export class TeeVerification {
   teeClassification(peer: Peer, service: TeeServiceRef = {}, maxAgeMs = TEE_BADGE_MAX_AGE_MS): TeeClassification | null {
     const verdict = this.record(peer)?.verdict
     if (verdict?.outcome?.sellerNodeVerified !== true || this.cacheExpiry(verdict, maxAgeMs) <= this.now()) return null
-    const known = this.classified.get(verdict) ?? new Map<string, TeeClassification>()
-    this.classified.set(verdict, known)
-    const key = JSON.stringify([service.provider ?? null, service.serviceId ?? null])
-    let classification = known.get(key)
-    if (!classification) {
-      classification = classifyTeeOutcome(peer.peerId, verdict.outcome, service,
+    let judged = this.classified.get(verdict)
+    if (!judged) {
+      const classify = teeOutcomeClassifier(peer.peerId, verdict.outcome,
         { checkedAt: verdict.checkedAt, expiresAt: this.cacheExpiry(verdict, TEE_BADGE_MAX_AGE_MS) })
-      known.set(key, classification)
+      judged = { classify, known: new Map() }
+      this.classified.set(verdict, judged)
+    }
+    const key = JSON.stringify([service.provider ?? null, service.serviceId ?? null])
+    let classification = judged.known.get(key)
+    if (!classification) {
+      classification = judged.classify(service)
+      judged.known.set(key, classification)
     }
     return classification
   }

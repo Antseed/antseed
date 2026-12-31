@@ -271,6 +271,17 @@ export function initChatModule({
   }
 
   /**
+   * Leaves an image request to try again, and returns its notice. One refused for its TEE level moves to
+   * the image model picked in its open chat since, as text goes to the chat's model; any other stays on its own.
+   */
+  function keepImageRetry(convId: string, request: ImageRequest, notice: StopNotice): StopNotice {
+    const picked = convId === uiState.chatActiveConversation && 'tee' in notice ? uiState.chatImageModelId : null;
+    const model = picked ?? request.model;
+    imageRetryByConversation.set(convId, { ...request, model });
+    return stopNoticeOn(notice, model);
+  }
+
+  /**
    * The chat moves to model `id`. A text prompt refused for its TEE level stays
    * one to try again, on that model; any other stop is over. Back on the
    * selection it was refused on, it reads as it did then.
@@ -686,9 +697,14 @@ export function initChatModule({
       uiState.chatImageModelId = model.type === 'image' ? id : null;
       // A stopped image request would otherwise retry on the model just replaced.
       const openConvId = activeConversation?.id ?? null;
-      if (openConvId && imageRetryByConversation.has(openConvId)) {
-        forgetStopNotice(openConvId);
-        clearChatNotices();
+      const imageRequest = openConvId ? imageRetryByConversation.get(openConvId) : undefined;
+      if (openConvId && imageRequest) {
+        const notice = stopNoticeByConversation.get(openConvId);
+        if (model.type === 'image' && notice && 'tee' in notice) showStopNotice(openConvId, keepImageRetry(openConvId, imageRequest, notice));
+        else {
+          forgetStopNotice(openConvId);
+          clearChatNotices();
+        }
       }
       if (model.type !== 'image') showChatError(`${model.label} cannot be used in the chat.`);
       notifyUiStateChanged();
@@ -1682,6 +1698,12 @@ export function initChatModule({
     return stopReason?.teeBlock !== undefined || stopReason?.errorCode === TEE_POLICY_BLOCKED_CODE || stopReason?.retryable === false;
   }
 
+  /** After a switch, the list on screen may still be the old mode's: waits for the switch, then reads the new one. */
+  async function awaitCurrentCatalog(convId: string, token: number): Promise<void> {
+    await holdForPrivacySwitch();
+    if (ownsSend(convId, token) && catalogStale()) await refreshChatModels({ force: true });
+  }
+
   /** Try again on a text prompt: `imageRefusal` says why it can't go out on a model, `keep` leaves it one to try again. */
   type TextRetry = { hasImages: boolean; imageRefusal: (modelId: string) => string | null; keep: () => void };
 
@@ -1696,11 +1718,7 @@ export function initChatModule({
     if (modelUpdate) await modelUpdate.done;
     if (!ownsSend(convId, token)) return;
     const modelNow = (): string => modelUpdate?.modelId || chatModelId(convId);
-    if (retry?.hasImages) {
-      // After a switch, the list on screen may still be the old mode's.
-      await holdForPrivacySwitch();
-      if (ownsSend(convId, token) && catalogStale()) await refreshChatModels({ force: true });
-    }
+    if (retry?.hasImages) await awaitCurrentCatalog(convId, token);
     const privacy = await clearForPrivacy(convId, token, privacyAtSubmit, retry && (() => retry.imageRefusal(modelNow())));
     if (!privacy) {
       endSend(convId, token);
@@ -1858,8 +1876,7 @@ export function initChatModule({
     // has a newer message, which Try again would send a second time.
     const keepRetry = (token: number) => {
       if (stopNoticeByConversation.has(convId) || latestSends.get(convId) !== token) return;
-      if (imageRequest) imageRetryByConversation.set(convId, imageRequest);
-      const kept = imageRequest ? notice : stopNoticeOn(notice, chatModelId(convId));
+      const kept = imageRequest ? keepImageRetry(convId, imageRequest, notice) : stopNoticeOn(notice, chatModelId(convId));
       stopNoticeByConversation.set(convId, kept);
       if (convId === uiState.chatActiveConversation) {
         displayStopNotice(kept);
@@ -1867,11 +1884,26 @@ export function initChatModule({
       }
     };
     if (imageRequest) {
+      // A model that can't edit would fail or make another image. The one it was refused on may go
+      // unlisted for that very reason, and was checked when it was asked.
+      const editRefusal = (): string | null => {
+        const model = catalogStale() ? null : findChatModel(uiState.chatModels, imageRequest.model);
+        if (!imageRequest.sourceImageAttachmentId || (model && imageModelCanEdit(model, imageRequest.model))) return null;
+        if (!model && sameSelection(imageRequest.model, 'refusedId' in notice ? notice.refusedId : imageRequest.model)) return null;
+        return model
+          ? `${model.label} can't edit images, so this request wasn't sent. Pick an image model that can, then try again.`
+          : `Can't tell right now whether ${modelLabel(imageRequest.model)} can edit images, so this request wasn't sent. Try again in a moment, or pick another image model.`;
+      };
+      const refusal = catalogStale() ? null : editRefusal();
+      if (refusal) {
+        showChatError(refusal);
+        return;
+      }
       imageRetryByConversation.delete(convId);
       stopNoticeByConversation.delete(convId);
       clearChatNotices();
       const token = beginSend(convId);
-      void runImageRequest(convId, imageRequest, privacyAtSubmit, token, () => keepRetry(token));
+      void runImageRequest(convId, imageRequest, privacyAtSubmit, token, { refusal: editRefusal, keep: () => keepRetry(token) });
       return;
     }
     const last = lastUserMessage(convId);
@@ -1942,16 +1974,20 @@ export function initChatModule({
   /** An image request that stopped with a notice; Try again replays it, not the text model. */
   const imageRetryByConversation = new Map<string, ImageRequest>();
 
-  /** The prompt is already in the conversation, from the first attempt. */
-  async function runImageRequest(convId: string, request: ImageRequest, privacyAtSubmit?: GatewayPrivacyMode, reservedToken?: number, onRefused?: () => void): Promise<void> {
+  /**
+   * The prompt is already in the conversation, from the first attempt. `retry`, for Try again:
+   * `refusal` says why it can't go out on its model, `keep` leaves it one to try again.
+   */
+  async function runImageRequest(convId: string, request: ImageRequest, privacyAtSubmit?: GatewayPrivacyMode, reservedToken?: number, retry?: { refusal: () => string | null; keep: () => void }): Promise<void> {
     if (!bridge?.chatGenerateImage) return;
     if (reservedToken !== undefined && !ownsSend(convId, reservedToken)) return;
     const token = reservedToken ?? beginSend(convId);
     queueScrollChatToBottom();
     try {
-      const privacy = await clearForPrivacy(convId, token, privacyAtSubmit);
+      if (retry && request.sourceImageAttachmentId) await awaitCurrentCatalog(convId, token);
+      const privacy = await clearForPrivacy(convId, token, privacyAtSubmit, retry?.refusal);
       if (!privacy) {
-        onRefused?.();
+        retry?.keep();
         return;
       }
       uiState.chatThinkingPhase = request.sourceImageAttachmentId ? 'Editing image' : 'Generating image';
@@ -1963,8 +1999,7 @@ export function initChatModule({
       privacy.unmarkRefused(result.stopReason);
       const notice = stopNoticeFor(result.stopReason, request.model);
       if (notice) {
-        imageRetryByConversation.set(convId, request);
-        showStopNotice(convId, notice);
+        showStopNotice(convId, keepImageRetry(convId, request, notice));
         return;
       }
       if (!result.ok || !result.user || !result.assistant) {

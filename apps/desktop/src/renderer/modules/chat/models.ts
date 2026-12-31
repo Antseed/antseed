@@ -136,6 +136,11 @@ export function shouldWaitForFreeModel(
   return !models.some((model) => model.type === 'text' && model.free);
 }
 
+/** The sellers (lowercase, no 0x) that serve the model for $0 to everyone, stakers or not. */
+export function freeSellersOf(model: Pick<ChatModel, 'freeSellerId' | 'freeSellerIds'> | null | undefined): string[] {
+  return model?.freeSellerIds ?? (model?.freeSellerId ? [normalizeSellerId(model.freeSellerId)] : []);
+}
+
 /**
  * Whether the selection's next turn is free. A model's Free badge means some
  * seller serves it free; a pin to one seller is free only when that seller is
@@ -144,9 +149,7 @@ export function shouldWaitForFreeModel(
 export function selectionIsFree(model: Pick<ChatModel, 'free' | 'freeSellerId' | 'freeSellerIds'> | null | undefined, selectedId: string | null | undefined): boolean {
   if (!model?.free) return false;
   const { peerId } = splitPinnedModel(selectedId);
-  if (!peerId) return true;
-  const free = model.freeSellerIds ?? (model.freeSellerId ? [normalizeSellerId(model.freeSellerId)] : []);
-  return free.includes(normalizeSellerId(peerId));
+  return !peerId || freeSellersOf(model).includes(normalizeSellerId(peerId));
 }
 
 /**

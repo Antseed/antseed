@@ -49,7 +49,7 @@ import type { ChatContext, ChatMessageMetadata, ChatModel, ChatModelPeer, ChatTh
 import { GATEWAY_INTERNAL_KEY_HEADER } from '../server.js'
 import { createKey } from '../services/keys.js'
 import type { ChatThreadOwner, ChatThreadSummary } from '../store.js'
-import { isValidTeeRequirement, TEE_VERIFIER_ID } from '@antseed/node/tee-status'
+import { parseTeeResponseFields, TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { normalizeFreeTierProgram } from '@antseed/node/free-tier-program'
 import { chatErrorText } from './free-tier-error.js'
 import { chatTools, SHELL_TOOL } from './tools.js'
@@ -433,6 +433,7 @@ export function mapChatModels(body: unknown): ChatModel[] {
         const number = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : null)
         const inputs = Array.isArray(capabilities['inputs']) ? capabilities['inputs'] : []
         const verifiers = Array.isArray(peer['advertisedVerifierIds']) ? peer['advertisedVerifierIds'] : []
+        const { teeTier, teeUpstreams } = parseTeeResponseFields(peer)
         return {
           peerId: String(peer['peerId']).toLowerCase(),
           name: typeof peer['displayName'] === 'string' && peer['displayName'].trim() ? peer['displayName'].trim() : null,
@@ -440,10 +441,7 @@ export function mapChatModels(body: unknown): ChatModel[] {
           reasoning: capabilities['reasoning'] === true,
           vision: inputs.includes('image'),
           tee: verifiers.includes(TEE_VERIFIER_ID),
-          ...(isValidTeeRequirement(peer['teeTier']) ? {
-            teeTier: peer['teeTier'],
-            teeUpstreams: Array.isArray(peer['teeUpstreams']) ? peer['teeUpstreams'].filter((host): host is string => typeof host === 'string') : [],
-          } : {}),
+          ...(teeTier ? { teeTier, teeUpstreams } : {}),
           inputUsdPerMillion: number(peer['inputUsdPerMillion']),
           outputUsdPerMillion: number(peer['outputUsdPerMillion']),
           cachedInputUsdPerMillion: number(peer['cachedInputUsdPerMillion']),
