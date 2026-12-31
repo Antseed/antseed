@@ -1170,6 +1170,7 @@ describe('BuyerPaymentNegotiator', () => {
         { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
         { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }, services: {} },
         undefined,
+        undefined,
       );
     });
 
