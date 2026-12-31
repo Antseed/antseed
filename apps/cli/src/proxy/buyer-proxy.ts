@@ -938,19 +938,21 @@ function parseVerifications(value: unknown): PeerMetadata['verifications'] {
 /**
  * The proof checks in `value` that can be read, or undefined when there are none. One saved entry that cannot must not
  * cost the others, and a check of another peer says nothing about `peerId`. Neither does one dated further ahead of the
- * clock than counts: it must not hold back the next check. A list that is not there stays absent: the results then score
- * nothing until the next check of the seller.
+ * clock than counts: it must not hold back the next check. Of a domain, the attempts with a time that counts stay. A list
+ * that is not there stays absent: the results then score nothing until the next check of the seller.
  */
-function parseVerificationResults(value: unknown, peerId: string, now: number): VerificationResults | undefined {
+function parseVerificationResults(value: unknown, peerId: string, claims: IdentityClaims, now: number): VerificationResults | undefined {
   if (!isRecord(value)) return undefined
   const isReadTime = (at: unknown): at is number => isTime(at) && at <= now + MAX_CLOCK_AHEAD_MS
-  const isCheck = (check: Record<string, unknown>): boolean => check.peerId === peerId && typeof check.verified === 'boolean' && isReadTime(check.checkedAtMs)
-  const github = listOf(value.github).filter((check) => typeof check.username === 'string' && (check.repository === undefined || typeof check.repository === 'string') && isCheck(check)) as unknown as VerificationResults['github']
+  const isCheck = (check: Record<string, unknown>): boolean => check.peerId === peerId && typeof check.verified === 'boolean' && isTime(check.checkedAtMs)
+  const github = listOf(value.github).filter((check) => typeof check.username === 'string' && (check.repository === undefined || typeof check.repository === 'string') && isCheck(check) && isReadTime(check.checkedAtMs)) as unknown as VerificationResults['github']
   const methods = domainVerificationMethods({ domain: '' })
   const isMethod = (method: unknown): boolean => methods.includes(method as DomainVerificationMethod)
-  const domains = listOf(value.domains).filter((check) => typeof check.domain === 'string' && (check.method === undefined || isMethod(check.method)) && isCheck(check))
+  const saved = listOf(value.domains).filter((check) => typeof check.domain === 'string' && (check.method === undefined || isMethod(check.method)) && isCheck(check))
     .map((check) => ({ ...check, attempts: listOf(check.attempts).filter((attempt) => isMethod(attempt.method) && typeof attempt.verified === 'boolean'
-      && (attempt.checkedAtMs === undefined || isReadTime(attempt.checkedAtMs))) })) as unknown as VerificationResults['domains']
+      && (attempt.checkedAtMs === undefined || isTime(attempt.checkedAtMs))) })) as unknown as VerificationResults['domains']
+  const domains = saved.flatMap((check) => [check, ...domainAttempts(check)].every(({ checkedAtMs }) => isReadTime(checkedAtMs)) ? check
+    : mergeDomainChecks(undefined, check, claims.get(domainClaimKey(check)) ?? methods, now) ?? [])
   const checks = [...github, ...domains]
   if (checks.length === 0) return undefined
   const { identityHistory: history, github: _github, domains: _domains, ...results } = value
@@ -1004,7 +1006,7 @@ function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck
  */
 function mergeResults(peerId: string, known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: IdentityClaims, now: number): VerificationResults | undefined {
   // Results saved by an older version can lack one of the lists.
-  const sources = [known, reported].flatMap((results) => parseVerificationResults(results, peerId, now) ?? [])
+  const sources = [known, reported].flatMap((results) => parseVerificationResults(results, peerId, claims, now) ?? [])
   const githubByClaim = new Map<string, VerificationResults['github'][number]>()
   for (const check of sources.flatMap((results) => results.github ?? [])) {
     const key = githubClaimKey(check)
@@ -1215,8 +1217,10 @@ function mergePeer(known: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   if (!announced && claims.size === 0) {
     // Nothing says which claims the seller makes: the later check counts as a whole.
     if (replacesKnownRead(results?.checkedAtMs, prev.verificationResults?.checkedAtMs, now)) merged.verificationResults = results
-  } else if (results || claims.size === 0 || !sameClaims(claims, identityClaims(prev.metadata))) {
-    const latest = mergeResults(merged.peerId, prev.verificationResults, results, claims, now)
+  } else {
+    const isUnchanged = !results && claims.size > 0 && sameClaims(claims, identityClaims(prev.metadata))
+    const latest = isUnchanged ? parseVerificationResults(prev.verificationResults, merged.peerId, claims, now)
+      : mergeResults(merged.peerId, prev.verificationResults, results, claims, now)
     if (latest) merged.verificationResults = latest
     else delete merged.verificationResults
   }
@@ -1799,7 +1803,7 @@ export function parsePersistedPeers(
     }
     const verifications = parseVerifications(entry.verifications)
     if (verifications) peer.metadata = { ...(peer.metadata ?? {}), verifications } as PeerMetadata
-    const verificationResults = parseVerificationResults(entry.verificationResults, peerId, nowMs)
+    const verificationResults = parseVerificationResults(entry.verificationResults, peerId, identityClaims(peer.metadata), nowMs)
     if (verificationResults) peer.verificationResults = verificationResults
     // When the seller signed what is saved here, so an earlier announcement
     // cannot undo it after a restart. `lastSeen` is the buyer's own clock.

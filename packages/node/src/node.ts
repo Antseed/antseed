@@ -275,7 +275,15 @@ type ChainRead = { signals: TrustSignals | null | undefined; fetchedAt: number; 
 
 /** When the last read that said something ended up in `read`. */
 function lastReadAt(read: ChainRead): number {
-  return read.wash?.fetchedAt ?? read.fetchedAt;
+  return Math.max(read.fetchedAt, read.wash?.fetchedAt ?? 0);
+}
+
+/**
+ * The time to keep for a read made at `at`: 0 when that is too far ahead, because the clock was set back since. What the
+ * read said stays, but it must not look newer than a later one, or fresh, once the clock comes near its time.
+ */
+function countedTime(at: number, nowMs: number): number {
+  return at > nowMs + MAX_CLOCK_AHEAD_MS ? 0 : at;
 }
 
 /** Mark a proven wash trader. The time of the complete read stays, so that the other signals are read again. */
@@ -1800,11 +1808,12 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
     }
     const now = Date.now();
+    const readAt = countedTime(fetchedAt, now);
     for (const { peer: p, address } of stale) {
       const cached = this._onChainStatsCache.get(p.peerId);
       const ofAddress = this._cachedChainRead(p);
       // A read that started later can have ended first.
-      const isOvertaken = cached !== undefined && !replacesKnownRead(fetchedAt, lastReadAt(cached), now);
+      const isOvertaken = cached !== undefined && !replacesKnownRead(readAt, lastReadAt(cached), now);
       // An object is a trust read, null a confirmed "no agent id", undefined a failed read.
       const read = signals.get(address) ?? (unregistered.has(address) ? null : undefined);
       if (read === undefined) {
@@ -1813,9 +1822,7 @@ export class AntseedNode extends EventEmitter {
         const wash = washOnly?.get(address);
         // A confirmed wash verdict counts at once, unless a read that started later has answered.
         if (wash && !(ofAddress && isOvertaken)) {
-          const flagged: ChainRead = { signals: undefined, fetchedAt: 0, sellerContract: sellerContractOf(p), ...ofAddress, wash: { ...wash, fetchedAt } };
-          // Dated by a clock that was set back since, the complete read must not look fresh once the clock comes near its time.
-          if (flagged.fetchedAt > now + MAX_CLOCK_AHEAD_MS) flagged.fetchedAt = 0;
+          const flagged: ChainRead = { signals: undefined, fetchedAt: 0, sellerContract: sellerContractOf(p), ...ofAddress, wash: { ...wash, fetchedAt: readAt } };
           if (!isOvertaken) this._cacheChainRead(p.peerId, flagged);
           if (applyChainRead(p, flagged)) peersToScore.add(p);
           continue;
@@ -1824,10 +1831,10 @@ export class AntseedNode extends EventEmitter {
         if (previous && applyChainRead(p, previous)) peersToScore.add(p);
         continue;
       }
-      let chainRead: ChainRead = { signals: read, fetchedAt, sellerContract: sellerContractOf(p) };
+      let chainRead: ChainRead = { signals: read, fetchedAt: readAt, sellerContract: sellerContractOf(p) };
       if (isOvertaken) {
         // The later read stays in the cache, and counts for this peer too when it is of the same address. If it could only confirm a wash verdict, the rest is of this read when that is the later one.
-        if (ofAddress?.wash && ofAddress.fetchedAt < fetchedAt) {
+        if (ofAddress?.wash && ofAddress.fetchedAt < readAt) {
           chainRead.wash = ofAddress.wash;
           this._cacheChainRead(p.peerId, chainRead);
         } else if (ofAddress) chainRead = ofAddress;
@@ -1842,6 +1849,11 @@ export class AntseedNode extends EventEmitter {
   /** What is cached of the address the peer is paid at: a changed seller contract resolves to another one. */
   private _cachedChainRead(p: PeerInfo): ChainRead | undefined {
     const cached = this._onChainStatsCache.get(p.peerId);
+    if (cached) {
+      const now = Date.now();
+      cached.fetchedAt = countedTime(cached.fetchedAt, now);
+      if (cached.wash) cached.wash.fetchedAt = countedTime(cached.wash.fetchedAt, now);
+    }
     return cached?.sellerContract === sellerContractOf(p) ? cached : undefined;
   }
 

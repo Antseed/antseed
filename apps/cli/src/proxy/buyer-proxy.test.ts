@@ -8187,6 +8187,44 @@ test('the checks of a domain give the same result in any order, also of a method
   }
 })
 
+for (const https of [false, true]) {
+  test(`a DNS proof stays when an HTTPS check of the same domain that ${https ? 'passed' : 'failed'} is dated too far ahead, also after a restart`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const { discovered, seller } = discoveringProxy()
+    const report = (announced: number, method: 'dns-txt' | 'https-well-known', results = {}) => chainScored(announcedSeller(announced, domainClaim(method), results))
+    discovered(report(1_000, 'dns-txt', domainChecked(NOW - 1_000, { 'dns-txt': true })))
+    const points = seller().trust?.identity?.score
+    assert.ok(points! > 0)
+    t.mock.timers.setTime(NOW + 600_000)
+    // The registration history was read with the proof: that of a later one replaces it.
+    const { identityHistory: _, ...found } = domainChecked(NOW + 600_000, { 'https-well-known': https }).verificationResults!
+    discovered(report(2_000, 'https-well-known', { verificationResults: found }))
+    const saved = persisted(seller())
+    t.mock.timers.setTime(NOW)
+    const restarted = discoveringProxy(parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [{ ...saved, lastSeen: NOW }] }))))
+    assert.equal(restarted.seller().trust?.identity ?? null, null)
+    for (const live of [{ discovered, seller }, restarted]) {
+      live.discovered(report(3_000, 'dns-txt'))
+      assert.deepEqual([live.seller().verificationResults?.verified, live.seller().verificationResults?.domains[0]?.checkedAtMs, live.seller().trust?.identity?.score], [true, NOW - 1_000, points])
+    }
+  })
+}
+
+test('a proof dated too far ahead does not hold back a later failed check when the seller repeats its claim in between', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW + 600_000 })
+  const { discovered, seller } = discoveringProxy()
+  const claims = { verifications: portfolioClaim }
+  discovered(chainScored(announcedSeller(1_000, claims, verifiedIdentity(NOW + 600_000))))
+  t.mock.timers.setTime(NOW)
+  discovered(announcedSeller(2_000, claims))
+  t.mock.timers.setTime(NOW + 301_000)
+  discovered(announcedSeller(2_000, claims, failedIdentity(NOW + 301_000)))
+  t.mock.timers.setTime(NOW + 605_000)
+  discovered(chainScored(announcedSeller(2_000, claims)))
+  assert.equal(seller().verificationResults?.verified, false)
+  assert.equal(seller().trust?.identity, null)
+})
+
 test('a domain check of both methods counts for a claim of one of them by what that one found', () => {
   const now = Date.now()
   for (const [found, counts] of [[{ 'dns-txt': true, 'https-well-known': true }, true], [{ 'dns-txt': true, 'https-well-known': false }, false], [{ 'dns-txt': false, 'https-well-known': false }, false]] as const) {

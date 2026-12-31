@@ -462,25 +462,50 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect([...cache.keys()]).toEqual([usable]);
   });
 
-  it('reads a flagged seller again when the clock comes near the time of a complete read from before it was set back', async () => {
-    vi.useFakeTimers({ now: 1_700_000_600_000 });
-    try {
+  describe('a wash verdict from around a step back of the clock', () => {
+    const T = 1_700_000_000_000;
+    const seller = 'a'.repeat(40);
+    const clean = () => ({ signals: new Map([[seller, signals()]]), unregistered: new Set() });
+    const flagged = () => ({ signals: new Map([[seller, signals({ washFlagged: true })]]), unregistered: new Set() });
+    const washOnly = () => ({ signals: new Map(), unregistered: new Set(), washOnly: new Map([[seller, {}]]) });
+    const failed = () => { throw new Error('RPC unavailable'); };
+    function reading(...answers: Array<() => unknown>) {
       const node = new AntseedNode({ role: 'buyer' }) as any;
-      const answers = [
-        { signals: new Map([['a'.repeat(40), signals()]]), unregistered: new Set() },
-        { signals: new Map(), unregistered: new Set(), washOnly: new Map([['a'.repeat(40), {}]]) },
-        { signals: new Map([['a'.repeat(40), signals()]]), unregistered: new Set() },
-      ];
+      const readWithMisses = vi.fn(async () => answers.shift()!());
       node._sellerAddressResolver = { resolveSellerAddress: async (peerId: string) => peerId };
-      node._trustSignalsClient = { readWithMisses: vi.fn(async () => answers.shift()) };
-      const enriched = async (at: number): Promise<PeerInfo> => { vi.setSystemTime(at); const peer = makePeer(); await node._enrichPeersWithOnChainStats([peer]); return peer; };
-      const clean = (await enriched(1_700_000_600_000)).onChainReputationScore;
-      expect(clean).toBeGreaterThan(0);
-      expect((await enriched(1_700_000_000_000)).onChainReputationScore).toBe(0);
-      expect((await enriched(1_700_000_301_000)).onChainReputationScore).toBe(clean);
-    } finally {
-      vi.useRealTimers();
+      node._trustSignalsClient = { readWithMisses };
+      const scoreAt = async (at: number) => { vi.setSystemTime(at); const peer = makePeer(); await node._enrichPeersWithOnChainStats([peer]); return peer.onChainReputationScore; };
+      return { readWithMisses, scoreAt };
     }
+    afterEach(() => { vi.useRealTimers(); });
+
+    it.each([
+      { found: 'after a complete read', before: [[T + 600_000, clean]], after: washOnly },
+      { found: 'before the step, after a complete read that is still fresh', before: [[T - 1_000, clean], [T + 600_000, washOnly]], after: null },
+      { found: 'by a complete read before the step, when the next read fails', before: [[T + 600_000, flagged]], after: failed },
+    ] as Array<{ found: string; before: Array<[number, () => unknown]>; after: (() => unknown) | null }>)('ends with the next clean read when it was found $found', async ({ before, after }) => {
+      vi.useFakeTimers({ now: T });
+      const { readWithMisses, scoreAt } = reading(...before.map(([, answer]) => answer), ...(after ? [after] : []), clean);
+      for (const [at] of before) await scoreAt(at);
+      expect(await scoreAt(T)).toBe(0);
+      expect(await scoreAt(T + 301_000)).toBeGreaterThan(0);
+      expect(readWithMisses).toHaveBeenCalledTimes(before.length + (after ? 2 : 1));
+    });
+
+    it('ends with the next clean read when a complete read from before the step ended after it', async () => {
+      vi.useFakeTimers({ now: T + 600_000 });
+      let release = (): void => {};
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const { readWithMisses, scoreAt } = reading(() => held.then(clean), washOnly, clean);
+      const early = scoreAt(T + 600_000);
+      await vi.waitFor(() => expect(readWithMisses).toHaveBeenCalledTimes(1), { interval: 0 });
+      expect(await scoreAt(T)).toBe(0);
+      vi.setSystemTime(T + 1_000);
+      release();
+      expect(await early).toBe(0);
+      expect(await scoreAt(T + 301_000)).toBeGreaterThan(0);
+      expect(readWithMisses).toHaveBeenCalledTimes(3);
+    });
   });
 
   it('evicts the least recently used read when the cache is full, without making a used one last longer', async () => {
