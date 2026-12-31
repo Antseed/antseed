@@ -4,7 +4,7 @@ export type FaultAttribution = 'buyer' | 'peer' | 'unknown';
 const ERROR_CODES = [
   'node-not-started', 'node-stopped', 'invalid-request', 'buyer-stream-limit',
   'buyer-budget-too-low', 'buyer-reserve-misconfigured', 'buyer-session-state',
-  'buyer-deposits-insufficient', 'buyer-reserve-topup-timeout', 'buyer-transport-closed',
+  'buyer-deposits-insufficient', 'buyer-reserve-topup-timeout', 'payment-wait-timeout', 'buyer-transport-closed',
   'buyer-tee-connection-changed', 'invalid-spending-auth-header',
   'chain-rpc-unavailable', 'peer-not-authorized', 'peer-protocol-violation',
 ] as const;

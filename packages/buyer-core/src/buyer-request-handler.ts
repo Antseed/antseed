@@ -215,6 +215,9 @@ export function isCoveredByFreeAllowance(response: SerializedHttpResponse): bool
     name.toLowerCase() === FREE_TIER_SERVED_HEADER && value.trim().toLowerCase() === 'covered');
 }
 
+/** The seller's top-ups held for a request that may not lock new funds, and its payment negotiation while one runs. */
+type TopUpHold = { release: () => void; negotiation: Promise<unknown> | null };
+
 /**
  * Handles buyer-side outbound request execution: connection setup, streaming,
  * timeouts, abort signals, 402 payment negotiation, and cost tracking.
@@ -242,10 +245,13 @@ export class BuyerRequestHandler {
       throw buyerFault(`noNewReserve cannot be combined with an ${ANTSEED_SPENDING_AUTH_HEADER} header`, 'invalid-request');
     }
     const releaseTopUps = options?.noNewReserve ? this._deps.negotiator?.bpm?.holdTopUps(peer.peerId) : undefined;
+    const topUpHold: TopUpHold | undefined = releaseTopUps && { release: releaseTopUps, negotiation: null };
     try {
-      return await this._sendRequest(peer, req, callbacks, options, releaseTopUps);
+      return await this._sendRequest(peer, req, callbacks, options, topUpHold);
     } finally {
-      releaseTopUps?.();
+      // An aborted request leaves its payment negotiation running: the hold ends with it.
+      if (topUpHold?.negotiation) void topUpHold.negotiation.then(topUpHold.release, topUpHold.release);
+      else topUpHold?.release();
     }
   }
 
@@ -254,8 +260,8 @@ export class BuyerRequestHandler {
     req: SerializedHttpRequest,
     callbacks?: RequestStreamCallbacks,
     options?: RequestExecutionOptions,
-    /** Called when a successful answer starts; it can stream for long, and the channel fills meanwhile. */
-    onAnswerStart?: () => void,
+    /** Released when a successful answer starts; it can stream for long, and the channel fills meanwhile. */
+    topUpHold?: TopUpHold,
   ): Promise<SerializedHttpResponse> {
     if (!req.requestId || typeof req.requestId !== "string") {
       throw buyerFault("requestId must be a non-empty string", 'invalid-request');
@@ -663,7 +669,7 @@ export class BuyerRequestHandler {
         req,
         (response: SerializedHttpResponse, metadata) => {
           if (settled) return;
-          if (response.statusCode < 400) onAnswerStart?.();
+          if (response.statusCode < 400) topUpHold?.release();
           // Mark a covered response as soon as its headers arrive: the seller's
           // NeedAuth travels on another mux and must not beat this.
           if (isCoveredByFreeAllowance(response)) negotiator?.bpm.markRequestCovered(peer.peerId, req.requestId);
@@ -1056,9 +1062,11 @@ export class BuyerRequestHandler {
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
         const negotiation = negotiator.handle402(paymentResponse, peer, conn, req, options?.noNewReserve === true);
+        if (topUpHold) topUpHold.negotiation = negotiation;
         const result = options?.noNewReserve
-          ? await untilAborted(negotiation, options.signal, `Request ${req.requestId} aborted`)
+          ? await untilAborted(negotiation, options.signal, () => buyerFault(`Request ${req.requestId} aborted while it was being paid`, 'payment-wait-timeout'))
           : await negotiation;
+        if (topUpHold) topUpHold.negotiation = null;
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }
@@ -1442,12 +1450,12 @@ function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<bo
   });
 }
 
-/** Settles as `work` does, or rejects with `message` as soon as `signal` aborts; `work` then goes on unheard. */
-async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined, message: string): Promise<T> {
+/** Settles as `work` does, or rejects with `reason()` as soon as `signal` aborts; `work` then goes on unheard. */
+async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined, reason: () => Error): Promise<T> {
   if (!signal) return work;
   let onAbort = (): void => {};
   const aborted = new Promise<never>((_, reject) => {
-    onAbort = () => reject(new Error(message));
+    onAbort = () => reject(reason());
     if (signal.aborted) onAbort();
     else signal.addEventListener('abort', onAbort, { once: true });
   });

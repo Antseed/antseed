@@ -40,6 +40,8 @@ type Outage = {
   probeAt: number | null
   /** It failed slowly or broke a stream since it last answered: no probe until it answers, whatever fails next. */
   probeBlocked: ProbeBlock | null
+  /** When that first happened. */
+  probeBlockedAt: number | null
   /** It was set aside since it last answered. */
   setAside: boolean
   /** Outage failures counted against each of its models since it last answered, fading like those in its health record. */
@@ -53,9 +55,9 @@ function fadedCount(failure: { count: number; at: number } | undefined, now: num
   return failure ? failure.count * 0.5 ** (Math.max(0, now - failure.at) / SELLER_HEALTH_HALF_LIFE_MS) : 0
 }
 
-/** Those a rollback can be about: failures count toward one outage of the buyer for this long. An older hang is the seller's. */
-function recent<T extends { at: number }>(failures: T[], now: number): T[] {
-  return failures.filter(({ at }) => at <= now && now - at <= CORRELATION_WINDOW_MS)
+/** Whether a rollback can be about it: failures count toward one outage of the buyer for this long. An older hang is the seller's. */
+function isRecent(at: number, now: number): boolean {
+  return at <= now && now - at <= CORRELATION_WINDOW_MS
 }
 
 export class OutageRecovery {
@@ -70,7 +72,7 @@ export class OutageRecovery {
   setAside(peerId: string, failureStreak: number, tookMs: number, now: number): void {
     const outage = this._outage(peerId)
     outage.setAside = true
-    if (tookMs > PROBE_MAX_FAILURE_MS) outage.probeBlocked ??= 'connection'
+    if (tookMs > PROBE_MAX_FAILURE_MS) this.stopProbes(peerId, 'connection', now)
     outage.probeAt = outage.probeBlocked === null
       ? now + Math.min(PROBE_MAX_DELAY_MS, PROBE_BASE_DELAY_MS * 2 ** Math.max(0, failureStreak - PEER_HEALTH_COOLDOWN_STREAK))
       : null
@@ -85,7 +87,7 @@ export class OutageRecovery {
   /** One of the seller's models took long to fail and nothing came: kept, unless the buyer's side soon turns out to be at fault. */
   countDoubtful(peerId: string, serviceId: string | null, weight: number, now: number): void {
     const outage = this._outage(peerId)
-    outage.doubtful = [...recent(outage.doubtful, now), { serviceId, weight, at: now }]
+    outage.doubtful = [...outage.doubtful.filter(({ at }) => isRecent(at, now)), { serviceId, weight, at: now }]
   }
 
   isProbeDue(peerId: string, now: number): boolean {
@@ -106,23 +108,30 @@ export class OutageRecovery {
   }
 
   /** The seller failed slowly or broke a stream, set aside or not: no probe until it answers. */
-  stopProbes(peerId: string, why: ProbeBlock): void {
+  stopProbes(peerId: string, why: ProbeBlock, now: number): void {
     const outage = this._outage(peerId)
     outage.probeAt = null
     if (outage.probeBlocked !== 'seller') outage.probeBlocked = why
+    // The first one counts: a later failure, perhaps in an outage of the buyer, must not make an old hang look recent.
+    outage.probeBlockedAt ??= now
   }
 
   /**
    * The buyer's side was at fault: the seller's next outage may be probed again, and the latest doubtful failures are
-   * taken back like an outage's. `keepSellerOnly`: what only the seller can cause still stops the probes.
+   * taken back like an outage's. `keepSellerOnly`: what only the seller can cause still stops the probes, and so does
+   * a hang from before the buyer's outage.
    */
   rollBack(peerId: string, keepSellerOnly: boolean, now: number): void {
     const outage = this._outages.get(peerId)
     if (!outage) return
-    if (!(keepSellerOnly && outage.probeBlocked === 'seller')) outage.probeBlocked = null
-    // Faded since each was counted, as in the health record: no more is taken back than is left there.
-    for (const { serviceId, weight, at } of recent(outage.doubtful, now)) {
-      this.countFailure(peerId, serviceId, fadedCount({ count: weight, at }, now), now)
+    const { probeBlocked, probeBlockedAt } = outage
+    if (!keepSellerOnly || (probeBlocked === 'connection' && probeBlockedAt !== null && isRecent(probeBlockedAt, now))) {
+      outage.probeBlocked = null
+      outage.probeBlockedAt = null
+    }
+    for (const { serviceId, weight, at } of outage.doubtful) {
+      // Faded since it was counted, as in the health record: no more is taken back than is left there.
+      if (isRecent(at, now)) this.countFailure(peerId, serviceId, fadedCount({ count: weight, at }, now), now)
     }
     outage.doubtful = []
   }
@@ -150,6 +159,7 @@ export class OutageRecovery {
     if (count > 0) outage.forgivenAt = now
     outage.probeAt = null
     outage.probeBlocked = null
+    outage.probeBlockedAt = null
     outage.setAside = false
     outage.failures = new Map()
     outage.doubtful = []
@@ -161,7 +171,7 @@ export class OutageRecovery {
   }
 
   private _outage(peerId: string): Outage {
-    const outage = this._outages.get(peerId) ?? { probeAt: null, probeBlocked: null, setAside: false, failures: new Map(), doubtful: [], forgivenAt: null }
+    const outage = this._outages.get(peerId) ?? { probeAt: null, probeBlocked: null, probeBlockedAt: null, setAside: false, failures: new Map(), doubtful: [], forgivenAt: null }
     // Set again at the end, so the bound drops the seller that failed longest ago.
     this._outages.delete(peerId)
     this._outages.set(peerId, outage)

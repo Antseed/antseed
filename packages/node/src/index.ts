@@ -52,7 +52,7 @@ export {
   type UpstreamAccountEvent,
 } from './health/model-health-checker.js';
 export { isUpstreamOutOfCredit } from './health/upstream-credit.js';
-export { requestBodyFields, requestBodyService } from './requested-service.js';
+export { requestBodyFields, requestBodyService, requestedMaxOutputTokens } from './requested-service.js';
 export {
   GasHealthMonitor,
   DEFAULT_GAS_CHECK_INTERVAL_MS,
@@ -135,7 +135,7 @@ export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
-export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
+export { estimatePromptTokensForChecks, isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {

@@ -821,9 +821,10 @@ describe('BuyerRequestHandler seller timing', () => {
     setTimeout(() => controller.abort(), 5_000);
     const startedAt = Date.now();
     const failed = handler.sendRequest(chatPeer(), chatRequest(), undefined, { signal: controller.signal, noNewReserve: true })
-      .catch((error: unknown) => `${error} after ${Date.now() - startedAt}`);
+      .catch((error: { attribution?: string; code?: string }) => `${error.attribution} ${error.code} after ${Date.now() - startedAt}`);
     await vi.advanceTimersByTimeAsync(40_000);
-    expect(await failed).toBe('Error: Request chat-request aborted after 5000');
+    // The payment took too long, not the seller.
+    expect(await failed).toBe('buyer payment-wait-timeout after 5000');
     expect(sendProxyRequest).toHaveBeenCalledOnce();
   });
 

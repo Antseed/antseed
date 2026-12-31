@@ -122,11 +122,13 @@ describe('BuyerPaymentManager top-up hold', () => {
 
     type Send = [unknown, (response: unknown, metadata: { streamingStart: boolean }) => void, (chunk: unknown) => Promise<void>];
     let wire: Send | undefined;
+    let settlePayment = (): void => {};
     const handler = new BuyerRequestHandler({}, {
       localPeerId: toPeerId('4'.repeat(40)),
       negotiator: {
         bpm: manager, getOrCreatePaymentMux: () => ({}), trackRequestBillingContext: () => {},
         estimateCostFromResponse: () => {}, estimateCostFromPartialResponse: () => {},
+        handle402: () => new Promise((resolve) => { settlePayment = () => resolve({ action: 'retry' }); }),
       } as never,
       verificationStorage: null,
       verificationSampler: null,
@@ -149,6 +151,8 @@ describe('BuyerPaymentManager top-up hold', () => {
       return {
         answer,
         start: () => respond({ requestId: 'early', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) }, { streamingStart: true }),
+        askForPayment: () => respond({ requestId: 'early', statusCode: 402, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"error":"payment_required"}') }, { streamingStart: false }),
+        settlePayment: () => settlePayment(),
         end: () => chunk({ requestId: 'early', data: new TextEncoder().encode('data: [DONE]\n\n'), done: true }),
       };
     };
@@ -199,6 +203,23 @@ describe('BuyerPaymentManager top-up hold', () => {
     expect(topUps()).toBe(1);
     await early.end();
     expect(await early.answer).toBe(200);
+  });
+
+  it('holds top-ups after an abort until the payment it left running is over', async () => {
+    const { deliver, topUps, send } = await payingSession();
+    await deliver(6_000_000n, 'before');
+    const controller = new AbortController();
+    const early = await send({ noNewReserve: true, signal: controller.signal });
+    early.askForPayment();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.abort();
+    expect(await early.answer).toMatch(/aborted/);
+    await deliver(900_000n);
+    expect(topUps()).toBe(0);
+    early.settlePayment();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await deliver(1_000n);
+    expect(topUps()).toBe(1);
   });
 
   it('holds top-ups until the last hold ends, also when one starts or ends while a NeedAuth is being signed', async () => {

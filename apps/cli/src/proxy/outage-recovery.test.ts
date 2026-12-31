@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SELLER_HEALTH_HALF_LIFE_MS, SellerHealthBook } from '@antseed/node'
 import { FORGIVE_INTERVAL_MS, OutageRecovery } from './outage-recovery.js'
+import { CORRELATION_WINDOW_MS } from './peer-attribution.js'
 import { computeCooldownMs, PEER_HEALTH_COOLDOWN_STREAK } from './peer-health.js'
 
 const A = 'a'.repeat(40)
@@ -58,8 +59,8 @@ test('after a slow failure or a broken stream no quick failure brings a probe un
   const spoil: Array<(outages: OutageRecovery) => void> = [
     (outages) => outages.setAside(A, 3, 30_000, T),
     // Before it was ever set aside.
-    (outages) => outages.stopProbes(A, 'seller'),
-    (outages) => outages.stopProbes(A, 'connection'),
+    (outages) => outages.stopProbes(A, 'seller', T),
+    (outages) => outages.stopProbes(A, 'connection', T),
   ]
   for (const slow of spoil) {
     const outages = new OutageRecovery()
@@ -76,7 +77,7 @@ test('after a slow failure or a broken stream no quick failure brings a probe un
 test('an outage on the buyer side takes back what stopped the probes, except what only the seller can cause', () => {
   const probedAfter = (blocks: Array<'seller' | 'connection'>, keepSellerOnly: boolean): boolean => {
     const outages = new OutageRecovery()
-    for (const why of blocks) outages.stopProbes(A, why)
+    for (const why of blocks) outages.stopProbes(A, why, T)
     outages.rollBack(A, keepSellerOnly, T)
     outages.setAside(A, 3, 50, T)
     return outages.isProbeDue(A, T + 10_000)
@@ -85,6 +86,25 @@ test('an outage on the buyer side takes back what stopped the probes, except wha
   assert.equal(probedAfter(['seller', 'connection'], true), false)
   assert.equal(probedAfter(['connection', 'seller'], true), false)
   assert.equal(probedAfter(['seller'], false), true, 'the machine slept')
+})
+
+test('an outage on the buyer side does not lift what an older hang stopped', () => {
+  const probedAfter = (hungAt: number, again: (outages: OutageRecovery) => void, keepSellerOnly = true): boolean => {
+    const outages = new OutageRecovery()
+    outages.stopProbes(A, 'connection', hungAt)
+    again(outages)
+    outages.rollBack(A, keepSellerOnly, T)
+    outages.setAside(A, 3, 50, T)
+    return outages.isProbeDue(A, T + 10_000)
+  }
+  const old = T - CORRELATION_WINDOW_MS - 1
+  assert.equal(probedAfter(old, () => {}), false)
+  assert.equal(probedAfter(old + 1, () => {}), true)
+  // The seller could not be reached in the buyer's outage either: that makes the hang before it no newer.
+  assert.equal(probedAfter(old, (outages) => outages.stopProbes(A, 'connection', T)), false)
+  assert.equal(probedAfter(old, (outages) => outages.setAside(A, 3, 30_000, T)), false)
+  assert.equal(probedAfter(old, (outages) => { outages.answered(A, 'model-x', T); outages.stopProbes(A, 'connection', T) }), true, 'it answered in between')
+  assert.equal(probedAfter(old, () => {}, false), true, 'the machine slept')
 })
 
 test('a doubtful failure is taken back only when the buyer side turns out to be at fault soon after', () => {
