@@ -21,6 +21,7 @@ import {
   type SpendingAuthPayload,
 } from '@antseed/protocol/messages';
 import { decodeOneOffChannelPlan } from '@antseed/protocol/payment-codec';
+import { computeChannelId } from '@antseed/protocol/signatures';
 import type { BuyerPaymentManager } from './buyer-payment-manager.js';
 import type { BuyerFreeUsageManager } from './buyer-free-usage-manager.js';
 import type { DepositsClient } from './deposits-client.js';
@@ -235,7 +236,7 @@ function externalChannelRow(row: StoredChannel, existing: StoredChannel | null, 
   };
   const offer = (amount: bigint, signature: string, deadline: number): void => {
     const stored = highestOf(BigInt(reserve.reserveMaxAmount ?? '0'), confirmed);
-    if (amount < stored || (amount === stored && deadline <= (reserve.latestReserveDeadline ?? 0))) return;
+    if (amount === 0n || amount < stored || (amount === stored && deadline <= (reserve.latestReserveDeadline ?? 0))) return;
     reserve = {
       reserveMaxAmount: amount.toString(),
       latestReserveAuthSig: signature,
@@ -1594,11 +1595,8 @@ export class BuyerPaymentNegotiator {
       const amounts = externalAmounts(payload);
       // One header at a time per channel: each is merged with what the one before it stored.
       await runQueued(this._externalHeaders, payload.channelId.toLowerCase(), async () => {
-        const existing = this._channelStore?.getChannel(payload.channelId);
-        // Without a salt the header opens nothing, so the channel was opened elsewhere, with a reserve not known here.
-        const unknown = existing ? hasUnknownReserve(existing) : !payload.reserveSalt;
         const spend = highestOf(amounts.spend, amounts.batch?.spend ?? 0n);
-        const reserved = highestOf(spend, amounts.reserve ?? 0n, amounts.batch?.reserve ?? 0n, unknown ? this._bpm.maxReserveAmountUsdc : 0n);
+        const reserved = highestOf(spend, amounts.reserve ?? 0n, amounts.batch?.reserve ?? 0n, await this._reservedElsewhere(payload, sellerEvmAddrExternal));
         const claim = await this._bpm.claimReserveBudget(payload.channelId, reserved, spend);
         try {
           await this._storeExternal(peer, payload, sellerEvmAddrExternal, { amounts, reserved });
@@ -1630,6 +1628,36 @@ export class BuyerPaymentNegotiator {
       sellerEvmAddr: sellerEvmAddrExternal,
       amount: payload.cumulativeAmount,
     });
+  }
+
+  /**
+   * Whether an external header leaves open what is reserved for its channel.
+   * For a channel not stored yet, only this wallet's own ReserveAuth opening
+   * that very channel says it. Any other header may be for one opened elsewhere.
+   */
+  private _leavesReserveUnknown(payload: SpendingAuthPayload, existing: StoredChannel | null | undefined, sellerEvmAddr: string): boolean {
+    if (existing) return hasUnknownReserve(existing);
+    const { channelId, reserveSalt, reserveDeadline } = payload;
+    const reserve = payload.reserveMaxAmount ?? payload.cumulativeAmount;
+    return !isHexString(reserveSalt, 32)
+      || computeChannelId(this._identity.wallet.address, sellerEvmAddr, reserveSalt).toLowerCase() !== channelId.toLowerCase()
+      || !safeBigInt(reserve)
+      || reserveDeadline == null
+      || !this._bpm.isOwnReserveAuth(channelId, reserve, reserveDeadline, payload.spendingAuthSig);
+  }
+
+  /** The least to count for the channel of an external header, besides what the header names: 0 when its reserve is already stored. */
+  private async _reservedElsewhere(payload: SpendingAuthPayload, sellerEvmAddr: string): Promise<bigint> {
+    const existing = this._channelStore?.getChannel(payload.channelId);
+    if (existing && !hasUnknownReserve(existing)) return 0n;
+    const step = this._bpm.maxReserveAmountUsdc;
+    try {
+      const { deposit } = await this._channelsClient!.getSession(payload.channelId);
+      return highestOf(deposit, this._leavesReserveUnknown(payload, existing, sellerEvmAddr) ? step : 0n);
+    } catch (err) {
+      debugWarn(`[BuyerNegotiator] Could not read channel ${payload.channelId.slice(0, 18)}... of an external header: ${err instanceof Error ? err.message : err}`);
+      return step;
+    }
   }
 
   /** Store the channel of an external header. With a `claimed` total budget nothing stored is lowered. */
@@ -1696,7 +1724,11 @@ export class BuyerPaymentNegotiator {
       const existing = this._channelStore.getChannel(payload.channelId);
       const externalChannel = claimed
         ? externalChannelRow(headerChannel, existing, payload, claimed.amounts, claimed.reserved)
-        : withHighestReserve(headerChannel, existing);
+        : withHighestReserve({
+          ...headerChannel,
+          // For a total budget set later.
+          ...(this._leavesReserveUnknown(payload, existing, sellerEvmAddrExternal) ? { highestReserveAmount: this._bpm.maxReserveAmountUsdc.toString() } : {}),
+        }, existing);
       if (this._channelStore.commitAuthorization) {
         await this._channelStore.commitAuthorization(externalChannel);
       } else {

@@ -55,9 +55,9 @@ export function withReserveOf(channel: StoredChannel, stored: StoredChannel): St
   };
 }
 
-/** Whether nothing stored says what was reserved for the channel, so that it counts with a whole reserve step. */
+/** Whether nothing stored says what was reserved for the channel, so that it counts with a whole reserve step. No channel reserves zero. */
 export function hasUnknownReserve(row: StoredChannel): boolean {
-  return row.reserveMaxAmount == null && row.confirmedReserveAmount == null && BigInt(row.highestReserveAmount ?? '0') === 0n;
+  return [row.reserveMaxAmount, row.confirmedReserveAmount, row.highestReserveAmount].every((amount) => BigInt(amount ?? '0') === 0n);
 }
 
 /** One channel's claims: those still open, and the highest amount and number of those committed. */

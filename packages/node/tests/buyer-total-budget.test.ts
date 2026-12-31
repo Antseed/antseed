@@ -1,14 +1,24 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Wallet } from 'ethers';
+import { TypedDataEncoder, Wallet } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeOneOffChannelPlan, type SpendingAuthPayload } from '@antseed/protocol/messages';
-import { makeChannelsDomain, signReserveAuth } from '@antseed/protocol/signatures';
+import {
+  computeChannelId,
+  encodeMetadata,
+  makeChannelsDomain,
+  RESERVE_AUTH_TYPES,
+  signReserveAuth,
+  signSpendingAuth,
+  ZERO_METADATA,
+  ZERO_METADATA_HASH,
+} from '@antseed/protocol/signatures';
 import { AntseedNode } from '../src/node.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
+import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
 import type { ChannelInfo, ChannelsClient } from '../src/payments/evm/channels-client.js';
 import type { DepositsClient } from '../src/payments/evm/deposits-client.js';
 import { CHANNEL_STATUS, ChannelStore } from '../src/payments/channel-store.js';
@@ -296,11 +306,22 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     return new BuyerPaymentNegotiator(identity as never, manager, depositsClient, channels, store, {}, { emit: () => true });
   }
   const peer = { peerId: SELLER_B, lastSeen: 0, providers: ['openai'] } as never;
-  const EXTERNAL = `0x${'11'.repeat(32)}`;
-  const signedElsewhere = (fields: object): string => btoa(JSON.stringify({
-    channelId: EXTERNAL, cumulativeAmount: '0', metadataHash: `0x${'00'.repeat(32)}`, metadata: '0x', spendingAuthSig: `0x${'33'.repeat(65)}`,
-    reserveSalt: `0x${'44'.repeat(32)}`, reserveDeadline: Math.floor(Date.now() / 1000) + 900, ...fields,
-  }));
+  const SALT = `0x${'44'.repeat(32)}`;
+  const EXTERNAL = computeChannelId(wallet.address, `0x${SELLER_B}`, SALT);
+  const channelsDomain = makeChannelsDomain(31337, `0x${'cc'.repeat(20)}`);
+  /** A header signed by this wallet elsewhere: with a salt as a ReserveAuth, unless `fields` say otherwise. */
+  const signedElsewhere = (fields: Partial<Record<keyof SpendingAuthPayload, unknown>>): string => {
+    const header = {
+      channelId: EXTERNAL, cumulativeAmount: '0', metadataHash: `0x${'00'.repeat(32)}`, metadata: '0x', spendingAuthSig: `0x${'33'.repeat(65)}`,
+      reserveSalt: SALT, reserveDeadline: Math.floor(Date.now() / 1000) + 900, ...fields,
+    } as SpendingAuthPayload;
+    const maxAmount = header.reserveMaxAmount ?? header.cumulativeAmount;
+    if (header.reserveSalt && !('spendingAuthSig' in fields) && /^\d+$/.test(String(maxAmount)) && Number.isSafeInteger(header.reserveDeadline)) {
+      const message = { channelId: header.channelId, maxAmount: BigInt(maxAmount), deadline: BigInt(header.reserveDeadline!) };
+      header.spendingAuthSig = wallet.signingKey.sign(TypedDataEncoder.hash(channelsDomain, RESERVE_AUTH_TYPES, message)).serialized;
+    }
+    return btoa(JSON.stringify(header));
+  };
   const batch = (maxAmount: string, cumulativeAmount: string): object => ({
     cumulativeAmount, metadataHash: `0x${'00'.repeat(32)}`, metadata: '0x', spendingAuthSig: `0x${'55'.repeat(65)}`,
     maxAmount, deadline: Math.floor(Date.now() / 1000) + 900, reserveAuthSig: `0x${'66'.repeat(65)}`,
@@ -843,6 +864,126 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       startBuyer();
       expect(await manager.reserveBudgetLeft()).toBe(CAP - 50_000n);
     });
+
+    it('refuses a zero-reserve salted header when no reserve step is left and counts an uncapped one as unknown', async () => {
+      await open(SELLER_A, CAP);
+      await expect(send({ cumulativeAmount: '0', reserveMaxAmount: '0' })).rejects.toMatchObject({ code: 'buyer-budget-too-low' });
+      expect(store.getChannel(EXTERNAL)).toBeNull();
+      await expect(send({ reserveSalt: undefined, cumulativeAmount: '0' })).rejects.toMatchObject({ code: 'buyer-budget-too-low' });
+
+      startBuyer({ maxTotalBudgetUsdc: undefined });
+      await send({ channelId: `0x${'12'.repeat(32)}`, cumulativeAmount: '0' });
+      startBuyer();
+      expect(await manager.reserveBudgetLeft(manager.getActiveSession(SELLER_A)!.sessionId)).toBe(CAP - STEP);
+    });
+
+    it.each([
+      ['whose salt is not the one of the channel', { reserveSalt: `0x${'45'.repeat(32)}` }],
+      ['whose salt is no salt', { reserveSalt: 'x' }],
+      ['whose reserve is not signed by this wallet', { spendingAuthSig: `0x${'00'.repeat(65)}` }],
+      ['without a deadline to check its signature with', { reserveDeadline: undefined }],
+    ])('counts a whole reserve step for a new channel from a header %s, also after a spending header', async (_what, fields) => {
+      await send({ reserveMaxAmount: '1', ...fields });
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+      await send({ reserveSalt: undefined, cumulativeAmount: '1' });
+      startBuyer();
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+    });
+
+    it.each([
+      ['no reserve', {}],
+      ['a zero reserve', { reserveMaxAmount: '0' }],
+      ['a reserve this wallet did not sign', { reserveMaxAmount: '1', spendingAuthSig: `0x${'00'.repeat(65)}` }],
+    ])('counts a whole reserve step for a channel stored before the cap was set from a header with %s', async (_what, fields) => {
+      startBuyer({ maxTotalBudgetUsdc: undefined });
+      await send(fields);
+      startBuyer();
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+    });
+
+    it('counts what is already deposited for the channel, or a whole reserve step when the chain cannot be read', async () => {
+      chain.set(EXTERNAL, { status: OPEN, deposit: 400_000n });
+      await send({ reserveMaxAmount: '1' });
+      expect(await manager.reserveBudgetLeft()).toBe(CAP - 400_000n);
+
+      startBuyer({ maxTotalBudgetUsdc: 2n * CAP });
+      const salt = `0x${'46'.repeat(32)}`;
+      const other = computeChannelId(wallet.address, `0x${SELLER_B}`, salt);
+      const negotiator = startNegotiator();
+      vi.spyOn((negotiator as unknown as { _channelsClient: ChannelsClient })._channelsClient, 'getSession').mockRejectedValue(new Error('RPC unavailable'));
+      await negotiator.applyExternalSpendingAuth(peer, conn, signedElsewhere({ channelId: other, reserveSalt: salt, reserveMaxAmount: '1' }));
+      startBuyer({ maxTotalBudgetUsdc: 2n * CAP });
+      expect(await manager.reserveBudgetLeft()).toBe(2n * CAP - 400_000n - STEP);
+    });
+
+    it('counts a salted spending header for a channel already open on-chain with at least one reserve step', async () => {
+      const sellerWallet = Wallet.createRandom();
+      const sellerPeerId = toPeerId(sellerWallet.address.slice(2).toLowerCase());
+      const sellerDir = mkdtempSync(join(tmpdir(), 'buyer-total-budget-seller-'));
+      const sellerStore = new ChannelStore(sellerDir);
+      try {
+        const domain = makeChannelsDomain(31337, `0x${'cc'.repeat(20)}`);
+        const salt = `0x${'44'.repeat(32)}`;
+        const channelId = computeChannelId(wallet.address, sellerWallet.address, salt);
+        const deadline = Math.floor(Date.now() / 1000) + 900;
+        const metadata = encodeMetadata(ZERO_METADATA);
+        const sellerMux = {
+          sendAuthAck: (payload: { channelId: string }) => { void manager.handleAuthAck(sellerPeerId, payload); },
+          sendNeedAuth: vi.fn(),
+        } as unknown as PaymentMux;
+        const seller = new SellerPaymentManager(
+          { peerId: sellerPeerId, wallet: sellerWallet } as never,
+          { rpcUrl: 'http://127.0.0.1:1', channelsContractAddress: `0x${'cc'.repeat(20)}`, chainId: 31337, dataDir: sellerDir },
+          sellerStore,
+          () => sellerMux,
+        );
+        vi.spyOn(seller.channelsClient, 'resolveReadAddress').mockResolvedValue({ address: `0x${'cc'.repeat(20)}`, resolved: true });
+        vi.spyOn(seller.channelsClient, 'reserve').mockImplementation(async (_s, buyer, _salt, maxAmount) => {
+          chain.set(channelId, { buyer, seller: sellerWallet.address, deposit: maxAmount, settled: 0n, status: OPEN });
+          return '0xreserve';
+        });
+        vi.spyOn(seller.channelsClient, 'getSession').mockImplementation(async (id) => ({
+          ...NO_CHANNEL, metadataHash: ZERO_METADATA_HASH, deadline: BigInt(deadline), settledAt: 0n, closeRequestedAt: 0n,
+          ...(chain.get(id) ?? {}),
+        }) as ChannelInfo);
+
+        const reserveSig = await signReserveAuth(wallet, domain, { channelId, maxAmount: STEP, deadline: BigInt(deadline) });
+        expect(await seller.handleSpendingAuth(identity.peerId, {
+          channelId, cumulativeAmount: '0', metadataHash: ZERO_METADATA_HASH, metadata,
+          spendingAuthSig: reserveSig, reserveSalt: salt, reserveMaxAmount: STEP.toString(), reserveDeadline: deadline,
+        }, sellerMux)).toBe('reserved');
+        seller.onBuyerDisconnect(identity.peerId);
+
+        const negotiator = new BuyerPaymentNegotiator(
+          identity as never, manager,
+          { getBuyerBalance: () => deposits() } as unknown as DepositsClient,
+          { getSession: async (id: string) => ({ ...NO_CHANNEL, ...chain.get(id) }) } as unknown as ChannelsClient,
+          store, {}, { emit: () => true },
+        );
+        vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue({
+          sendSpendingAuth: (payload: SpendingAuthPayload) => {
+            sent.push(payload);
+            void seller.handleSpendingAuth(identity.peerId, payload, sellerMux).then((res) => {
+              if (res === 'rejected') manager.markRejected(sellerPeerId);
+            });
+          },
+        } as unknown as PaymentMux);
+
+        const spendSig = await signSpendingAuth(wallet, domain, { channelId, cumulativeAmount: 0n, metadataHash: ZERO_METADATA_HASH });
+        const header = btoa(JSON.stringify({
+          channelId, cumulativeAmount: '0', metadataHash: ZERO_METADATA_HASH, metadata,
+          spendingAuthSig: spendSig, reserveSalt: salt, reserveMaxAmount: '1',
+        }));
+        await negotiator.applyExternalSpendingAuth({ peerId: sellerPeerId, lastSeen: 0, providers: ['openai'] } as never, conn, header);
+
+        startBuyer();
+        expect(await manager.reserveBudgetLeft()).toBeLessThanOrEqual(CAP - STEP);
+        await expectRefused(() => open(SELLER_A, CAP - 1n));
+      } finally {
+        sellerStore.close();
+        rmSync(sellerDir, { recursive: true, force: true });
+      }
+    });
   });
 
   it('keeps the higher of two parallel headers for one channel in a store that writes later', async () => {
@@ -1064,15 +1205,16 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       };
       const reserves = (): bigint => held((auth) => [auth.reserveMaxAmount, auth.reserveBatch?.maxAmount]);
       const spends = (): bigint => held((auth) => [auth.cumulativeAmount, auth.reserveBatch?.cumulativeAmount]);
-      const channelsDomain = makeChannelsDomain(31337, `0x${'cc'.repeat(20)}`);
-      const external = async (seller: string, channelId: string): Promise<void> => {
+      const external = async (seller: string, id: string): Promise<void> => {
+        // A new channel's id is half of the time the one of its salt, as when the header really opens it.
+        const channelId = !store.getChannel(id) && random() < 0.5 ? computeChannelId(wallet.address, `0x${seller}`, id) : id;
         const negotiator = startNegotiator();
         vi.spyOn(negotiator, 'getOrCreatePaymentMux').mockReturnValue(mux as never);
         const maxAmount = amount(600_000n);
         const reserveDeadline = Math.floor(Date.now() / 1000) + 900 + Math.floor(random() * 6_000);
         const fields = {
           channelId, cumulativeAmount: amount(100_000n).toString(), reserveMaxAmount: maxAmount.toString(), reserveDeadline,
-          ...(random() < 0.5 ? { reserveSalt: undefined } : {}),
+          reserveSalt: random() < 0.5 ? undefined : id,
           ...(random() < 0.3 ? { reserveBatch: batch(amount(600_000n).toString(), amount(100_000n).toString()) } : {}),
         };
         // Really signed by this wallet, or its deadline would bind nobody.
