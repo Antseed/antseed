@@ -1977,6 +1977,45 @@ test('a buyer\'s router that reads the request is asked about the real one, for 
   }
 })
 
+for (const [router, input, withPricing, allowed] of [
+  ['refuses a seller its separate pricing check refuses', 9, true, false],
+  ['allows a seller both its checks allow', 1, true, true],
+  ['lists the models of a seller it allows only streamed requests to', 9, false, true],
+] as const) {
+  test(`a buyer\'s router with a check that reads the request ${router}, on every path`, async (t) => {
+    const seller = makePeer('b', { input, output: input, trust: 80 })
+    const routingPeer = makeRoutingPeer('d')
+    const pricing = await buyerRouter({ defaults: tokenPrice(2, 2) }) as unknown as { allowsPeerForPricing: (req: SerializedHttpRequest, peer: PeerInfo) => boolean }
+    for (const headers of [{}, withPolicy({ maxInputUsdPerMillion: 10 })]) {
+      const h = await startHarness(t, [seller, routingPeer], { modelRoutingClient: routerClient(seller) as any })
+      const node = (h.proxy as any)._node
+      node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
+      node.router = {
+        allowsPeerForPolicy: (req: SerializedHttpRequest) => JSON.parse(Buffer.from(req.body).toString('utf8')).stream === true,
+        ...(withPricing ? { allowsPeerForPricing: (req: SerializedHttpRequest, peer: PeerInfo) => pricing.allowsPeerForPricing(req, peer) } : {}),
+        onResult: () => {},
+      }
+      const statuses: number[] = []
+      for (const model of ['gpt-5', `${seller.peerId}@gpt-5`, `${routingPeer.peerId}@alpha-route`]) {
+        const res = await fetch(`${h.url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...headers },
+          body: JSON.stringify({ model, messages: [], stream: true }),
+        })
+        statuses.push(res.status)
+        await res.text()
+      }
+      assert.deepEqual(statuses, allowed ? [200, 200, 200] : [502, 502, 422])
+      // A refused request pays for no ranking either.
+      assert.deepEqual(h.dispatched.map((entry) => entry.peerId), allowed ? [seller.peerId, seller.peerId, routingPeer.peerId, seller.peerId] : [])
+      if (Object.keys(headers).length === 0) continue
+      const list = async (query = '') => ((await (await fetch(`${h.url}/v1/models${query}`, { headers })).json()) as { data: Array<{ id: string; peers: Array<{ models?: string[] }> }> }).data
+      assert.deepEqual((await list()).map((entry) => entry.id), allowed ? ['gpt-5'] : [])
+      assert.deepEqual((await list('?type=router')).map((entry) => entry.peers[0]!.models), [allowed ? ['gpt-5'] : []])
+    }
+  })
+}
+
 test('an image edit sent as a form is held to the buyer\'s cap on the price of its model, not of its provider', async (t) => {
   const image = { services: { 'img-model': { supportedParameters: ['image'] } } }
   const images = (priceUsd: number) => ({ services: { 'img-model': { 'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd }] } } } })
