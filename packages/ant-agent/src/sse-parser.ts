@@ -189,6 +189,9 @@ const payloadsOf = (text: string): Item[] => eventsOf(text).flatMap(({ payloads 
 /** Whether a body is an event stream, not JSON or plain text. */
 export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && /^data:/m.test(decoder.decode(body));
 
+/** The index of a chat choice. One that names none is the first: some upstreams leave it out if there is only one. */
+export const choiceOf = ({ index }: { index?: unknown }): number => (typeof index === 'number' ? index : 0);
+
 interface ChatToolCall { id: string; type: string; function: { name: string; arguments: string } }
 
 /** A part of a tool call in a chat stream. */
@@ -206,7 +209,8 @@ interface KnownCall { name: string; hasArguments: boolean; hasId: boolean; toolC
  *
  * Reads one choice, the first that the stream names, and throws if it is not clear what a tool call of it asks for:
  * nothing may run then. That is a part without an index, a call that comes again with another name or after it has
- * arguments, and a new id without a name at an index that another call has.
+ * arguments, a new id without a name at an index that another call has, a call that goes on after its choice ended, and any call if
+ * there are several choices and not every part names its own.
  */
 function parseOpenAISSE(sseText: string): Record<string, unknown> {
   let id = '';
@@ -214,6 +218,8 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
   let content = '';
   let finishReason = '';
   let selected: number | undefined;
+  let isChoiceMissing = false;
+  let hasChoices = false;
   const toolCalls: ChatToolCall[] = [];
   const byId = new Map<string, KnownCall>();
   const lastAt = new Map<number, KnownCall>();
@@ -228,7 +234,7 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     // An id can come after the first part of its call.
     const known = callId ? byId.get(key) ?? (last?.hasId ? undefined : last) : last;
     const isOther = isNamed && known !== undefined && known.name !== '' && known.name !== name;
-    if (typeof index !== 'number' || isOther || (callId && known?.hasArguments) || (callId && !known && last && !isNamed)) throw new Error(`Tool call ${index} is ambiguous`);
+    if (typeof index !== 'number' || isOther || (callId && known?.hasArguments) || (callId && !known && last && !isNamed) || (known && finishReason)) throw new Error(`Tool call ${index} is ambiguous`);
     const call = known ?? { name: '', hasArguments: false, hasId: false };
     if (isNamed) call.name = name;
     call.hasArguments ||= args !== '';
@@ -247,13 +253,16 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
 
     const choices = (Array.isArray(chunk.choices) ? chunk.choices.filter(isItem) : []) as { index?: number; delta?: Record<string, unknown>; finish_reason?: string }[];
     for (const choice of choices) {
-      selected ??= choice.index ?? 0;
-      if ((choice.index ?? 0) !== selected) continue;
-      if (choice.finish_reason) finishReason = choice.finish_reason;
+      isChoiceMissing ||= typeof choice.index !== 'number';
+      hasChoices ||= choices.length > 1 || choiceOf(choice) !== 0;
+      selected ??= choiceOf(choice);
+      if (choiceOf(choice) !== selected) continue;
       if (typeof choice.delta?.content === 'string') content += choice.delta.content;
       (choice.delta?.tool_calls as ChatCallDelta[] | undefined)?.forEach(readCall);
+      if (choice.finish_reason) finishReason = choice.finish_reason;
     }
   }
+  if (toolCalls.length > 0 && isChoiceMissing && hasChoices) throw new Error('The choice of a tool call is ambiguous');
 
   const message: Record<string, unknown> = { role: 'assistant' };
   if (toolCalls.length > 0) {

@@ -178,6 +178,9 @@ function expectPaid(body: Uint8Array, format: Format, price: number, answer = AN
   }
 }
 
+/** `text` without its usage reports. */
+const withoutUsage = (text: string): string => text.replace(/"usage":\{[^}]*\}/g, '"usage"');
+
 /** `text` without the mark of reports that count only until the last one. */
 const unmarked = (text: string): string => text.replaceAll(',"estimated":true', '');
 
@@ -492,7 +495,7 @@ describe('agent loop usage of a complete answer', () => {
       // The last report of a Messages stream leaves out the input. The buyer got the first call's, so the report says its own.
       const own = '"usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":40}';
       const before = untotalled([first]);
-      expect(unmarked(received).startsWith(before)).toBe(true);
+      expect(withoutUsage(received).startsWith(withoutUsage(before))).toBe(true);
       const shown = unmarked(received).slice(before.length);
       expect(shown).not.toMatch(/antseed_|facts|"(tool_calls|tool_use)"/);
       expect(shown).toContain({ anthropic: '"stop_reason":"end_turn"', chat: '"finish_reason":"stop"', responses: '"output":[]' }[format]);
@@ -773,8 +776,7 @@ describe('agent loop usage of a complete answer', () => {
       expect(text).toMatch(FAILURE[format]);
       expect(text).not.toContain('acme');
       expect(decoder.decode(returned)).toBe(text);
-      // At most what the buyer was already sent: the first counts of the Messages tool round.
-      expect(cost(received, format)).toBe(format === 'anthropic' ? 1000 * 3 + 1 * 15 : 0);
+      expect(cost(received, format)).toBe(0);
     }
   });
 
@@ -907,7 +909,7 @@ describe('agent loop usage of an irregular loop', () => {
     const { received, text } = await stream(scriptedProvider(bodies), 'anthropic');
     // As before: the first call's input and the last call's output.
     expect(cost(received, 'anthropic')).toBe(2100 * 3 + 500 * 15);
-    expect(text).toContain('"usage":{"output_tokens":500,"estimated":true}');
+    expect(text).toMatch(/event: message_delta\n[^\n]*"usage":\{"input_tokens":2100,[^}]*"output_tokens":500,"estimated":true\}/);
   });
 
   it('a Messages stream that ends without a stop reason keeps its price', async () => {
@@ -967,7 +969,7 @@ describe('agent loop usage of an irregular loop', () => {
     for (const maxIterations of [5, bodies.length - 1]) {
       const { received, text } = await stream(scriptedProvider(bodies), format, maxIterations);
       // A report that more of the answer follows is an estimate until the call is over.
-      expect(unmarked(text)).toBe(untotalled(bodies));
+      expect(unmarked(text).split('\n\n').map(format === 'anthropic' ? withoutUsage : String)).toEqual(untotalled(bodies).split('\n\n').map(format === 'anthropic' ? withoutUsage : String));
       expect(cost(received, format)).toBe(price);
     }
   });
@@ -1245,10 +1247,9 @@ describe('agent loop pass-through', () => {
     const { received, returned, text } = await stream(scriptedProvider([answer], { chunkBytes: 37 }), 'anthropic');
     expect(decoder.decode(returned)).toBe(text);
     expect(cost(received, 'anthropic')).toBe(cost(encoder.encode(answer), 'anthropic'));
-    // The opening keeps its counts for the client, as an estimate: the call can still fail.
-    expect(text).toContain('"usage":{"input_tokens":170,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":1,"estimated":true}');
+    // The opening says zeros: the call can still fail, and no later report could take its counts back.
+    expect(text).toContain('"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}');
     expect(text).toContain('"usage":{"input_tokens":170,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":500}');
-    const withoutUsage = (body: string) => body.replace(/"usage":\{[^}]*\}/g, '');
     expect(withoutUsage(text)).toBe(withoutUsage(answer));
   });
 });

@@ -470,6 +470,28 @@ describe('agent loop billing and framing regressions', () => {
     expect(signed).toBe(0n);
   });
 
+  // Six calls: five tool rounds that report tokens early, and a last one that only calls the agent's tool.
+  it.each<['anthropic-messages' | 'openai-responses', string, unknown, unknown, bigint]>([
+    ...[undefined, {}, { input_tokens: 0, output_tokens: 0 }].flatMap((end): ['anthropic-messages' | 'openai-responses', string, unknown, unknown, bigint][] => [
+      ['openai-responses', `${JSON.stringify(end)}, after 10 and 2`, { input_tokens: 10, output_tokens: 2 }, end, 60n],
+      ['openai-responses', `${JSON.stringify(end)}`, end, end, 0n],
+      ['anthropic-messages', `${JSON.stringify(end)}`, end, end, 0n],
+    ]),
+    ['openai-responses', '10 and 2 again', { input_tokens: 10, output_tokens: 2 }, { input_tokens: 10, output_tokens: 2 }, 60n],
+  ])('an agent request (%s) whose hidden last call ends with the usage %s is not charged what a round before reported early', async (protocol, _name, early, end, price) => {
+    const text = (opening: unknown, last: unknown) => {
+      const reports = [opening, last];
+      const body = protocol === 'anthropic-messages' ? OPENING[protocol].call(false)
+        : OPENING[protocol].call(false).replace('event: response.output_item.done', `${sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'r1', status: 'in_progress', output: [], usage: {} } }]])}event: response.output_item.done`).replace(/"usage":\{[^}]*\}/, '"usage":null');
+      return body.replace(/"usage":\{[^}]*\}/g, () => `"usage":${JSON.stringify(reports.shift()) ?? 'null'}`);
+    };
+    const round = protocol === 'anthropic-messages' ? text({ input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }) : text({ input_tokens: 1000, output_tokens: 20 }, { input_tokens: 1000, output_tokens: 20 });
+    const { answers, spent, signed, settled, responseAuths } = await paidLoop(protocol, [...Array<string>(5).fill(round), text(early, end)]);
+    expect(answers.map(({ statusCode }) => statusCode)).toEqual([200, 200]);
+    expect(responseAuths).toEqual([VERIFIED, VERIFIED]);
+    expect({ spent, signed, settled }).toEqual({ spent: 2n * price, signed: 2n * price, settled: 2n * price });
+  }, 20_000);
+
   it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an agent request (%s) whose model calls the agent\'s tool as long as it is offered is answered after the last round, and every call is paid', async (protocol) => {
     const requests: Record<string, unknown>[] = [];
     const h = setupStack({

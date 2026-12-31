@@ -98,6 +98,14 @@ function asEstimate(payload: Json): Json {
   return reportsTokens(payload) ? withUsage(payload, { ...usageHolder(payload)?.usage, estimated: true }) : payload;
 }
 
+/** `payload` with zeros for its token counts. */
+function withoutTokens(payload: Json): Json {
+  const usage = usageHolder(payload)?.usage;
+  const { inputTokens, outputTokens } = extractUsage({ usage });
+  if (inputTokens + outputTokens === 0) return payload;
+  return withUsage(payload, JSON.parse(JSON.stringify(usage, (key, value: unknown) => (/_tokens$/.test(key) ? 0 : value))) as Json);
+}
+
 /** The cache writes a usage report itemises. Messages reports them, billed as fresh input. */
 const writtenIn = (usage: Json | undefined, fresh: number): number => Math.min(fresh, Math.max(0, Number.parseInt(String(usage?.cache_creation_input_tokens), 10) || 0));
 
@@ -166,12 +174,16 @@ function usageOf(tokens: Tokens, format: RequestFormat, reported?: unknown): Jso
  * If the answer did not complete, or if the loop hides all of it, there is no sum and its bytes stay as the upstream sent them.
  * No report is more than the buyer counts for one request, not even one that is sent before the sum: the buyer takes the
  * largest, and what it does not count would leave the seller unpaid and the next requests refused. For the same reason
- * a report that is sent while its call goes on is marked as an estimate: the call can still fail.
+ * a report that is sent while its call goes on does not count: the call can still fail. In chat it is marked as an
+ * estimate, which the last report replaces. In Messages and Responses it says zeros: there the last call can end without
+ * any tokens, and a buyer takes a report of zeros for none. What it said comes at the end if the answer breaks off.
  */
 export class LoopUsage {
   private _sum: Tokens = { fresh: 0, written: 0, cached: 0, output: 0, reasoning: 0 };
   /** Whether a report was sent with other tokens than its call's, or as an estimate, so that the last one has to say what the request costs. */
   private _needsSum = false;
+  /** The events with the tokens that were kept from the buyer while their call went on. */
+  private readonly _early: string[] = [];
   calls = 0;
   /** The buyer's clock starts earlier and stops later, so its bound is never the lower one. */
   private readonly _startedAt = Date.now();
@@ -241,9 +253,20 @@ export class LoopUsage {
     return this._withReports(event, (payload) => this._boundedPayload(payload));
   }
 
-  /** `event` of a call that goes on, with its usage as an estimate. */
+  /** `event` of a call that goes on, with a usage that does not count. */
   provisionalEvent(event: string): string {
-    return this._withReports(event, asEstimate).text;
+    if (this._format === 'openai') return this._withReports(event, asEstimate).text;
+    const { text } = this._withReports(event, withoutTokens);
+    if (text !== event) this._early.push(`${changePayloads(event, asEstimate).text}\n\n`);
+    return text;
+  }
+
+  /** The tokens that `provisionalEvent` kept from the buyer, as it would count them, and the last payload that had some. */
+  early(): { tokens: Tokens; payload: Json } | undefined {
+    const { usage } = usageForBilling(this._buyerRequestBody, { statusCode: 200, body: encoder.encode(this._early.join('')) });
+    if (usage.inputTokens + usage.outputTokens === 0) return undefined;
+    const payload = readEvent(this._early.at(-1)!).payloads.filter(usageHolder).pop()!;
+    return { tokens: { fresh: usage.freshInputTokens, written: 0, cached: usage.cachedInputTokens, output: usage.outputTokens, reasoning: NaN }, payload };
   }
 
   /** The end of a stream that a provider returned whole, without sending it: read like one that was sent, so that its last report can take the sum. */
@@ -268,13 +291,14 @@ export class LoopUsage {
     const isSum = isCounted && call !== undefined && seen?.isAnswer === true;
     if (isSum) this._add(call.tokens);
     // The text of a hidden call can't be estimated from what the buyer gets, so the answer has to say it. So it does if the buyer got a report before, which would count instead.
-    const saysOwn = this._format === 'openai' && (this._needsSum || (seen?.hidesCalls === true && !call?.payloads.some(reportsTokens)));
+    const saysOwn = this._needsSum || (this._format === 'openai' && seen?.hidesCalls === true && !call?.payloads.some(reportsTokens));
     // An answer without a sum costs its own call. The last report of a Messages stream has to say so: it can leave out the input, and a round before can have reported more.
     const tokens = isSum ? this._sum : saysOwn || (this._format === 'anthropic' && !json) ? call?.tokens : undefined;
     const payloads = original === response ? call?.payloads : eventsOf(decoder.decode(response.body)).flatMap((event) => event.payloads);
     const report = payloads?.filter(usageHolder).pop() ?? payloads?.at(-1) ?? call?.payloads.at(-1);
     const total = tokens && report && tokens.fresh + tokens.cached + tokens.output > 0 ? this._bounded(tokens) : undefined;
-    end?.release(json || !end.isUsed ? undefined : total, report);
+    // An answer that broke off costs what its reports said before. A complete one says it itself, also that it has no tokens.
+    end?.release(json || !end.isUsed ? undefined : total, report, end.isUsed && response.statusCode < 400 && (call === undefined || total !== undefined));
     if (end?.isUsed && end.sent.length > 0) return { ...response, body: Buffer.concat(end.sent) };
     if (!json) return response;
     const result = total ? withUsage(json, usageOf(total, this._format, usageHolder(json)?.usage)) : this._boundedPayload(json);
@@ -285,7 +309,7 @@ export class LoopUsage {
 /**
  * Forwards one call's events to the buyer. What may be the last usage report or the end of the stream waits for the
  * outcome of the call, or for more of the answer: a sent report can't be taken back. Once more of the answer follows, a
- * report is sent as an estimate.
+ * report is sent so that it does not count.
  */
 export class AnswerEnd {
   private readonly _held: { chunk: SerializedHttpResponseChunk; payload?: Json; isReadable: boolean }[] = [];
@@ -325,7 +349,7 @@ export class AnswerEnd {
   }
 
   event(received: string): void {
-    const { text, read: { data: lines, payload } } = this._usage.boundedEvent(withLineFeeds(received));
+    const { text, read: { data: lines, names, payload, payloads } } = this._usage.boundedEvent(withLineFeeds(received));
     const chunk = { requestId: this._requestId, data: encoder.encode(text), done: false };
     const isDone = lines.includes('[DONE]');
     // A Messages stop reason comes with the last usage report, before the end.
@@ -338,7 +362,10 @@ export class AnswerEnd {
     this._held.push({ chunk, payload, isReadable: Boolean(payload) || !lines.some(isFragment) });
     // A choice that finishes is not the end: other choices may go on.
     const holds = isDone || (hasChoices ? isLast && reports : !goesOn && (isLast || reports || this._held.length > 1));
-    if (!holds) this.goOn();
+    // What an answer reported before it broke off goes before its failure, or before an event without its end.
+    const isFailed = names.some(isFailureType) || payloads.some(isFailure);
+    this.hasContent ||= isFailed;
+    if (!holds && (this._format === 'openai' || !(isFailed || !/\n\r?\n$/.test(text)))) this.goOn();
   }
 
   /** A chunk to send as it is. The end of the stream waits for the outcome of the call. */
@@ -352,17 +379,31 @@ export class AnswerEnd {
     for (const { chunk } of this._held.splice(0)) this._send(this._provisional(chunk));
   }
 
+  /** Report `early` in the event `last`, or in one of its own. */
+  private _sayEarly({ tokens, payload }: { tokens: Tokens; payload: Json }, last?: { chunk: SerializedHttpResponseChunk; payload?: Json }): void {
+    const usage = { ...usageOf(tokens, this._format, usageHolder(last?.payload ?? payload)?.usage), estimated: true };
+    if (last?.payload) {
+      last.chunk = { ...last.chunk, data: encoder.encode(withPayload(decoder.decode(last.chunk.data), withUsage(last.payload, usage))) };
+      return;
+    }
+    const text = this._format === 'anthropic' ? eventText('message_delta', { delta: { stop_reason: null, stop_sequence: null }, usage })
+      : eventText('response.in_progress', { ...withUsage(payload, usage), type: 'response.in_progress' });
+    this._send({ requestId: this._requestId, data: encoder.encode(text), done: false });
+  }
+
   private _provisional(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk {
     return { ...chunk, data: encoder.encode(this._usage.provisionalEvent(decoder.decode(chunk.data))) };
   }
 
-  /** Send what is held, with `total` in its last usage report, else in the event that ends a Responses answer or has the stop reason of a Messages one, else in an event of its own before the end. Not if JSON that can't be read follows the last report: it could be a later one. */
-  release(total?: Tokens, report?: Json): void {
+  /** Send what is held, with `total` in its last usage report, else in the event that ends a Responses answer or has the stop reason of a Messages one, else in an event of its own before the end. Not if JSON that can't be read follows the last report: it could be a later one. Without a `total`, an answer that `isBroken` says what it reported before. */
+  release(total?: Tokens, report?: Json, isBroken = false): void {
     const held = this._held.splice(0);
     const lastReport = held.map(({ payload }) => Boolean(usageHolder(payload))).lastIndexOf(true);
     const adds = total && report && held.slice(lastReport + 1).every(({ isReadable }) => isReadable);
-    // The last report of a Messages stream can leave out the input, which was sent as an estimate: without the total it is one too.
+    // The last report of a Messages stream can leave out the input: without the total, both are said together.
     if (!adds && this._format === 'anthropic') held.forEach((each) => { each.chunk = this._provisional(each.chunk); });
+    const early = adds || !isBroken || (this._format === 'openai-responses' && held.some(({ payload }) => reportsTokens(payload))) ? undefined : this._usage.early();
+    if (early) this._sayEarly(early, held.filter(({ payload }) => this._format === 'anthropic' && usageHolder(payload)).pop());
     const lastOf = (holds: (payload?: Json) => unknown) => (adds ? held.filter(({ payload }) => holds(payload)).pop() : undefined);
     const last = lastOf(usageHolder) ?? lastOf((payload) => payload?.type === 'message_delta' || (this._format === 'openai-responses' && isEnd(payload, this._format)));
     if (adds && !last && this._format !== 'openai-responses') {
