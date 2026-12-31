@@ -38,15 +38,6 @@ Four more claims are reported for your own policy but do not decide the verdict:
 
 A passing seller-node check **does not guarantee that downstream inference runs inside a TEE**; provider, GPU, and measured-image claims are not guaranteed by the badge. Whether the model is what the provider claims is a separate check, done by [fingerprinting](/blog/model-verification-fingerprint-swarm).
 
-### What it does not prove: which model answers
-
-The check proves the seller node, its config and the hosts that config sends requests to. It does not prove which model answers:
-
-- A seller can offer a model under one name and ask its upstream for another, for example because the upstream names it differently. The check does not compare the two names.
-- An upstream can be a gateway that passes requests on to other hosts. The seller's config names only the upstream itself.
-
-You can inspect the part the config shows. For a seller that passes, your buyer's verification evidence includes `sellerConfig`: for each provider, the configured upstream address with its path (`baseUrl`), any path rewrites the provider's plugin applies (`pathRewrite`) and fallback upstreams, and the upstream model name configured for each service. `baseUrl` is absent when the seller leaves it unset; the plugin's default host is still among the reported upstreams (`seller-node-upstreams`). In an address or path rewrite, only version numbers and common API words such as `v1` or `chat` are shown. Any other part of the path appears as `…`, a query string as `?…` and a fragment as `#…`, because it may hold a key. A seller whose `sellerConfig` summary would be over 262,144 bytes fails the check, so its config can't be too long to show. The summary comes from the buyer proxy's token-protected local endpoint `GET /_antseed/verification?peerId=<peerId>`.
-
 ## CLI
 
 `antseed buyer start` takes three flags:

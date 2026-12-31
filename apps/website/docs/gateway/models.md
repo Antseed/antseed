@@ -25,7 +25,7 @@ Routing policies apply to pinned requests too: a pinned provider that your polic
 
 ## Models page
 
-**Models** lists every model offered on the network, with its type, number of providers, input and output price per million tokens, and context length. Filter by name or alias, by type, or turn on **Free** to see only models with free offers. A **TEE** badge means at least one provider of the model advertises TEE attestation, which covers its node and [does not prove which model answers](/docs/verify-tee#what-it-does-not-prove-which-model-answers).
+**Models** lists every model offered on the network, with its type, number of providers, input and output price per million tokens, and context length. Filter by name or alias, by type, or turn on **Free** to see only models with free offers. A **TEE** badge means at least one provider runs the model in a trusted execution environment.
 
 ![The Models page: favorites and every model on the network with providers, prices and context](/img/docs/gateway/models.webp)
 

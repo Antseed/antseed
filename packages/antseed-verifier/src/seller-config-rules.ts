@@ -23,15 +23,8 @@ export interface SellerUpstream {
 
 /** Literal environment variable holding extra JSON fields merged into OpenAI request bodies. */
 export const BODY_INJECT_ENV = 'OPENAI_BODY_INJECT_JSON'
-/** The only fields a TEE seller may add to a request: they turn off the system prompt Venice adds by default. */
-const ALLOWED_BODY_INJECT = JSON.stringify({ venice_parameters: { include_venice_system_prompt: false } })
-/**
- * Size caps on what a passing seller node returns, the same numbers as in `@antseed/node/tee-status`.
- * The buyer's `parseAttestedSellerConfig` counts characters for both. Here `configJson` is counted in
- * UTF-8 bytes, never fewer than its characters, so the buyer's parser accepts every one returned.
- */
+/** Defensive character-length caps matching `parseAttestedSellerConfig` in `@antseed/node/tee-status`. */
 export const MAX_ATTESTED_CONFIG_JSON_LENGTH = 262_144
-/** In characters, here and in the buyer's parser. */
 export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
 
 /** Neutral seller config facts attested from a TEE deployment's measured config and literal env. */
@@ -39,12 +32,8 @@ export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
   /**
    * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
-   * its `plugin`, `baseUrl` (origin and path, absent when the seller leaves it unset), `pathRewrite` (a list of
-   * `from` and `to` paths, only for a plugin that applies it), `fallbackUpstreams` (`baseUrl`, `pathRewrite` and `upstreamModel`
-   * per service; one shown without `pathRewrite` uses the provider's) and `services` (`upstreamModel`, `imageEditModel`,
-   * `extraProtocols`, `enabled`). Paths show common API words, such as `v1`; any other part is `…`, a query `?…` and a
-   * fragment `#…`, since it may hold a key.
-   * It shows what the seller node asks its upstreams for, not which model they answer with.
+   * its `plugin`, `baseUrl` (origin only, absent when not configured), `fallbackUpstreams` (`baseUrl` as origin, `upstreamModel`
+   * per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
    */
   configJson: string
   bodyInject?: string
@@ -60,15 +49,12 @@ export interface CheckedSellerConfig {
 
 /**
  * The provider plugins a TEE seller may use (tee-provider-plugins.json, which also decides the
- * image's plugins): each one's default upstream, whether the config's baseUrl (and
- * fallbackUpstreams) changes it, and whether it applies pathRewrite. Each sends buyer content only to that upstream. fal-video is
+ * image's plugins): each one's default upstream, and whether the config's baseUrl (and
+ * fallbackUpstreams) changes it. Each sends buyer content only to that upstream. fal-video is
  * left out: it uploads buyer media to a storage host the storage service names at runtime, which
  * the config cannot show.
  */
-const PLUGINS: Readonly<Record<string, { defaultUrl: string; baseUrl: boolean; fallbacks?: boolean; pathRewrite?: boolean }>> = teeProviderPlugins
-const pluginName = (plugin: string) => plugin.replace(/^@antseed\/provider-/, '')
-/** Whether a plugin sends requests to the paths its pathRewrite names; the others ignore the setting. */
-export const usesPathRewrite = (plugin: unknown): boolean => typeof plugin === 'string' && PLUGINS[pluginName(plugin)]?.pathRewrite === true
+const PLUGINS: Readonly<Record<string, { defaultUrl: string; baseUrl: boolean; fallbacks?: boolean }>> = teeProviderPlugins
 
 const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
 
@@ -137,6 +123,9 @@ export function parseJson(text: string, what: string): unknown {
   }
 }
 
+/** The only fields a TEE seller may add to a request: they turn off the system prompt Venice adds by default. */
+const ALLOWED_BODY_INJECT = JSON.stringify({ venice_parameters: { include_venice_system_prompt: false } })
+
 /** A non-empty OPENAI_BODY_INJECT_JSON may only be the allowed setting; returns it as written. */
 export function checkBodyInject(value: string): string {
   check(JSON.stringify(parseJson(value, `environment ${BODY_INJECT_ENV}`)) === ALLOWED_BODY_INJECT, `environment ${BODY_INJECT_ENV} may only be ${ALLOWED_BODY_INJECT}`)
@@ -188,7 +177,7 @@ export function checkSellerConfig(config: unknown): { upstreams: SellerUpstream[
     check(isObj(cfg) && typeof cfg['plugin'] === 'string', `provider ${provider} has no plugin`)
     checkKeys(cfg, 'provider', `provider ${provider} `)
     keyEnv(cfg['apiKeyEnv'])
-    const plugin = pluginName(cfg['plugin'])
+    const plugin = cfg['plugin'].replace(/^@antseed\/provider-/, '')
     const spec = PLUGINS[plugin]
     check(spec, `provider ${provider} uses plugin "${cfg['plugin']}", which a TEE seller cannot use`)
     check(spec.baseUrl || cfg['baseUrl'] === undefined, `provider ${provider} sets a baseUrl its plugin ignores`)

@@ -310,9 +310,8 @@ where to spend M2 sampling budget instead of sampling uniformly.
 
 ### M5 — TEE Attestation (strongest; premium tier)
 
-An attested Seller proves, via a hardware remote-attestation quote that covers
-its inference engine and weights, which endpoint and weights it serves. Attested
-Sellers:
+An attested Seller proves, via a hardware remote-attestation quote, which
+endpoint and weights it serves. Attested Sellers:
 
 - Require no statistical inference — the attestation is the proof.
 - Double as the trusted **reference** for M2, which bootstraps verification for
@@ -320,12 +319,6 @@ Sellers:
 
 Attestation is the top of the trust ladder and is expected to command a price
 premium. It is out of scope for v1 beyond reserving the tier.
-
-Attesting only the seller node, as `@antseed/antseed-verifier` does today, is not
-M5. It proves the node's build, its config and the origins that config sends
-requests to, not which model answers behind them. A Buyer can inspect the upstream
-model names in the attested config, but they are not enforced, and an upstream may
-itself be a relay.
 
 ---
 
@@ -1215,7 +1208,7 @@ commit-reveal, reproducible verifier code, and independent adjudication.
 | M2 Reference shadow sampling | ~`p` of spend | family substitution, quantization | Local routing; on-chain only via M3 exhibit |
 | M3 Signed responses | negligible | nothing alone — enables M2 evidence | Yes, as exhibit input |
 | M4 Passive fingerprinting | free | gross outliers | No (triage) |
-| M5 TEE attestation | premium | proves served endpoint/weights, if the quote covers the inference engine | Authoritative |
+| M5 TEE attestation | premium | proves served endpoint/weights | Authoritative |
 | F1 KBF | low to medium | knowledge-boundary mismatch | Local routing; slashing only after dispute |
 | F2-F9 Fingerprint suite | variable | behavioral/runtime/provenance/model-family mismatch | Local routing and triage unless independently confirmed |
 

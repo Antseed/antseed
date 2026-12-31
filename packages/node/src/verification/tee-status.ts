@@ -17,12 +17,8 @@ export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
   /**
    * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
-   * its `plugin`, `baseUrl` (origin and path, absent when the seller leaves it unset), `pathRewrite` (a list of
-   * `from` and `to` paths, only for a plugin that applies it), `fallbackUpstreams` (`baseUrl`, `pathRewrite` and `upstreamModel`
-   * per service; one shown without `pathRewrite` uses the provider's) and `services` (`upstreamModel`, `imageEditModel`,
-   * `extraProtocols`, `enabled`). Paths show common API words, such as `v1`; any other part is `…`, a query `?…` and a
-   * fragment `#…`, since it may hold a key.
-   * It shows what the seller node asks its upstreams for, not which model they answer with.
+   * its `plugin`, `baseUrl` (origin only, absent when not configured), `fallbackUpstreams` (`baseUrl` as origin, `upstreamModel`
+   * per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
    */
   configJson: string
   bodyInject?: string
