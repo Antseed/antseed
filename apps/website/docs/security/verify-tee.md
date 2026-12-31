@@ -33,7 +33,7 @@ Four more claims are reported for your own policy but do not decide the verdict:
 |---|---|
 | `seller-provider-tee-genuine` | The downstream inference provider's TEE quote is genuine TDX, and bound to this round when the provider declares a binding scheme. |
 | `seller-provider-gpu-cc` | The provider's GPUs run NVIDIA Confidential Computing, checked against NVIDIA's attestation service. |
-| `seller-provider-measured-image` | The provider quote's measurements match an allow list: yours, or a built-in list of approved providers. The built-in list checks the provider's own address, its base system, and that the software it runs is from its public GitHub release. It doesn't cover settings the provider passes in at runtime, or the model servers behind its gateway. |
+| `seller-provider-measured-image` | The provider quote's measurements match an allow list: yours, or a built-in list of approved providers. The built-in list checks the provider's own address, its base system, and that the software it runs is its public GitHub code. It doesn't cover settings the provider passes in at runtime, or the model servers behind its gateway. |
 | `seller-provider-claims` | Named provider claims, each marked self-vouched or TEE-attested. |
 
 A passing seller-node check **does not guarantee that downstream inference runs inside a TEE**; provider, GPU, and measured-image claims are not guaranteed by the badge. Whether the model is what the provider claims is a separate check, done by [fingerprinting](/blog/model-verification-fingerprint-swarm).

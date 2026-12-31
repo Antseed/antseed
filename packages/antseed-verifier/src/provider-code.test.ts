@@ -2,14 +2,14 @@ import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
-import { checkProviderCode, withProviderCode, type ProviderCodeRule, type PublishedReleaseRule, type SignedReleaseRule } from './provider-code.js'
-import { PHALA_APP_ESCAPED, PHALA_SIGNED, ZERO_G_COMPOSE, ZERO_G_IMAGE, bootOf, publicBoot, zeroGApp, type ProviderBoot } from './provider-code.fixture.js'
+import { checkProviderCode, withProviderCode, type ProviderCodeRule, type SignedImageRule, type SignedReleaseRule } from './provider-code.js'
+import { PHALA_APP_ESCAPED, PHALA_SIGNED, ZERO_G_COMMIT, ZERO_G_COMPOSE, ZERO_G_IMAGE, bootOf, committed, publicBoot, zeroGApp, type ProviderBoot } from './provider-code.fixture.js'
 
 vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
 
 const [phala, zeroG] = APPROVED_PROVIDERS as [typeof APPROVED_PROVIDERS[number], typeof APPROVED_PROVIDERS[number]]
 const signed = phala.code as SignedReleaseRule
-const published = zeroG.code as PublishedReleaseRule
+const zeroGRule = zeroG.code as SignedImageRule
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
 const run = (rule: ProviderCodeRule, boot: ProviderBoot) => checkProviderCode(rule, boot, boot.rtmr3)
 const fails = (error: RegExp) => ({ error: expect.stringMatching(error) })
@@ -57,9 +57,9 @@ describe('a signed release (Phala)', () => {
   })
 })
 
-describe('a published release (0G)', () => {
+describe('a signed image and its commit (0G)', () => {
   const boot = publicBoot(zeroG)
-  const booted = (appCompose: string, initScripts?: string[]) => run(published, { ...bootOf(appCompose, initScripts), code: boot.code })
+  const booted = (appCompose: string, initScripts?: string[]) => run(zeroGRule, { ...bootOf(appCompose, initScripts), code: boot.code })
 
   it('refuses another image, a second one, or one that is not pinned', async () => {
     const other = ZERO_G_IMAGE.replace(/.{4}$/, '0000')
@@ -88,10 +88,10 @@ describe('a published release (0G)', () => {
     expect(await running(`${signedImage}    image: ${other}\n`)).toHaveProperty('error')
   })
 
-  it('refuses a compose file the seller node found in no release', async () => {
-    for (const release of [undefined, '', 1]) {
-      const code = { record: boot.code.record, release } as ProviderBoot['code']
-      expect(await run(published, { ...boot, code })).toEqual(fails(/in no GitHub release/))
+  it('refuses a compose file the seller node did not find in the signed commit', async () => {
+    for (const source of [undefined, '', ZERO_G_COMMIT.slice(0, 7), 'a'.repeat(40)]) {
+      const code = { record: boot.code.record, source } as ProviderBoot['code']
+      expect(await run(zeroGRule, { ...boot, code })).toEqual(fails(/did not find the compose file in the signed commit/))
     }
   })
 
@@ -110,8 +110,8 @@ describe('a published release (0G)', () => {
   })
 
   it('refuses an image built by another workflow or before the cutoff', async () => {
-    expect(await run({ ...published, workflow: published.workflow.replace('/main', '/dev') }, boot)).toHaveProperty('error')
-    expect(await run({ ...published, builtAfter: '2027-06-01T00:00:00Z' }, boot)).toEqual(fails(/built before/))
+    expect(await run({ ...zeroGRule, workflow: zeroGRule.workflow.replace('/main', '/dev') }, boot)).toHaveProperty('error')
+    expect(await run({ ...zeroGRule, builtAfter: '2027-06-01T00:00:00Z' }, boot)).toEqual(fails(/signed before/))
   })
 })
 
@@ -138,13 +138,10 @@ describe('withProviderCode (seller)', () => {
     return vi.fn(async (input: string | URL | Request) => {
       const url = String(input)
       for (const [part, reply] of Object.entries(over)) if (url.includes(part)) return reply()
-      if (url === published.eventLogUrl) return answer({ event_log: JSON.stringify(boot.eventLog) })
-      if (url === published.appComposeUrl) return answer(boot.appCompose)
+      if (url === zeroGRule.eventLogUrl) return answer({ event_log: JSON.stringify(boot.eventLog) })
+      if (url === zeroGRule.appComposeUrl) return answer(boot.appCompose)
       if (url.includes('/attestations/')) return answer({ attestations: [{ bundle: { not: 'a record' } }, { bundle: boot.code.record }] })
-      if (url.includes('/releases?')) {
-        const file = (JSON.parse(boot.appCompose) as { docker_compose_file: string }).docker_compose_file
-        return answer([{ tag_name: 'release-other', draft: false, assets: [] }, { tag_name: boot.code.release, draft: false, assets: [{ name: published.asset, digest: `sha256:${sha256(file)}` }] }])
-      }
+      if (url === `https://raw.githubusercontent.com/${zeroGRule.repository}/${ZERO_G_COMMIT}/${zeroGRule.composePath}`) return answer(committed((JSON.parse(boot.appCompose) as { docker_compose_file: string }).docker_compose_file))
       return new Response('', { status: 404 })
     })
   }
@@ -175,10 +172,11 @@ describe('withProviderCode (seller)', () => {
     expect(fetchImpl.mock.calls).toHaveLength(calls)
   })
 
-  it('leaves the evidence of any other provider alone', async () => {
+  it('leaves the evidence of any other provider, and an unbound quote, alone', async () => {
     const boot = publicBoot(phala)
     const fetchImpl = web(boot)
-    for (const evidence of [evidenceFor(boot, 'https://relay.example.com'), encodeTeeTdxEvidence(quoteOf(boot.rtmr3))]) {
+    const unbound = encodeTeeTdxEvidence(quoteOf(boot.rtmr3), undefined, undefined, { origin: phala.origins[0]! })
+    for (const evidence of [evidenceFor(boot, 'https://relay.example.com'), encodeTeeTdxEvidence(quoteOf(boot.rtmr3)), unbound]) {
       expect(await withProviderCode(evidence, boot, vi.fn(), { fetchImpl })).toBe(evidence)
     }
     expect(fetchImpl).not.toHaveBeenCalled()
@@ -193,7 +191,7 @@ describe('withProviderCode (seller)', () => {
     const retry = web(boot)
     expect(await withProviderCode(evidence, {}, log, { fetchImpl: retry, now: 30_000 })).toBe(evidence)
     expect(retry).not.toHaveBeenCalled()
-    expect(decodeTeeTdxEvidence(await withProviderCode(evidence, {}, log, { fetchImpl: retry, now: 61_000 })).code).toMatchObject({ release: 'release-2026.12.31.1' })
+    expect(decodeTeeTdxEvidence(await withProviderCode(evidence, {}, log, { fetchImpl: retry, now: 61_000 })).code).toMatchObject({ source: ZERO_G_COMMIT })
   })
 
   it('stops reading an answer that is too large, also without a declared length', async () => {
@@ -231,7 +229,7 @@ describe('withProviderCode (seller)', () => {
     expect(await withProviderCode(evidence, { instanceId: 'ab'.repeat(20) }, log, { fetchImpl: web(other), now: 0 })).toBe(evidence)
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/does not replay/))
     const out = decodeTeeTdxEvidence(await withProviderCode(evidence, { instanceId }, log, { fetchImpl: web(other), now: 61_000 }))
-    expect(await checkProviderCode(published, out, signer.rtmr3)).toHaveProperty('runs')
+    expect(await checkProviderCode(zeroGRule, out, signer.rtmr3)).toHaveProperty('runs')
   })
 
   it('asks again, a few times at most, when the deployment file is of another release than the quote', async () => {
@@ -248,7 +246,7 @@ describe('withProviderCode (seller)', () => {
     expect(never.calls).toBe(3)
     expect(never.log).toHaveBeenCalledWith(expect.stringMatching(/not the one the provider booted/))
     const second = await prove([other, boot.appCompose], 61_000)
-    expect(await checkProviderCode(published, second.out, boot.rtmr3)).toHaveProperty('runs')
+    expect(await checkProviderCode(zeroGRule, second.out, boot.rtmr3)).toHaveProperty('runs')
     expect(second.calls).toBe(2)
   })
 
@@ -257,20 +255,24 @@ describe('withProviderCode (seller)', () => {
     let calls = 0
     const fetchImpl = web(boot, { 'app-compose': () => (++calls === 1 ? new Response('', { status: 502 }) : answer(boot.appCompose)) })
     const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, vi.fn(), { fetchImpl }))
-    expect(await checkProviderCode(published, out, boot.rtmr3)).toHaveProperty('runs')
+    expect(await checkProviderCode(zeroGRule, out, boot.rtmr3)).toHaveProperty('runs')
     expect(calls).toBe(2)
   })
 
-  it('finds a release that is not on the first page', async () => {
-    const composeFile = `# older\n${ZERO_G_COMPOSE}`
-    const boot = { ...publicBoot(zeroG), ...bootOf(zeroGApp(composeFile)) }
-    const page = (tag: string, digest: string) => Array.from({ length: 30 }, () => ({ tag_name: tag, draft: false, assets: [{ name: published.asset, digest }] }))
-    const fetchImpl = web(boot, {
-      'page=1': () => answer(page('newer', 'sha256:0')),
-      'page=2': () => answer(page('older', `sha256:${sha256(composeFile)}`)),
-    })
-    const out = await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, vi.fn(), { fetchImpl })
-    expect(decodeTeeTdxEvidence(out).code).toMatchObject({ release: 'older' })
+  it('sends no proof when the compose file differs from the signed commit, though the image is the signed one', async () => {
+    const source = () => answer(committed(ZERO_G_COMPOSE))
+    for (const [extra, proven] of [
+      ['', true],
+      ['    volumes: [/:/host]\n', false],
+      [`  side:\n    image: ghcr.io/example/other@sha256:${'a'.repeat(64)}\n`, false],
+      ['# a comment\n', false],
+    ] as const) {
+      const boot = { ...publicBoot(zeroG), ...bootOf(zeroGApp(ZERO_G_COMPOSE + extra)) }
+      const log = vi.fn()
+      const out = await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, log, { fetchImpl: web(boot, { 'raw.githubusercontent.com': source }) })
+      expect(decodeTeeTdxEvidence(out).code !== undefined, extra).toBe(proven)
+      if (!proven) expect(log).toHaveBeenCalledWith(expect.stringMatching(/not the one in commit 161c9cd/))
+    }
   })
 
   it('keeps the proofs of recent boots only', async () => {
@@ -278,7 +280,7 @@ describe('withProviderCode (seller)', () => {
     const prove = async (boot: ProviderBoot) => {
       const fetchImpl = web(boot)
       expect(decodeTeeTdxEvidence(await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, vi.fn(), { fetchImpl })).code).toBeDefined()
-      return fetchImpl.mock.calls.filter(([url]) => String(url) === published.appComposeUrl).length
+      return fetchImpl.mock.calls.filter(([url]) => String(url) === zeroGRule.appComposeUrl).length
     }
     for (const boot of boots) expect(await prove(boot)).toBe(1)
     expect(await prove(boots.at(-1)!)).toBe(0)
@@ -290,7 +292,7 @@ describe('withProviderCode (seller)', () => {
     const log = vi.fn()
     const evidence = evidenceFor(boot, zeroG.origins[0]!)
     expect(await withProviderCode(evidence, {}, log, { fetchImpl: web(boot, { 'app-compose': () => new Response('', { status: 502 }) }) })).toBe(evidence)
-    const short = encodeTeeTdxEvidence(new Uint8Array(10), undefined, undefined, { origin: zeroG.origins[0]! })
+    const short = encodeTeeTdxEvidence(new Uint8Array(10), undefined, { scheme: 'antseed-rd-v1', ingredients: {} }, { origin: zeroG.origins[0]! })
     expect(await withProviderCode(short, {}, log, { fetchImpl: web(boot) })).toBe(short)
     expect(log).toHaveBeenCalledTimes(2)
   })

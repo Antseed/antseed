@@ -4,7 +4,7 @@ import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { measuredImageCapability } from './caps/measured-image.js'
 import { defaultVerifyQuote, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
 import { verifyRecord } from './provider-code.js'
-import { PHALA_SIGNED, ZERO_G_IMAGE } from './provider-code.fixture.js'
+import { PHALA_SIGNED, ZERO_G_COMMIT, ZERO_G_IMAGE } from './provider-code.fixture.js'
 import records from './provider-code.fixture.json' with { type: 'json' }
 import prover from './prover.js'
 import { decodeAttestResponse, encodeAttestRequest } from './shared.js'
@@ -14,8 +14,8 @@ import { readMeasuredImagePolicy } from './verifier.js'
 
 it('accepts the real signed records of both providers, for the files they really name', async () => {
   const [phala, zeroG] = APPROVED_PROVIDERS
-  expect(await verifyRecord(phala!.code, records.phala, PHALA_SIGNED)).toMatch(/^gateway-stable-2026-12-24 of /)
-  expect(await verifyRecord(zeroG!.code, records.zeroG, ZERO_G_IMAGE.split('sha256:')[1]!)).toMatch(/built 2026-12-31 from 161c9cd/)
+  expect(await verifyRecord(phala!.code, records.phala, PHALA_SIGNED)).toMatchObject({ runs: expect.stringMatching(/^gateway-stable-2026-12-24 of /) })
+  expect(await verifyRecord(zeroG!.code, records.zeroG, ZERO_G_IMAGE.split('sha256:')[1]!)).toMatchObject({ commit: ZERO_G_COMMIT })
 })
 
 /**

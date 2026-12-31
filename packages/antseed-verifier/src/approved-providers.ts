@@ -14,8 +14,8 @@ const DSTACK_MRTD = '2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877
  * - the base system listed here: firmware (MRTD), kernel (RTMR1), and kernel command line and initrd
  *   (RTMR2). RTMR0 is left out: it holds the VM's shape, which changes when the provider resizes it.
  * - the provider's public code: RTMR3 also holds the instance id, so it is not pinned. The boot log
- *   that replays to it names the deployment file, which `code` ties to a GitHub release
- *   (provider-code.ts). New releases pass without a change here.
+ *   that replays to it names the deployment file, which `code` ties to a GitHub
+ *   signature (provider-code.ts). New releases pass without a change here.
  *
  * Settings the provider's operator passes in at runtime are not measured, so this says nothing about
  * them, nor about the model servers behind the gateway. A provider that moves to another base system
@@ -47,9 +47,9 @@ export const APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
     rtmr1: '2f72a4db2f7de90adeabe55607b0c1cf209fc243bc773f5862d1b00d3bb198e835e99d502e90a24005f0d1368dd24f29',
     rtmr2: '3d9910a33a26a769c5146dea31bea0d2924a7746ad09e121dabe709eddd5c647716f4d89279e0e24d8dbb93f9cdb605b',
     code: {
-      kind: 'published-release',
+      kind: 'signed-image',
       repository: '0gfoundation/0g-pc-e2ee',
-      asset: 'docker-compose.release.yml',
+      composePath: 'deploy/phala/docker-compose.yml',
       service: 'gateway',
       image: 'ghcr.io/0gfoundation/0g-pc-e2ee-gateway',
       workflow: 'https://github.com/0gfoundation/0g-pc-e2ee/.github/workflows/docker.yml@refs/heads/main',
@@ -62,9 +62,12 @@ export const APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
   },
 ]
 
+export function approvedProviderAt(origin: string | undefined): ApprovedProvider | undefined {
+  return origin === undefined ? undefined : APPROVED_PROVIDERS.find((p) => p.origins.includes(origin))
+}
+
 /** The response header in which the approved provider behind `url` names the instance that answered, if it has one. */
 export function instanceHeader(url: string): string | undefined {
-  const origin = URL.canParse(url) ? new URL(url).origin : ''
-  const rule = APPROVED_PROVIDERS.find((p) => p.origins.includes(origin))?.code
-  return rule?.kind === 'published-release' ? rule.instanceHeader : undefined
+  const rule = approvedProviderAt(URL.canParse(url) ? new URL(url).origin : undefined)?.code
+  return rule?.kind === 'signed-image' ? rule.instanceHeader : undefined
 }

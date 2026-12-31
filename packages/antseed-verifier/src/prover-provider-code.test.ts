@@ -1,11 +1,10 @@
-import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { evmAddressFromPrivateKey, sellerBoundCapability } from './caps/seller-bound.js'
 import { decodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import type { ClaimResult } from './antseed-node-types.js'
-import { checkProviderCode, type PublishedReleaseRule } from './provider-code.js'
-import { publicBoot } from './provider-code.fixture.js'
+import { checkProviderCode, type SignedImageRule } from './provider-code.js'
+import { committed, publicBoot } from './provider-code.fixture.js'
 import prover from './prover.js'
 import { verifyReportData } from './report-data.js'
 import { MAX_ATTEST_RESPONSE_BYTES, decodeAttestResponse, encodeAttestRequest } from './shared.js'
@@ -83,7 +82,7 @@ describe('prover: proof of the provider\'s code', () => {
 
   it('uses the instance the provider names when another replica serves the boot log', async () => {
     const zeroG = APPROVED_PROVIDERS[1]!
-    const rule = zeroG.code as PublishedReleaseRule
+    const rule = zeroG.code as SignedImageRule
     const [signer, other] = [publicBoot(zeroG), publicBoot(zeroG)]
     vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_ADAPTER', '')
     vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL', `${zeroG.origins[0]}/evidence?nonce={nonce}`)
@@ -93,12 +92,11 @@ describe('prover: proof of the provider\'s code', () => {
     quote.writeUInt16LE(4, 0)
     Buffer.from(signer.rtmr3).copy(quote, 520)
     const file = (JSON.parse(other.appCompose) as { docker_compose_file: string }).docker_compose_file
-    const digest = `sha256:${createHash('sha256').update(file).digest('hex')}`
     vi.stubGlobal('fetch', async (url: string) => {
       if (url === rule.eventLogUrl) return new Response(JSON.stringify({ event_log: other.eventLog }))
       if (url === rule.appComposeUrl) return new Response(other.appCompose)
       if (url.includes('/attestations/')) return new Response(JSON.stringify({ attestations: [{ bundle: other.code.record }] }))
-      if (url.includes('/releases?')) return new Response(JSON.stringify([{ tag_name: 'r', draft: false, assets: [{ name: rule.asset, digest }] }]))
+      if (url.startsWith('https://raw.githubusercontent.com/')) return new Response(committed(file))
       const instance = signer.eventLog.find((e) => e.event === 'instance-id')!.event_payload
       return new Response(JSON.stringify({ quote: quote.toString('base64'), e2e_pubkey: 'k' }), { headers: { [rule.instanceHeader]: instance } })
     })

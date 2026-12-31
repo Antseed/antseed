@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
 import { parse as parseYaml } from 'yaml'
-import { APPROVED_PROVIDERS } from './approved-providers.js'
+import { approvedProviderAt } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import { measuredAppFromEventLog, rtmr3Events, runtimeEventDigest, type DstackEvent } from './dstack-event-log.js'
-import { IMAGE_BUILD, SLSA_PROVENANCE_V1, bodyText, githubJson, githubRecords, lookupCache, subjectDigests, verifyImageBuild, verifySignedRecord } from './image-provenance.js'
+import { IMAGE_BUILD, SLSA_PROVENANCE_V1, bodyText, githubRecords, literal, lookupCache, sourceCommit, subjectDigests, verifySignedRecord } from './image-provenance.js'
 import { isObj } from './seller-config-rules.js'
 
 /**
@@ -27,15 +27,16 @@ export interface SignedReleaseRule {
 }
 
 /**
- * The provider's GitHub workflow signs its image, and its release holds the compose file unsigned.
- * Nothing signed says that a file is in a release, so the buyer relies on the attested seller node
- * that looked it up. The rest of the deployment file isn't public anywhere, so it is pinned here.
+ * The provider's GitHub workflow signs its image, and that record names the commit it was built from.
+ * The compose file has to be the one in that commit, with only the image's digest filled in. The
+ * attested seller node compares them, and the buyer checks the commit against the signature. The rest
+ * of the deployment file isn't public anywhere, so it is pinned here.
  */
-export interface PublishedReleaseRule {
-  kind: 'published-release'
+export interface SignedImageRule {
+  kind: 'signed-image'
   repository: string
-  /** The compose file's name in the release. */
-  asset: string
+  /** The compose file's path in the repository. */
+  composePath: string
   /** The service that receives prompts. It must run `image` with the image's own start command. */
   service: string
   image: string
@@ -51,14 +52,14 @@ export interface PublishedReleaseRule {
   instanceHeader: string
 }
 
-export type ProviderCodeRule = SignedReleaseRule | PublishedReleaseRule
+export type ProviderCodeRule = SignedReleaseRule | SignedImageRule
 
 /** The public records a seller sends with the provider's boot log and deployment file. */
 export interface ProviderCodeProof {
   /** The signed GitHub record: of the release, or of the image. */
   record: unknown
-  /** published-release: the GitHub release in which the seller node found the compose file. */
-  release?: string
+  /** signed-image: the commit in which the seller node found the compose file. */
+  source?: string
 }
 
 export interface ProviderCodeEvidence {
@@ -91,9 +92,9 @@ const PINNED_IMAGE = /^([a-z0-9][a-z0-9._/:-]*?)(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)
 /**
  * The SHA-256 digest (hex) of the image the prompt service runs. Read from the parsed compose file, so
  * an image that is only mentioned, as in a comment, doesn't count. Every service has to name a literal
- * image by digest, or what runs next to the prompt service could change without a new release.
+ * image by digest, or what runs next to the prompt service could change without a new commit.
  */
-function promptImage(composeFile: string, rule: PublishedReleaseRule): string {
+function promptImage(composeFile: string, rule: SignedImageRule): string {
   const compose: unknown = parseYaml(composeFile, { logLevel: 'error' })
   if (!isObj(compose) || !isObj(compose['services']) || compose['include'] !== undefined) throw new Error('the compose file is not self-contained')
   const digests = new Map<string, string>()
@@ -111,19 +112,23 @@ function promptImage(composeFile: string, rule: PublishedReleaseRule): string {
   return digest
 }
 
-/** Check that a GitHub record is signed as the rule says and names `digest`. Returns what it says was released. Throws otherwise. */
-export async function verifyRecord(rule: ProviderCodeRule, record: unknown, digest: string): Promise<string> {
-  if (rule.kind === 'signed-release') {
-    const { statement, signer, signedAt } = await verifySignedRecord(record, { signer: rule.signer, issuer: IMAGE_BUILD.issuer, predicateType: rule.predicateType })
-    if (!subjectDigests(statement, rule.file).includes(digest)) throw new Error('the signed release is for another deployment file')
-    if (!(signedAt >= Date.parse(rule.builtAfter))) throw new Error(`the release was signed before ${rule.builtAfter}`)
-    return `${signer.split('/').at(-1)} of ${rule.repository}, signed by its GitHub workflow`
-  }
-  const build = await verifyImageBuild(record, { image: rule.image, workflow: rule.workflow, issuer: IMAGE_BUILD.issuer, builtAfter: rule.builtAfter })
-  if ('error' in build) throw new Error(build.error)
-  const image = build.images.find((i) => i.digest === `sha256:${digest}`)
-  if (!image) throw new Error('the signed build record is for another image')
-  return `its image ${image.version} by its GitHub workflow`
+/**
+ * Check that a GitHub record is signed as the rule says and names `digest`. Returns what was signed,
+ * and for an image the commit it was built from. Throws otherwise.
+ */
+export async function verifyRecord(rule: ProviderCodeRule, record: unknown, digest: string): Promise<{ runs: string; commit?: string }> {
+  const isImage = rule.kind === 'signed-image'
+  const { statement, signer, signedAt } = await verifySignedRecord(record, {
+    signer: isImage ? literal(rule.workflow) : rule.signer,
+    issuer: IMAGE_BUILD.issuer,
+    predicateType: isImage ? SLSA_PROVENANCE_V1 : rule.predicateType,
+  })
+  if (!subjectDigests(statement, isImage ? rule.image : rule.file).includes(digest)) throw new Error(`the signed record is for another ${isImage ? 'image' : 'deployment file'}`)
+  if (!(signedAt >= Date.parse(rule.builtAfter))) throw new Error(`the record was signed before ${rule.builtAfter}`)
+  if (!isImage) return { runs: `${signer.split('/').at(-1)} of ${rule.repository}, signed by its GitHub workflow` }
+  const commit = sourceCommit(statement)
+  if (!commit || !/^[0-9a-f]{40}$/.test(commit)) throw new Error('the signed record names no commit')
+  return { runs: `${commit.slice(0, 7)} of ${rule.repository}, its image built ${new Date(signedAt).toISOString().slice(0, 10)} by its GitHub workflow`, commit }
 }
 
 /**
@@ -140,13 +145,12 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
     const { composeFile, initScripts } = readAppCompose(appCompose)
     if (initScripts.map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
 
-    if (rule.kind === 'signed-release') return { runs: await verifyRecord(rule, code['record'], app.composeHash) }
-    if (rule.kind !== 'published-release') return { error: 'unknown code rule' }
+    if (rule.kind === 'signed-release') return { runs: (await verifyRecord(rule, code['record'], app.composeHash)).runs }
+    if (rule.kind !== 'signed-image') return { error: 'unknown code rule' }
     if (!rule.settings.includes(settingsHash(appCompose, composeFile))) return { error: 'the start scripts or settings around the compose file were not reviewed' }
-    const built = await verifyRecord(rule, code['record'], promptImage(composeFile, rule))
-    const release = code['release']
-    if (typeof release !== 'string' || !release) return { error: `the compose file is in no GitHub release of ${rule.repository}` }
-    return { runs: `${release} of ${rule.repository}, ${built}` }
+    const { runs, commit } = await verifyRecord(rule, code['record'], promptImage(composeFile, rule))
+    if (code['source'] !== commit) return { error: `the seller node did not find the compose file in the signed commit of ${rule.repository}` }
+    return { runs }
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
   }
@@ -160,15 +164,15 @@ export interface ProviderReport {
   instanceId?: string
 }
 
+/** How long a round may wait for the proof. */
+export const PROOF_DEADLINE_MS = 8_000
+
 /** Apart from the seller's own image record, so that a provider that boots often can't push that one out. */
-const remember = lookupCache(64)
+const rememberProof = lookupCache<ProviderCodeEvidence>(64)
+const rememberRecord = lookupCache<{ record: unknown; commit?: string }>(64)
 
 const FETCH_TIMEOUT_MS = 10_000
 const MAX_FILE_BYTES = 512 * 1024
-/** A page of releases, with their notes. */
-const MAX_RELEASES_BYTES = 2 * 1024 * 1024
-const RELEASES_PER_PAGE = 30
-const MAX_RELEASE_PAGES = 5
 /** A replica that didn't answer, or another one that did, is asked again after this. */
 const RETRY_AFTER_MS = 60_000
 /** Times the boot log and deployment file are fetched: during a rollout they can come from two releases, or a replica doesn't answer. */
@@ -179,27 +183,21 @@ async function fetchText(url: string, fetchImpl: typeof fetch, headers: Record<s
   return bodyText(res, MAX_FILE_BYTES)
 }
 
-/** The tag of the published GitHub release that holds a file with this name and hash. */
-async function releaseWith(rule: PublishedReleaseRule, hash: string, fetchImpl: typeof fetch): Promise<string> {
-  for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
-    const releases = await githubJson(`${rule.repository}/releases?per_page=${RELEASES_PER_PAGE}&page=${page}`, fetchImpl, MAX_RELEASES_BYTES)
-    if (!Array.isArray(releases)) break
-    const release: unknown = releases.find((r) => isObj(r) && r['draft'] === false && Array.isArray(r['assets'])
-      && r['assets'].some((a) => isObj(a) && a['name'] === rule.asset && a['digest'] === `sha256:${hash}`))
-    if (isObj(release) && typeof release['tag_name'] === 'string') return release['tag_name']
-    if (releases.length < RELEASES_PER_PAGE) break
-  }
-  throw new Error(`the compose file is in no recent GitHub release of ${rule.repository}`)
+/** Check that `composeFile` is the one in the commit, with the image pinned to `digest` as the provider's release does. */
+async function checkSource(rule: SignedImageRule, commit: string, composeFile: string, digest: string, fetchImpl: typeof fetch): Promise<void> {
+  const source = await fetchText(`https://raw.githubusercontent.com/${rule.repository}/${commit}/${rule.composePath}`, fetchImpl)
+  const image = new RegExp(String.raw`^([ \t]*image:[ \t]*)${literal(rule.image)}(?:[:@]\S*)?(?=\s|$)`, 'gm')
+  if (source.replace(image, `$1${rule.image}@sha256:${digest}`) !== composeFile) throw new Error(`the compose file is not the one in commit ${commit} of ${rule.repository}`)
 }
 
 /** The record GitHub holds for a digest that passes the rule. It can hold others too, for example of a rebuild from another branch. */
-async function signedRecord(rule: ProviderCodeRule, digest: string, fetchImpl: typeof fetch): Promise<unknown> {
+async function signedRecord(rule: ProviderCodeRule, digest: string, fetchImpl: typeof fetch): Promise<{ record: unknown; commit?: string }> {
   const predicateType = rule.kind === 'signed-release' ? rule.predicateType : SLSA_PROVENANCE_V1
   let error: unknown = new Error(`GitHub has no signed record of ${digest} in ${rule.repository}`)
   for (const record of await githubRecords(rule.repository, `sha256:${digest}`, predicateType, fetchImpl)) {
     try {
-      await verifyRecord(rule, record, digest)
-      return record
+      const { commit } = await verifyRecord(rule, record, digest)
+      return { record, commit }
     } catch (err) {
       error = err
     }
@@ -231,7 +229,7 @@ function matchReport({ eventLog: log, appCompose, instanceId }: ProviderReport, 
 }
 
 /** Fetch the boot log and deployment file until both are of the boot behind `rtmr3`, a few times at most. */
-async function fetchReport(rule: PublishedReleaseRule, rtmr3: Uint8Array, instanceId: string | undefined, fetchImpl: typeof fetch): Promise<ReturnType<typeof matchReport>> {
+async function fetchReport(rule: SignedImageRule, rtmr3: Uint8Array, instanceId: string | undefined, fetchImpl: typeof fetch): Promise<ReturnType<typeof matchReport>> {
   for (let attempt = 1; ; attempt++) {
     try {
       // A new connection each time, so that another replica can answer.
@@ -247,19 +245,14 @@ async function fetchReport(rule: PublishedReleaseRule, rtmr3: Uint8Array, instan
 
 /** Collect the proof for the app behind `rtmr3`, and check it as the buyer will. */
 async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: ProviderReport, fetchImpl: typeof fetch, now: number): Promise<ProviderCodeEvidence> {
-  const { eventLog, appCompose, composeHash } = rule.kind === 'published-release'
+  const { eventLog, appCompose, composeHash } = rule.kind === 'signed-image'
     ? await fetchReport(rule, rtmr3, report.instanceId, fetchImpl)
     : matchReport(report, rtmr3)
   const { composeFile } = readAppCompose(appCompose)
-  const fileHash = sha256(composeFile)
   const digest = rule.kind === 'signed-release' ? composeHash : promptImage(composeFile, rule)
-  const [record, release] = await Promise.all([
-    remember(`record ${rule.repository} ${digest}`, () => signedRecord(rule, digest, fetchImpl), now),
-    rule.kind === 'published-release'
-      ? remember(`release ${rule.repository} ${fileHash}`, () => releaseWith(rule, fileHash, fetchImpl), now)
-      : undefined,
-  ])
-  const evidence = { eventLog, appCompose, code: { record, ...(release ? { release } : {}) } satisfies ProviderCodeProof }
+  const { record, commit } = await rememberRecord(`${rule.repository} ${digest}`, () => signedRecord(rule, digest, fetchImpl), now)
+  if (rule.kind === 'signed-image' && commit) await checkSource(rule, commit, composeFile, digest, fetchImpl)
+  const evidence = { eventLog, appCompose, code: { record, ...(commit ? { source: commit } : {}) } satisfies ProviderCodeProof }
   const checked = await checkProviderCode(rule, evidence, rtmr3)
   if ('error' in checked) throw new Error(checked.error)
   return evidence
@@ -290,16 +283,17 @@ export async function withProviderCode(
   evidence: Uint8Array,
   report: ProviderReport,
   log: (reason: string) => void,
-  { fetchImpl = fetch, now = Date.now(), deadline = now + 8_000 }: { fetchImpl?: typeof fetch; now?: number; deadline?: number } = {},
+  { fetchImpl = fetch, now = Date.now(), deadline = now + PROOF_DEADLINE_MS }: { fetchImpl?: typeof fetch; now?: number; deadline?: number } = {},
 ): Promise<Uint8Array> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const { quote, collateral, binding, origin } = decodeTeeTdxEvidence(evidence)
-    const rule = APPROVED_PROVIDERS.find((p) => origin !== undefined && p.origins.includes(origin))?.code
-    if (!rule) return evidence
+    const rule = approvedProviderAt(origin)?.code
+    // A buyer approves no quote that isn't bound to its round, so there is no use in a proof for one.
+    if (!rule || !binding) return evidence
     const rtmr3 = quoteRtmr3(quote)
     const proof = await Promise.race([
-      remember(`proof ${origin} ${Buffer.from(rtmr3).toString('hex')}`, () => collectProof(rule, rtmr3, report, fetchImpl, now), now, RETRY_AFTER_MS),
+      rememberProof(`${origin} ${Buffer.from(rtmr3).toString('hex')}`, () => collectProof(rule, rtmr3, report, fetchImpl, now), now, RETRY_AFTER_MS),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('still looking it up')), Math.max(0, deadline - now)) }),
     ])
     return encodeTeeTdxEvidence(quote, collateral, binding, { ...proof, origin })

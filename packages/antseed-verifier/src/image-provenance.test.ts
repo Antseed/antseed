@@ -75,7 +75,7 @@ describe('the seller image digest', () => {
 
 describe('lookupCache', () => {
   it('shares one retry among callers that find the same expired failure', async () => {
-    const remember = lookupCache(2)
+    const remember = lookupCache<string>(2)
     let lookups = 0
     const lookup = async () => { if (++lookups === 1) throw new Error('down'); return 'found' }
     await expect(remember('a', lookup, 0, 1_000)).rejects.toThrow('down')
@@ -89,7 +89,7 @@ describe('lookupCache', () => {
     const once = (async () => { calls++; return new Response(JSON.stringify({ attestations: [{ bundle: { a: 1 } }] })) }) as unknown as typeof fetch
     await imageBuildRecord(digest, once)
     const before = calls
-    const remember = lookupCache(2)
+    const remember = lookupCache<string>(2)
     const lookups: string[] = []
     const get = (key: string) => remember(key, async () => { lookups.push(key); return key })
     for (const key of ['a', 'b', 'a', 'c', 'a', 'b']) await get(key)

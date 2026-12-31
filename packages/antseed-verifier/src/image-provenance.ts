@@ -97,6 +97,15 @@ export function literal(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+/** The commit a signed build record says the image was built from. */
+export function sourceCommit(statement: Record<string, unknown>): string | undefined {
+  const predicate = isObj(statement['predicate']) ? statement['predicate'] : {}
+  const definition = isObj(predicate['buildDefinition']) ? predicate['buildDefinition'] : {}
+  const dependencies = Array.isArray(definition['resolvedDependencies']) ? definition['resolvedDependencies'] : []
+  const source = dependencies.find((d): d is { digest: { gitCommit: string } } => isObj(d) && isObj(d['digest']) && typeof d['digest']['gitCommit'] === 'string')
+  return source?.digest.gitCommit
+}
+
 /**
  * Verify an image's build record. Returns the images it approves (each digest it names for the
  * image, labelled with its build date and commit), or why it approves none.
@@ -110,11 +119,7 @@ export async function verifyImageBuild(
       signer: literal(policy.workflow), issuer: policy.issuer, predicateType: SLSA_PROVENANCE_V1,
     })
     if (!(signedAt >= Date.parse(policy.builtAfter))) return { error: `image was built before ${policy.builtAfter}` }
-    const predicate = isObj(statement['predicate']) ? statement['predicate'] : {}
-    const definition = isObj(predicate['buildDefinition']) ? predicate['buildDefinition'] : {}
-    const dependencies = Array.isArray(definition['resolvedDependencies']) ? definition['resolvedDependencies'] : []
-    const source = dependencies.find((d): d is { digest: { gitCommit: string } } => isObj(d) && isObj(d['digest']) && typeof d['digest']['gitCommit'] === 'string')
-    const commit = source ? source.digest.gitCommit.slice(0, 7) : 'unknown commit'
+    const commit = sourceCommit(statement)?.slice(0, 7) ?? 'unknown commit'
     const version = `built ${new Date(signedAt).toISOString().slice(0, 10)} from ${commit}`
     const images = subjectDigests(statement, policy.image).map((digest) => ({ version, digest: `sha256:${digest}` }))
     if (images.length === 0) return { error: `build record names no ${policy.image} image` }
@@ -201,7 +206,7 @@ async function registryImageBuild(digest: string, fetchImpl: typeof fetch): Prom
 }
 
 /** A GitHub API answer, unauthenticated (GitHub limits those per IP); undefined on 404. */
-export async function githubJson(path: string, fetchImpl: typeof fetch, maxBytes = MAX_RECORD_BYTES): Promise<unknown> {
+async function githubJson(path: string, fetchImpl: typeof fetch, maxBytes = MAX_RECORD_BYTES): Promise<unknown> {
   const res = await fetchImpl(`https://api.github.com/repos/${path}`, {
     headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
     redirect: 'error',
@@ -229,17 +234,17 @@ async function fetchImageBuild(digest: string, fetchImpl: typeof fetch): Promise
  * A cache for lookups, by key. A found result is kept; a failed lookup is remembered for a while, then
  * tried again. It holds `max` keys and drops the least recently used one first.
  */
-export function lookupCache(max: number) {
-  const cache = new Map<string, { at: number; value: Promise<unknown> }>()
-  return async function remember<T>(key: string, lookup: () => Promise<T>, now = Date.now(), retryAfterMs = RETRY_AFTER_MS): Promise<T> {
+export function lookupCache<T>(max: number) {
+  const cache = new Map<string, { at: number; value: Promise<T> }>()
+  return async function remember(key: string, lookup: () => Promise<T>, now = Date.now(), retryAfterMs = RETRY_AFTER_MS): Promise<T> {
     const hit = cache.get(key)
     if (hit) {
       cache.delete(key)
       cache.set(key, hit)
-      if (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false))) return hit.value as Promise<T>
+      if (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false))) return hit.value
       // Another caller may have started the retry while this one waited.
       const newer = cache.get(key)
-      if (newer && newer !== hit) return newer.value as Promise<T>
+      if (newer && newer !== hit) return newer.value
     }
     const value = lookup()
     value.catch(() => undefined)
@@ -253,7 +258,7 @@ export function lookupCache(max: number) {
   }
 }
 
-const rememberImage = lookupCache(16)
+const rememberImage = lookupCache<unknown>(16)
 
 /**
  * The seller's own image build record, fetched once per digest and kept; a failed or empty lookup

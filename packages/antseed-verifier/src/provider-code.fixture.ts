@@ -7,6 +7,8 @@ import records from './provider-code.fixture.json' with { type: 'json' }
 
 /** The gateway image that the real build record in the fixture names. */
 export const ZERO_G_IMAGE = 'ghcr.io/0gfoundation/0g-pc-e2ee-gateway@sha256:a8a615ed60a0a5c89b56b313b8e9a4d1d02a72e2455280ab2cd61b605e898bcf'
+/** The commit that record names. */
+export const ZERO_G_COMMIT = '161c9cda7bce2b72aa59006006942280282695c9'
 export const ZERO_G_COMPOSE = `services:\n  gateway:\n    image: ${ZERO_G_IMAGE}\n`
 
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
@@ -18,6 +20,8 @@ const deployment = (composeFile: string, over: Record<string, unknown> = {}) => 
 export const PHALA_APP = deployment('services:\n  gateway:\n    image: ghcr.io/example/launcher\n')
 /** The same file with its slashes escaped, which is valid JSON that JSON.stringify never writes. */
 export const PHALA_APP_ESCAPED = PHALA_APP.replaceAll('/', '\\/')
+/** The compose file as 0G commits it: its release only fills in the image's digest. */
+export const committed = (composeFile: string) => composeFile.replaceAll(/@sha256:[0-9a-f]{64}/g, ':latest')
 export function zeroGApp(composeFile = ZERO_G_COMPOSE): string {
   return deployment(composeFile, { init_script: ['echo init'], pre_launch_script: 'echo pre-launch' })
 }
@@ -31,7 +35,7 @@ export const PHALA_SIGNED = '9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902
  */
 export function forTestDeployments(real: typeof provenance): typeof provenance {
   for (const { code } of APPROVED_PROVIDERS) {
-    if (code.kind === 'published-release') (code.settings as string[]).push(sha256(zeroGApp('')))
+    if (code.kind === 'signed-image') (code.settings as string[]).push(sha256(zeroGApp('')))
   }
   return {
     ...real,
@@ -69,5 +73,5 @@ export function bootOf(appCompose: string, initScripts?: string[]): Pick<Provide
 export function publicBoot(entry: ApprovedProvider): ProviderBoot {
   return entry.code.kind === 'signed-release'
     ? { ...bootOf(PHALA_APP), code: { record: records.phala } }
-    : { ...bootOf(zeroGApp()), code: { record: records.zeroG, release: 'release-2026.12.31.1' } }
+    : { ...bootOf(zeroGApp()), code: { record: records.zeroG, source: ZERO_G_COMMIT } }
 }

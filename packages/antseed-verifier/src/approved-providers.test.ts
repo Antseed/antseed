@@ -96,7 +96,7 @@ describe.each(APPROVED_PROVIDERS.map((entry) => [entry.provider, entry] as const
       expect(measured).toMatchObject({ ok: true, detail: expect.stringContaining(`approved provider ${provider} runs `) })
       expect(measured?.detail).toMatch(entry.code.kind === 'signed-release'
         ? /gateway-stable-2026-12-24 of Dstack-TEE\/private-ai-gateway, signed by its GitHub workflow$/
-        : /release-2026\.12\.31\.1 of 0gfoundation\/0g-pc-e2ee, its image built 2026-\d\d-\d\d from 161c9cd by its GitHub workflow$/)
+        : /161c9cd of 0gfoundation\/0g-pc-e2ee, its image built 2026-12-31 by its GitHub workflow$/)
     }
   })
 

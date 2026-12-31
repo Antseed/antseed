@@ -6,7 +6,7 @@ import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence, tdxConfigKe
 import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
 import { claimsConfigKey } from './caps/provider-claims.js'
 import { instanceHeader } from './approved-providers.js'
-import { withProviderCode, type ProviderReport } from './provider-code.js'
+import { PROOF_DEADLINE_MS, withProviderCode, type ProviderReport } from './provider-code.js'
 import { loadAdapter } from './adapters/index.js'
 import {
   CHANNEL_BINDING_HEADER,
@@ -53,8 +53,6 @@ const PROVIDER_CLAIMS_FIELD = 'ANTSEED_VERIFIER_PROVIDER_CLAIMS_FIELD'
 const PROVIDER_BINDING_SCHEME = 'ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME'
 const PROVIDER_BINDING_PUBKEY_FIELD = 'ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD'
 
-/** How old a round may get while it waits for the proof of the provider's code. Buyers give up after 30 s. */
-const PROOF_DEADLINE_MS = 8_000
 /** What the seller-bound entry adds to a response, with room to spare. */
 const SIGNATURE_ROOM_BYTES = 1024
 
