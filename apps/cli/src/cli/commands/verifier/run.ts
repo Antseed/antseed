@@ -61,7 +61,7 @@ import {
   mapInLanes,
 } from '../../../verifier/audit-concurrency.js'
 import { acquirePidFileLock, DamagedFileError, moveDamagedAside, readJsonIfExists, writeJsonAtomic } from '../../../verifier/atomic-files.js'
-import { findAdvertisedService } from '../../../verifier/service-discovery.js'
+import { findAdvertisedService, modelServiceNames } from '../../../verifier/service-discovery.js'
 import { configuredVerifierModels, resolveVerifierCommandModels, verifierModelServices } from '../../../verifier/model-config.js'
 import { describeAuditorSource, resolveAuditorAddress } from './auditor-identity.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
@@ -655,11 +655,15 @@ async function confirmationsFrom(
         console.log(chalk.cyan(`  ${entry.model}: agent ${entry.agentId} ${describeTallies(entry.waiting)} (${who})`))
       }
     }
-    const servicesFor = (model: string) => verifierModelServices(input.config.verifier, model)
+    // The other auditor may have audited the seller under its own spelling of the model.
+    const peers = pending.some((entry) => entry.mine)
+      ? await loadBuyerProxySnapshot(input.dataDir).then((buyer) => buyer.peers, () => [])
+      : []
+    const servicesFor = (model: string) => modelServiceNames(peers, verifierModelServices(input.config.verifier, model))
     const targets = confirmationTargetsByModel(pending, servicesFor)
     confirmation = { endsAt: firstConfirmationEnd(pending, servicesFor, input.epochWindow.endsAt), checkedAt: input.observedAt, chainNow: input.now }
     // Confirmations of this auditor's that cannot become a target: one per seller and model is
-    // audited per run, and only on a service the model's configuration names.
+    // audited per run, and only on a service that is a name of the model.
     for (const entry of pending) {
       if (!entry.mine) continue
       const target = targets.get(entry.model)?.get(entry.agentId.toString())
@@ -667,7 +671,7 @@ async function confirmationsFrom(
       console.log(chalk.yellow(
         `  ${entry.model}: agent ${entry.agentId} is not audited in this run: ${target
           ? `this seller's confirmation on ${target.service} is audited first; this one waits for a later run`
-          : `the reported service is not one of the names configured for ${entry.model}`}`,
+          : `the reported service is no configured name of ${entry.model}, and no seller offers the model under it now`}`,
       ))
     }
     dropUnannounced(targets, channel, auditKind(client))
