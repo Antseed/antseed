@@ -18,8 +18,6 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const LOAD_DEFAULTS = {
   concurrency: 8, requests: 100, streamRatio: 0.5, abortRatio: 0, imageRatio: 0, imageStreamRatio: 0,
   minInTokens: 1000, maxInTokens: 20_000, restart: null,
-  // Share of chats sent without `max_tokens`, as many OpenAI clients do: the seller then has no output cap to estimate from.
-  omitMaxTokensRatio: 0,
 };
 
 /**
@@ -31,12 +29,8 @@ export const GATES = {
   faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated)$/ },
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },
-  // A killed seller is a restart the seller had no say in: the same floor and window as a graceful one.
+  // A killed seller gets the same floor and window as one that stops gracefully.
   'crash-seller': { minOk: 0.75, restart: true },
-  // At the ceiling with a top-up still mining the seller answers a retryable 503 by design; nothing else may fail.
-  'slow-topups': { minOk: 0.85, allowedFailures: /^503:top_up_pending$/ },
-  // A request the buyer gave up on reaches the client as a 502; nothing else may fail.
-  'buyer-timeout': { minOk: 0.85, allowedFailures: /^502:upstream_error$/ },
   'restart-seller-topup': { minOk: 0.75, restart: true },
   'issue-1050': { minOk: 0.95 },
 };
@@ -56,13 +50,6 @@ export const SELLER_PATTERNS = {
   topUpPermanentFail: /Top-up on-chain failed permanently/,
   topUpDeferred: /Top-up (threshold not met|transaction backpressure)/,
   topUpCompleted: /Top-up completed/,
-  topUpVerified: /Top-up verified/,
-  // At the reserve ceiling with the next top-up already mining: the seller waits again, and answers a retryable 503
-  // when its wait budget runs out first (seller-request-handler.ts, TOP_UP_WAIT_MS).
-  stillAtCeiling: /Still at the ceiling after a top-up/,
-  topUpPendingAtBudget: /Top-up still mining at the wait budget/,
-  // A top-up landed with spend above what the buyer could sign until then: it signs only up to the confirmed ceiling.
-  topUpLandedBehindSpend: /Asked for the catch-up auth after topUp/,
   catchUpBeforeWait: /catch-up-before-wait/,
   fullyExhausted: /Session fully exhausted/,
   cannotReserveReplacement: /Cannot reserve replacement channel/,
@@ -91,7 +78,6 @@ export const BUYER_PATTERNS = {
   closeCoop: /Cooperative close/,
   needAuthUnknownChannel: /NeedAuth for unknown channel/,
   needAuthUnknownSeller: /NeedAuth for unknown seller/,
-  requestTimedOut: /\[BuyerRequest\] Request \S+ timed out/,
   crash: CRASH_PATTERN,
   typeError: /TypeError|ReferenceError|RangeError/,
 };
@@ -147,12 +133,10 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
   const abort = random() < load.abortRatio;
   const inTokens = Math.floor(load.minInTokens + random() * (load.maxInTokens - load.minInTokens));
   const filler = 'lorem ipsum dolor sit amet '.repeat(Math.ceil((inTokens * 4) / 27)).slice(0, inTokens * 4);
-  // Drawn only when the option is on, so a seed's other draws stay what they were.
-  const noMaxTokens = load.omitMaxTokensRatio > 0 && random() < load.omitMaxTokensRatio;
-  const body = { model, stream, ...(noMaxTokens ? {} : { max_tokens: 4096 }), messages: [{ role: 'user', content: `[req:${tag}] ${filler}` }] };
+  const body = { model, stream, max_tokens: 4096, messages: [{ role: 'user', content: `[req:${tag}] ${filler}` }] };
   const started = Date.now();
   const controller = new AbortController();
-  const record = { i: index, tag, stream, abort, ...(noMaxTokens ? { noMaxTokens } : {}), start: started };
+  const record = { i: index, tag, stream, abort, start: started };
   results.push(record);
   try {
     const response = await fetch(`${proxyUrl}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: controller.signal });
@@ -284,7 +268,6 @@ export function clientSummary(results, { startedAt, restart } = {}) {
   const summary = {
     total: results.length, ok: ok.length, clientAborted: results.filter((entry) => entry.clientAborted).length,
     failed: results.filter((entry) => entry.error).length, failures,
-    noMaxTokens: results.filter((entry) => entry.noMaxTokens).length,
     ...latencies(ok),
     streamed: { count: streamed.length, ...latencies(streamed), ttfb: latencyPercentiles(streamed.map((entry) => entry.ttfbMs)) },
     nonStreamed: { count: nonStreamed.length, ...latencies(nonStreamed) },
@@ -297,48 +280,22 @@ export function clientSummary(results, { startedAt, restart } = {}) {
     const inWindow = results.filter((entry) => entry.error && entry.start - startedAt <= windowEnd && entry.start - startedAt + entry.ms >= windowStart);
     summary.failedInRestartWindow = inWindow.length;
     summary.failedOutsideRestartWindow = summary.failed - inWindow.length;
-    summary.failuresOutsideRestartWindow = {};
-    const inWindowSet = new Set(inWindow);
-    for (const entry of results) if (entry.error && !inWindowSet.has(entry)) summary.failuresOutsideRestartWindow[entry.error] = (summary.failuresOutsideRestartWindow[entry.error] ?? 0) + 1;
   }
   return summary;
 }
 
-/**
- * Problems a client summary has against a gate (empty when it passes): the e2e/stress/ci.mjs evaluate rules. A gate
- * with both `restart` and `allowedFailures` (a restart on top of injected faults) lets anything fail inside the
- * restart window and only the allowed kinds outside it; a summary without a restart counts every failure as outside.
- */
+/** Problems a client summary has against a gate (empty when it passes): the e2e/stress/ci.mjs evaluate rules. */
 export function gateProblems(client, gate = GATES.default) {
   const problems = [];
   const okShare = client.ok / Math.max(1, client.total - client.clientAborted);
   if (okShare < gate.minOk) problems.push(`${client.ok}/${client.total} ok, below the ${Math.round(gate.minOk * 100)}% floor`);
-  if (gate.allowedFailures && gate.restart) {
-    const outside = client.failuresOutsideRestartWindow ?? client.failures;
-    for (const kind of Object.keys(outside)) {
-      if (!gate.allowedFailures.test(kind)) problems.push(`unexpected failure kind outside the restart window: ${kind} (${outside[kind]})`);
-    }
-  } else if (gate.allowedFailures) {
+  if (gate.allowedFailures) {
     for (const kind of Object.keys(client.failures)) {
       if (!gate.allowedFailures.test(kind)) problems.push(`unexpected failure kind: ${kind} (${client.failures[kind]})`);
     }
-  } else if (gate.restart && client.failedOutsideRestartWindow) problems.push(`${client.failedOutsideRestartWindow} failures outside the restart window`);
+  }
+  if (gate.restart && client.failedOutsideRestartWindow) problems.push(`${client.failedOutsideRestartWindow} failures outside the restart window`);
   return problems;
-}
-
-/**
- * One gate for a run that injects several things at once: the lowest floor of the parts, the failure kinds any part
- * allows, and a restart window when a part has one. A part without `allowedFailures` adds no kinds, so the result is
- * never looser than its parts taken together.
- */
-export function composeGate(gates) {
-  if (gates.length === 0) return GATES.default;
-  const allowed = gates.map((gate) => gate.allowedFailures).filter(Boolean);
-  return {
-    minOk: Math.min(...gates.map((gate) => gate.minOk)),
-    ...(allowed.length ? { allowedFailures: new RegExp(allowed.map((pattern) => `(?:${pattern.source})`).join('|')) } : {}),
-    ...(gates.some((gate) => gate.restart) ? { restart: true } : {}),
-  };
 }
 
 let Database;
@@ -533,87 +490,31 @@ export function loadTimings({ client, restart, loadMs }) {
   };
 }
 
-/** A mock ledger's outcome counts and slow responses over the deliveries recorded after `skip` (a snapshot's deliveredTags). */
-export function deliveryCounts(ledgers, skip = new Set()) {
-  const counts = { slow: 0 };
-  for (const ledger of ledgers) {
-    for (const [tag, entry] of Object.entries(ledger.byTag ?? {})) {
-      if (skip.has(tag)) continue;
-      counts[entry.status] = (counts[entry.status] ?? 0) + 1;
-      if (entry.slow) counts.slow += 1;
-    }
-  }
-  return counts;
-}
-
-/**
- * Proof that everything a run injected actually happened, one entry per injected thing: the mock answered 500s, cut
- * responses and held some back, the client aborted, chats went out without max_tokens, the peer was restarted (and,
- * for a crash, really killed). A fault that never fired would let a scenario pass without reaching its path.
- * `deliveries` is deliveryCounts() over the run, `client` the load's summary, `restart` its restart record.
- */
-export function injectedEvidence({ faults = {}, load = {}, client, restart, deliveries }) {
-  const entries = [];
-  const add = (name, count) => entries.push({ name: `fault path ran: ${name}`, ok: count > 0, detail: { count } });
-  if (faults.fault500Rate > 0) add('the upstream answered 500s', deliveries['500'] ?? 0);
-  if (faults.disconnectRate > 0) add('the upstream cut responses midway', deliveries.disconnect ?? 0);
-  if (faults.slowRate > 0) add('the upstream held responses back', deliveries.slow ?? 0);
-  if (load.abortRatio > 0) add('clients aborted requests', client.clientAborted);
-  if (load.omitMaxTokensRatio > 0) add('chats went out without max_tokens', client.noMaxTokens ?? 0);
-  if (load.restart) {
-    const { who, crash } = load.restart;
-    const ran = restart?.who === who && (!crash || restart.crashed === true);
-    entries.push({ name: `fault path ran: the ${who} was ${crash ? 'killed and started again' : 'restarted'} mid-load`, ok: Boolean(ran), detail: restart ?? 'no restart recorded' });
-  }
-  return entries;
-}
-
 /**
  * A payment stress scenario end to end on the testbench: snapshot, warm-up, faults on, load, faults off, then the
- * payment oracle, the crash and isolation checks, the proof that every injected fault fired (injectedEvidence, plus
- * the scenario's own `evidence`), the load gate and `topology.budgets`. `faults` are mock fault rates for the load
- * phase only. `followUp` ({ load, gate }) is a second, fault-free load after the faults are off: what the faults left
- * behind must not break later requests, and the oracle judges both loads together. `evidence` ({ run, followUp,
- * deliveries, logPatterns }) returns more `{ name, ok, detail }` entries for a path only that scenario knows.
- * `quiesceMs` is how long the oracle waits for in-flight payments before it reads the books (default 10 s; a shape
- * with slow blocks needs more than one block).
- * A failed gate or check never hides another: every verdict is recorded before the run fails.
+ * payment oracle, the crash and isolation checks, the load gate and `topology.budgets`. `faults` are mock fault rates for the load phase
+ * only. A failed gate or check never hides another: every verdict is recorded before the run fails.
  */
-export async function stressRun(tb, { load, faults, gate = GATES.default, sellerId = 'seller', followUp, evidence, quiesceMs }) {
+export async function stressRun(tb, { load, faults, gate = GATES.default, sellerId = 'seller' }) {
   const before = await tb.paymentSnapshot();
   await warmUp(tb);
   let run;
-  let later;
-  const model = (shape) => ({ model: STRESS_MODEL, ...(shape.imageRatio ? { imageModel: STRESS_IMAGE_MODEL } : {}) });
-  const recordAll = (entries) => runAll(entries.map((entry) => () => tb.check(entry.name, entry.ok, entry.detail)));
   await runAll([
     async () => {
       try {
         if (faults) await tb.setMockFaults(sellerId, faults);
-        run = await tb.load({ ...model(load), gate, ...load });
+        run = await tb.load({ model: STRESS_MODEL, ...(load.imageRatio ? { imageModel: STRESS_IMAGE_MODEL } : {}), gate, ...load });
       } finally {
-        // Rates back to zero; slowMs is only how long a slow response takes.
-        if (faults) await tb.setMockFaults(sellerId, { fault500Rate: 0, disconnectRate: 0, ...(faults.slowRate !== undefined ? { slowRate: 0 } : {}) });
+        if (faults) await tb.setMockFaults(sellerId, { fault500Rate: 0, disconnectRate: 0 });
       }
-      if (followUp) later = await tb.load({ ...model(followUp.load), gate: followUp.gate ?? GATES.default, ...followUp.load });
     },
     // A load that threw left no results to judge; the crash scan can still say why.
-    () => run && tb.assertDeliveredWorkPaid({ before, results: [...run.results, ...(later?.results ?? [])], injected: { ...(faults ?? {}), abortRatio: load.abortRatio ?? 0, restart: load.restart ?? null }, ...(quiesceMs ? { quiesceMs } : {}) }),
+    () => run && tb.assertDeliveredWorkPaid({ before, results: run.results, injected: { ...(faults ?? {}), abortRatio: load.abortRatio ?? 0, restart: load.restart ?? null } }),
     () => tb.assertNoCrashes(),
-    async () => {
-      if (!run) return;
-      const deliveries = deliveryCounts([await tb.deliveries(sellerId)], new Set(before.deliveredTags ?? []));
-      const logPatterns = tb.summary().metrics.logPatterns ?? { seller: {}, buyer: {} };
-      await recordAll([
-        ...injectedEvidence({ faults, load, client: run.client, restart: run.restart, deliveries }),
-        ...((await evidence?.({ run, followUp: later, deliveries, logPatterns })) ?? []),
-      ]);
-    },
     () => run && tb.checkGate(run),
-    () => later && tb.checkGate(later),
     () => run && tb.timings(loadTimings(run)),
   ]);
-  return run && later ? { ...run, followUp: later } : run;
+  return run;
 }
 
 /** Finds the first numeric `key` anywhere in a JSON value. */

@@ -401,8 +401,6 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       return result;
     },
     warp: async (seconds) => { await event('warp', { seconds }); return control.warp(seconds); },
-    /** Anvil mines a block every `seconds` (1 to 30) from now on: slower blocks keep top-ups, settles and closes mining longer. */
-    setBlockTime: async (seconds) => { await event('block-time', { seconds }); return control.setBlockTime(seconds); },
     stopSeller: async (id) => { await event('seller-stop', { id }); return control.stopSeller(id); },
     /** SIGKILL, no graceful shutdown: the seller leaves its channels open, unsettled. stopSeller is the graceful stop. */
     crashSeller: async (id) => { await event('seller-crash', { id }); return control.crashSeller(id); },
@@ -444,10 +442,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       lostNeedAuths: async () => (await control.needAuthLoss()).lost,
     },
     setMockLatency: async (id, latencyMs) => { await event('mock-latency', { id, latencyMs }); return control.setMockLatency(id, latencyMs); },
-    /**
-     * Upstream faults on a seller's mock from now on: { fault500Rate, disconnectRate, slowRate } (0..1 each; 0 turns one
-     * off) and `slowMs`, how long a slow response takes (an upstream slower than the buyer's request timeout).
-     */
+    /** Upstream faults on a seller's mock from now on: { fault500Rate, disconnectRate } (0..1 each; 0 turns one off). */
     setMockFaults: async (id, faults) => { await event('mock-faults', { id, ...faults }); return control.setMockFaults(id, faults); },
     /** Venice video mock settings on a seller's mock from now on (`bytes`, `durationMs`, `pollsBeforeComplete`, `status`, `deliveryMode`, `omitContentLength`, `cutAfterBytes`). */
     setMockVideo: async (id, video) => { await event('mock-video', { id, ...video }); return control.setMockVideo(id, video); },
@@ -462,23 +457,22 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
      * Concurrent paid load through the buyer proxy, as in the payment stress harness. Shape: { concurrency,
      * requests, streamRatio, abortRatio, imageRatio, minInTokens, maxInTokens }. `model` defaults to the first
      * seller's first model, `sellerId` pins it, `imageModel` serves the image share. `restart: { who: 'buyer' |
-     * 'seller', sellerId, atFraction, crash }` restarts a peer once that share is done; with `crash` the seller is
-     * killed (SIGKILL, tb.crashSeller) instead of stopped, so it neither settles nor closes before it comes back.
-     * `restart: { who: 'seller', on: 'top-up', settleMs }` instead has the seller's Base-like RPC link hold its first
-     * topUp() transaction and restarts the seller `settleMs` after it is held; the held transaction is dropped unsent,
-     * and a load during which no topUp() was held fails a check.
-     * `omitMaxTokensRatio` sends that share of chats without `max_tokens`. `gate` (a GATES entry) is evaluated
+     * 'seller', sellerId, atFraction }` restarts a peer once that share is done; with `crash: true` the seller is killed
+     * (crashSeller) instead of stopped, and `restart.crashed` says whether one was running. `restart: { who: 'seller', on:
+     * 'top-up', settleMs }` instead has the seller's Base-like RPC link hold its first topUp() transaction and restarts
+     * the seller `settleMs` after it is held; the held transaction is dropped unsent, and a load during which no
+     * topUp() was held fails a check. `gate` (a GATES entry) is evaluated
      * but not recorded, so a failed gate cannot hide the money verdict: judge first, then pass the result to
      * checkGate(), or the gate never reaches the report. A buyer restart waits for the channels it dropped to
      * settle (restart settleOnDisconnectMs). Returns { results, client, restart, loadMs, gate, gateProblems }.
      */
     async load({ model, imageModel, sellerId, restart, gate, ...shape } = {}) {
-      if (restart?.crash && restart.who !== 'seller') throw new Error('restart.crash kills a seller: it needs who: \'seller\'');
       const pin = (name) => (name && sellerId ? `${tb.seller(sellerId).peerId}@${name}` : name);
       const chosen = model ?? (sellerId ? tb.seller(sellerId) : tb.sellers[0]).models[0];
       let settled = null;
       const onTopUp = restart?.on === 'top-up';
       if (restart?.on !== undefined && !(onTopUp && restart.who === 'seller')) throw new Error(`restart.on supports only 'top-up' with who: 'seller', got ${restart.on}`);
+      if (restart?.crash && (restart.who !== 'seller' || onTopUp)) throw new Error('restart.crash needs who: \'seller\' and atFraction');
       const restartSellerId = restart?.sellerId ?? sellerId ?? tb.sellers[0].id;
       let loadDone = false;
       let topUpHeld = null;
@@ -501,13 +495,13 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
           if (restart.who === 'buyer') { await tb.stopBuyer(); await tb.startBuyer(); }
           else if (restart.who === 'seller') {
             if (onTopUp) await sleep(restart.settleMs ?? 0);
-            // `crashed` is the supervisor's word that it killed a running seller: false means there was none to kill.
-            const crashed = restart.crash ? (await tb.crashSeller(restartSellerId)).crashed === true : undefined;
+            const crashed = restart.crash ? (await tb.crashSeller(restartSellerId)).crashed : undefined;
             if (!restart.crash) await tb.stopSeller(restartSellerId);
             // Only now, with the seller gone: it must never learn the transaction failed.
             const dropped = onTopUp ? (await control.dropHeldTopUp(restartSellerId)).dropped : undefined;
             await tb.startSeller(restartSellerId);
-            return { who: restart.who, ...(restart.crash ? { crash: true, crashed } : {}), ...(onTopUp ? { trigger: 'top-up-held', heldTopUpDropped: dropped } : {}) };
+            if (onTopUp) return { who: restart.who, trigger: 'top-up-held', heldTopUpDropped: dropped };
+            if (restart.crash) return { who: restart.who, crash: true, crashed };
           } else throw new Error(`restart.who must be buyer or seller, got ${restart.who}`);
           return { who: restart.who };
         },
@@ -560,7 +554,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
      * income equals it, no reserve or open channel is left. With no faults, aborts or restarts the seller's
      * recorded spend must equal the delivered cost exactly. `before` is a paymentSnapshot taken before the load;
      * `results` are load results; `injected` names what the run injected ({ fault500Rate, disconnectRate,
-     * abortRatio, restart, slowRate }) so the fault-free rule applies only when nothing was.
+     * abortRatio, restart }) so the fault-free rule applies only when nothing was.
      */
     async assertDeliveredWorkPaid({ before, results = [], injected = {}, quiesceMs = 10_000 } = {}) {
       assert(before?.chain, 'assertDeliveredWorkPaid needs the paymentSnapshot taken before the load');
@@ -590,7 +584,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       const after = await tb.paymentSnapshot();
       const ledgers = [];
       for (const seller of manifest.sellers) if (seller.mockUrl) ledgers.push(await control.deliveries(seller.id));
-      const sc = { fault500Rate: injected.fault500Rate ?? 0, disconnectRate: injected.disconnectRate ?? 0, abortRatio: injected.abortRatio ?? 0, restart: injected.restart ?? null, slowRate: injected.slowRate ?? 0 };
+      const sc = { fault500Rate: injected.fault500Rate ?? 0, disconnectRate: injected.disconnectRate ?? 0, abortRatio: injected.abortRatio ?? 0, restart: injected.restart ?? null };
       const analysis = analyzePayments({ sellerRowsPre: fresh(sellerRowsPre), sellerRowsPost, buyerRowsPost, chain0: before.chain, chain1: after.chain, allIds, onchain, mockStats: mergeDeliveries(ledgers, new Set(before.deliveredTags)), results, sc });
       // Second opinion from the seller's own per-request cost lines (debug lines: stressTopology() sets ANTSEED_DEBUG).
       const costLines = await scanLogs(sellerLogs, logStart, /Cost recorded: .*?cost=(\d+)/, Infinity);

@@ -25,7 +25,7 @@ import { assertCliConfig, cliBuyerConfig, cliSellerConfig, paymentsConfig, TESTB
 import { resetRunState, testbenchPaths } from './lib/paths.mjs';
 import { logOffsets, peerLogs } from './lib/stress.mjs';
 import { createPrng, derive } from './lib/prng.mjs';
-import { buyerRoutingPreferences, MAX_BLOCK_TIME_SEC, MAX_MOCK_LATENCY_MS, normalizeMockVideo } from './lib/topology.mjs';
+import { buyerRoutingPreferences, normalizeMockVideo } from './lib/topology.mjs';
 import { startRpcProxy } from '../stress/rpc-proxy.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -371,7 +371,7 @@ function injectNeedAuthLoss(bpm) {
 async function startBuyerProcess(port) {
   const { peerId, bootstrapNodes, payments, chain, routingPreferences, maxVideoDownloadBytes, maxVideoDownloads } = buyerRuntime;
   const launch = async (candidatePort) => {
-    await saveJson(manifest.buyerConfig, assertCliConfig(cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, requestTimeoutMs: plan.topology.buyer.requestTimeoutMs, chain, bootstrapNodes, payments, peerRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs, maxVideoDownloadBytes, maxVideoDownloads }), 'buyer'));
+    await saveJson(manifest.buyerConfig, assertCliConfig(cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs, maxVideoDownloadBytes, maxVideoDownloads }), 'buyer'));
     const url = `http://127.0.0.1:${candidatePort}`;
     const { node } = await launchCliNode({
       who: 'buyer',
@@ -842,13 +842,6 @@ async function main() {
         await state.reader.warp(seconds);
         return { block: await state.reader.provider.getBlockNumber() };
       },
-      'POST /chain/block-time': async ({ body }) => {
-        const seconds = Number(body.seconds);
-        if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_BLOCK_TIME_SEC) throw Object.assign(new Error(`seconds must be 1..${MAX_BLOCK_TIME_SEC}`), { statusCode: 400 });
-        await state.reader.provider.send('evm_setIntervalMining', [seconds]);
-        log(`Anvil mines a block every ${seconds}s (control request)`);
-        return { blockTimeSec: seconds };
-      },
       'POST /sellers/:id/stop': async ({ params }) => {
         if (!specs.has(params.id)) throw Object.assign(new Error(`Unknown seller ${params.id}`), { statusCode: 404 });
         const stopped = await stopSellerWorker(params.id);
@@ -932,14 +925,10 @@ async function main() {
           nextLatencyMs = latencyMs;
         }
         const faults = {};
-        for (const key of ['fault500Rate', 'disconnectRate', 'slowRate']) {
+        for (const key of ['fault500Rate', 'disconnectRate']) {
           if (body[key] === undefined) continue;
           if (typeof body[key] !== 'number' || !(body[key] >= 0 && body[key] <= 1)) throw bad(`${key} must be 0..1`);
           faults[key] = body[key];
-        }
-        if (body.slowMs !== undefined) {
-          if (!Number.isInteger(body.slowMs) || body.slowMs < 0 || body.slowMs > MAX_MOCK_LATENCY_MS) throw bad(`slowMs must be 0..${MAX_MOCK_LATENCY_MS}`);
-          faults.slowMs = body.slowMs;
         }
         let videoPatch;
         if (body.video !== undefined) {

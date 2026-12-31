@@ -11,6 +11,7 @@ import { createPrng } from '../lib/prng.mjs';
 import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
 import { classifyScenarioError } from '../lib/report.mjs';
 import { bootstrapCounts, BUYER_PATTERNS, classifyError, clientSummary, costLinesCheck, countPatterns, CRASH_PATTERN, externalHosts, GATES, gateProblems, latencyPercentiles, loadTimings, mergeDeliveries, peerLogs, runAll, runLoad, SELLER_PATTERNS, stressRun, stressTopology } from '../lib/stress.mjs';
+import * as crashSeller from '../scenarios/stress/stress-crash-seller.mjs';
 import { combinedGate } from '../scenarios/issues/issue-1050-stale-channel.mjs';
 import { normalizeTopology, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from '../lib/topology.mjs';
 
@@ -24,7 +25,7 @@ const CLEAN_HEALTH = { unexpectedExits: [], forcedStops: [], unhandledRejections
 const STARTED = '[Node] Starting as seller with 1 bootstrap node(s)\n';
 
 /** A real tb over a temp testbench directory: `logs` exist before the run starts, then the test appends to them. */
-async function withTb({ proxyUrl = 'http://127.0.0.1:1', logs = {}, upStart = {}, health = CLEAN_HEALTH, budgets, enforceBudgets }, test) {
+async function withTb({ proxyUrl = 'http://127.0.0.1:1', logs = {}, upStart = {}, health = CLEAN_HEALTH, control = {}, budgets, enforceBudgets }, test) {
   const dir = await mkdtemp(join(tmpdir(), 'tb-stress-'));
   await mkdir(join(dir, 'logs'));
   for (const [name, text] of Object.entries(logs)) await writeFile(join(dir, 'logs', name), text);
@@ -34,7 +35,7 @@ async function withTb({ proxyUrl = 'http://127.0.0.1:1', logs = {}, upStart = {}
     sellers: [{ id: 'seller', peerId: 'a'.repeat(40), address: ZERO_ADDRESS, models: ['m'] }],
   };
   const chain = { depositsContractAddress: ZERO_ADDRESS, usdcContractAddress: ZERO_ADDRESS, channelsContractAddress: ZERO_ADDRESS };
-  const tb = createTestbenchApi({ manifest, control: { health: async () => health }, eventsPath: join(dir, 'events.jsonl'), chain, budgets, enforceBudgets });
+  const tb = createTestbenchApi({ manifest, control: { health: async () => health, ...control }, eventsPath: join(dir, 'events.jsonl'), chain, budgets, enforceBudgets });
   const append = (name, text) => appendFile(join(dir, 'logs', name), text);
   try {
     await test(tb, { append, dir });
@@ -61,10 +62,6 @@ function fakeTb(fail = []) {
     waitFor: async (predicate) => predicate(),
     prng: () => Math.random,
     setMockFaults: async (id, faults) => { calls.push(faults.fault500Rate ? 'faults on' : 'faults off'); },
-    // What the evidence step reads: one upstream 500 in the ledger, no log counters.
-    deliveries: async () => ({ byTag: { a: { status: '500' } } }),
-    summary: () => ({ metrics }),
-    check: (name, ok) => assert(ok, name),
     load: step('load', { results: [], client: clientSummary([]), loadMs: 5 }),
     metric: (name, value) => { (metrics[name] = value); },
     assertDeliveredWorkPaid: step('oracle'),
@@ -227,6 +224,13 @@ describe('stress load and gates', () => {
     assert.deepEqual(gateProblems({ total: 10, ok: 10, clientAborted: 0, failures: {}, failedOutsideRestartWindow: 1 }, GATES['restart-buyer']), ['1 failures outside the restart window']);
   });
 
+  it('holds a load with a killed seller to the floor and the restart window', () => {
+    const client = { total: 100, ok: 75, clientAborted: 0, failures: { 'fetch:ECONNRESET': 25 }, failedOutsideRestartWindow: 0 };
+    assert.deepEqual(gateProblems(client, GATES['crash-seller']), []);
+    assert.match(gateProblems({ ...client, ok: 74 }, GATES['crash-seller'])[0], /below the 75% floor/);
+    assert.deepEqual(gateProblems({ ...client, failedOutsideRestartWindow: 1 }, GATES['crash-seller']), ['1 failures outside the restart window']);
+  });
+
   it('takes nearest-rank percentiles, null with no samples', () => {
     const hundred = Array.from({ length: 100 }, (_, index) => 100 - index);
     assert.deepEqual(latencyPercentiles(hundred), { p50Ms: 51, p95Ms: 96, p99Ms: 100, maxMs: 100 });
@@ -386,6 +390,52 @@ describe('stress load and gates', () => {
     } finally {
       await mock.stop();
     }
+  });
+
+  it('kills the seller mid-load with restart.crash, stops it without, and says whether one was running', async () => {
+    const mock = await startMock({ models: ['m'] });
+    const calls = [];
+    let running = true;
+    const control = {
+      crashSeller: async (id) => { calls.push(`crash ${id}`); return { crashed: running }; },
+      stopSeller: async (id) => { calls.push(`stop ${id}`); return { stopped: true }; },
+      startSeller: async (id) => { calls.push(`start ${id}`); return { started: true }; },
+    };
+    try {
+      await withTb({ proxyUrl: mock.url, control }, async (tb) => {
+        const restartWith = async (restart) => {
+          calls.length = 0;
+          const run = await tb.load({ concurrency: 2, requests: 4, streamRatio: 0, minInTokens: 1, maxInTokens: 2, restart });
+          assert.equal(run.client.ok, 4);
+          return run.restart;
+        };
+        const killed = await restartWith({ who: 'seller', atFraction: 0.5, crash: true });
+        assert.deepEqual(calls, ['crash seller', 'start seller']);
+        assert.deepEqual([killed.who, killed.crash, killed.crashed], ['seller', true, true]);
+        running = false;
+        assert.equal((await restartWith({ who: 'seller', atFraction: 0.5, crash: true })).crashed, false);
+        assert.equal('crash' in await restartWith({ who: 'seller', atFraction: 0.5 }), false);
+        assert.deepEqual(calls, ['stop seller', 'start seller']);
+        for (const restart of [{ who: 'buyer', atFraction: 0.5 }, { who: 'seller', on: 'top-up' }]) await assert.rejects(tb.load({ requests: 1, restart: { ...restart, crash: true } }), /restart.crash needs who: 'seller' and atFraction/);
+      });
+    } finally {
+      await mock.stop();
+    }
+  });
+
+  it('stress-crash-seller fails when no running seller was killed', async () => {
+    const runWith = async (restart) => {
+      const tb = fakeTb();
+      const checks = [];
+      const load = tb.load;
+      let shape;
+      await crashSeller.run({ ...tb, load: async (options) => { shape = options; return { ...await load(options), restart }; }, check: (name, ok) => checks.push(ok) });
+      assert.deepEqual([shape.restart, shape.gate], [{ who: 'seller', atFraction: 0.4, crash: true }, GATES['crash-seller']]);
+      return checks;
+    };
+    assert.deepEqual(await runWith({ who: 'seller', crash: true, crashed: true, downMs: 5 }), [true]);
+    assert.deepEqual(await runWith({ who: 'seller', crash: true, crashed: false, downMs: 5 }), [false]);
+    assert.deepEqual(await runWith(null), [false]);
   });
 
   it('sums the estimated cost header per request, null when no response carried it', async () => {

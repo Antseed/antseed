@@ -9,8 +9,9 @@ export const meta = {
 export const topology = stressTopology();
 
 export async function run(tb) {
-  await stressRun(tb, {
+  const { restart } = await stressRun(tb, {
     load: { concurrency: 32, requests: 300, restart: { who: 'seller', atFraction: 0.4, crash: true } },
     gate: GATES['crash-seller'],
   });
+  tb.check('the seller was killed mid-load and started again', restart?.crashed === true, restart ?? { restart: null });
 }

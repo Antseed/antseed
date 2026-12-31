@@ -76,7 +76,6 @@ export function controlClient({ url, token }) {
     status: () => call('GET', '/status', undefined, 30_000),
     closeChannels: (sellerId) => call('POST', '/channels/close', sellerId ? { sellerId } : {}, 300_000),
     warp: (seconds) => call('POST', '/chain/warp', { seconds }),
-    setBlockTime: (seconds) => call('POST', '/chain/block-time', { seconds }),
     stopSeller: (id) => call('POST', `/sellers/${id}/stop`),
     crashSeller: (id) => call('POST', `/sellers/${id}/crash`),
     startSeller: (id, options = {}) => call('POST', `/sellers/${id}/start`, options, 180_000),
