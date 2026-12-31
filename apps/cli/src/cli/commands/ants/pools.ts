@@ -30,7 +30,7 @@ export function registerAntsPoolsCommand(antsCmd: Command): void {
         table.push([
           pool.stakeable ? name : chalk.dim(`${name} (not stakeable)`),
           pool.agentId,
-          formatAnts(pool.weight, 0),
+          formatAnts(pool.countedWeight ?? pool.weight, 0),
           formatBps(pool.powerShareBps),
           usdc(pool.volumes[0]?.usdc ?? '0', 0),
           usdc(pool.volumes[1]?.usdc ?? '0', 0),

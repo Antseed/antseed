@@ -1,9 +1,10 @@
 import { closedPositionIds } from './positions.js';
+import { countedPower, countedShareBps, powerCeiling, rewardRepricer } from './pool-cap.js';
 import { poolYield } from './yield.js';
 import { Interface, ZeroAddress } from 'ethers';
 import { multicallRead, type MulticallRequest, type SellerPoolPosition } from '@antseed/node/payments';
 import type { AntsContext, ResolvedStack } from './context.js';
-import type { PoolsView, PoolView, PoolEpochPoint, EpochVolume, SellerProfile } from '../api-types.js';
+import type { PoolsView, PoolView, PoolEpochPoint, EpochVolume, SellerProfile, PoolYield } from '../api-types.js';
 import { toJson } from './json.js';
 import { explorerSellers, type ExplorerSellers } from './explorer.js';
 import { mergePools, sortPools } from './pool-merge.js';
@@ -85,6 +86,21 @@ const big = (read: () => unknown[] | null, index = 0): bigint => {
   return typeof value === 'bigint' ? value : 0n;
 };
 
+interface PowerCapShares { last: number; current: number; next: number; }
+
+const NO_CAP: PowerCapShares = { last: 10_000, current: 10_000, next: 10_000 };
+const CAP_IFACE = new Interface(['function maxPoolShareBps(uint256 epoch) view returns (uint256)']);
+
+/** Null when the policy does not answer as a pool power cap. */
+async function powerCapShares(ctx: AntsContext, policy: string, epoch: number): Promise<PowerCapShares | null> {
+  const batch = new Batch();
+  const reads = [Math.max(0, epoch - 1), epoch, epoch + 1].map(at => batch.add(policy, CAP_IFACE, 'maxPoolShareBps', [at]));
+  await batch.run(ctx);
+  const [last, current, next] = reads.map(read => read()?.[0]);
+  if (typeof last !== 'bigint' || typeof current !== 'bigint' || typeof next !== 'bigint') return null;
+  return { last: Number(last), current: Number(current), next: Number(next) };
+}
+
 interface PoolContext {
   display: DisplayData;
   totalActiveStake: bigint;
@@ -94,11 +110,12 @@ interface PoolContext {
   stakerBudget: bigint;
   totalWeightedPoolPoints: bigint;
   /**
-   * Whether pool reward weight is raw pool power (no pool-weight policy set). Only then does
-   * added stake grow a pool's share of the staker budget proportionally, so yields carry the
-   * budget for that projection; under a policy (e.g. a cap) or an unknown one they omit it.
+   * Whether added stake's effect on a pool's reward can be projected: pool reward weight is raw
+   * pool power, or the pool power cap. Under an unknown policy yields omit the staker budget.
    */
-  linearPoolWeight: boolean;
+  projectable: boolean;
+  /** The pool power cap's share in the previous, current and next epoch; absent without a readable cap. */
+  cap: PowerCapShares;
   /** Where this epoch's network totals came from; live yields only pair them with pool inputs from the same source. */
   networkSource: PoolInputSource;
   /** Previous epoch's staker budget and weighted pool points, for estimating unsettled pool emissions. */
@@ -168,8 +185,9 @@ async function poolContext(ctx: AntsContext, indexed?: IndexedPools): Promise<Po
     current ? Promise.resolve(BigInt(current.totalActiveStake)) : safe(() => pools.totalActiveStakeAtEpoch(epoch), 0n),
     live ? Promise.resolve(ownPoolsFromLive(live)) : ownPools(ctx, openRows, epoch),
   ]);
-  const linearPoolWeight = poolWeightPolicy === ZeroAddress;
-  return { stack, display, totalActiveStake, epochs, totalPowerWeight, stakerBudget, totalWeightedPoolPoints, networkSource, linearPoolWeight, lastStakerBudget, lastTotalWeightedPoolPoints, explorer, own: ownSummary, walletSyncing };
+  const cap = poolWeightPolicy && poolWeightPolicy !== ZeroAddress ? await safe(() => powerCapShares(ctx, poolWeightPolicy, epoch), null) : null;
+  const projectable = poolWeightPolicy === ZeroAddress || cap !== null;
+  return { stack, display, totalActiveStake, epochs, totalPowerWeight, stakerBudget, totalWeightedPoolPoints, networkSource, projectable, cap: cap ?? NO_CAP, lastStakerBudget, lastTotalWeightedPoolPoints, explorer, own: ownSummary, walletSyncing };
 }
 
 function ownPoolsFromLive(live: LivePositions): Map<number, OwnPool> {
@@ -318,16 +336,16 @@ export async function poolsView(ctx: AntsContext): Promise<PoolsView> {
       await verifyStakeability(ctx, views);
       for (const view of views) setVolumeStatus(view, indexed.currentEpoch, context.stack.currentEpoch);
       await enrichYields(ctx, context, views, indexed);
+      await capViews(ctx, context, views);
       await addVerification(ctx, views, verifications);
       const totalPower = context.totalPowerWeight;
-      const yourTotalPower = [...context.own.values()].reduce((sum, entry) => sum + entry.power, 0n);
       return toJson({
         ...base,
         totalActiveStake: context.totalActiveStake.toString(),
         totalPowerWeight: totalPower.toString(),
         networkVolumes: metrics.filter(row => epochs.includes(row.epoch)).map((row): EpochVolume => ({ epoch: row.epoch, usdc: row.volumeUsdc })),
-        yourTotalPower: yourTotalPower.toString(),
-        yourNetworkShareBps: bps(yourTotalPower, totalPower),
+        yourTotalPower: ownCountedPower(context, views).toString(),
+        yourNetworkShareBps: ownShareBps(context, views),
         yourPendingStake: totalPending(context.own).toString(),
         walletSyncing: context.walletSyncing,
         source: 'indexer',
@@ -353,16 +371,16 @@ async function chainOnlyPools(
   const agents: Array<[number, string | null]> = [...context.own.keys()].map((agentId) => [agentId, null]);
   const views = sortPools(await describePools(ctx, agents, context));
   await enrichYields(ctx, context, views);
+  await capViews(ctx, context, views);
   await addVerification(ctx, views, verifications);
   const totalActiveStake = context.totalActiveStake;
-  const yourTotalPower = views.reduce((sum, pool) => sum + BigInt(pool.yourPower), 0n);
   return toJson({
     ...base,
     totalActiveStake: totalActiveStake.toString(),
     totalPowerWeight: context.totalPowerWeight.toString(),
     networkVolumes: [],
-    yourTotalPower: yourTotalPower.toString(),
-    yourNetworkShareBps: bps(yourTotalPower, context.totalPowerWeight),
+    yourTotalPower: ownCountedPower(context, views).toString(),
+    yourNetworkShareBps: ownShareBps(context, views),
     yourPendingStake: totalPending(context.own).toString(),
     walletSyncing: context.walletSyncing,
     source: 'chain',
@@ -404,6 +422,8 @@ export async function singlePool(ctx: AntsContext, agentId: number): Promise<Poo
           view.history = poolHistory(detail.epochs, context.stack.currentEpoch, indexedPool && indexed.currentEpoch === context.stack.currentEpoch
             ? { last: indexedPool.lastEmission, current: indexedPool.projectedEmission } : undefined);
         }
+        await capViews(ctx, context, [view]);
+        if (view.history) await capHistory(ctx, context, view.history);
         return toJson({ ...view, currentEpoch: context.stack.currentEpoch, walletSyncing: context.walletSyncing });
       }
     } catch (error) {
@@ -413,6 +433,7 @@ export async function singlePool(ctx: AntsContext, agentId: number): Promise<Poo
   const [view] = await describePools(ctx, [[agentId, null]], context);
   if (view) {
     await enrichYields(ctx, context, [view]);
+    await capViews(ctx, context, [view]);
     await addVerification(ctx, [view], verifications);
   }
   return toJson({ ...view!, currentEpoch: context.stack.currentEpoch, walletSyncing: context.walletSyncing });
@@ -474,9 +495,15 @@ async function enrichYields(ctx: AntsContext, context: PoolContext, views: PoolV
     emission: historical.get(view.agentId)?.settled ? () => [true, BigInt(historical.get(view.agentId)!.reward)] : batch.add(ctx.chain.sellerPoolsRewardsAddress, REWARDS_IFACE, 'poolEpochEmissions', [Math.max(0, epoch), view.agentId]),
     points: batch.add(ctx.chain.usageAccountingAddress, ACCOUNTING_IFACE, 'agentEpochUsage', [Math.max(0, epoch), view.agentId]),
   }));
+  const totalPower = batch.add(ctx.chain.sellerPoolsAddress, POOLS_IFACE, 'totalPowerWeightAtEpoch', [Math.max(0, epoch)]);
   const storeRates = addVerificationRateReads(ctx, batch);
   await batch.run(ctx);
   storeRates();
+  const networkPower = big(totalPower);
+  const reprice = rewardRepricer(candidates.map((view, i) => ({
+    agentId: view.agentId, power: (reads[i]!.power()?.[0] as bigint | undefined) ?? 0n,
+    weightedPoints: (reads[i]!.points()?.[0] as { weightedPoints?: bigint } | undefined)?.weightedPoints ?? 0n,
+  })), networkPower, (totalPoints()?.[0] as bigint | undefined) ?? 0n, context.cap.last, context.cap.next);
   candidates.forEach((view, i) => {
     const read = reads[i]!;
     const emission = read.emission(), principal = read.principal()?.[0];
@@ -484,17 +511,69 @@ async function enrichYields(ctx: AntsContext, context: PoolContext, views: PoolV
     const b = budget()?.[0], total = totalPoints()?.[0];
     const points = (read.points()?.[0] as { weightedPoints?: bigint } | undefined)?.weightedPoints;
     if (reward === null && emission?.[0] === false && typeof b === 'bigint' && typeof total === 'bigint' && typeof points === 'bigint') reward = total > 0n ? b * points / total : 0n;
+    if (reward !== null) reward = reprice(view.agentId, reward);
     view.yield = poolYield(reward, typeof principal === 'bigint' ? principal : null, epoch, context.stack.epochDuration, context.stack.genesis, emission?.[0] === true);
     view.yield.reward = reward?.toString() ?? null;
     view.yield.power = read.power()?.[0]?.toString() ?? null;
-    view.yield.budget = context.linearPoolWeight && typeof b === 'bigint' ? b.toString() : null;
+    view.yield.budget = context.projectable && typeof b === 'bigint' ? b.toString() : null;
     view.yield.minLockEpochs = minLock()?.[0] == null ? null : Number(minLock()![0]);
     view.yield.maxLockEpochs = maxLock()?.[0] == null ? null : Number(maxLock()![0]);
+    setYieldCap(view.yield, networkPower, context.cap.next);
     view.statsUpdatedAt = Date.now();
   });
   // Indexed pool fields are only current when the index has reached this epoch.
   if (!indexed) addLiveYields(context, views, 'chain');
   else if (indexed.currentEpoch === context.stack.currentEpoch) addLiveYields(context, views, 'indexer');
+}
+
+function setYieldCap(info: PoolYield, totalPower: bigint, shareBps: number): void {
+  if (info.power == null || shareBps >= 10_000) return;
+  const power = BigInt(info.power);
+  info.countedPower = countedPower(power, totalPower, shareBps).toString();
+  info.powerCeiling = powerCeiling(power, totalPower, shareBps)?.toString() ?? null;
+}
+
+/**
+ * Replace each view's raw power figures with what the cap counts, after every read has filled the
+ * raw ones. `weight` stays raw: stakers split a pool's rewards by it.
+ */
+async function capViews(ctx: AntsContext, context: PoolContext, views: PoolView[]): Promise<void> {
+  const epoch = context.stack.currentEpoch;
+  const pools = ctx.requirePools();
+  const nextTotal = context.cap.next < 10_000 && views.some(view => view.nextWeight != null)
+    ? await safe(() => pools.totalPowerWeightAtEpoch(epoch + 1), 0n) : 0n;
+  for (const view of views) {
+    const power = BigInt(view.weight);
+    const counted = countedPower(power, context.totalPowerWeight, context.cap.current);
+    view.countedWeight = counted.toString();
+    view.powerShareBps = countedShareBps(power, context.totalPowerWeight, context.cap.current);
+    if (power > 0n) view.yourPower = (BigInt(view.yourPower) * counted / power).toString();
+    if (view.nextWeight != null) view.nextCountedWeight = countedPower(BigInt(view.nextWeight), nextTotal, context.cap.next).toString();
+  }
+}
+
+/** Past epochs' power as each was weighted: the share of that epoch over that epoch's network power. */
+async function capHistory(ctx: AntsContext, context: PoolContext, history: PoolEpochPoint[]): Promise<void> {
+  if (context.cap.current >= 10_000 && context.cap.last >= 10_000) return;
+  const pools = ctx.requirePools();
+  await Promise.all(history.map(async row => {
+    const share = row.epoch >= context.stack.currentEpoch ? context.cap.current : row.epoch === context.stack.currentEpoch - 1 ? context.cap.last : null;
+    if (share === null || share >= 10_000) return;
+    const total = await safe(() => pools.totalPowerWeightAtEpoch(row.epoch), 0n);
+    row.weight = countedPower(BigInt(row.weight), total, share).toString();
+  }));
+}
+
+/** Your counted power across pools. */
+function ownCountedPower(context: PoolContext, views: PoolView[]): bigint {
+  const counted = new Map(views.map(view => [view.agentId, BigInt(view.yourPower)]));
+  return [...context.own].reduce((sum, [agentId, entry]) => sum + (counted.get(agentId) ?? entry.power), 0n);
+}
+
+/** Your counted power against every pool's power that is not yours to lose to the cap. */
+function ownShareBps(context: PoolContext, views: PoolView[]): number {
+  const capped = views.reduce((sum, view) => sum + BigInt(view.weight) - BigInt(view.countedWeight ?? view.weight), 0n);
+  return bps(ownCountedPower(context, views), context.totalPowerWeight - capped);
 }
 
 /**
@@ -509,16 +588,19 @@ function addLiveYields(context: PoolContext, views: PoolView[], source: PoolInpu
   const epoch = context.stack.currentEpoch;
   const duration = context.stack.epochDuration;
   const startsAt = context.stack.genesis + epoch * duration;
+  const reprice = rewardRepricer(views.map(view => ({ agentId: view.agentId, power: BigInt(view.weight), weightedPoints: BigInt(view.weightedUsagePoints) })),
+    context.totalPowerWeight, context.totalWeightedPoolPoints, context.cap.current, context.cap.next);
   for (const view of views) {
     const power = BigInt(view.weight);
     const points = BigInt(view.weightedUsagePoints);
     if (power === 0n || context.totalWeightedPoolPoints === 0n) continue;
-    const reward = context.stakerBudget * points / context.totalWeightedPoolPoints;
+    const reward = reprice(view.agentId, context.stakerBudget * points / context.totalWeightedPoolPoints);
     view.liveYield = {
       epoch, startsAt, endsAt: startsAt + duration, apr: null, apy: null, status: 'estimated',
-      reward: reward.toString(), power: power.toString(), budget: context.linearPoolWeight ? context.stakerBudget.toString() : null,
+      reward: reward.toString(), power: power.toString(), budget: context.projectable ? context.stakerBudget.toString() : null,
       minLockEpochs: view.yield?.minLockEpochs ?? null, maxLockEpochs: view.yield?.maxLockEpochs ?? null,
     };
+    setYieldCap(view.liveYield, context.totalPowerWeight, context.cap.next);
   }
 }
 
@@ -535,6 +617,9 @@ async function indexedYields(ctx: AntsContext, context: PoolContext, views: Pool
   const storeRates = addVerificationRateReads(ctx, batch);
   await batch.run(ctx);
   storeRates();
+  const networkPower = BigInt(network?.totalPowerWeight ?? '0');
+  const reprice = rewardRepricer([...historical.values()].map(row => ({ agentId: row.agentId, power: BigInt(row.weight), weightedPoints: BigInt(row.weightedUsagePoints) })),
+    networkPower, BigInt(network?.totalWeightedPoolPoints ?? '0'), context.cap.last, context.cap.next);
   for (const view of views) {
     view.displaySource = context.display.source;
     const now = current.get(view.agentId);
@@ -557,11 +642,13 @@ async function indexedYields(ctx: AntsContext, context: PoolContext, views: Pool
     const reward = row?.settled ? BigInt(row.settledEmission) : row && network
       ? BigInt(network.totalWeightedPoolPoints) > 0n ? BigInt(network.stakerBudget) * BigInt(row.weightedUsagePoints) / BigInt(network.totalWeightedPoolPoints) : 0n
       : null;
+    const priced = reward === null ? null : reprice(view.agentId, reward);
     view.yield = {
-      ...poolYield(reward, row ? BigInt(row.activeStake) : null, epoch, context.stack.epochDuration, context.stack.genesis, row?.settled === true),
-      reward: reward?.toString() ?? null, power: row?.weight ?? null, budget: context.linearPoolWeight ? network?.stakerBudget ?? null : null,
+      ...poolYield(priced, row ? BigInt(row.activeStake) : null, epoch, context.stack.epochDuration, context.stack.genesis, row?.settled === true),
+      reward: priced?.toString() ?? null, power: row?.weight ?? null, budget: context.projectable ? network?.stakerBudget ?? null : null,
       minLockEpochs: minLock()?.[0] == null ? null : Number(minLock()![0]), maxLockEpochs: maxLock()?.[0] == null ? null : Number(maxLock()![0]),
     };
+    setYieldCap(view.yield, networkPower, context.cap.next);
     view.lastEpochEmission = reward?.toString() ?? null;
     view.lastEpochEmissionSettled = row?.settled === true;
     view.lastEpochRewardPer1kPower = reward !== null && row ? per1k(reward, BigInt(row.weight)) : null;

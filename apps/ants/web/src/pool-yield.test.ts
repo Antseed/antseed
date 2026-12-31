@@ -189,3 +189,12 @@ describe('pool yield display', () => {
     expect(formatYieldPercent(0)).toBe('0.00%');
   });
 });
+
+describe('addedPowerReward under the pool power cap', () => {
+  it('grows the pool share only up to the ceiling, then dilutes', () => {
+    // At the ceiling the pool's reward does not move; added power takes its raw part of it.
+    expect(addedPowerReward(1000n, 500n, 500n, 10_000n, 100n)).toBe(500n);
+    // Below the ceiling the pool's counted power grows, as with no cap.
+    expect(addedPowerReward(1000n, 500n, 500n, 10_000n, 5000n)).toBe(addedPowerReward(1000n, 500n, 500n, 10_000n));
+  });
+});

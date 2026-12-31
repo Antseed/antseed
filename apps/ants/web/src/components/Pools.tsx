@@ -42,7 +42,7 @@ export function sortPools(pools: PoolView[]): PoolView[] {
       if (c !== 0) return c;
     } else if (ra !== null) return -1;
     else if (rb !== null) return 1;
-    const byPower = cmpBig(b.weight, a.weight);
+    const byPower = cmpBig(b.countedWeight ?? b.weight, a.countedWeight ?? a.weight);
     if (byPower !== 0) return byPower;
     return cmpBig(b.volumes[0]?.usdc ?? '0', a.volumes[0]?.usdc ?? '0');
   });
@@ -139,11 +139,11 @@ interface NextEpochChange { stake: bigint; powerBps: number | null }
  * next-epoch figures. Null when they are unknown or nothing worth showing
  * changes: a power drop with unchanged stake is just normal-lock decay.
  */
-export function nextEpochChange(pool: Pick<PoolView, 'activeStake' | 'weight' | 'nextActiveStake' | 'nextWeight'>): NextEpochChange | null {
+export function nextEpochChange(pool: Pick<PoolView, 'activeStake' | 'weight' | 'nextActiveStake' | 'nextWeight' | 'countedWeight' | 'nextCountedWeight'>): NextEpochChange | null {
   if (pool.nextActiveStake == null || pool.nextWeight == null) return null;
   const stake = BigInt(pool.nextActiveStake) - bigOrZero(pool.activeStake);
-  const weight = bigOrZero(pool.weight);
-  const power = BigInt(pool.nextWeight) - weight;
+  const weight = bigOrZero(pool.countedWeight ?? pool.weight);
+  const power = BigInt(pool.nextCountedWeight ?? pool.nextWeight) - weight;
   const powerBps = weight > 0n && power !== 0n && (stake !== 0n || power > 0n) ? Number((power * 10_000n) / weight) : null;
   return stake === 0n && powerBps === null ? null : { stake, powerBps };
 }
@@ -350,7 +350,7 @@ export function PoolDrawer({ pool: initialPool, view, onClose, stake }: { pool: 
           <div className="pool-metrics">
             <div><span className="tile-label">Total value locked</span><strong>{formatAnts(pool.activeStake)} <small>ANTS</small></strong>{poolChange ? <span className="small stake-change"><NextEpochLine change={poolChange} unit=" ANTS" /></span> : poolPending > 0n ? <span className="small pending-amount">+{formatAnts(poolPending)} ANTS pending activation</span> : null}</div>
             <div><span className="tile-label">Last epoch volume</span><strong>{latest && history.volumeStatus === 'available' ? formatUsdcCompact(latest.usdc) : '—'} <small>USDC</small></strong><span className="small"><VolumeChange change={volumeChange(history, historyEpoch)} /></span></div>
-            <div><span className="tile-label">Power share</span><strong>{formatBps(pool.powerShareBps)}</strong><span className="small muted">of all pools' staking power</span></div>
+            <div><span className="tile-label">Power share</span><strong>{formatBps(pool.powerShareBps)}</strong><span className="small muted">{pool.countedWeight !== undefined && pool.countedWeight !== pool.weight ? 'of network power, at the pool power cap' : "of all pools' staking power"}</span></div>
             <div><span className="tile-label">Last epoch rewards</span><strong>{pool.lastEpochEmission != null ? formatAnts(pool.lastEpochEmission) : '—'} <small>ANTS</small></strong><span className="small muted">{pool.lastEpochEmission != null ? (pool.lastEpochEmissionSettled ? 'settled to stakers' : 'estimated, not settled') : 'no usage yet'}</span></div>
           </div>
           <section className="pool-apy-section" aria-label="Estimated APR by lock">

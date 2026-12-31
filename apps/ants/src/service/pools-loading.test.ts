@@ -32,8 +32,11 @@ function setup(indexedEpoch = 2, historical = true, currentEpoch = 2) {
     usageAccounting: () => accounting,
   } as unknown as AntsContext;
   const methods: string[] = [];
+  // The policy's `maxPoolShareBps`; null is a policy that is not the pool power cap.
+  const cap: { share: bigint | null } = { share: null };
   vi.mocked(multicallRead).mockImplementation(async (_provider, requests) => requests.map(r => {
     methods.push(r.method);
+    if (r.method === 'maxPoolShareBps') return cap.share === null ? null : [cap.share];
     if (r.method === 'identityRegistry' || r.method === 'stakingSource') return [address];
     if (r.method === 'ownerOf') return [`0x${(1000n + BigInt(r.args![0] as number)).toString(16).padStart(40, '0')}`];
     if (r.method === 'getAgentId') {
@@ -46,7 +49,7 @@ function setup(indexedEpoch = 2, historical = true, currentEpoch = 2) {
     if (r.method === 'MAX_STAKE_EPOCHS') return [104n];
     return [100n];
   }));
-  return { ctx, indexer, indexed, live, methods, explorer, ineligible, accounting };
+  return { ctx, indexer, indexed, live, methods, explorer, ineligible, accounting, cap };
 }
 
 describe('pool loading', () => {
@@ -119,6 +122,15 @@ describe('pool loading', () => {
     const list = await poolsView(ctx);
     expect(list.pools[0]?.yield).toMatchObject({ reward: '5', budget: null });
     expect(list.pools[0]?.liveYield).toMatchObject({ reward: '5', budget: null });
+  });
+  it('counts capped power and keeps the staker budget under the pool power cap', async () => {
+    const { ctx, accounting, cap } = setup();
+    accounting.poolWeightPolicy.mockImplementation(async () => '0x00000000000000000000000000000000000000ca');
+    cap.share = 1500n;
+    // The pool holds 90 of the source epoch's 100 power: the other 10 allow 10 × 15 / 85 = 1.
+    const pool = (await poolsView(ctx)).pools[0]!;
+    expect(pool.yield).toMatchObject({ power: '90', countedPower: '1', powerCeiling: '1', budget: '100' });
+    expect(pool.weight).toBe('100');
   });
   it('publishes no live yield from a lagging index against current-epoch chain totals', async () => {
     // The index still reports epoch 1, so its pool points must not be divided by epoch 2's live network total.

@@ -19,7 +19,7 @@ export function registerAntsPoolCommand(antsCmd: Command): void {
         ['Stakeable', pool.stakeable ? 'yes (bound in seller registry)' : 'no (seller not bound)'],
         ['Has pool this epoch', pool.hasPool ? 'yes' : 'no'],
         ['Active stake', ants(pool.activeStake)],
-        ['Power', `${formatAnts(pool.weight, 0)} (${formatBps(pool.powerShareBps)} of all pools)`],
+        ['Power', `${formatAnts(pool.countedWeight ?? pool.weight, 0)} (${formatBps(pool.powerShareBps)} of all pools)`],
         ['Security share', formatBps(pool.securityShareBps)],
         ['Volume by epoch', pool.volumes.map((row) => `e${row.epoch} ${usdc(row.usdc)}`).join('  ')],
         ['Usage points (epoch)', `${pool.usagePoints} (weighted ${pool.weightedUsagePoints})`],

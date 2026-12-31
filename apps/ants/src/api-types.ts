@@ -178,6 +178,10 @@ export interface PoolYield {
   power?: string | null;
   /** Staker budget for the epoch; lets a new stake's own points join the pool's share. */
   budget?: string | null;
+  /** The pool's counted power under the power cap that new stake lands in; `power` stays raw. */
+  countedPower?: string | null;
+  /** The most power that counts for this pool under that cap; null or absent when nothing caps it. */
+  powerCeiling?: string | null;
   minLockEpochs?: number | null;
   maxLockEpochs?: number | null;
   epoch: number;
@@ -238,7 +242,9 @@ export interface PoolView {
   activeStake: string;
   /** Pool power (weight) this epoch. */
   weight: string;
-  /** Pool power as a share of all pools' power this epoch. */
+  /** Pool power that counts toward rewards this epoch: `weight`, limited by the pool power cap. */
+  countedWeight?: string;
+  /** Counted power as a share of network power this epoch, as the cap measures it. */
   powerShareBps: number;
   securityShareBps: number;
   /** Settled USDC volume: current epoch first, then previous epochs. */
@@ -258,10 +264,12 @@ export interface PoolView {
   /** Pool stake and power next epoch, read on-chain at the pool's last snapshot (indexer-sourced; absent when unknown). */
   nextActiveStake?: string;
   nextWeight?: string;
+  /** `nextWeight` limited by next epoch's pool power cap. */
+  nextCountedWeight?: string;
   yourStake: string;
   /** Your stake in this pool whose activation epoch is still ahead. */
   yourPendingStake: string;
-  /** Your power in this pool this epoch (sum of your positions' weight). */
+  /** Your part of the pool's counted power this epoch. */
   yourPower: string;
   /** Your power as a share of the pool's power. */
   yourPoolShareBps: number;
