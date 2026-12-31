@@ -464,7 +464,7 @@ export async function renderModelAuditReports(
 }
 
 /** The signature check decides no verdict, so no verdict reason names it: its outcome is shown beside the reason. */
-export function withSignatureDiagnostic(reason: string, result: SellerAuditReportResult): string {
+export function withSignatureDiagnostic(reason: string, result: Pick<SellerAuditReportResult, 'signature'>): string {
   const signature = result.signature
   if (!signature) return reason
   const diagnostic = `signature check (recorded only): ${signature.outcome}, ${signature.reason}`

@@ -360,6 +360,7 @@ async function runTarget(
   try {
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: {
           baseUrl: 'http://127.0.0.1:8377',
           statePath: join(directory, 'buyer.state.json'),
@@ -434,6 +435,7 @@ test('runtime accepts a cryptographically verified enrolled routed alias without
       service: 'CLAUDE-OPUS-5.5',
       reference,
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.json'), pid: 1, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 1_000,
@@ -574,6 +576,7 @@ async function runSkippedTarget(response: Response): Promise<{
   try {
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: {
           baseUrl: 'http://127.0.0.1:8377',
           statePath: join(directory, 'buyer.state.json'),
@@ -1550,6 +1553,7 @@ async function auditWithDiscovery(
   try {
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [peer()] },
         evidenceDir: directory,
         requestTimeoutMs: 10_000,
@@ -1811,6 +1815,7 @@ async function auditWithBilling(t: TestContext, options: {
     }
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         // Longer than any batch on the fake clock: only the audit's own limits stop a request.
@@ -2144,6 +2149,7 @@ test('a slow input overhead reference after the tokenizer pre-check\'s requests 
     }
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 2 * 60 * 60_000,
@@ -2359,6 +2365,7 @@ test('a long input-overhead probe exceeding a short seller idle timeout ends inc
     })
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 5_000,
@@ -2687,6 +2694,7 @@ test('a slow long input-overhead probe stays off the parent audit total clock so
     })
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 10 * 60_000,
@@ -2968,6 +2976,7 @@ test('LazyAuditDeadline measures elapsed total audit time monotonically even whe
     }
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8377', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [target] },
         evidenceDir: directory,
         requestTimeoutMs: 2 * 60 * 60_000,
@@ -3299,4 +3308,15 @@ test('a probe is pinned to the provider that speaks its API natively, never to a
   assert.equal(providers['openai-chat-completions'], 'cheap')
   const tight = { ...targetPolicy.priceCap, reference: { inputUsdPerMillion: 1.5, outputUsdPerMillion: 1.5 } }
   assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol', tight)['openai-responses'], undefined)
+})
+
+test('a worker-encrypted native offer is never pinned', () => {
+  const offer = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const seller = peer({
+    providers: ['sealed'],
+    providerPricing: { sealed: { defaults: offer, services: { 'gpt-5.6-sol': offer } } },
+    providerServiceApiProtocols: { sealed: { services: { 'gpt-5.6-sol': ['openai-responses'] } } },
+    capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('sealed')],
+  } as never)
+  assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol')['openai-responses'], undefined)
 })

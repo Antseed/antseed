@@ -1,4 +1,5 @@
 import { randomInt } from 'node:crypto'
+import { detectRequestServiceApiProtocol } from '@antseed/api-adapter'
 import { sha256Hex } from '@antseed/fingerprints'
 import type { PaidRequest } from '../../proxy-evidence.js'
 import { assertRequestIdentities, askSellerSigned, signedExchange, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
@@ -14,12 +15,6 @@ import { assertRequestIdentities, askSellerSigned, signedExchange, type SignedSe
  * decides nothing. Only a value both reject counts against the seller.
  */
 export type SignatureLab = 'anthropic' | 'openai' | 'google'
-
-const PROTOCOL_OF_PATH = {
-  '/v1/messages': 'anthropic-messages',
-  '/v1/responses': 'openai-responses',
-  '/v1/chat/completions': 'openai-chat-completions',
-} as const
 
 export interface SignatureRule {
   id: string
@@ -91,9 +86,9 @@ export function signatureRequest(lab: SignatureLab, service: string, prompt: str
     if (!protocols?.includes('openai-responses')) return null
     return { path: '/v1/responses' as const, body: { model: service, input: messages, store: false, include: ['reasoning.encrypted_content'], reasoning: { effort: 'medium' }, max_output_tokens: rule.maxTokens } }
   }
-  return protocols?.includes('anthropic-messages')
-    ? { path: '/v1/messages' as const, body: { model: service, max_tokens: rule.maxTokens, thinking: { type: 'adaptive' }, output_config: { effort: 'high' }, messages } }
-    : { path: '/v1/chat/completions' as const, body: { model: service, max_tokens: rule.maxTokens, reasoning_effort: 'high', messages } }
+  if (protocols?.includes('anthropic-messages')) return { path: '/v1/messages' as const, body: { model: service, max_tokens: rule.maxTokens, thinking: { type: 'adaptive' }, output_config: { effort: 'high' }, messages } }
+  if (!protocols?.includes('openai-chat-completions')) return null
+  return { path: '/v1/chat/completions' as const, body: { model: service, max_tokens: rule.maxTokens, reasoning_effort: 'high', messages } }
 }
 
 /** Every JSON object of an answer: the body itself, or each event of a stream. */
@@ -162,7 +157,7 @@ export interface LabAccess {
   /** The lab's official API; for Google, the Vertex AI `publishers/google` base of the auditor's project. */
   baseUrl: string
   /** The lab's key; for Google, a Vertex access token, read at each request because it expires. */
-  apiKey: string | (() => Promise<string>)
+  apiKey: string | ((signal?: AbortSignal) => Promise<string>)
   /** Google only: the auditor's AI Studio key, the second side a value has to be rejected on. */
   studio?: { baseUrl: string; apiKey: string }
   fetchFn?: typeof fetch
@@ -194,7 +189,8 @@ export function replayRequest(access: LabAccess, labModel: string, prompt: strin
     return {
       url: `${base}/v1/responses`,
       headers: { authorization: `Bearer ${key}` },
-      body: { model: labModel, store: false, max_output_tokens: 256, input: [user, { type: 'reasoning', summary: [], encrypted_content: signature }, { role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }, next] },
+      // No item id: OpenAI rejects a value under another id, so one a relay renamed would read as forged.
+      body: { model: labModel, store: false, max_output_tokens: 256, input: [user, { type: 'reasoning', summary: [], encrypted_content: signature }, { role: 'assistant', content: 'OK' }, next] },
     }
   }
   return {
@@ -232,7 +228,8 @@ async function send(access: LabAccess, request: Replay, signal: AbortSignal | un
 
 export async function replayToLab(access: LabAccess, labModel: string, prompt: string, signature: string, signal?: AbortSignal): Promise<LabAnswer> {
   try {
-    const key = typeof access.apiKey === 'string' ? access.apiKey : await access.apiKey()
+    signal?.throwIfAborted()
+    const key = typeof access.apiKey === 'string' ? access.apiKey : await access.apiKey(signal)
     return await send(access, replayRequest(access, labModel, prompt, signature, key), signal)
   } catch {
     return { status: null, verdict: 'other', detail: 'the lab did not answer' }
@@ -290,7 +287,8 @@ export async function runSignature(input: SignedSellerRequestInput & {
     const prompt = signaturePrompt(lab)
     const sent = signatureRequest(lab, input.service, prompt, Object.keys(input.nativeProviders ?? {}), rule)
     if (!sent) return null
-    const provider = input.nativeProviders![PROTOCOL_OF_PATH[sent.path]]!
+    // `signatureRequest` returns only the text API paths the detector knows, on a protocol the seller has a provider for.
+    const provider = input.nativeProviders![detectRequestServiceApiProtocol({ path: sent.path, headers: {} })!]!
     const request = await askSellerSigned({
       ...input,
       path: sent.path,

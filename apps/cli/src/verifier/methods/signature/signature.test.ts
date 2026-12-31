@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { withSignatureDiagnostic } from '../../audit-artifacts.js'
 import { inactiveChecks } from '../../audit-checks.js'
 import { labAccessFrom, metadataToken } from './lab-access.js'
-import { classifySignature, judgeSignature, labSignature, readLabAnswer, replaySignature, signatureLabOf, type LabAnswer } from './signature.js'
+import { classifySignature, judgeSignature, labSignature, readLabAnswer, replayRequest, replayToLab, replaySignature, signatureRequest, signatureLabOf, type LabAnswer } from './signature.js'
 
 const bytes = (value: unknown) => Buffer.from(typeof value === 'string' ? value : JSON.stringify(value))
 const answer = (verdict: LabAnswer['verdict']): LabAnswer => ({ status: null, verdict, detail: null })
@@ -107,7 +107,22 @@ test('an audit saved before the check existed keeps its list of active tests', (
 
 test('the report shows the check beside the verdict\'s reason', () => {
   const signature = { rule: 'signature-v1', lab: 'google' as const, outcome: 'flag' as const, reason: 'why' }
-  assert.equal(withSignatureDiagnostic('—', { signature } as never), 'signature check (recorded only): flag, why')
-  assert.equal(withSignatureDiagnostic('close', { signature } as never), 'close; signature check (recorded only): flag, why')
-  assert.equal(withSignatureDiagnostic('close', {} as never), 'close')
+  assert.equal(withSignatureDiagnostic('—', { signature }), 'signature check (recorded only): flag, why')
+  assert.equal(withSignatureDiagnostic('close', { signature }), 'close; signature check (recorded only): flag, why')
+  assert.equal(withSignatureDiagnostic('close', {}), 'close')
+})
+
+test('a seller is asked only over an API it has', () => {
+  assert.equal(signatureRequest('anthropic', 'm', 'q', ['openai-responses']), null)
+  assert.equal(signatureRequest('anthropic', 'm', 'q', []), null)
+  assert.equal(signatureRequest('anthropic', 'm', 'q', ['openai-chat-completions'])?.path, '/v1/chat/completions')
+})
+
+test('an OpenAI replay names no item id, and a stopped audit asks for no credential', async () => {
+  const { body } = replayRequest({ lab: 'openai', baseUrl: 'https://api.openai.com', apiKey: 'k' }, 'gpt-6.2', 'q', 'v', 'k')
+  assert.equal('id' in (body['input'] as Array<Record<string, unknown>>)[1]!, false)
+  let asked = 0
+  const access = { lab: 'google' as const, baseUrl: 'https://vertex.example', apiKey: async () => { asked += 1; return 't' } }
+  assert.equal((await replayToLab(access, 'm', 'q', 'v', AbortSignal.abort())).verdict, 'other')
+  assert.equal(asked, 0)
 })

@@ -273,8 +273,8 @@ export interface BuyerProxySnapshot {
  * `CheckScreens`, where each is described; a slot is absent when its test does not run.
  */
 export interface ProxyVerificationContext extends Partial<CheckScreens> {
-  /** The audited model's price cap, held to the native offers a test is pinned to. */
-  priceCap?: AuditPriceCap
+  /** The audited model's price cap, held to the native offers a test is pinned to; named in every context. */
+  priceCap: AuditPriceCap | undefined
   proxy: BuyerProxySnapshot
   evidenceDir: string
   checkpointRootDir?: string
@@ -1207,11 +1207,16 @@ function resolvePlannedChatOffer(peer: PeerInfo, service: string, matchedService
  * translate for is left out. Of the rest a healthy offer goes before a failing one, then the proxy's own price order
  * decides (the cheapest valid price, else the first). Null when the probe cannot reach the seller untranslated.
  */
-function planNativeRoute(peer: PeerInfo, protocol: ServiceApiProtocol, service: string): PeerProtocolRoutePlan | null {
+function planNativeRoute(
+  peer: PeerInfo,
+  protocol: ServiceApiProtocol,
+  service: string,
+  usable: (plan: PeerProtocolRoutePlan) => boolean = () => true,
+): PeerProtocolRoutePlan | null {
   const providers = [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()).filter(Boolean))]
   const plans = providers.flatMap((provider) => {
     const plan = resolvePeerRoutePlan(peer, protocol, service, provider, { serviceFilterMode: 'lenient' })
-    return plan && !plan.selection?.requiresTransform ? [plan] : []
+    return plan && !plan.selection?.requiresTransform && usable(plan) ? [plan] : []
   })
   const listed = plans.flatMap((plan) => {
     const offer = plan.serviceId ? findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId, true) : null
@@ -1234,7 +1239,10 @@ function planNativeRoute(peer: PeerInfo, protocol: ServiceApiProtocol, service: 
 export function nativeProvidersOf(peer: PeerInfo, service: string, cap?: AuditPriceCap): Record<string, string> {
   const paths = { 'anthropic-messages': '/v1/messages', 'openai-responses': '/v1/responses', 'openai-chat-completions': '/v1/chat/completions' } as const
   return Object.fromEntries(Object.entries(paths).flatMap(([protocol, path]) => {
-    const plan = planNativeRoute(peer, protocol as ServiceApiProtocol, service)
+    // A worker-encrypted answer is signed sealed, so no test can read it.
+    const plan = planNativeRoute(peer, protocol as ServiceApiProtocol, service, (candidate) => (
+      !routeUsesWorkerE2E(peer, candidate.provider, (candidate.serviceId ?? service).trim().toLowerCase())
+    ))
     if (!plan) return []
     const offer = plan.serviceId ? resolveProviderOffer(peer, plan.provider, plan.serviceId, path) : null
     if (cap && (offer?.kind !== 'valid' || auditPriceRejection(offer.offer, cap))) return []

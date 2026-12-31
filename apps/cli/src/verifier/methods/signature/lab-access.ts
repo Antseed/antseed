@@ -5,11 +5,11 @@ const OFFICIAL_HOSTS = { anthropic: 'api.anthropic.com', openai: 'api.openai.com
 const METADATA_TOKEN_URL = 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token'
 
 /** The access token of the Google Cloud service account the auditor runs as, kept until shortly before it expires. */
-export function metadataToken(fetchFn: typeof fetch = fetch, now: () => number = Date.now): () => Promise<string> {
+export function metadataToken(fetchFn: typeof fetch = fetch, now: () => number = Date.now): (signal?: AbortSignal) => Promise<string> {
   let held: { token: string; until: number } | null = null
-  return async () => {
+  return async (signal) => {
     if (held && now() < held.until) return held.token
-    const answer = await fetchFn(METADATA_TOKEN_URL, { headers: { 'metadata-flavor': 'Google' }, signal: AbortSignal.timeout(10_000) })
+    const answer = await fetchFn(METADATA_TOKEN_URL, { headers: { 'metadata-flavor': 'Google' }, signal: AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]) })
     const body = await answer.json() as { access_token?: string; expires_in?: number }
     if (!answer.ok || !body.access_token) throw new Error(`no Google access token: HTTP ${answer.status}`)
     held = { token: body.access_token, until: now() + Math.max(0, (body.expires_in ?? 0) - 120) * 1000 }

@@ -218,6 +218,7 @@ export async function audit(options: {
   try {
     const result = await verifyModelTarget({
       context: {
+        priceCap: undefined,
         proxy: { baseUrl: 'http://127.0.0.1:8390', statePath: join(directory, 'buyer.state.json'), pid: process.pid, peers: [auditedPeer()] },
         evidenceDir: directory,
         requestTimeoutMs: 10_000,
