@@ -60,8 +60,13 @@ export interface PeerInfo {
    * transient DHT staleness.
    */
   lastReachedAt?: number;
-  /** The `publicAddress` of the peer that answered at `lastReachedAt`: discovery can have moved it to another since. */
-  lastReachedAddress?: string;
+  /** The last time the buyer reached this peer at its current `publicAddress`. Unset once that changes. */
+  endpointReachedAt?: number;
+  /**
+   * When the buyer last had to discard `lastSeen` or `lastReachedAt`, because the clock was set back. Only keeps the
+   * peer in the cache: it was neither seen nor reached then.
+   */
+  retainedAt?: number;
   /** LLM providers this peer is offering (empty if buyer-only). */
   providers: string[];
   /** Protocol capabilities announced by the peer. */

@@ -94,9 +94,11 @@ import {
   identityClaims,
   isRecord,
   isTime,
+  lastSignOfLife,
   mergePeer,
   parseVerificationResults,
   parseVerifications,
+  reportedPeer,
   withCountingVerdicts,
   withLiveVerdicts,
 } from './peer-merge.js'
@@ -1293,21 +1295,24 @@ export function parsePersistedPeers(
     const lastReachedAt = typeof entry.lastReachedAt === 'number' && Number.isFinite(entry.lastReachedAt)
       ? entry.lastReachedAt
       : 0
-    // Keep if either DHT observation or successful transport contact is within window.
-    const freshnessAnchor = Math.max(lastSeen, lastReachedAt)
-    if (freshnessAnchor <= 0 || nowMs - freshnessAnchor >= maxAgeMs) continue
-
     const peer: PeerInfo = {
       peerId: peerId as PeerInfo['peerId'],
       lastSeen,
       providers,
     }
+    if (lastReachedAt > 0) peer.lastReachedAt = lastReachedAt
+    if (typeof entry.retainedAt === 'number' && Number.isFinite(entry.retainedAt)) peer.retainedAt = entry.retainedAt
+    // Keep if either DHT observation or successful transport contact is within window.
+    const freshnessAnchor = lastSignOfLife(peer)
+    if (freshnessAnchor <= 0 || nowMs - freshnessAnchor >= maxAgeMs) continue
+
     if (Array.isArray(entry.capabilities)) {
       const capabilities = entry.capabilities.filter((capability): capability is string => typeof capability === 'string')
       if (capabilities.length > 0) peer.capabilities = capabilities
     }
-    if (lastReachedAt > 0) peer.lastReachedAt = lastReachedAt
-    if (typeof entry.lastReachedAddress === 'string') peer.lastReachedAddress = entry.lastReachedAddress
+    // Older versions did not save where they reached the seller: they count it for the endpoint they saved.
+    const endpointReachedAt = entry.endpointReachedAt === undefined ? lastReachedAt : entry.endpointReachedAt
+    if (typeof endpointReachedAt === 'number' && Number.isFinite(endpointReachedAt) && endpointReachedAt > 0) peer.endpointReachedAt = endpointReachedAt
     const displayName = sanitizePeerDisplayName(entry.displayName)
     if (displayName) peer.displayName = displayName
     if (typeof entry.publicAddress === 'string') peer.publicAddress = entry.publicAddress
@@ -3397,22 +3402,25 @@ export class BuyerProxy {
     const merged: PeerInfo[] = incoming.map((peer) => {
       const prev = prevById.get(peer.peerId)
       // A report can join a bonus with a DIFF verdict of a later read, or hold a verdict that expired on the way.
-      return prev ? mergePeer(prev, peer, now) : withCountingVerdicts({ ...peer, ...clockErrorsRetired(peer, now) }, now)
+      return prev ? mergePeer(prev, peer, now) : withCountingVerdicts(reportedPeer(peer, now), now)
     })
 
     // Carry forward previously known peers that are missing from this scan.
     // A missed DHT scan doesn't mean the peer is unavailable — it just wasn't
-    // discovered this time. Use the fresher of `lastSeen` and `lastReachedAt`
-    // as the liveness anchor: a recently-contacted peer survives even if its
-    // DHT record has aged out.
+    // discovered this time. The liveness anchor is its last sign of life: a
+    // recently-contacted peer survives even if its DHT record has aged out.
     for (const prev of this._cachedPeers) {
       if (incomingById.has(prev.peerId)) continue
-      const freshnessAnchor = Math.max(prev.lastSeen, prev.lastReachedAt ?? 0)
-      if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
-        merged.push({ ...prev, ...clockErrorsRetired(prev, now) })
-      }
+      const kept = { ...prev, ...clockErrorsRetired(prev, now) }
+      const freshnessAnchor = lastSignOfLife(kept)
+      if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) merged.push(kept)
     }
 
+    this._setCachedPeers(merged)
+    return merged.slice(0, incoming.length)
+  }
+
+  private _setCachedPeers(merged: PeerInfo[]): void {
     this._cachedPeers = merged
     this._teeVerification.observePeers(merged)
     this._checkTeeSellers(merged)
@@ -3426,7 +3434,6 @@ export class BuyerProxy {
     } else {
       this._schedulePeerStatePersist()
     }
-    return merged.slice(0, incoming.length)
   }
 
   private _peersStatePatch(): Record<string, unknown> {
@@ -3506,7 +3513,8 @@ export class BuyerProxy {
         announcedAt: p.metadata?.timestamp ?? null,
         lastSeen: p.lastSeen,
         lastReachedAt: p.lastReachedAt ?? null,
-        lastReachedAddress: p.lastReachedAddress ?? null,
+        endpointReachedAt: p.endpointReachedAt ?? null,
+        retainedAt: p.retainedAt ?? null,
       }
     })
     const onChainRefreshedAt = this._cachedPeers
@@ -3695,7 +3703,7 @@ export class BuyerProxy {
    * to them rather than to us.
    *
    * `address` is the endpoint the request went to. Discovery can have moved the
-   * peer to another one since, which this answer does not vouch for.
+   * peer to another one since, which this answer says nothing about.
    *
    * The caller owns the peer-health update and schedules the state write.
    */
@@ -3705,7 +3713,7 @@ export class BuyerProxy {
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
       cached.lastReachedAt = now
-      cached.lastReachedAddress = address
+      if (address === undefined || address === cached.publicAddress) cached.endpointReachedAt = now
       this._peersPersistPending = true
     }
   }
@@ -3782,7 +3790,6 @@ export class BuyerProxy {
       return this._peerRefreshPromise
     }
 
-    const previousCachedPeers = [...this._cachedPeers]
     const mutationEpochAtStart = this._cacheMutationEpoch
     this._peerRefreshPromise = (async () => {
       const peers = await this._discoverPeersFromNetwork()
@@ -3793,13 +3800,12 @@ export class BuyerProxy {
       }
       this._consecutiveEmptyDiscoveries += 1
 
-      const fallbackPeers = previousCachedPeers.length > 0 && this._cacheMutationEpoch === mutationEpochAtStart
-        ? [...previousCachedPeers]
-        : []
-      if (fallbackPeers.length > 0) {
-        // Preserve stale cache as fallback when discovery transiently fails.
+      if (this._cachedPeers.length > 0 && this._cacheMutationEpoch === mutationEpochAtStart) {
+        // Preserve stale cache as fallback when discovery transiently fails. These are not reports: nobody was seen.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
-        return this._replacePeers(fallbackPeers)
+        const now = Date.now()
+        this._setCachedPeers(this._cachedPeers.map((peer) => ({ ...peer, ...clockErrorsRetired(peer, now) })))
+        return this._currentPeers()
       }
       return peers
     })().finally(() => {
@@ -6087,7 +6093,7 @@ export class BuyerProxy {
       const found = await this._node.findPeer(pinnedPeerId).catch(() => null)
       if (found) {
         // As merged: it keeps the score and penalties the lookup may lack.
-        const [known = found] = this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+        const [known = found] = this._replacePeers([found])
         discoveredPeers = [known, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
         pinnedDiscovered = true
