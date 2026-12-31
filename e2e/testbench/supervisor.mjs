@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createWriteStream, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, rm } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { chmod, copyFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBuyerRouter } from './lib/buyer-router.mjs';
@@ -13,13 +13,10 @@ import { bindUpstream, listModels, repriceProviders, workspacePluginDirs } from 
 import { blocksInUse, copyIn, pruneCache, resolveForkBlock, seedFromLegacy, writeBack } from './lib/cache.mjs';
 import { ANVIL_FEE_ARGS, chainReader, closeBuyerChannels, prepareChain, prepareLocalChain } from './lib/chain.mjs';
 import { chainContracts, deployLocalStack, killForge, localGenesisTimestamp } from './lib/local-deploy.mjs';
-import { assertShutdownTarget, createBuyerControl, newToken, startControlServer } from './lib/control.mjs';
+import { createBuyerControl, newToken, startControlServer } from './lib/control.mjs';
 import { startRpcRelay } from './lib/rpc-relay.mjs';
 import { DEFAULT_IDLE_MINUTES, DEFAULT_START_TIMEOUT_SECONDS, startupDecision, STARTUP_WATCH_INTERVAL_MS, watchdogDecision, WATCHDOG_INTERVAL_MS } from './lib/watchdog.mjs';
 import { assertSellerPaymentsOn, assertSingleBootstrap, buyerProxyListening, cliArgs, cliBuyerClient, cliNodeEnv, CLI_STOP_GRACE_MS, crashChild, linkPlugins, sellerReady, spawnCliNode, stopWithGrace, waitForCliReady } from './lib/cli-node.mjs';
-import { crashStateAfterKill, crashStateAfterRestart, emptyCrashState, failpointCrashOfExit, failpointFileName, failpointSharedStatePath, graceFor, normalizeFailpointSpec, restartDelayFor } from './lib/failpoints.mjs';
-import { readJournal } from './lib/failpoint-journal.mjs';
-import { createFailpointRestarts } from './lib/failpoint-restarts.mjs';
 import { anvilExitMessage, assertLocalUrl, freePort, isAddressInUse, isolatedEnv, listenWithRetry, redactingStream, supervisorEnvs } from './lib/env.mjs';
 import { acquireLock, isOwnedProcessAlive, ownProcessEntry, processStartTime, releaseLock } from './lib/lock.mjs';
 import { readJson, saveJson, validateManifest, MANIFEST_VERSION, TESTBENCH_CHAIN_IDS } from './lib/manifest.mjs';
@@ -73,31 +70,7 @@ const state = {
   // Chain links per node ('buyer', 'seller:<id>') when the topology asks for Base-like RPCs.
   rpcLinks: new Map(),
   // What the payment stress harness fails a run on besides money: crashes, unexpected exits, stops that needed SIGKILL.
-  // failpointCrashes: nodes a fail point killed (expected, and restarted by the supervisor), kept apart from unexpectedExits.
-  health: { unexpectedExits: [], forcedStops: [], unhandledRejections: [], failpointCrashes: [] },
-  // Seller start specs by id.
-  sellerSpecs: new Map(),
-};
-/** How long a node killed by a fail point stays down before the supervisor starts it again, unless its spec draws the time (restartDelayMs). */
-const FAILPOINT_RESTART_DELAY_MS = 1000;
-const failpointsOn = cliMode && plan.topology.failpoints === true;
-const failpointsDir = join(paths.dir, 'failpoints');
-/** A node's fail point spec file (its journal lies next to it); undefined unless the topology turns fail points on. */
-const failpointsFile = (who) => (failpointsOn ? join(failpointsDir, failpointFileName(who)) : undefined);
-const readFailpointJournal = (who) => readJournal(failpointsFile(who));
-/**
- * The crash state all armed nodes share (lib/failpoints.mjs, crashBlocked): who a fail point killed and is not back
- * yet, and until when the grace window after the latest restart runs. Written whole, then moved into place.
- */
-let crashState = emptyCrashState();
-const noteCrashState = (next) => {
-  crashState = next;
-  if (!failpointsOn) return;
-  const file = failpointSharedStatePath(join(failpointsDir, 'x.json'));
-  try {
-    writeFileSync(`${file}.tmp`, `${JSON.stringify(crashState)}\n`, { mode: 0o600 });
-    renameSync(`${file}.tmp`, file);
-  } catch { /* the handlers then see the state before this change */ }
+  health: { unexpectedExits: [], forcedStops: [], unhandledRejections: [] },
 };
 /** How long the shutdown after a failed start may take before the supervisor exits regardless. */
 const FAILED_START_SHUTDOWN_MS = 90_000;
@@ -287,86 +260,11 @@ function trackSeller(id, child, info) {
   const entry = { child, info, process: { pid: child.pid, startedAt: processStartTime(child.pid) }, stopping: false };
   child.on('exit', (code, signal) => {
     log(`Seller ${cliMode ? 'process' : 'worker'} ${id} (${child.pid}) exited (${code ?? signal})`);
+    if (!entry.stopping && !shuttingDown) state.health.unexpectedExits.push({ who: `seller:${id}`, code, signal, at: new Date().toISOString() });
     if (state.workers.get(id) === entry) state.workers.delete(id);
-    if (!entry.stopping && !shuttingDown) nodeExited(`seller:${id}`, child.pid, { code, signal });
   });
   state.workers.set(id, entry);
   return entry;
-}
-
-/**
- * A node exited on its own. When it died of SIGKILL and its fail point journal holds a crash trigger of this very
- * process that no earlier record stands for, the exit is expected: it goes to health.failpointCrashes (with `spec`,
- * the id of the arming that killed it) and the node is started again. Anything else is an unexpected exit.
- */
-function nodeExited(who, pid, { code, signal }) {
-  const crash = failpointsOn ? failpointCrashOfExit(readFailpointJournal(who), { pid, signal }, state.health.failpointCrashes) : null;
-  if (!crash) {
-    state.health.unexpectedExits.push({ who, code, signal, at: new Date().toISOString() });
-    return;
-  }
-  const crashNumber = state.health.failpointCrashes.filter((entry) => entry.who === who).length + 1;
-  const armed = readFailpointSpec(failpointsFile(who));
-  const restartDelayMs = restartDelayFor(armed, { who, crashNumber, specId: crash.spec, fallbackMs: FAILPOINT_RESTART_DELAY_MS });
-  const graceMs = graceFor(armed, { who, crashNumber, specId: crash.spec });
-  // The handlers read the shared state before a crash, but two nodes can decide in the same instant:
-  // a crash while another node is down is recorded as such, never hidden.
-  const alsoDown = Object.keys(crashState.down).filter((other) => other !== who);
-  const record = {
-    who, point: crash.point, hit: crash.hit, at: crash.at, pid, ...(crash.spec !== undefined ? { spec: crash.spec } : {}),
-    restartDelayMs, graceMs, ...(alsoDown.length ? { overlapped: true, alsoDown } : {}),
-  };
-  state.health.failpointCrashes.push(record);
-  noteCrashState(crashStateAfterKill(crashState, who, crash.at));
-  log(`Fail point ${crash.point} (hit ${crash.hit}) killed ${who} (${pid})${alsoDown.length ? ` while ${alsoDown.join(', ')} was down` : ''}; restarting it in ${restartDelayMs} ms`);
-  void failpointRestarts.schedule(who, record);
-}
-
-/**
- * Starts the nodes a fail point killed, the way the control routes start one. A node that does not come back is
- * recorded on its crash (`restartError`), which tb.assertNoCrashes() fails on. A start request and the shutdown wait for
- * a restart in progress, so a node is never started twice or left behind. A stop or crash request cancels it instead: the
- * node is already down, and waiting could outlast the request and then stop a node that had just come back.
- */
-const failpointRestarts = createFailpointRestarts({
-  stopping: () => Boolean(shuttingDown),
-  start: async (who, signal) => {
-    if (who === 'buyer') {
-      if (!state.buyer) await startBuyerAgain({ signal });
-    } else {
-      const id = who.slice('seller:'.length);
-      if (!state.workers.has(id)) await startSellerAgain(id, { signal });
-    }
-  },
-  onSettled: (who, record) => {
-    if (record.restartError) {
-      log(`Restart of ${who} after fail point ${record.point} failed: ${record.restartError}`);
-      return;
-    }
-    // A cancelled restart leaves the node down on request, like any stopped node: it holds back no other node's crash.
-    const graceMs = record.restartedAt ? record.graceMs : 0;
-    noteCrashState(crashStateAfterRestart(crashState, who, Date.now(), graceMs));
-    log(record.restartedAt
-      ? `Restarted ${who} after fail point ${record.point}${graceMs ? `; no fail point crash for ${graceMs} ms` : ''}`
-      : `Restart of ${who} after fail point ${record.point} cancelled (control request)`);
-  },
-});
-
-/** Starts a stopped seller on its spec and, unless `refreshBuyer` is false, lets the buyer find it again (POST /sellers/:id/start, a fail point restart). */
-async function startSellerAgain(id, { refreshBuyer = true, signal } = {}) {
-  const worker = await startSeller(state.sellerSpecs.get(id), { signal });
-  await writeManifest({ sellers: manifest.sellers.map((seller) => (seller.id === id ? { ...seller, process: worker.process, online: true, dhtPort: worker.info.dhtPort, signalingPort: worker.info.signalingPort } : seller)) });
-  if (refreshBuyer) await discover([id], signal);
-}
-
-/** Starts the buyer again on its proxy port and rediscovers the online sellers (POST /buyer/start, a fail point restart); false when it was running. */
-async function startBuyerAgain({ signal } = {}) {
-  const { started, limits: effectiveBuyerLimits } = await buyerControl.start(manifest.proxyPort, { signal });
-  if (!started) return false;
-  const status = await (await fetch(`${manifest.proxyUrl}/_antseed/status`)).json();
-  await writeManifest({ buyerOnline: true, buyerStartedAt: status.startedAt, effectiveBuyerLimits });
-  await discover(manifest.sellers.filter((seller) => state.workers.has(seller.id)).map((seller) => seller.id), signal);
-  return true;
 }
 
 /** Records a CLI process as soon as it exists, so `down --force` finds it even if the supervisor dies during startup. */
@@ -376,26 +274,25 @@ async function recordNodeProcess(who, child) {
 
 /**
  * Spawns a CLI process and waits until `ready` says it is up; one that fails to come up is killed, not left behind.
- * Refuses a node that sees more than the private bootstrap node. `signal` ends the launch, besides the start-up abort.
+ * Refuses a node that sees more than the private bootstrap node.
  */
-async function launchCliNode(spec, ready, { signal } = {}) {
+async function launchCliNode(spec, ready) {
   const node = spawnCliNode(spec);
   reap(node.child);
   await recordNodeProcess(spec.who, node.child);
   try {
-    const value = await waitForCliReady(node, () => ready(node), { signal: signal ? AbortSignal.any([startup.abort.signal, signal]) : startup.abort.signal });
+    const value = await waitForCliReady(node, () => ready(node), { signal: startup.abort.signal });
     assertSingleBootstrap(node.output(), spec.who);
     node.stopCapture();
     return { node, value };
   } catch (error) {
-    // Waits for the exit: whoever cancelled the launch may start the node again on the same ports and data dir.
-    await crashChild(node.child).catch((stopError) => log(stopError.message));
+    node.child.kill('SIGKILL');
     throw error;
   }
 }
 
 /** cli mode: `antseed seller start` on the seller's data dir. A restarted seller keeps its ports, like a real one. */
-async function startSellerProcess(seller, { signal } = {}) {
+async function startSellerProcess(seller) {
   // A build from another tree may ignore the config's port 0 and take the default ports; every version honours the flags.
   if (!seller.ports && plan.topology.trees?.seller) seller.ports = { dhtPort: await freePort(), signalingPort: await freePort() };
   const ports = seller.ports ? ['--dht-port', String(seller.ports.dhtPort), '--signaling-port', String(seller.ports.signalingPort)] : [];
@@ -403,16 +300,16 @@ async function startSellerProcess(seller, { signal } = {}) {
   const { node, value: daemon } = await launchCliNode({
     who: `seller:${seller.id}`,
     args: cliArgs(plan.trees.seller.path, seller.dataDir, ['seller', 'start', '--no-dashboard', ...ports]),
-    env: cliNodeEnv(baseEnv, sellerHome, seller.env, plan.trees.seller.path, { failpointsFile: failpointsFile(`seller:${seller.id}`) }),
+    env: cliNodeEnv(baseEnv, sellerHome, seller.env, plan.trees.seller.path),
     logPath: join(paths.logs, `seller-${seller.id}.log`),
-  }, async (candidate) => sellerReady(candidate.output(), await readJson(statePath).catch(() => null), candidate.child.pid), { signal });
+  }, async (candidate) => sellerReady(candidate.output(), await readJson(statePath).catch(() => null), candidate.child.pid));
   assertSellerPaymentsOn(node.output(), `seller:${seller.id}`);
   seller.ports = { dhtPort: daemon.dhtPort, signalingPort: daemon.signalingPort };
   log(`Seller process ${seller.id} (${node.child.pid}) peer=${daemon.peerId} dht=${daemon.dhtPort} signaling=${daemon.signalingPort}`);
   return trackSeller(seller.id, node.child, { peerId: daemon.peerId, dhtPort: daemon.dhtPort, signalingPort: daemon.signalingPort });
 }
 
-const startSeller = (seller, options) => (cliMode ? startSellerProcess(seller, options) : startSellerWorker(seller));
+const startSeller = (seller) => (cliMode ? startSellerProcess(seller) : startSellerWorker(seller));
 
 async function stopSellerWorker(id) {
   const worker = state.workers.get(id);
@@ -448,21 +345,6 @@ async function crashSellerWorker(id) {
 }
 
 let buyerRuntime = null;
-let failpointArmings = 0;
-
-/** The spec file of the node a /failpoints request names; 409 unless this testbench's nodes carry the fail point handler. */
-function failpointTarget(who) {
-  if (!cliMode) throw Object.assign(new Error('Fail points are armed in a node\'s own process; this testbench runs its nodes inside the supervisor and its workers (--mode sdk), use --mode cli'), { statusCode: 409 });
-  if (!failpointsOn) throw Object.assign(new Error('This testbench\'s nodes were started without the fail point handler; its topology needs failpoints: true'), { statusCode: 409 });
-  const file = failpointsFile(who);
-  const known = who === 'buyer' || state.sellerSpecs.has(who.slice('seller:'.length));
-  if (!known) throw Object.assign(new Error(`Unknown node ${who}`), { statusCode: 404 });
-  return file;
-}
-
-function readFailpointSpec(file) {
-  try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
-}
 
 /**
  * Fault hook behind POST /faults/buyer/need-auth-loss: the buyer drops the next N NeedAuth frames from
@@ -486,7 +368,7 @@ function injectNeedAuthLoss(bpm) {
 }
 
 /** cli mode: `antseed buyer start` (on `port`, or a free one the first time). state.buyer gets the node's API over the proxy. */
-async function startBuyerProcess(port, { signal } = {}) {
+async function startBuyerProcess(port) {
   const { peerId, bootstrapNodes, payments, chain, routingPreferences, maxVideoDownloadBytes, maxVideoDownloads } = buyerRuntime;
   const launch = async (candidatePort) => {
     await saveJson(manifest.buyerConfig, assertCliConfig(cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, requestTimeoutMs: plan.topology.buyer.requestTimeoutMs, chain, bootstrapNodes, payments, peerRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs, maxVideoDownloadBytes, maxVideoDownloads }), 'buyer'));
@@ -494,12 +376,12 @@ async function startBuyerProcess(port, { signal } = {}) {
     const { node } = await launchCliNode({
       who: 'buyer',
       args: cliArgs(plan.trees.buyer.path, paths.buyer, ['buyer', 'start', '--port', String(candidatePort), '--no-verifier']),
-      env: cliNodeEnv(baseEnv, paths.home, plan.topology.buyer.env, plan.trees.buyer.path, { failpointsFile: failpointsFile('buyer') }),
+      env: cliNodeEnv(baseEnv, paths.home, plan.topology.buyer.env, plan.trees.buyer.path),
       logPath: join(paths.logs, 'buyer.log'),
     }, async (candidate) => {
       if (!buyerProxyListening(candidate.output(), candidatePort)) return false;
       return (await fetch(`${url}/_antseed/status`, { signal: AbortSignal.timeout(2000) }).then((response) => response.json()).catch(() => null))?.ok === true;
-    }, { signal });
+    });
     const entry = { ...cliBuyerClient(url), peerId, stopping: false };
     entry.stop = async () => {
       entry.stopping = true;
@@ -512,8 +394,8 @@ async function startBuyerProcess(port, { signal } = {}) {
     };
     node.child.on('exit', (code, signal) => {
       log(`Buyer process (${node.child.pid}) exited (${code ?? signal})`);
+      if (!entry.stopping && !shuttingDown) state.health.unexpectedExits.push({ who: 'buyer', code, signal, at: new Date().toISOString() });
       if (state.buyer === entry) state.buyer = null;
-      if (!entry.stopping && !shuttingDown) nodeExited('buyer', node.child.pid, { code, signal });
     });
     return entry;
   };
@@ -573,7 +455,7 @@ async function startBuyerInProcess(port) {
   return started.port;
 }
 
-const launchBuyer = (port, options) => (cliMode ? startBuyerProcess(port, options) : startBuyerInProcess(port));
+const launchBuyer = (port) => (cliMode ? startBuyerProcess(port) : startBuyerInProcess(port));
 
 /** Stops the buyer proxy and node; sellers see the peer disconnect (settle-on-disconnect). */
 async function stopBuyerProcess() {
@@ -592,15 +474,15 @@ const buyerControl = createBuyerControl({
   stopBuyerProcess,
 });
 
-async function discover(sellerIds, signal = null) {
+async function discover(sellerIds) {
   if (!state.buyer) return;
   await waitFor(async () => {
     // A worker announces on request; a CLI seller has no such channel and announces on its own when it starts.
     if (!cliMode) for (const id of sellerIds) state.workers.get(id)?.child.send({ type: 'announce' });
     const peers = await state.buyer.discoverPeers();
     return sellerIds.every((id) => peers.some((peer) => peer.peerId === state.workers.get(id)?.info.peerId));
-  }, 'buyer discovering testbench sellers', 90_000, 1000, startup.active ? startup.abort.signal : signal);
-  const response = await fetch(`${manifest.proxyUrl}/_antseed/peers/refresh`, { method: 'POST', signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]) });
+  }, 'buyer discovering testbench sellers', 90_000, 1000, startup.active ? startup.abort.signal : null);
+  const response = await fetch(`${manifest.proxyUrl}/_antseed/peers/refresh`, { method: 'POST', signal: AbortSignal.timeout(60_000) });
   assert(response.ok, 'proxy peer refresh failed');
 }
 
@@ -728,8 +610,6 @@ async function shutdown(reason) {
       try { await action(); } catch (error) { errors.push(`${label}: ${error.message}`); log(`${label} failed: ${error.message}`); }
     };
     if (manifest?.running) await writeManifest({ running: false, stoppingAt: new Date().toISOString() });
-    // A node being restarted after a fail point crash is tracked only once it is up: wait, so it is stopped below.
-    await failpointRestarts.done();
     if (state.buyer && state.reader && manifest?.sellers) {
       await stopStep('settle and close channels', async () => {
         // Every seller, so a stopped one with an open channel is named (seller-offline) instead of timing out the wait.
@@ -785,10 +665,6 @@ async function main() {
   for (const dir of [paths.home, join(paths.home, '.antseed'), sellerHome, join(sellerHome, '.antseed'), paths.anvilHome, paths.buyer, paths.sellers, paths.logs, paths.reports]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
   }
-  // Specs and journals of an earlier run would arm this one's nodes and explain exits that are not theirs.
-  await rm(failpointsDir, { recursive: true, force: true });
-  if (failpointsOn) await mkdir(failpointsDir, { recursive: true, mode: 0o700 });
-  noteCrashState(emptyCrashState());
   log(`Fresh ${target} run: cleared ${wiped.length} stale state entries (identities kept)`);
   // Secrets (fork URL, live keys) were read above; sellers get their keys from bindUpstream, nobody else needs them.
   envs = supervisorEnvs(process.env, paths.home, { verbose: Boolean(plan.verbose), buyerEnv: plan.topology.buyer.env, liveKeys: plan.liveKeys, cliMode });
@@ -927,8 +803,7 @@ async function main() {
     rpcLinks: Object.fromEntries([...state.rpcLinks].map(([who, link]) => [who, link.url])),
     desktopInstance: name.slice(0, 40),
   });
-  const specs = state.sellerSpecs;
-  for (const seller of sellers) specs.set(seller.id, seller.spec);
+  const specs = new Map(sellers.map((seller) => [seller.id, seller.spec]));
   /** A seller's Base-like RPC link; only `chain.rpc: 'base'` has one. */
   const sellerRpcLink = (id) => {
     if (!specs.has(id)) throw Object.assign(new Error(`Unknown seller ${id}`), { statusCode: 404 });
@@ -976,24 +851,24 @@ async function main() {
       },
       'POST /sellers/:id/stop': async ({ params }) => {
         if (!specs.has(params.id)) throw Object.assign(new Error(`Unknown seller ${params.id}`), { statusCode: 404 });
-        await failpointRestarts.cancel(`seller:${params.id}`);
         const stopped = await stopSellerWorker(params.id);
         await writeManifest({ sellers: manifest.sellers.map((seller) => (seller.id === params.id ? { ...seller, process: undefined, online: false } : seller)) });
         return { stopped };
       },
       'POST /sellers/:id/crash': async ({ params }) => {
         if (!specs.has(params.id)) throw Object.assign(new Error(`Unknown seller ${params.id}`), { statusCode: 404 });
-        await failpointRestarts.cancel(`seller:${params.id}`);
         const crashed = await crashSellerWorker(params.id);
         await writeManifest({ sellers: manifest.sellers.map((seller) => (seller.id === params.id ? { ...seller, process: undefined, online: false } : seller)) });
         return { crashed };
       },
       // `refreshBuyer: false` leaves the buyer's peer cache alone: it keeps the announcement it had until its own refresh.
       'POST /sellers/:id/start': async ({ params, body }) => {
-        if (!specs.has(params.id)) throw Object.assign(new Error(`Unknown seller ${params.id}`), { statusCode: 404 });
-        await failpointRestarts.done(`seller:${params.id}`);
+        const spec = specs.get(params.id);
+        if (!spec) throw Object.assign(new Error(`Unknown seller ${params.id}`), { statusCode: 404 });
         if (state.workers.has(params.id)) return { started: false };
-        await startSellerAgain(params.id, { refreshBuyer: body.refreshBuyer !== false });
+        const worker = await startSeller(spec);
+        await writeManifest({ sellers: manifest.sellers.map((seller) => (seller.id === params.id ? { ...seller, process: worker.process, online: true, dhtPort: worker.info.dhtPort, signalingPort: worker.info.signalingPort } : seller)) });
+        if (body.refreshBuyer !== false) await discover([params.id]);
         return { started: true };
       },
       // A seller reads its pricing when it starts, so a new price is set while it is stopped and applies from its next start.
@@ -1016,15 +891,17 @@ async function main() {
         return { pricing };
       },
       'POST /buyer/stop': async () => {
-        await failpointRestarts.cancel('buyer');
         const stopped = await buyerControl.stop();
         await writeManifest({ buyerOnline: false });
         log('Buyer node and proxy stopped (control request)');
         return { stopped };
       },
       'POST /buyer/start': async () => {
-        await failpointRestarts.done('buyer');
-        if (!await startBuyerAgain()) return { started: false };
+        const { started, limits: effectiveBuyerLimits } = await buyerControl.start(manifest.proxyPort);
+        if (!started) return { started: false };
+        const status = await (await fetch(`${manifest.proxyUrl}/_antseed/status`)).json();
+        await writeManifest({ buyerOnline: true, buyerStartedAt: status.startedAt, effectiveBuyerLimits });
+        await discover(manifest.sellers.filter((seller) => state.workers.has(seller.id)).map((seller) => seller.id));
         log('Buyer node and proxy restarted on the same port');
         return { started: true };
       },
@@ -1043,18 +920,6 @@ async function main() {
         state.needAuthLoss = { remaining: count, lost: [] };
         log(`Fault: the buyer loses the next ${count} NeedAuth frame(s) (control request)`);
         return state.needAuthLoss;
-      },
-      'GET /failpoints/:who': ({ params }) => {
-        const file = failpointTarget(params.who);
-        return { spec: readFailpointSpec(file), journal: readFailpointJournal(params.who) };
-      },
-      'POST /failpoints/:who': async ({ params, body }) => {
-        const file = failpointTarget(params.who);
-        const spec = body.clear === true ? null : { ...normalizeFailpointSpec(body.spec), id: `${Date.now()}-${(failpointArmings += 1)}` };
-        // Written whole, then moved into place: the node re-reads the file when it changes and must never see half of it.
-        await saveJson(file, spec ?? { points: {} });
-        log(spec ? `Fail points armed on ${params.who}: ${JSON.stringify(spec.points)} seed=${spec.seed} id=${spec.id}${spec.maxCrashes ? ` maxCrashes=${spec.maxCrashes}` : ''}${spec.graceMs !== undefined ? ` graceMs=${[spec.graceMs].flat().join('-')}` : ''}${spec.restartDelayMs ? ` restartDelayMs=${spec.restartDelayMs.join('-')}` : ''} (control request)` : `Fail points cleared on ${params.who} (control request)`);
-        return { spec };
       },
       'POST /sellers/:id/mock': ({ params, body }) => {
         const mock = state.mocks.get(params.id);
@@ -1113,8 +978,7 @@ async function main() {
         if (!mock) throw Object.assign(new Error(`No mock for seller ${params.id}`), { statusCode: 404 });
         return { requests: mock.state.requests };
       },
-      'POST /shutdown': ({ body }) => {
-        assertShutdownTarget(body, manifest.supervisor);
+      'POST /shutdown': () => {
         setTimeout(() => void shutdown('control request'), 10);
         return { stopping: true };
       },

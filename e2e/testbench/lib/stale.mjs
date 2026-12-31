@@ -1,5 +1,7 @@
-import { acquireLock, killOwned, releaseLock, sameProcess } from './lock.mjs';
+import { acquireLock, killOwned, releaseLock } from './lock.mjs';
 import { readJson, saveJson } from './manifest.mjs';
+
+const sameProcess = (a, b) => (a?.pid ?? null) === (b?.pid ?? null) && (a?.startedAt ?? null) === (b?.startedAt ?? null);
 
 /**
  * Cleans up a testbench whose supervisor is gone (or was just forced down): stops the processes `manifest` records

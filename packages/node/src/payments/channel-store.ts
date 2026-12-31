@@ -27,7 +27,6 @@ import {
   type StoredChannel,
   type StoredChannelServiceTotal,
 } from '@antseed/buyer-core/channel-store-types';
-import { hitFailpointSync } from '@antseed/buyer-core/failpoints';
 
 export interface StoredReceipt {
   id?: number;
@@ -80,8 +79,6 @@ function rowToEndedNotice(row: EndedNoticeRow): EndedChannelNotice {
 
 export class ChannelStore {
   private _db: Database.Database;
-  /** True while a write method runs, so the writes it is made of do not count as writes of their own. */
-  private _writing = false;
 
   // ── Cached prepared statements (compiled once, reused every call) ──
   /** Cached transaction function for updateDeliveredAndInsertReceipt (compiled once). */
@@ -358,27 +355,10 @@ export class ChannelStore {
     };
   }
 
-  /**
-   * Runs one write with a fail point on each side. A write made of other writes (a transaction) is
-   * one write: only the outermost call reaches the points.
-   */
-  private _write<T>(write: () => T): T {
-    if (this._writing) return write();
-    this._writing = true;
-    try {
-      hitFailpointSync('store.before-write');
-      const result = write();
-      hitFailpointSync('store.after-write');
-      return result;
-    } finally {
-      this._writing = false;
-    }
-  }
-
   // ── Channel CRUD ──────────────────────────────────────────────
 
   upsertChannel(channel: StoredChannel): void {
-    this._write(() => this._stmts.upsert.run({
+    this._stmts.upsert.run({
       sessionId: channel.sessionId,
       peerId: channel.peerId,
       role: channel.role,
@@ -414,7 +394,7 @@ export class ChannelStore {
       oneOffRequestId: channel.oneOffRequestId ?? null,
       createdAt: channel.createdAt,
       updatedAt: channel.updatedAt,
-    }));
+    });
   }
 
   getChannel(sessionId: string): StoredChannel | null {
@@ -478,17 +458,15 @@ export class ChannelStore {
 
   updateChannelStatus(sessionId: string, status: ChannelStatus, settledAmount?: string): void {
     const now = Date.now();
-    this._write(() => {
-      if (settledAmount !== undefined) {
-        this._stmts.updateStatusWithAmount.run(status, now, settledAmount, now, sessionId);
-      } else {
-        this._stmts.updateStatus.run(status, now, sessionId);
-      }
-    });
+    if (settledAmount !== undefined) {
+      this._stmts.updateStatusWithAmount.run(status, now, settledAmount, now, sessionId);
+    } else {
+      this._stmts.updateStatus.run(status, now, sessionId);
+    }
   }
 
   updateTokensDelivered(sessionId: string, tokens: string, requestCount: number): void {
-    this._write(() => this._stmts.updateTokens.run(tokens, requestCount, Date.now(), sessionId));
+    this._stmts.updateTokens.run(tokens, requestCount, Date.now(), sessionId);
   }
 
   getMaxNonce(role: ChannelRole): number {
@@ -678,7 +656,7 @@ export class ChannelStore {
    * settled, if any. Returns the stored notice: the one already there, if any.
    */
   addEndedChannelNotice(sessionId: string, channelsAddress: string | null, poolAddress: string | null = null): EndedChannelNotice {
-    this._write(() => this._stmts.addEndedNotice.run(sessionId, channelsAddress, poolAddress, Date.now()));
+    this._stmts.addEndedNotice.run(sessionId, channelsAddress, poolAddress, Date.now());
     return rowToEndedNotice(this._stmts.getEndedNotice.get(sessionId) as EndedNoticeRow);
   }
 
@@ -687,16 +665,16 @@ export class ChannelStore {
    * write, so a crash never leaves an ended channel nobody will be told about.
    */
   endChannelWithNotice(sessionId: string, status: ChannelStatus, settledAmount?: string, poolAddress: string | null = null): EndedChannelNotice {
-    return this._write(() => this._endChannelWithNoticeTxn(sessionId, status, settledAmount, poolAddress));
+    return this._endChannelWithNoticeTxn(sessionId, status, settledAmount, poolAddress);
   }
 
   removeEndedChannelNotice(sessionId: string): void {
-    this._write(() => this._stmts.removeEndedNotice.run(sessionId));
+    this._stmts.removeEndedNotice.run(sessionId);
   }
 
   /** Record a notice's failed attempts so far, and not to try it again before `notBefore`. */
   deferEndedChannelNotice(sessionId: string, failures: number, notBefore: number): void {
-    this._write(() => this._stmts.deferEndedNotice.run(failures, notBefore, sessionId));
+    this._stmts.deferEndedNotice.run(failures, notBefore, sessionId);
   }
 
   /** Up to `limit` notices to try at `now`, the one due longest first. */
@@ -713,7 +691,7 @@ export class ChannelStore {
 
   /** Record that `worker` (lowercase) served a request on `sessionId`. */
   addChannelWorker(sessionId: string, worker: string): void {
-    this._write(() => this._stmts.addChannelWorker.run(sessionId, worker));
+    this._stmts.addChannelWorker.run(sessionId, worker);
   }
 
   /** The workers recorded serving `sessionId`, lowercase. */
@@ -724,7 +702,7 @@ export class ChannelStore {
   // ── Receipt CRUD ──────────────────────────────────────────────
 
   insertReceipt(receipt: Omit<StoredReceipt, 'id'>): void {
-    this._write(() => this._stmts.insertReceipt.run({
+    this._stmts.insertReceipt.run({
       sessionId: receipt.sessionId,
       runningTotal: receipt.runningTotal,
       requestCount: receipt.requestCount,
@@ -732,7 +710,7 @@ export class ChannelStore {
       sellerSig: receipt.sellerSig,
       buyerAckSig: receipt.buyerAckSig,
       createdAt: receipt.createdAt,
-    }));
+    });
   }
 
   getReceipts(sessionId: string): StoredReceipt[] {
@@ -747,26 +725,26 @@ export class ChannelStore {
     requestCount: number,
     receipt: Omit<StoredReceipt, 'id'>,
   ): void {
-    this._write(() => this._updateDeliveredAndInsertReceiptTxn(sessionId, tokens, requestCount, receipt));
+    this._updateDeliveredAndInsertReceiptTxn(sessionId, tokens, requestCount, receipt);
   }
 
   /** Update receipt ack directly by composite key (no load-all-then-filter). */
   updateReceiptAck(sessionId: string, runningTotal: string, requestCount: number, buyerAckSig: string): void {
-    this._write(() => this._stmts.updateReceiptAck.run(buyerAckSig, sessionId, runningTotal, requestCount));
+    this._stmts.updateReceiptAck.run(buyerAckSig, sessionId, runningTotal, requestCount);
   }
 
   // ── Service total CRUD ────────────────────────────────────────
 
   replaceServiceTotals(sessionId: string, totals: Omit<StoredChannelServiceTotal, 'sessionId' | 'updatedAt'>[]): void {
     const updatedAt = Date.now();
-    this._write(() => this._replaceServiceTotalsTxn(
+    this._replaceServiceTotalsTxn(
       sessionId,
       totals.map((total) => ({
         sessionId,
         ...total,
         updatedAt,
       })),
-    ));
+    );
   }
 
   replaceMetadataServiceTotals(sessionId: string, services: readonly SpendingAuthServiceMetadata[] = []): void {
@@ -784,7 +762,7 @@ export class ChannelStore {
       ...total,
       updatedAt,
     }));
-    this._write(() => this._commitAuthorizationTxn(channel, totals));
+    this._commitAuthorizationTxn(channel, totals);
   }
 
   getServiceTotals(sessionId: string): StoredChannelServiceTotal[] {

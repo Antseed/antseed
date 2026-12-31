@@ -1,5 +1,5 @@
 import { type AbstractSigner, Contract, ethers } from 'ethers';
-import { BaseEvmClient, isContractRevert, type ChainFailpointOp } from './base-evm-client.js';
+import { BaseEvmClient, isContractRevert } from './base-evm-client.js';
 
 export interface ChannelsClientConfig {
   rpcUrl: string;
@@ -50,15 +50,6 @@ const CHANNELS_ABI = [
 const SELLER_FACADE_PROBE_ABI = [
   'function channelsAddress() external view returns (address)',
 ] as const;
-
-const FAILPOINT_OPS: Record<string, ChainFailpointOp | undefined> = {
-  reserve: 'reserve',
-  topUp: 'top-up',
-  settle: 'settle',
-  close: 'close',
-  requestClose: 'request-close',
-  withdraw: 'withdraw',
-};
 
 export interface CloseRequestedEvent {
   channelId: string;
@@ -118,10 +109,6 @@ export class ChannelsClient extends BaseEvmClient {
     shared.catch(() => this._forgetProbe(shared));
     this._readAddressPromise = shared;
     return shared;
-  }
-
-  protected override _failpointOp(method: string): ChainFailpointOp | null {
-    return Object.hasOwn(FAILPOINT_OPS, method) ? FAILPOINT_OPS[method]! : null;
   }
 
   private _forgetProbe(probe: Promise<ReadAddress>): void {

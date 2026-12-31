@@ -9,17 +9,14 @@ export const isValidVideoDownloadBytes = (value) => Number.isInteger(value) && v
 export const isValidVideoDownloadCount = (value) => Number.isInteger(value) && value >= 1;
 const SELLER_ID = /^[a-z0-9][a-z0-9-]{0,23}$/;
 export const TARGET_CAPABILITIES = {
-  fork: new Set(['warpTime', 'sellerControl', 'mockControl', 'liveUpstream', 'desktop', 'buyerControl', 'buyerFaults', 'failpoints']),
-  local: new Set(['warpTime', 'sellerControl', 'mockControl', 'liveUpstream', 'desktop', 'buyerControl', 'buyerFaults', 'failpoints', 'sourceContracts']),
+  fork: new Set(['warpTime', 'sellerControl', 'mockControl', 'liveUpstream', 'desktop', 'buyerControl', 'buyerFaults']),
+  local: new Set(['warpTime', 'sellerControl', 'mockControl', 'liveUpstream', 'desktop', 'buyerControl', 'buyerFaults', 'sourceContracts']),
   mainnet: new Set(['desktop', 'realFunds']),
 };
 /** How nodes run: `sdk` builds them from the SDK (the buyer inside the supervisor), `cli` runs real `antseed` CLI processes. */
 export const TESTBENCH_MODES = new Set(['sdk', 'cli']);
-/**
- * Capabilities a mode cannot offer whatever the target: fault hooks reach into an in-process buyer, and fail points
- * are armed by a preload in a node's own process, which can then be killed and restarted alone.
- */
-const MODE_LACKS = { sdk: new Set(['failpoints']), cli: new Set(['buyerFaults']) };
+/** Capabilities a mode cannot offer whatever the target: fault hooks reach into an in-process buyer. */
+const MODE_LACKS = { sdk: new Set(), cli: new Set(['buyerFaults']) };
 
 export function assertMode(mode, label = 'mode') {
   if (!TESTBENCH_MODES.has(mode)) throw new Error(`${label} must be one of ${[...TESTBENCH_MODES].join(', ')}`);
@@ -118,13 +115,9 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
     if (!(Number.isInteger(requestTimeoutMs) && requestTimeoutMs >= 1000 && requestTimeoutMs <= 600_000)) throw new Error('buyer.requestTimeoutMs must be 1000-600000');
     if (mode !== 'cli') throw new Error('buyer.requestTimeoutMs needs mode cli: `antseed buyer start` reads it from the buyer config');
   }
-  if (topology.failpoints !== undefined && typeof topology.failpoints !== 'boolean') throw new Error('topology.failpoints must be true or false');
-  if (topology.failpoints && mode !== 'cli') throw new Error('topology.failpoints needs mode cli: the fail point handler is preloaded into a node\'s own process');
   return {
     mode,
     ...(overrides.trees ? { trees: overrides.trees } : {}),
-    // Left out unless set, so topologies (and their fingerprints) from before fail points read the same.
-    ...(topology.failpoints ? { failpoints: true } : {}),
     sellers,
     buyer: {
       depositMicros: String(microsFromUsdc(depositUsdc, 'depositUsdc')),
@@ -333,9 +326,7 @@ export function validateScenarioModule(mod, name) {
   if (!Array.isArray(requires)) throw new Error(`Scenario ${name} meta.requires must be an array`);
   const budgets = mod.topology?.budgets ?? {};
   for (const [key, max] of Object.entries(budgets)) if (!(Number.isFinite(max) && max > 0)) throw new Error(`Scenario ${name} topology.budgets.${key} must be a positive number`);
-  if (mod.failpointPlan !== undefined && typeof mod.failpointPlan !== 'function') throw new Error(`Scenario ${name} failpointPlan must be a function of the run seed`);
-  if (meta.freshTestbench !== undefined && typeof meta.freshTestbench !== 'boolean') throw new Error(`Scenario ${name} meta.freshTestbench must be a boolean`);
-  return { name, description: meta.description ?? '', targets, requires, ...(meta.freshTestbench ? { freshTestbench: true } : {}), topology: mod.topology, budgets, run: mod.run, ...(mod.failpointPlan ? { failpointPlan: mod.failpointPlan } : {}) };
+  return { name, description: meta.description ?? '', targets, requires, topology: mod.topology, budgets, run: mod.run };
 }
 
 export function assertScenarioSupported(scenario, target, mode = 'sdk') {
@@ -345,7 +336,7 @@ export function assertScenarioSupported(scenario, target, mode = 'sdk') {
   const missing = scenario.requires.filter((capability) => !capabilities.has(capability));
   if (missing.length) throw new Error(`Target ${target} lacks ${missing.join(', ')} required by ${scenario.name}`);
   const unavailable = scenario.requires.filter((capability) => MODE_LACKS[assertMode(mode)].has(capability));
-  if (unavailable.length) throw new Error(`Mode ${mode} lacks ${unavailable.join(', ')} required by ${scenario.name}; run it with --mode ${mode === 'sdk' ? 'cli' : 'sdk'}`);
+  if (unavailable.length) throw new Error(`Mode ${mode} lacks ${unavailable.join(', ')} required by ${scenario.name}; run it with --mode sdk`);
 }
 
 /**
