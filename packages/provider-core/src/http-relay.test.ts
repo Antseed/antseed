@@ -797,8 +797,8 @@ describe('HttpRelay', () => {
       });
 
       describe('over loopback HTTP', () => {
-        /** The relay's answer from three servers, the primary first, or `'still waiting'` after a second. */
-        const withUpstreams = async <T>(listeners: RequestListener[], ask: (config: Partial<RelayConfig>) => Promise<T>): Promise<T | 'still waiting'> => {
+        /** The relay's answer from three servers, the primary first, or `'still waiting'` after `waitMs`. */
+        const withUpstreams = async <T>(listeners: RequestListener[], ask: (config: Partial<RelayConfig>) => Promise<T>, waitMs = 1_000): Promise<T | 'still waiting'> => {
           const servers = listeners.map((listener) => createServer(listener));
           try {
             const [baseUrl, ...backups] = await Promise.all(servers.map(async (server) => {
@@ -808,7 +808,7 @@ describe('HttpRelay', () => {
             fetchMock.mockImplementation(originalFetch);
             const answer = ask({ ...retries, timeoutMs: 5_000, baseUrl: baseUrl!, fallbackUpstreams: backups.map((url) => ({ baseUrl: url })) });
             answer.catch(() => {});
-            return await Promise.race([answer, new Promise<'still waiting'>((resolve) => { setTimeout(resolve, 1_000, 'still waiting'); })]);
+            return await Promise.race([answer, new Promise<'still waiting'>((resolve) => { setTimeout(resolve, waitMs, 'still waiting'); })]);
           } finally {
             for (const server of servers) {
               server.closeAllConnections();
@@ -898,7 +898,7 @@ describe('HttpRelay', () => {
           describe('and keeps that stream open', () => {
             const event = 'event: error\ndata: overloaded\n\n';
             /** What the buyer has once `until` was streamed to it. */
-            const streamedUntil = (until: string, listeners: RequestListener[]) => withUpstreams(listeners, (config) => new Promise((resolve) => {
+            const streamedUntil = (until: string, listeners: RequestListener[], waitMs?: number) => withUpstreams(listeners, (config) => new Promise((resolve) => {
               let head: SerializedHttpResponse | undefined;
               let body = '';
               const relay = new HttpRelay(makeConfig({ retryBaseDelayMs: 1, ...config }), {
@@ -911,7 +911,7 @@ describe('HttpRelay', () => {
                 },
               });
               void relay.handleRequest(makeRequest({ headers: toBuyer }));
-            }));
+            }), waitMs);
 
             for (const status of [429, 503]) {
               for (const [end, fail] of [
@@ -948,6 +948,33 @@ describe('HttpRelay', () => {
                 }
               }
             }
+
+            it.each([[429], [503]])('streams its %i soon, from its first byte, when small heartbeats follow while the held 429 stalls', async (status) => {
+              let endStream = (): void => {};
+              let calls = 0;
+              const answer = await streamedUntil('data: end\n\n', [
+                (req, res) => {
+                  // The relay gives the stalled one up long before its idle timeout.
+                  res.on('close', () => { endStream(); });
+                  stalls(429)(req, res);
+                },
+                (_req, res) => {
+                  calls += 1;
+                  res.writeHead(status, events);
+                  // A 503 is retried first.
+                  if (status === 503 && calls === 1) {
+                    res.end();
+                    return;
+                  }
+                  res.write(event);
+                  const timer = setInterval(() => { res.write(': ping\n\n'); }, 50);
+                  res.on('close', () => { clearInterval(timer); });
+                  endStream = () => { res.write('data: end\n\n'); };
+                },
+              ], 3_000);
+              expect(answer).toMatchObject({ status, skipped: status === 429 ? '1' : undefined, retryAfter: '12' });
+              expect((answer as { body: string }).body).toMatch(/^event: error\ndata: overloaded\n\n(: ping\n\n)+data: end\n\n$/);
+            });
 
             it('streams it, from its first byte, when it is over the limit while the held 429 stalls', async () => {
               const large = `data: ${'x'.repeat(64 * 1024)}\n\n`;

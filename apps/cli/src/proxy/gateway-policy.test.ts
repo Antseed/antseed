@@ -1528,6 +1528,65 @@ for (const stream of [false, true]) {
   }
 }
 
+type LastEmpty = { reply: 'empty' | 'no body' | 'stream'; covered?: boolean; priced?: boolean }
+for (const waiting of ['a free seller', 'a paid seller with a payment session', 'nobody'] as const) {
+  for (const [name, { reply, covered = false, priced = true }, charged] of [
+    ['an empty completion', { reply: 'empty' }, true],
+    ['no body, at a price the buyer does not know,', { reply: 'no body', priced: false }, true],
+    ['a stream without a byte, at a price the buyer does not know,', { reply: 'stream', priced: false }, true],
+    ['an empty completion its free allowance covers', { reply: 'empty', covered: true }, false],
+    ['no body', { reply: 'no body' }, false],
+    ['a stream without a byte', { reply: 'stream' }, false],
+  ] as [string, LastEmpty, boolean][]) {
+    if (charged || waiting !== 'nobody') {
+      test(`gateway-policy automatic routing: after the buyer's 402, with ${waiting} waiting for its retry, ${name} ${charged ? 'may be charged for and gives way to the 402' : 'costs nothing and the busy seller is asked'}`, async (t) => {
+        const price = waiting === 'a free seller' ? 0 : 1
+        const sellers = {
+          ...(waiting === 'nobody' ? {} : { busy: makePeer('a', { input: price, output: price, trust: 95 }) }),
+          unfunded: makePeer('b', { input: 2, output: 2, trust: 90 }),
+          empty: makePeer('c', { input: 3, output: 3, trust: 85, capabilities: allowance }),
+        }
+        if (!priced) delete sellers.empty.providerPricing
+        const h = await startHarness(t, Object.values(sellers))
+        ;(h.proxy as any)._node.getActiveBuyerChannels = () => Object.entries(sellers)
+          .filter(([seller]) => seller !== 'unfunded' && !(seller === 'busy' && price === 0)).map(([, { peerId }]) => ({ peerId, live: true }))
+        const asked: string[] = []
+        const routerSuccesses: string[] = []
+        const nameOf = (peer: PeerInfo): string => Object.entries(sellers).find(([, { peerId }]) => peerId === peer.peerId)![0]
+        ;(h.proxy as any)._node.router.onResult = (peer: PeerInfo, { success }: { success: boolean }) => { if (success) routerSuccesses.push(nameOf(peer)) }
+        const answer = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
+          const seller = nameOf(peer)
+          asked.push(seller)
+          if (seller === 'busy') return freeReply(request, asked.length === 1 ? 429 : 200)
+          if (seller === 'unfunded') return unfunded402(request)
+          const streamed = reply === 'stream'
+          const empty = { choices: [{ message: { role: 'assistant', content: '' } }], usage: { prompt_tokens: 1_000, completion_tokens: 0 } }
+          const response = {
+            requestId: request.requestId, statusCode: 200,
+            headers: { 'content-type': streamed ? 'text/event-stream' : 'application/json', ...(covered ? { 'x-antseed-free-tier': 'covered' } : {}) },
+            body: Buffer.from(reply === 'empty' ? JSON.stringify(empty) : ''),
+          }
+          if (streamed) {
+            callbacks.onResponseStart(response, { streaming: true })
+            callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.alloc(0), done: true })
+          }
+          return response
+        }
+        ;(h.proxy as any)._node.sendRequest = answer
+        ;(h.proxy as any)._node.sendRequestStream = answer
+        const res = await longChat(h, { stream: reply === 'stream' }, withPolicy({ sort: 'trust' }))
+        const before = [...(waiting === 'nobody' ? [] : ['busy']), 'unfunded', 'empty']
+        assert.deepEqual({ status: res.status, retry: res.headers.get('x-should-retry'), asked }, charged
+          ? { status: 402, retry: 'false', asked: before }
+          : { status: 200, retry: null, asked: [...before, 'busy'] })
+        // The client got nothing of it, so its seller gets no success.
+        if (charged) assert.equal(sellerStats(h.proxy, sellers.empty.peerId, 'gpt-5')?.firstTokenMs ?? null, null)
+        if (reply === 'stream') assert.deepEqual(routerSuccesses, charged ? [] : ['busy'])
+      })
+    }
+  }
+}
+
 for (const [name, { first, second, body }, expected] of [
   ['gives way to the buyer\'s 402', { first: [429, 'stream'], second: [402], body: '' }, { status: 402, asked: ['first', 'second', 'first'], routed: false, credited: [] }],
   ['gives way to a busy seller\'s answer', { first: [429, 200], second: ['stream'], body: '' }, { status: 200, asked: ['first', 'second', 'first'], routed: true, credited: ['first'] }],

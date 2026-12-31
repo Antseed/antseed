@@ -132,6 +132,8 @@ export const DEFAULT_UPSTREAM_COOLDOWN_MS = 30_000;
 const MAX_UPSTREAM_COOLDOWN_MS = 5 * 60_000;
 /** The most of a 429's body kept while other upstreams are tried. */
 const MAX_HELD_BODY_BYTES = 64 * 1024;
+/** The longest a last upstream's event stream is kept back for a held 429, however much it sends. */
+const MAX_READ_AHEAD_MS = 1_000;
 
 interface ResolvedUpstream {
   baseUrl: string;
@@ -417,26 +419,32 @@ export class HttpRelay {
     const readUnlessWhole429 = (attempt: UpstreamAttempt): Promise<Uint8Array | undefined> => Promise.race([readUpstreamBody(attempt), whole429Wins()]);
     /**
      * Reads the last upstream's failure, sent as an event stream, ahead of its delivery while a held 429 may
-     * still win: until one does, none is left, or this stream ends, breaks or is over the limit. Whether it ended.
+     * still win: until one does, none is left, the time is up, or this stream ends, breaks or is over the limit. Whether it ended.
      */
     const readAhead = async (attempt: UpstreamAttempt, body: ReadableStream<Uint8Array>): Promise<boolean> => {
       const noneHeld = new Promise<undefined>((resolve) => { announceNoneHeld = () => { resolve(undefined); }; });
-      const settled = Promise.race([whole429Wins(), noneHeld]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeUp = new Promise<undefined>((resolve) => { timer = setTimeout(resolve, MAX_READ_AHEAD_MS, undefined); });
+      const settled = Promise.race([whole429Wins(), noneHeld, timeUp]);
       const reader = body.getReader();
       const reads: Array<ReturnType<typeof reader.read>> = [];
       attempt.readAhead = { reader, reads };
       let bytesLeft = MAX_HELD_BODY_BYTES;
-      while (bytesLeft > 0) {
-        const read = reader.read();
-        reads.push(read);
-        // A read that fails is reported when it is delivered.
-        const result = await Promise.race([read, settled]).catch(() => undefined);
-        if (!result) return false;
-        if (result.done) return true;
-        attempt.refreshTimeout();
-        bytesLeft -= result.value.byteLength;
+      try {
+        while (bytesLeft > 0) {
+          const read = reader.read();
+          reads.push(read);
+          // A read that fails is reported when it is delivered.
+          const result = await Promise.race([read, settled]).catch(() => undefined);
+          if (!result) return false;
+          if (result.done) return true;
+          attempt.refreshTimeout();
+          bytesLeft -= result.value.byteLength;
+        }
+        return false;
+      } finally {
+        clearTimeout(timer);
       }
-      return false;
     };
     try {
       const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
