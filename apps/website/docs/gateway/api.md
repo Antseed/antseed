@@ -410,7 +410,7 @@ If no seller answers, the client pays nothing. x402 client libraries sign a new 
 - **`402` to a request with a payment:** `error` says why. `duplicate_settlement` and `invalid_exact_canton_payment_already_settled` mean that the payment was used before. To get the answer that it bought, the client sends the original request with the same `PAYMENT-SIGNATURE`. After a day, it has to ask you.
 - **A new payment:** the client signs one only after it has checked on Canton that the last one has expired without charging its wallet. The status of a response doesn't prove that.
 
-Before you refund a payment, wait a day, because until then its client can still get the answer. Then look for its ledger transaction in the gateway's log: there is a line with `tx=…` each time the gateway sends the answer. Such a line doesn't prove that the answer arrived.
+Before you refund a payment, wait a day, because until then its client can still get the answer. Then check in the transactions of your Canton party whether the payment settled. The gateway's log can miss that, for example when the facilitator's answer got lost. A line with `tx=…` in the log means that the gateway sent the answer for that transaction, not that it arrived.
 
 ## Advanced: buyer identities {#buyer-identities}
 
