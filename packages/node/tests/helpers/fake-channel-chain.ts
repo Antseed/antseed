@@ -23,7 +23,7 @@ export function fakeChannelChain(client: ChannelsClient, options: {
   buyerAddress: string;
   sellerAddress: string;
   firstSignCap: bigint;
-  /** What the buyer's deposits can still lock: reserve() reverts above it. Default: no limit. */
+  /** What the buyer's deposits can still lock: reserve() and topUp() revert above it. Default: no limit. */
   availableUsdc?: () => bigint;
   /** Runs before each topUp() lands: throw to revert it, or wait to hold it. */
   beforeTopUp?: () => Promise<void>;
@@ -48,6 +48,7 @@ export function fakeChannelChain(client: ChannelsClient, options: {
     await options.beforeTopUp?.();
     const channel = channelOf(channelId);
     if (cumulative > channel.deposit) throw new Error('execution reverted: InvalidAmount');
+    if (options.availableUsdc && newMax - channel.deposit > options.availableUsdc()) throw new Error('execution reverted: InsufficientBalance');
     if (cumulative > channel.settled) channel.settled = cumulative;
     if (channel.settled * 10_000n < channel.deposit * 8_500n) throw new Error('execution reverted: TopUpThresholdNotMet');
     channel.deposit = newMax;

@@ -2290,16 +2290,26 @@ export class BuyerPaymentNegotiator {
         if (!this._bpm.hasAnswersToPay(peerId, sentBefore)) return 'paid';
         if (this._bpm.hasUnclaimableCost(peerId) && Date.now() >= depositCheckAt) {
           // What is signed past the deposit can be claimed once its top-up is locked. A seller that closed the channel
-          // meanwhile can be paid nothing more on it.
+          // meanwhile can be paid nothing more on it. The balance is read before the channel: a top-up not locked by the
+          // later read was not taken out of that balance.
+          const available = await this._readFundsForReserve();
           const onChain = await this._getOnChainSessionState(channelId);
           if (onChain?.exists && this._isLiveChannel(peerId, channelId)) {
             if (this._retireIfNotOpenOnChain(peerId, onChain)) continue;
             await this._bpm.reconcileReserveAmount(peerId, onChain.channel.deposit);
-            // The top-up may never have reached the seller, which then waits for it as well. One it is locking already is
-            // not locked twice.
-            if (!topUpResent && this._isLiveChannel(peerId, channelId) && this._bpm.hasUnclaimableCost(peerId) && this._bpm.hasPendingReserveAuth(peerId)) {
-              topUpResent = true;
-              await this._bpm.resendPendingReserveAuth(peerId, this.getOrCreatePaymentMux(peerId, conn));
+            const session = this._bpm.getActiveSession(peerId);
+            if (session?.sessionId === channelId && this._bpm.hasUnclaimableCost(peerId) && this._bpm.hasPendingReserveAuth(peerId)) {
+              const { deposit } = onChain.channel;
+              const uncovered = available !== null && available < this._bpm.getReserveCeiling(peerId) - deposit;
+              // The top-up may never have reached the seller, nor the payment it needs to lock that. One it is locking
+              // already is not locked twice.
+              if (!topUpResent) {
+                topUpResent = true;
+                const pmux = this.getOrCreatePaymentMux(peerId, conn);
+                if (this._bpm.getHighestSignedAmount(session) <= deposit) await this._bpm.resendSpendingAuthOnceStored(session, pmux);
+                if (this._isLiveChannel(peerId, channelId)) await this._bpm.resendPendingReserveAuth(peerId, pmux);
+              }
+              if (uncovered) return 'unfunded';
             }
           }
           depositCheckAt = Date.now() + DEPOSIT_CHECK_MS;

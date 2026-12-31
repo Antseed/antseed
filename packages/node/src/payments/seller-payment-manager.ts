@@ -3789,21 +3789,39 @@ export class SellerPaymentManager {
    * and for the buyer's auths for them: a close must claim that work, not only
    * what was accepted before. Spend the chain has already settled
    * (`onChainSettled`) needs no auth, so nothing is awaited for it.
+   *
+   * The auth awaited can be what a top-up waited for: the buyer signs only up to
+   * the deposit until that lands. Spend above the deposit waits for a top-up
+   * that runs, and then for its auth, each for a limited time. One that fails
+   * for good blocks the channel first, which ends the wait. A close after a
+   * restart's ask does not wait so: it stops for that top-up instead.
    */
   private async _drainForClose(buyerPeerId: string, channelId: string, onChainSettled = 0n): Promise<void> {
     const drainDeadline = Date.now() + IDLE_CLOSE_DRAIN_MS;
-    while (this.hasInFlightRequests(buyerPeerId) && Date.now() < drainDeadline) {
-      await new Promise((resolve) => setTimeout(resolve, IDLE_CLOSE_POLL_MS));
-    }
-    // The buyer's auths for the work just finished are still on the wire or
-    // queued behind the lock: close at them, not at what was accepted before.
-    await this.waitForPendingAuths(buyerPeerId);
-    const spent = this._spent.get(channelId) ?? 0n;
-    const ceiling = this._reserveMax.get(channelId) ?? 0n;
-    const claimable = ceiling > 0n && spent > ceiling ? ceiling : spent;
-    if ((this._acceptedCumulative.get(channelId) ?? 0n) < claimable && claimable > onChainSettled) {
-      await this.awaitAcceptedAtLeast(channelId, claimable, CLOSE_CATCH_UP_WAIT_MS);
+    let topUpDeadline: number | undefined;
+    let awaited = 0n;
+    for (;;) {
+      while (this.hasInFlightRequests(buyerPeerId) && Date.now() < drainDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, IDLE_CLOSE_POLL_MS));
+      }
+      // The buyer's auths for the work just finished are still on the wire or
+      // queued behind the lock: close at them, not at what was accepted before.
       await this.waitForPendingAuths(buyerPeerId);
+      const spent = this._spent.get(channelId) ?? 0n;
+      const ceiling = this._reserveMax.get(channelId) ?? 0n;
+      const claimable = ceiling > 0n && spent > ceiling ? ceiling : spent;
+      const afterRestart = this._restartCloses.has(channelId);
+      if ((this._acceptedCumulative.get(channelId) ?? 0n) < claimable && claimable > onChainSettled
+        && (awaited === 0n || (claimable > awaited && !afterRestart))) {
+        awaited = claimable;
+        await this.awaitAcceptedAtLeast(channelId, claimable, CLOSE_CATCH_UP_WAIT_MS);
+      } else if (spent > claimable && !afterRestart && this.isTopUpRunning(channelId) && !this._blockedChannels.has(channelId)
+        && Date.now() < (topUpDeadline ??= Date.now() + OVER_CEILING_AUTH_WAIT_MS)) {
+        await new Promise((resolve) => setTimeout(resolve, PENDING_TOP_UP_POLL_MS));
+      } else if (!this.hasInFlightRequests(buyerPeerId) || Date.now() >= drainDeadline) {
+        // A channel that a top-up extended took no request meanwhile.
+        return;
+      }
     }
   }
 

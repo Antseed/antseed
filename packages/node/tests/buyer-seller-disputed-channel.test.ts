@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupBuyerSellerStack, type BuyerSellerStack } from './helpers/buyer-seller-stack.js';
 import { CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-store.js';
+import { DepositsClient } from '../src/payments/evm/deposits-client.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
@@ -771,12 +772,16 @@ describe('a channel whose seller charges for a refused image', () => {
       expect(stack.topUp).toHaveBeenCalledTimes(1);
     }, 60_000);
 
-    it('is signed up to its deposit first when its top-up waits for that, and for the rest once topped up', async () => {
+    /**
+     * Two images are paid, four more are owed and one is refused: more than the deposit in all. The buyer topped up early,
+     * which the seller cannot lock before most of the deposit is signed. It holds a payment for the first two only.
+     */
+    const waitingTopUp = async (outside: bigint, options?: SetupOptions) => {
       let finish = (): void => {};
       const finished = new Promise<void>((resolve) => { finish = resolve; });
       const started = new Set<string>();
-      const stack = setup(['wrong'], 4n * DEPOSIT, {
-        takesNoClose: true,
+      const stack = setup(['wrong'], outside, {
+        ...options,
         beforeAnswer: async (requestId) => {
           if (!requestId.startsWith('running')) return;
           started.add(requestId);
@@ -787,22 +792,35 @@ describe('a channel whose seller charges for a refused image', () => {
       expect(await next(stack, 'paid 1')).toBe(200);
       const running = [1, 2, 3, 4].map((n) => stack.send(image(`running ${n}`)));
       await vi.waitFor(() => expect(started.size).toBe(4));
-      // With so many running the buyer tops up early: the seller cannot lock that yet.
       expect(await next(stack, 'paid 2')).toBe(200);
       const first = [...stack.chain.keys()][0]!;
       expect(stack.buyer.hasPendingReserveAuth(sellerPeerId)).toBe(true);
-      expect(stack.chain.get(first)!.deposit).toBe(RESERVE);
-      expect(stack.buyer.getCumulativeAmount(sellerPeerId)).toBe(2n * COST);
+      const topped = stack.buyer.getReserveCeiling(sellerPeerId);
+      expect(topped).toBeGreaterThan(OWED);
 
-      // The seller's prompts for the others are lost.
-      vi.spyOn(stack.buyer, 'handleNeedAuth').mockResolvedValue(undefined);
-      vi.spyOn(stack.seller, 'closeSessionWhenIdle').mockResolvedValue(undefined as never);
+      // The seller's prompts for the others are lost, and it closes nothing by itself until `asUsual`.
+      const held = [
+        vi.spyOn(stack.buyer, 'handleNeedAuth').mockResolvedValue(undefined),
+        vi.spyOn(stack.seller, 'closeSessionWhenIdle').mockResolvedValue(undefined as never),
+        vi.mocked(stack.seller.awaitAcceptedAtLeast),
+      ];
       expect(await next(stack, 'wrong')).toBe(502);
       finish();
       for (const answer of running) expect((await answer).statusCode).toBe(200);
       await stack.settle();
       expect(stack.buyer.getCumulativeAmount(sellerPeerId)).toBe(2n * COST);
+      expect(stack.chain.get(first)!.deposit).toBe(RESERVE);
+      return { stack, first, topped, asUsual: () => { for (const spy of held) spy.mockRestore(); } };
+    };
+    const OWED = 6n * COST;
+    /** Sends requests until one is answered, as a client does that is told to retry. */
+    const untilServed = async (stack: BuyerSellerStack): Promise<void> => {
+      for (let i = 1; i <= 20; i += 1) if (await next(stack, `right ${i}`) === 200) return;
+      expect.fail('no request was served');
+    };
 
+    it('is signed up to its deposit first when its top-up waits for that, and for the rest once topped up', async () => {
+      const { stack, first, topped } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
       const signed: bigint[][] = [];
       stack.onSpendingAuth = (payload, send) => {
         const amount = BigInt(payload.cumulativeAmount);
@@ -811,11 +829,95 @@ describe('a channel whose seller charges for a refused image', () => {
         send();
       };
       expect(await next(stack, 'right')).toBe(200);
-      const topped = stack.chain.get(first)!.deposit;
-      expect(topped).toBeGreaterThan(RESERVE);
-      expect(signed).toEqual([[RESERVE, RESERVE], [6n * COST, topped]]);
-      expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: 6n * COST, status: 2 });
+      expect(signed).toEqual([[RESERVE, RESERVE], [OWED, topped]]);
+      expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: OWED, status: 2 });
       expect(stack.chain.size).toBe(2);
+    }, 60_000);
+
+    it.each([
+      ['at once', 0, true], ['at once', 0, false], ['after 300 ms', 300, true], ['after 300 ms', 300, false], ['after 3 seconds', 3_000, true],
+    ])('is closed by its seller only once all is paid when the top-up lands %s (%i ms, takes no close requests: %s)', async (_name, delayMs, takesNoClose) => {
+      const { stack, first, topped, asUsual } = await waitingTopUp(4n * DEPOSIT, { takesNoClose });
+      asUsual();
+      const land = stack.topUp.getMockImplementation()!;
+      stack.topUp.mockImplementation(async (...args: unknown[]) => {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        return land(...args);
+      });
+      await untilServed(stack);
+      await vi.waitFor(() => expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: OWED, status: 2 }), 10_000);
+      expect(stack.topUp).toHaveBeenCalledTimes(1);
+    }, 60_000);
+
+    it.each(['fails for good', 'lands, and the buyer pays nothing more'])('is closed by its seller at what is signed when the top-up %s', async (how) => {
+      const { stack, first, asUsual } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
+      asUsual();
+      if (how === 'fails for good') stack.topUp.mockRejectedValue(new Error('execution reverted: InsufficientBalance'));
+      stack.onSpendingAuth = (payload, send) => {
+        if (payload.channelId !== first || BigInt(payload.cumulativeAmount) <= RESERVE) send();
+      };
+      await next(stack, 'right');
+      await vi.waitFor(() => expect(stack.chain.get(first)).toMatchObject({ settled: RESERVE, status: 2 }), 15_000);
+      expect(stack.topUp).toHaveBeenCalledTimes(1);
+    }, 60_000);
+
+    it.each(['is lost once', 'cannot be sent once', 'is lost until a restart'])('is topped up after all when the payment that needs %s', async (how) => {
+      const { stack, first, topped } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
+      let failures = 0;
+      stack.onSpendingAuth = (payload, send) => {
+        if (payload.channelId !== first || payload.reserveSalt || (failures > 0 && how !== 'is lost until a restart')) return send();
+        failures += 1;
+        if (how === 'cannot be sent once') throw new Error('connection closed');
+      };
+      if (how === 'is lost until a restart') {
+        expect(await next(stack, 'early')).toBe(503);
+        expect(stack.seller.getAcceptedCumulative(first)).toBe(2n * COST);
+        stack.restartBuyer();
+        await stack.reconcile();
+        stack.onSpendingAuth = null;
+      }
+      expect(await next(stack, 'right')).toBe(200);
+      expect(failures).toBeGreaterThan(0);
+      expect(stack.chain.get(first)).toEqual({ deposit: topped, settled: OWED, status: 2 });
+      expect(stack.topUp).toHaveBeenCalledTimes(1);
+    }, 60_000);
+
+    it.each([['without', false], ['with', true]])('ends a request with a 402 while the deposits no longer cover its top-up, %s a restart', async (_name, restarted) => {
+      const { stack, first } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
+      stack.addDeposit(-4n * DEPOSIT);
+      expect(await next(stack, 'short')).toBe(402);
+      if (restarted) {
+        stack.restartBuyer();
+        await stack.reconcile();
+      }
+      expect(await next(stack, 'still short')).toBe(402);
+      expect(stack.chain.get(first)).toMatchObject({ deposit: RESERVE, status: 1 });
+      expect(stack.signedByChannel().get(first)).toBe(RESERVE);
+
+      stack.addDeposit(4n * DEPOSIT);
+      expect(await next(stack, 'right')).toBe(200);
+      expect(stack.chain.get(first)).toMatchObject({ settled: OWED, status: 2 });
+    }, 60_000);
+
+    it.each(['cannot be read', 'is read after the top-up was locked'])('ends a request with no 402 when the balance %s', async (how) => {
+      const { stack, first, topped } = await waitingTopUp(4n * DEPOSIT, { takesNoClose: true });
+      // The deposits hold just what the top-up needs.
+      stack.addDeposit(topped - RESERVE - 4n * DEPOSIT);
+      const read = vi.mocked(DepositsClient.prototype.getBuyerBalance);
+      const balance = read.getMockImplementation()!;
+      const seen: number[] = [];
+      read.mockImplementation(async function (this: DepositsClient, address: string) {
+        if (stack.chain.get(first)!.status !== 1) return balance.call(this, address);
+        if (how === 'cannot be read') throw new Error('rpc unavailable');
+        // The first read waits until the seller has locked the top-up, which took all there was.
+        await vi.waitFor(() => expect(stack.chain.get(first)!.deposit).toBeGreaterThan(RESERVE), 1_500);
+        const result = await balance.call(this, address);
+        seen.push(Number(result.available));
+        return result;
+      });
+      expect(await next(stack, 'right')).not.toBe(402);
+      if (how !== 'cannot be read') expect(seen[0]).toBeLessThan(Number(RESERVE));
+      expect(stack.chain.get(first)!.settled).toBeGreaterThanOrEqual(RESERVE);
     }, 60_000);
 
     it('is paid for an answer still to come when the seller calls it used up, with all before it signed', async () => {
