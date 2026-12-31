@@ -66,6 +66,7 @@ import {
   type TeeReferenceRoute,
   dropTeeSeller,
   findTeeSeller,
+  hasOtherTeeSeller,
   type TeeReferenceSearch,
 } from './tee-reference.js'
 import { ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, INPUT_TOKENS_HEADER, OUTPUT_PRICE_HEADER, OUTPUT_TOKENS_HEADER } from '../proxy/pricing-headers.js'
@@ -232,7 +233,7 @@ interface ReferenceCachedTerminalEmptyV1 extends ReferenceCachedResponseBaseV1 {
   detail: string
 }
 
-/** A paid answer whose attestation could not be read: its question stays unanswered, and is bought from no source again. */
+/** A paid answer whose attestation could not be read, or a paid reply that is an error: its question stays unanswered, and is bought from no source again. */
 interface ReferenceCachedUnprovenV1 extends ReferenceCachedResponseBaseV1 {
   outcome: 'unproven'
   detail: string
@@ -2621,7 +2622,9 @@ function createReferenceQuery(input: {
         if (!retryable || attempt >= input.retryCount + 1) {
           input.log?.(`reference request failed for ${model} (${purpose}) after ${elapsedSeconds}s, attempt ${attempt}/${input.retryCount + 1}: ${asError(error).message}`)
           const failed = !(error instanceof ReferenceRequestBudgetError || error instanceof EmptyReferenceResponseError)
-          const left = route.tee && failed && await input.leaveAttestedRoute?.(model, error)
+          // A seller that charged for an error was dropped: the next questions go to another one while there is one.
+          const search = error instanceof BilledFailureError ? teeSearchOf(route) : null
+          const left = route.tee && failed && !(search && await hasOtherTeeSeller(search, input.fetchFn)) && await input.leaveAttestedRoute?.(model, error)
           // A paid question goes to no other source, only the ones after it do.
           if (!left || isPaidUnproven(error)) throw error
           return askInstead(error)
@@ -3282,7 +3285,7 @@ async function postChatCompletion(
     throw controller.signal.aborted ? late() : error
   })
   const unasked = (): Error => new TeeReferenceError(`choosing and checking the reference seller timed out after ${timeoutMs}ms`, { retryable: true })
-  let paidAnswer: { body: string; headers: Headers } | null = null
+  let reply: { body: string; headers: Headers } | null = null
   try {
     if (search) {
       tee = await inTime(findTeeSeller(search, fetchFn, limit), unasked)
@@ -3320,9 +3323,11 @@ async function postChatCompletion(
         { cause: error },
       )
     }
+    reply = { body: '', headers: response.headers }
     let responseBody: string
     try {
       responseBody = await response.text()
+      reply.body = responseBody
     } catch (error) {
       // OpenRouter sends 200 and keep-alive padding at once, so a slow answer times out here.
       if (controller.signal.aborted) throw new ReferenceTimeoutError(timeoutMs)
@@ -3330,7 +3335,6 @@ async function postChatCompletion(
     }
     const nonce = response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)
     const cover = { nonce, protocol: response.headers.get(ANTSEED_SERVICE_PROTOCOL_HEADER) }
-    if (response.ok) paidAnswer = { body: responseBody, headers: response.headers }
     let attestation: string | undefined
     if (tee && response.ok) {
       attestation = await assertPaidAnswer(tee, cover, fetchFn, limit)
@@ -3407,9 +3411,18 @@ async function postChatCompletion(
     }
     return completion
   } catch (error) {
-    if (error instanceof UnprovenAnswerError && paidAnswer) error.usage = paidUsage(anthropic, paidAnswer.body, paidAnswer.headers)
+    // Whatever became of the reply for its client, the buyer proxy says what it was billed.
+    const usage = tee && reply ? paidUsage(anthropic, reply.body, reply.headers) : undefined
+    if (error instanceof UnprovenAnswerError) error.usage = usage
     // A caller that stopped says nothing about the seller.
-    throw search && tee && !signal?.aborted ? afterSellerFailure(search, tee, error) : error
+    const failure = search && tee && !signal?.aborted ? afterSellerFailure(search, tee, error) : error
+    const isAnswer = error instanceof UnprovenAnswerError || error instanceof EmptyReferenceResponseError || error instanceof ReferenceUsageMissingError
+    if (!usage || !reply || isAnswer || !isCharged(usage, reply.headers)) throw failure
+    // Also after a refusal of the question, which another seller may answer: this one could charge for every next one too.
+    if (search && tee && !signal?.aborted && !isContentFilterRefusal(error)) dropTeeSeller(search, tee)
+    const billed = new BilledFailureError(`the seller charged for a reply that is no answer: ${asError(error).message}`)
+    billed.usage = usage
+    throw billed
   } finally {
     clearTimeout(timeout)
   }
@@ -3435,16 +3448,26 @@ function billedTokens(headers: Headers, name: string): number {
   return nonNegativeInteger(Number(headers.get(name))) ?? 0
 }
 
-/** What an attested seller's answer used and cost, whether or not it counts. */
-function paidUsage(anthropic: boolean, responseBody: string, headers: Headers): UnprovenAnswerError['usage'] {
+/** Whether the buyer was charged for a reply: by the cost the buyer proxy names, or when it names none, by the tokens. */
+function isCharged({ inputTokens, outputTokens }: { inputTokens: number; outputTokens: number }, headers: Headers): boolean {
+  const cost = Number.parseFloat(headers.get(ESTIMATED_COST_HEADER) ?? '')
+  return Number.isFinite(cost) ? cost > 0 : inputTokens + outputTokens > 0
+}
+
+/** What an attested seller's reply used and cost, whether or not it counts. */
+function paidUsage(anthropic: boolean, responseBody: string, headers: Headers): NonNullable<UnprovenAnswerError['usage']> {
   const charged = chargedPrice(headers)
   let usage: { inputTokens: number | null; outputTokens: number | null } = { inputTokens: null, outputTokens: null }
   try {
     usage = parseCompletion(anthropic, responseBody)
   } catch {
-    // Unreadable: only its price is known.
+    // Unreadable: only what it was billed by is known.
   }
-  return { inputTokens: usage.inputTokens ?? 0, outputTokens: usage.outputTokens ?? 0, ...(charged ? { charged } : {}) }
+  return {
+    inputTokens: usage.inputTokens ?? billedTokens(headers, INPUT_TOKENS_HEADER),
+    outputTokens: usage.outputTokens ?? billedTokens(headers, OUTPUT_TOKENS_HEADER),
+    ...(charged ? { charged } : {}),
+  }
 }
 
 function parseCompletion(anthropic: boolean, responseBody: string): {
@@ -3609,6 +3632,11 @@ function isContentFilterRefusal(error: unknown): boolean {
  * Asked again it often answers, so it's retried; once the retries are spent the batch goes
  * unanswered, as in the KBF reference code (`query_api` returns None), instead of ending the build.
  */
+/** An attested seller charged for a reply that is an error: as for a paid answer that is not proven, its question is not asked again. */
+class BilledFailureError extends UnprovenAnswerError {
+  override name = 'BilledFailureError'
+}
+
 /** An answer without token usage: no count of its own (`completion` has the billed one, if any), but it stays readable (`askReferenceReplies`). */
 class ReferenceUsageMissingError extends Error {
   /** `isPaid`: an attested seller gave it, and the buyer paid for it by an estimate. */

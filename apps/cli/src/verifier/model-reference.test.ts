@@ -1265,6 +1265,45 @@ test('a build counts paid answers without token usage, with what they cost, and 
   assert.equal(h.buyer.asked.length, usual.buyer.asked.length)
 })
 
+test('a build asks no question again whose seller charged for an error, and counts what it cost', async (context) => {
+  let answered = 0
+  const lost: string[] = []
+  const h = await contrastBuild(context, { answer: (_prompt, _model, body) => {
+    answered += 1
+    // The first thinking check, and a question of the audited model later.
+    if (answered !== 1 && !(body.model === TEE_SERVICE && answered > 30 && lost.length === 1)) return undefined
+    lost.push(questionOf(JSON.stringify(body)) + String(body.model) + JSON.stringify(body.reasoning ?? null))
+    return { raw: JSON.stringify({ error: { code: 502, message: 'upstream failed' }, usage: { prompt_tokens: 70, completion_tokens: 20 } }) }
+  } })
+  const built = await h.build()
+  assert.equal(lost.length, 2)
+  const asked = h.buyer.asked.map(({ body }) => questionOf(JSON.stringify(body)) + body.model + JSON.stringify((body as { reasoning?: unknown }).reasoning ?? null))
+  for (const question of lost) assert.equal(asked.filter((other) => other === question).length, 1)
+  const [, question] = lost
+  assert.ok(h.endpointAsked.every((body) => !question!.startsWith(questionOf(JSON.stringify(body)))))
+  assert.equal((await paidIn(h.directory)).lost, 2)
+  await assertAllPaidFor(h, built.cost)
+})
+
+test('a new question set is built at referenceEndpoint after one time limit when no seller\'s attestation can be read', async (context) => {
+  const others = ['1', '2', '3', '4'].map((digit) => ({
+    peerId: digit.repeat(40), verdict: attestedVerdict('upstream-test', digit.repeat(64)), pricing: { inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.1 },
+  }))
+  const h = await contrastBuild(context, { others, config: { referenceBatchRetryCount: 0 } })
+  // 90 and 40 seconds become 450 and 200 ms.
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  context.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(ms / 200))
+  let checked = 0
+  h.local.fetchFn = (url, init) => {
+    if (!String(url).includes('/_antseed/verification')) return fetch(url, init)
+    checked += 1
+    return new Promise((_resolve, reject) => { init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }) })
+  }
+  assert.deepEqual(sourceOf(await h.build()), ['test-source', false])
+  assert.ok(checked <= 3, `${checked} of 5 sellers were checked`)
+  assert.equal(h.buyer.asked.length, 0)
+})
+
 test('a build that may move to referenceEndpoint asks nothing before that has a price of its own', async (context) => {
   const h = await contrastBuild(context)
   delete h.config.models![MODEL]!.pricing

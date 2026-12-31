@@ -67,7 +67,7 @@ const VENICE_IDS: ReadonlyMap<string, string> = new Map([
   ['openai/gpt-6.2-sol', 'openai-gpt-62-sol'],
 ])
 const CONTROL_TIMEOUT_MS = 40_000
-/** The most the check before the first question may take, whoever still waits for it. */
+/** The most the check before the first question may take, whoever still waits for it, and the most a search for a seller may, however many it checks. */
 const PREFLIGHT_TIMEOUT_MS = 90_000
 /** How long a seller that failed is asked only after the others. */
 const FAILED_LAST_MS = 30 * 60_000
@@ -169,7 +169,9 @@ export function judgeTeeReference(
 function isExactModel(attested: string, audited: string, origin: string): boolean {
   if (origin === VENICE && VENICE_IDS.get(audited.toLowerCase()) === attested) return true
   const plain = (id: string): string => id.replace(/[A-Z]/g, (letter) => letter.toLowerCase()).replaceAll('.', '-')
-  const [, maker, model] = /^(?:([^/]+)\/)?(.+)$/.exec(plain(audited))!
+  const named = /^(?:([^/]+)\/)?(.+)$/.exec(plain(audited))
+  if (!named) return false
+  const [, maker, model] = named
   const makers = maker ? [maker, ...(MAKER_NAMES[maker] ?? [])] : []
   return [model, ...makers.flatMap((name) => [`${name}/${model}`, `${name}-${model}`])].includes(plain(attested))
 }
@@ -301,9 +303,8 @@ export async function attestReference(route: TeeReferenceRoute, fetchFn: typeof 
   await untilAborted(gate.ready, signal, 'the wait for the reference seller\'s attestation was cancelled')
 }
 
-/** The upstream the seller is attested to use as this reference now, never from an earlier check of this process. */
-export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn: typeof fetch): Promise<AttestedUpstream> {
-  const signal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)
+/** The upstream the seller is attested to use as this reference now, never from an earlier check of this process. `signal`: when to give up, by default after `PREFLIGHT_TIMEOUT_MS`. */
+export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)): Promise<AttestedUpstream> {
   const known = await readEvidence(route, fetchFn, signal)
   if (isFreshSellerNodeEvidence(known)) return accept(route, gateOf(route), known)
   await checkSeller(route, fetchFn, signal)
@@ -417,23 +418,38 @@ export function dropTeeSeller(search: TeeReferenceSearch, seller: TeeReferenceRo
   choices.delete(choiceKey(search))
 }
 
+/** Whether a seller qualifies now that has not failed lately. */
+export async function hasOtherTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch): Promise<boolean> {
+  try {
+    return !failedLately(search, (await findTeeSeller(search, fetchFn)).peerId)
+  } catch {
+    return false
+  }
+}
+
+/** When the seller failed within the last `FAILED_LAST_MS`, else 0. */
+function failedLately(search: TeeReferenceSearch, peerId: string): number {
+  const at = failuresOf(search).get(peerId) ?? -Infinity
+  return performance.now() - at < FAILED_LAST_MS ? at : 0
+}
+
 async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
   const { maxPrice, ...wanted } = search
-  /** When the seller failed within the last `FAILED_LAST_MS`, else 0. */
-  const failedAt = (peerId: string): number => {
-    const at = failuresOf(search).get(peerId) ?? -Infinity
-    return performance.now() - at < FAILED_LAST_MS ? at : 0
-  }
-  const sellers = (await teeSellers(search, fetchFn)).map((seller) => ({ ...seller, failedAt: failedAt(seller.peerId) }))
+  // For all sellers together: ones that never answer must not add up.
+  const limit = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS)
+  const sellers = (await teeSellers(search, fetchFn, limit)).map((seller) => ({ ...seller, failedAt: failedLately(search, seller.peerId) }))
     .sort((left, right) => left.failedAt - right.failedAt || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
   const refused: string[] = []
   let retryable = sellers.length === 0
   for (const { peerId } of sellers) {
     const route = { ...wanted, peerId }
     try {
-      await currentAttestedUpstream(route, fetchFn)
+      await currentAttestedUpstream(route, fetchFn, limit)
       return route
     } catch (error) {
+      if (limit.aborted) {
+        throw new TeeReferenceError(`the search for a TEE seller that can be the reference for ${search.upstreamModel} took too long`, { retryable: true })
+      }
       if (!(error instanceof TeeReferenceError)) throw error
       refused.push(error.message)
       retryable ||= error.retryable
@@ -444,10 +460,10 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
 }
 
 /** The sellers that say they run in a TEE and offer the service within the price; their attestation is still to be judged. */
-async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fetchFn: typeof fetch): Promise<Array<{ peerId: string; price: number }>> {
+async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fetchFn: typeof fetch, signal: AbortSignal): Promise<Array<{ peerId: string; price: number }>> {
   let peers: PeerInfo[]
   try {
-    const response = await fetchFn(`${new URL(baseUrl).origin}/_antseed/peers`, { signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS) })
+    const response = await fetchFn(`${new URL(baseUrl).origin}/_antseed/peers`, { signal: AbortSignal.any([AbortSignal.timeout(CONTROL_TIMEOUT_MS), signal]) })
     if (!response.ok) throw new Error(`it answered ${response.status}`)
     peers = (await response.json() as { peers: typeof peers }).peers
   } catch (error) {

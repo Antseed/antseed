@@ -93,12 +93,12 @@ export function losingAnswer(picks: (body: string) => boolean): { fetchFn: typeo
   return { fetchFn, lost: () => lost }
 }
 
-/** `fetch`, and what the buyer proxy says each answer cost, in USD micros. */
+/** `fetch`, and what the buyer proxy says each reply cost, in USD micros. */
 export function countingCharges(): { fetchFn: typeof fetch; charges: number[] } {
   const charges: number[] = []
   const fetchFn: typeof fetch = async (url, init) => {
     const reply = await fetch(url, init)
-    if (reply.ok && String(url).endsWith('/chat/completions')) charges.push(Math.round(Number(reply.headers.get('x-antseed-estimated-cost-usd')) * 1_000_000))
+    if (String(url).endsWith('/chat/completions')) charges.push(Math.round(Number(reply.headers.get('x-antseed-estimated-cost-usd')) * 1_000_000))
     return reply
   }
   return { fetchFn, charges }
@@ -111,15 +111,15 @@ export async function onOtherPort(buyer: TeeBuyer): Promise<{ port: number; fetc
   return { port, fetchFn: (url, init) => fetch(String(url).replace(`127.0.0.1:${port}/`, `127.0.0.1:${buyer.port}/`), init) }
 }
 
-export type SellerReply = string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { content: string; omitsUsage: true } | { statusCode: number }
+export type SellerReply = string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { content: string; omitsUsage: true } | { statusCode: number } | { raw: string }
 
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
-export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => SellerReply | Promise<SellerReply>, options: { others?: OtherSeller[]; namesAttestation?: boolean; services?: string[] } = {}): Promise<TeeBuyer> {
+export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => SellerReply | Promise<SellerReply>, options: { others?: OtherSeller[]; namesAttestation?: boolean; services?: string[]; protocol?: 'anthropic-messages' } = {}): Promise<TeeBuyer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-tee-reference-'))
   const peer: PeerInfo = {
     peerId: TEE_PEER as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['openai'], capabilities: ['verifier.antseed-verifier'],
     providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
-    providerServiceApiProtocols: { openai: { services: Object.fromEntries([TEE_SERVICE, ...options.services ?? []].map((service) => [service, ['openai-chat-completions'] as const])) } },
+    providerServiceApiProtocols: { openai: { services: Object.fromEntries([TEE_SERVICE, ...options.services ?? []].map((service) => [service, [options.protocol ?? 'openai-chat-completions']])) } },
   }
   const others = options.others ?? []
   const peers = [peer, ...others.map(({ peerId, pricing }) => ({ ...peer, peerId: peerId as PeerInfo['peerId'], providerPricing: { openai: { defaults: pricing } } }))]
@@ -138,6 +138,7 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
       if (statusCode) return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(statusCode === 400 ? `{"error":{"message":"${'unknown model '.repeat(12)}","code":"model_not_found"}}` : '{"error":{"message":"overloaded"}}') }
       const reply = await answer(body.messages.at(-1)!.content, body.max_tokens ?? 0, body.model, body)
       if (typeof reply === 'object' && 'statusCode' in reply) return { requestId: request.requestId, statusCode: reply.statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"overloaded"}}') }
+      if (typeof reply === 'object' && 'raw' in reply) return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(reply.raw) }
       const { content, provider, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2, provider: undefined }
         : 'omitsUsage' in reply ? { ...reply, provider: undefined } : reply
       return {

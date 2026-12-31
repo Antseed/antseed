@@ -906,6 +906,109 @@ test('a check that needs the token usage of an answer does not buy a paid one ag
   assert.equal(buyer.asked.length, 2)
 })
 
+/** A seller's 200 that says it failed, as its client gets it from a chat seller (200) and translated from an Anthropic one (424). */
+const FAILED_REPLIES = [
+  { status: 200, protocol: undefined, path: 'chat/completions', failed: (isCharged: boolean) => JSON.stringify({
+    error: { code: 502, message: 'upstream failed' }, ...(isCharged ? { usage: { prompt_tokens: 70, completion_tokens: 20 } } : {}),
+  }), answered: (text: string) => JSON.stringify({ choices: [{ message: { content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } }) },
+  { status: 424, protocol: 'anthropic-messages', path: 'messages', failed: (isCharged: boolean) => JSON.stringify({
+    type: 'error', error: { type: 'api_error', message: 'upstream failed' }, ...(isCharged ? { usage: { input_tokens: 70, output_tokens: 20 } } : {}),
+  }), answered: (text: string) => JSON.stringify({
+    id: 'm', type: 'message', role: 'assistant', model: 'glm-5.3', content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 7, output_tokens: 2 },
+  }) },
+] as const
+
+for (const { status, protocol, path, failed, answered } of FAILED_REPLIES) {
+  const url = `${VENICE}/v1/${path}`
+  const upstream = { protocol: protocol ?? 'openai-chat-completions', endpoint: url, model: 'glm-5.3' }
+  const on = enrolledOn(`trusted:antseed-tee:${url}:glm-5.3`, upstream)
+  const verdict = (digit: string) => attestedVerdict('glm-5.3', nonce(digit), { provider: { endpoint: { protocol: upstream.protocol, url } } })
+  const next = 'f'.repeat(40)
+  const calibrated = async (context: TestContext, options: { isCharged: boolean; hasOther: boolean; fails: (asked: number) => boolean }) => {
+    const buyer = await startTeeBuyer(context, verdict('a'), (prompt) => ({ raw: options.fails(buyer.asked.length) ? failed(options.isCharged) : answered(rightAnswers(JSON.stringify(prompt))) }), {
+      ...(protocol ? { protocol } : {}),
+      others: options.hasOther ? [{ peerId: next, verdict: verdict('b'), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }] : [],
+    })
+    buyer.reprice({ inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 })
+    const { fetchFn: paying, charges } = countingCharges()
+    const statuses: number[] = []
+    const endpoint = endpointAnswering()
+    const calibrate = () => calibrateReferenceSets({
+      model: 'model-a', references: [{ ...referenceFixture('model-a', 40), provenance: on.provenance }], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+      requestLimiter: slots(1), checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+      fetchFn: async (input, init) => {
+        if (String(input).startsWith('https://reference.test/')) return endpoint.fetchFn(input, init)
+        const reply = await paying(input, init)
+        if (String(input).endsWith('/chat/completions')) statuses.push(reply.status)
+        return reply
+      },
+    })
+    const result = await calibrate()
+    return { ...result, buyer, charges, statuses, endpoint, calibrate, questions: buyer.asked.map(({ body }) => JSON.stringify(body.messages)) }
+  }
+
+  test(`a question whose seller charged for an error (${status}) is asked nowhere again, its cost is kept, and the next ones go to another seller`, async (context) => {
+    const { buyer, charges, statuses, endpoint, calibrate, questions, calibrations, cost } = await calibrated(context, { isCharged: true, hasOther: true, fails: (asked) => asked === 1 })
+    assert.equal(statuses[0], status)
+    assert.ok(charges[0]! > 0)
+    assert.ok(questions.length > 1 && new Set(questions).size === questions.length, 'every question is asked once')
+    assert.deepEqual(buyer.asked.map(({ peerId }) => peerId), [TEE_PEER, ...questions.slice(1).map(() => next)])
+    assert.equal(endpoint.asked.length, 0)
+    assert.ok(calibrations[0]!.batches!.length === questions.length)
+    assert.deepEqual([cost.requestCount, Number(cost.totalUsdMicros)], [questions.length, charges.reduce((total, charge) => total + charge, 0)])
+    await calibrate()
+    assert.deepEqual([buyer.asked.length, endpoint.asked.length], [questions.length, 0], 'nor by the next run')
+  })
+
+  test(`when the only seller charges for an error (${status}), the next questions go to referenceEndpoint`, async (context) => {
+    const { charges, endpoint, questions, cost } = await calibrated(context, { isCharged: true, hasOther: false, fails: () => true })
+    // The next question in the queue may get the slot of the one that failed before the takeover starts.
+    assert.ok(questions.length <= 2 && new Set(questions).size === questions.length, `${questions.length} questions were sent to the seller`)
+    assert.ok(endpoint.asked.length > 0)
+    const factsIn = (text: string) => [...text.matchAll(/test value (\d+) is/g)].map(([, value]) => value).sort().join()
+    const lost = questions.map(factsIn)
+    assert.ok(lost.every(Boolean) && endpoint.asked.every((body) => !lost.includes(factsIn(body))), 'no question that was paid for is asked there')
+    assert.equal(cost.requestCount, questions.length + endpoint.asked.length)
+    assert.ok(charges.every((charge) => charge > 0))
+  })
+
+  test(`a question whose seller failed without a charge (${status}) is asked again`, async (context) => {
+    const { charges, statuses, endpoint, questions, calibrations } = await calibrated(context, { isCharged: false, hasOther: true, fails: (asked) => asked === 1 })
+    assert.deepEqual([statuses[0], charges[0]], [status, 0])
+    assert.equal(questions.filter((question) => question === questions[0]).length, 2)
+    assert.equal(new Set(questions).size, questions.length - 1)
+    assert.equal(questions.length, calibrations[0]!.batches!.length + 1)
+    assert.equal(endpoint.asked.length, 0)
+  })
+
+  test(`a check asks a question again after an error (${status}) only when its seller did not charge for it`, async (context) => {
+    for (const isCharged of [true, false]) {
+      const buyer = await startTeeBuyer(context, verdict('a'), () => ({ raw: failed(isCharged) }), protocol ? { protocol } : {})
+      const [counted] = await countTokens(oracleOn(buyer), on)
+      assert.equal(counted!.inputTokens, null)
+      assert.equal(buyer.asked.length, isCharged ? 1 : 3)
+      buyer.asked.length = 0
+      const { results: [replied] } = await oracleOn(buyer).replies(on, { contents: ['three'], maxTokens: 16 }, { limiter: createReferenceRequestLimiter(config) })
+      assert.equal(replied!.response, null)
+      assert.equal(buyer.asked.length, isCharged ? 1 : 3)
+    }
+  })
+}
+
+test('sellers whose attestation cannot be read share one time limit for the search', async (context) => {
+  const others = ['1', '2', '3', '4'].map((digit) => ({
+    peerId: digit.repeat(40), verdict: attestedVerdict('glm-5.3', nonce(digit)), pricing: { inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.1 },
+  }))
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others })
+  // 90 and 40 seconds become 450 and 200 ms.
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  context.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(ms / 200))
+  const { fetchFn, calls } = holdingControl(() => true)
+  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
+  await assert.rejects(findTeeSeller(search, fetchFn, undefined, true), (error: Error & { retryable?: boolean }) => /took too long/.test(error.message) && error.retryable === true)
+  assert.ok(calls() <= 3, `${calls()} of 5 sellers were checked`)
+})
+
 for (const what of ['price limit', 'buyer port']) {
   test(`a calibration resumed with another ${what} keeps its lost question, its request limit and its costs`, async (context) => {
     const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers)

@@ -1,6 +1,6 @@
 import type { TokenPricingUsdPerMillion } from '@antseed/node'
 import type { VerifierCLIConfig, VerifierModelPricingConfig } from '../config/types.js'
-import { findVerifierModel, usesAttestedReference, withAntseedUpstreamRoute } from './model-config.js'
+import { findVerifierModel, withAntseedUpstreamRoute } from './model-config.js'
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
 import { normalized } from './utils.js'
 
@@ -38,8 +38,8 @@ export function resolveAuditPriceCap(
   if (!entry || !config) throw new Error(`${model} is not an audited model`)
   const [service, settings] = entry
   const ratio = config.auditPriceRatio ?? DEFAULT_AUDIT_PRICE_RATIO
-  const routed = usesAttestedReference(config, model) ? undefined
-    : withAntseedUpstreamRoute(config, settings).referenceRoute?.pricing ?? settings.upstream?.pricing
+  const route = withAntseedUpstreamRoute(config, settings).referenceRoute
+  const routed = route?.requireTee ? undefined : route?.pricing ?? settings.upstream?.pricing
   if (routed) return { model: service, reference: routed, source: 'reference-route', ratio }
   if (settings.pricing) return { model: service, reference: settings.pricing, source: 'configured', ratio }
   const listed = catalog?.get(normalized(settings.upstreamModel))?.pricing
