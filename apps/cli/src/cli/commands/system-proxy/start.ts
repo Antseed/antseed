@@ -11,11 +11,10 @@ import { SystemProxyServer } from '../../../system-proxy/proxy-server.js'
 import { resolveProxiedDomains, resolveProxiedPathPrefixes, resolveSystemProxyForwardRules, resolveSystemProxySources, CONFIGURED_PROFILES } from '../../../system-proxy/profiles.js'
 import { writeNodeProxyHook } from '../../../system-proxy/node-hook.js'
 import type { SystemProxySnapshot } from '../../../system-proxy/system-proxy.js'
-
-const DEFAULT_SYSTEM_PROXY_PORT = 8378
 import { loadConfig } from '../../../config/loader.js'
 import { requireLoadedPins, unverifiedPinsMessage, watchLoadedPins } from '../../../proxy/loaded-pins.js'
 
+const DEFAULT_SYSTEM_PROXY_PORT = 8378
 const DEFAULT_BUYER_PORT = 8377
 
 function systemProxyDir(dataDir: string): string { return join(dataDir, 'system-proxy') }
