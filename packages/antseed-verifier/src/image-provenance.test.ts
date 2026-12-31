@@ -136,7 +136,13 @@ describe('githubRecords', () => {
     expect(two.found).toEqual([{ id: 1 }, { id: 2 }])
     const first = `https://api.github.com/repos/example/repo/attestations/${DIGEST_8}?predicate_type=https%3A%2F%2Fexample.com%2Ftype`
     expect(two.urls).toEqual([first, `${first}&after=a%26b`])
-    expect((await read({ body: page(1), link: next('more') })).urls).toHaveLength(5)
+    expect((await read(...[1, 2, 3, 4, 5, 6].map((id) => ({ body: page(id), link: next(`${id}`) })))).found).toHaveLength(5)
+  })
+
+  it('stops at an empty cursor, or one it has followed before', async () => {
+    expect((await read({ body: page(1), link: next('') })).urls).toHaveLength(1)
+    expect((await read({ body: page(1), link: next('again') })).urls).toHaveLength(2)
+    expect((await read(...['a', 'b', 'a'].map((cursor) => ({ body: page(1), link: next(cursor) })))).urls).toHaveLength(3)
   })
 
   it('ends the list at a link that leads anywhere else', async () => {
@@ -157,7 +163,7 @@ describe('imageBuildRecord', () => {
   const blobDigest = `sha256:${createHash('sha256').update(blob).digest('hex')}`
   const registry = 'https://ghcr.io/v2/antseed/tee-seller'
   /** GHCR serving the record the way the publish workflow pushes it, and GitHub's API answering `github`. */
-  const routes = (digest: string, github: () => Response, { bundle = blob, hasRecord = true } = {}) => {
+  const routes = (digest: string, github: () => Response, { bundle = blob, hasRecord = true, layer = blobDigest } = {}) => {
     const urls: string[] = []
     const fetchImpl = (async (url: string) => {
       urls.push(url)
@@ -169,8 +175,8 @@ describe('imageBuildRecord', () => {
           { digest: 'sha256:prov', artifactType: 'application/vnd.dev.sigstore.bundle.v0.3+json', annotations: { 'dev.sigstore.bundle.predicateType': 'https://slsa.dev/provenance/v1' } },
         ] })
       }
-      if (url === `${registry}/manifests/sha256:prov`) return answer(200, { layers: [{ mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', digest: blobDigest }] })
-      if (url === `${registry}/blobs/${blobDigest}`) return answer(200, bundle)
+      if (url === `${registry}/manifests/sha256:prov`) return answer(200, { layers: [{ mediaType: 'application/vnd.dev.sigstore.bundle.v0.3+json', digest: layer }] })
+      if (url === `${registry}/blobs/${layer}`) return answer(200, bundle)
       if (url.startsWith('https://api.github.com/')) return github()
       return answer(404, {})
     }) as unknown as typeof fetch
@@ -194,6 +200,14 @@ describe('imageBuildRecord', () => {
     const { urls, fetchImpl } = routes(corrupted, githubRecord, { bundle: blob.replace('dsseEnvelope', 'dsseEnvelopX') })
     expect(await imageBuildRecord(corrupted, fetchImpl, 0)).toEqual({ from: 'github' })
     expect(urls.at(-1)).toBe(`https://api.github.com/repos/Antseed/antseed/attestations/${corrupted}?predicate_type=https%3A%2F%2Fslsa.dev%2Fprovenance%2Fv1`)
+  })
+
+  it('falls back to GitHub when the registry has an empty record under its right digest', async () => {
+    const digest = `sha256:${'6'.repeat(64)}`
+    const layer = `sha256:${createHash('sha256').update('null').digest('hex')}`
+    const { urls, fetchImpl } = routes(digest, githubRecord, { bundle: 'null', layer })
+    for (const now of [0, 3_600_000]) expect(await imageBuildRecord(digest, fetchImpl, now)).toEqual({ from: 'github' })
+    expect(urls.filter((u) => u.startsWith('https://api.github.com/'))).toHaveLength(1)
   })
 
   it('answers undefined without a record, and tries again after a while', async () => {

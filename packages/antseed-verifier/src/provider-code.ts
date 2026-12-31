@@ -25,6 +25,12 @@ export interface ProviderCodeRule {
   builtAfter: string
 }
 
+/** Whether unchecked JSON is a rule, every field a string: another type could be converted into a value that passes. */
+export function isProviderCodeRule(rule: unknown): rule is ProviderCodeRule {
+  return isObj(rule) && rule['kind'] === 'signed-release'
+    && ['repository', 'signer', 'predicateType', 'file', 'builtAfter'].every((field) => typeof rule[field] === 'string')
+}
+
 /** The public record a seller sends with the provider's boot log and deployment file. */
 export interface ProviderCodeProof {
   /** The signed GitHub record of the release. */

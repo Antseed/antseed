@@ -74,7 +74,7 @@ describe('measured-image capability', () => {
   it('ignores malformed entries in a buyer\'s policy, before and after one that matches', async () => {
     const mrtd = hex(MRTD)
     const valid = { mrtd }
-    const malformed = [null, {}, [], 'x', { mrtd: 123 }, { mrtd: null }, { mrtd, rtmr0: 123 }, { mrtd, rtmr3: null }, { mrtd, origins: null }, { mrtd, origins: [5] }]
+    const malformed = [null, {}, [], 'x', { mrtd: 123 }, { mrtd: null }, { mrtd, rtmr0: 123 }, { mrtd, rtmr3: null }, { mrtd, origins: null }, { mrtd, origins: [5] }, { mrtd, provider: 5 }, { mrtd, code: null }, { mrtd, code: {} }]
     const check = (entries: unknown) => verify(td(), { approvedMeasurements: entries } as MeasuredImagePolicy)
     for (const entry of malformed) {
       expect((await check([valid, entry])).ok, `before ${JSON.stringify(entry)}`).toBe(true)

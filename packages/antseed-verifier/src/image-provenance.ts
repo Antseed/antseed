@@ -215,13 +215,13 @@ async function registryImageBuild(digest: string, fetchImpl: typeof fetch): Prom
 
 /**
  * The cursor in the link to the next page. That link names the repository by its number, so only the
- * cursor is used, and a link to anywhere but this file's records ends the list.
+ * cursor is used, and a link without one or to anywhere but this file's records ends the list.
  */
 function nextCursor(link: string | null, digest: string): string | null {
   const url = /<([^<>]*)>;\s*rel="next"/.exec(link ?? '')?.[1]
   if (!url || !URL.canParse(url)) return null
   const { origin, pathname, searchParams } = new URL(url)
-  return origin === GITHUB_API && pathname.endsWith(`/attestations/${digest}`) ? searchParams.get('after') : null
+  return origin === GITHUB_API && pathname.endsWith(`/attestations/${digest}`) ? searchParams.get('after') || null : null
 }
 
 /**
@@ -231,6 +231,7 @@ function nextCursor(link: string | null, digest: string): string | null {
 export async function* githubRecords(repository: string, digest: string, predicateType: string, fetchImpl: typeof fetch): AsyncGenerator<unknown> {
   const url = `${GITHUB_API}/repos/${repository}/attestations/${digest}?predicate_type=${encodeURIComponent(predicateType)}`
   const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
+  const seen = new Set<string>()
   let cursor: string | null = null
   for (let page = 0; page < MAX_RECORDS_PAGES; page++) {
     const res = await fetchImpl(cursor === null ? url : `${url}&after=${encodeURIComponent(cursor)}`, {
@@ -243,14 +244,15 @@ export async function* githubRecords(repository: string, digest: string, predica
     const attestations = isObj(body) && Array.isArray(body['attestations']) ? body['attestations'] : []
     yield* attestations.map((a) => (isObj(a) ? a['bundle'] : undefined)).filter(isObj)
     cursor = nextCursor(res.headers.get('link'), digest)
-    if (cursor === null) return
+    if (cursor === null || seen.has(cursor)) return
+    seen.add(cursor)
   }
 }
 
 /** The image's build record from its registry, else from GitHub. Throws when neither has it. */
 async function fetchImageBuild(digest: string, fetchImpl: typeof fetch): Promise<unknown> {
   const record = await registryImageBuild(digest, fetchImpl).catch(() => undefined)
-  if (record !== undefined) return record
+  if (record !== undefined && record !== null) return record
   for await (const first of githubRecords(IMAGE_BUILD.repository, digest, SLSA_PROVENANCE_V1, fetchImpl)) return first
   throw new Error('no build record')
 }

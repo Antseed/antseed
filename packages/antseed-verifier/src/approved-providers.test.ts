@@ -171,6 +171,34 @@ it('the built-in list never decides the verdict of a buyer that requires the cla
   expect(await check(entry, round)).toMatchObject({ ok: true, measured: { ok: true } })
 })
 
+describe('a malformed entry in the policy of a buyer that requires the claim', () => {
+  const entry = APPROVED_PROVIDERS[0]!
+  const verdict = async (...approvedMeasurements: unknown[]) => {
+    process.env[REQUIRED] = 'seller-provider-measured-image,seller-bound'
+    process.env[POLICY] = JSON.stringify({ approvedMeasurements })
+    const { ok, measured } = await check(entry, { upstream: entry.origins[0]! })
+    return [ok, measured?.ok]
+  }
+
+  it('approves nothing when a field of its code rule is not a string', async () => {
+    const { code } = entry
+    for (const wrong of [{ builtAfter: 0 }, { signer: [code.signer] }, { repository: null }, { predicateType: [code.predicateType] }, { file: [code.file] }, { kind: 'other' }]) {
+      const bad = { ...entry, code: { ...code, ...wrong } }
+      expect(await verdict(null, bad), JSON.stringify(wrong)).toEqual([false, false])
+      expect(await verdict(bad, entry), JSON.stringify(wrong)).toEqual([true, true])
+    }
+  })
+
+  it('does not hide a valid entry when its provider is not a string', async () => {
+    for (const code of [null, entry.code]) {
+      const bad = { ...entry, provider: { toString: null }, code }
+      expect(await verdict(bad, entry)).toEqual([true, true])
+      expect(await verdict(entry, bad)).toEqual([true, true])
+      expect(await verdict(bad)).toEqual([false, false])
+    }
+  })
+})
+
 it('passes when a later entry for the same base system approves the code', async () => {
   const entry = APPROVED_PROVIDERS[0]!
   const round = { upstream: entry.origins[0]! }

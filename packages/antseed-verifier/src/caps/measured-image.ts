@@ -1,7 +1,7 @@
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityVerifyInput } from '../capability.js'
 import type { ParsedTdxQuote, TdMeasurements } from './tee-tdx.js'
-import { checkProviderCode, type ProviderCodeRule } from '../provider-code.js'
+import { checkProviderCode, isProviderCodeRule, type ProviderCodeRule } from '../provider-code.js'
 import { isObj } from '../seller-config-rules.js'
 import { claimId } from '../shared.js'
 
@@ -46,8 +46,9 @@ function hex(b: Uint8Array): string {
 /** A buyer's own policy is unchecked JSON: an entry with a field of another type matches nothing. */
 function isMeasurement(m: unknown): m is ApprovedMeasurement {
   return isObj(m) && typeof m['mrtd'] === 'string'
-    && ['rtmr0', 'rtmr1', 'rtmr2', 'rtmr3'].every((r) => m[r] === undefined || typeof m[r] === 'string')
+    && ['rtmr0', 'rtmr1', 'rtmr2', 'rtmr3', 'provider'].every((field) => m[field] === undefined || typeof m[field] === 'string')
     && (m['origins'] === undefined || (Array.isArray(m['origins']) && m['origins'].every((o) => typeof o === 'string')))
+    && (m['code'] === undefined || isProviderCodeRule(m['code']))
 }
 
 /**
