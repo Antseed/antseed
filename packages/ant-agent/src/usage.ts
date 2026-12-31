@@ -54,13 +54,17 @@ export function isStart({ names, payloads }: SseEvent): boolean {
   return isOpening(names.at(-1)) || (payloads.length > 0 && payloads.every(({ type }) => isOpening(type)));
 }
 
+/** Whether a chat choice says anything: a reason why it ended, an error, or more than its role. */
+const isAnswered = (choice: unknown): boolean => isItem(choice) && (isReason(choice.finish_reason) || isItem(choice.error) || Boolean(choice.text)
+  || Object.entries({ ...(choice.message as Json | undefined), ...(choice.delta as Json | undefined) }).some(([name, value]) => name !== 'role' && value !== null && value !== '' && !(Array.isArray(value) && value.length === 0)));
+
 /** Whether an event that was sent is more than the opening of an answer, so that no other answer can follow it. */
 export function hasContent(event: string): boolean {
   const { data, payload } = readEvent(event);
   if (data.every((line) => line === '')) return false;
   if (!payload || payload.error) return true;
   // A chat stream opens with a chunk that has only a role.
-  if (Array.isArray(payload.choices)) return payload.choices.some((choice) => isItem(choice) && (isReason(choice.finish_reason) || Object.entries(choice.delta ?? {}).some(([name, value]) => name !== 'role' && value !== null && value !== '')));
+  if (Array.isArray(payload.choices)) return payload.choices.some(isAnswered);
   return !/^(ping|message_start|response\.(created|queued|in_progress))$/.test(String(payload.type));
 }
 
@@ -125,11 +129,14 @@ function reportsTokens(payload: Json | undefined): boolean {
   return inputTokens > 0 || outputTokens > 0;
 }
 
+/** Whether a payload is some of a chat answer: a choice that says anything, or how many tokens it cost. */
+const isChatAnswer = (payload: Json): boolean => reportsTokens(payload) || (Array.isArray(payload.choices) && payload.choices.some(isAnswered));
+
 /** Whether a JSON answer says that the call failed. */
 const saysFailure = (json: Json, format: RequestFormat): boolean => isFailureType(json.type) || saysItFailed(json, PROTOCOLS[format]) || hasFailedChoice(json) || (format === 'openai-responses' && !isFinal(json));
 
 /** Whether a JSON body is the result of a call that did not fail: it reports tokens or has the list its format answers in. */
-const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(json, format) && (reportsTokens(json) || Array.isArray(json[ANSWER_LIST[format]]));
+const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(json, format) && (format === 'openai' ? isChatAnswer(json) : reportsTokens(json) || Array.isArray(json[ANSWER_LIST[format]]));
 
 /** The payloads of a call that completed: it says no failure, and a stream has an end signal and no data after its last blank line. */
 function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
@@ -141,9 +148,9 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   if (events.some(({ names, payloads }) => names.some(isFailureType) || payloads.some(isFailure))) return undefined;
   const payloads = events.map(({ payload }) => payload).filter(isItem);
   const isDone = format === 'openai' && events.some(({ data, payload }) => data.includes('[DONE]') && (payload || data.every((line) => line === '[DONE]')));
-  // Without a `[DONE]`, every chat choice has to finish. With one, there has to be an answer, or its usage.
+  if (format === 'openai' && !events.some((event) => event.payloads.some(isChatAnswer))) return undefined;
+  // Without a `[DONE]`, every chat choice has to finish.
   const choices = payloads.flatMap((payload) => (Array.isArray(payload.choices) ? payload.choices.filter(isItem) : []));
-  if (format === 'openai' && choices.length === 0 && !payloads.some(reportsTokens)) return undefined;
   const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => choice.index));
   const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && choices.every((choice) => finished.has(choice.index)));
   return ended && payloads.length > 0 && events.at(-1)!.data.length === 0 ? payloads : undefined;
@@ -269,9 +276,13 @@ export class LoopUsage {
     return { fresh: usage.freshInputTokens, written: 0, cached: usage.cachedInputTokens, output: usage.outputTokens, reasoning: NaN };
   }
 
-  /** What an answer that broke off costs, by all that the upstream sent of it. Undefined if the buyer got just that, and nothing before. */
-  private _ownCost(original: SerializedHttpResponse, isWhole: boolean): Tokens | undefined {
+  /** What an answer that broke off costs, by all that the upstream sent of it, or a complete one (not `isBroken`) that can't take the sum. Undefined if the buyer got just that, and nothing before. */
+  private _ownCost(original: SerializedHttpResponse, isWhole: boolean, isBroken: boolean): Tokens | undefined {
     const billed = this.billed(original.body);
+    // A chat stream without an answer costs nothing: the buyer would estimate the request alone.
+    if (isBroken && this._format === 'openai' && billed.output === 0 && !eventsOf(decoder.decode(original.body)).some(({ payloads }) => payloads.some((payload) => isChatAnswer(payload) || extractUsage({ usage: usageHolder(payload)?.usage }).inputTokens > 0))) {
+      return { fresh: 0, written: 0, cached: 0, output: 0, reasoning: NaN };
+    }
     const tokens = this._bounded(billed);
     return isWhole && tokens === billed ? undefined : tokens;
   }
@@ -287,7 +298,9 @@ export class LoopUsage {
 
   /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, which loses its calls of the agent's tools. There is no sum if the buyer gets nothing of the answer because it only calls those, or if it is the only call and every report of its stream was sent as it came. A stream returns what was forwarded, or itself with the sum if the provider did not send it. `original` is what the upstream answered, if `response` is made from it: that is what counts, also the part that the buyer does not see. */
   finish(response: SerializedHttpResponse, sentEnd?: AnswerEnd, original = response): SerializedHttpResponse {
-    const end = !sentEnd?.isUsed && response.statusCode < 400 && isEventStream(response.body) ? this._returnedStream(response) : sentEnd;
+    // Nothing can be left of a stream without the calls of the agent's tools.
+    const end = !sentEnd?.isUsed && response.statusCode < 400 && isEventStream(original.body) ? this._returnedStream(response) : sentEnd;
+    if (end && original.body !== response.body) end.hidesCalls = true;
     const answer = parseObject(response.body);
     const json = answer && stripInternalToolCalls(answer, this._format);
     // Also after rounds that all failed: the buyer may have seen what they reported.
@@ -306,7 +319,7 @@ export class LoopUsage {
     const total = tokens && report && tokens.fresh + tokens.cached + tokens.output > 0 ? this._bounded(tokens) : undefined;
     // An answer that broke off costs what its own call does. A complete one says it itself, also that it has no tokens.
     const isBroken = end?.isUsed === true && response.statusCode < 400 && (isCounted || this._format === 'openai') && call === undefined;
-    end?.release(json || !end.isUsed ? undefined : total, report, () => (isBroken || (total && end.isUsed) ? this._ownCost(original, !isCounted && original === response && !end.hidesCalls) : undefined));
+    end?.release(json || !end.isUsed ? undefined : total, report, () => (isBroken || (total && end.isUsed) ? this._ownCost(original, !isCounted && !end.hidesCalls, isBroken) : undefined));
     if (end?.isUsed && end.sent.length > 0) return { ...response, body: Buffer.concat(end.sent) };
     if (!json) return response;
     const result = total ? withUsage(json, usageOf(total, this._format, usageHolder(json)?.usage)) : this._boundedPayload(json);
@@ -325,7 +338,7 @@ export class AnswerEnd {
   private _pattern: Json = {};
   /** Whether the buyer got a failure of this call. */
   private _isFailed = false;
-  /** Whether the buyer does not get a call of the agent's tools that this call made. */
+  /** Whether the buyer may not get all of this call, because of the agent's tools that it calls. */
   hidesCalls = false;
   /** Whether the call streamed anything, forwarded or not. */
   isUsed = false;
@@ -408,18 +421,16 @@ export class AnswerEnd {
   /**
    * Make an answer that broke off cost `own`, also if the buyer has text of the rounds before or did not get all of this
    * call. The held reports stay as they are if they say that. Else the last of them says it, or an event before the rest,
-   * and no other report counts. An answer that costs nothing can't say so next to the text of a round: it ends as a failure.
+   * and no other report counts. A chat answer that costs nothing can't say so, because a buyer estimates it: it ends as a failure.
    */
   private _sayOwn(held: { chunk: SerializedHttpResponseChunk; payload?: Json }[], own: Tokens): void {
-    const billed = (chunks: Uint8Array[]): Tokens => this._usage.billed(Buffer.concat(chunks));
     const say = (text: string): void => this._send({ requestId: this._requestId, data: encoder.encode(text), done: false });
     if (own.fresh + own.cached + own.output === 0) {
-      const text = this._format === 'openai' && !this._isFailed ? billed([...this.sent, ...held.map(({ chunk }) => chunk.data)]) : own;
-      if (text.fresh + text.output > 0) say(failureEvent(this._format));
+      if (this._format === 'openai' && !this._isFailed) say(failureEvent(this._format));
       return;
     }
     if (held.some(({ payload }) => reportsTokens(payload))) {
-      const said = billed(held.map(({ chunk }) => chunk.data));
+      const said = this._usage.billed(Buffer.concat(held.map(({ chunk }) => chunk.data)));
       if (said.fresh === own.fresh && said.cached === own.cached && said.output === own.output) return;
     }
     for (const each of held) each.chunk = this._provisional(each.chunk);

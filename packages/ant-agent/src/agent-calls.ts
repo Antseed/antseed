@@ -1,12 +1,18 @@
 import { ChoiceReader, createSseEventBuffer, eventText, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withPayload, type Item, type ReadText, type SseEvent } from './sse-parser.js';
 import { chatCallName, hasCallName, isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 
-const VALUE = '["{[\\d-]|(?:true|false|null|t|tr|tru|f|fa|fal|fals|n|nu|nul)(?![a-z])';
-/** What arguments can go on with, by what they end in: at their start, in a text, after a bracket, a comma in an object or a list, or a value. */
-const NEXT = Object.entries({ start: '\\{', text: '', '{': '["}]', '[': `\\]|${VALUE}`, ':': VALUE, '{,': '"', '[,': VALUE, '"': '[:,}\\]]', '}': '[,}\\]]', other: '[\\w.+,}\\]-]' })
-  .map(([end, next]) => [end, new RegExp(`^(?:${next})`)] as const);
+const WORDS = ['true', 'false', 'null'];
+/** The first `count` letters of each word, for every count that leaves some. */
+const cutWords = WORDS.flatMap((word) => Array.from({ length: word.length - 1 }, (_, at) => [word.slice(0, at + 1), word.slice(at + 1)] as const));
+const oneOf = (words: string[]): string => `(?:${words.join('|')})(?![\\w.+-])`;
+const VALUE = `["{[\\d-]|${oneOf([...WORDS, ...cutWords.map(([begun]) => begun)])}`;
+/** What arguments can go on with, by what they end in: at their start, in a text, after a bracket, a comma in an object or a list, a value, a number, or a part of a word. */
+const NEXT = Object.entries({
+  start: '\\s*\\{', text: '', '{': '\\s*["}]', '[': `\\s*(?:\\]|${VALUE})`, ':': `\\s*(?:${VALUE})`, '{,': '\\s*"', '[,': `\\s*(?:${VALUE})`, '"': '\\s*[:,}\\]]', '}': '\\s*[,}\\]]',
+  number: '[\\d.eE+-]+(?![\\w.+-])|\\s*[,}\\]]', ...Object.fromEntries(cutWords.map(([begun, rest]) => [begun, oneOf(Array.from(rest, (_, at) => rest.slice(0, at + 1)))])),
+}).map(([end, next]) => [end, new RegExp(`^(?:${next})`)] as const);
 /** What `text` can be more of. */
-const endsBefore = (text: string): string[] => NEXT.filter(([, next]) => next.test(text.trimStart())).map(([end]) => end);
+const endsBefore = (text: string): string[] => NEXT.filter(([, next]) => next.test(text)).map(([end]) => end);
 
 /** The arguments that the parts of a chat call add up to. */
 class Arguments {
@@ -18,6 +24,8 @@ class Arguments {
   private _isEscaped = false;
   /** The last character that is no part of a text. */
   private _last = '';
+  /** The number or the word that they end in, unless a space follows it. */
+  private _word = '';
 
   add(more: string): void {
     this.text += more;
@@ -26,7 +34,8 @@ class Arguments {
       else if (this._isText) {
         this._isEscaped = char === '\\';
         this._isText = char !== '"';
-      } else if (char.trim() !== '') {
+      } else if (char.trim() === '') this._word = '';
+      else {
         // Nothing can follow a whole object.
         this.isWhole = false;
         this._isText = char === '"';
@@ -37,6 +46,7 @@ class Arguments {
           this.isWhole = isEnd && parseObject(this.text) !== undefined;
         }
         this._last = char;
+        this._word = /[\w.+-]/.test(char) ? this._word + char : '';
       }
     }
   }
@@ -47,7 +57,9 @@ class Arguments {
     if (this._isText) return 'text';
     if (this._last === '') return 'start';
     if (this._last === ',') return `${this._brackets.at(-1) ?? ''},`;
-    return this._last === ']' ? '}' : '{[:"}'.includes(this._last) ? this._last : 'other';
+    if ('{[:"'.includes(this._last)) return this._last;
+    // After a whole value, whatever it is, only the next one or an end can follow.
+    return /^[\d-]/.test(this._word) ? 'number' : cutWords.some(([begun]) => begun === this._word) ? this._word : '}';
   }
 
   /** Whether `more` can go on here, and does not begin the arguments of another call: an object only where a value is due, or in a text. */
@@ -396,8 +408,14 @@ class ChatCalls {
       if (!owner || isDoubtful || (isShared && (!owner.args || (ends && !ends.includes(String(sum.all.end)))))) {
         hidden.add(call);
         hiding.add(choice);
-        if (hasId) ends?.forEach((end) => lost.set(`${spot} ${end}`, index));
-        else if (ends && !isDoubtful) agents.take(spots);
+        // It could go on in the buyer's call if parts without an id had not: then those are not needed, and can be the agent's.
+        const rival = sums.get((owner ?? buyers.get(spot))!);
+        if (rival && rival.loose.size > 0 && ends?.includes(String(rival.needed.end))) rival.isDoubtful = true;
+        // Where a choice names no index it can be any.
+        const lostAt = isPlaced ? [spot] : [spot, JSON.stringify(['none', (JSON.parse(spot) as unknown[])[1]])];
+        if (hasId) lostAt.forEach((each) => ends?.forEach((end) => lost.set(`${each} ${end}`, index)));
+        // It can also be the start of a call without arguments, while another one is begun.
+        else if (ends?.includes('start')) agents.take(spots);
         continue;
       }
       sums.set(owner, sum);

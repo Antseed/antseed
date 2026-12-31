@@ -415,7 +415,7 @@ describe('agent loop billing and framing regressions', () => {
   }, 20_000);
 
   /** Runs `requests` paid agent requests, $3 input and $15 output, whose upstream calls answer with `bodies` in turn: JSON is returned, a stream is sent. */
-  async function paidLoop(protocol: keyof typeof OPENING, bodies: string[], requests = 2) {
+  async function paidLoop(protocol: keyof typeof OPENING, bodies: string[], requests = 2, isReturned = false) {
     let calls = 0;
     const h = setupStack({
       pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
@@ -424,8 +424,8 @@ describe('agent loop billing and framing regressions', () => {
       upstream: async (req, cb) => {
         const text = bodies[calls++ % bodies.length]!;
         const isJson = text.startsWith('{');
-        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': isJson ? 'application/json' : 'text/event-stream', ...(isJson ? {} : { 'x-antseed-streaming': '1' }) }, body: encoder.encode(text) };
-        if (isJson) return res;
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': isJson ? 'application/json' : 'text/event-stream', ...(isJson || isReturned ? {} : { 'x-antseed-streaming': '1' }) }, body: encoder.encode(text) };
+        if (isJson || isReturned) return res;
         cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
         cb?.onResponseChunk({ requestId: req.requestId, data: res.body, done: true });
         return res;
@@ -517,7 +517,9 @@ describe('agent loop billing and framing regressions', () => {
     ['has no usage and breaks off', 'openai-chat-completions', chatText('It is 42.'), undefined],
     ['has nothing but its end', 'openai-chat-completions', sse([[null, '[DONE]']]), 0n],
     ['has nothing but an id and its end', 'openai-chat-completions', sse([[null, { id: 'c1', object: 'chat.completion.chunk' }], [null, '[DONE]']]), 0n],
+...[[{}], []].flatMap((choices) => [{}, { usage: { prompt_tokens: 0, completion_tokens: 0 } }].map((usage): [string, keyof typeof OPENING, string, bigint] => [`has the choices ${JSON.stringify(choices)} and ${JSON.stringify(usage)}`, 'openai-chat-completions', sse([[null, { id: 'c1', choices, ...usage }], [null, '[DONE]']]), 0n])),
     ['breaks off in a call of the agent\'s tool', 'openai-chat-completions', chatText('It is 42.') + sse([[null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'antseed_lookup', arguments: '{"word":"example' } }] }, finish_reason: null }] }]]), undefined],
+    ['is nothing but a cut call of the agent\'s tool', 'openai-chat-completions', sse([[null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'antseed_lookup', arguments: '{"word":"example' } }] }, finish_reason: null }] }]]), undefined],
     ['has the cache field of another format and fails', 'anthropic-messages', sse([['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'It is' } }], ['message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: { input_tokens: 10, output_tokens: 2, prompt_tokens_details: { cached_tokens: 5 } } }]]) + FAILURES['anthropic-messages'], 60n],
     ['reports zeros next to its reasoning and fails', 'openai-chat-completions', chatText('It is 42.', zeros) + FAILURES['openai-chat-completions'], 0n],
     ['reports zeros next to its reasoning and breaks off', 'openai-chat-completions', chatText('a', zeros) + chatText(' over a dozen words in this sentence are not counted as part of the answer'), undefined],
@@ -529,8 +531,8 @@ describe('agent loop billing and framing regressions', () => {
     const question = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }));
     const { usage } = usageForBilling(question, { statusCode: 200, body: encoder.encode(last) });
     const own = price ?? BigInt(usage.inputTokens * 3 + usage.outputTokens * 15);
-    for (const failure of ['', FAILURES[protocol]]) {
-      const { spent, signed, settled } = await paidLoop(protocol, [...Array<string>(5).fill(text + small(protocol, false) + failure), last], 1);
+    for (const [failure, isReturned] of [['', false], [FAILURES[protocol], false], ['', true], [FAILURES[protocol], true]] as const) {
+      const { spent, signed, settled } = await paidLoop(protocol, [...Array<string>(5).fill(text + small(protocol, false) + failure), last], 1, isReturned);
       expect({ spent, signed, settled }).toEqual({ spent: own, signed: own, settled: own });
     }
   }, 20_000);

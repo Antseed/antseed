@@ -1832,14 +1832,57 @@ describe('ant-agent usage and framing regressions', () => {
 
   it.each<[string, string]>([
     ['breaks off', sse([chatText('It is 42.')])],
-    ['breaks off before its text', sse([chatText('')])],
     ['fails', sse([chatText('It is 42.')]) + busy.chat],
     ['has nothing but its end', sse([[null, '[DONE]']])],
     ['has nothing but a comment', ': ping\n\n'],
-    ['has nothing but an id and its end', sse([[null, { id: 'c1', object: 'chat.completion.chunk' }], [null, '[DONE]']])],
-    ['has nothing but an id, zeros and its end', sse([[null, { id: 'c1', usage: { prompt_tokens: 0, completion_tokens: 0 } }], [null, '[DONE]']])],
   ])('a chat answer without usage that %s costs nothing for the text of the rounds before', async (_name, last) => {
     await expectOwnPrice('chat', [talking, talking], last);
+  });
+
+  const nothing = { prompt_tokens: 0, completion_tokens: 0 };
+  it.each<[string, Record<string, unknown>]>([
+    ['nothing but an id', {}],
+    ['an id and zeros', { usage: nothing }],
+    ['an empty choice', { choices: [{}] }],
+    ['an empty choice and zeros', { choices: [{ index: 0, delta: {}, finish_reason: null }], usage: nothing }],
+    ['a choice that only opens', { choices: [{ index: 0, delta: { role: 'assistant', content: '', tool_calls: [] }, finish_reason: null }] }],
+    ['no choice', { choices: [] }],
+    ['no choice and zeros', { choices: [], usage: nothing }],
+  ])('a chat answer with %s costs nothing and ends as a failure', async (_name, fields) => {
+    const chunk = sse([[null, { id: 'c1', object: 'chat.completion.chunk', ...fields }]]);
+    for (const end of [sse([[null, '[DONE]']]), '']) {
+      await expectOwnPrice('chat', [talking, talking], chunk + end, 0);
+      for (const before of [[], [talking, talking], [talking + busy.chat]]) {
+        for (const maxIterations of [before.length, 5]) {
+          for (const provide of [scripted([...before, chunk + end].map((body) => ({ body }))), returning([...before, chunk + end])]) {
+            const { returned } = await run(provide, PATHS.chat, maxIterations);
+            expect(decoder.decode(returned.body).split('The model call failed')).toHaveLength(2);
+            if (end) expect(decoder.decode(returned.body)).toMatch(/The model call failed[^]*data: \[DONE\]\n\n$/);
+          }
+        }
+      }
+    }
+  });
+
+  it.each<[string, Record<string, unknown>, number, number]>([
+    ['a finish reason', { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } }, 60, 6660],
+    ['a count', { choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } }, 60, 6660],
+    ['an estimate', { choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, estimated: true } }, 60, 60],
+  ])('a chat answer with nothing but %s is no failure', async (_name, fields, alone, after) => {
+    const last = sse([[null, { id: 'c1', ...fields }], [null, '[DONE]']]);
+    for (const [before, price] of [[[], alone], [[chatRound, chatRound], after]] as const) {
+      for (const provide of [scripted([...before, last].map((body) => ({ body }))), returning([...before, last])]) {
+        const { req, returned } = await run(provide, PATHS.chat, before.length);
+        expect(cost(req.body, returned.body)).toBe(price);
+        expect(decoder.decode(returned.body)).not.toContain('error');
+      }
+    }
+  });
+
+  it('an empty chat answer in JSON that has a finish reason is no failure after streamed rounds', async () => {
+    const last = JSON.stringify({ id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }] });
+    const { returned } = await run(scripted([talking, talking, last].map((body) => ({ body }))), PATHS.chat, 2);
+    expect(decoder.decode(returned.body)).not.toContain('error');
   });
 
   const reasoned = { prompt_tokens: 0, completion_tokens: 0, completion_tokens_details: { reasoning_tokens: 1 } };
@@ -1937,9 +1980,14 @@ describe('ant-agent usage and framing regressions', () => {
 
   it('a chat answer that breaks off in a call of the agent\'s costs that part too', async () => {
     const last = sse([chatText('It is 42.'), [null, chatEvent({ delta: { tool_calls: [callPart(0, 'a', 'antseed_lookup', '{"word":"example')] }, finish_reason: null }, { usage: null })]]);
-    await expectOwnPrice('chat', [chatRound, chatRound], last);
-    const [{ text }] = await lastAnswers(PATHS.chat, streamedRounds.chat(), last) as [{ text: string }];
-    expect(text).not.toMatch(/antseed_|example/);
+    const onlyCall = sse([[null, chatEvent({ delta: { tool_calls: [callPart(0, 'a', 'antseed_lookup', '{"word":"example')] }, finish_reason: null }, { usage: null })]]);
+    for (const [body, price] of [[last, 270], [onlyCall, 210]] as const) {
+      expect(cost(makeReq(PATHS.chat).body, encoder.encode(body))).toBe(price);
+      await expectOwnPrice('chat', [chatRound, chatRound], body);
+      for (const isForced of [false, true]) {
+        for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), body, isForced)) expect(text).not.toMatch(/antseed_|example/);
+      }
+    }
   });
 
   it('a chat answer without usage that breaks off costs no more than the buyer counts', async () => {
@@ -1989,6 +2037,16 @@ describe('ant-agent usage and framing regressions', () => {
     ['is whole without a part that can\'t be its own', [buyers('b', '{"days":['), wholeLookup, more('unrelated', 'c'), more('2]}', 'b')], [[0, '{"days":[2]}']], 'tool_calls'],
     ['is cut off without a part that left out its index', [buyers('b', '{"days":['), { ...openLookup, function: { name: 'antseed_lookup', arguments: '{"word":"' } }, { id: 'c', function: { arguments: '1,' } }, more('"}', 'a'), more('2]}', 'b')], [[0, '{"days":[2]}']], 'length'],
     ['is cut off without a part that left out its choice', [[0, buyers('b', '{"days":[')], [0, { ...openLookup, function: { name: 'antseed_lookup', arguments: '{"word":"' } }], [undefined, more('1,', 'c')], [0, more('"}', 'a')], [0, more('2]}', 'b')]], [[0, '{"days":[2]}']], 'length', TWO],
+    ...[null, '0', -1].map((choice): [string, [unknown, Record<string, unknown>][], [number, string][], string, Record<string, unknown>] => [`is cut off without a part of the choice ${JSON.stringify(choice)}`, [[0, buyers('b', '{"days":[')], [0, { ...openLookup, function: { name: 'antseed_lookup', arguments: '{"word":"' } }], [choice, more('1,', 'c')], [0, more('"}', 'a')], [0, more('2]}', 'b')]], [[0, '{"days":[2]}']], 'length', TWO]),
+    ...([['1', 'unrelated', ''], ['1', 'example', ''], ['12', '3x', ''], ['tr', 'unrelated', 'ue'], ['true', 'e', ''], ['null', '1', ''], ['1 ', '2', '']] as const).map(([value, other, rest]): [string, Record<string, unknown>[], [number, string][], string] => [`is whole without ${other} after ${JSON.stringify(value)}`, [buyers('b', `{"days":[${value}`), wholeLookup, more(other, 'c'), more(`${rest}]}`, 'b')], [[0, `{"days":[${value}${rest}]}`]], 'tool_calls']),
+    ...([['1', '2', ''], ['1', '.5', ''], ['1', 'e3', ''], ['1', ',2', ''], ['1 ', ' ,2', ''], ['true', ',2', ''], ['null', ' ,2', '']] as const).map(([value, other, rest]): [string, Record<string, unknown>[], [number, string][], string] => [`is cut off without ${other} after ${JSON.stringify(value)}`, [buyers('b', `{"days":[${value}`), wholeLookup, more(other, 'c'), more(`${rest}]}`, 'b')], [[0, `{"days":[${value}${rest}]}`]], 'length']),
+    ['is cut off without the end of a word', [buyers('b', '{"days":[tr'), wholeLookup, more('u', 'c'), more('e]}', 'b')], [[0, '{"days":[tre]}']], 'length'],
+    ...[[], [buyers('k', '{}')]].flatMap((before) => [['hidden"}'], ['hid', 'den"}']].map((suffix): [string, Record<string, unknown>[], [number, string][], string] => [`hides the end of the second of two open calls of the agent's (${before.length} before, in ${suffix.length})`, [
+      { ...openLookup, id: 'q', function: { name: 'antseed_lookup', arguments: '{"word":"' } }, openLookup, ...before, more('{"word":"'), more('"}', 'q'), buyers('b', '{"city":"Pa'), ...suffix.map((each) => more(each)), more('{}', 'a'),
+    ], [...before.map((): [number, string] => [0, '{}']), [before.length, '{"city":"Pa']], 'length'])),
+    ...['{}', '{"city":"Paris"}'].map((own): [string, Record<string, unknown>[], [number, string][], string] => [`does not take the arguments of an open call of the agent's before its own ${own}`, [buyers('b', ''), openLookup, more('{"word":"hidden"}'), more(own, 'n1')], [[0, '']], 'length']),
+    ['does not take the arguments of an open call of the agent\'s before another one', [openLookup, buyers('b', ''), more('{"word":"hidden"}'), { index: 0, id: 'a2', type: 'function', function: { name: 'antseed_lookup', arguments: '' } }, more('{}'), more('{"city":"Paris"}', 'n1')], [[0, '']], 'length'],
+    ['gets its end if the part before was more of the agent\'s first call', [{ ...openLookup, id: 'q', function: { name: 'antseed_lookup', arguments: '{"word":"' } }, openLookup, more('hidden'), more('"}', 'q'), buyers('b', '{"city":"Pa'), more('ris"}'), more('{}', 'a')], [[0, '{"city":"Paris"}']], 'tool_calls'],
   ])('a chat call of the buyer\'s %s', async (_name, parts, calls, reason, fields = {}) => {
     const chunks = parts.map((part) => (Array.isArray(part) ? oddChunk(part[0], part[1]) : oddChunk(0, part)));
     for (const isForced of [false, true]) {
