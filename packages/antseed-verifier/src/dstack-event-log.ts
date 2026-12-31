@@ -66,6 +66,12 @@ const HEX = /^(?:[0-9a-fA-F]{2})*$/
  */
 const EVENT_NAME = /^[a-z0-9][a-z0-9-]*$/
 
+/** What a dstack VM measured into RTMR3 at boot: the hash of its app-compose.json and of each init script that ran. */
+export interface MeasuredApp {
+  composeHash: string
+  initScriptHashes: string[]
+}
+
 /**
  * Replay a dstack RTMR3 event log against the quote's (DCAP-verified) RTMR3 and return the app's
  * compose hash and the hashes of the init scripts that ran. Every digest is recomputed from the
@@ -74,7 +80,7 @@ const EVENT_NAME = /^[a-z0-9][a-z0-9-]*$/
  *   - the replay does not reproduce RTMR3;
  *   - boot did not finish (no boot-mr-done), or there is not exactly one compose-hash before it.
  */
-export function measuredAppFromEventLog(events: readonly DstackEvent[], rtmr3: Uint8Array): { composeHash: string; initScriptHashes: string[] } | { error: string } {
+export function measuredAppFromEventLog(events: readonly DstackEvent[], rtmr3: Uint8Array): MeasuredApp | { error: string } {
   if (events.length > MAX_RTMR3_EVENTS) return { error: 'malformed dstack event log' }
   let mr = Buffer.alloc(48)
   for (const e of events) {

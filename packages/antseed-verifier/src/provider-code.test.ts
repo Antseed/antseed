@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import otherRecord from './image-build.fixture.json' with { type: 'json' }
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
-import { checkProviderCode, withProviderCode, type ProviderCodeRule } from './provider-code.js'
+import { checkProviderCode, type ProviderCodeRule } from './provider-code.js'
 import { PHALA_APP_ESCAPED, PHALA_APP_NO_INIT, PHALA_SIGNED, bootOf, publicBoot, type ProviderBoot } from './provider-code.fixture.js'
 
 vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
@@ -73,6 +73,13 @@ it('a malformed rule approves nothing', async () => {
 })
 
 describe('withProviderCode (seller)', () => {
+  // A new copy for each test, because it keeps the records it found.
+  let withProviderCode: typeof import('./provider-code.js').withProviderCode
+  beforeEach(async () => {
+    vi.resetModules()
+    ;({ withProviderCode } = await import('./provider-code.js'))
+  })
+
   /** A quote with only what the prover reads from it: its version and RTMR3. */
   const quoteOf = (rtmr3: Uint8Array) => {
     const quote = Buffer.alloc(700)
@@ -87,7 +94,6 @@ describe('withProviderCode (seller)', () => {
   /** GitHub, holding these records. */
   const github = (...records: unknown[]) => vi.fn(async (_: string | URL | Request) => new Response(JSON.stringify({ attestations: records.map((bundle) => ({ bundle })) })))
 
-  // First, because a found record is kept for the whole process.
   it('asks GitHub again when it had only a record from another workflow at first, and once per release after that', async () => {
     const boot = publicBoot()
     const log = vi.fn()
@@ -106,6 +112,25 @@ describe('withProviderCode (seller)', () => {
     expect(String(later.mock.calls[0]![0])).toContain(`/repos/${signed.repository}/attestations/sha256:${sha256(boot.appCompose)}?`)
   })
 
+  it('looks for the signed record on later pages, and only until it finds it', async () => {
+    const boot = publicBoot()
+    const prove = async (...pages: unknown[][]) => {
+      const fetchImpl = vi.fn(async (url: string | URL | Request) => {
+        const at = Number(new URL(String(url)).searchParams.get('after') ?? 0)
+        const link = `<https://api.github.com/repositories/1/attestations/sha256:${sha256(boot.appCompose)}?after=${at + 1}>; rel="next"`
+        return new Response(JSON.stringify({ attestations: pages[at]!.map((bundle) => ({ bundle })) }), { headers: { link } })
+      })
+      vi.resetModules()
+      const fresh = await import('./provider-code.js')
+      const out = decodeTeeTdxEvidence(await fresh.withProviderCode(evidenceFor(boot), reportOf(boot), vi.fn(), { fetchImpl }))
+      return { checked: await run(signed, { ...boot, code: out.code as ProviderBoot['code'] }), fetches: fetchImpl.mock.calls.length }
+    }
+    const others = Array.from({ length: 30 }, () => otherRecord)
+    expect(await prove(others, [otherRecord, boot.code.record], [])).toEqual({ checked: { runs: expect.any(String) }, fetches: 2 })
+    expect(await prove([boot.code.record], [])).toEqual({ checked: { runs: expect.any(String) }, fetches: 1 })
+    expect(await prove(others, others, others, others, others, [boot.code.record])).toEqual({ checked: fails(/no proof of the code/), fetches: 5 })
+  })
+
   it('leaves the evidence of any other provider, and an unbound quote, alone', async () => {
     const boot = publicBoot()
     const fetchImpl = github(boot.code.record)
@@ -117,8 +142,7 @@ describe('withProviderCode (seller)', () => {
   })
 
   it('does not wait past the deadline, and uses the result in a later round', async () => {
-    // Another file than in the other tests, so that its record is not known yet.
-    const boot = { ...publicBoot(), ...bootOf(PHALA_APP_ESCAPED) }
+    const boot = publicBoot()
     let release = () => {}
     const held = new Promise<void>((resolve) => { release = resolve })
     const quick = github(boot.code.record)

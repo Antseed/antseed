@@ -3,6 +3,9 @@ import type { ApprovedSellerImage } from './approved-seller-images.js'
 import { isObj } from './seller-config-rules.js'
 import trustedRoot from './sigstore-trusted-root.json' with { type: 'json' }
 
+/** The issuer in the signing certificate of every GitHub Actions workflow. */
+export const GITHUB_ACTIONS_ISSUER = 'https://token.actions.githubusercontent.com'
+
 /**
  * Approval of a TEE seller image by its build record instead of a release: an image counts as
  * approved when its signed SLSA provenance shows the "Publish TEE seller image" workflow built it
@@ -17,7 +20,7 @@ export const IMAGE_BUILD = {
   repository: 'Antseed/antseed',
   /** The signing certificate's subject: the workflow file, on main. */
   workflow: 'https://github.com/Antseed/antseed/.github/workflows/tee-seller-image.yml@refs/heads/main',
-  issuer: 'https://token.actions.githubusercontent.com',
+  issuer: GITHUB_ACTIONS_ISSUER,
 }
 
 const SLSA_PROVENANCE_V1 = 'https://slsa.dev/provenance/v1'
@@ -158,6 +161,9 @@ const FETCH_TIMEOUT_MS = 10_000
 const MAX_RECORD_BYTES = 256 * 1024
 /** One page of GitHub's attestations API: 30 records, of 10 to 15 KB each today. */
 const MAX_RECORDS_PAGE_BYTES = 1024 * 1024
+/** Pages read for one lookup. GitHub allows 60 unauthenticated calls an hour per IP. */
+const MAX_RECORDS_PAGES = 5
+const GITHUB_API = 'https://api.github.com'
 /** How long a failed lookup is remembered before the next round tries again. */
 const RETRY_AFTER_MS = 10 * 60_000
 const SIGSTORE_BUNDLE = 'application/vnd.dev.sigstore.bundle.v0.3+json'
@@ -207,25 +213,46 @@ async function registryImageBuild(digest: string, fetchImpl: typeof fetch): Prom
   return JSON.parse(blob)
 }
 
-/** The signed records GitHub's attestations API holds for a file or image digest. It limits unauthenticated calls per IP. */
-export async function githubRecords(repository: string, digest: string, predicateType: string, fetchImpl: typeof fetch): Promise<unknown[]> {
-  const res = await fetchImpl(`https://api.github.com/repos/${repository}/attestations/${digest}?predicate_type=${encodeURIComponent(predicateType)}`, {
-    headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
-    redirect: 'error',
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  })
-  if (res.status === 404) return []
-  const body: unknown = JSON.parse(await bodyText(res, MAX_RECORDS_PAGE_BYTES))
-  const attestations = isObj(body) && Array.isArray(body['attestations']) ? body['attestations'] : []
-  return attestations.map((a) => (isObj(a) ? a['bundle'] : undefined)).filter(isObj)
+/**
+ * The cursor in the link to the next page. That link names the repository by its number, so only the
+ * cursor is used, and a link to anywhere but this file's records ends the list.
+ */
+function nextCursor(link: string | null, digest: string): string | null {
+  const url = /<([^<>]*)>;\s*rel="next"/.exec(link ?? '')?.[1]
+  if (!url || !URL.canParse(url)) return null
+  const { origin, pathname, searchParams } = new URL(url)
+  return origin === GITHUB_API && pathname.endsWith(`/attestations/${digest}`) ? searchParams.get('after') : null
+}
+
+/**
+ * The signed records GitHub's attestations API holds for a file or image digest, a few pages of them at
+ * most. A page is fetched only when the caller asks for more records, and all pages share one timeout.
+ */
+export async function* githubRecords(repository: string, digest: string, predicateType: string, fetchImpl: typeof fetch): AsyncGenerator<unknown> {
+  const url = `${GITHUB_API}/repos/${repository}/attestations/${digest}?predicate_type=${encodeURIComponent(predicateType)}`
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
+  let cursor: string | null = null
+  for (let page = 0; page < MAX_RECORDS_PAGES; page++) {
+    const res = await fetchImpl(cursor === null ? url : `${url}&after=${encodeURIComponent(cursor)}`, {
+      headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
+      redirect: 'error',
+      signal,
+    })
+    if (res.status === 404) return
+    const body: unknown = JSON.parse(await bodyText(res, MAX_RECORDS_PAGE_BYTES))
+    const attestations = isObj(body) && Array.isArray(body['attestations']) ? body['attestations'] : []
+    yield* attestations.map((a) => (isObj(a) ? a['bundle'] : undefined)).filter(isObj)
+    cursor = nextCursor(res.headers.get('link'), digest)
+    if (cursor === null) return
+  }
 }
 
 /** The image's build record from its registry, else from GitHub. Throws when neither has it. */
 async function fetchImageBuild(digest: string, fetchImpl: typeof fetch): Promise<unknown> {
-  const record = (await registryImageBuild(digest, fetchImpl).catch(() => undefined))
-    ?? (await githubRecords(IMAGE_BUILD.repository, digest, SLSA_PROVENANCE_V1, fetchImpl))[0]
-  if (record === undefined) throw new Error('no build record')
-  return record
+  const record = await registryImageBuild(digest, fetchImpl).catch(() => undefined)
+  if (record !== undefined) return record
+  for await (const first of githubRecords(IMAGE_BUILD.repository, digest, SLSA_PROVENANCE_V1, fetchImpl)) return first
+  throw new Error('no build record')
 }
 
 /**

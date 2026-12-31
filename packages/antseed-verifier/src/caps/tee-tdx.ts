@@ -163,7 +163,7 @@ export function encodeTeeTdxEvidence(
   quote: Uint8Array,
   collateral?: unknown,
   binding?: ReportDataBinding,
-  extra?: { eventLog?: DstackEvent[]; rawEventLog?: string; vmConfig?: string; appCompose?: string; imageBuild?: unknown; code?: unknown; origin?: string },
+  extra?: Omit<TeeTdxEvidence, 'quote' | 'collateral' | 'binding'>,
 ): Uint8Array {
   const blob: TeeTdxEvidence = {
     quote: Buffer.from(quote).toString('base64'),

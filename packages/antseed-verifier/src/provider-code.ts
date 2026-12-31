@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { approvedProviderAt } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
-import { measuredAppFromEventLog, rtmr3Events, type DstackEvent } from './dstack-event-log.js'
-import { IMAGE_BUILD, githubRecords, lookupCache, subjectDigests, verifySignedRecord } from './image-provenance.js'
+import { measuredAppFromEventLog, rtmr3Events, type DstackEvent, type MeasuredApp } from './dstack-event-log.js'
+import { GITHUB_ACTIONS_ISSUER, githubRecords, lookupCache, subjectDigests, verifySignedRecord } from './image-provenance.js'
 import { isObj } from './seller-config-rules.js'
 
 /**
@@ -51,10 +51,18 @@ function readInitScripts(appCompose: string): string[] {
 
 /** Check that a GitHub record is signed as the rule says and names `digest`. Returns what was signed. Throws otherwise. */
 export async function verifyRecord(rule: ProviderCodeRule, record: unknown, digest: string): Promise<{ runs: string }> {
-  const { statement, signer, signedAt } = await verifySignedRecord(record, { signer: rule.signer, issuer: IMAGE_BUILD.issuer, predicateType: rule.predicateType })
+  const { statement, signer, signedAt } = await verifySignedRecord(record, { signer: rule.signer, issuer: GITHUB_ACTIONS_ISSUER, predicateType: rule.predicateType })
   if (!subjectDigests(statement, rule.file).includes(digest)) throw new Error('the signed record is for another deployment file')
   if (!(signedAt >= Date.parse(rule.builtAfter))) throw new Error(`the record was signed before ${rule.builtAfter}`)
   return { runs: `${signer.split('/').at(-1)} of ${rule.repository}, signed by its GitHub workflow` }
+}
+
+/** Check that a measured app is the provider's public code, for the seller and the buyer alike. Throws when it isn't proven. */
+async function verifyApp(rule: ProviderCodeRule, app: MeasuredApp, appCompose: string, record: unknown): Promise<{ runs: string }> {
+  if (sha256(appCompose) !== app.composeHash) throw new Error('the deployment file is not the one the provider booted')
+  if (readInitScripts(appCompose).map(sha256).join() !== app.initScriptHashes.join()) throw new Error('the provider ran init scripts that are not in its deployment file')
+  if (rule.kind !== 'signed-release') throw new Error('unknown code rule')
+  return verifyRecord(rule, record, app.composeHash)
 }
 
 /**
@@ -67,10 +75,7 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
     if (!eventLog || appCompose === undefined || !isObj(code)) return { error: 'the seller sent no proof of the code; its image may predate this check' }
     const app = measuredAppFromEventLog(eventLog, rtmr3)
     if ('error' in app) return app
-    if (sha256(appCompose) !== app.composeHash) return { error: 'the deployment file is not the one the provider booted' }
-    if (readInitScripts(appCompose).map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
-    if (rule.kind !== 'signed-release') return { error: 'unknown code rule' }
-    return await verifyRecord(rule, code['record'], app.composeHash)
+    return await verifyApp(rule, app, appCompose, code['record'])
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) }
   }
@@ -91,7 +96,7 @@ const rememberRecord = lookupCache<unknown>(64)
 /** The record GitHub holds for a deployment file that passes the rule. It can hold others too, for example from another workflow. */
 async function signedRecord(rule: ProviderCodeRule, digest: string, fetchImpl: typeof fetch): Promise<unknown> {
   let error: unknown = new Error(`GitHub has no signed record of ${digest} in ${rule.repository}`)
-  for (const record of await githubRecords(rule.repository, `sha256:${digest}`, rule.predicateType, fetchImpl)) {
+  for await (const record of githubRecords(rule.repository, `sha256:${digest}`, rule.predicateType, fetchImpl)) {
     try {
       await verifyRecord(rule, record, digest)
       return record
@@ -110,10 +115,8 @@ async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: P
   const app = measuredAppFromEventLog(eventLog, rtmr3)
   if ('error' in app) throw new Error(app.error)
   const record = await rememberRecord(`${rule.repository} ${app.composeHash}`, () => signedRecord(rule, app.composeHash, fetchImpl), now)
-  const evidence = { eventLog, appCompose, code: { record } satisfies ProviderCodeProof }
-  const checked = await checkProviderCode(rule, evidence, rtmr3)
-  if ('error' in checked) throw new Error(checked.error)
-  return evidence
+  await verifyApp(rule, app, appCompose, record)
+  return { eventLog, appCompose, code: { record } satisfies ProviderCodeProof }
 }
 
 /**

@@ -1,7 +1,8 @@
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityVerifyInput } from '../capability.js'
-import type { ParsedTdxQuote } from './tee-tdx.js'
+import type { ParsedTdxQuote, TdMeasurements } from './tee-tdx.js'
 import { checkProviderCode, type ProviderCodeRule } from '../provider-code.js'
+import { isObj } from '../seller-config-rules.js'
 import { claimId } from '../shared.js'
 
 /**
@@ -42,17 +43,20 @@ function hex(b: Uint8Array): string {
   return Buffer.from(b).toString('hex')
 }
 
+/** A buyer's own policy is unchecked JSON: an entry with a field of another type matches nothing. */
+function isMeasurement(m: unknown): m is ApprovedMeasurement {
+  return isObj(m) && typeof m['mrtd'] === 'string'
+    && ['rtmr0', 'rtmr1', 'rtmr2', 'rtmr3'].every((r) => m[r] === undefined || typeof m[r] === 'string')
+    && (m['origins'] === undefined || (Array.isArray(m['origins']) && m['origins'].every((o) => typeof o === 'string')))
+}
+
 /**
  * A measurement matches only if every field it specifies equals the quote's value. `provenOrigin` is
  * the origin the provider cap verified this round, not the one the evidence names.
  */
-function matches(m: ApprovedMeasurement, td: ParsedTdxQuote['td'], provenOrigin: string | undefined): boolean {
-  if (!td) return false
-  if (m.origins !== undefined) {
-    // A buyer's own policy is unchecked JSON: origins that are not a list match nothing.
-    if (!Array.isArray(m.origins) || provenOrigin === undefined) return false
-    if (!m.origins.includes(provenOrigin)) return false
-  }
+function matches(m: unknown, td: TdMeasurements, provenOrigin: string | undefined): m is ApprovedMeasurement {
+  if (!isMeasurement(m)) return false
+  if (m.origins !== undefined && (provenOrigin === undefined || !m.origins.includes(provenOrigin))) return false
   const eq = (expected: string | undefined, actual: Uint8Array): boolean =>
     expected === undefined || expected.toLowerCase() === hex(actual)
   return (
@@ -70,21 +74,22 @@ export const measuredImageCapability: Capability = {
   async verify(input: CapabilityVerifyInput): Promise<ClaimResult> {
     const claim = claimId(CAP_ID)
     const p = input.parsedQuote as ParsedTdxQuote | undefined
-    if (!p || !p.td) return { claim, ok: false, detail: 'no TDX measurements available (a verified tee-tdx quote is required)' }
+    const td = p?.td
+    if (!p || !td) return { claim, ok: false, detail: 'no TDX measurements available (a verified tee-tdx quote is required)' }
     const policy = input.policy as MeasuredImagePolicy | undefined
-    const approved = policy?.approvedMeasurements
-    if (!approved || approved.length === 0) {
+    const approved: unknown = policy?.approvedMeasurements
+    if (!Array.isArray(approved) || approved.length === 0) {
       return { claim, ok: false, detail: 'no approved measurement set configured' }
     }
-    const found = approved.filter((m) => matches(m, p.td, input.round?.provider?.origin))
+    const found = approved.filter((m): m is ApprovedMeasurement => matches(m, td, input.round?.provider?.origin))
     if (found.length === 0) {
-      return { claim, ok: false, detail: `MRTD ${hex(p.td.mrTd).slice(0, 16)}… matches no approved measurement` }
+      return { claim, ok: false, detail: `MRTD ${hex(td.mrTd).slice(0, 16)}… matches no approved measurement` }
     }
     // A matching measurement alone says nothing about freshness. Without a report_data scheme
     // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
     const caveat = p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
     if (found.some((m) => m.code === undefined)) {
-      return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(p.td.mrTd).slice(0, 16)}…)${caveat}` }
+      return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(td.mrTd).slice(0, 16)}…)${caveat}` }
     }
     // Entries can share a base system and differ in the code they approve, so one that fails doesn't decide.
     const failed: string[] = []
@@ -92,7 +97,7 @@ export const measuredImageCapability: Capability = {
       // Others can run the same public code: only its origin says that this is the provider.
       const checked = origins === undefined || code === undefined
         ? { error: 'its entry names no origins' }
-        : await checkProviderCode(code, p, p.td.rtMr3)
+        : await checkProviderCode(code, p, td.rtMr3)
       if ('runs' in checked) return { claim, ok: true, detail: `approved provider ${name} runs ${checked.runs}${caveat}` }
       failed.push(`${name}: its origin and base system match, but not its public code: ${checked.error}`)
     }

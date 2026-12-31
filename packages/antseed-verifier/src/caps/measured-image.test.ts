@@ -71,6 +71,19 @@ describe('measured-image capability', () => {
     expect(r.ok).toBe(false)
   })
 
+  it('ignores malformed entries in a buyer\'s policy, before and after one that matches', async () => {
+    const mrtd = hex(MRTD)
+    const valid = { mrtd }
+    const malformed = [null, {}, [], 'x', { mrtd: 123 }, { mrtd: null }, { mrtd, rtmr0: 123 }, { mrtd, rtmr3: null }, { mrtd, origins: null }, { mrtd, origins: [5] }]
+    const check = (entries: unknown) => verify(td(), { approvedMeasurements: entries } as MeasuredImagePolicy)
+    for (const entry of malformed) {
+      expect((await check([valid, entry])).ok, `before ${JSON.stringify(entry)}`).toBe(true)
+      expect((await check([entry, valid])).ok, `after ${JSON.stringify(entry)}`).toBe(true)
+      expect(await check([entry]), JSON.stringify(entry)).toMatchObject({ ok: false, detail: expect.stringMatching(/matches no approved measurement/) })
+    }
+    for (const entries of ['x', {}, 5]) expect(await check(entries)).toMatchObject({ ok: false, detail: 'no approved measurement set configured' })
+  })
+
   it('fails when there is no TDX quote to measure', async () => {
     const r = await verify(null, { approvedMeasurements: [{ mrtd: hex(MRTD) }] })
     expect(r.ok).toBe(false)

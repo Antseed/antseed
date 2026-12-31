@@ -102,19 +102,52 @@ describe('lookupCache', () => {
 })
 
 describe('githubRecords', () => {
-  const get = (body: string | ReadableStream) => githubRecords('example/repo', `sha256:${'8'.repeat(64)}`, 'https://example.com/type', (async () => new Response(body)) as unknown as typeof fetch)
+  const DIGEST_8 = `sha256:${'8'.repeat(64)}`
+  /** Every record of these pages, and the addresses asked for. The last page repeats. */
+  const read = async (...pages: { body: string | ReadableStream; link?: string }[]) => {
+    const urls: string[] = []
+    const fetchImpl = (async (url: string) => {
+      const { body, link } = pages[Math.min(urls.length, pages.length - 1)]!
+      urls.push(url)
+      return new Response(body, link ? { headers: { link } } : {})
+    }) as unknown as typeof fetch
+    const found: unknown[] = []
+    for await (const one of githubRecords('example/repo', DIGEST_8, 'https://example.com/type', fetchImpl)) found.push(one)
+    return { found, urls }
+  }
+  const page = (...ids: number[]) => JSON.stringify({ attestations: ids.map((id) => ({ bundle: { id } })) })
+  const next = (cursor: string, base = `https://api.github.com/repositories/1/attestations/${DIGEST_8}`) => `<${base}?after=${cursor}>; rel="next", <https://docs.github.com/>; rel="deprecation"`
 
   it('reads a full page of real records', async () => {
-    const page = JSON.stringify({ attestations: Array.from({ length: 30 }, () => ({ bundle: records.phala })) })
-    expect(page.length).toBeGreaterThan(256 * 1024)
-    expect(await get(page)).toEqual(Array.from({ length: 30 }, () => records.phala))
+    const body = JSON.stringify({ attestations: Array.from({ length: 30 }, () => ({ bundle: records.phala })) })
+    expect(body.length).toBeGreaterThan(256 * 1024)
+    expect((await read({ body })).found).toEqual(Array.from({ length: 30 }, () => records.phala))
   })
 
   it('stops reading an answer that is too large, also without a declared length', async () => {
     let sent = 0
     const endless = new ReadableStream({ pull: (c) => { sent += 64 * 1024; c.enqueue(new Uint8Array(64 * 1024)) } })
-    await expect(get(endless)).rejects.toThrow(/too large/)
+    await expect(read({ body: endless })).rejects.toThrow(/too large/)
     expect(sent).toBeLessThan(2 * 1024 * 1024)
+  })
+
+  it('follows the cursor to the next page, at the same address, and stops after a few', async () => {
+    const two = await read({ body: page(1), link: next('a%26b') }, { body: page(2) })
+    expect(two.found).toEqual([{ id: 1 }, { id: 2 }])
+    const first = `https://api.github.com/repos/example/repo/attestations/${DIGEST_8}?predicate_type=https%3A%2F%2Fexample.com%2Ftype`
+    expect(two.urls).toEqual([first, `${first}&after=a%26b`])
+    expect((await read({ body: page(1), link: next('more') })).urls).toHaveLength(5)
+  })
+
+  it('ends the list at a link that leads anywhere else', async () => {
+    for (const base of [
+      `https://evil.example/repositories/1/attestations/${DIGEST_8}`,
+      `http://api.github.com/repositories/1/attestations/${DIGEST_8}`,
+      `https://api.github.com.evil.example/attestations/${DIGEST_8}`,
+      `https://api.github.com/repositories/1/attestations/sha256:${'9'.repeat(64)}`,
+      'https://api.github.com/user',
+      'not a url',
+    ]) expect((await read({ body: page(1), link: next('x', base) })).urls, base).toHaveLength(1)
   })
 })
 

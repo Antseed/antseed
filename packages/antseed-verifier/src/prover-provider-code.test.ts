@@ -1,23 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { evmAddressFromPrivateKey, sellerBoundCapability } from './caps/seller-bound.js'
-import { decodeTeeTdxEvidence } from './caps/tee-tdx.js'
-import type { ClaimResult } from './antseed-node-types.js'
+import { PROVIDER_TEE_CAP_ID, decodeTeeTdxEvidence } from './caps/tee-tdx.js'
+import type { ClaimResult, Prover } from './antseed-node-types.js'
 import { checkProviderCode } from './provider-code.js'
 import { publicBoot } from './provider-code.fixture.js'
-import prover from './prover.js'
 import { verifyReportData } from './report-data.js'
-import { MAX_ATTEST_RESPONSE_BYTES, decodeAttestResponse, encodeAttestRequest } from './shared.js'
+import { MAX_ATTEST_RESPONSE_BYTES, SELLER_BOUND_CAP_ID, decodeAttestResponse, encodeAttestRequest } from './shared.js'
 
 vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
 
 const PRIV = '03'.repeat(32)
 const PEER = evmAddressFromPrivateKey(PRIV)
-const PROVIDER = 'seller-provider-tee-genuine'
 const [phala] = APPROVED_PROVIDERS
 const nonce = new Uint8Array(32).fill(5)
 
-beforeEach(() => {
+// A new copy for each test, because it keeps the records it found.
+let prover: Prover
+
+beforeEach(async () => {
+  vi.resetModules()
+  prover = (await import('./prover.js')).default
   vi.stubEnv('ANTSEED_TEE_PEER_ID', PEER)
   vi.stubEnv('ANTSEED_VERIFIER_SIGNING_KEY', PRIV)
   vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_ADAPTER', 'aci')
@@ -46,38 +49,30 @@ function serve(github: (record: unknown) => Promise<Response>, quoteBytes = 700)
 }
 
 async function attest() {
-  const res = await prover.prove({ method: 'POST', path: '/', headers: {}, body: encodeAttestRequest(nonce, [PROVIDER, 'seller-bound'], false) })
+  const res = await prover.prove({ method: 'POST', path: '/', headers: {}, body: encodeAttestRequest(nonce, [PROVIDER_TEE_CAP_ID, SELLER_BOUND_CAP_ID], false) })
   const bundle = decodeAttestResponse(res.body)
-  const bound = await sellerBoundCapability.verify({ nonce, peerId: PEER, evidence: bundle['seller-bound'], evidenceBundle: bundle }) as ClaimResult
-  return { evidence: decodeTeeTdxEvidence(bundle[PROVIDER]!), bound }
+  const bound = await sellerBoundCapability.verify({ nonce, peerId: PEER, evidence: bundle[SELLER_BOUND_CAP_ID], evidenceBundle: bundle }) as ClaimResult
+  return { evidence: decodeTeeTdxEvidence(bundle[PROVIDER_TEE_CAP_ID]!), bound }
 }
 
 describe('prover: proof of the provider\'s code', () => {
-  // First, because a found record is kept for the whole process.
   it('answers without it when GitHub hangs', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-    let giveUp = (_: Error) => {}
-    serve(() => new Promise((_, reject) => { giveUp = reject }))
-    try {
-      const started = Date.now()
-      let done = false
-      const round = attest().finally(() => { done = true })
-      while (!done && Date.now() - started < 20_000) {
-        await new Promise((resolve) => setImmediate(resolve))
-        await vi.advanceTimersByTimeAsync(100)
-      }
-      const { evidence, bound } = await round
-      expect(Date.now() - started).toBeLessThan(10_000)
-      expect(evidence.code).toBeUndefined()
-      expect(bound.ok).toBe(true)
-    } finally {
-      // Also when a check fails, or the later tests wait for the same lookup.
-      giveUp(new Error('timed out'))
+    serve(() => new Promise(() => {}))
+    const started = Date.now()
+    let done = false
+    const round = attest().finally(() => { done = true })
+    while (!done && Date.now() - started < 20_000) {
+      await new Promise((resolve) => setImmediate(resolve))
+      await vi.advanceTimersByTimeAsync(100)
     }
+    const { evidence, bound } = await round
+    expect(Date.now() - started).toBeLessThan(10_000)
+    expect(evidence.code).toBeUndefined()
+    expect(bound.ok).toBe(true)
   })
 
   it('sends it with the quote, under the seller\'s signature', async () => {
-    vi.useFakeTimers({ now: Date.now() + 3_600_000, toFake: ['Date'] })
     const boot = serve(async (record) => new Response(JSON.stringify({ attestations: [{ bundle: record }] })))
     const { evidence, bound } = await attest()
     expect(await checkProviderCode(phala!.code, evidence, boot.rtmr3)).toHaveProperty('runs')
