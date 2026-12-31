@@ -1,17 +1,13 @@
-import type { SerializedHttpRequest, SerializedHttpResponse, ServiceApiProtocol } from './types.js';
-import { detectRequestServiceApiProtocol } from './detect.js';
+import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
 import {
-  freeUnnamedToolName,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
-  normalizeResponsesToolUse,
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
   withoutToolResultImages,
   type CanonicalLlmRequest,
-  type NamespacedTool,
 } from './canonical.js';
 import {
   encodeJson,
@@ -20,11 +16,9 @@ import {
   ADAPTER_REASONING_TAG,
   openAIResponsesMessageId,
   parseJsonObject,
-  type SellerToolNames,
 } from './utils.js';
 
-/** `toolNames` and `forcedToolName` are for `createStreamingAdapter`, which reads the name of a call by them. */
-export interface ServiceApiRequestTransformResult extends SellerToolNames {
+export interface ServiceApiRequestTransformResult {
   request: SerializedHttpRequest;
   streamRequested: boolean;
   requestedModel: string | null;
@@ -37,24 +31,6 @@ export interface ServiceApiRequestTransformResult extends SellerToolNames {
    * seller wrote on its own for a client that did not ask.
    */
   includeReasoning: boolean;
-  /**
-   * The functions taken out of the request's Responses `namespace` tools, by the name the seller sees, and those that
-   * only earlier calls name, when they are sent under another name (`namespace` is empty for a plain one). Pass it
-   * to `createStreamingAdapter` and `transformResponse`, which then name a call to one as the client did.
-   */
-  namespacedTools?: ReadonlyMap<string, NamespacedTool>;
-  /**
-   * What to tell the client a call is to when the seller gave no name: no tool of the client is called that, also none
-   * that the seller was not told of. Pass it to `createStreamingAdapter` and `transformResponse`.
-   */
-  unnamedToolName?: string;
-  /**
-   * Set when the client allows calls to these functions only, as the seller sees them. Pass it to
-   * `createStreamingAdapter` and `transformResponse`, which then fail an answer that calls any other.
-   */
-  allowedToolNames?: ReadonlySet<string>;
-  /** Set when no seller may get `request`: the answer to give the client, in its own protocol. */
-  rejection?: SerializedHttpResponse;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -173,11 +149,6 @@ export function transformRequest(
     transformedHeaders[CLIENT_STREAM_REQUESTED_HEADER] = streamRequested ? 'true' : 'false';
   }
 
-  // A tool choice goes out only with tools, but it may name one that is gone, as an earlier call may.
-  const toolChoice = typeof normalized.toolChoice === 'object' ? normalized.toolChoice : undefined;
-  const forcedToolName = normalized.tools?.length && toolChoice?.type === 'function' ? toolChoice.name : undefined;
-  const calledNames = normalized.input.flatMap((item) => (item.type === 'function_call' ? [item.name] : []));
-  const toolNames = new Set([...(normalized.tools ?? []).map(({ name }) => name), ...calledNames, forcedToolName ?? ''].filter(Boolean));
   return {
     request: {
       ...request,
@@ -188,41 +159,6 @@ export function transformRequest(
     streamRequested,
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
-    namespacedTools: new Map([
-      ...normalized.goneTools ?? [],
-      ...(normalized.tools ?? []).flatMap(({ name, origin }) => (origin ? [[name, origin] as const] : [])),
-    ]),
-    toolNames,
-    unnamedToolName: freeUnnamedToolName(new Set([...toolNames, ...normalized.clientToolNames ?? []])),
-    ...(forcedToolName ? { forcedToolName } : {}),
-    ...(normalized.onlyToolsAllowed ? { allowedToolNames: new Set(normalized.tools?.map(({ name }) => name)) } : {}),
-    ...(toolChoice?.type === 'refused' ? { rejection: refusedToolChoiceResponse(request.requestId, toolChoice.reason) } : {}),
-  };
-}
-
-/**
- * The `rejection` that `transformRequest` gives a request for its tool choice, or null, for a caller that has yet to
- * pick a seller. `translatedOnly`: a seller that speaks the request's own protocol may still take it.
- */
-export function toolChoiceRejection(request: SerializedHttpRequest): { response: SerializedHttpResponse; translatedOnly: boolean } | null {
-  if (detectRequestServiceApiProtocol(request) !== 'openai-responses') return null;
-  const body = parseJsonObject(request.body);
-  // Most requests have one of these, which is never refused: their tools need not be read.
-  if (!body || ['auto', 'none', 'required'].includes((body.tool_choice ?? 'auto') as string)) return null;
-  const { toolChoice } = normalizeResponsesToolUse(body);
-  if (typeof toolChoice !== 'object' || toolChoice.type !== 'refused') return null;
-  return { response: refusedToolChoiceResponse(request.requestId, toolChoice.reason), translatedOnly: toolChoice.translatedOnly };
-}
-
-/** The 400 OpenAI gives a tool choice it can't follow. Only a Responses request is refused here. */
-function refusedToolChoiceResponse(requestId: string, message: string): SerializedHttpResponse {
-  return {
-    requestId,
-    statusCode: 400,
-    headers: { 'content-type': 'application/json' },
-    body: encodeJson({
-      error: { message, type: 'invalid_request_error', param: 'tool_choice', code: null },
-    }),
   };
 }
 

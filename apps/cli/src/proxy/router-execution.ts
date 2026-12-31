@@ -58,7 +58,6 @@ type ExecutionCandidate = RouteCandidate & { peer: PeerInfo }
  * `preferences` apply as for automatic routing: the peer allow and block lists and `minTrustScore`
  * exclude, judged on the same effective reputation (`effectiveModelReputationScore`, including the
  * live-DIFF verification penalty) automatic routing uses; `maxInputUsdPerMillion` is a soft ranking limit there and never excludes here.
- * `nativeOnly` keeps only the destinations that take the request untranslated.
  */
 export function eligibleRouterCandidates(
   request: SerializedHttpRequest,
@@ -66,7 +65,7 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: { preferFreeRoutes?: boolean; nativeOnly?: boolean } = {},
+  options: { preferFreeRoutes?: boolean } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
@@ -92,8 +91,7 @@ export function eligibleRouterCandidates(
     const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters, preferNativeProtocol: options.nativeOnly })
-    if (options.nativeOnly && plan?.selection?.requiresTransform) continue
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer

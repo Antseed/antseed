@@ -1,4 +1,3 @@
-import { responsesToolNameFields, type NamespacedTool } from './canonical.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
@@ -30,25 +29,15 @@ import {
   reasoningUsageFields,
   responsesEndTurn,
   textFromResponsesContent,
-  TOOL_NOT_ALLOWED_MESSAGE,
-  toolArgumentsWhole,
   type ReportedUsage,
-  type SellerToolNames,
 } from './utils.js';
 
-/** `toolNames` and `forcedToolName`: see transformRequest. Without them a tool name streamed in parts is a guess. */
-export interface ServiceApiStreamTransformOptions extends SellerToolNames {
+export interface ServiceApiStreamTransformOptions {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
-  /** See `namespacedTools` on transformRequest. */
-  namespacedTools?: ReadonlyMap<string, NamespacedTool>;
-  /** See `unnamedToolName` on transformRequest. */
-  unnamedToolName?: string;
-  /** See `allowedToolNames` on transformRequest. */
-  allowedToolNames?: ReadonlySet<string>;
 }
 
 interface CanonicalStreamToolCall {
@@ -77,8 +66,6 @@ type CanonicalStreamEvent =
     endTurn?: boolean;
     usage: ReportedUsage;
     toolCalls: CanonicalStreamToolCall[];
-    /** What the source wrote last, where its events may have been held back. */
-    lastWritten?: 'text' | number | null;
   }
   // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
   | { type: 'response_error'; message: string; code: string | null };
@@ -86,11 +73,9 @@ type CanonicalStreamEvent =
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
 type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolStreamRenderer;
 
-interface StreamTransformInternals extends SellerToolNames {
+interface StreamTransformInternals {
   fallbackModel: string | null;
   includeReasoning: boolean;
-  namespacedTools?: ReadonlyMap<string, NamespacedTool>;
-  unnamedToolName: string;
 }
 
 interface ProtocolStreamNormalizer {
@@ -103,8 +88,6 @@ interface ProtocolStreamRenderer {
     chunk: SerializedHttpResponseChunk,
     outcome: StreamingResponseOutcome | null,
   ): SerializedHttpResponseChunk[];
-  /** See `StreamingResponseAdapter.keepAlive`; called only before the stream ends. */
-  keepAlive?(): Uint8Array | null;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -139,10 +122,6 @@ export function createStreamingAdapter(
   const internals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
-    namespacedTools: options.namespacedTools,
-    unnamedToolName: options.unnamedToolName ?? 'tool',
-    toolNames: options.toolNames,
-    forcedToolName: options.forcedToolName,
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
@@ -151,33 +130,12 @@ export function createStreamingAdapter(
   let ending: StreamingResponseOutcome | null = null;
   let sawText = false;
   let sawToolCall = false;
-  const { allowedToolNames } = options;
-  // The open calls the client allows. A seller may use an index again, so each start is judged by its own name.
-  const allowedCalls = new Set<number>();
-  /** Whether `event` belongs to a call that the client does not allow, as arguments outside an open call do. */
-  const isForbiddenCall = (event: CanonicalStreamEvent): boolean => {
-    if (!allowedToolNames) return false;
-    if (event.type === 'tool_call_start') {
-      if (!allowedToolNames.has(event.name)) return true;
-      allowedCalls.add(event.index);
-    } else if (event.type === 'tool_call_delta') {
-      return !allowedCalls.has(event.index);
-    } else if (event.type === 'tool_call_done') {
-      allowedCalls.delete(event.index);
-    }
-    return false;
-  };
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
     // Once ended, the source is no longer read; the renderer still gets the final chunk.
     if (ending !== null) return renderer.render([], chunk, ending);
     const events: CanonicalStreamEvent[] = [];
     for (const event of normalizer.feed(chunk)) {
       if (ending !== null) break;
-      if (isForbiddenCall(event)) {
-        ending = 'error';
-        events.push({ type: 'response_error', message: TOOL_NOT_ALLOWED_MESSAGE, code: null });
-        break;
-      }
       events.push(event);
       if (event.type === 'text_delta' && event.delta.trim().length > 0) {
         sawText = true;
@@ -227,7 +185,6 @@ export function createStreamingAdapter(
     adaptChunk,
     failStream,
     outcome: () => ending,
-    keepAlive: () => (ending === null ? renderer.keepAlive?.() ?? null : null),
   };
 }
 
@@ -247,10 +204,8 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const thinkCloser = createLeakedThinkCloserFilter();
-  let emittedText = false;
   const emitText = (delta: string): void => {
     if (delta.length === 0) return;
-    emittedText = true;
     emitStart(parser.getId(), parser.getModel());
     emitted.push({ type: 'text_delta', delta });
   };
@@ -281,12 +236,11 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
       emitted.push({
         type: 'response_done',
         id: info.id,
-        model: info.model || options.fallbackModel || 'unknown',
+        model: info.model,
         finishReason: info.finishReason,
         endTurn: responsesEndTurn(info.toolCalls.length),
         usage: info.usage,
         toolCalls: info.toolCalls,
-        lastWritten: info.lastWritten === 'text' && !emittedText ? info.lastToolWritten : info.lastWritten,
       });
     },
     onError(failure) {
@@ -294,18 +248,13 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     },
   }, {
     id: '',
-    // Empty until the seller names one: `emitStart` falls back to the requested model.
-    model: '',
-  }, options);
+    model: options.fallbackModel ?? 'unknown',
+  });
 
   return {
     feed(chunk) {
       emitted.length = 0;
       parser.feed(chunk.data, chunk.done);
-      // A first frame with only the role starts the stream too: a seller may then be silent until a whole
-      // tool call is ready, and only a started stream can be kept alive. Not before the seller named its model,
-      // which the start event tells the client.
-      if (emitted.length === 0 && parser.getId() && parser.getModel()) emitStart(parser.getId(), parser.getModel());
       return [...emitted];
     },
   };
@@ -402,8 +351,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
             const id = typeof block.id === 'string' ? block.id : `call_${index + 1}`;
-            // Left empty when the seller gave none: the client's renderer names a stand-in, never a real tool.
-            const name = typeof block.name === 'string' ? block.name : '';
+            const name = typeof block.name === 'string' ? block.name : 'tool';
             toolCalls.set(index, { index, id, name, arguments: '' });
             emitted.push({ type: 'tool_call_start', index, id, name });
           }
@@ -433,7 +381,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             emitStart(emitted);
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
             const index = toolIndexForBlock(blockIndex);
-            const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: '', arguments: '' };
+            const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
             toolCalls.set(index, { ...existing, arguments: existing.arguments + delta.partial_json });
             emitted.push({ type: 'tool_call_delta', index, argumentsDelta: delta.partial_json });
           }
@@ -565,7 +513,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
             const index = toolIndexForOutput(outputIndex);
             const id = responseToolCallId(item.call_id ?? item.id, index);
-            const name = typeof item.name === 'string' ? item.name : '';
+            const name = typeof item.name === 'string' ? item.name : 'tool';
             toolCalls.set(index, { index, id, name, arguments: '' });
             emitted.push({ type: 'tool_call_start', index, id, name });
           }
@@ -577,7 +525,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
           const index = toolIndexForOutput(outputIndex);
           const argumentsDelta = typeof data.delta === 'string' ? data.delta : '';
-          const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: '', arguments: '' };
+          const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
           toolCalls.set(index, { ...existing, arguments: existing.arguments + argumentsDelta });
           if (argumentsDelta.length > 0) emitted.push({ type: 'tool_call_delta', index, argumentsDelta });
           continue;
@@ -688,7 +636,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
               index: event.index,
               id: event.id || `call_${event.index + 1}`,
               type: 'function',
-              function: { name: event.name || options.unnamedToolName, arguments: '' },
+              function: { name: event.name || 'tool', arguments: '' },
             }],
           }));
           continue;
@@ -734,22 +682,16 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   let thinking: 'none' | 'open' | 'closed' = 'none';
   let thinkingIndex = 0;
   let openTextIndex: number | null = null;
+  const toolBlockIndexes = new Map<number, number>();
   let openToolIndex: number | null = null;
-  let openToolBlockIndex = 0;
-  // The open tool block's arguments so far, and what came while they were
-  // still incomplete: text, and calls with their deltas. Some upstreams
-  // interleave parallel calls' argument chunks, or text; an Anthropic block
-  // can't take deltas once stopped, so what comes later waits, in order,
-  // until the open call has ended or its arguments are whole JSON, then
-  // streams. What arrives one after another streams as it comes.
+  // The open tool block's arguments so far, and the calls that started while
+  // they were still incomplete. Some upstreams interleave parallel calls'
+  // argument chunks; an Anthropic block can't take deltas once stopped, so a
+  // later call waits (start and deltas, in order) until the open one's
+  // arguments are whole JSON, then streams. Calls that arrive one after
+  // another stream as they come.
   let openToolArguments = '';
-  const endedTools = new Set<number>();
-  type HeldTool = { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] };
-  const held: Array<HeldTool | { text: string }> = [];
-  // Where in `held` the first that is not streamed yet is.
-  let nextHeld = 0;
-  // The calls still held, by their index.
-  const heldTools = new Map<number, HeldTool>();
+  const heldTools = new Map<number, { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] }>();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
 
@@ -800,84 +742,71 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
+  const isWholeJson = (text: string): boolean => {
+    if (text.trim().length === 0) return false;
+    try {
+      JSON.parse(text);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const closeOpenTool = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     if (openToolIndex === null) return;
-    emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: openToolBlockIndex } });
+    emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: toolBlockIndexes.get(openToolIndex) } });
     openToolIndex = null;
     openToolArguments = '';
   };
 
-  const canCloseTool = (): boolean => openToolIndex === null || endedTools.has(openToolIndex) || toolArgumentsWhole(openToolArguments);
-
-  const emitText = (emitted: Array<{ event?: string; data: unknown | string }>, text: string): void => {
-    closeOpenTool(emitted);
-    if (openTextIndex === null) {
-      openTextIndex = nextBlockIndex++;
-      emitted.push({
-        event: 'content_block_start',
-        data: { type: 'content_block_start', index: openTextIndex, content_block: { type: 'text', text: '' } },
-      });
-    }
-    emitted.push({
-      event: 'content_block_delta',
-      data: { type: 'content_block_delta', index: openTextIndex, delta: { type: 'text_delta', text } },
-    });
-  };
-
-  /** Only the open call: one whose block has stopped had its whole arguments, and can't take more. */
   const emitToolDelta = (emitted: Array<{ event?: string; data: unknown | string }>, index: number, partialJson: string): void => {
-    if (index !== openToolIndex) return;
-    openToolArguments += partialJson;
+    const blockIndex = toolBlockIndexes.get(index);
+    if (blockIndex === undefined) return;
     emitted.push({
       event: 'content_block_delta',
       data: {
         type: 'content_block_delta',
-        index: openToolBlockIndex,
+        index: blockIndex,
         delta: { type: 'input_json_delta', partial_json: partialJson },
       },
     });
   };
 
   const openTool = (emitted: Array<{ event?: string; data: unknown | string }>, event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>): void => {
-    closeText(emitted);
-    closeOpenTool(emitted);
-    openToolIndex = event.index;
-    openToolBlockIndex = nextBlockIndex++;
-    openToolArguments = '';
+    const blockIndex = nextBlockIndex++;
+    toolBlockIndexes.set(event.index, blockIndex);
     emitted.push({
       event: 'content_block_start',
       data: {
         type: 'content_block_start',
-        index: openToolBlockIndex,
+        index: blockIndex,
         content_block: {
           type: 'tool_use',
           id: event.id || `toolu_${event.index + 1}`,
-          name: event.name || options.unnamedToolName,
+          name: event.name || 'tool',
           input: {},
         },
       },
     });
+    openToolIndex = event.index;
+    openToolArguments = '';
   };
 
-  /** Streams what is held, in order, while the open block is done (`all`: everything, at the end of the response). */
-  const releaseHeld = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
-    while (nextHeld < held.length && (all || canCloseTool())) {
-      const next = held[nextHeld++]!;
-      if ('text' in next) {
-        emitText(emitted, next.text);
-        continue;
+  /** Streams held calls in order while the open block is done (`all`: every one, at the end of the response). */
+  const releaseHeldTools = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
+    while (heldTools.size > 0 && (all || openToolIndex === null || isWholeJson(openToolArguments))) {
+      const [index, held] = heldTools.entries().next().value!;
+      heldTools.delete(index);
+      closeOpenTool(emitted);
+      openTool(emitted, held.start);
+      for (const delta of held.deltas) {
+        emitToolDelta(emitted, index, delta);
+        openToolArguments += delta;
       }
-      heldTools.delete(next.start.index);
-      openTool(emitted, next.start);
-      for (const delta of next.deltas) emitToolDelta(emitted, next.start.index, delta);
     }
-    if (nextHeld < held.length) return;
-    held.length = 0;
-    nextHeld = 0;
   };
 
   return {
-    keepAlive: () => (messageStarted ? encodeSseEvents([{ event: 'ping', data: { type: 'ping' } }]) : null),
     render(events, chunk) {
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
 
@@ -911,47 +840,55 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         if (event.type === 'text_delta') {
           startMessage(emitted, null);
           closeThinking(emitted);
-          if (held.length > 0 || !canCloseTool()) held.push({ text: event.delta });
-          else emitText(emitted, event.delta);
+          releaseHeldTools(emitted, true);
+          closeOpenTool(emitted);
+          if (openTextIndex === null) {
+            openTextIndex = nextBlockIndex++;
+            emitted.push({
+              event: 'content_block_start',
+              data: { type: 'content_block_start', index: openTextIndex, content_block: { type: 'text', text: '' } },
+            });
+          }
+          emitted.push({
+            event: 'content_block_delta',
+            data: { type: 'content_block_delta', index: openTextIndex, delta: { type: 'text_delta', text: event.delta } },
+          });
           continue;
         }
 
         if (event.type === 'tool_call_start') {
           startMessage(emitted, null);
           closeThinking(emitted);
+          closeText(emitted);
           if (openToolIndex === event.index || heldTools.has(event.index)) continue;
-          if (held.length > 0 || !canCloseTool()) {
-            const tool: HeldTool = { start: event, deltas: [] };
-            held.push(tool);
-            heldTools.set(event.index, tool);
-          } else {
-            openTool(emitted, event);
+          if (openToolIndex !== null && (heldTools.size > 0 || !isWholeJson(openToolArguments))) {
+            heldTools.set(event.index, { start: event, deltas: [] });
+            continue;
           }
+          closeOpenTool(emitted);
+          openTool(emitted, event);
           continue;
         }
 
         if (event.type === 'tool_call_delta') {
           startMessage(emitted, null);
-          const waiting = heldTools.get(event.index);
-          if (waiting) {
-            waiting.deltas.push(event.argumentsDelta);
+          const held = heldTools.get(event.index);
+          if (held) {
+            held.deltas.push(event.argumentsDelta);
             continue;
           }
           emitToolDelta(emitted, event.index, event.argumentsDelta);
-          releaseHeld(emitted, false);
-          continue;
-        }
-
-        if (event.type === 'tool_call_done') {
-          endedTools.add(event.index);
-          releaseHeld(emitted, false);
+          if (event.index === openToolIndex) {
+            openToolArguments += event.argumentsDelta;
+            releaseHeldTools(emitted, false);
+          }
           continue;
         }
 
         if (event.type === 'response_done') {
           startMessage(emitted, null);
           closeThinking(emitted);
-          releaseHeld(emitted, true);
+          releaseHeldTools(emitted, true);
           closeOpenTool(emitted);
           closeText(emitted);
           emitted.push({
@@ -1055,7 +992,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   type ItemStatus = 'completed' | 'incomplete';
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: ItemStatus };
+    | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
   const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
@@ -1072,7 +1009,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           type: 'function_call',
           id: openAIResponsesFunctionCallId(toolCall.id),
           call_id: toolCall.id,
-          ...clientTool(toolCall.name),
+          name: toolCall.name,
           arguments: toolCall.arguments,
           status: openAIResponsesItemStatus(ending, toolCall.index === lastWritten, toolCall.arguments, closedToolCalls.has(toolCall.index)),
         },
@@ -1080,20 +1017,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     }
     return items.sort((a, b) => a.index - b.index);
   };
-
-  const clientTool = (name: string): { name: string; namespace?: string } =>
-    (name ? responsesToolNameFields(name, options.namespacedTools) : { name: options.unnamedToolName });
-
-  const startedResponse = (usage: ReportedUsage): Record<string, unknown> => ({
-    id: getResponseId(),
-    object: 'response',
-    model: responseModel,
-    status: 'in_progress',
-    created_at: createdAt,
-    output: [],
-    output_text: '',
-    usage: openAIResponsesUsage(usage),
-  });
 
   const ensureResponseCreated = (
     emitted: Array<{ event?: string; data: unknown | string }>,
@@ -1105,7 +1028,18 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     }
     if (responseCreated) return;
     responseCreated = true;
-    pushEvent(emitted, 'response.created', { response: startedResponse(event?.usage ?? ZERO_USAGE) });
+    pushEvent(emitted, 'response.created', {
+      response: {
+        id: getResponseId(),
+        object: 'response',
+        model: responseModel,
+        status: 'in_progress',
+        created_at: createdAt,
+        output: [],
+        output_text: '',
+        usage: openAIResponsesUsage(event?.usage ?? ZERO_USAGE),
+      },
+    });
   };
 
   // A failed response lists no output: the client retries it whole.
@@ -1153,12 +1087,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   return {
-    keepAlive() {
-      if (!responseCreated) return null;
-      const emitted: Array<{ event?: string; data: unknown | string }> = [];
-      pushEvent(emitted, 'response.in_progress', { response: startedResponse(ZERO_USAGE) });
-      return encodeSseEvents(emitted);
-    },
     render(events, chunk, outcome) {
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
 
@@ -1217,7 +1145,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const toolCall = {
             index: event.index,
             id: event.id || `call_${event.index + 1}`,
-            name: event.name,
+            name: event.name || 'tool',
             arguments: '',
           };
           toolCalls.set(event.index, toolCall);
@@ -1230,7 +1158,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               type: 'function_call',
               id: itemId,
               call_id: toolCall.id,
-              ...clientTool(toolCall.name),
+              name: toolCall.name,
               arguments: '',
               status: 'in_progress',
             },
@@ -1242,7 +1170,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const existing = toolCalls.get(event.index) ?? {
             index: event.index,
             id: `call_${event.index + 1}`,
-            name: '',
+            name: 'tool',
             arguments: '',
           };
           const toolCall = { ...existing, arguments: existing.arguments + event.argumentsDelta };
@@ -1271,7 +1199,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
             continue;
           }
-          lastWritten = event.lastWritten ?? lastWritten;
           const ending = openAIResponsesEnding(event.finishReason);
           const items = answerItems(ending);
           const msgId = getMessageId();
@@ -1386,7 +1313,7 @@ function emitCompletedResponseOutput(
     const index = existingIndex ?? toolCalls.size;
     const existing = toolCalls.get(index);
     const id = responseToolCallId(rawId, index);
-    const name = typeof item.name === 'string' ? item.name : existing?.name ?? '';
+    const name = typeof item.name === 'string' ? item.name : existing?.name ?? 'tool';
     const args = typeof item.arguments === 'string' ? item.arguments : existing?.arguments ?? '';
     toolCalls.set(index, { index, id, name, arguments: args });
     if (!existing) {

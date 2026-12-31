@@ -1,0 +1,3 @@
+### Fixed
+
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a closing think tag (`</think>` or `</mm:think>`) that a Chat Completions seller leaks at the very start of its answer, after sending the reasoning apart, is no longer shown to a Responses or Messages client. It goes when the answer or a line break comes right after it, or when the answer is otherwise only a tool call or a refusal. Without reasoning before it a tag always stays, and so does one that is the whole answer, one a sentence goes on after (`</think> closes a block.`, `</think>: closes a block.`) and one in a refusal.

@@ -27,11 +27,6 @@ export interface StreamingResponseAdapter {
    * Chat Completions clients still receive their normal closing frames.
    */
   outcome?(): StreamingResponseOutcome | null;
-  /**
-   * An event of the client's protocol that changes nothing in the answer, to write while the seller is
-   * silent. Null before the stream's first event, after its end, and for Chat Completions, which has none.
-   */
-  keepAlive?(): Uint8Array | null;
 }
 
 export interface ParsedSseEvent {
@@ -796,7 +791,7 @@ export function openAIResponsesItemStatus(
 }
 
 /** Whether a tool call's arguments end where they should: a structured object, a closed no-arg block, or one whole JSON value. */
-export function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
+function toolArgumentsWhole(args: unknown, allowEmpty = false): boolean {
   if (typeof args !== 'string') return true;
   if (args.trim() === '') return allowEmpty;
   try {
@@ -1040,10 +1035,6 @@ export interface ChatStreamFinishInfo {
   usage: ReportedUsage;
   finishReason: string | null;
   toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
-  /** What the seller wrote last, the text or the call with this index: a call may be reported later than it came. */
-  lastWritten: 'text' | number | null;
-  /** The call the seller wrote last: what an answer was cut in when the text after it was only a removed tag. */
-  lastToolWritten: number | null;
 }
 
 export interface ChatStreamCallbacks {
@@ -1052,15 +1043,11 @@ export interface ChatStreamCallbacks {
   /** The model's refusal, which a seller sends apart from the text. */
   onRefusal(delta: string): void;
   onReasoning?(delta: string): void;
-  /** Called once the call's whole `name` is known (see `createStreamedToolName`), or at the end. What came after the call is reported after this. */
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
   onFinish(info: ChatStreamFinishInfo): void;
-  /**
-   * The stream reported a failure before saying it finished, or named a call in a way that can't be told from
-   * another. `failure` is the event's parsed data, or a message. Nothing is reported after the latter.
-   */
+  /** The stream reported a failure before saying it finished. `failure` is the event's parsed data. */
   onError(failure: unknown): void;
 }
 
@@ -1072,9 +1059,9 @@ const TAG_IN_SENTENCE = /^(?:[ \t]+\S|[:;,.!?…–—：；，。、！？\p{Pe
  * Removes a closing think tag that opens a Chat Completions answer: some sellers send the model's reasoning
  * apart but leave the tag that ended it in `content`. Without reasoning (`reasoned`) the tag is the model's own
  * text and stays, as does one that a sentence goes on after (`</think> closes a block.`, `</think>: the end`): a
- * leaked tag has the answer or a line break right behind it. `push` takes the content alone and holds a tag back until more of it
- * comes. `flush`, when none will, gives up what is held: a tag nothing followed is the answer itself, unless the
- * answer has more than its content (`hasMore`: a tool call or a refusal).
+ * leaked tag has the answer or a line break right behind it. `push` takes the content alone and holds a tag back
+ * until more of it comes. `flush`, when none will, gives up what is held: a tag nothing followed is the answer
+ * itself, unless the answer has more than its content (`hasMore`: a tool call or a refusal).
  */
 export function createLeakedThinkCloserFilter(): {
   push(delta: string, reasoned: boolean): string;
@@ -1110,75 +1097,6 @@ export function createLeakedThinkCloserFilter(): {
   };
 }
 
-/** The function names a request told the seller of, as the seller saw them. */
-export interface SellerToolNames {
-  /** Its tools, the calls in its history and the one it forced: a seller may call any of them, also one that is gone. */
-  toolNames?: ReadonlySet<string>;
-  /** The one the request forced with its tool choice. */
-  forcedToolName?: string;
-}
-
-/**
- * The name of a tool call that a seller may stream in parts. A part that begins with all of the name so far can
- * be the next part or the name so far sent again, so each reading that begins a name in `toolNames` is kept.
- */
-function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames): {
-  add(part: string): void;
-  /**
-   * The name as far as it came, or null when the call can't be told: the name can be read as two of `toolNames`
-   * and neither was forced, or it went from one of them to another.
-   */
-  read(): string | null;
-  /** Whether the name is `name`, or can become it with more parts. */
-  canBe(name: string): boolean;
-  /** Whether the client can be told the name: it is one of `toolNames`, and more of it can't make it another. */
-  isReady(): boolean;
-} {
-  const knownNames = [...toolNames ?? []];
-  let readings = new Set(['']);
-  // Readings of what came after a whole name of `toolNames`, as a name of its own.
-  let switched = new Set<string>();
-  // The name when it is none of `toolNames`.
-  let unknown = '';
-  const isKnown = (name: string): boolean => toolNames?.has(name) === true;
-  const read = (): string | null => {
-    if (forcedToolName && readings.has(forcedToolName)) return forcedToolName;
-    const known = [...readings].filter(isKnown);
-    if (known.length > 1 || (known.length === 0 && [...switched].some(isKnown))) return null;
-    return known[0] ?? unknown;
-  };
-  const canBe = (name: string): boolean =>
-    (toolNames ? [...readings].some((reading) => name.startsWith(reading)) : name === unknown);
-  return {
-    read,
-    canBe,
-    isReady() {
-      if (!toolNames) return unknown.length > 0;
-      const name = read();
-      if (name === null || !isKnown(name)) return false;
-      return !knownNames.some((other) => other !== name && canBe(other));
-    },
-    add(part) {
-      unknown = part.startsWith(unknown) ? part : unknown + part;
-      if (!toolNames) return;
-      const extend = (from: Iterable<string>): Set<string> => new Set([...from]
-        .flatMap((name) => (part.startsWith(name) ? [part, name + part] : [name + part]))
-        .filter((name) => knownNames.some((known) => known.startsWith(name))));
-      switched = extend([...readings].some(isKnown) ? [...switched, ''] : switched);
-      readings = extend(readings);
-    },
-  };
-}
-
-interface StreamedCall {
-  index: number;
-  id: string;
-  /** The name the client was told; null until the call starts. */
-  name: string | null;
-  streamedName: ReturnType<typeof createStreamedToolName>;
-  arguments: string;
-}
-
 export interface ChatStreamParser {
   getId(): string;
   getModel(): string;
@@ -1188,7 +1106,6 @@ export interface ChatStreamParser {
 export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
-  sellerTools: SellerToolNames = {},
 ): ChatStreamParser {
   const sseBlocks = new SseBlockScanner();
   const streamDecoder = new TextDecoder();
@@ -1198,40 +1115,7 @@ export function createChatStreamParser(
   let finishReason: string | null = null;
   let sawDoneMarker = false;
   let reasoned = false;
-  let lastWritten: ChatStreamFinishInfo['lastWritten'] = null;
-  let lastToolWritten: number | null = null;
-  const toolCalls = new Map<number, StreamedCall>();
-  // Some sellers send a call's name after its id, or in parts. A call waits here until its name is sure, and
-  // what the seller sent after it waits behind it, so that the client gets everything in the seller's order.
-  const waiting: Array<StreamedCall | (() => void)> = [];
-  // Where in `waiting` the first that is not released yet is.
-  let nextWaiting = 0;
-  const inOrder = (report: () => void) => {
-    if (nextWaiting < waiting.length) waiting.push(report);
-    else report();
-  };
-  // A call that can't be told from one to another tool (see `read`): the client is told of no more, so it runs neither.
-  let ambiguous = false;
-  const failAmbiguous = () => {
-    ambiguous = true;
-    callbacks.onError('The upstream streamed a tool name that can be read as more than one tool');
-  };
-  const release = (atEnd: boolean) => {
-    for (; nextWaiting < waiting.length; nextWaiting++) {
-      const next = waiting[nextWaiting]!;
-      if (typeof next === 'function') {
-        next();
-      } else {
-        if (!atEnd && (next.arguments.length === 0 || !next.streamedName.isReady())) return;
-        next.name = next.streamedName.read();
-        if (next.name === null) return failAmbiguous();
-        callbacks.onToolCallStart(next.index, next.id, next.name);
-        if (next.arguments.length > 0) callbacks.onToolCallDelta(next.index, next.id, next.arguments);
-      }
-    }
-    waiting.length = 0;
-    nextWaiting = 0;
-  };
+  const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
   // `id`: an id seen before resumes its call, a new one starts a new call
@@ -1244,9 +1128,8 @@ export function createChatStreamParser(
   // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
   let reasoningEncrypted = false;
   let heldReasoning = '';
-  const reportReasoning = (delta: string) => inOrder(() => callbacks.onReasoning?.(delta));
   const flushHeldReasoning = () => {
-    if (heldReasoning.length > 0 && !reasoningEncrypted) reportReasoning(heldReasoning);
+    if (heldReasoning.length > 0 && !reasoningEncrypted) callbacks.onReasoning?.(heldReasoning);
     heldReasoning = '';
   };
   const onReasoningDelta = (deltaFields: Record<string, unknown>, reasoningDelta: string) => {
@@ -1261,12 +1144,12 @@ export function createChatStreamParser(
     if (marker >= 0) {
       reasoningEncrypted = true;
       heldReasoning = '';
-      if (marker > 0) reportReasoning(text.slice(0, marker));
+      if (marker > 0) callbacks.onReasoning?.(text.slice(0, marker));
       return;
     }
     const held = possibleMarkerStartLength(text);
     heldReasoning = text.slice(text.length - held);
-    if (text.length > held) reportReasoning(text.slice(0, text.length - held));
+    if (text.length > held) callbacks.onReasoning?.(text.slice(0, text.length - held));
   };
 
   return {
@@ -1276,7 +1159,6 @@ export function createChatStreamParser(
       const decoded = data.length > 0 ? streamDecoder.decode(data, { stream: !done }) : '';
 
       for (const block of sseBlocks.push(decoded)) {
-        if (ambiguous) return;
         const event = parseSseBlock(block);
         if (!event) continue;
         // [DONE] is the stream's last word: nothing after it is part of the answer.
@@ -1321,12 +1203,8 @@ export function createChatStreamParser(
         const refusalDelta = typeof delta?.refusal === 'string' ? delta.refusal : '';
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         if (textDelta.length > 0 || refusalDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
-        if (textDelta.length > 0) {
-          const afterReasoning = reasoned;
-          inOrder(() => callbacks.onText(textDelta, afterReasoning));
-        }
-        if (refusalDelta.length > 0) inOrder(() => callbacks.onRefusal(refusalDelta));
-        if (textDelta.length > 0 || refusalDelta.length > 0) lastWritten = 'text';
+        if (textDelta.length > 0) callbacks.onText(textDelta, reasoned);
+        if (refusalDelta.length > 0) callbacks.onRefusal(refusalDelta);
 
         for (const tcRaw of deltaToolCalls) {
           if (!tcRaw || typeof tcRaw !== 'object') continue;
@@ -1347,50 +1225,40 @@ export function createChatStreamParser(
           if (incomingId) slotById.set(incomingId, idx);
           if (rawIdx !== null) slotByIndex.set(rawIdx, idx);
           lastSlot = idx;
-          let call = toolCalls.get(idx);
-          if (!call) {
-            call = { index: idx, id: '', name: null, streamedName: createStreamedToolName(sellerTools), arguments: '' };
-            toolCalls.set(idx, call);
-            waiting.push(call);
-            lastWritten = lastToolWritten = idx;
-          }
-          if (incomingId) call.id = incomingId;
-          const namePart = typeof fn.name === 'string' ? fn.name : '';
+          const existing = toolCalls.get(idx);
+          const tcId = incomingId || (existing?.id ?? '');
+          const tcName = typeof fn.name === 'string' && fn.name.length > 0
+            ? fn.name : (existing?.name ?? '');
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
-          if (argsDelta.length > 0) lastWritten = lastToolWritten = idx;
-          if (namePart.length > 0) {
-            const nameSoFar = call.streamedName.read();
-            call.streamedName.add(namePart);
-            // The same name sent again adds nothing to the call.
-            if (call.name === null && call.streamedName.read() !== nameSoFar) lastWritten = lastToolWritten = idx;
-            // The call is to another tool than the client was told.
-            if (call.name !== null && (!call.streamedName.canBe(call.name) || call.streamedName.read() === null)) return failAmbiguous();
+
+          if (!existing) {
+            callbacks.onToolCallStart(idx, tcId, tcName);
           }
-          call.arguments += argsDelta;
-          if (call.name !== null && argsDelta.length > 0) callbacks.onToolCallDelta(idx, call.id, argsDelta);
-          release(false);
+
+          toolCalls.set(idx, {
+            id: tcId,
+            name: tcName,
+            arguments: (existing?.arguments ?? '') + argsDelta,
+          });
+
+          if (argsDelta.length > 0) {
+            callbacks.onToolCallDelta(idx, tcId, argsDelta);
+          }
         }
       }
 
-      if (done && !ambiguous) {
+      if (done) {
         flushHeldReasoning();
         if (finishReason !== null || sawDoneMarker) {
-          // A name sent again in parts, after its call had started, must have come to the same name.
-          if ([...toolCalls.values()].some((call) => call.name !== null && call.name !== call.streamedName.read())) return failAmbiguous();
-          release(true);
-          if (ambiguous) return;
           const sorted = [...toolCalls.entries()]
             .sort((a, b) => a[0] - b[0])
-            .map(([index, { id: callId, name, arguments: args }]) => ({ index, id: callId, name: name ?? '', arguments: args }));
-          callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastWritten, lastToolWritten });
+            .map(([index, tc]) => ({ index, ...tc }));
+          callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
         }
       }
     },
   };
 }
-
-/** What the client is told when the model calls a tool that the request does not allow. */
-export const TOOL_NOT_ALLOWED_MESSAGE = 'The model called a tool that the request does not allow';
 
 /** The error a Responses `failed` carries when the model gave no answer. */
 export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream sent no answer' } as const;

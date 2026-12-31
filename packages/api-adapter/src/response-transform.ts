@@ -7,7 +7,6 @@ import {
   renderCanonicalResponseToOpenAIChatBody,
   renderCanonicalResponseToOpenAIResponsesBody,
   type CanonicalLlmResponse,
-  type NamespacedTool,
 } from './canonical.js';
 import {
   encodeJson,
@@ -22,7 +21,6 @@ import {
   parseJsonObject,
   parseSseBlock,
   reasoningUsageFields,
-  TOOL_NOT_ALLOWED_MESSAGE,
   type ReportedUsage,
 } from './utils.js';
 
@@ -35,12 +33,6 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
-  /** See `namespacedTools` on transformRequest. */
-  namespacedTools?: ReadonlyMap<string, NamespacedTool>;
-  /** See `unnamedToolName` on transformRequest. */
-  unnamedToolName?: string;
-  /** See `allowedToolNames` on transformRequest. */
-  allowedToolNames?: ReadonlySet<string>;
 }
 
 export interface ServiceApiResponseTransformResult {
@@ -57,7 +49,7 @@ type ResponseNormalizer = (
   body: Record<string, unknown>,
   fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
-type ResponseRenderer = (response: CanonicalLlmResponse, options: ServiceApiResponseTransformOptions) => Record<string, unknown>;
+type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
 
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
@@ -66,9 +58,9 @@ const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalize
 };
 
 const RESPONSE_RENDERERS: Partial<Record<ServiceApiProtocol, ResponseRenderer>> = {
-  'anthropic-messages': (response, { unnamedToolName }) => renderCanonicalResponseToAnthropicMessagesBody(response, unnamedToolName),
-  'openai-chat-completions': (response) => renderCanonicalResponseToOpenAIChatBody(response),
-  'openai-responses': (response, { namespacedTools }) => renderCanonicalResponseToOpenAIResponsesBody(response, namespacedTools),
+  'anthropic-messages': renderCanonicalResponseToAnthropicMessagesBody,
+  'openai-chat-completions': renderCanonicalResponseToOpenAIChatBody,
+  'openai-responses': renderCanonicalResponseToOpenAIResponsesBody,
 };
 
 export function transformResponse(
@@ -110,12 +102,8 @@ export function transformResponseWithOutcome(
   if (noAnswer !== undefined && saysItFailed(parsed, options.from)) {
     return { response: transformErrorResponse({ ...response, statusCode: 424 }, FAILED_ANSWER_ERROR, options), noAnswer };
   }
-  const { allowedToolNames } = options;
-  if (noAnswer !== undefined && allowedToolNames && canonical.output.some((item) => item.type === 'function_call' && !allowedToolNames.has(item.name))) {
-    return { response: transformErrorResponse({ ...response, statusCode: 424 }, { error: { type: 'api_error', message: TOOL_NOT_ALLOWED_MESSAGE } }, options), noAnswer };
-  }
 
-  const body = render(canonical, options);
+  const body = render(canonical);
   const rendered = options.streamRequested
     ? {
         headers: streamHeaders(response.headers),

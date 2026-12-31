@@ -6,7 +6,6 @@ export {
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
   selectTargetProtocolForRequest,
-  toolChoiceRejection,
   transformRequest,
   transformResponse,
   transformResponseWithOutcome,

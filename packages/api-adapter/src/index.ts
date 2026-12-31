@@ -5,7 +5,6 @@ export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nat
 
 export {
   renderRequestBodyAsOpenAIChat,
-  toolChoiceRejection,
   transformRequest,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
@@ -31,7 +30,6 @@ export {
 export {
   DEFAULT_ANTHROPIC_MAX_TOKENS,
   anthropicReasoningEffortFields,
-  type NamespacedTool,
 } from './canonical.js';
 
 export { isResponsesCompactPath, serviceApiEndpointProtocol } from './endpoints.js';

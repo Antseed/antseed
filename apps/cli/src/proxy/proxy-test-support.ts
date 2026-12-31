@@ -6,19 +6,17 @@ import type { BuyerProxy } from './buyer-proxy.js'
 
 /**
  * A seller's `sendRequestStream` that streams `chunks` as its whole answer, with
- * `headers`; the last chunk ends the wire. It is silent for `silentMs` before each.
+ * `headers`; the last chunk ends the wire.
  */
 export function streamingSellerStub(
   chunks: string[],
   headers: Record<string, string> = { 'content-type': 'text/event-stream' },
-  options?: { failAfterChunks?: (requestId: string) => Promise<never> | never; silentMs?: (index: number) => number },
+  options?: { failAfterChunks?: (requestId: string) => Promise<never> | never },
 ): AntseedNode['sendRequestStream'] {
   return async (_peer, sent, callbacks) => {
     const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
     callbacks.onResponseStart?.(start, { streaming: true })
     for (const [index, part] of chunks.entries()) {
-      const silentMs = options?.silentMs?.(index) ?? 0
-      if (silentMs > 0) await new Promise((resolve) => setTimeout(resolve, silentMs))
       const done = !options?.failAfterChunks && index === chunks.length - 1
       await callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(part), done })
     }
