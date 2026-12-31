@@ -859,6 +859,154 @@ describe('ant-agent usage and framing regressions', () => {
     expect(decoder.decode(body)).toContain('get_weather');
   });
 
+  // Messages: a block is its opening, its text or arguments, and unless it is cut off there, its end.
+  type Block = { text: string } | { id?: string; name: string; json?: string; isOpen?: boolean };
+  const messagesStream = (blocks: Block[], stop_reason: string | null, input_tokens = 1500) => sse([
+    ['message_start', { type: 'message_start', message: { id: 'm2', type: 'message', role: 'assistant', content: [], usage: { input_tokens, output_tokens: 1 } } }],
+    ...blocks.flatMap((block, index): [string, unknown][] => {
+      const isText = 'text' in block;
+      const content_block = isText ? { type: 'text', text: '' } : { type: 'tool_use', id: block.id ?? 'tu_1', name: block.name, input: {} };
+      const delta = isText ? { type: 'text_delta', text: block.text } : { type: 'input_json_delta', partial_json: block.json };
+      return [
+        ['content_block_start', { type: 'content_block_start', index, content_block }],
+        ...(isText || block.json !== undefined ? [['content_block_delta', { type: 'content_block_delta', index, delta }] satisfies [string, unknown]] : []),
+        ...(isText || !block.isOpen ? [['content_block_stop', { type: 'content_block_stop', index }] satisfies [string, unknown]] : []),
+      ];
+    }),
+    ...(stop_reason === null ? [] : [['message_delta', { type: 'message_delta', delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 20 } }], ['message_stop', { type: 'message_stop' }]] satisfies [string, unknown][]),
+  ]);
+  const eventsIn = (text: string) => [...text.matchAll(/^data: (\{.*)$/gm)].map(([, json]) => JSON.parse(json!) as { type: string; index?: number; delta?: Record<string, unknown>; content_block?: Record<string, unknown> });
+  const whole = { name: 'antseed_lookup', json: '{"word":"answer"}' };
+
+  /** What the agent answers when its last call streams `last`, after `rounds` tool rounds, by a provider that sends its events and by one that only returns them. */
+  async function lastAnswers(path: string, round: string, last: string) {
+    return Promise.all([0, 1].flatMap((rounds) => [scripted, returning].map(async (provide) => {
+      const bodies = [...(rounds ? [round] : []), last];
+      const { inner, requests } = recording(provide === scripted ? scripted(bodies.map((body) => ({ body }))) : returning(bodies));
+      const req = makeReq(path);
+      const chunks: Uint8Array[] = [];
+      let ends = 0;
+      const returned = await new AntAgentProvider(inner, withLookup).handleRequestStream!(req, { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); if (chunk.done) ends += 1; } });
+      const text = decoder.decode(returned.body);
+      if (provide === scripted) expect(decoder.decode(Buffer.concat(chunks))).toBe(text);
+      expect(ends).toBe(provide === scripted ? 1 : 0);
+      expect(requests).toHaveLength(rounds + 1);
+      return { rounds, text, price: cost(req.body, returned.body) };
+    })));
+  }
+
+  it.each([
+    ['whose arguments break off', { ...whole, json: '{"word":"ans' }, 'max_tokens', 'max_tokens'],
+    ['whose arguments and block break off', { ...whole, json: '{"word":"ans', isOpen: true }, 'max_tokens', 'max_tokens'],
+    ['whose block does not end', { ...whole, isOpen: true }, 'max_tokens', 'max_tokens'],
+    ['that breaks off before its arguments', { name: whole.name }, 'max_tokens', 'max_tokens'],
+    ['that breaks off before its arguments, after an empty one', { ...whole, json: '' }, 'model_context_window_exceeded', 'model_context_window_exceeded'],
+    ['whose arguments can\'t be read', { ...whole, json: '{word}' }, 'tool_use', 'end_turn'],
+    ['whose arguments are no object', { ...whole, json: '"answer"' }, 'tool_use', 'end_turn'],
+  ])('a Messages call of the agent\'s tool %s does not run, and the answer ends as the upstream ended it', async (_name, call, reason, shown) => {
+    lookup.mockClear();
+    const answers = await lastAnswers(PATHS.messages, messagesStream([whole], 'tool_use', 1000), messagesStream([{ text: 'It is' }, call], reason));
+    // Only the calls of the two rounds before ran.
+    expect(lookup).toHaveBeenCalledTimes(2);
+    for (const { text, price } of answers) {
+      expect(text).not.toContain('antseed_');
+      expect(text).toContain('"text":"It is"');
+      const events = eventsIn(text);
+      expect(events.slice(-3).map(({ type }) => type)).toEqual(['content_block_stop', 'message_delta', 'message_stop']);
+      expect(events.at(-2)!.delta).toMatchObject({ stop_reason: shown });
+      expect(events.filter(({ type }) => type === 'message_start')).toHaveLength(1);
+      expect(price).toBe(1500 * 3 + 20 * 15);
+    }
+  });
+
+  it('a Messages stream that stops inside a call of the agent\'s tool ends without it', async () => {
+    lookup.mockClear();
+    const answers = await lastAnswers(PATHS.messages, messagesStream([whole], 'tool_use', 1000), messagesStream([{ text: 'It is' }, { ...whole, isOpen: true }], null));
+    expect(lookup).toHaveBeenCalledTimes(2);
+    for (const { text } of answers) {
+      expect(text).not.toContain('antseed_');
+      expect(eventsIn(text).at(-1)!.type).toBe('content_block_stop');
+    }
+  });
+
+  it('a Messages answer in JSON that is cut off in a call of the agent\'s tool does not run it', async () => {
+    lookup.mockClear();
+    const content = [{ type: 'text', text: 'It is' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }];
+    const body = JSON.stringify({ type: 'message', role: 'assistant', content, stop_reason: 'max_tokens', usage: { input_tokens: 1500, output_tokens: 20 } });
+    const { inner, requests } = recording(scripted([{ body }]));
+    const returned = await new AntAgentProvider(inner, withLookup).handleRequest(makeReq(PATHS.messages));
+    expect(requests).toHaveLength(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(JSON.parse(decoder.decode(returned.body))).toMatchObject({ content: [content[0]], stop_reason: 'max_tokens' });
+  });
+
+  it.each([
+    ['with arguments', whole.json, { word: 'answer' }],
+    ['without any', undefined, {}],
+    ['with an empty text for none', '', {}],
+  ])('a whole Messages call of the agent\'s tool %s runs, and one cut off next to it is not asked about', async (_name, json, args) => {
+    for (const cut of [[], [{ id: 'tu_2', name: whole.name, json: '{"wo', isOpen: true }], [{ id: 'tu_2', name: whole.name, json: '{"wo' }]]) {
+      lookup.mockClear();
+      const { inner, requests } = recording(scripted([{ body: messagesStream([{ name: whole.name, json }, ...cut], cut.length ? 'max_tokens' : 'tool_use') }, { body: messagesAnswer }]));
+      const returned = await new AntAgentProvider(inner, withLookup).handleRequestStream!(makeReq(PATHS.messages), { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(lookup.mock.calls).toEqual([[args]]);
+      expect(decoder.decode(returned.body)).toContain('It is 42.');
+      expect((requests[1]!.messages as unknown[]).slice(-2)).toEqual([
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: args }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'It is 42.', is_error: false }] },
+      ]);
+    }
+  });
+
+  it.each([false, true])('a Messages call of the buyer\'s tool that is cut off next to a whole one of the agent\'s reaches the buyer, and every call is billed (open block: %s)', async (isOpen) => {
+    lookup.mockClear();
+    const weather = { id: 'tu_2', name: 'get_weather', json: '{"ci', isOpen };
+    const answers = await lastAnswers(PATHS.messages, messagesStream([whole], 'tool_use', 1000), messagesStream([{ text: 'Let me look.' }, whole, weather], 'max_tokens'));
+    expect(lookup).toHaveBeenCalledTimes(2);
+    for (const { rounds, text, price } of answers) {
+      expect(text).not.toContain('antseed_');
+      const events = eventsIn(text);
+      // Its block follows the text's: a client counts blocks by their index.
+      expect(events.filter(({ type }) => type === 'content_block_start').map(({ index, content_block }) => [index, content_block!.name])).toEqual([[0, undefined], [1, 'get_weather']]);
+      expect(events.find(({ delta }) => delta?.type === 'input_json_delta')).toMatchObject({ index: 1, delta: { partial_json: '{"ci' } });
+      expect(events.at(-2)).toMatchObject({ type: 'message_delta', delta: { stop_reason: 'max_tokens' } });
+      expect(events.at(-1)!.type).toBe('message_stop');
+      expect(price).toBe(1500 * 3 + 20 * 15 + rounds * (1000 * 3 + 20 * 15));
+    }
+  });
+
+  it('a Responses item after a call of the agent\'s tool moves up in the answer the buyer gets', async () => {
+    const weather = { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'get_weather', arguments: '{"city":"Paris"}' };
+    const items = [lookupCall, weather];
+    const last = sse([
+      ...items.flatMap((item, output_index): [string, unknown][] => [
+        ['response.output_item.added', { type: 'response.output_item.added', output_index, item: { ...item, arguments: '' } }],
+        ['response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', output_index, delta: item.arguments }],
+        ['response.output_item.done', { type: 'response.output_item.done', output_index, item }],
+      ]),
+      ['response.completed', { type: 'response.completed', response: { id: 'r1', status: 'completed', output: items, usage: RESPONSES_USAGE } }],
+    ]);
+    for (const { rounds, text, price } of await lastAnswers(PATHS.responses, responsesOf(lookupCall), last)) {
+      expect(text).not.toContain('antseed_');
+      const events = eventsIn(text) as { type: string; output_index?: number; response?: { output: unknown[] } }[];
+      const own = events.filter(({ output_index }) => output_index !== undefined);
+      expect(own.map(({ type, output_index }) => [type, output_index])).toEqual([['response.output_item.added', 0], ['response.function_call_arguments.delta', 0], ['response.output_item.done', 0]]);
+      expect(events.at(-1)).toMatchObject({ type: 'response.completed', response: { output: [weather] } });
+      expect(price).toBe((rounds + 1) * 3300);
+    }
+  });
+
+  it('a Responses call of the buyer\'s tool that is cut off next to a whole one of the agent\'s reaches the buyer, and every call is billed', async () => {
+    lookup.mockClear();
+    const weather = { type: 'function_call', call_id: 'call_2', name: 'get_weather', status: 'incomplete', arguments: '{"ci' };
+    for (const { rounds, text, price } of await lastAnswers(PATHS.responses, responsesOf(lookupCall), endOnly('incomplete', [lookupCall, weather]))) {
+      expect(text).not.toContain('antseed_');
+      expect(eventsIn(text).at(-1)).toMatchObject({ type: 'response.incomplete', response: { status: 'incomplete', output: [weather] } });
+      expect(price).toBe((rounds + 1) * 3300);
+    }
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
   it('a late chat JSON answer without usage costs the same streamed as buffered, with the call of the agent\'s tool that the buyer does not see', async () => {
     const buyerCall = { id: 'call_2', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Paris"}' } };
     const hiddenCall = { ...chatTool, function: { name: 'antseed_load_knowledge', arguments: JSON.stringify({ name: 'facts '.repeat(200) }) } };

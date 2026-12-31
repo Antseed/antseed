@@ -1,4 +1,5 @@
 import type { KnowledgeModule } from './loader.js';
+import { isItem } from './sse-parser.js';
 
 export type RequestFormat = 'anthropic' | 'openai' | 'openai-responses';
 
@@ -152,7 +153,7 @@ export function callsOnlyAgentTools(responseBody: Record<string, unknown>, forma
 function extractToolCalls(body: Record<string, unknown>, format: RequestFormat): InternalToolCall[] {
   return listToolCalls(body, format).flatMap(({ id, name, input, isCut }) => {
     if (isCut) return [];
-    if (format === 'anthropic') return [{ id, name, arguments: (input ?? {}) as Record<string, unknown> }];
+    if (format === 'anthropic') return [{ id, name, arguments: input as Record<string, unknown> }];
     try {
       return [{ id, name, arguments: JSON.parse(input as string) as Record<string, unknown> }];
     } catch {
@@ -161,7 +162,7 @@ function extractToolCalls(body: Record<string, unknown>, format: RequestFormat):
   });
 }
 
-/** The tool calls of a response, with their arguments as the format sends them. `isCut` if a Responses call says that it is unfinished. */
+/** The tool calls of a response, with their arguments as the format sends them. `isCut` if a Responses or Messages call is unfinished. */
 function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { id: string; name: string; input: unknown; isCut?: boolean }[] {
   if (format === 'openai') {
     const choices = body.choices as { message: { tool_calls?: unknown[] } }[] | undefined;
@@ -174,8 +175,15 @@ function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { 
     const isCut = (status?: string): boolean => status === 'incomplete' || (status === 'in_progress' && body.status === 'incomplete');
     return (output ?? []).flatMap((item) => (item.type === 'function_call' && item.call_id && item.name ? [{ id: item.call_id, name: item.name, input: item.arguments ?? '{}', isCut: isCut(item.status) }] : []));
   }
-  const content = body.content as { type: string; id?: string; name?: string; input?: Record<string, unknown> }[] | undefined;
-  return (content ?? []).flatMap((block) => (block.type === 'tool_use' && block.id && block.name ? [{ id: block.id, name: block.name, input: block.input }] : []));
+  const content = (body.content ?? []) as { type: string; id?: string; name?: string; input?: unknown }[];
+  // At the token limit, the last call can be cut off before its arguments: it looks like one without any.
+  const isAtLimit = body.stop_reason === 'max_tokens' || body.stop_reason === 'model_context_window_exceeded';
+  return content.flatMap(({ type, id, name, ...block }, index) => {
+    if (type !== 'tool_use' || !id || !name) return [];
+    const input = block.input ?? {};
+    const isCut = !isItem(input) || (isAtLimit && index === content.length - 1 && Object.keys(input).length === 0);
+    return [{ id, name, input, isCut }];
+  });
 }
 
 // ─── Tool execution ─────────────────────────────────────────────
@@ -247,8 +255,9 @@ export function appendToolLoop(
       });
     }
   } else {
-    const content = assistantResponse.content as unknown[] | undefined;
-    if (content) messages.push({ role: 'assistant', content });
+    // Without the tool calls that did not run, as above
+    const content = assistantResponse.content as { type: string; id?: string }[] | undefined;
+    if (content) messages.push({ role: 'assistant', content: content.filter((block) => block.type !== 'tool_use' || results.some(({ id }) => id === block.id)) });
     const toolResultBlocks = results.map(r => ({
       type: 'tool_result',
       tool_use_id: r.id,

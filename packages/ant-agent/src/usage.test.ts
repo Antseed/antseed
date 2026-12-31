@@ -416,13 +416,23 @@ describe('agent loop usage of a complete answer', () => {
     ['chat, both tools in one event, after the usage', 'chat', chatSse(false, CHAT), mixedChat(true, 'before'), CHAT_COST / 2],
     ['chat, usage in the finish chunk', 'chat', chatSse(false, CHAT), mixedChat(false, 'finish'), null],
     ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end'), null],
-    ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages, 1000 * 3 + 1 * 15],
-    ['responses', 'responses', responsesSse(false, USAGE), mixedResponses, null],
   ])('an answer that is hidden from the agent\'s tool name on costs what it did before, and ends once (%s)', async (_name, format, first, last, price) => {
     const { received, text, ends, returned } = await stream(scriptedProvider([first, last], { chunkBytes: 37 }), format);
     expect(unmarked(text)).toBe(untotalled([first, last]));
     expect(text).not.toMatch(/antseed_|SECRET/);
     if (price !== null) expect(cost(received, format)).toBe(price);
+    expect(ends).toBe(1);
+    expect(decoder.decode(returned)).toBe(text);
+  });
+
+  it.each<[format: Format, first: string, last: string, end: string]>([
+    ['anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages, 'message_stop'],
+    ['responses', responsesSse(false, USAGE), echoing(mixedResponses), 'response.completed'],
+  ])('a stream (%s) that calls a buyer tool and then an agent tool reaches the buyer to its end without the second, and costs every call', async (format, first, last, end) => {
+    const { received, text, ends, returned } = await stream(scriptedProvider([first, last], { chunkBytes: 37 }), format);
+    expectPaid(received, format, CHAT_COST, 'buyer_tool');
+    expect(text).not.toMatch(/antseed_|SECRET/);
+    expect(text.match(/^event: .*$/gm)!.at(-1)).toBe(`event: ${end}`);
     expect(ends).toBe(1);
     expect(decoder.decode(returned)).toBe(text);
   });

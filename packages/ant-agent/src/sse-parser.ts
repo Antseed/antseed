@@ -246,11 +246,8 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
       if (builder) {
         // For tool_use blocks, parse the accumulated input JSON
         if (builder.type === 'tool_use' && typeof builder.input_json === 'string') {
-          try {
-            builder.input = JSON.parse(builder.input_json);
-          } catch {
-            builder.input = {};
-          }
+          // Arguments that can't be read stay a text. An empty one stands for no arguments.
+          builder.input = builder.input_json === '' ? {} : parseObject(builder.input_json) ?? builder.input_json;
           delete builder.input_json;
         }
         contentBlocks[idx] = builder;
@@ -262,12 +259,17 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
     }
   }
 
+  // A tool call whose block did not end is cut off, so its arguments stay a text too.
+  for (const [idx, { input_json: input = '', ...block }] of blockBuilders) {
+    if (block.type === 'tool_use') contentBlocks[idx] = { ...block, input };
+  }
+
   return {
     id,
     model,
     type: 'message',
     role: 'assistant',
-    content: contentBlocks,
+    content: contentBlocks.filter(Boolean),
     stop_reason: stopReason,
   };
 }

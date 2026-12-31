@@ -19,7 +19,6 @@ import {
   isInternal,
   TOOL_PREFIX,
   withoutAgentTools,
-  callsOnlyAgentTools,
   stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
@@ -118,20 +117,56 @@ function eventHasInternalToolCall({ payloads, unreadable }: SseEvent, format: Re
 }
 
 /**
- * A Responses stream that calls only the agent's tools, but none that can run because they are cut off: `before` is
- * what precedes the first of them, `end` the event that ends the answer without them. Undefined for any other call.
+ * A Messages or Responses stream without its calls of the agent's tools, for an answer that ends the loop: `before` is
+ * what precedes the first of them, `after` the events that follow. What comes after a call that is taken out moves up in
+ * the answer. Undefined for a stream without such a call, and for chat.
  */
-function withoutCutCalls(body: Uint8Array, answer: Record<string, unknown>, format: RequestFormat): { before: string; end: string } | undefined {
-  if (format !== 'openai-responses' || !isEventStream(body) || !callsOnlyAgentTools(answer, format)) return undefined;
+function withoutAgentCalls(body: Uint8Array, format: RequestFormat): { before: string; after: string[] } | undefined {
+  if (format === 'openai' || !isEventStream(body)) return undefined;
   const buffer = createSseEventBuffer();
   const events = [...buffer.push(body), ...buffer.flush()];
   const reads = events.map(readEvent);
-  const last = reads.flatMap(({ payloads }) => payloads).find(({ type }) => type === 'response.completed' || type === 'response.incomplete');
-  const result = last && stripInternalToolCalls(resultOf(last), format);
-  return {
-    before: events.slice(0, reads.findIndex((read) => eventHasInternalToolCall(read, format))).join(''),
-    end: last ? eventText(String(last.type), isItem(last.response) ? { ...last, response: result } : result!) : '',
+  const first = reads.findIndex((read) => eventHasInternalToolCall(read, format));
+  if (first < 0) return undefined;
+
+  const position = format === 'anthropic' ? 'index' : 'output_index';
+  const removed = new Set<unknown>();
+  const opening = reads.flatMap(({ payloads }) => payloads).find(({ type }) => type === 'message_start')?.message;
+  const callsBuyerTool = reads.some(({ payloads }) => payloads.some(({ content_block: block }) => isItem(block) && block.type === 'tool_use' && !isInternal(block)));
+  const kept = (payload: Item): Item | undefined => {
+    const at = payload[position];
+    if (isInternal(payload) || [payload.item, payload.content_block].some((part) => isItem(part) && isInternal(part))) {
+      if (at !== undefined) removed.add(at);
+      return undefined;
+    }
+    if (at !== undefined) {
+      if (removed.has(at)) return undefined;
+      const shift = [...removed].filter((each) => Number(each) < Number(at)).length;
+      return shift > 0 ? { ...payload, [position]: Number(at) - shift } : payload;
+    }
+    if (format === 'openai-responses') {
+      const result = resultOf(payload);
+      const stripped = stripInternalToolCalls(result, format);
+      if (stripped === result) return payload;
+      return result === payload ? stripped : { ...payload, response: stripped };
+    }
+    if (payload.type !== 'message_delta' || !isItem(payload.delta)) return payload;
+    const { delta, usage } = payload;
+    return {
+      ...payload,
+      delta: delta.stop_reason === 'tool_use' && !callsBuyerTool ? { ...delta, stop_reason: 'end_turn' } : delta,
+      // The buyer does not get the call's own opening after a tool round, so its input is told here.
+      ...(isItem(usage) && isItem(opening) && isItem(opening.usage) ? { usage: { ...opening.usage, ...usage } } : {}),
+    };
   };
+  const after = events.slice(first).flatMap((event, index) => {
+    const { payloads } = reads[first + index]!;
+    if (payloads.length === 0) return eventHasInternalToolCall(reads[first + index]!, format) ? [] : [event];
+    const results = payloads.map(kept);
+    if (results.every((result, each) => result === payloads[each])) return [event];
+    return results.filter(isItem).map((result) => eventText(typeof result.type === 'string' ? result.type : null, result));
+  });
+  return { before: events.slice(0, first).join(''), after };
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
@@ -377,11 +412,14 @@ export async function runAgentLoopStream(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      // Suppressed chunks and still done: an internal tool call that is cut off or next to one of the buyer's.
-      const cut = withoutCutCalls(streamResponse.body, responseBody, format);
-      if (cut && isHidden && cut.end) end.event(visible(cut.end));
-      const shown = cut && !isHidden ? { ...streamResponse, body: encoder.encode(cut.before + visible(cut.end)) } : streamResponse;
-      const response = finish(shown, end, isHidden, false, streamResponse);
+      // Suppressed chunks and still done: an internal tool call that is cut off or next to one of the buyer's. The buyer gets the rest.
+      const rest = withoutAgentCalls(streamResponse.body, format);
+      if (rest && isHidden) {
+        for (const event of rest.after) end.event(visible(event));
+        end.marker({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+      }
+      const shown = rest && !isHidden ? { ...streamResponse, body: encoder.encode(rest.before + rest.after.map(visible).join('')) } : streamResponse;
+      const response = finish(shown, end, isHidden && !rest, false, streamResponse);
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
       return response;
     }
