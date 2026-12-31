@@ -8530,6 +8530,66 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
 })
 
+test('a buffered chat error does not earn routing credit or penalize another seller', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const attempts: string[] = []
+  const peers = [cheap, pricier]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const error = { error: { message: 'Invalid parameter' } }
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId)
+    return jsonResponse(request.requestId, peer === cheap ? 400 : 200, error)
+  }
+
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(JSON.parse(res.body), error)
+  assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.successes ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+})
+
+for (const stream of [false, true]) {
+  test(`a buffered chat error keeps a pinned seller cooling (stream=${stream})`, async () => {
+    const clock = makeTestClock()
+    const { cheap } = makeModelSellers()
+    const results: boolean[] = []
+    const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { results.push(result.success) } }
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
+    seedCoolingPeer(proxy, cheap, clock.now())
+    const reply = { choices: [{ error: { message: 'unavailable' } }] }
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => jsonResponse(req.requestId, 200, reply)
+    ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, id) => jsonResponse(id, 200, reply))
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-antseed-pin-peer': cheap.peerId },
+      body: { model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.deepEqual(JSON.parse(res.body), reply)
+    assert.deepEqual(results, [false])
+    assert.equal(isCoolingDown(healthOf(proxy, cheap), clock.now()), true)
+    assert.equal(healthOf(proxy, cheap).failureStreak, 3)
+  })
+}
+
+test('buffered chat output is preserved without retrying a failed choice', async () => {
+  for (const failed of [true, false]) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const peers = [cheap, pricier]
+    const results: boolean[] = []
+    const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { results.push(result.success) } }
+    const proxy = makeBuyerProxyWithPeers(peers, peers, router, clock.now, priceAndTrustPreferences)
+    const reply = answer('Example: {"error":"busy"}')
+    if (failed) reply.choices.push({ message: { content: '' }, finish_reason: 'error' })
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => jsonResponse(req.requestId, 200, reply)
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual(JSON.parse(res.body), reply)
+    assert.deepEqual(results, [!failed])
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, failed ? 0 : 1)
+  }
+})
+
 test('a buffered Responses reply that failed asks one more seller when it was empty, and none when it carried output', async () => {
   const ask = async (code: string, failing: number, failedOutput: unknown[] = []) => {
     const clock = makeTestClock()
