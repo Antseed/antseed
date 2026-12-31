@@ -280,6 +280,9 @@ export class RequestTrace {
         // An empty answer that was sent anyway is still the answer; `empty_answer` marks it.
         outcome = 'success'
       }
+    } else if (this.chatFailure && result.statusCode >= 200 && result.statusCode < 300) {
+      failureReason = this.chatFailure
+      httpStatus = result.statusCode
     } else if (emptyAnswer) {
       failureReason = 'empty_answer'
     } else {

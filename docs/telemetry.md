@@ -331,7 +331,9 @@ Every event, from every product, includes this envelope:
     `cancelled` (the client hung up during this attempt).
   - `failure_reason`: the request taxonomy, classified on device from this
     attempt alone, plus `empty_answer` (the seller answered with no text or
-    tool call and another seller was asked). `none` on success.
+    tool call and another seller was asked). If a buffered chat reply also
+    reported an explicit error, the attempt keeps the error reason and HTTP
+    status while `empty_answer` stays true. `none` on success.
   - `http_status`: this attempt's status (100–599) when it failed with one.
   - `empty_answer`: the answer the client got had no text or tool call: none
     in it, no body or stream event at all, or nothing left once translated to
