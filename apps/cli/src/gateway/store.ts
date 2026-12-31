@@ -865,7 +865,7 @@ export class GatewayStore {
   }
 
   /** Counts that a payment is sent to be settled, before it is. Returns how often it was sent by now, by any gateway on this data folder. */
-  countAnswerPaymentSent(paymentId: string): number {
+  incrementAnswerPaymentAttempts(paymentId: string): number {
     const times = this._stmt('UPDATE sold_answers SET times_sent = times_sent + 1 WHERE payment_id = ? RETURNING times_sent').pluck().get(paymentId) as number | undefined
     if (!times) throw new Error('the payment buys no answer any more')
     return times

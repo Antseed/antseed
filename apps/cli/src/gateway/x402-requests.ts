@@ -295,7 +295,7 @@ export class X402Requests {
   /** Settles the payment for an answer. Throws when the outcome is not known: the client may have paid. */
   private async _settle({ payment, paymentId }: Sale, { facilitator, requirements }: SoldRequestRecord): Promise<Settlement> {
     // If so, the facilitator's answer got lost, or another gateway on the same data folder still waits for it.
-    const sentBefore = this._store.countAnswerPaymentSent(paymentId) > 1
+    const sentBefore = this._store.incrementAnswerPaymentAttempts(paymentId) > 1
     const { success, transaction, errorReason } = await facilitatorAt(facilitator).settleOrThrow(payment, requirements)
     const settled = success || (sentBefore && transaction && errorReason === ALREADY_SETTLED)
     if (settled && this._store.settleAnswerPayment(paymentId, transaction)) return { success: true, transaction }

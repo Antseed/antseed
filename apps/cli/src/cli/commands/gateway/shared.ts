@@ -255,7 +255,7 @@ export function x402RequestsConfig(options: { x402Requests?: string; host?: stri
   const file = options.x402Requests ?? process.env['ANTSEED_X402_REQUESTS']
   if (!file) return undefined
   // The gateway sends each sold request to itself, and takes it only over loopback.
-  if (options.host && !LOOPBACK_ADDRESSES.has(options.host)) throw new Error(`Selling requests needs --host 127.0.0.1, ::1, 0.0.0.0 or ::, not ${options.host}.`)
+  if (options.host && !LOOPBACK_ADDRESSES.has(options.host)) throw new Error(`Requests can't be sold with --host ${options.host}, only with one of these: ${[...LOOPBACK_ADDRESSES.keys()].join(', ')}.`)
   return readX402Requests(file)
 }
 

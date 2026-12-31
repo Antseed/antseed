@@ -780,7 +780,7 @@ test('a gateway does not start to sell with a wrong file, or on an address where
     // A facilitator on this computer needs no certificate.
     for (const facilitator of ['http://localhost:4022', 'http://127.0.0.1:4022', 'http://[::1]:4022', FILE.facilitator]) assert.equal(read({ facilitator }).facilitator, facilitator)
     for (const host of [undefined, '127.0.0.1', '::1', '0.0.0.0', '::']) assert.ok(x402RequestsConfig({ x402Requests: file, host }))
-    for (const host of ['localhost', '192.168.1.5']) assert.throws(() => x402RequestsConfig({ x402Requests: file, host }), /needs --host 127\.0\.0\.1/)
+    for (const host of ['localhost', '192.168.1.5']) assert.throws(() => x402RequestsConfig({ x402Requests: file, host }), /only with one of these: 127\.0\.0\.1, /)
     assert.equal(x402RequestsConfig({ host: '192.168.1.5' }), undefined)
   } finally {
     cleanup()
