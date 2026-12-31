@@ -23,7 +23,6 @@ import {
 } from './free-tier-delegation.js';
 import {
   FreeTierConversationTracker,
-  MOVED_MIN_BODY_BYTES,
   MOVED_MIN_TOKENS,
   fingerprintConversation,
   type MovedConversation,
@@ -111,8 +110,11 @@ export interface FreeTierScreenInput {
   paid?: boolean;
   /** Estimated input tokens; called only when a check needs it. */
   inputTokens: () => number;
-  /** Size of the request body: whether it can hold a moved conversation. Without it, `inputTokens` decides. */
-  bodyBytes?: number;
+  /**
+   * Estimated size of the conversation, encoded images included: whether it can be a moved one.
+   * Called only when a check needs it. Defaults to `inputTokens`.
+   */
+  conversationTokens?: () => number;
   /** The parsed request body; called only when a check needs it. */
   body: () => unknown;
   nowMs?: number;
@@ -497,8 +499,7 @@ export class SellerFreeTierLimiter {
     if (input.standing && freeTierStakeTierForPower(policy.stakeTiers, input.standing.power)) return SERVE;
     const nowMs = input.nowMs ?? Date.now();
     const buyerAddress = peerIdToAddress(input.buyerPeerId).toLowerCase();
-    const { bodyBytes } = input;
-    const inputTokens = policy.newBuyerMaxInputTokens !== null || bodyBytes === undefined ? input.inputTokens() : 0;
+    const inputTokens = policy.newBuyerMaxInputTokens === null ? 0 : input.inputTokens();
     if (policy.newBuyerMaxInputTokens !== null && inputTokens > policy.newBuyerMaxInputTokens) {
       const windowStart = nowMs - policy.windowMs;
       const used = this._storage
@@ -515,9 +516,8 @@ export class SellerFreeTierLimiter {
         return { refusal, wouldRefuse: null, served: () => {} };
       }
     }
-    if (policy.movedConversations === null) return SERVE;
     // Too small to carry a moved conversation's worth of history: nothing to parse.
-    if (bodyBytes === undefined ? inputTokens < MOVED_MIN_TOKENS : bodyBytes < MOVED_MIN_BODY_BYTES) return SERVE;
+    if (policy.movedConversations === null || (input.conversationTokens?.() ?? input.inputTokens()) < MOVED_MIN_TOKENS) return SERVE;
     const fingerprint = fingerprintConversation(input.body());
     if (!fingerprint) return SERVE;
     const served = () => this._conversations.record(buyerAddress, fingerprint, nowMs);

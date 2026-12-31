@@ -282,7 +282,7 @@ A new identity costs nothing, so a client that runs out of free requests can res
 |---|---|---|
 | `newBuyerMaxInputTokens` | none | Largest estimated input, in tokens, served free during an address's first `newBuyerRequests` free requests in the window. Requires `maxRequestsPerAddress`. |
 | `newBuyerRequests` | `3` | How many free requests an address counts as new for `newBuyerMaxInputTokens`. |
-| `movedConversations` | none | `refuse` or `log` a free request of at least 128,000 bytes, encoded images included, when at least 5 of its long messages, adding up to 32,000 tokens, were first sent by another address in the last 48 hours. |
+| `movedConversations` | none | `refuse` or `log` a free request of at least 32,000 estimated input tokens when at least 5 of its long messages, adding up to 32,000 tokens, were first sent by another address in the last 48 hours. |
 
 ```json
 {

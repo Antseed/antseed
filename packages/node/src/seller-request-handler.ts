@@ -46,6 +46,7 @@ import {
   computeCostUsdc,
   computeUsageCostUsdc,
   estimateTokensFromBytesFast,
+  estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
 import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
@@ -2041,7 +2042,7 @@ export class SellerRequestHandler {
       standing,
       paid: input.paid,
       inputTokens: input.inputTokens,
-      bodyBytes: input.body.byteLength,
+      conversationTokens: () => estimateTokensFromBytesSampled(input.body),
       body: () => tryParseJsonObject(input.body),
     });
     const ip = input.remoteAddress ?? 'unknown';

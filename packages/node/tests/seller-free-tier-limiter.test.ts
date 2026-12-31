@@ -255,30 +255,19 @@ describe('SellerFreeTierLimiter', () => {
       expect(body).not.toHaveBeenCalled();
     });
 
-    it('looks for a moved conversation by the body size when told it, not by the estimated input tokens', () => {
+    it('looks for a moved conversation by the size of the conversation when told it, not by the estimated input tokens', () => {
       const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
       const inputTokens = vi.fn(() => 1_000);
-      const input = { inputTokens, bodyBytes: 252_000 };
-      limiter.screen({ ...screenInput(BUYER, 1_000), ...input }).served();
-      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 1_000), ...input }).refusal).toMatchObject({ reason: 'moved_conversation' });
-      expect(inputTokens).not.toHaveBeenCalled();
-    });
-
-    it('neither parses nor records a request with a body too small to hold a moved conversation', () => {
-      const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
-      const inputTokens = vi.fn(() => 42_000);
       const body = vi.fn(() => history);
-      const screen = (buyer: string, bodyBytes: number) => limiter.screen({ ...screenInput(buyer, 42_000), inputTokens, bodyBytes, body });
-      screen(BUYER, 127_999).served();
+      const screen = (buyer: string, size: number) => limiter.screen({ ...screenInput(buyer, 1_000), inputTokens, conversationTokens: () => size, body });
+      screen(BUYER, 31_999).served();
       expect(body).not.toHaveBeenCalled();
-      const first = screen(OTHER_BUYER, 128_000);
-      expect(first.refusal).toBeNull();
-      first.served();
-      expect(screen(BUYER, 128_000).refusal).toMatchObject({ reason: 'moved_conversation', owner: peerIdToAddress(OTHER_BUYER).toLowerCase() });
+      screen(BUYER, 32_000).served();
+      expect(screen(OTHER_BUYER, 32_000).refusal).toMatchObject({ reason: 'moved_conversation' });
       expect(inputTokens).not.toHaveBeenCalled();
     });
 
-    it('goes by the estimated input tokens when not told the body size', () => {
+    it('goes by the estimated input tokens when not told the size of the conversation', () => {
       const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
       const body = vi.fn(() => history);
       limiter.screen({ ...screenInput(BUYER, 31_999), body }).served();
