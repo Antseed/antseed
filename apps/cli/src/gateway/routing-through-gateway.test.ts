@@ -498,6 +498,59 @@ test('a key uses only a response it got itself, and nobody is asked for anything
   }
 })
 
+test('a file stored at a seller\'s upstream is never asked for with a key, whether a message or a tool output names it', async (t) => {
+  const ctx = await setup(t, { native: true })
+  const { secret } = ctx.store.createKey({ label: 'one', limits: NO_LIMITS, expiresAt: null, routingPolicy: null })
+  const say = (...content: unknown[]) => [{ role: 'user', content: [{ type: 'input_text', text: 'Sum it up.' }, ...content] }]
+  const toolSays = (type: string, output: unknown) => [{ role: 'user', content: 'Sum it up.' }, { type, call_id: 'call_1', output }]
+  const inputs: Record<string, unknown[]> = {
+    'a file': say({ type: 'input_file', file_id: 'file-1' }),
+    'an image': say({ type: 'input_image', file_id: 'file-1', detail: 'auto' }),
+    'a file of a tool output': toolSays('function_call_output', [{ type: 'input_file', file_id: 'file-1' }]),
+    'an image of a tool output': toolSays('custom_tool_call_output', [{ type: 'input_text', text: 'ok' }, { type: 'input_image', file_id: 'file-1' }]),
+    'a screenshot': toolSays('computer_call_output', { type: 'computer_screenshot', file_id: 'file-1' }),
+  }
+  const routes: Array<[model: string, headers: Record<string, string>]> = [['gpt-5', {}], ['gpt-5', { 'x-antseed-pin-peer': first.peerId }], [ROUTER_MODEL, {}]]
+  for (const [name, input] of Object.entries(inputs)) {
+    for (const [model, headers] of routes) {
+      const res = await ctx.call(secret, '/v1/responses', { model, input }, headers)
+      const { code, param } = res.json?.error ?? {}
+      assert.deepEqual([res.status, code, param, ctx.sent.length], [400, 'unsupported_parameter', 'input', 0], `${name}, ${model} ${JSON.stringify(headers)}`)
+    }
+  }
+  // One sent whole goes out as it came.
+  const whole = say({ type: 'input_file', filename: 'a.txt', file_data: 'data:text/plain;base64,SGk=' }, { type: 'input_image', image_url: 'data:image/png;base64,AA==' })
+  assert.equal((await ctx.call(secret, '/v1/responses', { model: 'gpt-5', input: whole })).status, 200)
+  assert.deepEqual(ctx.sent.map((sent) => sent.body?.['input']), [whole])
+  // A direct call has no key to keep apart.
+  const direct = await fetch(`http://127.0.0.1:${ctx.buyerPort}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5', input: inputs['a file'] }),
+  })
+  assert.deepEqual([direct.status, ctx.sent.length], [200, 2])
+})
+
+test('after an upgrade a key\'s response from before is refused, and the whole conversation starts a chain that goes on', async (t) => {
+  // This buyer has no record of `resp_before`, as one that kept none before the upgrade. Its seller would still continue it.
+  const ctx = await setup(t, { native: true })
+  const { secret } = ctx.store.createKey({ label: 'one', limits: NO_LIMITS, expiresAt: null, routingPolicy: null })
+  for (const chat of [{}, { session_id: 'chat-1' }] as Array<Record<string, string>>) {
+    const name = JSON.stringify(chat)
+    const send = (body: Record<string, unknown>) => ctx.call(secret, '/v1/responses', { model: 'gpt-5', ...body }, chat)
+    const asked = ctx.sent.length
+    const refused = await send({ input: 'Go on.', previous_response_id: 'resp_before' })
+    const { type, code, param } = refused.json.error
+    assert.deepEqual([refused.status, type, code, param, ctx.sent.length], [400, 'invalid_request_error', 'previous_response_not_found', 'previous_response_id', asked], name)
+
+    const input = [{ role: 'user', content: 'Refactor the payment service.' }, { role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }, { role: 'user', content: 'Go on.' }]
+    const recovered = await send({ input })
+    assert.deepEqual([recovered.status, ctx.sent.length, ctx.sent.at(-1)!.body?.['input'], ctx.sent.at(-1)!.body?.['previous_response_id']], [200, asked + 1, input, undefined], name)
+    const holder = ctx.sent.at(-1)!.peerId
+
+    const next = await send({ input: 'And the docs.', previous_response_id: recovered.json.id })
+    assert.deepEqual([next.status, ctx.sent.length, ctx.sent.at(-1)!.peerId, ctx.sent.at(-1)!.body?.['previous_response_id']], [200, asked + 2, holder, recovered.json.id], name)
+  }
+})
+
 test('a buyer that can\'t check which key a chat came with gets none, and direct calls to it go on', async (t) => {
   for (const setting of [{ gatewaySecret: 'f'.repeat(64) }, { buyerSecret: false }]) {
     const ctx = await setup(t, setting)

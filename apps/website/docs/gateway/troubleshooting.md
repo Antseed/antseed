@@ -37,8 +37,8 @@ Find the error code or symptom, then apply the fix. API errors from the gateway 
 | `402` on `POST /v1/key/topup` (`credit_limit_exceeded`, `amount_below_minimum`, `settlement_unavailable`, `payment_already_used`, `settlement_failed`) | An x402 top-up was refused or did not land. Usually nothing was charged; after `payment_already_used` or a facilitator's `unexpected_settle_error` the payment may have moved. | The message says why. See [When a top-up is refused](/docs/gateway/api#when-a-top-up-is-refused) before you sign another payment. |
 | `202` on `POST /v1/key/topup` | The top-up was handed to the network and has not landed yet. | Send the same `PAYMENT-SIGNATURE` again after the `Retry-After` seconds; it is charged at most once. |
 | `503 routing_policy_unavailable`, `503 buyer_policy_unsupported` | The key has a policy that restricts sellers, and the buyer can't apply it. | Upgrade the buyer to the gateway's version, and run both with the same data dir. |
-| `400 previous_response_not_found` | The buyer doesn't know a response with this `previous_response_id` that this API key got: another key got it, it is no longer among the newest 10,000, or its seller can't continue it now. | Send the whole conversation in `input`. |
-| `400 unsupported_parameter` on `conversation` or `input` | An API key can't use a conversation or an item stored at a provider (an `item_reference`, or an `image_generation_call` without its `result`). | Send the whole conversation in `input`, every item in full. |
+| `400 previous_response_not_found` | The buyer doesn't know a response with this `previous_response_id` that this API key got: another key got it, it is no longer among the newest 10,000, its seller can't continue it now, or it is from before an upgrade (see [below](#400-previous_response_not_found-after-an-upgrade)). | Send the whole conversation in `input`. |
+| `400 unsupported_parameter` on `conversation` or `input` | An API key can't use a conversation or an item or file stored at a provider (an `item_reference`, an `image_generation_call` without its `result`, or a `file_id` in a message or a tool output). | Send the whole conversation in `input`, every item in full, and a file as its data (`file_data`) or URL (`file_url`, `image_url`). |
 | `503 chat_isolation_unavailable` | The buyer did not confirm that it keeps the chats and stored responses of this gateway's API keys apart: it is older than the gateway, or has another control secret. A gateway that finds such a buyer running does not start, and prints the same reason (`gateway-key-scope`). | Upgrade the buyer to the gateway's version and restart it with the gateway's data dir, then start the gateway. |
 
 Requests the gateway refuses itself (an invalid key, a disallowed model, a spent budget) are not added to the request log.
@@ -51,6 +51,15 @@ The message says which of four causes applies:
 - **"…does not report spend to this gateway; the buyer rejected the gateway control secret…"** The gateway and buyer don't share the control secret in `<data-dir>/gateway/buyer-control.secret`. Run both with the same `--data-dir`, or set `ANTSEED_GATEWAY_CONTROL_SECRET` to the same value for both.
 - **"…does not report spend; upgrade it to enforce spend limits."** The buyer is older than the gateway. Upgrade the CLI (on a server, re-run the [installer](/docs/gateway/server#upgrade)).
 - **"…video jobs could not be stored."** The gateway could not write its database (for example, another process holds it locked). It retries on the next request.
+
+### 400 previous_response_not_found after an upgrade
+
+An API key can only continue a response (`previous_response_id`) that the buyer has on record for that key. Older versions kept no such record, so the first upgrade to a version that does ends every chain that is still open: its next request gets this error, and no seller is asked. The responses from before can't be added later, because nothing shows which key got them. Chains started after the upgrade go on, also across restarts.
+
+- **Before you upgrade the gateway**, let the clients that chain with `previous_response_id` finish their conversations.
+- **Or have the client handle the error**: on `previous_response_not_found`, send the whole conversation in `input` without `previous_response_id`, then chain from the new response.
+
+Clients that send the whole conversation with each request are not affected.
 
 ## Console problems
 

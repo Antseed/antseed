@@ -7,6 +7,7 @@ import {
   extractConversationIdentity,
   isCompletionRequestPath,
   isTitleGenerationRequest,
+  storedReference,
   withUpstreamSessionHeader,
   type SessionHashScope,
 } from './conversation-identity.js'
@@ -382,6 +383,36 @@ test('a request carries earlier turns when it has an answered assistant message,
   assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'and?' }], previous_response_id: 'resp_1' }), true)
+})
+
+test('an input names something stored when a file id is anywhere in an item, however deep, and a citation or a tool\'s schema is none', () => {
+  const named = (item: unknown): string | null => storedReference({ input: [{ role: 'user', content: 'Hi' }, item] })
+  const file = { type: 'input_file', file_id: 'file-1' }
+  const output = (value: unknown) => ({ type: 'function_call_output', call_id: 'call_1', output: value })
+  const nested = (levels: number): unknown => Array.from({ length: levels }).reduce<unknown>((inner) => ({ inner }), 'text')
+  const cite = (annotation: unknown, type = 'output_text') => ({ type: 'message', role: 'assistant', content: [{ type, text: 'See the plan.', annotations: [annotation] }] })
+
+  for (const item of [
+    { role: 'user', content: [{ type: 'input_text', text: 'Read it.' }, file] },
+    { type: 'message', role: 'user', content: file },
+    { role: 'user', content: [{ type: 'input_image', file_id: 'file-1', image_url: null }] },
+    output([file]), output(file), output([{ type: 'input_image', file_id: 'file-1' }]), output([[{ parts: { file } }]]),
+    { type: 'custom_tool_call_output', call_id: 'call_1', output: [file] },
+    { type: 'computer_call_output', call_id: 'call_1', output: { type: 'computer_screenshot', file_id: 'file-1' } },
+    output([{ type: 'input_file', file_id: 1 }]), output([{ type: 'input_file', file_id: ['file-1'] }]), output([{ type: 'input_file', file_id: { file_id: 'file-1' } }]),
+    cite(file), cite({ type: 'file_citation', file_id: 'file-1' }, 'input_text'),
+    output(nested(5_000)),
+  ]) assert.equal(named(item), 'input', JSON.stringify(item).slice(0, 200))
+
+  for (const item of [
+    { role: 'user', content: [{ type: 'input_file', filename: 'a.pdf', file_data: 'data:application/pdf;base64,AA==' }, { type: 'input_file', file_url: 'https://example.com/a.pdf' }] },
+    { role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,AA==', file_id: null }, { type: 'input_image', image_url: 'https://example.com/a.png', file_id: '' }] },
+    // Text, also when it looks like one.
+    output(JSON.stringify([file])), { type: 'function_call', call_id: 'call_1', name: 'read', arguments: '{"file_id":"file-1"}' },
+    cite({ type: 'file_citation', file_id: 'file-1', filename: 'plan.md', index: 3 }), cite({ type: 'container_file_citation', container_id: 'cntr_1', file_id: 'cfile_1' }), cite({ type: 'file_path', file_id: 'file-1', index: 0 }),
+    { type: 'tool_search_output', tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties: { file_id: { type: 'string' } }, required: ['file_id'] } }] },
+    output([{ type: 'input_text', text: 'ok', extra: nested(20) }]),
+  ]) assert.equal(named(item), null, JSON.stringify(item))
 })
 
 test('a request with no identity gets a session id derived from its opening, bound to the buyer', () => {

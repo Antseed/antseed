@@ -551,8 +551,8 @@ function makeRoutingPeer(seed: string): PeerInfo {
   return peer
 }
 
-function makePinnedRouterFixture() {
-  const fixture = makeRankedRoutingFixture([200, 200, 200])
+function makePinnedRouterFixture(statuses = [200, 200, 200], recommendations?: RouteRecommendation[]) {
+  const fixture = makeRankedRoutingFixture(statuses, recommendations)
   const routingPeer = makeRoutingPeer('d')
   const peers = [...fixture.peers, routingPeer]
   ;(fixture.proxy as any)._getPeers = async () => peers
@@ -597,6 +597,30 @@ test('the body routing object sets the tradeoff for a pinned router and never re
   const pinned = JSON.parse(Buffer.from(calls.requests.at(-1)!.request.body).toString())
   assert.equal(pinned.model, 'model-b')
   assert.equal('routing' in pinned, false)
+})
+
+test('a routed request that pins a seller reaches only that one, also when the router names just a model or another seller', async () => {
+  const ask = (proxy: BuyerProxy, model: string, pinned: PeerInfo) => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-antseed-pin-peer': pinned.peerId }, body: { model, messages: [{ role: 'user', content: 'Hello' }] },
+  }))
+  // Three sellers offer both models through the same provider.
+  for (const seller of [0, 1, 2]) {
+    const { proxy, peers, calls, model } = makePinnedRouterFixture([503, 200], [{ serviceId: 'model-a' }, { serviceId: 'model-b', provider: 'openai' }])
+    const pinned = peers[seller]!
+    const response = await ask(proxy, model, pinned)
+    assert.equal(response.statusCode, 200, response.body)
+    // Its refusal moves on to the next recommended model, not to another seller.
+    assert.deepEqual(routedAttempts(calls.requests), [[pinned.peerId, 'model-a'], [pinned.peerId, 'model-b']])
+  }
+
+  const { proxy, peers, calls, client, model } = makePinnedRouterFixture()
+  client.selectRoute = async (_request, _peers, context) => {
+    const routes = [{ serviceId: 'model-a', peerId: peers[0]!.peerId }]
+    assert.equal(context.acceptRecommendations(routes), false)
+    return routes
+  }
+  const refused = await ask(proxy, model, peers[1]!)
+  assert.deepEqual([refused.statusCode, JSON.parse(refused.body).error.type, calls.requests.length], [502, 'routing_error', 0])
 })
 
 test('the body routing tradeoff overrides the buyer default router tradeoff', async () => {

@@ -40,14 +40,18 @@ test('recommendations keep allowed destinations in router order, each naming its
 
 test('a recommendation becomes an ordinary inference request', () => {
   const pinned = { ...request, headers: { ...request.headers, 'x-antseed-pin-peer': 'c'.repeat(40), 'x-antseed-prefer-peer': 'd'.repeat(40), 'x-antseed-provider': 'openai' } }
-  const exact = requestForRecommendation(pinned, { serviceId: 'model-a', peerId: peer.peerId, provider: 'anthropic' })
+  const exact = requestForRecommendation(pinned, { serviceId: 'model-a', peerId: peer.peerId, provider: 'anthropic' }, null)
   assert.equal(exact.headers['x-antseed-pin-peer'], peer.peerId)
   assert.equal(exact.headers['x-antseed-provider'], 'anthropic')
   assert.equal(exact.headers['x-antseed-prefer-peer'], undefined)
   assert.deepEqual(JSON.parse(Buffer.from(exact.body).toString()), { model: 'model-a', messages: [{ role: 'user', content: 'Hello' }], stream: true })
-  const modelOnly = requestForRecommendation(pinned, { serviceId: 'model-a' })
+  const modelOnly = requestForRecommendation(pinned, { serviceId: 'model-a' }, null)
   assert.equal(modelOnly.headers['x-antseed-pin-peer'], undefined)
   assert.equal(modelOnly.headers['x-antseed-provider'], 'openai')
+  // The seller the caller pinned stays pinned, and a recommendation of another one is never sent.
+  assert.equal(requestForRecommendation(pinned, { serviceId: 'model-a' }, peer.peerId).headers['x-antseed-pin-peer'], peer.peerId)
+  assert.equal(requestForRecommendation(pinned, { serviceId: 'model-a', peerId: peer.peerId }, peer.peerId).headers['x-antseed-pin-peer'], peer.peerId)
+  assert.throws(() => requestForRecommendation(pinned, { serviceId: 'model-a', peerId: peer.peerId }, 'c'.repeat(40)), /another seller/)
   assert.equal(JSON.parse(Buffer.from(request.body).toString()).model, 'antseed')
 })
 

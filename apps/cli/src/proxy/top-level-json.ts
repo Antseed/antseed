@@ -11,7 +11,7 @@ const CLOSE_BRACE = 0x7d
 
 const FIELDS = new Set(['id', 'store', 'output', 'type', 'response', 'error'])
 /** What one of these names can start with: an escape, or its first letter. */
-const NAME_STARTS = '\\isotre'
+const NAME_STARTS = new Set(['\\', ...[...FIELDS].map((name) => name.charAt(0))])
 /** The longest one of these names can be: `"response"` with every letter escaped. */
 const MAX_NAME_CHARS = 50
 /** The longest value of one of them, and the longest number. A longer one is refused. */
@@ -168,7 +168,7 @@ export class LongReplyReader {
   private keep(text: string, start: number, end: number): void {
     if (this.token === null) return
     const isValue = this.expects === 'value'
-    if (!isValue && this.token === '"' && !NAME_STARTS.includes(text.charAt(start))) this.token = null
+    if (!isValue && this.token === '"' && !NAME_STARTS.has(text.charAt(start))) this.token = null
     else if (this.token.length + end - start <= (isValue ? MAX_VALUE_CHARS : MAX_NAME_CHARS)) this.token += text.slice(start, end)
     else {
       this.token = null

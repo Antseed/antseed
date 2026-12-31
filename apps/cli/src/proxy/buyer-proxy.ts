@@ -1130,8 +1130,8 @@ function pickStoredOwner(owners: readonly StoredOwner[], peerId: string | null, 
  * can. The keys of a gateway share the sellers' upstream accounts, which would
  * use anything stored there, whoever names it. So a key continues only a
  * response this buyer knows it got (`owner`). It never names a stored
- * conversation, which the gateway has no call to make, nor a stored item, which
- * the buyer doesn't keep a record of.
+ * conversation, which the gateway has no call to make, nor a stored item or
+ * file, which the buyer doesn't keep a record of.
  */
 function unownedReference(body: Record<string, unknown> | null, owner: StoredOwner | null): (() => DispatchFailure) | null {
   const field = storedReference(body)
@@ -1139,7 +1139,7 @@ function unownedReference(body: Record<string, unknown> | null, owner: StoredOwn
   const [code, message] = {
     body: ['invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.'],
     conversation: ['unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.'],
-    input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item (an item_reference, or an image_generation_call without its result). Send every item of "input" whole instead.'],
+    input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item or file (an item_reference, an image_generation_call without its result, or a file_id). Send every item of "input" whole instead, and a file as its data or URL.'],
     previous_response_id: ['previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.'],
   }[field]
   return () => {
@@ -5558,7 +5558,7 @@ export class BuyerProxy {
       res.removeHeader(ROUTE_SELECTION_HEADER)
       res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
-      const attempt = requestForRecommendation(this._asSeparateRequest(request, context), recommendation)
+      const attempt = requestForRecommendation(this._asSeparateRequest(request, context), recommendation, requestedPeerId)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return

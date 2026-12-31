@@ -513,9 +513,13 @@ export class GatewayServer {
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
     const conversation = route.paid && isCompletionRequestPath(route.prefix)
-    const resumeKey = streamResume && route.paid && !video && method === 'POST'
-      ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers, conversation ? requestChat(req.headers, parsed) : null), body)
-      : null
+    let resumeKey: string | null = null
+    if (streamResume && route.paid && !video && method === 'POST') {
+      const headers = forwardedHeaderText(req.headers)
+      const source = tunnelRequestSource(req.headers)
+      const chat = conversation ? requestChat(headers, source, parsed) : null
+      resumeKey = streamFingerprint(key.id, method, route.path, generationRequirements(headers, source, policy.headers, chat), body)
+    }
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
     if (resumed) {
       this._log(`gateway resumed a dropped stream for its retry: key=${key.id} tag=${resumed.tag}`)
@@ -1844,22 +1848,21 @@ function forwardedHeaderText(incoming: http.IncomingHttpHeaders): Record<string,
  * ones. Headers a client changes between attempts (request ids, retry counts)
  * are not among them.
  */
-function generationRequirements(incoming: http.IncomingHttpHeaders, policyHeaders: Record<string, string>, chat: ConversationIdentity | null): string[] {
+function generationRequirements(headers: Record<string, string>, source: string, policyHeaders: Record<string, string>, chat: ConversationIdentity | null): string[] {
   // Of several session headers the first one counts, and the list below is matched in any order.
-  const mediaType = (incoming['content-type'] ?? '').split(';')[0]!.trim().toLowerCase()
-  const requirements = [`source:${tunnelRequestSource(incoming)}`, `type:${mediaType}`, `chat:${JSON.stringify(chat && [chat.tool, chat.sessionKey, chat.parentSessionKey])}`]
+  const mediaType = (headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase()
+  const requirements = [`source:${source}`, `type:${mediaType}`, `chat:${JSON.stringify(chat && [chat.tool, chat.sessionKey, chat.parentSessionKey])}`]
   const policy = policyHeaders[ROUTING_POLICY_HEADER]
   if (policy) requirements.push(`policy:${policy}`)
-  for (const [name, value] of Object.entries(forwardedHeaderText(incoming))) {
+  for (const [name, value] of Object.entries(headers)) {
     if (name.startsWith('x-antseed-') || name.startsWith('anthropic-') || isSessionHeader(name)) requirements.push(`${name}:${value}`)
   }
   return requirements
 }
 
-/** The chat the buyer will take a request for, read as it reads it; null when it names none. */
-function requestChat(incoming: http.IncomingHttpHeaders, parsed: Record<string, unknown> | null): ConversationIdentity | null {
-  const headers = { ...forwardedHeaderText(incoming), [SYSTEM_PROXY_SOURCE_HEADER]: tunnelRequestSource(incoming) }
-  return extractConversationIdentity(headers, isJsonRequest(headers) ? parsed : null)
+/** The chat the buyer will take a request with these forwarded headers for, read as it reads it; null when it names none. */
+function requestChat(headers: Record<string, string>, source: string, parsed: Record<string, unknown> | null): ConversationIdentity | null {
+  return extractConversationIdentity({ ...headers, [SYSTEM_PROXY_SOURCE_HEADER]: source }, isJsonRequest(headers) ? parsed : null)
 }
 
 function truncateContent(body: Buffer): string {
