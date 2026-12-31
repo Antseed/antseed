@@ -52,4 +52,7 @@ test('a chat has a cost only if one of its replies has', () => {
   const reply = (estimatedCostUsd?: number) => ({ role: 'assistant' as const, content: '', meta: { totalTokens: 700, estimatedCostUsd } });
   assert.equal(deriveCost([reply(), reply(0)]), undefined);
   assert.equal(deriveCost([reply(0.25), reply(), reply(0.5)]), 0.75);
+  // Only a real amount is one.
+  for (const none of [-1, Number.NaN, Infinity]) assert.equal(deriveCost([reply(none)]), undefined);
+  assert.equal(deriveCost([{ ...reply(0.25), role: 'user' }]), undefined);
 });

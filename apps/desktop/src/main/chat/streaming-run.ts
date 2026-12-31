@@ -67,14 +67,15 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
+  answeringWindow,
   chatTokenLimits,
   makeGatewayModel,
   setChatModel,
   type ChatModel,
   type GatewayChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, planSummary, replyLimit, saveReplaced, SUMMARY_USAGE_ENTRY, takePartialReply } from './chat-compaction.js';
-import { modelAcceptsImages, modelReasons, normalizeSellerId, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { answeredSinceSummary, isPartialReply, justRefusedAsTooLong, needsSummary, planSummary, replyLimit, saveReplaced, SUMMARY_USAGE_ENTRY, takePartialReply } from './chat-compaction.js';
+import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
@@ -356,6 +357,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       // A Stop before pi's summary can be aborted, which is a moment after it starts.
       pi.on('session_before_compact', ({ preparation }) => {
         if (signal.aborted) return { cancel: true };
+        // A reply written from only part of the chat is no part of it.
+        for (const messages of ['messagesToSummarize', 'turnPrefixMessages'] as const) preparation[messages] = preparation[messages].filter((message) => !isPartialReply(message));
         // With nothing new before a split turn, pi writes 'No prior history', also over the last summary. Summarized as history, the turn's start updates that one.
         if (preparation.messagesToSummarize.length === 0) {
           Object.assign(preparation, { isSplitTurn: false, messagesToSummarize: preparation.turnPrefixMessages, turnPrefixMessages: [] });
@@ -365,7 +368,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
       });
-      pi.on('tool_call', async (event) => {
+      pi.on('tool_call', async (event, { signal: stopped }) => {
         // Before approval: the user is never asked about a call whose arguments are cut off.
         const cut = cutReplies.toolCall();
         if (cut) return cut;
@@ -380,6 +383,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           return undefined;
         }
 
+        // A Stop during that lookup, or before this tool of the reply, found no approval to cancel: the run would wait for this one.
+        if (stopped?.aborted) return { block: true, reason: 'Stopped by the user.' };
         const decision = effectiveToolApprovalDecision(await requestToolApproval({
           id: randomUUID(),
           conversationId,
@@ -940,8 +945,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         // `prompt` waits for pi's own retries, `continue` does not, and neither for the last reply to be saved.
         await session['waitForRetry']();
         await session['_agentEventQueue'];
-        // By the window its seller announces: in Auto it can be larger than the model's, which is the smallest. A guessed one proves nothing.
-        partial = takePartialReply(session, chatModel?.contextWindowBySeller?.[normalizeSellerId(answeringPeerId ?? '')] ?? tokenLimits.contextWindow);
+        // By the window its own seller announces: the model's is the smallest of all sellers, and a guessed one proves nothing.
+        partial = takePartialReply(session, answeringWindow(chatModel, serviceId, answeringPeerId));
       });
       let chatRun = track(() => session.prompt(promptText || ' ', { images }));
       await chatRun.result;
@@ -1025,13 +1030,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             serviceId,
             protocol,
             userMessage: firstUserMessageText,
+            signal,
           });
           if (title) {
             session.setSessionName(title);
             emitRunEvent('chat:conversation-title-updated', { conversationId, title });
           }
         } catch (error) {
-          appendSystemLog(`Conversation title generation failed: ${asErrorMessage(error)}`);
+          if (!signal.aborted) appendSystemLog(`Conversation title generation failed: ${asErrorMessage(error)}`);
         }
       }
       return { ok: true };

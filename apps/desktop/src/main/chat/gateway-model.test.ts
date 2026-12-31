@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { AuthStorage, createAgentSession, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
 
-import { chatCompaction, chatTokenLimits, GATEWAY_PROVIDER_ID, makeGatewayModel, setChatModel } from './gateway-model.js';
+import { answeringWindow, chatCompaction, chatTokenLimits, GATEWAY_PROVIDER_ID, makeGatewayModel, setChatModel } from './gateway-model.js';
 import { registerGatewayProvider } from './gateway-provider.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { recommendAppModels, resolveEntryProtocol, toChatModel, toChatModels } from '../gateway/catalog.js';
@@ -138,6 +138,21 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens a
   const whole = { id: 'whole', peers: [{ peerId: wide!, capabilities: { contextWindow: 32_000, maxOutputTokens: 32_000 } }, { peerId: narrow! }] };
   assert.equal(maxTokens(whole, `${wide!}@whole`), 16_000);
   assert.equal(maxTokens(whole), 16_000);
+});
+
+test('the window of the seller that answered is its own, never another seller\'s', () => {
+  const [known, quiet] = ['a', 'b'].map((digit) => digit.repeat(40)) as [string, string];
+  const mixed = toChatModel({ id: 'm', type: 'text', peers: [{ peerId: `0x${'A'.repeat(40)}`, capabilities: { contextWindow: 32_000 } }, { peerId: quiet }] });
+  assert.equal(mixed.contextWindow, 32_000);
+  assert.equal(answeringWindow(mixed, 'm', `0x${known}`), 32_000);
+  assert.equal(answeringWindow(mixed, 'm', quiet), undefined);
+  // Without the seller's id: the pinned one's, and in Auto it could be any.
+  assert.equal(answeringWindow(mixed, `${known}@m`, null), 32_000);
+  assert.equal(answeringWindow(mixed, `${quiet}@m`, null), undefined);
+  assert.equal(answeringWindow(mixed, 'm', null), undefined);
+  // A gateway that names no sellers has one window.
+  assert.equal(answeringWindow(toChatModel({ id: 'm', type: 'text', context_length: 32_000 }), 'm', null), 32_000);
+  assert.equal(answeringWindow(null, 'm', null), undefined);
 });
 
 test('vision needs every peer to accept images unless the gateway guarantees it', () => {

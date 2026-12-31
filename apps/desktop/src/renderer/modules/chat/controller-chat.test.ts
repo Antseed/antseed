@@ -113,6 +113,20 @@ describe('chat controller', () => {
     await deleting;
   });
 
+  it('a message still held when its chat is deleted is not sent', async () => {
+    const saved = deferred<{ ok: boolean }>();
+    const { api, sends } = setup(undefined, { chatAiSetModel: () => saved.promise, chatAiDeleteConversation: async () => ({ ok: true }) });
+    await api.refreshChatConversations();
+    await api.openConversation('conv-a');
+    api.selectChatModel('model-b');
+    api.sendMessage('on the new model');
+    await tick();
+    await api.deleteConversation('conv-a');
+    saved.resolve({ ok: true });
+    await tick(20);
+    expect(sends).toEqual([]);
+  });
+
   it('hands back why an archive or delete failed, so the sidebar can say it outside Chat', async () => {
     const { api, uiState } = setup(undefined, {
       chatAiSetConversationFlags: async () => ({ ok: false, error: 'disk full' }),

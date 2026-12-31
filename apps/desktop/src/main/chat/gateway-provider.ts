@@ -111,9 +111,9 @@ export function registerGatewayProvider(modelRegistry: ModelRegistry, api: Gatew
   modelRegistry.registerProvider(GATEWAY_PROVIDER_ID, {
     api,
     streamSimple: (model, context, options) => {
-      const { endedBy: ended, replied } = model as GatewayChatModel;
+      const { endedBy: ended, replied, ...forwardedModel } = model as GatewayChatModel;
       const signals = [options?.signal, ended].filter((signal) => signal !== undefined);
-      const events = stream(model, context, {
+      const events = stream(forwardedModel, context, {
         ...options,
         maxTokens: Math.min(options?.maxTokens ?? model.maxTokens, model.maxTokens),
         ...(signals.length > 0 ? { signal: AbortSignal.any(signals) } : {}),

@@ -13,8 +13,13 @@ export const SUMMARY_USAGE_ENTRY = 'antseed-summary-usage';
 /** The session entry that names a reply a summary replaced: the model had answered from only part of the chat. */
 const REPLACED_REPLY_ENTRY = 'antseed-replaced-reply';
 
+const PARTIAL_REPLY_ERROR = 'The chat exceeds the context window of the model, which read only part of it.';
+
 /** Makes a reply count as a refusal of the chat as too long, everywhere: it is hidden once a later one answers, and never sent again. */
-const asRefusal = (reply: AssistantMessage) => Object.assign(reply, { stopReason: 'error', errorMessage: 'The chat exceeds the context window of the model, which read only part of it.' });
+const asRefusal = (reply: AssistantMessage) => Object.assign(reply, { stopReason: 'error', errorMessage: PARTIAL_REPLY_ERROR });
+
+/** Whether a message is such a reply. pi leaves it out of the chat it sends, but not of what a summary is written from. */
+export const isPartialReply = (message: { role: string; errorMessage?: string }): boolean => message.role === 'assistant' && message.errorMessage === PARTIAL_REPLY_ERROR;
 
 /**
  * The reply that just ended, if the seller counted more input than its `window` holds: it left part of the chat out without
@@ -159,7 +164,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): { ke
     const entry = entries[index]!;
     const tokens = entry.type === 'message' ? estimateTokens(entry.message) : 0;
     text[index] = text[index + 1]! + tokens;
-    read[index] = read[index + 1]! + (entry.type === 'message' && entry.message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens);
+    read[index] = read[index + 1]! + (entry.type !== 'message' || isPartialReply(entry.message) ? 0 : entry.message.role === 'toolResult' ? Math.min(tokens, SUMMARY_TOOL_TOKENS) : tokens);
     from[index] = from[index + 1]! + tokens + (entry.type === 'message' ? imageTokens(model, entry.message) : 0);
   }
 

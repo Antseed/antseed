@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -48,8 +48,12 @@ type Seller = {
   remembers?: string;
   /** Answers a chat longer than its window too, and reports all its tokens. */
   silent?: boolean;
-  /** The window of the seller that answers, when it is not the model's smallest. */
-  sellerWindow?: number;
+  /** The window of the seller that answers, when it is not the model's smallest. Null when it announces none, beside a seller with the model's. */
+  sellerWindow?: number | null;
+  /** How long the list of models takes, in ms. */
+  listMs?: number;
+  /** The chat has no title yet, and one takes this long, in ms. */
+  titleMs?: number;
   /** Prompt tokens of each reply that came from the seller's cache. */
   cached?: number;
   /** How long each request's summary is, in characters: pi asks for one in two halves when it ends within a turn. */
@@ -85,7 +89,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, silent, sellerWindow, cached = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, remembers, silent, sellerWindow, listMs = 0, titleMs, cached = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: string[] = [];
@@ -94,21 +98,38 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   /** The longest reply each message asked for. */
   const replyLimits: number[] = [];
   const announced = { ...windows };
+  /** Everything each summary was written from. */
+  const summarized: string[] = [];
+  let lists = 0;
   let reported = 0;
   let summaries = 0;
   let toolRounds = 0;
   const server = createServer(async (req, res) => {
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    if (req.url === '/v1/models') {
+      lists += 1;
+      await sleep(listMs);
+    }
     if (req.url === '/v1/models' && windows) {
       return json(200, { data: Object.entries(announced).map(([model, window]) => ({
-        id: model, type: 'text', context_length: window, ...(sellerWindow ? { peers: [{ peerId: '0xABC', capabilities: { contextWindow: sellerWindow } }] } : {}), ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] },
+        id: model, type: 'text', ...(sellerWindow === null ? { peers: [{ peerId: '0xABC' }, { peerId: '0xDEF', capabilities: { contextWindow: window } }] } : { context_length: window }), ...(sellerWindow ? { peers: [{ peerId: '0xABC', capabilities: { contextWindow: sellerWindow } }] } : {}), ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] },
       })) });
+    }
+    if (req.url === '/v1/images/generations') {
+      requests.push('image');
+      await sleep(replyMs);
+      return json(200, { data: [{ b64_json: PIXEL }] });
     }
     if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
     const parts: Buffer[] = [];
     for await (const part of req) parts.push(part as Buffer);
     const raw = Buffer.concat(parts).toString();
-    const body = JSON.parse(raw) as { model: string; max_tokens: number; messages: Array<{ content: unknown }> };
+    const body = JSON.parse(raw) as { model: string; max_tokens: number; messages: Array<{ content: unknown }>; stream?: boolean };
+    if (!body.stream) {
+      requests.push('title');
+      await sleep(titleMs);
+      return json(200, { choices: [{ message: { role: 'assistant', content: 'A fine title' } }] });
+    }
     // In the middle of a turn, the last message is what a tool answered.
     const asked = /question \w+/.exec(JSON.stringify(body.messages.at(-1)?.content))?.[0];
     const question = asked ?? (tools && 'question A');
@@ -128,6 +149,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     }
     const long = body.messages.length > 25;
     if (summary) {
+      summarized.push(raw);
       await sleep(summaryMs[summaries++] ?? 0);
       if (failSummaries) return json(400, { error: { message: 'no summary today', type: 'invalid_request_error' } });
     } else {
@@ -145,7 +167,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     const input = windows ? tokens : long ? used : 21_000;
     const text = summary ? `the summary${remembers && raw.includes(remembers) ? ` ${remembers}` : ''}`.padEnd(summaryLength, ' s') : `reply to ${question}`.padEnd(replyLength, ' b');
-    res.writeHead(200, { 'content-type': 'text/event-stream', ...(sellerWindow ? { 'x-antseed-peer-id': 'abc' } : {}) });
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...(sellerWindow !== undefined ? { 'x-antseed-peer-id': 'abc' } : {}) });
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
     reported += input + 50;
@@ -165,7 +187,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   mkdirSync(CHAT_SESSIONS_DIR, { recursive: true });
   const manager = SessionManager.create(mkdtempSync(path.join(home, 'work-')), CHAT_SESSIONS_DIR);
   manager.appendModelChange('antseed-gateway', 'm');
-  manager.appendSessionInfo('Already named');
+  if (titleMs === undefined) manager.appendSessionInfo('Already named');
   const start = Date.now() - 1_000_000;
   for (let i = 0; i < old; i++) {
     manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `old ${i} `.padEnd(sizes?.[i] ?? 36_000, 'a') }, ...Array.from({ length: images }, () => ({ type: 'image' as const, data: 'A'.repeat(4_800), mimeType: 'image/png' }))], timestamp: start + i * 2_000 });
@@ -179,18 +201,26 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   Object.assign(gateway, { origin, privacy: 'anonymous' });
   const handlers = new Map<string, (event: null, ...args: unknown[]) => Promise<unknown>>();
   let replyShown = () => {};
+  let onShown = (_channel: string) => {};
   const engine = registerPiChatHandlers({
     ipcMain: { handle: (channel: string, handler: (event: null, ...args: unknown[]) => Promise<unknown>) => handlers.set(channel, handler) } as unknown as RegisterPiChatHandlersOptions['ipcMain'],
     configPath: path.join(home, 'config.json'),
     sendToRenderer: (channel, payload) => {
       shown.push(`${channel} ${JSON.stringify(payload)}`);
       if (channel === 'chat:ai-stream-done') replyShown();
+      onShown(channel);
     },
     appendSystemLog: () => {},
   });
   return {
     requests,
     shown,
+    summarized,
+    /** How often the list of models was asked for. */
+    lists: () => lists,
+    whenShown: (listener: typeof onShown) => { onShown = listener; },
+    /** Whether the chat's file exists. */
+    exists: () => existsSync(manager.getSessionFile()!),
     /** The chat's file. */
     saved: () => readFileSync(manager.getSessionFile()!, 'utf8'),
     /** What the tools answered, as saved in the chat. */
@@ -221,6 +251,9 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       await store.setModel(id, 'm');
     },
     stop: () => engine.abort(id),
+    /** Deletes this chat, or what the window sends in place of its id. */
+    remove: (sent: unknown = id) => handlers.get('chat:ai-delete-conversation')!(null, sent) as Promise<{ ok: boolean }>,
+    generateImage: () => handlers.get('chat:generate-image')!(null, { conversationId: id, prompt: 'draw a cat', model: 'an-image-model' }) as Promise<{ ok: boolean }>,
     /** The chat, read again as after a restart. */
     messages: async () => (await new PiConversationStore().get(id))!.messages,
     /** The tokens it used, in the chat and in the list of chats. */
@@ -511,6 +544,84 @@ test('a reply stays when its seller has a larger window than the model\'s smalle
   const chat = await partialChat(t, { sellerWindow: 64_000 });
   assert.equal((await chat.send('question A')).ok, true);
   assert.deepEqual(chat.requests, ['question A', 'question A']);
+});
+
+test('a reply stays when its seller announces no window, whatever another seller announces', async (t) => {
+  const chat = await partialChat(t, { sellerWindow: null });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.deepEqual(chat.requests, ['question A', 'question A']);
+  assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
+});
+
+test('a later summary is not written from a reply that was replaced', async (t) => {
+  const chat = await partialChat(t);
+  assert.equal((await chat.send('question A')).ok, true);
+  const before = chat.summarized.length;
+  for (const question of ['question B', 'question C']) assert.equal((await chat.send(question.padEnd(40_000, ' a'))).ok, true, question);
+  const later = chat.summarized.slice(before).filter((raw) => raw.includes('reply to question A'));
+  assert.equal(later.length, 1, chat.requests.join());
+  // Once: the reply that replaced it.
+  assert.equal(later[0]!.split('reply to question A').length, 2);
+  // Its tokens still count.
+  assert.equal((await chat.usage())[1], 2 * 1_010 + chat.reported());
+});
+
+test('a chat deleted at any moment of a message sends nothing more, and its file does not come back', async (t) => {
+  const command = { name: 'bash', arguments: { command: 'touch made.txt' } };
+  type Chat = Awaited<ReturnType<typeof longChat>>;
+  const moments: Array<[string, Seller, (chat: Chat) => boolean, string[]]> = [
+    ['before it is sent', { listMs: 200 }, (chat) => chat.lists() > 0, []],
+    ['its summary', { counted: 190_000, summaryMs: [300] }, (chat) => chat.requests.includes('summary'), ['summary']],
+    ['its reply', { replyMs: 300 }, (chat) => chat.requests.length > 0, ['question A']],
+    ['an open approval', { tools: [command, command] }, (chat) => chat.shown.some((event) => event.startsWith('chat:tool-approval-requested')), ['question A']],
+    ['its title', { titleMs: 4_000 }, (chat) => chat.requests.includes('title'), ['question A', 'title']],
+  ];
+  for (const [moment, seller, reached, requests] of moments) {
+    const chat = await longChat(t, seller);
+    const run = chat.send('question A');
+    await until(() => reached(chat));
+    assert.deepEqual(await ended(chat.remove()), { ok: true }, moment);
+    assert.equal(chat.exists(), false, moment);
+    // Its run had ended before that.
+    const result = await Promise.race([run, sleep(0)]);
+    assert.equal(result?.stopReason?.kind, moment === 'its title' ? undefined : 'aborted', moment);
+    await sleep(500);
+    assert.deepEqual(chat.requests, requests, moment);
+    assert.equal(chat.exists(), false, moment);
+    assert.equal(chat.shown.filter((event) => event.startsWith('chat:tool-approval-requested')).length, moment === 'an open approval' ? 1 : 0, moment);
+  }
+});
+
+test('a chat deleted at any moment before a tool asks for approval does not wait for one', async (t) => {
+  for (let steps = 0; steps < 40; steps++) {
+    const chat = await longChat(t, { old: 1, tools: [{ name: 'bash', arguments: { command: 'touch never.txt' } }] });
+    let removed: Promise<unknown> | undefined;
+    chat.whenShown((channel) => {
+      if (channel !== 'chat:ai-tool-executing') return;
+      removed = (async () => { for (let step = 0; step < steps; step++) await null; await chat.remove(); })();
+    });
+    await ended(chat.send('question A'));
+    await ended(removed!);
+    assert.equal(chat.exists(), false, String(steps));
+  }
+});
+
+test('a chat deleted while its image is made ends that request', async (t) => {
+  const chat = await longChat(t, { replyMs: 300 });
+  const image = chat.generateImage();
+  await until(() => chat.requests.includes('image'));
+  assert.deepEqual(await ended(chat.remove()), { ok: true });
+  assert.deepEqual(await image, { ok: false, error: 'Request aborted' });
+  assert.equal(chat.exists(), false);
+});
+
+test('Delete stops only the chat it names', async (t) => {
+  const chat = await longChat(t, { replyMs: 200 });
+  const run = chat.send('question A');
+  await until(() => chat.requests.length > 0);
+  for (const nothing of [null, {}, ' ']) assert.equal((await chat.remove(nothing)).ok, false);
+  assert.equal((await run).ok, true);
+  assert.equal(chat.exists(), true);
 });
 
 test('a summary is asked to be short enough for a seller that counts it too', async (t) => {

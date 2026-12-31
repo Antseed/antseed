@@ -193,8 +193,11 @@ export function registerPiChatHandlers({
 
   const abortAndClearActiveRun = async (run: ActiveRun | null): Promise<void> => {
     if (!run) return;
+    // Stopped first, so a denied tool leads to no new request. Then its open approvals: the run waits for them.
+    const stopped = run.session.abort();
+    cancelPendingToolApprovalsForConversation(run.conversationId);
     try {
-      await run.session.abort();
+      await stopped;
     } catch {
       // Ignore abort races.
     }
@@ -411,7 +414,13 @@ export function registerPiChatHandlers({
     }
   });
 
-  ipcMain.handle('chat:ai-delete-conversation', async (_event, id: string) => {
+  ipcMain.handle('chat:ai-delete-conversation', async (_event, conversationId: unknown) => {
+    // Without an id, `abortConversations` stops every chat.
+    const id = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (!id) return { ok: false, error: 'Conversation not found' };
+    // First: a chat still running would go on sending, and write its file again.
+    await abortConversations(id);
+    await pendingRuns.ended(id);
     await store.delete(id);
     try {
       await organization.forget(id);

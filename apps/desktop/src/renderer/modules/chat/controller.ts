@@ -1186,6 +1186,8 @@ export function initChatModule({
     uiState.chatConversations = previousConversations.filter((conv) => conv.id !== convId);
     streamingMessagesByConversation.delete(convId);
     turnsByConversation.delete(convId);
+    // As on Stop: a message still waiting to go out is not sent, and late output of the reply is ignored.
+    sendOwners.delete(convId);
     syncActiveConversationSendingState();
     if (convId === uiState.chatActiveConversation) startNewChat();
     else notifyUiStateChanged();

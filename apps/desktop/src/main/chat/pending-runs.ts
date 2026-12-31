@@ -6,16 +6,23 @@
  */
 export class PendingRuns {
   private readonly runs = new Map<string, AbortController>();
+  /** Every run that can still send or save something, also one that was stopped or replaced. */
+  private readonly unfinished = new Set<{ conversationId: string; ended: Promise<void> }>();
 
   /** Starts a run for the conversation, cancelling one already pending there. */
   begin(conversationId: string): { signal: AbortSignal; end: () => void } {
     this.runs.get(conversationId)?.abort();
     const controller = new AbortController();
     this.runs.set(conversationId, controller);
+    let finish = (): void => {};
+    const run = { conversationId, ended: new Promise<void>((resolve) => { finish = resolve; }) };
+    this.unfinished.add(run);
     return {
       signal: controller.signal,
       end: () => {
         if (this.runs.get(conversationId) === controller) this.runs.delete(conversationId);
+        this.unfinished.delete(run);
+        finish();
       },
     };
   }
@@ -26,6 +33,11 @@ export class PendingRuns {
       ? [this.runs.get(conversationId)].filter((run): run is AbortController => Boolean(run))
       : Array.from(this.runs.values());
     for (const controller of controllers) controller.abort();
+  }
+
+  /** Resolves once every run the conversation has now can no longer send or save anything. */
+  async ended(conversationId: string): Promise<void> {
+    await Promise.all([...this.unfinished].filter((run) => run.conversationId === conversationId).map((run) => run.ended));
   }
 }
 

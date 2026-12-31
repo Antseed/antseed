@@ -151,11 +151,14 @@ export async function generateConversationTitleWithModel({
   serviceId,
   protocol,
   userMessage,
+  signal,
 }: {
   endpoint: GatewayEndpoint;
   serviceId: string;
   protocol: ChatServiceProtocol;
   userMessage: string;
+  /** Ends the request: the chat was stopped or deleted, or has a newer message. */
+  signal: AbortSignal;
 }): Promise<string | null> {
   const titleInstructions = 'You write short, accurate chat titles.';
   const prompt = [
@@ -208,7 +211,7 @@ export async function generateConversationTitleWithModel({
     method: 'POST',
     headers,
     body: JSON.stringify(body),
-    signal: controller.signal,
+    signal: AbortSignal.any([controller.signal, signal]),
   }).finally(() => clearTimeout(timeout));
   if (!response.ok) return null;
 

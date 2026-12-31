@@ -14,7 +14,7 @@ async function titleRequestHeaders(protocol: ChatServiceProtocol): Promise<Recor
     return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
   }) as typeof fetch;
   try {
-    await generateConversationTitleWithModel({ endpoint: ENDPOINT, serviceId: 'example-model', protocol, userMessage: 'hello' });
+    await generateConversationTitleWithModel({ endpoint: ENDPOINT, serviceId: 'example-model', protocol, userMessage: 'hello', signal: new AbortController().signal });
   } finally {
     globalThis.fetch = originalFetch;
   }

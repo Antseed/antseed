@@ -4,7 +4,7 @@ import { streamSimple, type AssistantMessage } from '@mariozechner/pi-ai';
 import { AuthStorage, ModelRegistry } from '@mariozechner/pi-coding-agent';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { makeGatewayModel } from './gateway-model.js';
-import { registerGatewayProvider } from './gateway-provider.js';
+import { endedBy, registerGatewayProvider } from './gateway-provider.js';
 import { compaction, compactionRequestBodies } from './testing/compaction-requests.js';
 
 const ENDPOINT = { mode: 'local' as const, origin: 'http://127.0.0.1:8379', apiKey: 'antseed_key' };
@@ -84,4 +84,20 @@ test('a Responses reply a content filter stopped ends the run with that error', 
   const filtered = await responsesReply([...WRITE_CALL_OPENED, cutResponse({ incomplete_details: { reason: 'content_filter' } })]);
   assert.equal(filtered.stopReason, 'error');
   assert.match(filtered.errorMessage ?? '', /content_filter/);
+});
+
+test('what the app keeps on a model for a summary does not reach the code that sends the request', async () => {
+  const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false });
+  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
+  let sent: object | undefined;
+  let replies = 0;
+  const attempt = new AbortController();
+  const reply = await streamSimple({ ...endedBy(model, attempt.signal), replied: () => { replies += 1; } } as typeof model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, {
+    apiKey: ENDPOINT.apiKey,
+    onPayload: (_payload, forwarded) => { sent = forwarded; attempt.abort(); return undefined; },
+  }).result();
+  assert.deepEqual(sent, model);
+  // Both still work.
+  assert.equal(reply.stopReason, 'aborted');
+  assert.equal(replies, 1);
 });

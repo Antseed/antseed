@@ -311,8 +311,15 @@ export function deriveUsage(entries: SessionEntry[]): AiUsageTotals {
 
 /** What the replies cost, or undefined when none has a cost. */
 export function deriveCost(messages: AiChatMessage[]): number | undefined {
-  const costs = messages.map((message) => (message.role === 'assistant' ? Number(message.meta?.estimatedCostUsd) : 0)).filter((cost) => Number.isFinite(cost) && cost > 0);
-  return costs.length > 0 ? costs.reduce((sum, cost) => sum + cost, 0) : undefined;
+  let sum = 0;
+  let hasCost = false;
+  for (const message of messages) {
+    const cost = message.role === 'assistant' ? Number(message.meta?.estimatedCostUsd) : 0;
+    if (!Number.isFinite(cost) || cost <= 0) continue;
+    sum += cost;
+    hasCost = true;
+  }
+  return hasCost ? sum : undefined;
 }
 
 export function deriveTitle(messages: AiChatMessage[]): string {
