@@ -444,6 +444,8 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
         payments: paymentsConfig,
         verification: effectiveBuyerConfig.verification,
         ...(config.buyer.freeTierDelegations ? { freeTierDelegations: config.buyer.freeTierDelegations } : {}),
+        ...(effectiveBuyerConfig.colonyPoolAllowedWorkers ? { colonyPoolAllowedWorkers: effectiveBuyerConfig.colonyPoolAllowedWorkers } : {}),
+        ...(effectiveBuyerConfig.colonyPoolAllowedKeys ? { colonyPoolAllowedKeys: effectiveBuyerConfig.colonyPoolAllowedKeys } : {}),
       })
 
       node.setRouter(router)

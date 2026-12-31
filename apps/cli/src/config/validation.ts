@@ -424,6 +424,13 @@ function validateBuyerVerifier(
   }
 }
 
+function validateStringList(path: string, value: unknown, pattern: RegExp, what: string, errors: string[]): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || !pattern.test(entry))) {
+    errors.push(`${path} must be a list of ${what}`);
+  }
+}
+
 function validateBuyerVerification(
   path: string,
   verification: AntseedConfig['buyer']['verification'],
@@ -516,6 +523,8 @@ export function validateConfig(config: AntseedConfig): string[] {
   validateBuyerVerification('buyer.verification', config.buyer.verification, errors);
   validateBuyerVerifier('buyer.verifier', config.buyer.verifier, errors);
   validateFreeTierDelegations(config.buyer.freeTierDelegations, errors);
+  validateStringList('buyer.colonyPoolAllowedWorkers', config.buyer.colonyPoolAllowedWorkers, /^0x[0-9a-fA-F]{40}$/, 'worker addresses (0x and 40 hex digits)', errors);
+  validateStringList('buyer.colonyPoolAllowedKeys', config.buyer.colonyPoolAllowedKeys, /^04[0-9a-fA-F]{128}$/, 'P-256 public keys (130 hex digits starting 04, no 0x)', errors);
 
   if (!Number.isInteger(config.seller.maxConcurrentBuyers) || config.seller.maxConcurrentBuyers < 1) {
     errors.push('seller.maxConcurrentBuyers must be an integer >= 1');

@@ -731,6 +731,13 @@ function mergeBuyerConfig(
     ...(value['freeTierDelegations'] !== undefined
       ? { freeTierDelegations: value['freeTierDelegations'] as NonNullable<AntseedConfig['buyer']['freeTierDelegations']> }
       : {}),
+    // Kept as written, so validation refuses a malformed list instead of dropping the restriction.
+    ...(value['colonyPoolAllowedWorkers'] !== undefined
+      ? { colonyPoolAllowedWorkers: value['colonyPoolAllowedWorkers'] as string[] }
+      : {}),
+    ...(value['colonyPoolAllowedKeys'] !== undefined
+      ? { colonyPoolAllowedKeys: value['colonyPoolAllowedKeys'] as string[] }
+      : {}),
   };
 }
 

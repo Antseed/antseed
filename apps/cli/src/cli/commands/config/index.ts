@@ -513,6 +513,8 @@ const DYNAMIC_KEY_PREFIXES = [
 ];
 
 const DYNAMIC_KEYS = new Set([
+  'buyer.colonyPoolAllowedWorkers',
+  'buyer.colonyPoolAllowedKeys',
   'seller.freeTier.maxRequestsPerAddress',
   'seller.freeTier.maxRequestsPerIp',
   'seller.freeTier.windowMs',

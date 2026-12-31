@@ -260,3 +260,13 @@ test('local network opt-in keys can be set and reset via config set', async () =
   }
 });
 
+
+test('colony pool worker lists can be set while unset', async () => {
+  const { isDynamicKey } = await import('./index.js');
+  const config = createDefaultConfig() as unknown as Record<string, unknown>;
+  const key = `04${'cd'.repeat(64)}`;
+  assert.equal(isDynamicKey('buyer.colonyPoolAllowedKeys'), true);
+  assert.equal(isDynamicKey('buyer.colonyPoolAllowedWorkers'), true);
+  setConfigValue(config, 'buyer.colonyPoolAllowedKeys', JSON.stringify([key]));
+  assert.deepEqual(configFromObject(config).buyer.colonyPoolAllowedKeys, [key]);
+});

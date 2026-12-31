@@ -468,10 +468,15 @@ export interface NodeConfig {
    */
   colonyPoolAllowedWorkers?: string[];
   /**
+   * Only encrypt colony pool requests to these worker encryption keys
+   * (NodeWorkerE2EClientOptions.allowedKeys). An empty list refuses every worker.
+   */
+  colonyPoolAllowedKeys?: string[];
+  /**
    * Only encrypt colony pool requests to workers whose own attestation names
    * one of these Apple Developer team IDs. The team ID is self-reported, not
    * proof of who signed the worker's build: a modified worker can report any
-   * team. Use `colonyPoolAllowedWorkers` to restrict who reads a request.
+   * team. Use `colonyPoolAllowedWorkers` or `colonyPoolAllowedKeys` to restrict who reads a request.
    */
   colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
@@ -2209,6 +2214,7 @@ export class AntseedNode extends EventEmitter {
       ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
       ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
       ...(this._config.colonyPoolAllowedWorkers ? { allowedWorkers: this._config.colonyPoolAllowedWorkers } : {}),
+      ...(this._config.colonyPoolAllowedKeys ? { allowedKeys: this._config.colonyPoolAllowedKeys } : {}),
       ...(this._config.colonyPoolAllowedTeamIds ? { allowedTeamIds: this._config.colonyPoolAllowedTeamIds } : {}),
     };
   }

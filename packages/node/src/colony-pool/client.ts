@@ -61,10 +61,18 @@ export interface NodeWorkerE2EClientOptions {
    */
   allowedWorkers?: string[];
   /**
+   * Only encrypt to these worker encryption keys (the `key` of a worker's
+   * signed certificate: an uncompressed P-256 point, 130 hex characters
+   * starting 04, no 0x). Unset, any certified key is used; an empty list
+   * refuses every worker. With `allowedWorkers`, both must match. The pool is
+   * not told the keys, so it may assign other workers, which are left out.
+   */
+  allowedKeys?: string[];
+  /**
    * Only encrypt to workers whose own attestation names one of these Apple
    * Developer team IDs. The team ID is the worker's own report, signed by a
    * key it chose, not proof of who signed its build: a modified worker can
-   * report any team. Only `allowedWorkers` restricts who reads a request.
+   * report any team. Only `allowedWorkers` and `allowedKeys` restrict who reads a request.
    */
   allowedTeamIds?: string[];
   /** Trust anchors for device attestations; Apple's root unless a test overrides it. */
@@ -204,6 +212,7 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
   /** Per assignment key: where the next request starts in its held workers. */
   private readonly rotation = new Map<string, number>();
   private readonly allowedWorkers: Set<string> | null;
+  private readonly allowedKeys: Set<string> | null;
   private readonly allowedTeamIds: Set<string> | null;
 
   constructor(private readonly signer: BuyerSigner, private readonly options: NodeWorkerE2EClientOptions = {}) {
@@ -218,6 +227,10 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       throw new Error('colonyPoolAllowedWorkers must be worker addresses (0x and 40 hex digits)');
     }
     this.allowedWorkers = options.allowedWorkers ? new Set(options.allowedWorkers.map((worker) => worker.toLowerCase())) : null;
+    if (options.allowedKeys?.some((key) => !/^04[0-9a-fA-F]{128}$/.test(key))) {
+      throw new Error('colonyPoolAllowedKeys must be P-256 public keys (130 hex digits starting 04, no 0x)');
+    }
+    this.allowedKeys = options.allowedKeys ? new Set(options.allowedKeys.map((key) => key.toLowerCase())) : null;
     this.allowedTeamIds = options.allowedTeamIds ? new Set(options.allowedTeamIds) : null;
   }
 
@@ -470,6 +483,9 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     // The key must be certified by its worker for the seller this buyer pays.
     if (!verifyWorkerKeyCertificate(certificate, sellerPayeeAddress(peer), now)) {
       throw new Error('Colony pool returned a worker key that is not certified for this seller');
+    }
+    if (this.allowedKeys && !this.allowedKeys.has(certificate.key)) {
+      throw new Error('Colony pool assigned a worker key this buyer does not allow');
     }
     // An attestation the pool forwards must be the worker's own and fresh.
     const check = certificate.attestation

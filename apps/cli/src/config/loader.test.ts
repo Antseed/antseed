@@ -1779,3 +1779,19 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
   }
 });
+
+test('colony pool worker lists are kept as written, an empty one included, and refused when malformed', () => {
+  const worker = `0x${'ab'.repeat(20)}`;
+  const key = `04${'cd'.repeat(64)}`;
+  const buyer = configFromObject({ buyer: { colonyPoolAllowedWorkers: [worker], colonyPoolAllowedKeys: [key] } }).buyer;
+  assert.deepEqual(buyer.colonyPoolAllowedWorkers, [worker]);
+  assert.deepEqual(buyer.colonyPoolAllowedKeys, [key]);
+  assert.deepEqual(configFromObject({ buyer: { colonyPoolAllowedKeys: [] } }).buyer.colonyPoolAllowedKeys, []);
+  const unset = configFromObject({ buyer: {} }).buyer;
+  assert.equal('colonyPoolAllowedWorkers' in unset, false);
+  assert.equal('colonyPoolAllowedKeys' in unset, false);
+  for (const value of [null, key, [`0x${key}`], [1]]) {
+    assert.throws(() => configFromObject({ buyer: { colonyPoolAllowedKeys: value } }), /buyer\.colonyPoolAllowedKeys/);
+  }
+  assert.throws(() => configFromObject({ buyer: { colonyPoolAllowedWorkers: ['worker-1'] } }), /buyer\.colonyPoolAllowedWorkers/);
+});

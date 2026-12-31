@@ -40,6 +40,8 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `buyer.disableMetadataV2Services` | `false` | `true` keeps service ids and per-service totals out of the usage metadata you sign |
 | `buyer.autoSweep` | `true` | Move USDC that arrives in the buyer wallet into your deposits automatically |
 | `buyer.verifier` | verify, not required | Seller TEE verification; see [Verify a seller's TEE](/docs/verify-tee) |
+| `buyer.colonyPoolAllowedWorkers` | unset | Worker addresses a [colony pool](/docs/local-ai) request may be encrypted for; see [Choose colony pool workers](#choose-colony-pool-workers) |
+| `buyer.colonyPoolAllowedKeys` | unset | Worker encryption keys a colony pool request may be encrypted for |
 | `payments.crypto.chainId` | `base-mainnet` | Chain: `base-mainnet`, `base-sepolia` or `base-local` |
 | `payments.crypto.rpcUrl` | chain default | Base JSON-RPC URL; see [Base RPC URL](#base-rpc-url) |
 | `payments.maxPerRequestUsdc` | `300000` ($0.30) | Most the buyer authorizes beyond its own cost estimate in one request, in USDC base units |
@@ -51,6 +53,26 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `network.bindHost` | all interfaces | Local address the node's DHT socket binds to |
 
 Some buyer start flags override these for one run, for example `--port`, `--max-input-usd-per-million`, `--max-output-usd-per-million` and `--metadata-fetch-timeout-ms`. See [CLI commands](/docs/commands).
+
+## Choose colony pool workers
+
+A colony pool chooses which workers it assigns to your requests. To limit which of their keys a request is encrypted for, list them:
+
+```json
+{
+  "buyer": {
+    "colonyPoolAllowedWorkers": ["0x<workerAddress>"],
+    "colonyPoolAllowedKeys": ["04<128 hex characters>"]
+  }
+}
+```
+
+- `colonyPoolAllowedKeys` holds the `key` of each worker's signed certificate: an uncompressed P-256 public key, 130 hex characters starting `04`, without `0x`. Get it from the worker machine itself, not from the pool.
+- A colony pool request is encrypted only to listed keys. When no assigned worker matches, the buyer refuses the request without sending it. An empty list refuses every worker.
+- With both lists set, a worker must match both. The pool is told the addresses but not the keys, and assigns at most 3 workers, so set the addresses too when the pool has more workers than yours.
+- These settings apply only to requests to a seller that announces a colony pool. Other sellers receive requests as usual, and so does a pool seller that stops announcing its pool.
+
+Restart the buyer after changing either list.
 
 ## Routing preferences
 

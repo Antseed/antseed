@@ -429,6 +429,17 @@ export interface BuyerCLIConfig {
    * `antseed buyer free-tier share`; each identity sends only its own.
    */
   freeTierDelegations?: FreeTierDelegation[];
+  /**
+   * Only encrypt colony pool requests to these worker addresses. Unset, any
+   * worker certified for the seller is used; an empty list refuses every one.
+   */
+  colonyPoolAllowedWorkers?: string[];
+  /**
+   * Only encrypt colony pool requests to these worker encryption keys (the
+   * `key` of a worker's signed certificate). Unset, any certified key is used;
+   * an empty list refuses every one.
+   */
+  colonyPoolAllowedKeys?: string[];
 }
 
 export interface BuyerVerifierConfig {
