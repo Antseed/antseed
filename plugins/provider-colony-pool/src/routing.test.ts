@@ -20,6 +20,7 @@ import { encodeBody, parsePoolFrame, workerAuthMessage } from './protocol.js';
 import { ColonyPoolProvider } from './provider.js';
 import { BENCH_BASE_MS, BENCH_MAX_MS, benchMs, newRank, parseWorkerPriority, rankScores, recordOutcome } from './ranking.js';
 
+import { TEST_TRUST, testEvidence, testSpark } from './proven.testing.js';
 const SERVICE = 'qwen3-30b-a3b';
 const SELLER = '0x00000000000000000000000000000000000000aa';
 const CHANNEL = `0x${'cd'.repeat(32)}`;
@@ -158,7 +159,10 @@ class ScriptedWorker {
             maxConcurrency: this.slots,
             serveFree: true,
             encryption: { key: keyHex, expires, certificate: await this.wallet.signMessage(workerKeyCertificateMessage(frame.seller, keyHex, expires)) },
+            proof: testSpark.claim,
           }));
+        } else if (frame?.t === 'prove') {
+          ws.send(JSON.stringify({ t: 'proof', id: frame.id, evidence: testEvidence(frame.challenge, this.key) }));
         } else if (frame?.t === 'welcome') {
           this.connections++;
           resolve();
@@ -246,6 +250,7 @@ describe('routing, failover and ranking in the pool', () => {
 
   async function setup(opts: { firstByteTimeoutMs?: number; acceptTimeoutMs?: number; workerPriority?: Map<string, number>; busyWaitMs?: number; maxWaiting?: number; maxConcurrency?: number; heartbeatIntervalMs?: number } = {}): Promise<void> {
     pool = new ColonyPool({
+      ...TEST_TRUST,
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE], prices: { [SERVICE]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1',
       verifyOnJoin: false,
       firstByteTimeoutMs: opts.firstByteTimeoutMs ?? 300,
@@ -684,9 +689,6 @@ describe('routing, failover and ranking in the pool', () => {
     const response = await ask({ model: SERVICE, recipients: 3, policy: { workers: [eligible.wallet.address] } });
     expect(response.statusCode).toBe(200);
     expect((JSON.parse(dec(response.body)) as { workers: Array<{ worker: string }> }).workers.map((w) => w.worker.toLowerCase())).toEqual([eligible.address]);
-    // None of these workers attests a team or an Apple-verified Mac: nothing to assign, not workers the buyer refuses.
-    expect((await ask({ model: SERVICE, recipients: 3, policy: { teamIds: ['ABCDE12345'] } })).statusCode).toBe(503);
-    expect((await ask({ model: SERVICE, recipients: 3, policy: { appleVerifiedBoundMacs: true } })).statusCode).toBe(503);
     expect((await ask({ model: SERVICE, recipients: 3, policy: { workers: ['not-an-address'] } })).statusCode).toBe(400);
   });
 
@@ -916,8 +918,12 @@ describe('routing, failover and ranking in the pool', () => {
       await waitFor(() => stuck.requests.length === 1);
       await vi.advanceTimersByTimeAsync(41_000);
       expect(stuck.closeCodes).toEqual([]);
-      // At most 10 minutes of draining, then the pool reconnects it.
-      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      // At most 10 minutes of draining, then the pool reconnects it. In steps, so the workers can
+      // answer the pool's challenges meanwhile.
+      for (let i = 0; i < 20; i++) {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await sleep(20);
+      }
       const response = await pending;
       expect(response.statusCode).toBe(200);
       expect(JSON.parse(dec(response.body))).toEqual({ answer: healthy.address });

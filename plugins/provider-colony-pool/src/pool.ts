@@ -4,27 +4,28 @@ import { createServer as createHttpsServer } from 'node:https';
 import { verifyMessage } from 'ethers';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
-  APPLE_ATTESTATION_REISSUE_S,
-  DEVICE_ATTESTATION_MAX_AGE_S,
-  deviceAttestationChallenge,
-  deviceAttestationNonce,
+  APPLE_MAC_PROOF,
+  beginWorkerProof,
   isChargeablePrice,
   MAX_WORKER_RECIPIENTS,
   sealRequest,
-  verifyDeviceAttestation,
-  verifyWorkerAttestation,
-  type DeviceAttestation,
   verifyWorkerKeyCertificate,
   type AttestedModel,
-  type WorkerAssignment,
+  type SealedSparkReference,
   type WorkerAttestation,
+  type WorkerAssignment,
   type WorkerKeyCertificate,
+  type WorkerProofChallenge,
+  type WorkerProofClaim,
+  type WorkerProofTrust,
   WORKER_CERTIFICATE_USABILITY_MARGIN_S,
 } from '@antseed/node/worker-e2e';
 import type { SerializedHttpRequest } from '@antseed/node';
 import type { WorkerLedger } from './ledger.js';
+import { MacDevice } from './mac-devices.js';
 import type { DeviceAttestor } from './mdm.js';
 import { splitModelPin } from './model-pins.js';
+import { ProofRequests } from './proof-requests.js';
 import { isNewRank, newRank, rankWorkers, recordOutcome, recordSpeed, type WorkerRank } from './ranking.js';
 import {
   COLONY_POOL_PROTOCOL_VERSION,
@@ -40,6 +41,7 @@ import {
 } from './protocol.js';
 
 const HELLO_TIMEOUT_MS = 10_000;
+const MAX_CLOSE_REASON_BYTES = 123;
 const CANARY_TIMEOUT_MS = 60_000;
 const PING_INTERVAL_MS = 15_000;
 /** A worker that misses this many pings in a row is disconnected (a sleeping Mac, a dropped path). */
@@ -86,8 +88,6 @@ const MIN_SPEED_STREAM_MS = 100;
  * reached its buyer; without it by then, the worker is told it did not.
  */
 const DELIVERY_DECISION_MS = 2 * 60_000;
-/** Attested-worker counts are kept as the peak of each of this many slices of one re-attestation round. */
-const ATTESTED_BUCKETS = 32;
 /**
  * Why a worker can't take a request now: no free slot (`capacity`), finishing
  * its requests before it reconnects to renew its certificate (`renewing`), or
@@ -104,13 +104,12 @@ const RENEWING: Unavailable = { kind: 'renewing', message: 'reconnecting to rene
 
 /** Assignments count toward a worker's load for this long, so new buyers spread out. */
 const ASSIGNMENT_WEIGHT_MS = 10 * 60_000;
-/** Attested workers re-attest this often, and have this long to answer. */
-const ATTESTATION_INTERVAL_MS = 5 * 60_000;
-const ATTESTATION_REPLY_MS = 30_000;
-/** An attestation answering a challenge must be this fresh: the nonce already proves it is new, so this only bounds clock skew. */
-const ATTESTATION_MAX_AGE_S = 300;
-/** How often the pool asks again while Apple still returns an attestation older than its reissue interval. */
-const DEVICE_ATTESTATION_INTERVAL_MS = 24 * 60 * 60_000;
+/** Workers prove their machine again this often; a proof lasts twice as long. */
+const PROOF_INTERVAL_MS = 5 * 60_000;
+/** How long a worker has to answer a challenge (a TPM quote and a program log of a few MB). */
+const PROOF_REPLY_MS = 60_000;
+/** Buyers' challenges one worker may have unanswered; more are told it is busy. */
+const MAX_PENDING_PROOFS = 8;
 
 export interface ColonyPoolOptions {
   poolId: string;
@@ -153,39 +152,35 @@ export interface ColonyPoolOptions {
   /** How often workers are pinged; one that misses two pings in a row is disconnected (default 15 s). */
   heartbeatIntervalMs?: number;
   /**
-   * If set, only workers whose attestation reports one of these Apple Developer teams are labelled
-   * hardened (a self-reported team ID, not proof of who signed the build). The label is the
-   * worker's own report, signed with a key it chose, so it is shown, never enforced: only Apple's
-   * attestation through the operator's MDM (`requireDeviceAttestation`) gates routing.
+   * The operator's references of sealed DGX Sparks, beside the shipped ones. A
+   * worker joins only once it proved it is one of them; with none, no worker
+   * joins. Buyers check each worker against references of their own.
    */
-  attestedTeams?: Set<string>;
-  attestationIntervalMs?: number;
-  /** The operator's MDM, for Apple-signed attestations of enrolled Macs (optional). */
+  sealedSparks?: readonly SealedSparkReference[];
+  /** Trust anchor of the TPM certificates; Nuvoton's root unless a test overrides it. */
+  tpmRootCertificate?: string;
+  /** Trust anchors of Apple's device attestations; Apple's root unless a test overrides it. */
+  deviceAttestationRoots?: string[];
+  /** The operator's MDM, for Apple's attestations of enrolled Macs. Without it no Mac can join. */
   deviceAttestor?: DeviceAttestor;
   /**
    * Enrolled Mac (UDID, upper case) → the worker address the operator bound it
    * to when enrolling it. Apple's attestation names the Mac, not the worker
-   * process, so the pool asks about a Mac only for the worker it is bound to:
-   * a worker naming a Mac bound to no one, or to another worker, gets none.
+   * process, so the pool asks about a Mac only for the worker it is bound to.
    */
   deviceBindings?: Map<string, string>;
-  /**
-   * Only route to workers whose operator-bound Mac (`deviceBindings`) Apple attests through the
-   * operator's MDM (SIP on, full Secure Boot, serial matches). A policy on the bound Mac's state, not
-   * on where requests are decrypted: nothing Apple signs shows the worker's keys are on that Mac, so a
-   * worker could decrypt and serve off it (docs/protocol/colony-pool.md, Apple-verified Macs, Limits).
-   */
-  requireDeviceAttestation?: boolean;
-  /**
-   * Service → the model workers must report for it (`repo@revision`); services not listed take any.
-   * A pin with `#<sha256>` also routes the service only from workers whose latest valid attestation
-   * names that checkpoint with that digest of its files (self-reported, like the attestation).
-   */
-  models?: Map<string, string>;
   /** How often to ask again while Apple still returns an attestation past its 7-day reissue interval (default daily). */
   deviceAttestationIntervalMs?: number;
-  /** Trust anchors for device attestations; Apple's root unless a test overrides it. */
-  deviceAttestationRoots?: string[];
+  /** How often workers prove their machine again (default 5 min). */
+  proofIntervalMs?: number;
+  /** How long a worker has to answer a challenge (default 60 s). */
+  proofTimeoutMs?: number;
+  /**
+   * Service → the model workers must report for it (`repo@revision`); services not listed take any.
+   * A pin with `#<sha256>` also routes the service only from workers whose latest attestation names that
+   * checkpoint with that digest of its files (a Mac app's own report).
+   */
+  models?: Map<string, string>;
   log?: (line: string) => void;
 }
 
@@ -339,25 +334,23 @@ interface ConnectedWorker {
   agent: string;
   ws: WebSocket;
   certificate: WorkerKeyCertificate;
-  /** Latest attestation that verified, and whether it reports a hardened Mac (a label, not a gate). */
+  /** What it claims it can prove; buyers get it to challenge the worker themselves. */
+  proof: WorkerProofClaim;
+  /** Until when the pool's last verified proof lasts (unix seconds). */
+  provenUntil: number;
+  proofTimer: NodeJS.Timeout | null;
+  /** Challenges the worker has yet to answer. */
+  proofs: ProofRequests;
+  /** A Mac's latest verified attestation of itself; null for other workers. */
   attestation: WorkerAttestation | null;
-  hardened: boolean;
+  /** Apple's attestation of its Mac; unused by other workers. */
+  device: MacDevice;
   /** Service → the model (`repo@revision`) the worker says it runs for it. */
   models: Record<string, string>;
   /** Whether it serves services the pool prices at zero (from its hello); if not, they are never routed to it. */
   serveFree: boolean;
   /** Whether it accepts paid, channel-bound requests (from its hello; true when absent, as an older worker always behaved); if not, a paid service is never routed to it. */
   servePaid: boolean;
-  attestTimer: NodeJS.Timeout | null;
-  /** Nonce of the outstanding `attest` frame, while one is unanswered. */
-  attestNonce: string | null;
-  /** Apple's attestation from the operator's MDM, once one verified. */
-  deviceAttestation: DeviceAttestation | null;
-  /** Unix seconds when `deviceAttestation` grows too old or its chain expires. */
-  deviceValidUntil: number;
-  deviceTimer: NodeJS.Timeout | null;
-  /** Bumped by each MDM lookup, so an older lookup still in flight can't overwrite a newer one. */
-  deviceGeneration: number;
   /**
    * Starts the renewal before the key certificate expires (the worker drains,
    * then reconnects and certifies again), then bounds how long it drains.
@@ -409,26 +402,17 @@ interface ConnectedWorker {
 export interface AssignPolicy {
   /** Worker addresses, lowercase. */
   workers?: ReadonlySet<string>;
-  /** Apple Developer team IDs the worker's own attestation must name. */
-  teamIds?: ReadonlySet<string>;
-  /** Only workers whose operator-bound Mac Apple attests. */
-  appleVerifiedBoundMacs?: boolean;
 }
 
 export interface WorkerSummary {
   address: string;
+  /** The proof type it joined with. */
+  proof: string;
   agent: string;
   services: string[];
   inflight: number;
   maxConcurrency: number;
   tokensPerSecond: number;
-  /** The worker's latest attestation reports a hardened Mac (self-reported; shown, not enforced). */
-  attested: boolean;
-  /**
-   * Apple attests the Mac the operator bound to this worker (SIP on, full Secure Boot) through its MDM.
-   * Not proof that the worker runs on that Mac.
-   */
-  boundMacAppleVerified: boolean;
   /** Smoothed share of buyer dispatches that ended well, null until the first one. */
   reliability: number | null;
   /** Smoothed time to first byte, ms. */
@@ -462,12 +446,6 @@ export class ColonyPool {
   private waking = false;
   private pingTimer: NodeJS.Timeout | null = null;
   private lastServices = '';
-  /** The most workers with a valid attestation in each recent time slice, oldest first (at most ATTESTED_BUCKETS), for noteAttested. */
-  private attestedPeaks: Array<{ slice: number; peak: number }> = [];
-  /** The count of workers with a valid attestation as of the last change. */
-  private attestedCount = 0;
-  private attestedDropWarnedAt = 0;
-
   /** The share workers are told when they join, when it changes on-chain (see share.ts). */
   setWorkerShareBps(bps: number): void {
     this.opts = { ...this.opts, workerShareBps: bps };
@@ -570,13 +548,12 @@ export class ColonyPool {
     const now = Date.now();
     return [...this.workers.values()].map((worker) => ({
       address: worker.address,
+      proof: worker.proof.type,
       agent: worker.agent,
       services: [...worker.verified],
       inflight: worker.inflight.size,
       maxConcurrency: worker.maxConcurrency,
       tokensPerSecond: worker.rank.tokensPerSecond,
-      attested: worker.hardened,
-      boundMacAppleVerified: this.boundMacAppleVerified(worker),
       reliability: worker.rank.reliability,
       firstByteMs: worker.rank.firstByteMs,
       benchedUntil: worker.rank.benchedUntil > now ? worker.rank.benchedUntil : null,
@@ -586,10 +563,10 @@ export class ColonyPool {
 
   /**
    * Returns up to `count` ranked worker certificates (1 to
-   * MAX_WORKER_RECIPIENTS), with their attestations, for the buyer to hold.
+   * MAX_WORKER_RECIPIENTS), with what each claims it can prove, for the buyer to hold.
    * Workers outside the buyer's `policy` are left out before the list is cut
    * to `count`, so an eligible worker ranked lower is still sent. The buyer
-   * still checks every certificate and attestation itself, and chooses which
+   * still checks every certificate and proof itself, and chooses which
    * of those workers to encrypt each request for; dispatch only tries
    * recipients named in that request. Throws NoWorkerAvailableError.
    */
@@ -601,11 +578,29 @@ export class ColonyPool {
     // so each may take the buyer's load: the next buyer is assigned other workers first.
     const now = Date.now();
     for (const worker of workers) worker.assignedAt.push(now);
-    return workers.map((worker) => ({
-      ...worker.certificate,
-      ...(worker.attestation ? { attestation: worker.attestation } : {}),
-      ...(worker.deviceAttestation && this.boundMacAppleVerified(worker) ? { deviceAttestation: worker.deviceAttestation } : {}),
-    }));
+    return workers.map((worker) => ({ ...worker.certificate, proof: worker.proof }));
+  }
+
+  /**
+   * Relays a buyer's challenge to `address`, a worker serving `service`, and
+   * returns its evidence. The pool's part is carrying it: the buyer made the
+   * challenge and verifies the answer. Throws WorkerUnavailableError.
+   */
+  async relayProof(address: string, service: string, challenge: WorkerProofChallenge): Promise<unknown> {
+    const worker = this.workers.get(address.toLowerCase());
+    if (!worker || !worker.verified.has(service) || !this.routable(worker)) throw new WorkerUnavailableError(address, `not serving ${service}`);
+    if (worker.proofs.size >= MAX_PENDING_PROOFS) throw new WorkerUnavailableError(address, 'too many challenges at once');
+    // A Mac signs the nonce into its attestation: only one of the shape a gate makes is passed on.
+    if (worker.proof.type === APPLE_MAC_PROOF && !/^[0-9a-f]{64}$/.test(challenge['nonce'] ?? '')) {
+      throw new WorkerUnavailableError(address, 'malformed challenge');
+    }
+    try {
+      const answer = await worker.proofs.ask({ type: worker.proof.type, challenge }, this.opts.proofTimeoutMs ?? PROOF_REPLY_MS, () => worker.paused);
+      // A Mac's evidence is its own attestation beside Apple's, which the pool holds from its MDM.
+      return worker.proof.type === APPLE_MAC_PROOF ? { attestation: answer, device: worker.device.current } : answer;
+    } catch (err) {
+      throw new WorkerUnavailableError(address, err instanceof Error ? err.message : String(err));
+    }
   }
 
   /**
@@ -840,8 +835,6 @@ export class ColonyPool {
   /** Whether `worker` is one the buyer's assignment policy accepts (what the pool can see of it). */
   private meetsPolicy(worker: ConnectedWorker, policy: AssignPolicy): boolean {
     if (policy.workers && !policy.workers.has(worker.address)) return false;
-    if (policy.teamIds && !(worker.attestation?.teamId && policy.teamIds.has(worker.attestation.teamId))) return false;
-    if (policy.appleVerifiedBoundMacs && !this.boundMacAppleVerified(worker)) return false;
     return true;
   }
 
@@ -1102,6 +1095,9 @@ export class ColonyPool {
     }, HELLO_TIMEOUT_MS);
     sendFrame(ws, { t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: this.opts.poolId, nonce, seller: this.opts.seller });
     let worker: ConnectedWorker | null = null;
+    /** Its hello is being checked: it proves its machine before it joins. */
+    let joining = false;
+    const proofs = new ProofRequests(ws);
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) return;
@@ -1110,7 +1106,16 @@ export class ColonyPool {
         this.log(`ignored a malformed frame from ${worker?.address ?? 'an unauthenticated connection'}`);
         return;
       }
+      if (frame.t === 'proof') {
+        proofs.settle(frame.id, frame.evidence);
+        return;
+      }
+      if (frame.t === 'attestation') {
+        proofs.settle(frame.attestation.nonce, frame.attestation);
+        return;
+      }
       if (!worker) {
+        if (joining) return;
         if (frame.t === 'stats-hello') {
           clearTimeout(helloTimer);
           const address = this.signer(ws, nonce, frame);
@@ -1121,7 +1126,11 @@ export class ColonyPool {
         }
         if (frame.t !== 'hello') return;
         clearTimeout(helloTimer);
-        worker = this.authenticate(ws, nonce, frame);
+        joining = true;
+        this.join(ws, nonce, frame, proofs, (joined) => { worker = joined; }).catch((err: unknown) => {
+          this.log(`could not admit a worker: ${err instanceof Error ? err.message : String(err)}`);
+          ws.close(1011, 'join failed');
+        });
         return;
       }
       if (worker.paused || worker.backlog.length > 0) {
@@ -1132,6 +1141,7 @@ export class ColonyPool {
     });
     ws.on('close', () => {
       clearTimeout(helloTimer);
+      proofs.close();
       if (worker) this.drop(worker);
     });
     ws.on('error', () => ws.terminate());
@@ -1156,14 +1166,25 @@ export class ColonyPool {
     return address;
   }
 
-  private authenticate(ws: WebSocket, nonce: string, hello: Extract<WorkerFrame, { t: 'hello' }>): ConnectedWorker | null {
+  /**
+   * Admits a worker once it signed the challenge, certified its key and proved
+   * that key is held by a locked machine. `admitted` gets it before its welcome
+   * is sent, so no frame that follows the welcome finds it missing.
+   */
+  private async join(
+    ws: WebSocket,
+    nonce: string,
+    hello: Extract<WorkerFrame, { t: 'hello' }>,
+    proofs: ProofRequests,
+    admitted: (worker: ConnectedWorker) => void,
+  ): Promise<void> {
     // Kept with the connection's row in the ledger, so it is bounded before anything is written.
     if (hello.agent !== undefined && Buffer.byteLength(hello.agent, 'utf8') > MAX_AGENT_BYTES) {
       this.reject(ws, `agent name is longer than ${MAX_AGENT_BYTES} bytes`);
-      return null;
+      return;
     }
     const address = this.signer(ws, nonce, hello);
-    if (!address) return null;
+    if (!address) return;
     const certificate: WorkerKeyCertificate = {
       worker: address,
       key: hello.encryption.key.toLowerCase(),
@@ -1174,23 +1195,26 @@ export class ColonyPool {
     };
     if (!verifyWorkerKeyCertificate(certificate, this.opts.seller, Math.floor(Date.now() / 1000) + MIN_CERTIFICATE_LIFETIME_S)) {
       this.reject(ws, 'encryption key certificate is invalid, expired, or for another seller');
-      return null;
+      return;
     }
-    let hardened = false;
-    let attestation: WorkerAttestation | null = null;
-    if (hello.attestation) {
-      const check = verifyWorkerAttestation(hello.attestation, certificate, this.attestationPolicy(nonce));
-      if (check.valid) {
-        attestation = hello.attestation;
-        hardened = check.hardened;
-      } else if (this.opts.requireDeviceAttestation) {
-        // Apple's attestation is looked up for the Mac the worker's attestation names.
-        this.reject(ws, `attestation rejected: ${check.reason}`);
-        return null;
-      } else {
-        this.log(`worker ${address}'s attestation did not verify (${check.reason}); admitting it unattested`);
-      }
+    const attestationKey = certificate.attestationKey;
+    const claim = hello.proof ?? (attestationKey ? { type: APPLE_MAC_PROOF, identity: { attestationKey } } : undefined);
+    const device = new MacDevice({
+      log: (line) => this.log(line),
+      ...(this.opts.deviceAttestor ? { attestor: this.opts.deviceAttestor } : {}),
+      ...(this.opts.deviceBindings ? { bindings: this.opts.deviceBindings } : {}),
+      ...(this.opts.deviceAttestationRoots ? { roots: this.opts.deviceAttestationRoots } : {}),
+      ...(this.opts.deviceAttestationIntervalMs ? { retryMs: this.opts.deviceAttestationIntervalMs } : {}),
+    });
+    let proven: { until: number; attestation: WorkerAttestation | null };
+    try {
+      proven = await this.prove(proofs, device, claim, certificate);
+    } catch (err) {
+      this.reject(ws, `no proof of a locked machine: ${err instanceof Error ? err.message : String(err)}`);
+      return;
     }
+    // Gone while it proved itself.
+    if (ws.readyState !== ws.OPEN) return;
     this.reconnecting.delete(address);
     // One connection per worker: a reconnect replaces the stale socket, and shares its rank (which the
     // requests still on it go on updating).
@@ -1208,17 +1232,15 @@ export class ColonyPool {
       agent: hello.agent ?? 'unknown',
       ws,
       certificate,
-      attestation,
-      hardened,
+      proof: claim!,
+      provenUntil: proven.until,
+      proofTimer: null,
+      proofs,
+      attestation: proven.attestation,
+      device,
       models: hello.models ?? {},
       serveFree: hello.serveFree,
       servePaid: hello.servePaid !== false,
-      attestTimer: null,
-      attestNonce: null,
-      deviceAttestation: null,
-      deviceValidUntil: 0,
-      deviceTimer: null,
-      deviceGeneration: 0,
       renewTimer: null,
       renewing: false,
       closedToRenew: false,
@@ -1238,6 +1260,7 @@ export class ColonyPool {
     };
     ws.on('pong', () => { worker.missedPings = 0; });
     this.workers.set(address, worker);
+    admitted(worker);
     const { accepted, rejected } = this.setOffered(worker, hello.services);
     // Requests waiting for this worker (its previous connection was renewing) can go to it now.
     this.wakeWaiting();
@@ -1245,15 +1268,95 @@ export class ColonyPool {
     // And the model each pinned service runs, so a worker without one can let its owner pick.
     const models = this.opts.models?.size ? { models: Object.fromEntries(this.opts.models) } : {};
     sendFrame(ws, { t: 'welcome', workerId: address, accepted, rejected, workerShareBps: this.opts.workerShareBps, prices: this.opts.prices ?? {}, ...models });
-    this.log(`worker ${address} joined (${worker.agent}${hardened ? ', reports a hardened Mac' : ''}) offering ${accepted.join(', ') || 'nothing'}`);
+    this.log(`worker ${address} joined (${worker.agent}) offering ${accepted.join(', ') || 'nothing'}`);
     this.noteAttestedModels(worker, null);
-    this.noteAttested();
-    if (hello.attestation) this.scheduleAttestation(worker);
-    if (this.opts.deviceAttestor) void this.attestDevice(worker);
+    this.scheduleProof(worker);
     const renewInMs = (certificate.expires - CERTIFICATE_RENEW_MARGIN_S) * 1000 - Date.now();
     worker.renewTimer = setTimeout(() => this.renew(worker), Math.max(MIN_CERTIFICATE_LIFETIME_S * 500, renewInMs));
     worker.renewTimer.unref();
-    return worker;
+  }
+
+  /** What the pool trusts a worker's proof against: its operator's values and the shipped ones. */
+  private proofTrust(): WorkerProofTrust {
+    return {
+      ...(this.opts.sealedSparks ? { sealedSparks: this.opts.sealedSparks } : {}),
+      ...(this.opts.tpmRootCertificate ? { tpmRootCertificate: this.opts.tpmRootCertificate } : {}),
+      ...(this.opts.deviceAttestationRoots ? { deviceAttestationRoots: this.opts.deviceAttestationRoots } : {}),
+    };
+  }
+
+  /**
+   * Challenges the worker and verifies its answer: returns until when its proof
+   * lasts, and a Mac's attestation of itself. Throws when it has no proof.
+   */
+  private async prove(
+    proofs: ProofRequests,
+    device: MacDevice,
+    claim: unknown,
+    certificate: WorkerKeyCertificate,
+    stalled?: () => boolean,
+  ): Promise<{ until: number; attestation: WorkerAttestation | null }> {
+    const timeout = this.opts.proofTimeoutMs ?? PROOF_REPLY_MS;
+    const trust = this.proofTrust();
+    let pending = beginWorkerProof(claim, certificate, trust);
+    let evidence = await proofs.ask(pending, timeout, stalled);
+    let attestation: WorkerAttestation | null = null;
+    if (pending.type === APPLE_MAC_PROOF) {
+      // Apple is asked about the Mac the app names, which can take the MDM a while: the app is then
+      // challenged again, so what is verified is fresh.
+      await device.attest(certificate, evidence as WorkerAttestation);
+      pending = beginWorkerProof(claim, certificate, trust);
+      attestation = await proofs.ask(pending, timeout, stalled) as WorkerAttestation;
+      evidence = { attestation, device: await device.attest(certificate, attestation) };
+    }
+    return { until: pending.verify(evidence).validUntil, attestation };
+  }
+
+  /** Challenge the worker again later; one that no longer proves its machine is disconnected. */
+  private scheduleProof(worker: ConnectedWorker): void {
+    worker.proofTimer = setTimeout(() => {
+      const current = (): boolean => this.workers.get(worker.address) === worker;
+      this.prove(worker.proofs, worker.device, worker.proof, worker.certificate, () => worker.paused).then(
+        ({ until, attestation }) => {
+          if (!current()) return;
+          worker.provenUntil = until;
+          const previous = worker.attestation;
+          worker.attestation = attestation;
+          this.noteAttestedModels(worker, previous);
+          this.scheduleProof(worker);
+          this.emitChangeIfNeeded();
+        },
+        (err: unknown) => {
+          if (!current()) return;
+          this.log(`worker ${worker.address} no longer proves its machine (${err instanceof Error ? err.message : String(err)}); disconnecting it`);
+          worker.provenUntil = 0;
+          worker.ws.close(4004, 'proof of a locked machine failed');
+          this.emitChangeIfNeeded();
+        },
+      );
+    }, this.opts.proofIntervalMs ?? PROOF_INTERVAL_MS);
+    worker.proofTimer.unref();
+  }
+
+  /** Why a service pinned with a files digest can't route to `worker`: its latest attestation doesn't name that checkpoint. */
+  private unattestedModel(worker: ConnectedWorker, service: string): string | null {
+    const pin = this.opts.models?.get(service);
+    const expected = pin === undefined ? undefined : splitModelPin(pin);
+    if (!expected?.sha256) return null;
+    const attested = worker.attestation?.models?.[service];
+    if (attested?.model === expected.model && attested.sha256 === expected.sha256) return null;
+    return `does not attest ${expected.model} with the pinned files for ${service}`;
+  }
+
+  /** Log the checkpoints a worker attests when they change, so an operator can pin their digests. */
+  private noteAttestedModels(worker: ConnectedWorker, previous: WorkerAttestation | null): void {
+    for (const [service, attested] of Object.entries(worker.attestation?.models ?? {})) {
+      const before = previous?.models?.[service];
+      if (before && attestedModelKey(before) === attestedModelKey(attested)) continue;
+      const { witness } = attested;
+      const engine = witness ? `${witness.path}, engine ${witness.engine}, binary ${witness.binary}, text ${witness.text}` : 'none';
+      this.log(`worker ${worker.address} attests ${attested.model} for ${service}, files sha256 ${attested.sha256}, engine binary ${attested.engine}, engine witness ${engine}`);
+    }
   }
 
   /**
@@ -1291,185 +1394,17 @@ export class ColonyPool {
     worker.ws.close(4006, 'renew key certificate');
   }
 
-  /** With `requireDeviceAttestation`, only workers whose operator-bound Mac Apple attests get buyers. */
+  /** Only a worker whose certificate and proof both still stand gets buyers. */
   private routable(worker: ConnectedWorker): boolean {
-    if (worker.certificate.expires <= Math.floor(Date.now() / 1000) + WORKER_CERTIFICATE_USABILITY_MARGIN_S) return false;
-    return !this.opts.requireDeviceAttestation || this.boundMacAppleVerified(worker);
-  }
-
-  /** Why a service pinned with a files digest can't route to `worker`: its latest valid attestation doesn't name that checkpoint. */
-  private unattestedModel(worker: ConnectedWorker, service: string): string | null {
-    const pin = this.opts.models?.get(service);
-    const expected = pin === undefined ? undefined : splitModelPin(pin);
-    if (!expected?.sha256) return null;
-    const attested = worker.attestation?.models?.[service];
-    if (attested?.model === expected.model && attested.sha256 === expected.sha256) return null;
-    return `does not attest ${expected.model} with the pinned files for ${service}`;
-  }
-
-  /** Log the checkpoints a worker attests when they change, so an operator can pin their digests. */
-  private noteAttestedModels(worker: ConnectedWorker, previous: WorkerAttestation | null): void {
-    for (const [service, attested] of Object.entries(worker.attestation?.models ?? {})) {
-      const before = previous?.models?.[service];
-      if (before && attestedModelKey(before) === attestedModelKey(attested)) continue;
-      const { witness } = attested;
-      const engine = witness ? `${witness.path}, engine ${witness.engine}, binary ${witness.binary}, text ${witness.text}` : 'none';
-      this.log(`worker ${worker.address} attests ${attested.model} for ${service}, files sha256 ${attested.sha256}, engine binary ${attested.engine}, engine witness ${engine}`);
-    }
-    this.emitChangeIfNeeded();
-  }
-
-  /**
-   * Apple's attestation counts only beside the worker's own: it is bound to the
-   * serial and keys that one reports, so a worker whose app statement lapsed
-   * (optional attestation) is served as plainly unattested. It means Apple
-   * attests the Mac the operator bound to this worker, not that the worker's
-   * keys, or its decryption of requests, are on it (docs/protocol/colony-pool.md).
-   */
-  private boundMacAppleVerified(worker: ConnectedWorker): boolean {
-    return worker.attestation !== null && worker.deviceAttestation !== null && worker.deviceValidUntil > Math.floor(Date.now() / 1000);
-  }
-
-  /**
-   * Ask the operator's MDM for Apple's attestation of the Mac this worker
-   * says it runs on, naming the worker and its keys. Apple issues a new one
-   * at most every 7 days and returns the cached one in between, so the challenge is derived (deviceAttestationChallenge) and the
-   * pool asks again once the attestation is 7 days old, then daily until
-   * Apple issues the next. A pool that requires it disconnects workers that fail.
-   */
-  private async attestDevice(worker: ConnectedWorker): Promise<void> {
-    const generation = ++worker.deviceGeneration;
-    // A newer lookup (the worker named another Mac) or a dropped connection makes this one's result moot.
-    const current = (): boolean => this.workers.get(worker.address) === worker && worker.deviceGeneration === generation;
-    const attestation = worker.attestation;
-    const { key, attestationKey } = worker.certificate;
-    const retryMs = this.opts.deviceAttestationIntervalMs ?? DEVICE_ATTESTATION_INTERVAL_MS;
-    let reason: string | undefined;
-    let nextMs = retryMs;
-    const boundTo = attestation?.udid ? this.opts.deviceBindings?.get(attestation.udid.toUpperCase()) : undefined;
-    if (!attestation?.udid || !attestation.serial || !attestationKey) {
-      reason = 'it reports no Mac to attest';
-    } else if (boundTo?.toLowerCase() !== worker.address.toLowerCase()) {
-      reason = `the Mac it reports (${attestation.udid}) is not bound to it in COLONY_POOL_MDM_DEVICES`;
-    } else {
-      const subject = { worker: worker.address, key, attestationKey };
-      const challenge = deviceAttestationChallenge(subject, attestation.udid);
-      try {
-        const chain = await this.opts.deviceAttestor!.attest(attestation.udid, deviceAttestationNonce(subject, challenge));
-        const check = verifyDeviceAttestation({ chain, challenge }, {
-          ...subject, serialNumber: attestation.serial, maxAgeS: DEVICE_ATTESTATION_MAX_AGE_S,
-          ...(this.opts.deviceAttestationRoots ? { roots: this.opts.deviceAttestationRoots } : {}),
-        });
-        if (check.valid && check.report && check.validUntil !== undefined) {
-          if (!current()) return;
-          worker.deviceAttestation = { chain, challenge };
-          worker.deviceValidUntil = check.validUntil;
-          const nowS = Math.floor(Date.now() / 1000);
-          // Ask again once Apple can issue a new one (daily while it still returns this one), and by the time this one lapses.
-          const reissueS = check.report.issued + APPLE_ATTESTATION_REISSUE_S;
-          const nextS = Math.min(reissueS > nowS ? reissueS : nowS + Math.ceil(retryMs / 1000), check.validUntil);
-          nextMs = Math.max(1000, (nextS - nowS) * 1000);
-          this.log(`Apple attests Mac ${attestation.serial}, which COLONY_POOL_MDM_DEVICES binds to worker ${worker.address} (SIP on, ${check.report.osVersion ?? 'macOS'}, issued ${new Date(check.report.issued * 1000).toISOString()})`);
-          this.emitChangeIfNeeded();
-        } else {
-          reason = check.reason;
-        }
-      } catch (err) {
-        reason = err instanceof Error ? err.message : String(err);
-      }
-    }
-    if (!current()) return;
-    if (reason) {
-      worker.deviceAttestation = null;
-      worker.deviceValidUntil = 0;
-      this.log(`no Apple attestation for worker ${worker.address}: ${reason}`);
-      this.emitChangeIfNeeded();
-      if (this.opts.requireDeviceAttestation) {
-        worker.ws.close(4005, 'this pool only admits workers whose operator-bound Mac Apple attests');
-        return;
-      }
-    }
-    worker.deviceTimer = setTimeout(() => void this.attestDevice(worker), nextMs);
-    worker.deviceTimer.unref();
-  }
-
-  private attestationPolicy(nonce: string) {
-    return { nonce, maxAgeS: ATTESTATION_MAX_AGE_S, ...(this.opts.attestedTeams ? { teams: this.opts.attestedTeams } : {}) };
-  }
-
-  /**
-   * Re-challenge a worker that attests. A missed or failed answer disconnects
-   * it only when the pool requires Apple's attestation (which is looked up
-   * for the Mac the worker's attestation names); otherwise the worker keeps
-   * serving without its attestation label and is asked again next round, so
-   * one systematic fault (clock skew, a bad release) can't empty the pool.
-   */
-  private scheduleAttestation(worker: ConnectedWorker): void {
-    worker.attestTimer = setTimeout(() => {
-      const nonce = randomBytes(32).toString('hex');
-      worker.attestNonce = nonce;
-      sendFrame(worker.ws, { t: 'attest', nonce });
-      // Paused for slow buyers, the pool has not read the answer yet: not the worker's delay.
-      const expire = (): void => {
-        worker.attestTimer = worker.paused ? setTimeout(expire, 1_000) : null;
-        if (worker.attestTimer) worker.attestTimer.unref();
-        else this.attestationFailed(worker, 'did not re-attest in time');
-      };
-      worker.attestTimer = setTimeout(expire, ATTESTATION_REPLY_MS);
-      worker.attestTimer.unref();
-    }, this.opts.attestationIntervalMs ?? ATTESTATION_INTERVAL_MS);
-    worker.attestTimer.unref();
-  }
-
-  private attestationFailed(worker: ConnectedWorker, reason: string): void {
-    if (this.workers.get(worker.address) !== worker) return;
-    worker.attestNonce = null;
-    if (this.opts.requireDeviceAttestation) {
-      this.log(`worker ${worker.address} ${reason}; disconnecting it`);
-      worker.ws.close(4004, 'attestation failed');
-      return;
-    }
-    this.log(`worker ${worker.address} ${reason}; it keeps serving without its attestation label`);
-    worker.attestation = null;
-    worker.hardened = false;
-    this.noteAttested();
-    this.emitChangeIfNeeded();
-    this.scheduleAttestation(worker);
-  }
-
-  private reattested(worker: ConnectedWorker, attestation: WorkerAttestation): void {
-    if (!worker.attestNonce || this.workers.get(worker.address) !== worker) return;
-    if (worker.attestTimer) clearTimeout(worker.attestTimer);
-    const check = verifyWorkerAttestation(attestation, worker.certificate, this.attestationPolicy(worker.attestNonce));
-    if (!check.valid) {
-      this.attestationFailed(worker, `failed re-attestation (${check.reason})`);
-      return;
-    }
-    const deviceChanged = attestation.serial !== worker.attestation?.serial || attestation.udid !== worker.attestation?.udid;
-    worker.attestNonce = null;
-    const previous = worker.attestation;
-    worker.attestation = attestation;
-    this.noteAttestedModels(worker, previous);
-    if (worker.hardened !== check.hardened) {
-      this.log(`worker ${worker.address} ${check.hardened ? 'now reports' : 'no longer reports'} a hardened Mac`);
-      worker.hardened = check.hardened;
-      this.noteAttested();
-    }
-    this.scheduleAttestation(worker);
-    // A worker that now names a different Mac loses Apple's word for the old one until its MDM attests the new one.
-    if (deviceChanged && this.opts.deviceAttestor) {
-      if (worker.deviceTimer) clearTimeout(worker.deviceTimer);
-      worker.deviceAttestation = null;
-      worker.deviceValidUntil = 0;
-      this.emitChangeIfNeeded();
-      void this.attestDevice(worker);
-    }
+    const now = Math.floor(Date.now() / 1000);
+    return worker.certificate.expires > now + WORKER_CERTIFICATE_USABILITY_MARGIN_S && worker.provenUntil > now;
   }
 
   private reject(ws: WebSocket, message: string): void {
     this.log(`rejected a worker: ${message}`);
     sendFrame(ws, { t: 'error', message });
-    ws.close(4003, message);
+    // A close reason holds 123 bytes at most; the error frame carries the whole message.
+    ws.close(4003, Buffer.byteLength(message) <= MAX_CLOSE_REASON_BYTES ? message : 'rejected');
   }
 
   /**
@@ -1616,9 +1551,8 @@ export class ColonyPool {
         this.failDispatch(worker, frame.id, entry, new Error(`Worker ${worker.address}: ${frame.message}`), failure);
         return;
       }
+      case 'proof':
       case 'attestation':
-        this.reattested(worker, frame.attestation);
-        return;
       case 'hello':
         return;
     }
@@ -1628,8 +1562,8 @@ export class ColonyPool {
     // The worker counts an answer it heard nothing more about as cut off when its connection closes.
     for (const timer of worker.undecided.values()) clearTimeout(timer);
     worker.undecided.clear();
-    if (worker.attestTimer) clearTimeout(worker.attestTimer);
-    if (worker.deviceTimer) clearTimeout(worker.deviceTimer);
+    if (worker.proofTimer) clearTimeout(worker.proofTimer);
+    worker.proofs.close();
     if (worker.renewTimer) clearTimeout(worker.renewTimer);
     if (this.workers.get(worker.address) === worker) {
       this.workers.delete(worker.address);
@@ -1654,40 +1588,8 @@ export class ColonyPool {
       this.failDispatch(worker, dispatchId, entry, new Error(`Worker ${worker.address} disconnected`), { reason: 'disconnect', bench: !entry.started });
     }
     this.log(`worker ${worker.address} left`);
-    this.noteAttested();
     this.emitChangeIfNeeded();
     this.wakeWaiting();
-  }
-
-  /**
-   * Warn when the serving workers with a valid attestation fall by half or
-   * more within one re-attestation round (from at least two): one systematic
-   * fault, such as the pool's clock, a worker release or the operator's MDM,
-   * is the likely cause, and with `requireDeviceAttestation` it takes them out
-   * of routing. Workers offering nothing (an owner who hasn't picked a model
-   * yet) are left out: one joining and quitting is no sign of a fault.
-   */
-  private noteAttested(): void {
-    const now = Date.now();
-    let count = 0;
-    for (const worker of this.workers.values()) if (worker.attestation !== null && worker.offered.size > 0) count++;
-    const windowMs = (this.opts.attestationIntervalMs ?? ATTESTATION_INTERVAL_MS) + ATTESTATION_REPLY_MS;
-    // A fixed number of time slices, each keeping its peak: bounded however often workers come and go.
-    const slice = Math.floor(now / Math.max(1, Math.ceil(windowMs / ATTESTED_BUCKETS)));
-    while (this.attestedPeaks.length > 0 && this.attestedPeaks[0]!.slice <= slice - ATTESTED_BUCKETS) this.attestedPeaks.shift();
-    // The previous count held until now, so it is in the window too.
-    let peak = Math.max(count, this.attestedCount);
-    for (const entry of this.attestedPeaks) if (entry.peak > peak) peak = entry.peak;
-    if (count !== this.attestedCount) {
-      const last = this.attestedPeaks.at(-1);
-      if (last?.slice === slice) last.peak = Math.max(last.peak, this.attestedCount);
-      else this.attestedPeaks.push({ slice, peak: this.attestedCount });
-      this.attestedCount = count;
-    }
-    if (peak >= 2 && count * 2 <= peak && now - this.attestedDropWarnedAt > windowMs) {
-      this.attestedDropWarnedAt = now;
-      this.log(`WARNING: attested workers fell from ${peak} to ${count} within ${Math.round(windowMs / 1000)}s; check the pool's clock, the latest worker release${this.opts.deviceAttestor ? ' and the MDM' : ''}`);
-    }
   }
 
   private emitChangeIfNeeded(): void {

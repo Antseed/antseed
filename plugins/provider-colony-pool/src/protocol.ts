@@ -1,4 +1,11 @@
-import { isWorkerAttestation, type WorkerAttestation, type WorkerKeyCertificate } from '@antseed/node/worker-e2e';
+import {
+  isWorkerAttestation,
+  isWorkerProofClaim,
+  type WorkerAttestation,
+  type WorkerKeyCertificate,
+  type WorkerProofChallenge,
+  type WorkerProofClaim,
+} from '@antseed/node/worker-e2e';
 import type { ServicePricing } from '@antseed/node';
 import type { WebSocket } from 'ws';
 
@@ -120,7 +127,21 @@ export interface ErrorFrame {
   message: string;
 }
 
-/** Asks an attested worker for a fresh attestation answering `nonce` (every few minutes). */
+/**
+ * Challenges the worker to prove its key is held by a locked machine: the
+ * pool's own challenge (on joining, and every few minutes), or a buyer's it
+ * relays. The worker answers with a `proof` frame.
+ */
+export interface ProveFrame {
+  t: 'prove';
+  id: string;
+  challenge: WorkerProofChallenge;
+}
+
+/**
+ * A challenge to a Mac: it answers `nonce` with a fresh attestation (the
+ * pool's own, on joining and every few minutes, or a buyer's it relays).
+ */
 export interface AttestFrame {
   t: 'attest';
   nonce: string;
@@ -140,8 +161,13 @@ export interface HelloFrame {
   servePaid?: boolean;
   /** The worker's encryption key, certified for the challenge's seller (see @antseed/node/worker-e2e). */
   encryption: WorkerEncryption;
-  /** Signed by `encryption.attestationKey`, answering the challenge nonce. Absent for unattested workers. */
-  attestation?: WorkerAttestation;
+  /**
+   * What the worker claims it can prove. A Mac sends none: its certified
+   * attestation key says it is one. A pool refuses a worker with neither.
+   */
+  proof?: WorkerProofClaim;
+  /** The Mac app's attestation of itself for the hello's nonce; the pool challenges it anew. */
+  attestation?: Record<string, unknown>;
   /** Free-form client name and version, e.g. `antseed-mac/0.1.0`, at most MAX_AGENT_BYTES. */
   agent?: string;
   /** Service → the model it runs, `repo@revision` (self-reported; a pool with COLONY_POOL_MODELS refuses a mismatch). */
@@ -150,6 +176,13 @@ export interface HelloFrame {
 
 /** The worker's certificate as it sends it: the pool already knows the worker and itself. */
 export type WorkerEncryption = Omit<WorkerKeyCertificate, 'worker' | 'pool'>;
+
+/** Answers a `prove` frame; without `evidence` it could not. */
+export interface ProofFrame {
+  t: 'proof';
+  id: string;
+  evidence?: Record<string, unknown>;
+}
 
 /** Answers an `attest` frame. */
 export interface AttestationFrame {
@@ -212,7 +245,7 @@ export interface StatsHelloFrame {
   signature: string;
 }
 
-export type PoolFrame = ChallengeFrame | WelcomeFrame | RequestFrame | CancelFrame | DeliveredFrame | StatsFrame | ErrorFrame | AttestFrame;
+export type PoolFrame = ChallengeFrame | WelcomeFrame | RequestFrame | CancelFrame | DeliveredFrame | StatsFrame | ErrorFrame | ProveFrame | AttestFrame;
 export type WorkerFrame =
   | HelloFrame
   | ServicesFrame
@@ -223,6 +256,7 @@ export type WorkerFrame =
   | ResponseErrorFrame
   | StatsRequestFrame
   | StatsHelloFrame
+  | ProofFrame
   | AttestationFrame;
 
 /**
@@ -289,7 +323,7 @@ type FrameShapes<F extends { t: string }> = {
 const WORKER_FRAMES: FrameShapes<WorkerFrame> = {
   hello: {
     address: isString, signature: isString, services: isStringArray, maxConcurrency: isNumber, serveFree: isBoolean, encryption: isEncryption,
-    attestation: optional(isWorkerAttestation), agent: optional(isString), models: optional(isStringRecord), servePaid: optional(isBoolean),
+    proof: optional(isWorkerProofClaim), attestation: optional(isRecord), agent: optional(isString), models: optional(isStringRecord), servePaid: optional(isBoolean),
   },
   services: { services: isStringArray, models: optional(isStringRecord) },
   accepted: { id: isString },
@@ -299,6 +333,7 @@ const WORKER_FRAMES: FrameShapes<WorkerFrame> = {
   'response-error': { id: isString, message: isString },
   'stats-request': { id: isString },
   'stats-hello': { address: isString, signature: isString },
+  proof: { id: isString, evidence: optional(isRecord) },
   attestation: { attestation: isWorkerAttestation },
 };
 
@@ -310,6 +345,7 @@ const POOL_FRAMES: FrameShapes<PoolFrame> = {
   delivered: { id: isString },
   stats: { id: isString, stats: isRecord },
   error: { message: isString },
+  prove: { id: isString, challenge: isStringRecord },
   attest: { nonce: isString },
 };
 

@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import plugin, { parseBooleanSetting } from './index.js';
+import plugin, { parseBooleanSetting, readSealedSparks } from './index.js';
 
 const base = { ANTSEED_ALLOWED_SERVICES: 'qwen,llama', COLONY_POOL_SELLER_ADDRESS: `0x${'aa'.repeat(20)}` };
 
@@ -72,17 +72,28 @@ describe('colony pool configuration', () => {
     expect(parseBooleanSetting('  ', 'K', true)).toBe(true);
   });
 
-  it('refuses to start on an unrecognized value for the required Apple attestation, instead of routing to unverified workers', () => {
-    const paid = { ...base, ANTSEED_OUTPUT_USD_PER_MILLION: '1' };
-    for (const value of ['yes', 'on', 'enabled', 'ture', '2']) {
-      expect(() => plugin.createProvider({ ...paid, COLONY_POOL_REQUIRE_DEVICE_ATTESTATION: value }))
-        .toThrow(`COLONY_POOL_REQUIRE_DEVICE_ATTESTATION must be true or false (or 1 or 0), not "${value}"`);
+  it('reads references of sealed DGX Sparks from a file, and refuses one that names no chip', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'colony-sparks-'));
+    try {
+      const path = join(dir, 'sparks.json');
+      const reference = { chips: ['ab'.repeat(32)], bootPcrs: {}, files: [], dataPaths: [] };
+      writeFileSync(path, JSON.stringify([reference]));
+      expect(readSealedSparks(path)).toEqual([reference]);
+      expect(readSealedSparks(undefined)).toEqual([]);
+      for (const bad of [reference, [{ ...reference, chips: [] }], [{ ...reference, chips: undefined }], [{ ...reference, files: undefined }]]) {
+        writeFileSync(path, JSON.stringify(bad));
+        expect(() => readSealedSparks(path)).toThrow(/COLONY_POOL_SEALED_SPARKS/);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-    // `1` and `TRUE` turn the requirement on, so it needs the MDM like `true` does.
-    for (const value of ['true', '1', 'TRUE']) {
-      expect(() => plugin.createProvider({ ...paid, COLONY_POOL_REQUIRE_DEVICE_ATTESTATION: value }))
-        .toThrow('COLONY_POOL_REQUIRE_DEVICE_ATTESTATION needs COLONY_POOL_MDM_URL');
-    }
+  });
+
+  it('has no setting that relies on a worker\'s own report or admits one without a proof', () => {
+    const keys = plugin.configSchema!.map((field) => field.key);
+    // No switch turns the proof off or on: it is mandatory.
+    expect(keys.filter((key) => /ATTESTED|REQUIRE/.test(key))).toEqual([]);
+    expect(keys).toEqual(expect.arrayContaining(['COLONY_POOL_SEALED_SPARKS', 'COLONY_POOL_MDM_URL', 'COLONY_POOL_MDM_DEVICES']));
   });
 
   it('refuses an unrecognized value for verify-on-join', () => {

@@ -119,6 +119,7 @@ import {
 } from "./payments/index.js";
 import { debugLog, debugWarn } from "./utils/debug.js";
 import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
+import type { SealedSparkReference } from "./colony-pool/approved-spark-boots.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
 import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
@@ -435,14 +436,12 @@ export interface NodeConfig {
   /** Maximum wall time allowed for a streaming response. Default: 30 minutes. */
   maxStreamDurationMs?: number;
   /**
-   * Only send colony pools requests for workers whose operator-bound Mac Apple
-   * attests, from the pool operator's MDM (docs/protocol/colony-pool.md). Apple
-   * attests the Mac the operator bound to the worker, not that the worker's
-   * keys, or its decryption of requests, are on it.
-   * A worker's own hardening report is self-signed, so it is shown but never
-   * enforced.
+   * Reference values of sealed DGX Sparks this buyer trusts, beside the ones
+   * shipped in this package. Colony pool requests are encrypted only to a
+   * worker whose proof this buyer verified against one of them; with none, a
+   * colony pool request is never sent (docs/protocol/colony-pool.md).
    */
-  requireAppleVerifiedBoundMacs?: boolean;
+  colonyPoolSealedSparks?: SealedSparkReference[];
   /**
    * How many of a colony pool's top-ranked workers each request is encrypted
    * for (1 to 3, default 1). With 1, each request is readable by a single
@@ -467,13 +466,6 @@ export interface NodeConfig {
    * certified for the seller is used.
    */
   colonyPoolAllowedWorkers?: string[];
-  /**
-   * Only encrypt colony pool requests to workers whose own attestation names
-   * one of these Apple Developer team IDs. The team ID is self-reported, not
-   * proof of who signed the worker's build: a modified worker can report any
-   * team. Use `colonyPoolAllowedWorkers` to restrict who reads a request.
-   */
-  colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
   allowPrivateIPs?: boolean;
   /** Allow dialing and fetching metadata from private/loopback/link-local addresses. Default: false. */
@@ -2205,11 +2197,10 @@ export class AntseedNode extends EventEmitter {
   /** Colony pool trust policy, the same for every buyer identity. */
   private _workerPolicy(): NodeWorkerE2EClientOptions {
     return {
-      requireAppleVerifiedBoundMacs: this._config.requireAppleVerifiedBoundMacs === true,
+      ...(this._config.colonyPoolSealedSparks ? { sealedSparks: this._config.colonyPoolSealedSparks } : {}),
       ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
       ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
       ...(this._config.colonyPoolAllowedWorkers ? { allowedWorkers: this._config.colonyPoolAllowedWorkers } : {}),
-      ...(this._config.colonyPoolAllowedTeamIds ? { allowedTeamIds: this._config.colonyPoolAllowedTeamIds } : {}),
     };
   }
 

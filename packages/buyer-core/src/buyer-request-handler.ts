@@ -431,8 +431,10 @@ export class BuyerRequestHandler {
       const provider = [explicitProvider, billingRoute?.provider].find((name) => name && isWorkerE2EProvider(peer, name));
       // The assign call may be shared with other requests: it runs on the client's signal, and this
       // request's own only stops it waiting.
+      // The assignment and the challenges to its workers go out together: each call needs its own ID.
+      let calls = 0;
       sealed = await workerE2E.seal(peer, plainReq, workerService, (body, signal) => this.sendRequest(peer, {
-        requestId: `${plainReq.requestId}-assign`,
+        requestId: `${plainReq.requestId}-assign${calls++ || ''}`,
         method: 'POST',
         path: WORKER_ASSIGN_PATH,
         // Assigned by the pool the request goes to.

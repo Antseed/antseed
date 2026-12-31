@@ -1,0 +1,21 @@
+### Changed
+
+- Node and provider-colony-pool: colony pools admit, and buyers encrypt to, only a worker that passes a
+  proof both check for themselves. The pool checks it before a worker joins, and the buyer challenges the
+  worker itself before encrypting anything.
+  - A sealed DGX Spark proves through its TPM that it is locked, on a chip a reference names. Antseed's
+    published boot records are empty so far, so configure your own to use one: `COLONY_POOL_SEALED_SPARKS`
+    on a pool, `colonyPoolSealedSparks` in a buyer's node configuration.
+  - A Mac needs Apple's device attestation (SIP on, full Secure Boot), through the pool operator's MDM, and
+    its app's report that it is hardened. Both are mandatory. This proves the Mac, not which app runs on it.
+- Node and provider-colony-pool: a sealed service signs a usage receipt for each answer. Its worker is paid
+  from it without reading the answer, and the buyer pays only when it verifies.
+
+### Removed
+
+- provider-colony-pool: `antseed-pool-worker` no longer serves from a local model server or a
+  TensorFold binary (`--base-url`, `--tensorfold-*`, `--ram-only`, `--allow-paid-channels`,
+  `--readiness-url`); it needs `--sealed-service`.
+- provider-colony-pool: the `COLONY_POOL_ATTESTED_TEAMS` and `COLONY_POOL_REQUIRE_DEVICE_ATTESTATION`
+  settings.
+- Node: the `requireAppleVerifiedBoundMacs` and `colonyPoolAllowedTeamIds` options.

@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { Wallet } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
@@ -7,20 +7,23 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER } from '../src/types/http.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { PeerInfo } from '../src/types/peer.js';
 import { createTestAppleCa } from '../src/colony-pool/apple-attestation-testing.js';
+import { createTestSealedSpark, TEST_PLATFORM_FILES } from '../src/colony-pool/platform-attestation-testing.js';
 import { ASSIGNMENT_REFRESH_S } from '../src/colony-pool/client.js';
+import { beginWorkerProof, WORKER_PROOF_MAX_AGE_S } from '../src/colony-pool/worker-proof.js';
 import { WORKER_CERTIFICATE_USABILITY_MARGIN_S, WORKER_REASSIGN_HEADER } from '../src/colony-pool/worker-crypto.js';
 import {
   NodeWorkerE2EClient,
-  deviceAttestationNonce,
   WORKER_ASSIGN_PATH,
   WORKER_E2E_CAPABILITY,
   workerE2EProviderCapability,
+  deviceAttestationChallenge,
+  deviceAttestationNonce,
   generateWorkerEncryptionKey,
-  openRequest,
+  requestDigest,
   workerAttestationMessage,
+  openRequest,
   workerKeyCertificateMessage,
   workerKeyHex,
-  type DeviceAttestationSubject,
 } from '../src/colony-pool/e2e.js';
 
 const enc = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
@@ -80,46 +83,57 @@ function recordingNegotiator(bpm: Record<string, unknown> = {}, negotiator: Reco
   return { negotiator: recorder({ ...negotiator, bpm: recorder(bpm) }), calls };
 }
 
-/** A pool with workers that really decrypt and encrypt, behind a fake mux. */
-type Attest = 'hardened' | 'sip-off' | 'forged';
-/** `other-key`: Apple's attestation was asked for another encryption key than the one the worker certifies. */
-type Device = 'apple' | 'apple-sip-off' | 'other-mac' | 'other-key';
+/** What a first request to a worker sends ahead of itself: the assignment, then the buyer's challenge. */
+const ASSIGN_AND_CHALLENGE = [WORKER_ASSIGN_PATH, WORKER_ASSIGN_PATH];
+/** The test's sealed Spark: the machine every honest test worker proves it is. */
+const spark = createTestSealedSpark();
+/** The buyer's own reference of it, and the test CA its chip is certified by. */
+const trust = { sealedSparks: [spark.reference], tpmRootCertificate: spark.rootPem };
+
+/** How a test worker, or the pool relaying for it, falls short of a proof. */
+type Fault = 'no-claim' | 'self-report' | 'other-machine' | 'other-key' | 'replayed' | 'unlisted-program' | 'not-relayed';
+
+/** The pool's answer to a buyer's challenge for the worker holding `key`, short of a proof by `fault`. */
+function proofAnswer(challenge: Record<string, string>, key: Uint8Array, fault?: Fault): unknown {
+  if (fault === 'other-key') return spark.prove(challenge);
+  if (fault === 'replayed') {
+    // Recorded from an earlier challenge of the same machine.
+    const earlier = beginWorkerProof(spark.claim, { worker: `0x${'11'.repeat(20)}`, key: Buffer.from(key).toString('hex'), pool: SELLER, expires: 0, certificate: '0x' }, trust);
+    return spark.prove(earlier.challenge, { serviceKey: key });
+  }
+  const files = fault === 'unlisted-program' ? [...TEST_PLATFORM_FILES, { path: '/usr/bin/example-spy', executed: true }] : undefined;
+  return spark.prove(challenge, { serviceKey: key, ...(files ? { files } : {}) });
+}
+
+/** A Mac worker's proof: its app's report, and Apple's attestation from the pool operator's MDM. */
 const appleCa = createTestAppleCa();
-
-/** What the pool forwards for an attested worker: its attestation key in the certificate, and a signed attestation. */
-function attestation(kind: Attest, worker: string, key: string) {
-  const make = () => {
-    const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-    const jwk = publicKey.export({ format: 'jwk' });
-    return { privateKey, hex: `04${Buffer.from(jwk.x!, 'base64url').toString('hex')}${Buffer.from(jwk.y!, 'base64url').toString('hex')}` };
-  };
-  const certified = make();
-  const signer = kind === 'forged' ? make() : certified;
+function macEvidence(mac: { wallet: Wallet | ReturnType<typeof Wallet.createRandom>; key: { publicKey: Uint8Array }; attestationKey: { hex: string; privateKey: KeyObject } }, nonce: string, only?: 'self-report' | 'apple'): unknown {
+  const subject = { worker: mac.wallet.address, key: workerKeyHex(mac.key.publicKey), attestationKey: mac.attestationKey.hex };
+  const udid = '00000000-0000-1000-8000-0123456789AB';
   const statement = {
-    v: 1 as const, teamId: 'H3M5BXXQR2', signingId: 'com.antseed.colony', cdhash: 'ab'.repeat(20), sip: kind !== 'sip-off',
-    hardenedRuntime: true, debuggerDenied: true, keyAppBound: true, os: 'macOS 26.2', serial: 'C02TEST0MD6T', udid: '00000000-0000-1000-8000-0123456789AB', issued: Math.floor(Date.now() / 1000), nonce: 'n',
+    v: 1 as const, teamId: 'H3M5BXXQR2', signingId: 'com.antseed.colony', cdhash: 'ab'.repeat(20), sip: true, hardenedRuntime: true,
+    debuggerDenied: true, keyAppBound: true, os: 'macOS 26.2', serial: 'C02TEST0MD6T', udid, issued: Math.floor(Date.now() / 1000), nonce,
   };
-  const signature = sign('sha256', Buffer.from(workerAttestationMessage(worker, key, statement)), { key: signer.privateKey, dsaEncoding: 'der' }).toString('base64');
-  return { attestationKey: certified.hex, attestation: { ...statement, signature } };
-}
-
-function deviceAttestation(kind: Device, subject: DeviceAttestationSubject, ca = appleCa, notBefore?: Date) {
-  const challenge = 'mdm-challenge';
+  const signature = sign('sha256', Buffer.from(workerAttestationMessage(subject.worker, subject.key, statement)), { key: mac.attestationKey.privateKey, dsaEncoding: 'der' });
+  const challenge = deviceAttestationChallenge(subject, udid);
   return {
-    challenge,
-    chain: ca.issue({
-      ...(notBefore ? { notBefore } : {}),
-      serialNumber: kind === 'other-mac' ? 'SOMEONEELSE1' : 'C02TEST0MD6T',
-      udid: '00000000-0000-1000-8000-0123456789AB',
-      nonce: deviceAttestationNonce(subject, challenge),
-      sip: kind !== 'apple-sip-off',
-    }),
+    ...(only === 'apple' ? {} : { attestation: { ...statement, signature: signature.toString('base64') } }),
+    ...(only === 'self-report' ? {} : { device: { challenge, chain: appleCa.issue({ serialNumber: 'C02TEST0MD6T', udid, nonce: deviceAttestationNonce(subject, challenge) }) } }),
   };
 }
 
+const macAttestationKey = () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const { x, y } = publicKey.export({ format: 'jwk' });
+  return { privateKey, hex: `04${Buffer.from(x!, 'base64url').toString('hex')}${Buffer.from(y!, 'base64url').toString('hex')}` };
+};
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[]) => { allowedWorkers?: string[]; allowedTeamIds?: string[] } } = {}) {
-  const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
+/** How a sealed machine's usage receipt is short of one the buyer pays on. */
+type ReceiptFault = 'missing' | 'other-signer' | 'other-request' | 'other-channel' | 'other-counts' | 'other-answer';
+
+/** A pool with workers that really decrypt and encrypt, behind a fake mux. */
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; fault?: Fault | Array<Fault | undefined>; untrusting?: boolean; receipt?: ReceiptFault; mac?: boolean | 'self-report' | 'apple'; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; policy?: (workers: string[]) => { allowedWorkers?: string[] } } = {}) {
+  const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey(), attestationKey: macAttestationKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
   let reassign = opts.reassignOnce === true;
@@ -129,6 +143,9 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
   const sealedFor: string[][] = [];
   const wire: SerializedHttpRequest[] = [];
   const assigned: string[] = [];
+  /** Workers the buyer challenged. */
+  const challenged: string[] = [];
+  const faultOf = (index: number): Fault | undefined => (Array.isArray(opts.fault) ? opts.fault[index] : opts.fault);
   const encryptedFor: string[][] = [];
   const openedModels: string[] = [];
   const respond = (onResponse: OnResponse, requestId: string, statusCode: number, body: unknown) =>
@@ -138,6 +155,15 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
     sendProxyRequest: vi.fn((req: SerializedHttpRequest, onResponse: OnResponse, onChunk: OnChunk) => {
       wire.push(req);
       if (req.path === WORKER_ASSIGN_PATH) {
+        const { prove } = JSON.parse(dec(req.body)) as { prove?: { worker: string; challenge: Record<string, string> } };
+        if (prove) {
+          challenged.push(prove.worker);
+          const index = workers.findIndex((w) => w.wallet.address === prove.worker);
+          if (faultOf(index) === 'not-relayed') respond(onResponse, req.requestId, 503, { error: { message: 'gone' } });
+          else if (opts.mac) respond(onResponse, req.requestId, 200, { evidence: macEvidence(workers[index]!, prove.challenge['nonce']!, typeof opts.mac === 'string' ? opts.mac : undefined) });
+          else respond(onResponse, req.requestId, 200, { evidence: proofAnswer(prove.challenge, workers[index]!.key.publicKey, faultOf(index)) });
+          return;
+        }
         opts.onAssign?.();
         if (opts.assignFails) {
           respond(onResponse, req.requestId, 503, { error: { message: 'No worker is available for qwen' } });
@@ -153,14 +179,15 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
             const key = workerKeyHex(worker.key.publicKey);
             const expires = (opts.certClock?.() ?? Math.floor(Date.now() / 1000)) + 3600;
             const pool = opts.certSeller ?? SELLER;
-            const kind = Array.isArray(opts.attest) ? opts.attest[index] : opts.attest;
-            const attested = kind ? attestation(kind, worker.wallet.address, key) : null;
+            const fault = faultOf(index);
+            const proof = fault === 'no-claim' ? undefined
+              : fault === 'self-report' ? { type: 'mac-self-report', identity: { sip: 'true', hardenedRuntime: 'true' } }
+                : fault === 'other-machine' ? createTestSealedSpark().claim : spark.claim;
+            const attestationKey = opts.mac ? worker.attestationKey.hex : undefined;
             return {
               worker: worker.wallet.address, key, expires, pool,
-              certificate: worker.wallet.signMessageSync(workerKeyCertificateMessage(pool, key, expires, attested?.attestationKey)),
-              // A pool that forwards Apple's proof after the worker's own statement lapsed.
-              ...(attested ? (opts.dropAttestation ? { attestationKey: attested.attestationKey } : attested) : {}),
-              ...(attested && opts.device ? { deviceAttestation: deviceAttestation(opts.device, { worker: worker.wallet.address, key: opts.device === 'other-key' ? workerKeyHex(generateWorkerEncryptionKey().publicKey) : key, attestationKey: attested.attestationKey }, opts.appleCa, opts.deviceNotBefore) } : {}),
+              certificate: worker.wallet.signMessageSync(workerKeyCertificateMessage(pool, key, expires, attestationKey)),
+              ...(attestationKey ? { attestationKey, proof: { type: 'apple-mda', identity: { attestationKey } } } : proof ? { proof } : {}),
             };
           }),
         });
@@ -207,6 +234,30 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
       // The name a worker looks its service up by (openRequest already checked the inner one matches it).
       openedModels.push(opened.model);
       const inner = JSON.parse(dec(opened.body)) as { stream?: boolean };
+      if (!opts.mac && opts.receipt !== 'missing') {
+        // What the sealed machine knows of the request, and signs its answer's usage for.
+        const sent = JSON.parse(dec(req.body)).antseed_e2e as { ct: string; channel?: string };
+        const signed = { channel: sent.channel ?? `0x${'00'.repeat(32)}`, request: requestDigest(Buffer.from(sent.ct, 'base64')) };
+        opened.sealer.signUsageWith(
+          opts.receipt === 'other-signer' ? macAttestationKey().privateKey : spark.signingPrivateKey,
+          {
+            channel: opts.receipt === 'other-channel' ? `0x${'ee'.repeat(32)}` : signed.channel,
+            request: opts.receipt === 'other-request' ? requestDigest(enc('another request')) : signed.request,
+          },
+        );
+      }
+      /** A genuine receipt changed on the way. */
+      const rewrite = (bytes: Uint8Array): Uint8Array => {
+        if (opts.receipt !== 'other-counts' && opts.receipt !== 'other-answer') return bytes;
+        const text = dec(bytes);
+        if (opts.receipt === 'other-counts') return new TextEncoder().encode(text.replace(/("antseed_usage_receipt":\{"v":1,"inputTokens":)\d+/, '$11'));
+        // The receipt of an earlier answer to the same request, moved onto this one.
+        const earlier = openRequest(req.body, worker.wallet.address, worker.key).sealer;
+        const sent = JSON.parse(dec(req.body)).antseed_e2e as { ct: string; channel: string };
+        earlier.signUsageWith(spark.signingPrivateKey, { channel: sent.channel, request: requestDigest(Buffer.from(sent.ct, 'base64')) });
+        const moved = JSON.parse(dec(earlier.sealBody(enc({ usage }), 200))).antseed_usage_receipt as unknown;
+        return enc({ ...JSON.parse(text) as object, antseed_usage_receipt: moved });
+      };
       const usage = opts.usage ?? { prompt_tokens: 10, completion_tokens: 5 };
       if (inner.stream) {
         const contentType = opts.streamTamper === 'not-sse' ? 'application/json' : 'text/event-stream';
@@ -224,7 +275,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
         // Events the opener ignores: wire bytes without any plaintext.
         if (opts.streamTamper === 'padding') parts.push(new TextEncoder().encode(`data: ${JSON.stringify({ pad: 'x'.repeat(200) })}\n\n`.repeat(50)));
         if (opts.streamTamper !== 'no-end') parts.push(opened.sealer.finishStream(200));
-        const sealed = Buffer.concat(parts);
+        const sealed = opts.receipt === 'other-counts' ? Buffer.from(rewrite(Buffer.concat(parts))) : Buffer.concat(parts);
         void onChunk({ requestId: req.requestId, data: sealed.subarray(0, 40), done: false });
         void onChunk({ requestId: req.requestId, data: sealed.subarray(40), done: false });
         void onChunk({ requestId: req.requestId, data: new Uint8Array(), done: true });
@@ -253,6 +304,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
         }
         sealed = enc(envelope);
       }
+      sealed = rewrite(sealed);
       // The pool may relabel the worker's status: the sealed answer binds the one the worker sent.
       onResponse({ requestId: req.requestId, statusCode: opts.relabelStatus ?? status, headers: { 'content-type': 'application/json' }, body: sealed }, { streamingStart: false });
     }),
@@ -274,8 +326,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
     registerPaymentMux: vi.fn(),
     workerE2E: opts.noHook ? undefined : new NodeWorkerE2EClient(opts.failSigning ? { address: buyer.address, signMessage: async () => { throw new Error('signer locked'); } } as never : buyer, {
       ...(opts.recipients ? { recipients: opts.recipients } : {}),
-      requireAppleVerifiedBoundMacs: opts.requireApple === true,
-      deviceAttestationRoots: [(opts.appleCa ?? appleCa).rootPem],
+      ...(opts.untrusting ? {} : { ...trust, deviceAttestationRoots: [appleCa.rootPem] }),
       ...(opts.now ? { now: opts.now } : {}),
       // The buyer opted into reassignment of a request the pool hands back busy.
       ...(opts.reassign ? { reassign: true } : {}),
@@ -285,7 +336,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
   const deliveries = () => (payments?.calls ?? [])
     .filter((call) => call.method === 'recordWorkerAttribution' || call.method === 'recordWorkerDelivery')
     .map((call) => call.method === 'recordWorkerAttribution' ? 'assigned' : call.args[2] === null ? 'failed' : call.args[2]);
-  return { handler, proxyMux, wire, assigned, workers, deliveries, encryptedFor, sealedFor, handedBack, openedModels, calls: payments?.calls ?? [] };
+  return { handler, proxyMux, wire, assigned, challenged, workers, deliveries, encryptedFor, sealedFor, handedBack, openedModels, calls: payments?.calls ?? [] };
 }
 
 describe('buyer requests to colony pools', () => {
@@ -660,30 +711,74 @@ describe('buyer requests to colony pools', () => {
     expect(pool.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH)).toHaveLength(0);
   });
 
-  it('checks a forwarded attestation before encrypting, but never requires its self-reported hardening', async () => {
-    expect((await fakePool({ attest: 'hardened' }).handler.sendRequest(peer, chatRequest('a1'))).statusCode).toBe(200);
-    // Valid but SIP off: the worker signs its own report, so it is shown, never a requirement.
-    expect((await fakePool({ attest: 'sip-off' }).handler.sendRequest(peer, chatRequest('a2'))).statusCode).toBe(200);
-    // Signed by a key the worker never certified (the pool forging one).
-    const forged = fakePool({ attest: 'forged' });
-    await expect(forged.handler.sendRequest(peer, chatRequest('a5'))).rejects.toThrow(/invalid worker attestation/);
-    expect(forged.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH)).toHaveLength(0);
+  // Each of these refuses before any prompt is encrypted: only challenges go to the pool.
+  it.each<[string, Fault, RegExp]>([
+    ['claims no proof', 'no-claim', /claims no proof/],
+    ['only reports its own hardening', 'self-report', /unknown proof type/],
+    ['is a machine no reference of the buyer names', 'other-machine', /not one a reference names/],
+    ['proves another key than the one to encrypt to', 'other-key', /another key/],
+    ['answers with evidence for an earlier challenge', 'replayed', /inside the certified TPM|another nonce/],
+    ['ran a program the reference does not list', 'unlisted-program', /unexpected programs/],
+    ['is never challenged because the pool does not relay it', 'not-relayed', /did not relay/],
+  ])('never encrypts to a worker that %s', async (_name, fault, reason) => {
+    const pool = fakePool({ fault });
+    await expect(pool.handler.sendRequest(peer, chatRequest('pf1'))).rejects.toThrow(reason);
+    expect(pool.wire.every((req) => req.path === WORKER_ASSIGN_PATH)).toBe(true);
+    expect(pool.sealedFor).toHaveLength(0);
   });
 
-  it('checks Apple\'s attestation of the worker\'s Mac, and can require it', async () => {
-    expect((await fakePool({ attest: 'hardened', device: 'apple', requireApple: true }).handler.sendRequest(peer, chatRequest('d1'))).statusCode).toBe(200);
-    await expect(fakePool({ attest: 'hardened', requireApple: true }).handler.sendRequest(peer, chatRequest('d2'))).rejects.toThrow(/Apple does not attest/);
-    await expect(fakePool({ attest: 'hardened', device: 'apple-sip-off' }).handler.sendRequest(peer, chatRequest('d3'))).rejects.toThrow(/SIP off/);
-    await expect(fakePool({ attest: 'hardened', device: 'other-mac' }).handler.sendRequest(peer, chatRequest('d4'))).rejects.toThrow(/another Mac/);
-    // Apple's answer names the key requests are sealed to: one asked for another key doesn't cover this one.
-    await expect(fakePool({ attest: 'hardened', device: 'other-key', requireApple: true }).handler.sendRequest(peer, chatRequest('d5'))).rejects.toThrow(/another challenge/);
+  it.each<[string, ReceiptFault]>([
+    ['carries no usage receipt', 'missing'],
+    ['carries a receipt the proven machine did not sign', 'other-signer'],
+    ['carries a receipt for another request', 'other-request'],
+    ['carries a receipt for another channel', 'other-channel'],
+    ['carries a receipt whose counts were changed', 'other-counts'],
+    ['carries the receipt of another answer', 'other-answer'],
+  ])('does not pay for a sealed machine\'s answer that %s', async (_name, receipt) => {
+    const pool = fakePool({ receipt, payments: true });
+    await expect(pool.handler.sendRequest(peer, chatRequest('rc1'))).rejects.toThrow(/failed verification/);
+    expect(pool.deliveries().at(-1)).toBe('failed');
   });
 
-  it('serves a worker whose own attestation lapsed as unattested, unless the buyer requires Apple\'s', async () => {
-    const lapsed = fakePool({ attest: 'hardened', device: 'apple', dropAttestation: true });
-    expect((await lapsed.handler.sendRequest(peer, chatRequest('l1'))).statusCode).toBe(200);
-    const required = fakePool({ attest: 'hardened', device: 'apple', dropAttestation: true, requireApple: true });
-    await expect(required.handler.sendRequest(peer, chatRequest('l2'))).rejects.toThrow(/invalid Apple device attestation/);
+  it('does not pay for a streamed answer without a receipt that holds', async () => {
+    for (const receipt of ['missing', 'other-counts'] as const) {
+      const pool = fakePool({ receipt, payments: true });
+      await expect(pool.handler.sendRequest(peer, chatRequest('rc2', true), { onResponseChunk: () => {} })).rejects.toThrow(/billed usage that differs/);
+      expect(pool.deliveries().at(-1)).toBe('failed');
+    }
+    const honest = fakePool({ payments: true });
+    expect((await honest.handler.sendRequest(peer, chatRequest('rc3', true), { onResponseChunk: () => {} })).statusCode).toBe(200);
+    expect(honest.deliveries().at(-1)).not.toBe('failed');
+  });
+
+  it('encrypts to a Mac Apple attests and that reports itself hardened, and needs no receipt from it', async () => {
+    const pool = fakePool({ mac: true });
+    expect((await pool.handler.sendRequest(peer, chatRequest('mc1'))).statusCode).toBe(200);
+  });
+
+  it.each(['self-report', 'apple'] as const)('never encrypts to a Mac proven by %s alone', async (mac) => {
+    const pool = fakePool({ mac });
+    await expect(pool.handler.sendRequest(peer, chatRequest('mc2'))).rejects.toThrow(/without a valid proof/);
+    expect(pool.sealedFor).toHaveLength(0);
+  });
+
+  it('never encrypts without a reference of its own, whatever the pool claims to have checked', async () => {
+    const pool = fakePool({ untrusting: true });
+    await expect(pool.handler.sendRequest(peer, chatRequest('ut1'))).rejects.toThrow(/no reference for a sealed DGX Spark/);
+    expect(pool.wire.every((req) => req.path === WORKER_ASSIGN_PATH)).toBe(true);
+  });
+
+  it('challenges a key once, and again once its proof ages out', async () => {
+    let clock = Math.floor(Date.now() / 1000);
+    const pool = fakePool({ now: () => clock });
+    expect((await pool.handler.sendRequest(peer, chatRequest('ag1'))).statusCode).toBe(200);
+    clock += ASSIGNMENT_REFRESH_S;
+    expect((await pool.handler.sendRequest(peer, chatRequest('ag2'))).statusCode).toBe(200);
+    expect(pool.assigned).toHaveLength(2);
+    expect(pool.challenged).toHaveLength(1);
+    clock += WORKER_PROOF_MAX_AGE_S;
+    expect((await pool.handler.sendRequest(peer, chatRequest('ag3'))).statusCode).toBe(200);
+    expect(pool.challenged).toHaveLength(2);
   });
 
   it('encrypts only to workers the buyer allows, refusing the others the pool assigns', async () => {
@@ -695,65 +790,11 @@ describe('buyer requests to colony pools', () => {
     // The assignment asks the pool for allowed workers only, so it shortlists them before cutting to three.
     const asked = JSON.parse(dec(pool.wire.find((req) => req.path === WORKER_ASSIGN_PATH)!.body)) as { policy?: unknown };
     expect(asked.policy).toEqual({ workers: [pool.workers[1]!.wallet.address.toLowerCase()] });
-    const apple = fakePool({ attest: 'hardened', device: 'apple', requireApple: true, policy: () => ({ allowedTeamIds: ['H3M5BXXQR2'] }) });
-    expect((await apple.handler.sendRequest(peer, chatRequest('w0'))).statusCode).toBe(200);
-    expect(JSON.parse(dec(apple.wire[0]!.body)).policy).toEqual({ teamIds: ['H3M5BXXQR2'], appleVerifiedBoundMacs: true });
     // None it allows: nothing is sent.
     const none = fakePool({ workers: 2, policy: () => ({ allowedWorkers: [Wallet.createRandom().address] }) });
     await expect(none.handler.sendRequest(peer, chatRequest('w3'))).rejects.toThrow(/does not allow/);
     expect(none.wire.every((req) => req.path === WORKER_ASSIGN_PATH)).toBe(true);
     expect(() => fakePool({ policy: () => ({ allowedWorkers: ['worker-1'] }) })).toThrow(/worker addresses/);
-  });
-
-  it('encrypts only to workers whose attestation names a team the buyer allows', async () => {
-    const team = fakePool({ attest: 'hardened', policy: () => ({ allowedTeamIds: ['H3M5BXXQR2'] }) });
-    expect((await team.handler.sendRequest(peer, chatRequest('t1'))).statusCode).toBe(200);
-    const other = fakePool({ attest: 'hardened', policy: () => ({ allowedTeamIds: ['OTHERTEAM1'] }) });
-    await expect(other.handler.sendRequest(peer, chatRequest('t2'))).rejects.toThrow(/reports no team this buyer allows/);
-    // A worker that attests nothing names no team.
-    const unattested = fakePool({ policy: () => ({ allowedTeamIds: ['H3M5BXXQR2'] }) });
-    await expect(unattested.handler.sendRequest(peer, chatRequest('t3'))).rejects.toThrow(/reports no team this buyer allows/);
-  });
-
-  it('accepts Apple\'s cached attestation for 8 days, Apple\'s 7-day reissue interval plus a day', async () => {
-    const clock = Math.floor(Date.now() / 1000);
-    // Apple returns its cached attestation for 7 days, so a leaf issued 3 days ago is current.
-    const recent = fakePool({ attest: 'hardened', device: 'apple', requireApple: true, now: () => clock, deviceNotBefore: new Date((clock - 3 * 24 * 3600) * 1000) });
-    expect((await recent.handler.sendRequest(peer, chatRequest('a8'))).statusCode).toBe(200);
-    const old = fakePool({ attest: 'hardened', device: 'apple', requireApple: true, now: () => clock, deviceNotBefore: new Date((clock - 8 * 24 * 3600 - 60) * 1000) });
-    await expect(old.handler.sendRequest(peer, chatRequest('a9'))).rejects.toThrow(/device attestation is stale/);
-  });
-
-  it('stops using a cached assignment once its Apple attestation grows too old', async () => {
-    let clock = Math.floor(Date.now() / 1000);
-    // Apple's leaf is a minute short of the 8-day limit when the buyer first uses it.
-    const pool = fakePool({ attest: 'hardened', device: 'apple', now: () => clock, deviceNotBefore: new Date((clock - 8 * 24 * 3600 + 60) * 1000) });
-    expect((await pool.handler.sendRequest(peer, chatRequest('c1'))).statusCode).toBe(200);
-    clock += 30;
-    expect((await pool.handler.sendRequest(peer, chatRequest('c2'))).statusCode).toBe(200);
-    expect(pool.assigned).toHaveLength(1);
-    // 61 seconds in: Apple's leaf is past the limit, the regular refresh (ASSIGNMENT_REFRESH_S) is not due.
-    clock += 31;
-    await expect(pool.handler.sendRequest(peer, chatRequest('c3'))).rejects.toThrow(/device attestation is stale/);
-    expect(pool.assigned).toHaveLength(2);
-    // Nothing more was sealed: the stale cached assignment encrypted no prompt.
-    expect(pool.encryptedFor).toHaveLength(2);
-    expect(pool.sealedFor).toHaveLength(2);
-  });
-
-  it('stops using a cached assignment once a certificate in its Apple chain expires', async () => {
-    let clock = Math.floor(Date.now() / 1000);
-    // Apple's intermediate expires 10 minutes from now.
-    const ca = createTestAppleCa({ created: new Date((clock - 365 * 24 * 3600 + 600) * 1000) });
-    const pool = fakePool({ attest: 'hardened', device: 'apple', appleCa: ca, now: () => clock });
-    expect((await pool.handler.sendRequest(peer, chatRequest('c4'))).statusCode).toBe(200);
-    clock += 500;
-    // Asked again by now (the refresh), and still valid.
-    expect((await pool.handler.sendRequest(peer, chatRequest('c5'))).statusCode).toBe(200);
-    expect(pool.assigned).toHaveLength(2);
-    clock += 101;
-    await expect(pool.handler.sendRequest(peer, chatRequest('c6'))).rejects.toThrow(/not valid now/);
-    expect(pool.assigned).toHaveLength(3);
   });
 
   it('fails a response whose ciphertext does not verify', async () => {
@@ -865,6 +906,7 @@ describe('buyer requests to colony pools', () => {
     expect(options).toEqual([
       ['/v1/chat/completions', { cancelRemotely: true }],
       [WORKER_ASSIGN_PATH, undefined],
+      [WORKER_ASSIGN_PATH, undefined],
       ['/v1/chat/completions', { cancelRemotely: true }],
     ]);
   });
@@ -911,7 +953,7 @@ describe('buyer requests to colony pools', () => {
     const poolFirst = fakePool();
     const pooled = await poolFirst.handler.sendRequest(sharedPeer(['colony-pool', 'openai']), chatRequest('d2'));
     expect(JSON.parse(dec(pooled.body)).choices[0].message.content).toBe(ANSWER);
-    expect(poolFirst.wire.map((req) => req.path)).toEqual([WORKER_ASSIGN_PATH, '/v1/chat/completions']);
+    expect(poolFirst.wire.map((req) => req.path)).toEqual([...ASSIGN_AND_CHALLENGE, '/v1/chat/completions']);
     expect(poolFirst.wire[0]!.headers['x-antseed-provider']).toBe('colony-pool');
     expect(poolFirst.wire.at(-1)!.headers['x-antseed-provider']).toBe('colony-pool');
     expect(dec(poolFirst.wire.at(-1)!.body)).not.toContain(PROMPT);
@@ -926,7 +968,7 @@ describe('buyer requests to colony pools', () => {
     const pool = fakePool();
     const answer = await pool.handler.sendRequest(mixedPeer, naming('x1', 'colony-pool', 'llama'));
     expect(JSON.parse(dec(answer.body)).choices[0].message.content).toBe(ANSWER);
-    expect(pool.wire.map((req) => req.path)).toEqual([WORKER_ASSIGN_PATH, '/v1/chat/completions']);
+    expect(pool.wire.map((req) => req.path)).toEqual([...ASSIGN_AND_CHALLENGE, '/v1/chat/completions']);
     expect(pool.wire[0]!.headers['x-antseed-provider']).toBe('colony-pool');
     expect(pool.wire.at(-1)!.headers['x-antseed-provider']).toBe('colony-pool');
     expect(pool.wire.some((req) => dec(req.body).includes(PROMPT))).toBe(false);
@@ -992,7 +1034,7 @@ describe('buyer requests to colony pools', () => {
     const pool = fakePool();
     const answer = await pool.handler.sendRequest(peer, chatRequest('w1', false, ' qwen '));
     expect(JSON.parse(dec(answer.body)).choices[0].message.content).toBe(ANSWER);
-    expect(pool.wire.map((req) => req.path)).toEqual([WORKER_ASSIGN_PATH, '/v1/chat/completions']);
+    expect(pool.wire.map((req) => req.path)).toEqual([...ASSIGN_AND_CHALLENGE, '/v1/chat/completions']);
     expect(dec(pool.wire.at(-1)!.body)).not.toContain(PROMPT);
     // The pool routes by the trimmed name, and the worker reads the same one inside and out.
     expect(JSON.parse(dec(pool.wire[0]!.body)).model).toBe('qwen');
@@ -1005,7 +1047,7 @@ describe('buyer requests to colony pools', () => {
     const pool = fakePool();
     const answer = await pool.handler.sendRequest(mixedPeer, chatRequest('w2', false, ' qwen '));
     expect(JSON.parse(dec(answer.body)).choices[0].message.content).toBe(ANSWER);
-    expect(pool.wire.map((req) => req.path)).toEqual([WORKER_ASSIGN_PATH, '/v1/chat/completions']);
+    expect(pool.wire.map((req) => req.path)).toEqual([...ASSIGN_AND_CHALLENGE, '/v1/chat/completions']);
     expect(pool.wire.at(-1)!.headers['x-antseed-provider']).toBe('colony-pool');
     expect(pool.wire.some((req) => dec(req.body).includes(PROMPT))).toBe(false);
     const noHook = fakePool({ noHook: true });
@@ -1112,7 +1154,8 @@ describe('buyer requests to colony pools', () => {
     const pool = fakePool({ workers: 2, recipients: 2, failover: true, payments: true });
     const response = await pool.handler.sendRequest(peer, chatRequest('f1'));
     expect(JSON.parse(dec(response.body)).choices[0].message.content).toBe(ANSWER);
-    expect(pool.wire.filter((req) => req.path === WORKER_ASSIGN_PATH)).toHaveLength(1);
+    // One assignment, and one challenge to each of the two recipients.
+    expect(pool.wire.filter((req) => req.path === WORKER_ASSIGN_PATH)).toHaveLength(3);
     const attribution = pool.calls.find((call) => call.method === 'recordWorkerAttribution')!;
     expect(attribution.args[2]).toEqual([pool.workers[0]!.wallet.address, pool.workers[1]!.wallet.address]);
     const delivery = pool.calls.find((call) => call.method === 'recordWorkerDelivery')!;
@@ -1128,10 +1171,10 @@ describe('buyer requests to colony pools', () => {
   });
 
   it('applies the buyer\'s trust policy to every recipient, leaving out those that fail it', async () => {
-    const mixed = fakePool({ workers: 2, recipients: 2, attest: ['forged', 'sip-off'] });
+    const mixed = fakePool({ workers: 2, recipients: 2, fault: ['other-key', undefined] });
     expect((await mixed.handler.sendRequest(peer, chatRequest('p1'))).statusCode).toBe(200);
     expect(mixed.encryptedFor[0]).toEqual([mixed.workers[1]!.wallet.address]);
-    const none = fakePool({ workers: 2, recipients: 2, attest: ['forged', 'forged'] });
+    const none = fakePool({ workers: 2, recipients: 2, fault: ['no-claim', 'self-report'] });
     await expect(none.handler.sendRequest(peer, chatRequest('p2'))).rejects.toThrow();
     expect(none.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH)).toHaveLength(0);
   });
@@ -1143,13 +1186,15 @@ describe('a shared pool assignment', () => {
     const key = workerKeyHex(worker.key.publicKey);
     const expires = Math.floor(Date.now() / 1000) + 3600;
     const certificate = worker.wallet.signMessageSync(workerKeyCertificateMessage(SELLER, key, expires));
-    return { requestId: 'assign', statusCode: 200, headers: { 'content-type': 'application/json' }, body: enc({ workers: [{ worker: worker.wallet.address, key, expires, pool: SELLER, certificate }] }) };
+    return { requestId: 'assign', statusCode: 200, headers: { 'content-type': 'application/json' }, body: enc({ workers: [{ worker: worker.wallet.address, key, expires, pool: SELLER, certificate, proof: spark.claim }] }) };
   };
   /** An assign call the test answers, recording the signal each call ran on. */
   const heldAssign = () => {
     const signals: AbortSignal[] = [];
     let answer: () => void = () => {};
-    const assign = vi.fn((_body: Uint8Array, signal: AbortSignal) => {
+    const assign = vi.fn((body: Uint8Array, signal: AbortSignal) => {
+      const { prove } = JSON.parse(dec(body)) as { prove?: { challenge: Record<string, string> } };
+      if (prove) return Promise.resolve<SerializedHttpResponse>({ requestId: 'prove', statusCode: 200, headers: {}, body: enc({ evidence: proofAnswer(prove.challenge, worker.key.publicKey) }) });
       signals.push(signal);
       return new Promise<SerializedHttpResponse>((resolve) => { answer = () => resolve(assignment()); });
     });
@@ -1157,7 +1202,7 @@ describe('a shared pool assignment', () => {
   };
 
   it('fails only the request that stopped waiting, never the others waiting on the same assign call', async () => {
-    const client = new NodeWorkerE2EClient(Wallet.createRandom());
+    const client = new NodeWorkerE2EClient(Wallet.createRandom(), trust);
     const { assign, signals, answer } = heldAssign();
     const leaving = new AbortController();
     const cancelled = client.seal(peer, chatRequest('c1'), 'qwen', assign, null, { signal: leaving.signal });
@@ -1206,7 +1251,7 @@ describe('a shared pool assignment', () => {
   });
 
   it('aborts the shared assign call once every request waiting on it has left, and asks again for the next', async () => {
-    const client = new NodeWorkerE2EClient(Wallet.createRandom());
+    const client = new NodeWorkerE2EClient(Wallet.createRandom(), trust);
     const { assign, signals, answer } = heldAssign();
     const a = new AbortController();
     const b = new AbortController();

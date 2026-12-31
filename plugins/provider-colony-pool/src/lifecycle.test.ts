@@ -11,7 +11,8 @@ import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
 import { COLONY_POOL_PROTOCOL_VERSION, encodeBody, type ServicePrice } from './protocol.js';
 import { ColonyPoolProvider } from './provider.js';
-import { closedChannelNote, PoolWorker, trustedChannelVerifier, upstreamChatUrl, type ChannelVerifier, type PoolCode } from './worker.js';
+import { TEST_TRUST, upstreamWorker } from './proven.testing.js';
+import { closedChannelNote, PoolWorker, trustedChannelVerifier, type ChannelVerifier, type PoolCode } from './worker.js';
 
 const SERVICE = 'qwen3-30b-a3b';
 const SELLER = '0x00000000000000000000000000000000000000aa';
@@ -115,7 +116,7 @@ describe('worker lifecycle', () => {
 
   function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number; serveFree?: boolean; servePaid?: boolean; services?: Record<string, string>; log?: (line: string) => void } = {}): PoolWorker {
     key = generateWorkerEncryptionKey();
-    worker = new PoolWorker({
+    worker = upstreamWorker({
       poolUrl: fakePool.url,
       baseUrl: upstream!.url,
       services: { [SERVICE]: 'local' },
@@ -203,57 +204,6 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(1);
   });
 
-  it('sends decrypted requests only to the configured model server, whatever target the pool names', async () => {
-    // A server the pool would like the prompt sent to.
-    let stolen = 0;
-    const elsewhere = createServer((req, res) => { stolen++; req.resume(); answer(res); });
-    await new Promise<void>((resolve) => elsewhere.listen(0, '127.0.0.1', resolve));
-    const away = `127.0.0.1:${(elsewhere.address() as { port: number }).port}`;
-    try {
-      upstream = await startUpstream((_body, res) => answer(res));
-      start();
-      await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
-      const body = enc({ model: SERVICE, messages: [{ role: 'user', content: 'hi' }] });
-      const target = { worker: worker!.address, workerKey: workerKeyHex(key.publicKey) };
-      const binding = { address: buyer.address, channel: CHANNEL, signMessage: (m: Uint8Array) => buyer.signMessage(m) };
-      const targets: Array<[string, string]> = [
-        ['POST', `http://${away}/v1/chat/completions`],
-        ['POST', `//${away}/v1/chat/completions`],
-        ['POST', '/../v1/chat/completions'],
-        ['POST', '/v1/chat/completions/../../v1/embeddings'],
-        ['POST', '/v1/chat/completions?next=elsewhere'],
-        ['GET', '/v1/chat/completions'],
-      ];
-      for (const [i, [method, path]] of targets.entries()) {
-        const sealed = await sealRequest({ body, ...target, buyer: binding });
-        fakePool.send({ t: 'request', id: `t${i}`, method, path, headers: {}, body: encodeBody(sealed.body) });
-        await waitFor(() => fakePool.errorFor(`t${i}`) !== undefined);
-        expect(fakePool.errorFor(`t${i}`)).toBe('Unsupported route');
-      }
-      // A request the buyer sealed for another route doesn't open on this one.
-      const embeddings = await sealRequest({ body, ...target, buyer: binding, route: { method: 'POST', path: '/v1/embeddings' } });
-      fakePool.send({ t: 'request', id: 'other-route', method: 'POST', path: '/v1/chat/completions', headers: {}, body: encodeBody(embeddings.body) });
-      await waitFor(() => fakePool.errorFor('other-route') !== undefined);
-      expect(fakePool.errorFor('other-route')).toMatch(/could not be decrypted/);
-      expect(fakePool.frames.some((f) => f['t'] === 'accepted')).toBe(false);
-      expect(upstream.bodies).toHaveLength(0);
-
-      // Nor does the model server redirect it anywhere.
-      await new Promise<void>((resolve) => upstream!.server.close(() => resolve()));
-      upstream.server.closeAllConnections();
-      upstream = await startUpstream((_body, res) => { res.writeHead(307, { location: `http://${away}/v1/chat/completions` }); res.end(); });
-      worker!.stop();
-      start();
-      await waitFor(() => fakePool.frames.filter((f) => f['t'] === 'hello').length >= 2);
-      await request('redirected');
-      await waitFor(() => fakePool.errorFor('redirected') !== undefined);
-      expect(upstream.bodies).toHaveLength(1);
-      expect(stolen).toBe(0);
-    } finally {
-      await new Promise<void>((resolve) => elsewhere.close(() => resolve()));
-    }
-  });
-
   it('serves a request whose buyer padded the model name, which the pool routed to it trimmed', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     start();
@@ -282,23 +232,6 @@ describe('worker lifecycle', () => {
     const answer = Buffer.concat(fakePool.frames.filter((f) => f['t'] === 'response-chunk' && f['id'] === 's400').map((f) => Buffer.from(f['data'] as string, 'base64')));
     expect(() => sealed.opener.openBody(answer, 200)).toThrow();
     expect(JSON.parse(new TextDecoder().decode(sealed.opener.openBody(answer, 400))).error.message).toBe('bad request');
-  });
-
-  it('resolves the model route on the configured server only', () => {
-    expect(upstreamChatUrl('http://127.0.0.1:8080').href).toBe('http://127.0.0.1:8080/v1/chat/completions');
-    expect(upstreamChatUrl('http://127.0.0.1:11434/v1').href).toBe('http://127.0.0.1:11434/v1/chat/completions');
-    expect(() => upstreamChatUrl('file:///etc/passwd')).toThrow(/http or https/);
-    expect(() => upstreamChatUrl('not a url')).toThrow();
-  });
-
-  it('sends decrypted prompts over plaintext HTTP only to a model server on this machine', () => {
-    for (const local of ['http://localhost:8080', 'http://127.0.0.1:8080', 'http://127.1.2.3:8080', 'http://[::1]:8080']) {
-      expect(upstreamChatUrl(local).pathname).toBe('/v1/chat/completions');
-    }
-    expect(upstreamChatUrl('https://models.example.com').href).toBe('https://models.example.com/v1/chat/completions');
-    for (const remote of ['http://models.example.com', 'http://192.168.1.20:8080', 'http://10.0.0.5:11434', 'http://127.0.0.1.example.com']) {
-      expect(() => upstreamChatUrl(remote)).toThrow(/must use https/);
-    }
   });
 
   it('serves a buyer\'s signed request once, whatever dispatch ID the pool sends it under, and never after it expires', async () => {
@@ -374,19 +307,6 @@ describe('worker lifecycle', () => {
     await waitFor(() => fakePool.ended('k4'));
   });
 
-  it('refuses a large unbound check before it reaches the model', async () => {
-    upstream = await startUpstream((_body, res) => answer(res));
-    start();
-    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
-    await request('big', { unbound: true, content: 'x'.repeat(64 * 1024) });
-    await waitFor(() => fakePool.errorFor('big') !== undefined);
-    expect(fakePool.errorFor('big')).toMatch(/limited to 8192 bytes/);
-    await request('small', { unbound: true });
-    await waitFor(() => fakePool.ended('small'));
-    expect(upstream.bodies).toHaveLength(1);
-    expect(upstream.bodies[0]!['max_tokens']).toBe(16);
-  });
-
   it('refuses buyer requests without a channel verifier and still runs pool checks', async () => {
     upstream = await startUpstream((_body, res) => answer(res));
     start({ channelVerifier: undefined });
@@ -402,7 +322,7 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies[0]!['max_tokens']).toBe(16);
   });
 
-  it('gives up on a local model that stops sending mid-stream', async () => {
+  it('gives up on a sealed service that stops sending mid-stream', async () => {
     upstream = await startUpstream((_body, res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'hel' } }] })}\n\n`);
@@ -412,7 +332,7 @@ describe('worker lifecycle', () => {
     await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
     await request('i1', { stream: true });
     await waitFor(() => fakePool.errorFor('i1') !== undefined);
-    expect(fakePool.errorFor('i1')).toBe('Local model timed out');
+    expect(fakePool.errorFor('i1')).toBe('The sealed service timed out');
     await waitFor(() => upstream!.aborted === 1);
   });
 
@@ -1448,6 +1368,7 @@ describe('pool deadlines and capacity', () => {
   async function setup(handler: Parameters<typeof startUpstream>[0], opts: { responseIdleTimeoutMs?: number; verifyOnJoin?: boolean; heartbeatIntervalMs?: number } = {}): Promise<string> {
     upstream = await startUpstream(handler);
     pool = new ColonyPool({
+      ...TEST_TRUST,
       poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'other-model'], prices: { [SERVICE]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 }, 'other-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } }, workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1',
       verifyOnJoin: opts.verifyOnJoin ?? false,
       ...(opts.responseIdleTimeoutMs ? { responseIdleTimeoutMs: opts.responseIdleTimeoutMs } : {}),
@@ -1458,7 +1379,7 @@ describe('pool deadlines and capacity', () => {
   }
 
   function startWorker(poolUrl: string, services: Record<string, string>, maxConcurrency = 1, extra: { poolSilenceMs?: number; log?: (line: string) => void } = {}): PoolWorker {
-    const worker = new PoolWorker({
+    const worker = upstreamWorker({
       poolUrl, baseUrl: upstream.url, services, privateKey: Wallet.createRandom().privateKey, encryptionKey: generateWorkerEncryptionKey(), maxConcurrency,
       channelVerifier: async () => true, // no chain in these tests
       ...extra,

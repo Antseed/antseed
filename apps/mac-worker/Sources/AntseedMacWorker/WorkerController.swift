@@ -374,10 +374,10 @@ final class WorkerController: ObservableObject {
         startPolling()
         if localAPI.enabled { startLocalAPI() }
         Task {
-            // Without a model yet, it joins to learn which models the pool runs, and serves once one is picked.
-            // A saved model that fails to load joins too, offering nothing: the pool's welcome lists the
-            // models the owner can switch to, beside Retry.
-            if let choice { _ = await load(choice) }
+            // A pool admits only a hardened Mac, and the app is hardened only once its engine serves a model
+            // with a confidential witness. So without a model yet, it loads the built-in one before it joins
+            // to learn which models the pool runs; it offers nothing until the owner picks one.
+            _ = await load(choice ?? .fallback)
             rejoin()
         }
     }

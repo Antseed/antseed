@@ -14,7 +14,7 @@ import { publicKeyObject } from './p256.js';
 /**
  * Buyer-side check of a sealed DGX Spark worker's TPM evidence: the machine
  * booted and logged only what the buyer's reference allows, and PCR 15 held a
- * measurement of the worker's service public key when quoted. The evidence does
+ * measurement of the sealed service's two public keys when quoted. The evidence does
  * not show who extended PCR 15, or when: that rests on the image the reference describes. Spec: docs/protocol/colony-pool.md, "Sealed DGX Spark workers".
  *
  * Two steps: makeCredential() turns the TPM's identity into a challenge the
@@ -99,8 +99,10 @@ export interface PlatformEvidence {
   pcrs: Record<string, string>;
   /** The kernel's `ascii_runtime_measurements_sha256` (ima-ng template). */
   imaLog: string;
-  /** The worker's P-256 public key, 65-byte uncompressed point, hex. */
+  /** The service's P-256 encryption public key, 65-byte uncompressed point, hex. */
   serviceKey: string;
+  /** Its P-256 public key that signs usage receipts, likewise. */
+  signingKey: string;
 }
 
 export interface PlatformReport {
@@ -109,6 +111,8 @@ export interface PlatformReport {
    * hex. Its key pair was generated and the measurement made at boot only if the reference's image guarantees that.
    */
   quotedServiceKey: string;
+  /** The receipt-signing key measured with it, lowercase hex. */
+  quotedSigningKey: string;
   pcrs: Record<string, string>;
   /** Log entries the quoted PCRs 10 and 12 cover. Later ones are unsigned and not counted. */
   verifiedLogEntries: number;
@@ -139,6 +143,7 @@ const MAX_FIELD_LENGTH = {
   quote: 1024,
   signature: 256,
   serviceKey: 130,
+  signingKey: 130,
 } as const;
 
 /** Refuses a worker-supplied field that is not a string of bounded length, before it is decoded. */
@@ -232,6 +237,11 @@ function endorsementCertificate(base64: string): X509Certificate {
   const der = Buffer.from(bounded('ekCertificate', base64), 'base64');
   const length = der[0] === 0x30 && der[1] === 0x82 ? der.readUInt16BE(2) + 4 : der.length;
   return new X509Certificate(der.subarray(0, length));
+}
+
+/** Names one TPM: the SHA-256 of its endorsement certificate (DER), lowercase hex. */
+export function platformChipId(ekCertificate: string): string {
+  return sha256(endorsementCertificate(ekCertificate).raw).toString('hex');
 }
 
 /** TPM KDFa (SP 800-108 counter mode, HMAC-SHA-256), for outputs up to 256 bits. */
@@ -436,8 +446,8 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
  * Verifies a worker's answer to the buyer's challenge. Valid means: the
  * attestation key is inside a TPM the chip maker certified, that TPM quoted
  * this nonce, the boot matches the reference, everything executed or read is
- * allowed by it, and PCR 15 held exactly the service public key's measurement when
- * quoted. It does not show when, or by what, PCR 15 was extended.
+ * allowed by it, and PCR 15 held exactly the measurement of the service's two public
+ * keys when quoted. It does not show when, or by what, PCR 15 was extended.
  */
 export function verifyPlatformEvidence(evidence: PlatformEvidence, options: PlatformVerifyOptions): PlatformVerification {
   const { challenge, reference } = options;
@@ -458,10 +468,12 @@ export function verifyPlatformEvidence(evidence: PlatformEvidence, options: Plat
     const verifiedLogEntries = checkLog(evidence.imaLog, pcrs, reference);
     const serviceKey = Buffer.from(bounded('serviceKey', evidence.serviceKey), 'hex');
     publicKeyObject(serviceKey); // a point on P-256
-    if (pcrs['15'] !== sha256(Buffer.alloc(32), sha256(serviceKey)).toString('hex')) {
-      throw new Error('PCR 15 does not record exactly this service key');
+    const signingKey = Buffer.from(bounded('signingKey', evidence.signingKey), 'hex');
+    publicKeyObject(signingKey);
+    if (pcrs['15'] !== sha256(Buffer.alloc(32), sha256(serviceKey, signingKey)).toString('hex')) {
+      throw new Error('PCR 15 does not record exactly these service and signing keys');
     }
-    return { valid: true, report: { quotedServiceKey: serviceKey.toString('hex'), pcrs, verifiedLogEntries } };
+    return { valid: true, report: { quotedServiceKey: serviceKey.toString('hex'), quotedSigningKey: signingKey.toString('hex'), pcrs, verifiedLogEntries } };
   } catch (error) {
     return { valid: false, reason: error instanceof Error ? error.message : 'malformed platform evidence' };
   }
