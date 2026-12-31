@@ -65,6 +65,21 @@ export function readEvent(event: string): SseEvent {
   return { names, data, payloads, unreadable };
 }
 
+/** Whether a payload's type, or an event's name, is that of a failure. */
+export const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|cancelled))$/.test(String(type));
+
+/** `event` with `payload` as its data, in one line. Its other lines stay, and a `[DONE]` next to the data follows in an event of its own: readers take an event's data as one JSON value. */
+export function withPayload(event: string, payload: Item): string {
+  let line = `data: ${JSON.stringify(payload)}`;
+  const text = event.replace(/^data:[^\r\n]*(\r\n?|\n|$)/gm, (_line, eol: string) => {
+    const first = line && line + eol;
+    line = '';
+    return first;
+  });
+  const eol = /\r\n?|\n/.exec(event)?.[0] ?? '\n';
+  return readEvent(event).data.includes('[DONE]') ? `${text}data: [DONE]${eol}${eol}` : text;
+}
+
 /** The Responses result an event carries: some upstreams send its fields without a `response` around them. */
 export const resultOf = (payload: Item): Item => (isItem(payload.response) ? payload.response : payload);
 
@@ -211,30 +226,29 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
       id?: string;
       type?: string;
       function?: { name?: string; arguments?: string };
+      custom?: { name?: string };
     }[] | undefined;
 
     if (deltaCalls) {
       for (const tc of deltaCalls) {
-        if (tc.id) {
-          toolCalls[tc.index] = {
-            id: tc.id,
-            type: tc.type ?? 'function',
-            function: {
-              name: tc.function?.name ?? '',
-              arguments: tc.function?.arguments ?? '',
-            },
-          };
-        } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
-          toolCalls[tc.index]!.function.arguments += tc.function.arguments;
-        }
+        const known = toolCalls[tc.index];
+        // Its id, name and arguments can come in any part of a call. Another id under the same index is another call.
+        const call = known && (!tc.id || !known.id || tc.id === known.id) ? known : { id: '', type: 'function', function: { name: '', arguments: '' } };
+        call.id ||= tc.id ?? '';
+        call.type = tc.type ?? call.type;
+        call.function.name ||= tc.function?.name ?? tc.custom?.name ?? '';
+        call.function.arguments += tc.function?.arguments ?? '';
+        toolCalls[tc.index] = call;
       }
     }
   }
 
   const message: Record<string, unknown> = { role: 'assistant' };
-  if (toolCalls.length > 0) {
+  // A call without an id can't be answered.
+  const calls = toolCalls.filter((call) => call.id !== '');
+  if (calls.length > 0) {
     message.content = content || null;
-    message.tool_calls = toolCalls;
+    message.tool_calls = calls;
   } else {
     message.content = content;
   }
@@ -458,7 +472,7 @@ function chatAnswerEvents({ id, created, model, service_tier, system_fingerprint
   ];
 }
 
-function responsesAnswerEvents({ id, created_at, model, status = 'completed', incomplete_details, service_tier, output: items, usage }: Item, opens: boolean): AnswerEvent[] {
+function responsesAnswerEvents({ id, created_at, model, status = 'completed', incomplete_details, service_tier, output: items, output_text, usage }: Item, opens: boolean): AnswerEvent[] {
   const output = listOf(items);
   const events = output.flatMap((item, output_index): AnswerEvent[] => {
     const at = { item_id: item.id, output_index };
@@ -486,7 +500,7 @@ function responsesAnswerEvents({ id, created_at, model, status = 'completed', in
   return [
     ...(opens ? [['response.created', { response: { ...response, status: 'in_progress', output: [] } }] satisfies AnswerEvent] : []),
     ...events,
-    [`response.${String(status)}`, { response: { ...response, status, incomplete_details, service_tier, output, usage } }],
+    [`response.${String(status)}`, { response: { ...response, status, incomplete_details, service_tier, output, output_text, usage } }],
   ];
 }
 

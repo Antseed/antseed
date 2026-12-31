@@ -80,6 +80,7 @@ export {
   type SpeechRequestFacts,
   toNonNegativeInt,
   isEncryptedReasoning,
+  ChatReasoningReader,
   type StreamingResponseAdapter,
   type StreamingResponseOutcome,
 } from './utils.js';

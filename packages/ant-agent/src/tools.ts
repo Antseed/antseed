@@ -150,11 +150,11 @@ export function chatCallName(call: unknown): unknown {
   return name;
 }
 
-/** Whether a response calls the agent's tools and nothing else. Their arguments don't matter: they can be cut off. */
-export function callsOnlyAgentTools(responseBody: Record<string, unknown>, format: RequestFormat): boolean {
-  const calls = listToolCalls(responseBody, format);
-  return calls.length > 0 && calls.every(isInternal);
-}
+/** Whether a call can be called by its `name`: a blank one names no tool, neither the buyer's nor the agent's. */
+export const hasCallName = (name: unknown): name is string => typeof name === 'string' && name.trim() !== '';
+
+/** Whether a call with this `name` is for the buyer. */
+export const isBuyerCallName = (name: unknown): boolean => hasCallName(name) && !isInternal({ name });
 
 /** The tool calls of a response that can run, each with the object that asks for it. One that is cut off, or whose arguments are no JSON object, is left out: the tool would run without what the model asked for. */
 function runnableCalls(body: Record<string, unknown>, format: RequestFormat): (InternalToolCall & { source: unknown })[] {
@@ -171,21 +171,21 @@ function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { 
     const toolCalls = choices?.[0]?.message?.tool_calls as ({ id: string; function?: { arguments: string } } | null)[] | undefined;
     return (toolCalls ?? []).flatMap((tc) => {
       const name = chatCallName(tc);
-      return tc && typeof name === 'string' ? [{ id: tc.id, name, input: tc.function?.arguments, source: tc }] : [];
+      return tc && hasCallName(name) ? [{ id: tc.id, name, input: tc.function?.arguments, source: tc }] : [];
     });
   }
   if (format === 'openai-responses') {
     const output = body.output as { type: string; call_id?: string; name?: string; arguments?: string; status?: string }[] | undefined;
     // A call can also stay in progress in a completed answer, if the upstream leaves out the event that completes the call.
     const isCut = (status?: string): boolean => status === 'incomplete' || (status === 'in_progress' && body.status !== 'completed');
-    return (output ?? []).flatMap((item) => (item.type === 'function_call' && item.call_id && item.name ? [{ id: item.call_id, name: item.name, input: item.arguments ?? '{}', isCut: isCut(item.status), source: item }] : []));
+    return (output ?? []).flatMap((item) => (item.type === 'function_call' && item.call_id && hasCallName(item.name) ? [{ id: item.call_id, name: item.name, input: item.arguments ?? '{}', isCut: isCut(item.status), source: item }] : []));
   }
   const content = (body.content ?? []) as { type: string; id?: string; name?: string; input?: unknown }[];
   // At the token limit, the last call can be cut off before its arguments: it looks like one without any.
   const isAtLimit = body.stop_reason === 'max_tokens' || body.stop_reason === 'model_context_window_exceeded';
   return content.flatMap((block, index) => {
     const { type, id, name } = block;
-    if (type !== 'tool_use' || !id || !name) return [];
+    if (type !== 'tool_use' || !id || !hasCallName(name)) return [];
     const input = block.input ?? {};
     const isCut = !isItem(input) || (isAtLimit && index === content.length - 1 && Object.keys(input).length === 0);
     return [{ id, name, input, isCut, source: block }];
@@ -300,7 +300,7 @@ export function stripInternalToolCalls(
       const hidesOlder = isItem(older) && isInternal(older);
       if (!hidesOlder && (!Array.isArray(calls) || buyerCalls.length === calls.length)) return choice;
       const message = { ...rest, ...(older !== undefined && !hidesOlder ? { function_call: older } : {}), ...(buyerCalls.length > 0 ? { tool_calls: buyerCalls } : {}) };
-      const callsBuyerTool = buyerCalls.length > 0 || (isItem(older) && Boolean(older.name) && !hidesOlder);
+      const callsBuyerTool = buyerCalls.some((call) => isBuyerCallName(chatCallName(call))) || (isItem(older) && isBuyerCallName(older.name));
       const endedForTool = !callsBuyerTool && (choice?.finish_reason === 'tool_calls' || choice?.finish_reason === 'function_call');
       return { ...choice, message, ...(endedForTool ? { finish_reason: 'stop' } : {}) };
     });
@@ -312,7 +312,7 @@ export function stripInternalToolCalls(
     if (!Array.isArray(output)) return responseBody;
     const filtered = output.filter(item => !(item?.type === 'function_call' && isInternal(item)));
     if (filtered.length === output.length) return responseBody;
-    const hasRemainingFunctionCall = filtered.some(i => i?.type === 'function_call');
+    const hasRemainingFunctionCall = filtered.some(i => i?.type === 'function_call' && isBuyerCallName(i.name));
     return {
       ...responseBody,
       output: filtered,
@@ -324,7 +324,7 @@ export function stripInternalToolCalls(
   if (!Array.isArray(content)) return responseBody;
   const filtered = content.filter(block => !(block?.type === 'tool_use' && isInternal(block)));
   if (filtered.length === content.length) return responseBody;
-  const hasRemainingToolUse = filtered.some(b => b?.type === 'tool_use');
+  const hasRemainingToolUse = filtered.some(b => b?.type === 'tool_use' && isBuyerCallName(b.name));
   return {
     ...responseBody,
     content: filtered,

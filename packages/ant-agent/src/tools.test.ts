@@ -413,8 +413,10 @@ describe('stripInternalToolCalls', () => {
       expect(stripInternalToolCalls(answer(message, 'length'), 'openai')).toEqual(answer({}, 'length'));
     }
     // Some upstreams always send the field.
-    const empty = { name: '', arguments: '' };
-    expect(stripInternalToolCalls(answer({ function_call: empty, tool_calls }, 'tool_calls'), 'openai')).toEqual(answer({ function_call: empty }, 'stop'));
+    for (const name of ['', '   ']) {
+      const empty = { name, arguments: '' };
+      expect(stripInternalToolCalls(answer({ function_call: empty, tool_calls }, 'tool_calls'), 'openai')).toEqual(answer({ function_call: empty }, 'stop'));
+    }
     const own = answer({ function_call: buyers, tool_calls: [] }, 'function_call');
     expect(stripInternalToolCalls(own, 'openai')).toBe(own);
   });

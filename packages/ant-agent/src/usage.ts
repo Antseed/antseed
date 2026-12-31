@@ -1,7 +1,8 @@
 import { extractReportedUsage, extractUsage, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol, type TokenUsage } from '@antseed/api-adapter';
 import { boundedUsage, outputBudget, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { answerEvents, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isFragment, isItem, parseObject, parseSSEResponse, readEvent, resultOf, withLineFeeds, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
-import { callsOnlyAgentTools, chatCallName, isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
+import { answerEvents, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withLineFeeds, withPayload, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
+import { isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
+import { isAnswer } from './visibility.js';
 
 /** Tokens the way a request is priced: fresh input, cached input and output, counted apart. `written` is the part of `fresh` written to a cache, `reasoning` the part of `output` spent on it: NaN if a call did not say. */
 interface Tokens { fresh: number; written: number; cached: number; output: number; reasoning: number }
@@ -20,18 +21,6 @@ const WRITTEN: Record<RequestFormat, (tokens: Tokens, kept: Record<string, Json 
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-
-/** `event` with `payload` as its data, in one line. Its other lines stay, and a `[DONE]` next to the data follows in an event of its own: readers take an event's data as one JSON value. */
-export function withPayload(event: string, payload: Json): string {
-  let line = `data: ${JSON.stringify(payload)}`;
-  const text = event.replace(/^data:[^\r\n]*(\r\n?|\n|$)/gm, (_line, eol: string) => {
-    const first = line && line + eol;
-    line = '';
-    return first;
-  });
-  const eol = /\r\n?|\n/.exec(event)?.[0] ?? '\n';
-  return readEvent(event).data.includes('[DONE]') ? `${text}data: [DONE]${eol}${eol}` : text;
-}
 
 /** `event` with every payload changed by `change`, or as it is if that changes none. Data lines that don't form one payload are read one by one, as buyer and seller read them to bill. */
 function changePayloads(event: string, change: (payload: Json) => Json): ReadText {
@@ -74,9 +63,6 @@ export function hasContent(event: string): boolean {
   if (Array.isArray(payload.choices)) return payload.choices.some((choice) => isItem(choice) && (isReason(choice.finish_reason) || Object.entries(choice.delta ?? {}).some(([name, value]) => name !== 'role' && value !== null && value !== '')));
   return !/^(ping|message_start|response\.(created|queued|in_progress))$/.test(String(payload.type));
 }
-
-/** Whether a payload's type, or an event's name, is that of a failure. */
-export const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|cancelled))$/.test(String(type));
 
 /** Whether a chat choice reports an error or finishes with one, which some upstreams send in place of an error of the whole answer. */
 const hasFailedChoice = (payload: Json | undefined): boolean => Array.isArray(payload?.choices) && payload.choices.some((choice) => isItem(choice) && (choice.finish_reason === 'error' || isItem(choice.error)));
@@ -147,54 +133,6 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => choice.index));
   const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && choices.every((choice) => finished.has(choice.index)));
   return ended && payloads.length > 0 && events.at(-1)!.data.length === 0 ? payloads : undefined;
-}
-
-/** Where a part of an answer, or a piece of one that is streamed, has what a buyer can read. */
-const READABLE = ['text', 'content', 'thinking', 'reasoning', 'reasoning_content', 'reasoning_details', 'summary', 'refusal', 'transcript', 'images', 'tool_calls'];
-
-/** Types that say nothing to a buyer without a readable field: arguments of a call, reasoning that is not shown, and parts that are only opened. */
-const SAYS_NOTHING = /^(input_json_delta|signature_delta|redacted_thinking|reasoning\.encrypted|text|output_text|output_audio|thinking|reasoning|message)$/;
-
-/** Whether a name is that of a call the buyer gets. */
-const isBuyersName = (name: unknown): boolean => typeof name === 'string' && name !== '' && !isInternal({ name });
-
-/** Whether the buyer gets anything from a part of an answer: text that is not blank, a call of its own tool, or data such as an image or a result. */
-function isShown(part: unknown): boolean {
-  if (typeof part === 'string') return part.trim() !== '';
-  if (Array.isArray(part)) return part.some(isShown);
-  if (!isItem(part)) return false;
-  const type = typeof part.type === 'string' ? part.type : '';
-  if (isItem(part.function) || /^(function|custom|tool_use|function_call)$/.test(type)) {
-    return isBuyersName(chatCallName(part) ?? part.name);
-  }
-  // The older field for a call in chat, and sound, which can come without a transcript. Other data can be reasoning that is not shown.
-  if (isItem(part.function_call) && isBuyersName(part.function_call.name)) return true;
-  const sound = type === 'output_audio' ? part : part.audio;
-  if (isItem(sound) && (isShown(sound.data) || isShown(sound.transcript))) return true;
-  const readable = READABLE.filter((field) => field in part);
-  return readable.length > 0 ? readable.some((field) => isShown(part[field])) : type !== '' && !SAYS_NOTHING.test(type);
-}
-
-/** The parts of an answer in a payload: a stream's event, or the whole answer in JSON. */
-function partsIn(payload: Json, format: RequestFormat): unknown[] {
-  if (format === 'openai') return (Array.isArray(payload.choices) ? payload.choices.filter(isItem) : []).flatMap(({ message, delta }) => [message, delta]);
-  if (format === 'anthropic') return [payload.content, payload.content_block, payload.delta];
-  const type = typeof payload.type === 'string' ? payload.type : '';
-  // What a call is made with comes with the item that names it.
-  const isInput = /^response\.(\w+_arguments|custom_tool_call_input)\./.test(type);
-  // An event that ends a text repeats it whole, and can be the only one that tells it.
-  const whole = type.endsWith('.done') ? [payload.text, payload.refusal, payload.transcript] : [];
-  return [resultOf(payload).output, payload.item, payload.part, ...(isInput ? [] : [payload.delta, ...whole])];
-}
-
-/** Whether a call's answer ends the loop with something for the buyer: it doesn't only call the agent's tools, which the buyer never sees. One that can't be read does not. */
-function isAnswer(payloads: Json[], body: Uint8Array, format: RequestFormat): boolean {
-  if (payloads.some((payload) => partsIn(payload, format).some(isShown))) return true;
-  try {
-    return !callsOnlyAgentTools(parseSSEResponse(body, format), format);
-  } catch {
-    return false;
-  }
 }
 
 /** A usage report with the tokens it is billed as. */
@@ -324,7 +262,7 @@ export class LoopUsage {
     const json = answer && stripInternalToolCalls(answer, this._format);
     // Also after rounds that all failed: the buyer may have seen what they reported.
     const call = this._needsSum || this.calls > 0 ? this._read(original, this._buyerRequestBody) : undefined;
-    const isSum = call !== undefined && isAnswer(call.payloads, original.body, this._format);
+    const isSum = call !== undefined && isAnswer(withLineFeeds(decoder.decode(original.body)), this._format);
     if (isSum) this._add(call.tokens);
     // An answer without a sum costs its own call. The last report of a Messages stream has to say so: it can leave out the input, and a round before can have reported more.
     const tokens = isSum ? this._sum : this._format === 'anthropic' && !json ? call?.tokens : undefined;

@@ -1,6 +1,5 @@
-import { eventText, isFragment, isItem, readEvent, resultOf, type Item, type ReadText, type SseEvent } from './sse-parser.js';
-import { chatCallName, isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
-import { isFailureType, withPayload } from './usage.js';
+import { eventText, isFailureType, isFragment, isItem, readEvent, resultOf, withPayload, type Item, type ReadText, type SseEvent } from './sse-parser.js';
+import { chatCallName, hasCallName, isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 
 /** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. */
 interface Part { isAgents?: boolean; place?: number }
@@ -15,7 +14,10 @@ const callsOf = (delta: unknown): Item[] => (isItem(delta) && Array.isArray(delt
 
 /** The parts of one answer, in chat of one choice. */
 class AnswerParts {
+  /** Whether something was hidden, or has to be from now on. */
   hasAgentCall = false;
+  /** Whether a call names one of the agent's tools, or one of the buyer's. */
+  callsAgentTool = false;
   callsBuyerTool = false;
   private readonly _parts = new Map<string, Part>();
   /** Parts by an id that they may share. */
@@ -27,10 +29,15 @@ class AnswerParts {
     return this._parts.has(key);
   }
 
+  /** Whether one of `keys` is that of a call of the agent's. */
+  isAgents(keys: string[]): boolean {
+    return keys.some((key) => this._parts.get(key)?.isAgents === true);
+  }
+
   /** The part that an event refers to. A name decides whose call it is, whatever had the same index before. */
   find({ keys, ids = [], at, name, isCall, isOpening, isBuyers }: Reference): Part {
     const known = keys.flatMap((key) => [this._parts.get(key), ...(this._byId.get(key) ?? [])]).filter((part) => part !== undefined);
-    const isAgents = isCall && typeof name === 'string' && name !== '' ? isInternal({ name }) : undefined;
+    const isAgents = isCall && hasCallName(name) ? isInternal({ name }) : undefined;
     let part = known.find((each) => each.isAgents) ?? known.find((each) => each.isAgents === undefined) ?? known[0];
     const isOther = isCall ? isAgents !== undefined && part?.isAgents !== undefined && part.isAgents !== isAgents : isOpening && part?.isAgents;
     if (!part || isOther) {
@@ -40,7 +47,8 @@ class AnswerParts {
     }
     if (isAgents !== undefined) part.isAgents = isAgents;
     else if (isBuyers) part.isAgents ??= false;
-    this.callsBuyerTool ||= part.isAgents === false && (isAgents === false || isBuyers === true);
+    this.callsAgentTool ||= isAgents === true;
+    this.callsBuyerTool ||= isAgents === false;
     if (part.isAgents) {
       this.hasAgentCall = true;
       if (at !== undefined) this._removed.add(at);
@@ -77,6 +85,16 @@ export class AgentCallFilter {
   /** Whether the stream called one of the agent's tools so far. */
   get hasAgentCall(): boolean {
     return this._hasUnreadableCall || [...this._answers.values()].some((answer) => answer.hasAgentCall);
+  }
+
+  /** Whether the stream names one of the agent's tools in a call, so that the buyer does not get all of it. */
+  get callsAgentTool(): boolean {
+    return this._hasUnreadableCall || [...this._answers.values()].some((answer) => answer.callsAgentTool);
+  }
+
+  /** Whether the stream calls one of the buyer's tools, wherever it names it. */
+  get callsBuyerTool(): boolean {
+    return [...this._answers.values()].some((answer) => answer.callsBuyerTool);
   }
 
   /** What the buyer may see of `event` and of the events that waited for it. */
@@ -224,8 +242,12 @@ export class AgentCallFilter {
     if (this._format === 'openai-responses') {
       const result = resultOf(payload);
       const stripped = stripInternalToolCalls(result, this._format);
-      if (stripped === result) return payload;
-      return result === payload ? stripped : { ...payload, response: stripped };
+      // The whole output can leave out a name that an event before it gave.
+      const output = Array.isArray(stripped.output) ? (stripped.output as unknown[]) : [];
+      const left = output.filter((item) => !(isItem(item) && item.type === 'function_call' && !hasCallName(item.name) && answer.isAgents(idsOf(item.id, item.call_id))));
+      const shown = left.length < output.length ? { ...stripped, output: left } : stripped;
+      if (shown === result) return payload;
+      return result === payload ? shown : { ...payload, response: shown };
     }
     const endsForAgent = answer.hasAgentCall && !answer.callsBuyerTool && isItem(payload.delta) && payload.delta.stop_reason === 'tool_use';
     return endsForAgent ? { ...payload, delta: { ...(payload.delta as Item), stop_reason: 'end_turn' } } : payload;

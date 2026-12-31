@@ -724,6 +724,54 @@ function possibleMarkerStartLength(text: string): number {
   return 0;
 }
 
+/**
+ * Reads the reasoning of one chat answer as text, from its deltas or its whole message. Once any
+ * of it is encrypted, the rest is dropped: an encrypted item continues in later deltas without its
+ * marker. Text that may be the start of the marker (`__ENCRYPTED_` with `REASONING__…` in the next
+ * delta) is held back until the next delta decides.
+ */
+export class ChatReasoningReader {
+  private encrypted = false;
+  private held = '';
+
+  /** The reasoning that `fields`, a delta or a message, shows, with what was held back before it. */
+  push(fields: Record<string, unknown>): string {
+    return this.read(fields, chatReasoningField(fields)) + (chatAnswersIn(fields) ? this.flush() : '');
+  }
+
+  /** What is still held back when the reasoning ends: it was not the marker. */
+  flush(): string {
+    const { held } = this;
+    this.held = '';
+    return held;
+  }
+
+  private read(fields: Record<string, unknown>, delta: string): string {
+    if (this.encrypted) return '';
+    if (fields.reasoning_encrypted === true) {
+      this.encrypted = true;
+      this.held = '';
+      return '';
+    }
+    if (delta.length === 0) return '';
+    const text = this.held + delta;
+    const marker = text.indexOf(ENCRYPTED_REASONING_PREFIX);
+    if (marker >= 0) {
+      this.encrypted = true;
+      this.held = '';
+      return text.slice(0, marker);
+    }
+    const held = possibleMarkerStartLength(text);
+    this.held = text.slice(text.length - held);
+    return text.slice(0, text.length - held);
+  }
+}
+
+/** Whether a chat delta or message goes on to the answer, which ends its reasoning: text, a refusal or tool calls. */
+function chatAnswersIn({ content, refusal, tool_calls: calls }: Record<string, unknown>): boolean {
+  return [content, refusal].some((text) => typeof text === 'string' && text.length > 0) || (Array.isArray(calls) && calls.length > 0);
+}
+
 export function toStringContent(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === null || value === undefined) return '';
@@ -1068,33 +1116,9 @@ export function createChatStreamParser(
   const slotByIndex = new Map<number, number>();
   const slotById = new Map<string, number>();
   let lastSlot: number | null = null;
-  // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
-  // item continues in later deltas without its marker. Text that may be the start of the marker
-  // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
-  let reasoningEncrypted = false;
-  let heldReasoning = '';
-  const flushHeldReasoning = () => {
-    if (heldReasoning.length > 0 && !reasoningEncrypted) callbacks.onReasoning?.(heldReasoning);
-    heldReasoning = '';
-  };
-  const onReasoningDelta = (deltaFields: Record<string, unknown>, reasoningDelta: string) => {
-    if (reasoningEncrypted) return;
-    if (deltaFields.reasoning_encrypted === true) {
-      reasoningEncrypted = true;
-      heldReasoning = '';
-      return;
-    }
-    const text = heldReasoning + reasoningDelta;
-    const marker = text.indexOf(ENCRYPTED_REASONING_PREFIX);
-    if (marker >= 0) {
-      reasoningEncrypted = true;
-      heldReasoning = '';
-      if (marker > 0) callbacks.onReasoning?.(text.slice(0, marker));
-      return;
-    }
-    const held = possibleMarkerStartLength(text);
-    heldReasoning = text.slice(text.length - held);
-    if (text.length > held) callbacks.onReasoning?.(text.slice(0, text.length - held));
+  const reasoning = new ChatReasoningReader();
+  const onReasoning = (text: string) => {
+    if (text.length > 0) callbacks.onReasoning?.(text);
   };
 
   return {
@@ -1139,16 +1163,12 @@ export function createChatStreamParser(
           finishReason = firstChoice.finish_reason;
         }
 
-        if (delta) {
-          const reasoningDelta = chatReasoningField(delta);
-          if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
-        }
+        if (delta) onReasoning(reasoning.push(delta));
 
         // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
         const textDelta = (typeof delta?.content === 'string' ? delta.content : '')
           + (typeof delta?.refusal === 'string' ? delta.refusal : '');
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta);
         }
@@ -1195,7 +1215,7 @@ export function createChatStreamParser(
       }
 
       if (done) {
-        flushHeldReasoning();
+        onReasoning(reasoning.flush());
         if (finishReason !== null || sawDoneMarker) {
           const sorted = [...toolCalls.entries()]
             .sort((a, b) => a[0] - b[0])

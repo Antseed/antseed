@@ -1171,6 +1171,25 @@ describe('ant-agent usage and framing regressions', () => {
   /** A Responses stream that tells `fields` only in an event of their own, and the JSON answer with `item`. */
   const responsesBoth = (type: string, fields: Record<string, unknown>, item?: unknown): [string, string] => [responsesStream(undefined, [type, { type, output_index: 1, ...fields }]), JSON.stringify(responsesCut(item))];
   const audio = { id: 'audio_1', data: 'QUJDRA==', expires_at: 123456 };
+  /** A chat stream of `deltas` that ends for `reason`, after the agent's cut-off call unless it is `alone`. */
+  const chatOf = (deltas: Record<string, unknown>[], { reason = 'length', isAlone = false } = {}) => sse([
+    ...[...deltas, ...(isAlone ? [] : [{ tool_calls: [{ index: 0, ...jsonCut }] }])].map((delta): [null, unknown] => [null, chatEvent({ delta, finish_reason: null })]),
+    [null, chatEvent({ delta: {}, finish_reason: reason })], [null, chatEvent(null, { usage: { prompt_tokens: 1500, completion_tokens: 20 } })], [null, '[DONE]'],
+  ]);
+  const agentsOlder = { name: 'antseed_lookup', arguments: '{}' };
+  const SEALED = '__ENCRYPTED_REASONING__QUJDRA==';
+  /** Reasoning that arrives in `parts`, and in one piece in JSON. */
+  const reasoningIn = (parts: string[], more: Record<string, unknown> = {}): [string, string] => [chatOf(parts.map((reasoning) => ({ reasoning, ...more }))), chatJson({ content: null, reasoning: parts.join(''), ...more, tool_calls: [jsonCut] }, 'length')];
+  /** A Responses call that opens without a name, which only the event with its arguments tells. */
+  const namedLate = (name: string): [string, string] => [sse([
+    ['response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { ...cutItem, id: 'fc_1', arguments: '' } }],
+    ['response.output_item.added', { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_2', call_id: 'call_2', arguments: '' } }],
+    ['response.function_call_arguments.done', { type: 'response.function_call_arguments.done', item_id: 'fc_2', output_index: 1, name, arguments: '{}' }],
+    ['response.incomplete', { type: 'response.incomplete', response: responsesCut(undefined) }],
+  ]), JSON.stringify(responsesCut({ type: 'function_call', id: 'fc_2', call_id: 'call_2', status: 'incomplete', name, arguments: '{}' }))];
+  const cite = (url: string) => ({ type: 'url_citation', url_citation: { url, title: '', start_index: 0, end_index: 2 } });
+  const cited = (url: string) => ({ ...message(''), content: [{ type: 'output_text', text: '', annotations: [{ type: 'url_citation', url, title: '' }] }] });
+  const wholeText = (output_text: string): [string, string] => [sse([['response.incomplete', { type: 'response.incomplete', response: { ...responsesCut(undefined), output_text } }]]), JSON.stringify({ ...responsesCut(undefined), output_text })];
 
   it.each<[name: string, format: keyof typeof bufferedRounds, isShown: boolean, stream: string, json: string, seen?: string]>([
     ['Messages, text', 'messages', true, messagesCut(block({ type: 'text', text: '' }, { type: 'text_delta', text: 'It is' })), messagesJson([{ type: 'text', text: 'It is' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
@@ -1191,6 +1210,37 @@ describe('ant-agent usage and framing regressions', () => {
     ['chat, a call of the agent\'s in the older field', 'chat', false, ...chatBoth({ function_call: { name: 'antseed_lookup', arguments: '{}' } })],
     ['chat, a call without a name in the older field', 'chat', false, ...chatBoth({ function_call: { name: '', arguments: '{}' } })],
     ['chat, audio without data', 'chat', false, ...chatBoth({ audio: { ...audio, data: '', transcript: '' } })],
+    ['chat, a call with a blank name in the older field', 'chat', false, ...chatBoth({ function_call: { name: '   ', arguments: '{}' } })],
+    ['chat, a call with a blank name', 'chat', false, chatOf([{ tool_calls: [{ index: 1, id: 'call_2', type: 'function', function: { name: '  ', arguments: '{}' } }] }]), chatJson({ content: null, tool_calls: [jsonCut, { id: 'call_2', type: 'function', function: { name: '  ', arguments: '{}' } }] }, 'length')],
+    ['chat, only a call of the agent\'s in the older field', 'chat', false, chatOf([{ function_call: agentsOlder }], { isAlone: true, reason: 'function_call' }), chatJson({ content: null, function_call: agentsOlder }, 'function_call')],
+    ['chat, the same in parts, cut off', 'chat', false, chatOf([{ function_call: { name: 'antseed_lookup' } }, { function_call: { arguments: '{"wo' } }], { isAlone: true }), chatJson({ content: null, function_call: { ...agentsOlder, arguments: '{"wo' } }, 'content_filter')],
+    ['chat, a call that is named after its opening', 'chat', false, chatOf([{ tool_calls: [{ index: 0, id: 'call_1' }] }, { tool_calls: [{ index: 0, function: { name: 'antseed_lookup', arguments: '{"wo' } }] }], { isAlone: true }), chatJson({ content: null, tool_calls: [jsonCut] }, 'length')],
+    ['chat, no call at all', 'chat', true, chatOf([{ content: '' }], { isAlone: true }), chatJson({ content: '' }, 'length')],
+    ['chat, only a call without a name', 'chat', true, chatOf([{ function_call: { name: ' ', arguments: '' } }], { isAlone: true }), chatJson({ content: null, function_call: { name: ' ', arguments: '' } }, 'length')],
+    ['chat, sealed reasoning by its mark', 'chat', false, ...chatBoth({ reasoning_encrypted: true, reasoning_content: 'QUJDRA==' })],
+    ['chat, sealed reasoning by its prefix', 'chat', false, ...reasoningIn([SEALED])],
+    ['chat, sealed reasoning with a prefix in two parts', 'chat', false, ...reasoningIn(['__ENCRYPTED_', 'REASONING__QUJDRA=='])],
+    ['chat, sealed reasoning that goes on without a mark', 'chat', false, chatOf([{ reasoning: '', reasoning_encrypted: true }, { reasoning: 'QUJDRA==' }, { reasoning_content: 'QUJD' }]), chatJson({ content: null, reasoning: SEALED, tool_calls: [jsonCut] }, 'length')],
+    ['chat, reasoning before a sealed part', 'chat', true, ...reasoningIn(['Let me see', SEALED, 'QUJD']), 'Let me see'],
+    ['chat, reasoning that only begins like a sealed part', 'chat', true, ...reasoningIn(['__ENC']), '__ENC'],
+    ['chat, text next to sealed reasoning', 'chat', true, ...chatBoth({ content: 'It is', reasoning: SEALED }), 'It is'],
+    ['chat, reasoning in another choice than the sealed one', 'chat', true, sse([[null, { id: 'c1', choices: [{ index: 0, delta: { reasoning: SEALED } }, { index: 1, delta: { reasoning: 'Let me see' }, finish_reason: 'stop' }] }]]) + chatOf([]), JSON.stringify({ id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: null, reasoning: SEALED, tool_calls: [jsonCut] }, finish_reason: 'length' }, { index: 1, message: { role: 'assistant', content: null, reasoning: 'Let me see' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1500, completion_tokens: 20 } }), 'Let me see'],
+    ['chat, a citation', 'chat', true, ...chatBoth({ annotations: [cite('https://example.com')] }), 'https://example.com'],
+    ['chat, a citation of nothing', 'chat', false, ...chatBoth({ annotations: [cite(' ')] })],
+    ['Responses, a call of the buyer\'s that is named with its arguments', 'responses', true, ...namedLate('buyer_weather'), 'buyer_weather'],
+    ['Responses, a call of the agent\'s that is named with its arguments', 'responses', false, ...namedLate('antseed_lookup')],
+    ['Responses, a call that is given a blank name', 'responses', false, ...namedLate('  ')],
+    ['Responses, a custom call with a blank name', 'responses', false, ...responsesBoth('response.output_item.done', { item: { type: 'custom_tool_call', id: 'ct_1', call_id: 'call_2', name: ' ', input: 'x' } }, { type: 'custom_tool_call', id: 'ct_1', call_id: 'call_2', name: ' ', input: 'x' })],
+    ['Responses, a part of an image', 'responses', true, ...responsesBoth('response.image_generation_call.partial_image', { item_id: 'ig_1', partial_image_index: 0, partial_image_b64: 'QUJDRA==' }, { type: 'image_generation_call', id: 'ig_1', result: 'QUJDRA==' }), 'QUJDRA=='],
+    ['Responses, a part of an image without data', 'responses', false, ...responsesBoth('response.image_generation_call.partial_image', { item_id: 'ig_1', partial_image_index: 0, partial_image_b64: '' })],
+    ['Responses, code that only its done event tells', 'responses', true, ...responsesBoth('response.code_interpreter_call_code.done', { item_id: 'ci_1', code: 'print(42)' }, { type: 'code_interpreter_call', id: 'ci_1', code: 'print(42)' }), 'print(42)'],
+    ['Responses, blank code', 'responses', false, ...responsesBoth('response.code_interpreter_call_code.done', { item_id: 'ci_1', code: '\n' })],
+    ['Responses, a citation', 'responses', true, ...responsesBoth('response.output_text.annotation.added', { annotation: { type: 'url_citation', url: 'https://example.com', title: '' } }, cited('https://example.com')), 'https://example.com'],
+    ['Responses, a citation of nothing', 'responses', false, ...responsesBoth('response.output_text.annotation.added', { annotation: { type: 'url_citation', url: '', title: '' } }, cited(''))],
+    ['Responses, the whole text next to the output', 'responses', true, ...wholeText('visible'), 'visible'],
+    ['Responses, a blank text next to the output', 'responses', false, ...wholeText('\n')],
+    ['Messages, a citation', 'messages', true, messagesCut(block({ type: 'text', text: '', citations: [] }, { type: 'citations_delta', citation: { type: 'web_search_result_location', url: 'https://example.com' } })), messagesJson([{ type: 'text', text: '', citations: [{ type: 'web_search_result_location', url: 'https://example.com' }] }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens'), 'https://example.com'],
+    ['Messages, a call with a blank name', 'messages', false, messagesStream([{ id: 'tu_2', name: ' ', json: '{}' }, cutTool], 'max_tokens'), messagesJson([{ type: 'tool_use', id: 'tu_2', name: ' ', input: {} }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
     ['Responses, text', 'responses', true, responsesStream(message('It is')), JSON.stringify(responsesCut(message('It is')))],
     ['Responses, text that the end does not list', 'responses', true, responsesStream(undefined, ['response.output_text.delta', { type: 'response.output_text.delta', output_index: 1, delta: 'It is' }]), JSON.stringify(responsesCut(message('It is')))],
     ['Responses, reasoning', 'responses', true, responsesStream(reasoning([{ type: 'summary_text', text: 'Let me see' }])), JSON.stringify(responsesCut(reasoning([{ type: 'summary_text', text: 'Let me see' }])))],
@@ -1232,6 +1282,46 @@ describe('ant-agent usage and framing regressions', () => {
         expect(decoder.decode(body)).toContain(seen);
         expect(cost(req.body, body)).toBe(priceOf(rounds));
       }
+    }
+  });
+
+  it('a chat answer that is left without a call that has a name did not end for one', async () => {
+    const blank = { name: '   ', arguments: '{}' };
+    for (const [stream, json] of [
+      [chatOf([{ function_call: blank }], { reason: 'function_call' }), chatJson({ content: null, function_call: blank, tool_calls: [jsonCut] }, 'function_call')],
+      [chatOf([{ function_call: agentsOlder }], { isAlone: true, reason: 'function_call' }), chatJson({ content: null, function_call: agentsOlder }, 'function_call')],
+    ] as const) {
+      const req = makeReq(PATHS.chat);
+      const callbacks = { onResponseStart: () => {}, onResponseChunk: () => {} };
+      const last = { body: json, stream: false };
+      const texts = [
+        ...(await lastAnswers(PATHS.chat, streamedRounds.chat(), stream)).map(({ text }) => text),
+        ...(await Promise.all([
+          new AntAgentProvider(scripted([last]), withLookup).handleRequest(req),
+          new AntAgentProvider(scripted([last]), withLookup).handleRequestStream!(req, callbacks),
+          new AntAgentProvider(scripted([{ body: streamedRounds.chat() }, last]), withLookup).handleRequestStream!(req, callbacks),
+        ])).map(({ body }) => decoder.decode(body)),
+      ];
+      expect(texts).toHaveLength(7);
+      for (const text of texts) {
+        expect(text).toContain('"finish_reason":"stop"');
+        expect(text).not.toMatch(/"finish_reason":"(function_call|tool_calls)"|antseed_/);
+      }
+    }
+  });
+
+  it('a chat call of the agent\'s tool that is named after its opening runs', async () => {
+    for (const parts of [
+      [{ index: 0, id: 'call_1' }, { index: 0, function: { name: 'antseed_lookup', arguments: '{"word":' } }, { index: 0, function: { arguments: '"answer"}' } }],
+      [{ index: 0, function: { name: 'antseed_lookup' } }, { index: 0, id: 'call_1', function: { arguments: '{"word":"answer"}' } }],
+      [{ index: 0, id: 'call_1', function: { name: 'antseed_lookup', arguments: '{"word":' } }, { index: 0, id: 'call_1', function: { arguments: '"answer"}' } }],
+    ]) {
+      lookup.mockClear();
+      const { inner, requests } = recording(scripted([{ body: chatOf(parts.map((part) => ({ tool_calls: [part] })), { isAlone: true, reason: 'tool_calls' }) }, { body: chatAnswer }]));
+      const { body } = await new AntAgentProvider(inner, withLookup).handleRequestStream!(makeReq(PATHS.chat), { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(lookup.mock.calls).toEqual([[{ word: 'answer' }]]);
+      expect((requests[1]!.messages as unknown[]).slice(-2)).toMatchObject([{ tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'antseed_lookup', arguments: '{"word":"answer"}' } }] }, { role: 'tool', tool_call_id: 'call_1' }]);
+      expect(decoder.decode(body)).toContain('It is 42.');
     }
   });
 
@@ -1279,6 +1369,17 @@ describe('ant-agent usage and framing regressions', () => {
       expect(text).toContain('get_weather');
       expect(text).toContain('Paris');
       expect(text).toMatch(/\[DONE\]\n\n$|"type":"(message_stop|response\.completed)"/);
+    }
+  });
+
+  it('the end of a Responses stream does not list a call of the agent\'s tool that only an event before it named', async () => {
+    const { name: _buyers, ...unnamedBuyers } = buyerItem;
+    const named = (at: number, { id, name, arguments: args }: typeof agentItem) => ['response.function_call_arguments.done', { type: 'response.function_call_arguments.done', item_id: id, output_index: at, name, arguments: args }] as [string, unknown];
+    const last = sse([itemEvent('added', 0, { ...unnamed, arguments: '' }), named(0, agentItem), itemEvent('added', 1, { ...unnamedBuyers, arguments: '' }), named(1, buyerItem), responsesEnd([unnamed, unnamedBuyers])]);
+    for (const { rounds, text, price } of await lastAnswers(PATHS.responses, responsesOf(lookupCall), last)) {
+      expect(text).not.toMatch(new RegExp(`${SECRET}|antseed_|call_1"|fc_1"`));
+      expect(eventsIn(text).at(-1)).toMatchObject({ response: { output: [unnamedBuyers] } });
+      expect(price).toBe((rounds + 1) * 3300);
     }
   });
 
