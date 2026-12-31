@@ -394,6 +394,9 @@ describe('a channel whose seller charges for a refused image', () => {
     };
     expect(await next(stack, 'paid')).toBe(200);
     const [first] = stack.chain.keys();
+    stack.restartBuyer();
+    // Nor does the seller's prompt for it arrive.
+    vi.spyOn(stack.buyer, 'handleNeedAuth').mockResolvedValue(undefined);
     stack.onAnswer = (response, send) => send(usedUp && response.requestId === 'next' ? { ...unnamed(response), statusCode: 402 } : undefined);
     stack.onSpendingAuth = (payload, send) => {
       if (payload.channelId !== first) usedUp = false;
