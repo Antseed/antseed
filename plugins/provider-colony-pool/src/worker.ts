@@ -514,16 +514,18 @@ export class PoolWorker {
    * it: an older pool that does not yet understand `servePaid` ignores the hello field
    * entirely and would route paid work anyway, which this worker would then only refuse. It
    * offers nothing until its own welcome tells it which of its services the pool prices at
-   * zero (`isFree`), then offers only those; an unexpected reconnect clears `welcome` (see the
+   * zero (`isFree`, false for every service without one), then offers only those; an unexpected reconnect clears `welcome` (see the
    * `close` handler below), so it goes back to offering nothing until the new one arrives,
    * rather than briefly reusing stale pricing from before.
    */
   private offeredServices(): string[] {
-    if (this.paused) return [];
+    return this.paused ? [] : this.eligibleServices();
+  }
+
+  /** The configured services this worker offers when not paused: all of them, or if ram-only those priced free. */
+  private eligibleServices(): string[] {
     const all = Object.keys(this.opts.services);
-    if (this.opts.servePaid !== false) return all;
-    if (!this.welcome) return [];
-    return all.filter((service) => this.isFree(service));
+    return this.opts.servePaid !== false ? all : all.filter((service) => this.isFree(service));
   }
 
   /**
@@ -653,7 +655,7 @@ export class PoolWorker {
   private joinSummary(welcome: WelcomeFrame): string {
     if (welcome.accepted.length > 0) return `serving ${welcome.accepted.join(', ')}`;
     const ramOnly = this.opts.servePaid === false;
-    const later = Object.keys(this.opts.services).filter((service) => !ramOnly || this.isFree(service));
+    const later = this.eligibleServices();
     if (welcome.rejected.length > 0 || later.length === 0 || !(ramOnly || this.paused)) return 'serving nothing';
     return `offering ${ramOnly ? 'free ' : ''}${later.join(', ')}${this.paused ? ' once unpaused' : ''}`;
   }

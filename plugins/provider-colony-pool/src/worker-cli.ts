@@ -35,7 +35,9 @@ Options:
                         only over an owner-only Unix socket in a private directory
                         under the system temp directory. It inherits only HOME, PATH,
                         TMPDIR, the HF_* cache settings and GPU selection variables,
-                        and its output is logged only until it first reports ready. A verified copy runs from
+                        and its output is logged only until it first reports ready. A force-killed worker
+                        (SIGKILL, out of memory) leaves the engine running: run it under a
+                        service manager that stops the whole process group. A verified copy runs from
                         there: if it is mounted noexec, point TMPDIR elsewhere.
                         Needs --tensorfold-sha256 and --tensorfold-model;
                         --services must name exactly one service, served as that

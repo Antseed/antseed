@@ -71,10 +71,23 @@ async function sha256File(path: string): Promise<string> {
 
 /**
  * Whether the process with this ID can still run. A zombie cannot, though its
- * ID stays taken until whoever adopted it reaps it, so `kill(pid, 0)` would not do.
+ * ID stays taken until whoever adopted it reaps it, so `kill(pid, 0)` alone
+ * would not do. Linux is read from `/proc`, since `ps` may not be installed.
  */
 function running(pid: number): boolean {
-  const state = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf-8' }).stdout.trim();
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8');
+      // The state follows the command name, which is in parentheses and may hold any character.
+      return stat.charAt(stat.lastIndexOf(')') + 2) !== 'Z';
+    } catch (err) {
+      if (['ENOENT', 'ESRCH'].includes((err as NodeJS.ErrnoException).code ?? '')) return false;
+      throw err;
+    }
+  }
+  const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf-8' });
+  if (ps.error) throw ps.error;
+  const state = ps.stdout.trim();
   return state !== '' && !state.startsWith('Z');
 }
 
@@ -157,10 +170,7 @@ describe('TensorFoldEngine', () => {
     await expect(chat(engine)).rejects.toThrow(/^Could not get an answer from the local engine$/);
   });
 
-  it.each([
-    ['of an uncaught error', "throw new Error('boom')"],
-    ['of a SIGKILL', "process.kill(process.pid, 'SIGKILL')"],
-  ])('kills the engine when the worker process dies %s without stopping it', async (_how, die) => {
+  it('kills the engine when the worker process dies without stopping it', async () => {
     const pidPath = join(dir, 'reaped.pid');
     const binaryPath = writeFakeBinary(dir, 'reaped-binary');
     writeFileSync(binaryPath, FAKE_ENGINE_SCRIPT
@@ -170,12 +180,12 @@ describe('TensorFoldEngine', () => {
     const script = join(dir, 'crashing-worker.ts');
     writeFileSync(script, `import { TensorFoldEngine } from ${JSON.stringify(fileURLToPath(new URL('./tensorfold-driver.ts', import.meta.url)))};
 void TensorFoldEngine.start({ binaryPath: ${JSON.stringify(binaryPath)}, expectedSha256: '${await sha256File(binaryPath)}', model: 'org/repo' })
-  .then(() => setTimeout(() => { ${die}; }, 50));
+  .then(() => setTimeout(() => { throw new Error('boom'); }, 50));
 `);
     // Its engine's directory stays behind, so it gets a temp root of its own (short: a socket path is limited).
     const tmp = mkdtempSync(join(tmpdir(), 'cr-'));
     const crashed = spawnSync(process.execPath, [VITE_NODE, '--root', fileURLToPath(new URL('../..', import.meta.url)), script], { env: { ...process.env, TMPDIR: tmp }, encoding: 'utf-8', timeout: 20_000 });
-    expect(die.includes('SIGKILL') ? crashed.signal : crashed.stderr).toContain(die.includes('SIGKILL') ? 'SIGKILL' : 'boom');
+    expect(crashed.stderr).toContain('boom');
     const pid = Number(readFileSync(pidPath, 'utf-8'));
     try {
       await waitUntil(() => !running(pid));
@@ -186,8 +196,8 @@ void TensorFoldEngine.start({ binaryPath: ${JSON.stringify(binaryPath)}, expecte
   }, 30_000);
 
   it('counts a zombie as no longer running', async () => {
-    // The shell's child exits at once, and the `sleep` the shell turns into never reaps it.
-    const parent = spawn('/bin/sh', ['-c', 'true & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    // The shell's child exits after the shell has turned into a `sleep`, which never reaps it.
+    const parent = spawn('/bin/sh', ['-c', 'sleep 0.2 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
     try {
       const pid = Number(await new Promise((resolve) => parent.stdout!.once('data', resolve)));
       await waitUntil(() => !running(pid));
