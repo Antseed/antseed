@@ -18,6 +18,8 @@ const pccs = vi.hoisted(() => ({
   revoked: [] as string[],
   /** Seconds from now to the next update of each document. */
   nextUpdate: { tcb: 0, qe: 0 },
+  /** An answer already prepared waits for this before it arrives. */
+  hold: undefined as Promise<void> | undefined,
 }))
 
 const now = () => Math.floor(Date.now() / 1000)
@@ -38,11 +40,13 @@ vi.mock('@phala/dcap-qvl', () => {
     if (pccs.down) throw new Error('Failed to fetch TCB info: 503')
     const quote = parse(bytes)
     const nextUpdate = (secs: number) => new Date((now() + secs) * 1000).toISOString()
-    return {
+    const answer = {
       tcb_info: JSON.stringify({ fmspc: quote.fmspc, status: pccs.status, revoked: pccs.revoked, nextUpdate: nextUpdate(pccs.nextUpdate.tcb) }),
       qe_identity: JSON.stringify({ nextUpdate: nextUpdate(pccs.nextUpdate.qe) }),
       pck_certificate_chain: chainOf(quote),
     }
+    await pccs.hold
+    return answer
   }
   const verify = (bytes: Uint8Array, collateral: FakeCollateral) => {
     const quote = parse(bytes)
@@ -77,7 +81,7 @@ const check = (over: Partial<FakeQuote> = {}) => verifyQuote(quote(over), undefi
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: START * 1000 })
-  Object.assign(pccs, { fetches: 0, down: false, status: 'UpToDate', revoked: [], nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY } })
+  Object.assign(pccs, { fetches: 0, down: false, status: 'UpToDate', revoked: [], nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY }, hold: undefined })
   // A fresh module, and so an empty cache, per test.
   vi.resetModules()
   ;({ defaultVerifyQuote: verifyQuote } = await import('./caps/tee-tdx.js'))
@@ -172,6 +176,74 @@ describe('TDX collateral cache', () => {
     await expect(verifyQuote(quote(), fromSeller('OutOfDate'), now())).resolves.toMatchObject({ status: 'OutOfDate' })
     await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
     expect(pccs.fetches).toBe(1)
+  })
+
+  describe('with overlapping fetches for one platform', () => {
+    const outcomeOf = (result: ReturnType<typeof check>) => result.then(({ status }) => status, (err: Error) => err.message)
+    /** Start a check that fetches the service's present answer, which only arrives once `arrive` is called. */
+    const startCheck = async () => {
+      let release = () => {}
+      pccs.hold = new Promise((resolve) => { release = resolve })
+      const { fetches } = pccs
+      const outcome = outcomeOf(check())
+      while (pccs.fetches === fetches) await new Promise(setImmediate)
+      return { arrive: () => { release(); return outcome } }
+    }
+    /** Two checks at once, the second started a second later, each with its own state of the service. */
+    const startTwo = async (first: Partial<typeof pccs>, second: Partial<typeof pccs>) => {
+      Object.assign(pccs, first)
+      const one = await startCheck()
+      later(1)
+      Object.assign(pccs, second)
+      return [one, await startCheck()] as const
+    }
+
+    it.each([
+      ['OutOfDate', 'started last', 'arrives first'],
+      ['OutOfDate', 'started last', 'arrives last'],
+      ['OutOfDate', 'started first', 'arrives first'],
+      ['OutOfDate', 'started first', 'arrives last'],
+      ['Certificate is revoked', 'started last', 'arrives first'],
+      ['Certificate is revoked', 'started last', 'arrives last'],
+    ])('does not reuse the passing answer when the one that says %s %s and %s', async (verdict, started, arrives) => {
+      const passing = { status: 'UpToDate', revoked: [] }
+      const rejecting = verdict === 'OutOfDate' ? { status: verdict } : { revoked: ['machine-a'] }
+      const last = started === 'started last'
+      const [one, two] = last ? await startTwo(passing, rejecting) : await startTwo(rejecting, passing)
+      const [pass, reject] = last ? [one, two] : [two, one]
+      if (arrives === 'arrives first') {
+        expect(await reject.arrive()).toBe(verdict)
+        expect(await pass.arrive()).toBe('UpToDate')
+      } else {
+        expect(await pass.arrive()).toBe('UpToDate')
+        expect(await reject.arrive()).toBe(verdict)
+      }
+      Object.assign(pccs, { ...rejecting, hold: undefined })
+      expect(await outcomeOf(check())).toBe(verdict)
+      later(23 * HOUR)
+      expect(await outcomeOf(check())).toBe(verdict)
+      expect(pccs.fetches).toBe(4)
+    })
+
+    it.each([[0, 1], [1, 0]])('still caches when both pass (arriving %i, %i)', async (...order) => {
+      const checks = await startTwo({}, {})
+      pccs.hold = undefined
+      for (const i of order) expect(await checks[i]!.arrive()).toBe('UpToDate')
+      pccs.down = true
+      await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+      expect(pccs.fetches).toBe(2)
+    })
+
+    it('caches again after one of them failed to fetch', async () => {
+      const [passing, failing] = await startTwo({}, { down: true })
+      expect(await failing.arrive()).toBe('Failed to fetch TCB info: 503')
+      expect(await passing.arrive()).toBe('UpToDate')
+      Object.assign(pccs, { down: false, hold: undefined })
+      await check()
+      const { fetches } = pccs
+      await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+      expect(pccs.fetches).toBe(fetches)
+    })
   })
 
   it('fetches each time for a quote without a certificate chain', async () => {

@@ -11,6 +11,12 @@ const MAX_PLATFORMS = 32
 
 /** Collateral fetched from the PCCS that passed a quote, by platform, least recently used first. */
 const cache = new Map<string, { collateral: QuoteCollateral; expiresAt: number }>()
+/**
+ * The fetch started last for each platform, while it runs. Only that one may fill the cache, and none
+ * that ran while another fetch rejected a quote: overlapping answers can arrive in any order, and an
+ * older one must not outlive a rejection.
+ */
+const newestFetch = new Map<string, symbol>()
 
 const nowSecs = () => Math.floor(Date.now() / 1000)
 
@@ -39,7 +45,8 @@ function expiryOf({ tcb_info, qe_identity }: QuoteCollateral, fetchedAt: number)
  */
 export async function verifyWithPlatformCollateral(dcap: Dcap, quote: Buffer): Promise<VerifiedReport> {
   const platform = platformOf(dcap, quote)
-  const cached = platform && cache.get(platform.key)
+  if (!platform) return dcap.verify(quote, await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote), nowSecs())
+  const cached = cache.get(platform.key)
   if (cached) {
     cache.delete(platform.key)
     const now = nowSecs()
@@ -57,14 +64,25 @@ export async function verifyWithPlatformCollateral(dcap: Dcap, quote: Buffer): P
     }
   }
 
-  const collateral = await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote)
-  const now = nowSecs()
-  const verified = dcap.verify(quote, collateral, now)
-  if (platform && isTcbAcceptable(verified.status)) {
-    cache.delete(platform.key)
-    cache.set(platform.key, { collateral, expiresAt: expiryOf(collateral, now) })
-    const [oldest] = cache.keys()
-    if (cache.size > MAX_PLATFORMS && oldest !== undefined) cache.delete(oldest)
+  const thisFetch = Symbol()
+  newestFetch.set(platform.key, thisFetch)
+  let collateral: QuoteCollateral | undefined
+  let accepted = false
+  try {
+    collateral = await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote)
+    const now = nowSecs()
+    const verified = dcap.verify(quote, collateral, now)
+    accepted = isTcbAcceptable(verified.status)
+    if (accepted && newestFetch.get(platform.key) === thisFetch) {
+      cache.delete(platform.key)
+      cache.set(platform.key, { collateral, expiresAt: expiryOf(collateral, now) })
+      const [oldest] = cache.keys()
+      if (cache.size > MAX_PLATFORMS && oldest !== undefined) cache.delete(oldest)
+    }
+    return verified
+  } finally {
+    const rejected = collateral !== undefined && !accepted
+    if (rejected) cache.delete(platform.key)
+    if (rejected || newestFetch.get(platform.key) === thisFetch) newestFetch.delete(platform.key)
   }
-  return verified
 }
