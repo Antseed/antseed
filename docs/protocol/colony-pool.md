@@ -1208,8 +1208,11 @@ The buyer accepts only if all of these hold:
   executed); each entry's hash matches its digest and path. PCR 12 is not
   empty. The log may run past the quote: nothing signs those later entries, so
   they are not counted as verified, and can only cause a refusal.
-- Every entry is an allowed (path, digest) pair of the reference, except reads
-  (never executions) of paths matching its data patterns (`*`, `?`). Nothing
+- Every entry is an allowed (path, digest, executed) triple of the reference,
+  where `executed` is `true` for PCR 12 and `false` for PCR 10. A file listed
+  only as read is refused when executed, and one listed only as executed is
+  refused when read; a file used both ways is listed twice. The exception is
+  reads (never executions) of paths matching its data patterns (`*`, `?`). Nothing
   under `/run/sealed-code/`, where the sealed service's code is unpacked, is
   excused by a pattern.
 - No entry is a measurement violation.
@@ -1235,6 +1238,27 @@ for that image.
 
 The **reference** (boot PCR values, allowed entries, data patterns) is the
 buyer's own choice, and is never taken from the pool or the worker.
+
+### Recording a reference again
+
+`files` entries used to be `[path, digest]`. The verifier now refuses a
+reference that holds one, and the old entries cannot be converted: they do not
+say what was executed, and setting the flag by guesswork, or listing both
+values, would allow what was never approved.
+
+Take `imaLog` from a boot of the image that you trust, never from a worker you
+are about to judge with the result. Each line reads
+`<pcr> <template hash> ima-ng <digest> <path>`, and gives
+`[path, digest, executed]`:
+
+- `path` is everything after the digest, spaces included;
+- `digest` is the `algorithm:hex` field, unchanged;
+- `executed` is `true` when `<pcr>` is 12 and `false` when it is 10.
+
+Keep a pair listed under both registers as two entries. Keep only the pairs
+your old reference listed, unless you mean to approve more. `bootPcrs` and
+`dataPaths` do not change. An earlier verifier ignores the third element, so
+the new reference can be in place before the upgrade.
 
 What this does not cover:
 
