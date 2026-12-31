@@ -367,7 +367,9 @@ antseed gateway key policy set <keyId> --max-input-price 0.3 --max-output-price 
 
 Allow only sellers you trust, because a seller reports the tokens it bills.
 
-The key needs a spend limit, because a seller is paid before you are. If a payment then fails to settle, the client doesn't get the answer, which waits a day for another payment by the same payer. A payer with four unpaid answers gets no more, but one client can have many Canton parties, so only the key's limit bounds what unpaid and failed answers can cost you.
+The key needs a spend limit, because a seller is paid before you are. Without an active key that has one, clients get a `503` and are not asked to pay.
+
+If the first attempt to settle a payment is refused, its client doesn't get the answer. For a day, the same payer can still buy it with another payment. If the outcome of an attempt is unknown, the answer stays with that payment, even if the payment is refused later. Another payment then buys a new answer, which costs you again. A payer with four unpaid answers gets no more, but one client can have many Canton parties, so only the key's limit bounds what unpaid and failed answers can cost you.
 
 Leave room in that limit. Each request [holds](/docs/gateway/budgets#how-spend-is-counted) the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) until a minute after it ends, so a limit of $5 is enough for about 16 at once.
 
@@ -388,7 +390,7 @@ On an installed server, put the file in `/etc/antseed`, readable by the `antseed
 
 - **Payment:** in [USDCx](https://developers.circle.com/xreserve/references/supported-blockchains-and-domains), which USDC backs one to one. `payTo` needs a transfer preapproval for it, and should not be used by another x402 service: a payment doesn't say which service it is for.
 - **Price:** each model has a fixed price per request. Here, an answer is estimated to cost you up to $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20. It costs more if a seller reports more tokens.
-- **Facilitator:** for example `https://facilitator.ftptech.xyz`. It has to list `exact` for `canton:mainnet` in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. The gateway asks again when the facilitator's answer to a settlement got lost. If the payment had settled, that second answer has to be `invalid_exact_canton_payment_already_settled` with the `transaction`. The scheme doesn't require this, so check it: without it, the client has paid for nothing.
+- **Facilitator:** for example `https://facilitator.ftptech.xyz`. It gets signed payments, so plain `http` is only for one on the same computer, and redirects are not followed. It has to list `exact` for `canton:mainnet` in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. The gateway asks again when the facilitator's answer to a settlement got lost. If the payment had settled, that second answer has to be `invalid_exact_canton_payment_already_settled` with the `transaction`. The scheme doesn't require this, so check it: without it, the client has paid for nothing.
 - **Requests:** text only, on `/v1/chat/completions`, with `model`, `messages` and `max_tokens`, and optionally `temperature` and `top_p`. Others are refused, and so are streamed answers. The gateway works on up to 100 paid requests at once.
 - **Address:** `--host` has to be `127.0.0.1` (the default), `::1`, `0.0.0.0` or `::`, because the gateway sends each sold request to itself. It doesn't start with another one.
 - **Your own nginx:** set `large_client_header_buffers 4 32k`. A payment is a header of about 10 KB.
@@ -400,7 +402,11 @@ The flow is standard x402 v2:
 2. It sends the request again with a signed `PAYMENT-SIGNATURE` header. The gateway checks the payment and gets the answer from a seller.
 3. Once the payment settles on Canton, the client gets the answer, with a `PAYMENT-RESPONSE` header.
 
-If no seller answers, the client pays nothing. After a `402`, the client signs a new payment. After a `503` or a lost connection, it sends the same request with the same `PAYMENT-SIGNATURE` again. x402 client libraries sign a new payment for every call, so the client has to keep that header itself. If the payment has settled, the client gets its answer, for up to a day and as long as the file still sells the request. The client signs a new payment only if the old one has expired without charging its wallet.
+If no seller answers, the client pays nothing. x402 client libraries sign a new payment for every call, so a client that doesn't want to pay twice has to keep its `PAYMENT-SIGNATURE` header itself:
+
+- **`5xx` or a lost connection:** the client sends the same request with the same `PAYMENT-SIGNATURE` again. If the payment has settled, it gets its answer, for up to a day, even if you have changed the file since.
+- **`402` to a request with a payment:** `error` says why. `duplicate_settlement` and `invalid_exact_canton_payment_already_settled` mean that the payment was used before. To get the answer that it bought, the client sends the original request with the same `PAYMENT-SIGNATURE`. After a day, it has to ask you.
+- **A new payment:** the client signs one only after it has checked on Canton that the last one has expired without charging its wallet. The status of a response doesn't prove that.
 
 Before you refund a payment, wait a day, because until then its client can still get the answer. Then look for its ledger transaction in the gateway's log: there is a line with `tx=…` each time the gateway sends the answer. Such a line doesn't prove that the answer arrived.
 
