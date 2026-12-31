@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { classifySellerStream, isEmptyAnswer, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, SseStreamTracker, type StreamAnswerState, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
 import { repeatSseFrameBeyondInspectionLimit } from './proxy-test-support.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
@@ -90,6 +90,55 @@ test('after a ping, complete data this cannot read is an answer; framing in line
       assert.equal(state(first + body), 'unfinished', name)
       if (!name.endsWith('cut short')) assert.equal(state(`${first}${body}data: [DONE]\n\n`), 'empty', `${name}, with an end`)
     }
+  }
+})
+
+test('after a ping, familiar lines with no blank line between them amount to what the same events do', () => {
+  const chunk = (delta: object, finish_reason: string | null = null, index = 0) => ({ choices: [{ index, delta, finish_reason }] })
+  const [role, partial, stop] = [chunk({ role: 'assistant', content: '' }), chunk({ content: 'partial' }), chunk({}, 'stop')]
+  const started = { type: 'message_start', message: { role: 'assistant', content: [] } }
+  const stopped = (stop_reason: string | null) => ({ type: 'message_delta', delta: { stop_reason } })
+  const text = { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hello' } }
+  const words = { type: 'response.output_text.delta', delta: 'hello' }
+  const completed = { type: 'response.completed', response: { status: 'completed', output: [] } }
+  const end = { type: 'message_stop' }
+  const big = 'x'.repeat(4 * 1024 * 1024 + 1)
+  const cases: Array<[string, StreamAnswerState, unknown[]]> = [
+    ['chat text with no finish reason', 'unfinished', [role, partial]],
+    ['one of two choices finished', 'unfinished', [partial, chunk({ content: 'other' }, null, 1), stop]],
+    ['both choices finished', 'answered', [partial, chunk({ content: 'other' }, null, 1), stop, chunk({}, 'stop', 1)]],
+    ['chat text and [DONE]', 'answered', [role, partial, '[DONE]']],
+    ['a finished chat answer with nothing in it', 'empty', [role, stop]],
+    ['chat cut at the output cap', 'answered', [role, chunk({}, 'length')]],
+    ['more choices than are tracked', 'answered', [partial, ...Array.from({ length: 65 }, (_, index) => chunk({}, null, index))]],
+    ['chat text and an unknown object', 'unfinished', [partial, { type: 'vendor.custom' }]],
+    ['chat text and a line too large to read', 'answered', [partial, big]],
+    ['an empty chat line and one too large to read', 'answered', [role, big]],
+    ['a message with nothing in it', 'empty', [started, stopped('end_turn'), end]],
+    ['a message with nothing in it and no last event', 'empty', [started, stopped('end_turn')]],
+    ['a message with no stop reason', 'unfinished', [started, stopped(null)]],
+    ['a message with text and no end', 'unfinished', [started, text]],
+    ['a message with text', 'answered', [started, text, stopped('end_turn'), end]],
+    ['a message cut at the output cap', 'answered', [started, stopped('max_tokens'), end]],
+    ['a response with text and no end', 'unfinished', [words, words]],
+    ['a response with nothing in it', 'empty', [{ type: 'response.created', response: {} }, completed]],
+    ['a response with text', 'answered', [words, completed]],
+  ]
+  const data = (event: unknown) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n`
+  for (const first of ['data: {"type":"ping"}\n\n', 'event: ping\ndata: {}\n\n']) {
+    for (const [name, state, events] of cases) {
+      const lines = summarize(Buffer.from(`${first}${events.map(data).join('')}\n`))
+      assert.equal(lines.streamState, state, name)
+      assert.deepEqual(lines, summarize(Buffer.from(`${first}${events.map((event) => `${data(event)}\n`).join('')}`)), name)
+    }
+    // Two groups of lines, or lines and events, are one stream.
+    assert.equal(summarize(Buffer.from(`${first}${data(role)}${data(partial)}\n${data(stop)}${data(role)}\n`)).streamState, 'answered')
+    assert.equal(summarize(Buffer.from(`${first}${data(role)}${data(partial)}\n${data(stop)}\n`)).streamState, 'answered')
+    assert.equal(summarize(Buffer.from(`${first}${data(stop)}\n${data(role)}${data(chunk({ content: 'other' }, null, 1))}\n`)).streamState, 'unfinished')
+    // Last lines with no blank line after them did not arrive whole.
+    assert.equal(summarize(Buffer.from(`${first}${data(stop)}\n${data(partial)}${data(partial)}`)).streamState, 'empty')
+    // Lines of one larger event count for nothing on their own.
+    assert.equal(summarize(Buffer.from(`${first}data: {"choices":[{"index":0,"delta":{"role":"assistant"}}],"last":\n${data(end)}data: }\n\n`)).streamState, 'unfinished')
   }
 })
 

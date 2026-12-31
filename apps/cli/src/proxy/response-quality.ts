@@ -212,6 +212,12 @@ class ChatChoices {
     else if (!this.finishedByIndex.has(index)) this.finishedByIndex.set(index, false)
   }
 
+  /** Adds the choices of another reading. */
+  merge(other: ChatChoices): void {
+    for (const [index, finished] of other.finishedByIndex) this.feed(index, finished ? 'finished' : null)
+    this.overflowed ||= other.overflowed
+  }
+
   get ended(): boolean {
     return this.finishedByIndex.size > 0 && (this.overflowed || [...this.finishedByIndex.values()].every(Boolean))
   }
@@ -257,6 +263,10 @@ function carriesNoAnswer(event: Json): boolean {
 
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
+
+function isAnthropicStreamEvent(event: Json): boolean {
+  return typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])
+}
 
 /**
  * The type an event has from its `event:` line, when its data leaves its own
@@ -432,14 +442,18 @@ type LineReading = {
   parsedAny: boolean
   /** At least one completed non-empty, non-`[DONE]` line after the first failed to parse as JSON (distinguishes pretty-printed closing lines from line-delimited streams). */
   hasNonJsonLine: boolean
-  /** One of them was the `[DONE]` marker. */
-  sawDone: boolean
+  /** One of them ends the stream: the `[DONE]` marker, or its protocol's end event. */
+  ended: boolean
   /** One of them reports a failure. */
   error: boolean
   /** One of them was too large to buffer: unread content counts as present. */
   unread: boolean
   /** One of them does more than frame the stream, or is no JSON object at all. */
   beyondFraming: boolean
+  /** One of them is an event of an Anthropic message stream. */
+  anthropicStream: boolean
+  choices: ChatChoices
+  /** What they contain, `choices` included. */
   content: AnswerContent
   finishReason: FinishReason | null
 }
@@ -460,7 +474,7 @@ export class SseStreamTracker {
   private readonly choices = new ChatChoices()
   /** What the complete events contained. */
   private readonly content = new AnswerContent(this.choices)
-  /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
+  /** What arrived in a last event with no blank line after it. */
   private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
   private sawEvent = false
@@ -593,15 +607,18 @@ export class SseStreamTracker {
       this.expectOptionalSpace = true
       // The first line is read on its own once a second one shows the event has several.
       if (this.dataLineCount === 1) {
+        const choices = new ChatChoices()
         this.lines = {
           firstLineStatus: 'other',
           parsedAny: false,
           hasNonJsonLine: false,
-          sawDone: false,
+          ended: false,
           error: false,
           unread: false,
           beyondFraming: false,
-          content: new AnswerContent(),
+          anthropicStream: false,
+          choices,
+          content: new AnswerContent(choices),
           finishReason: null,
         }
         this.readFirstLine(this.data)
@@ -674,16 +691,18 @@ export class SseStreamTracker {
     }
     if (this.linesStandAlone(pending, name)) {
       const lines = this.lines
-      if (closed && !FRAMING_EVENTS.has(name)) {
-        // How a chat stream ended is in the line itself, even when it carries none of the answer.
-        this.beyondFraming ||= lines ? lines.beyondFraming || lines.unread || lines.finishReason !== null : this.data.text.trim() !== ''
-      }
+      if (closed && !FRAMING_EVENTS.has(name)) this.beyondFraming ||= lines ? lines.beyondFraming : this.data.text.trim() !== ''
       if (!lines) return
       if (lines.error) this.hasError = true
-      if (closed && lines.sawDone) this.ended = true
-      this.loose.merge(lines.content)
-      if (lines.unread) this.loose.answered = true
       this.finishReason = lines.finishReason ?? this.finishReason
+      const content = closed ? this.content : this.loose
+      content.merge(lines.content)
+      if (lines.unread) content.answered = true
+      if (!closed) return
+      // Complete lines say as much as complete events: one too large to read ends the stream, as such an event does.
+      this.choices.merge(lines.choices)
+      this.anthropicStream ||= lines.anthropicStream
+      this.ended ||= lines.ended || lines.unread
       return
     }
     if (pending?.kind === 'overflow') {
@@ -744,7 +763,7 @@ export class SseStreamTracker {
     const text = line.text.trim()
     if (text === '') return false
     if (text === '[DONE]') {
-      lines.sawDone = true
+      lines.ended = true
       return false
     }
     // Not a whole JSON object on its own: part of one event spread over lines.
@@ -756,6 +775,8 @@ export class SseStreamTracker {
     }
     lines.parsedAny = true
     if (isStreamError(event)) lines.error = true
+    if (isAnthropicStreamEvent(event)) lines.anthropicStream = true
+    if (endsStream(event)) lines.ended = true
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
     return true
@@ -769,7 +790,7 @@ export class SseStreamTracker {
       this.beyondFraming = true
       if (!this.hasError && !endsStream(event)) this.sawAnswerEvent = true
     }
-    if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
+    if (isAnthropicStreamEvent(event)) this.anthropicStream = true
     this.content.feed(event)
     if (endsStream(event)) this.ended = true
     const reason = finishReasonOfEvent(event)

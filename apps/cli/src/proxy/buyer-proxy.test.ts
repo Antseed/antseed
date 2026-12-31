@@ -7993,11 +7993,18 @@ test('the client never sees a translated stream of a seller tried early that fai
   assert.deepEqual(wrong, [])
 })
 
-test('a ping before output of an unknown format changes nothing: a stream of pings alone is no answer, any other is', async () => {
+test('after a ping, output of an unknown format is an answer; pings alone, and familiar lines that are unfinished or empty, are not', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-ping-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
   const typed = 'data: {"type":"ping"}\n\n'
   const named = 'event: ping\ndata: {}\n\n'
   const end = 'data: [DONE]\n\n'
   const lines = 'data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\ndata: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n'
+  const data = (...events: unknown[]) => events.map((event) => `data: ${JSON.stringify(event)}\n`).join('')
+  const chunk = (delta: object, finish_reason: string | null = null, index = 0) => ({ choices: [{ index, delta, finish_reason }] })
+  const [role, partial] = [chunk({ role: 'assistant', content: '' }), chunk({ content: 'partial' })]
+  const started = { type: 'message_start', message: { role: 'assistant', content: [] } }
+  const stopped = (stop_reason: string) => ({ type: 'message_delta', delta: { stop_reason } })
   // `failures`: what an ordinary request adds to the seller's record.
   const cases: Array<{ chunks: string[]; answers: boolean; failures: number; protocols?: ServiceApiProtocol[] }> = [
     ...[typed, named].flatMap((ping) => [
@@ -8008,6 +8015,11 @@ test('a ping before output of an unknown format changes nothing: a stream of pin
       { chunks: [ping], answers: false, failures: 1 },
       { chunks: [ping, end], answers: false, failures: 0 },
       { chunks: [ping, 'event: token\ndata: hel'], answers: false, failures: 1 },
+      ...[data(role, partial), data(role, partial, chunk({ content: 'other' }, null, 1), chunk({}, 'stop'))].map((batch) => (
+        { chunks: [`${ping}${batch}\n`], answers: false, failures: 1, protocols: ['openai-chat-completions' as const] })),
+      ...[data(started, stopped('end_turn'), { type: 'message_stop' }), data(started, stopped('end_turn'))].map((batch) => (
+        { chunks: [`${ping}${batch}\n`], answers: false, failures: 0, protocols: ['anthropic-messages' as const] })),
+      { chunks: [`${ping}${data(started, stopped('max_tokens'), { type: 'message_stop' })}\n`], answers: true, failures: 0, protocols: ['anthropic-messages'] },
     ]),
     { chunks: [`${typed}${lines}\n`], answers: true, failures: 0, protocols: ['openai-chat-completions'] },
     { chunks: [`${typed}${lines}`, '\n'], answers: true, failures: 0, protocols: ['openai-chat-completions'] },
@@ -8038,13 +8050,29 @@ test('a ping before output of an unknown format changes nothing: a stream of pin
           return { ...start, body: Buffer.from(sent.join('')) }
         }
         attempts.length = 0
-        const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { model: 'gpt-5', stream: true, ...body } }))
+        const before = sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0
+        const request = () => makeProxyRequest({ path, body: { model: 'gpt-5', stream: true, ...body } })
+        const res = await invokeProxy(proxy, request())
         const own = answers || !early
         const got: unknown[] = [res.statusCode, res.body, attempts.map((peerId) => (peerId === cheap.peerId ? 'first' : 'usual')).join()]
         const expected: unknown[] = [200, own ? chunks.join('') : `${typed}data: usual\n\n`, own ? 'first' : 'first,usual']
         if (!early) {
           got.push(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0)
           expected.push(failures)
+        } else {
+          // Its record, as a restarted buyer reads it.
+          Object.assign(proxy as any, { _stateDir: dir, _stateFile: join(dir, 'buyer.state.json') })
+          ;(proxy as any)._queuePeerStateWrite()
+          await (proxy as any)._flushPeerState()
+          const restarted = new BuyerProxy({ port: 0, dataDir: dir, node: { router: null } as any, now: clock.now })
+          await (restarted as any)._hydratePeersFromStateFile()
+          got.push((healthOf(restarted, cheap)?.cooldownUntil ?? 0) > clock.now(), sellerHealthOf(restarted, cheap, clock.now()).failures > before)
+          // An empty answer that ends as it should shows that the seller is up, so it only counts against it for the model.
+          expected.push(failures > 0, !answers)
+          attempts.length = 0
+          await invokeProxy(proxy, request())
+          got.push(attempts[0] === cheap.peerId ? 'first' : 'usual')
+          expected.push(answers ? 'first' : 'usual')
         }
         if (JSON.stringify(got) !== JSON.stringify(expected)) wrong.push(`${protocol}, ${early ? 'early' : 'ordinary'}, ${JSON.stringify(chunks)}: ${JSON.stringify(got)}`)
       }
