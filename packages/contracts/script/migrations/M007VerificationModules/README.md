@@ -1,6 +1,6 @@
 # M007 — Verification modules (V2)
 
-Deploys the whole V2 verification system, the core and its three modules (KBF, TEE, billing), and wires what its owner can wire alone. It does not touch the
+Deploys the whole V2 verification system, the core and its three modules (KBF, TEE, integrity), and wires what its owner can wire alone. It does not touch the
 emissions gate, the points policy registry, the M003 contracts, staking or the protocol registry.
 
 | Nonce | Contract | Constructor |
@@ -10,7 +10,7 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
 | N+2 | `AntseedVerificationRewards` | `(emissionsGate, V2_MINTER_ID, owner)` |
 | N+3 | `AntseedKbfAuditsV2` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
 | N+4 | `AntseedTeeAttestationAudits` | `(auditorRegistry, identityRegistry, owner)` |
-| N+5 | `AntseedBillingAudits` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
+| N+5 | `AntseedIntegrityAudits` | `(auditorRegistry, rewards, sellerPools, identityRegistry, owner)` |
 
 - **Auditor registry:** who may audit, in which role, and where their rewards go. A module moves to another
   auditor registry with `setAuditorRegistry`, which also drops the reports still waiting for a quorum. Only
@@ -30,11 +30,12 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
   With exactly two operators, a revocation can lack a second reporter when the seller later becomes one operator's
   own; the attestation then ends when the owner calls `clearAttestation`, or when it expires, at the latest after two
   epochs by default. For now auditors attest only sellers that sell directly with their own wallet, not seller contracts.
-- **Billing audits (slot 2):** whether a seller bills what it served. One auditor confirms a tokenizer
+- **Integrity audits (slot 2):** the checks that are not statistical: whether a seller bills what it served, and,
+  once the owner turns those checks on, whether its reasoning signatures are genuine. One auditor confirms a tokenizer
   mismatch, which compares exact counts; every other check needs reports from two payout addresses. A live FAULT cuts
-  the seller and the buyer alike and cancels every module's bonus. An observe-only check makes no FAULT. The cuts of a seller's faulted services add up, to 100% at most. Billing never gives a bonus.
+  the seller and the buyer alike and cancels every module's bonus. An observe-only check makes no FAULT. The cuts of a seller's faulted services add up, to 100% at most. Integrity never gives a bonus.
 
-Another module takes a free slot later, without a new core. The billing checks start with these settings:
+Another module takes a free slot later, without a new core. The integrity checks start with these settings:
 
 | Bit | Check | Cut | Auditors |
 |---|---|---|---|
@@ -43,9 +44,14 @@ Another module takes a free slot later, without a new core. The billing checks s
 | 2 | impossible cache counts | none, observe only | 2 |
 | 3 | claim overcharge | none, observe only | 2 |
 | 4 | tokenizer mismatch | 50% | 1 |
+| 5 | reasoning signature, Anthropic | off | none |
+| 6 | reasoning signature, OpenAI | off | none |
+| 7 | reasoning signature, Google | off | none |
 
-The owner changes a check's cut and its number of auditors with `setCheck`. Bits 5 to 15 are free: the owner configures one with
-`setCheck`, without a new contract.
+The owner changes a check's cut and its number of auditors with `setCheck`, which also turns on a signature check:
+start it at penalty 0 with two auditors, since a maker's answer is not signed and one auditor can't prove it. Any
+penalty above 0 also cancels the seller's bonuses. Bits 8 to 15 are free and are configured the same way, without a
+new contract.
 
 N is `VERIFICATION_V2_DEPLOYMENT_NONCE`: the deployer's next nonce when M007 first runs, and the
 same N on every later run, never the nonce the deployer has by then. All six are deployed from
@@ -76,7 +82,7 @@ transaction, setting the rewards start epoch reverts, and a new `--dry-run` and 
 the contracts already deployed. The runner compares each deployed contract's code with the local build and checks its
 constructor wiring and owner. Once the history record exists it checks only what can never change, so a
 new owner, or a module moved to another auditor registry, never breaks a later run. The deployment counts as active only once
-KBF, TEE and billing hold slots 0, 1 and 2 and the rewards have a start epoch. The runner then writes the history record `007-verification-modules`, adds
+KBF, TEE and integrity hold slots 0, 1 and 2 and the rewards have a start epoch. The runner then writes the history record `007-verification-modules`, adds
 the six contracts to `current.json` and regenerates the node's contract addresses
 (`verificationV2DeployBlock` is the auditor registry's block, the first of the six).
 
@@ -94,7 +100,7 @@ The wiring only fills what is still unset:
 | Setting | Set only while |
 |---|---|
 | Module slots 0, 1 and 2 | the slot is empty |
-| KBF and billing on the rewards | the audit is not allowed and the rewards are off (a stopped audit stays stopped) |
+| KBF and integrity on the rewards | the audit is not allowed and the rewards are off (a stopped audit stays stopped) |
 | Rewards start epoch | the rewards are off |
 
 Once the history record exists, the runner never wires again, so an audit the owner stopped or rewards
@@ -114,8 +120,8 @@ In the same broadcast, from `VERIFICATION_OWNER`:
    cuts the seller but cancels no bonus, neither KBF's own SAME bonus nor another module's.
 2. **TEE in slot 1**: enabled, both cap floors 10,000 and `canRevokeBonuses` false, so a TEE report never cuts anybody's
    points, and at most +25% (2,500 bps) for each side.
-3. **Billing in slot 2**: enabled, both cap floors 0, no bonus on either side, and `canRevokeBonuses` true.
-4. **KBF and billing as rewards audits**: `setAudit(kbf, true)` and `setAudit(billing, true)`, then
+3. **Integrity in slot 2**: enabled, both cap floors 0, no bonus on either side, and `canRevokeBonuses` true.
+4. **KBF and integrity as rewards audits**: `setAudit(kbf, true)` and `setAudit(integrity, true)`, then
    `setRewardsStartEpoch(epoch)`. Every allowed audit credits into one pool per epoch, split by credits alone.
    Rewards start in `rewards.firstEpoch()`. The rewards contract takes no start epoch in the past, so a run resumed
    after that epoch starts them in the current one. The epoch is read at the broadcast: if a new epoch began since the
@@ -133,7 +139,7 @@ change no points. Do them in this order:
    role the payout applies at once only in that order; set after the roles, it applies from the next epoch.
    Only the payout address can claim its rewards, so it must be able to call `rewards.claimAuditorReward` itself: a
    wallet, a Safe, or a contract made for it.
-   `setAuditorRoles` sets the whole mask, so include the roles an auditor already has: KBF is 1, TEE 2 and billing 4,
+   `setAuditorRoles` sets the whole mask, so include the roles an auditor already has: KBF is 1, TEE 2 and integrity 4,
    so 7 for all three. Check that `rewards.rewardsStartEpoch()` is no later than the epoch
    the gate switch below takes effect. Budget of an epoch nobody earned credits in simply stays unminted.
 2. **Emissions gate owner:** give the V2 rewards contract a minter under the new id, and stop the V1
@@ -232,7 +238,7 @@ Limits around the points policy swap:
 - A read of many sellers goes out as several multicalls, so for one refresh around the swap it can span two blocks.
 - Keep `kbf.requiredReports(SAME)` at 1: the CLI does not send a second `SAME`.
 - After an owner clears a verdict, auditors audit that service again from the next epoch.
-- A KBF or billing report signed before an owner clears a verdict still counts when it is sent in the same epoch, so
+- A KBF or integrity report signed before an owner clears a verdict still counts when it is sent in the same epoch, so
   no auditor may send a colleague's older signed reports after a clear.
 - When an agent goes back to an earlier owner within one epoch and another owner was TEE-confirmed in between, the same
   attestation counts again from the next epoch, or at once after the owner calls `clearAttestation`.
@@ -247,5 +253,5 @@ So a local run must advance one epoch after the bootstrap before it can expect c
   still report NONE. Buyers need no release for TEE beyond the one step 4 above asks for: they read the registry's
   combined multiplier.
 - **Pausing a module:** `verificationRegistry.setModuleEnabled(slot, false)`. Live results count again when it is re-enabled.
-- **Another auditor registry:** move every module (`setAuditorRegistry`) in the same Safe batch. While KBF and billing name
+- **Another auditor registry:** move every module (`setAuditorRegistry`) in the same Safe batch. While KBF and integrity name
   different ones, the CLI refuses to run or submit.

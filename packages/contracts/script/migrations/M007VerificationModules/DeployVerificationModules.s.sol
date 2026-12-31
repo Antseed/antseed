@@ -8,7 +8,7 @@ import { IAntseedEpochSchedule } from "../../../interfaces/IAntseedEpochSchedule
 import { AntseedAuditorRegistry } from "../../../verification/AntseedAuditorRegistry.sol";
 import { AntseedVerificationRegistry } from "../../../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../../../verification/AntseedVerificationRewards.sol";
-import { AntseedBillingAudits } from "../../../verification/modules/AntseedBillingAudits.sol";
+import { AntseedIntegrityAudits } from "../../../verification/modules/AntseedIntegrityAudits.sol";
 import { AntseedKbfAuditsV2 } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
 
@@ -25,9 +25,9 @@ interface IM007UsageAccounting {
 ///         N+2 `AntseedVerificationRewards(emissionsGate, V2_MINTER_ID, owner)`
 ///         N+3 `AntseedKbfAuditsV2(auditorRegistry, rewards, sellerPools, identityRegistry, owner)`
 ///         N+4 `AntseedTeeAttestationAudits(auditorRegistry, identityRegistry, owner)`
-///         N+5 `AntseedBillingAudits(auditorRegistry, rewards, sellerPools, identityRegistry, owner)`
+///         N+5 `AntseedIntegrityAudits(auditorRegistry, rewards, sellerPools, identityRegistry, owner)`
 ///         then, in the same broadcast, the wiring the verification owner can do itself: KBF, TEE and
-///         billing in slots 0, 1 and 2 of the verification registry, KBF and billing as audits on the
+///         integrity in slots 0, 1 and 2 of the verification registry, KBF and integrity as audits on the
 ///         rewards contract, and the rewards start epoch. The rewards always start (in the rewards
 ///         contract's `firstEpoch`), so once the gate gives the V2 minter a share, no epoch has a budget but
 ///         no started rewards. Every setting is logged as set, in place or kept.
@@ -48,7 +48,7 @@ contract M007DeployVerificationModules is Script {
 
     uint8 public constant KBF_SLOT = 0;
     uint8 public constant TEE_SLOT = 1;
-    uint8 public constant BILLING_SLOT = 2;
+    uint8 public constant INTEGRITY_SLOT = 2;
 
     struct Config {
         uint256 chainId;
@@ -67,7 +67,7 @@ contract M007DeployVerificationModules is Script {
         AntseedVerificationRewards rewards;
         AntseedKbfAuditsV2 kbf;
         AntseedTeeAttestationAudits tee;
-        AntseedBillingAudits billing;
+        AntseedIntegrityAudits integrity;
     }
 
     function run() external returns (Deployment memory) {
@@ -100,9 +100,9 @@ contract M007DeployVerificationModules is Script {
         g.maxBuyerBonusBps = 2_500;
     }
 
-    /// @notice Billing's guardrails: it may cut both sides to 0 and cancel every module's bonus, and never
+    /// @notice Integrity's guardrails: it may cut both sides to 0 and cancel every module's bonus, and never
     ///         gives a bonus of its own.
-    function billingGuardrails() public pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
+    function integrityGuardrails() public pure returns (AntseedVerificationRegistry.ModuleGuardrails memory g) {
         g.enabled = true;
         g.canRevokeBonuses = true;
     }
@@ -123,7 +123,7 @@ contract M007DeployVerificationModules is Script {
             rewards: AntseedVerificationRewards(p[2]),
             kbf: AntseedKbfAuditsV2(p[3]),
             tee: AntseedTeeAttestationAudits(p[4]),
-            billing: AntseedBillingAudits(p[5])
+            integrity: AntseedIntegrityAudits(p[5])
         });
         address gate = IM007UsageAccounting(config.usageAccounting).emissionsGate();
         if (p[0].code.length == 0) _rejectEarlierDeployment(config, gate);
@@ -133,7 +133,7 @@ contract M007DeployVerificationModules is Script {
         _deploy(config, p, gate);
         _setSlot(d.verificationRegistry, KBF_SLOT, "KBF", p[3], defaultGuardrails());
         _setSlot(d.verificationRegistry, TEE_SLOT, "TEE", p[4], teeGuardrails());
-        _setSlot(d.verificationRegistry, BILLING_SLOT, "billing", p[5], billingGuardrails());
+        _setSlot(d.verificationRegistry, INTEGRITY_SLOT, "integrity", p[5], integrityGuardrails());
         _wireRewards(d);
         vm.stopBroadcast();
 
@@ -160,7 +160,7 @@ contract M007DeployVerificationModules is Script {
                 created = address(new AntseedTeeAttestationAudits(p[0], config.identityRegistry, config.owner));
             } else {
                 created = address(
-                    new AntseedBillingAudits(p[0], p[2], config.sellerPools, config.identityRegistry, config.owner)
+                    new AntseedIntegrityAudits(p[0], p[2], config.sellerPools, config.identityRegistry, config.owner)
                 );
             }
             require(created == p[i], "M007: unexpected address");
@@ -204,7 +204,7 @@ contract M007DeployVerificationModules is Script {
     function _wireRewards(Deployment memory d) private {
         AntseedVerificationRewards rewards = d.rewards;
         _allowAudit(rewards, address(d.kbf), "KBF");
-        _allowAudit(rewards, address(d.billing), "billing");
+        _allowAudit(rewards, address(d.integrity), "integrity");
         uint256 epoch = rewards.emissionsGate().currentEpoch();
         uint256 firstEpoch = rewards.firstEpoch();
         _setRewardsStart(rewards, epoch < firstEpoch ? firstEpoch : epoch);
@@ -265,13 +265,15 @@ contract M007DeployVerificationModules is Script {
         require(address(d.tee.identityRegistry()) == config.identityRegistry, "M007: wrong TEE identity registry");
 
         require(
-            address(d.billing.auditorRegistry()) == address(d.auditorRegistry), "M007: wrong billing auditor registry"
+            address(d.integrity.auditorRegistry()) == address(d.auditorRegistry),
+            "M007: wrong integrity auditor registry"
         );
-        require(d.billing.emissionsGate() == gate, "M007: wrong billing gate");
-        require(address(d.billing.rewards()) == address(d.rewards), "M007: wrong billing rewards");
-        require(address(d.billing.sellerPools()) == config.sellerPools, "M007: wrong billing seller pools");
+        require(d.integrity.emissionsGate() == gate, "M007: wrong integrity gate");
+        require(address(d.integrity.rewards()) == address(d.rewards), "M007: wrong integrity rewards");
+        require(address(d.integrity.sellerPools()) == config.sellerPools, "M007: wrong integrity seller pools");
         require(
-            address(d.billing.identityRegistry()) == config.identityRegistry, "M007: wrong billing identity registry"
+            address(d.integrity.identityRegistry()) == config.identityRegistry,
+            "M007: wrong integrity identity registry"
         );
 
         _checkOwner(address(d.auditorRegistry), config.owner);
@@ -279,7 +281,7 @@ contract M007DeployVerificationModules is Script {
         _checkOwner(address(d.rewards), config.owner);
         _checkOwner(address(d.kbf), config.owner);
         _checkOwner(address(d.tee), config.owner);
-        _checkOwner(address(d.billing), config.owner);
+        _checkOwner(address(d.integrity), config.owner);
 
         // Whether an audit is still allowed is the owner's call. That the rewards started is not: a V2 minter
         // share without started rewards would leave epochs whose budget nobody can earn.
@@ -350,7 +352,7 @@ contract M007DeployVerificationModules is Script {
             "AntseedVerificationRewards",
             "AntseedKbfAuditsV2",
             "AntseedTeeAttestationAudits",
-            "AntseedBillingAudits"
+            "AntseedIntegrityAudits"
         ];
         for (uint256 i; i < CONTRACT_COUNT; ++i) {
             console2.log(

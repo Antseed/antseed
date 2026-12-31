@@ -85,7 +85,7 @@ const TS_TYPES: Record<string, Record<string, TypedDataField[]>> = {
 };
 
 /** Types the contracts have and no TypeScript signs yet. Move one to `TS_TYPES` when its client is added. */
-const UNSIGNED_TYPES = ['BillingAudit', 'ServiceBillingResult', 'TeeAudit'];
+const UNSIGNED_TYPES = ['IntegrityAudit', 'ServiceIntegrityResult', 'TeeAudit'];
 
 const TS_DOMAINS = [
   makeChannelsDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),

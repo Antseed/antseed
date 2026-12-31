@@ -5,10 +5,10 @@ import { IERC1271 } from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
-import { AntseedBillingAudits, BillingCodes } from "../../../verification/modules/AntseedBillingAudits.sol";
+import { AntseedIntegrityAudits, IntegrityCodes } from "../../../verification/modules/AntseedIntegrityAudits.sol";
 import { AntseedKbfAuditsV2, ModelCheckCodes } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
-import { BillingPenalties } from "./BillingPenalties.sol";
+import { IntegrityPenalties } from "./IntegrityPenalties.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
 
@@ -38,14 +38,14 @@ contract SubmitAuditsTest is ActivityTestBase {
 
     AntseedKbfAuditsV2.ModelVerdict private constant SAME = AntseedKbfAuditsV2.ModelVerdict.SAME;
     AntseedKbfAuditsV2.ModelVerdict private constant DIFF = AntseedKbfAuditsV2.ModelVerdict.DIFF;
-    AntseedBillingAudits.BillingVerdict private constant CLEAN = AntseedBillingAudits.BillingVerdict.CLEAN;
-    AntseedBillingAudits.BillingVerdict private constant FAULT = AntseedBillingAudits.BillingVerdict.FAULT;
+    AntseedIntegrityAudits.IntegrityVerdict private constant CLEAN = AntseedIntegrityAudits.IntegrityVerdict.CLEAN;
+    AntseedIntegrityAudits.IntegrityVerdict private constant FAULT = AntseedIntegrityAudits.IntegrityVerdict.FAULT;
     AntseedTeeAttestationAudits.TeeLevel private constant REVOKE = AntseedTeeAttestationAudits.TeeLevel.NONE;
     AntseedTeeAttestationAudits.TeeLevel private constant FULL = AntseedTeeAttestationAudits.TeeLevel.FULL_STACK;
 
     MockERC8004Registry private identity;
     AntseedKbfAuditsV2 private kbf;
-    AntseedBillingAudits private billing;
+    AntseedIntegrityAudits private integrity;
     AntseedTeeAttestationAudits private tee;
 
     address private auditorA;
@@ -68,19 +68,19 @@ contract SubmitAuditsTest is ActivityTestBase {
         kbf = new AntseedKbfAuditsV2(
             address(registry), address(rewards), address(pools), address(identity), address(this)
         );
-        billing = new AntseedBillingAudits(
+        integrity = new AntseedIntegrityAudits(
             address(registry), address(rewards), address(pools), address(identity), address(this)
         );
-        BillingPenalties.enable(billing);
+        IntegrityPenalties.enable(integrity);
         tee = new AntseedTeeAttestationAudits(address(registry), address(identity), address(this));
         rewards.setAudit(address(kbf), true);
-        rewards.setAudit(address(billing), true);
+        rewards.setAudit(address(integrity), true);
         _startRewards();
 
         (auditorA, keyA) = makeAddrAndKey("auditor-a");
         (auditorB, keyB) = makeAddrAndKey("auditor-b");
         (auditorA2, keyA2) = makeAddrAndKey("auditor-a2");
-        allRoles = registry.ROLE_KBF() | registry.ROLE_BILLING() | registry.ROLE_TEE_ATTESTATION();
+        allRoles = registry.ROLE_KBF() | registry.ROLE_INTEGRITY() | registry.ROLE_TEE_ATTESTATION();
         registry.setAuditorPayout(auditorA2, auditorA);
         _addAuditor(auditorA, allRoles);
         _addAuditor(auditorB, allRoles);
@@ -137,16 +137,16 @@ contract SubmitAuditsTest is ActivityTestBase {
         );
     }
 
-    function _signBilling(uint256 key, address module, AntseedBillingAudits.BillingAudit memory a) private view {
+    function _signIntegrity(uint256 key, address module, AntseedIntegrityAudits.IntegrityAudit memory a) private view {
         bytes memory rows;
         for (uint256 i; i < a.serviceResults.length; ++i) {
-            AntseedBillingAudits.ServiceBillingResult memory r = a.serviceResults[i];
+            AntseedIntegrityAudits.ServiceIntegrityResult memory r = a.serviceResults[i];
             rows = abi.encodePacked(
                 rows,
                 keccak256(
                     abi.encode(
                         keccak256(
-                            "ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
+                            "ServiceIntegrityResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
                         ),
                         r.agentId,
                         r.serviceHash,
@@ -157,7 +157,7 @@ contract SubmitAuditsTest is ActivityTestBase {
             );
         }
         bytes32 typeHash = keccak256(
-            "BillingAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceBillingResult[] serviceResults)ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
+            "IntegrityAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceIntegrityResult[] serviceResults)ServiceIntegrityResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
         );
         a.signature = _sign(
             key,
@@ -224,35 +224,35 @@ contract SubmitAuditsTest is ActivityTestBase {
         return _models(_diff(keyA, EVIDENCE_A), _diff(keyB, EVIDENCE_B));
     }
 
-    function _billing(uint256 key, AntseedBillingAudits.BillingVerdict verdict, uint16 flags, bytes32 evidenceHash)
-        private
-        view
-        returns (AntseedBillingAudits.BillingAudit memory a)
-    {
+    function _integrity(
+        uint256 key,
+        AntseedIntegrityAudits.IntegrityVerdict verdict,
+        uint16 flags,
+        bytes32 evidenceHash
+    ) private view returns (AntseedIntegrityAudits.IntegrityAudit memory a) {
         a.auditor = vm.addr(key);
         a.epoch = EPOCH;
         a.modelHash = MODEL;
         a.evidenceHash = evidenceHash;
         a.evidenceUri = URI;
-        a.serviceResults = new AntseedBillingAudits.ServiceBillingResult[](1);
-        a.serviceResults[0] = AntseedBillingAudits.ServiceBillingResult(agentId, SERVICE, verdict, flags);
-        _signBilling(key, address(billing), a);
+        a.serviceResults = new AntseedIntegrityAudits.ServiceIntegrityResult[](1);
+        a.serviceResults[0] = AntseedIntegrityAudits.ServiceIntegrityResult(agentId, SERVICE, verdict, flags);
+        _signIntegrity(key, address(integrity), a);
     }
 
-    function _bills(AntseedBillingAudits.BillingAudit memory first, AntseedBillingAudits.BillingAudit memory second)
-        private
-        pure
-        returns (AntseedBillingAudits.BillingAudit[] memory audits)
-    {
-        audits = new AntseedBillingAudits.BillingAudit[](2);
+    function _bills(
+        AntseedIntegrityAudits.IntegrityAudit memory first,
+        AntseedIntegrityAudits.IntegrityAudit memory second
+    ) private pure returns (AntseedIntegrityAudits.IntegrityAudit[] memory audits) {
+        audits = new AntseedIntegrityAudits.IntegrityAudit[](2);
         audits[0] = first;
         audits[1] = second;
     }
 
-    function _jointFault() private view returns (AntseedBillingAudits.BillingAudit[] memory) {
+    function _jointFault() private view returns (AntseedIntegrityAudits.IntegrityAudit[] memory) {
         return _bills(
-            _billing(keyA, FAULT, BillingCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_A),
-            _billing(keyB, FAULT, BillingCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_B)
+            _integrity(keyA, FAULT, IntegrityCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_A),
+            _integrity(keyB, FAULT, IntegrityCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_B)
         );
     }
 
@@ -289,9 +289,9 @@ contract SubmitAuditsTest is ActivityTestBase {
         kbf.submitModelAudits(audits);
     }
 
-    function _send(AntseedBillingAudits.BillingAudit[] memory audits) private {
+    function _send(AntseedIntegrityAudits.IntegrityAudit[] memory audits) private {
         vm.prank(sender);
-        billing.submitBillingAudits(audits);
+        integrity.submitIntegrityAudits(audits);
     }
 
     function _send(AntseedTeeAttestationAudits.TeeAudit[] memory audits) private {
@@ -304,7 +304,7 @@ contract SubmitAuditsTest is ActivityTestBase {
         _send(audits);
     }
 
-    function _refused(AntseedBillingAudits.BillingAudit[] memory audits, bytes4 error) private {
+    function _refused(AntseedIntegrityAudits.IntegrityAudit[] memory audits, bytes4 error) private {
         vm.expectRevert(error);
         _send(audits);
     }
@@ -318,9 +318,9 @@ contract SubmitAuditsTest is ActivityTestBase {
         return uint8(kbf.liveModelVerdict(agentId, SERVICE));
     }
 
-    function _billingVerdict() private view returns (uint8) {
-        AntseedBillingAudits.BillingServiceStatus memory s = billing.serviceStatus(agentId, SERVICE);
-        return billing.currentEpoch() < s.validUntilEpoch ? uint8(s.verdict) : 0;
+    function _integrityVerdict() private view returns (uint8) {
+        AntseedIntegrityAudits.IntegrityServiceStatus memory s = integrity.serviceStatus(agentId, SERVICE);
+        return integrity.currentEpoch() < s.validUntilEpoch ? uint8(s.verdict) : 0;
     }
 
     // ── KBF ──
@@ -359,7 +359,7 @@ contract SubmitAuditsTest is ActivityTestBase {
         kbf.submitModelAudits(audits);
 
         // Another module's role is not enough.
-        _addAuditor(outsider, registry.ROLE_BILLING() | registry.ROLE_TEE_ATTESTATION());
+        _addAuditor(outsider, registry.ROLE_INTEGRITY() | registry.ROLE_TEE_ATTESTATION());
         vm.prank(outsider);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         kbf.submitModelAudits(audits);
@@ -401,7 +401,7 @@ contract SubmitAuditsTest is ActivityTestBase {
         audits[1].epoch = EPOCH + 1;
         _refused(audits, invalid);
         audits = _jointDiff();
-        _signModel(keyB, address(billing), audits[1]);
+        _signModel(keyB, address(integrity), audits[1]);
         _refused(audits, invalid);
 
         // All or none: the valid first audit of every refused batch left nothing behind.
@@ -577,58 +577,58 @@ contract SubmitAuditsTest is ActivityTestBase {
         kbf.submitModelAudits(audits);
     }
 
-    // ── billing ──
+    // ── integrity ──
 
     function test_jointFault_confirmsAndCreditsEachSigner() public {
-        AntseedBillingAudits.BillingAudit[] memory audits = _jointFault();
-        uint16 flags = BillingCodes.FAULT_OUTPUT_OVERBILL;
-        uint256 round = billing.reportRound(agentId, SERVICE);
-        vm.expectEmit(address(billing));
-        emit AntseedBillingAudits.ServiceBillingAudited(
+        AntseedIntegrityAudits.IntegrityAudit[] memory audits = _jointFault();
+        uint16 flags = IntegrityCodes.FAULT_OUTPUT_OVERBILL;
+        uint256 round = integrity.reportRound(agentId, SERVICE);
+        vm.expectEmit(address(integrity));
+        emit AntseedIntegrityAudits.ServiceIntegrityAudited(
             agentId, SERVICE, auditorA, auditorA, MODEL, FAULT, flags, round, 1, 2
         );
-        vm.expectEmit(address(billing));
-        emit AntseedBillingAudits.BillingModelAudited(MODEL, auditorA, EPOCH, EVIDENCE_A, URI, 1);
-        vm.expectEmit(address(billing));
-        emit AntseedBillingAudits.ServiceBillingAudited(
+        vm.expectEmit(address(integrity));
+        emit AntseedIntegrityAudits.IntegrityModelAudited(MODEL, auditorA, EPOCH, EVIDENCE_A, URI, 1);
+        vm.expectEmit(address(integrity));
+        emit AntseedIntegrityAudits.ServiceIntegrityAudited(
             agentId, SERVICE, auditorB, auditorB, MODEL, FAULT, flags, round, 2, 2
         );
-        vm.expectEmit(address(billing));
-        emit AntseedBillingAudits.BillingModelAudited(MODEL, auditorB, EPOCH, EVIDENCE_B, URI, 1);
+        vm.expectEmit(address(integrity));
+        emit AntseedIntegrityAudits.IntegrityModelAudited(MODEL, auditorB, EPOCH, EVIDENCE_B, URI, 1);
         _send(audits);
 
-        assertEq(_billingVerdict(), uint8(FAULT));
+        assertEq(_integrityVerdict(), uint8(FAULT));
         // The same bundle again keeps the fault and earns nothing.
         _send(audits);
-        assertEq(_billingVerdict(), uint8(FAULT));
-        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000, "one fault");
-        assertEq(billing.creditedAudits(EPOCH, auditorA, MODEL), 1);
-        assertEq(billing.creditedAudits(EPOCH, auditorB, MODEL), 1);
-        assertEq(billing.creditedAudits(EPOCH, sender, MODEL), 0);
+        assertEq(_integrityVerdict(), uint8(FAULT));
+        assertEq(integrity.liveEffect(agentId).sellerCapBps, 5_000, "one fault");
+        assertEq(integrity.creditedAudits(EPOCH, auditorA, MODEL), 1);
+        assertEq(integrity.creditedAudits(EPOCH, auditorB, MODEL), 1);
+        assertEq(integrity.creditedAudits(EPOCH, sender, MODEL), 0);
     }
 
-    function test_billing_theSignatureCoversEveryService() public {
+    function test_integrity_theSignatureCoversEveryService() public {
         bytes32 other = keccak256("other service");
-        AntseedBillingAudits.BillingAudit[] memory audits = new AntseedBillingAudits.BillingAudit[](1);
-        audits[0] = _billing(keyA, CLEAN, 0, EVIDENCE_A);
-        audits[0].serviceResults = new AntseedBillingAudits.ServiceBillingResult[](2);
-        audits[0].serviceResults[0] = AntseedBillingAudits.ServiceBillingResult(agentId, SERVICE, CLEAN, 0);
-        audits[0].serviceResults[1] = AntseedBillingAudits.ServiceBillingResult(
-            agentId, other, AntseedBillingAudits.BillingVerdict.UNDETERMINED, 0
+        AntseedIntegrityAudits.IntegrityAudit[] memory audits = new AntseedIntegrityAudits.IntegrityAudit[](1);
+        audits[0] = _integrity(keyA, CLEAN, 0, EVIDENCE_A);
+        audits[0].serviceResults = new AntseedIntegrityAudits.ServiceIntegrityResult[](2);
+        audits[0].serviceResults[0] = AntseedIntegrityAudits.ServiceIntegrityResult(agentId, SERVICE, CLEAN, 0);
+        audits[0].serviceResults[1] = AntseedIntegrityAudits.ServiceIntegrityResult(
+            agentId, other, AntseedIntegrityAudits.IntegrityVerdict.UNDETERMINED, 0
         );
-        _signBilling(keyA, address(billing), audits[0]);
+        _signIntegrity(keyA, address(integrity), audits[0]);
         audits[0].serviceResults[1].verdict = CLEAN;
         _refused(audits, AntseedVerificationModuleBase.InvalidSignature.selector);
-        _signBilling(keyA, address(billing), audits[0]);
+        _signIntegrity(keyA, address(integrity), audits[0]);
         _send(audits);
-        assertEq(_billingVerdict(), uint8(CLEAN));
-        assertEq(uint8(billing.serviceStatus(agentId, other).verdict), uint8(CLEAN));
+        assertEq(_integrityVerdict(), uint8(CLEAN));
+        assertEq(uint8(integrity.serviceStatus(agentId, other).verdict), uint8(CLEAN));
     }
 
-    function test_billing_refusesBadBatches() public {
+    function test_integrity_refusesBadBatches() public {
         bytes4 invalid = AntseedVerificationModuleBase.InvalidSignature.selector;
-        _refused(new AntseedBillingAudits.BillingAudit[](0), AntseedVerificationModuleBase.InvalidValue.selector);
-        AntseedBillingAudits.BillingAudit[] memory audits = _jointFault();
+        _refused(new AntseedIntegrityAudits.IntegrityAudit[](0), AntseedVerificationModuleBase.InvalidValue.selector);
+        AntseedIntegrityAudits.IntegrityAudit[] memory audits = _jointFault();
         audits[1].auditor = auditorA2;
         _refused(audits, invalid);
         audits = _jointFault();
@@ -638,10 +638,10 @@ contract SubmitAuditsTest is ActivityTestBase {
         audits[1].serviceResults[0].serviceHash = bytes32(uint256(2));
         _refused(audits, invalid);
         audits = _jointFault();
-        audits[1].serviceResults[0].verdict = AntseedBillingAudits.BillingVerdict.UNDETERMINED;
+        audits[1].serviceResults[0].verdict = AntseedIntegrityAudits.IntegrityVerdict.UNDETERMINED;
         _refused(audits, invalid);
         audits = _jointFault();
-        audits[1].serviceResults[0].faultFlags = BillingCodes.FAULT_INPUT_OVERBILL;
+        audits[1].serviceResults[0].faultFlags = IntegrityCodes.FAULT_INPUT_OVERBILL;
         _refused(audits, invalid);
         audits = _jointFault();
         audits[1].modelHash = keccak256("another-model");
@@ -653,104 +653,104 @@ contract SubmitAuditsTest is ActivityTestBase {
         audits[1].epoch = EPOCH + 1;
         _refused(audits, invalid);
         audits = _jointFault();
-        _signBilling(keyB, address(kbf), audits[1]);
+        _signIntegrity(keyB, address(kbf), audits[1]);
         _refused(audits, invalid);
 
         audits = _jointFault();
         vm.prank(outsider);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        billing.submitBillingAudits(audits);
+        integrity.submitIntegrityAudits(audits);
         registry.setAuditorRoles(auditorB, 0);
         _refused(audits, AntseedVerificationModuleBase.NotAuditor.selector);
         _enterEpoch(EPOCH + 1, 0);
-        _refused(audits, AntseedBillingAudits.EpochChanged.selector);
-        assertEq(billing.creditedAudits(EPOCH, auditorA, MODEL), 0);
+        _refused(audits, AntseedIntegrityAudits.EpochChanged.selector);
+        assertEq(integrity.creditedAudits(EPOCH, auditorA, MODEL), 0);
     }
 
-    function test_billing_reportsThatDoNotConfirm() public {
-        AntseedBillingAudits.BillingAudit memory first =
-            _billing(keyA, FAULT, BillingCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_A);
+    function test_integrity_reportsThatDoNotConfirm() public {
+        AntseedIntegrityAudits.IntegrityAudit memory first =
+            _integrity(keyA, FAULT, IntegrityCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_A);
         uint256 snapshot = vm.snapshotState();
-        _send(_bills(first, _billing(keyB, FAULT, BillingCodes.FAULT_INPUT_OVERBILL, EVIDENCE_B)));
-        assertEq(_billingVerdict(), uint8(AntseedBillingAudits.BillingVerdict.NONE), "different checks");
+        _send(_bills(first, _integrity(keyB, FAULT, IntegrityCodes.FAULT_INPUT_OVERBILL, EVIDENCE_B)));
+        assertEq(_integrityVerdict(), uint8(AntseedIntegrityAudits.IntegrityVerdict.NONE), "different checks");
         vm.revertToState(snapshot);
-        _send(_bills(first, _billing(keyA2, FAULT, BillingCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_B)));
-        assertEq(_billingVerdict(), uint8(AntseedBillingAudits.BillingVerdict.NONE), "one payout");
+        _send(_bills(first, _integrity(keyA2, FAULT, IntegrityCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_B)));
+        assertEq(_integrityVerdict(), uint8(AntseedIntegrityAudits.IntegrityVerdict.NONE), "one payout");
         vm.revertToState(snapshot);
-        _send(_bills(first, _billing(keyB, CLEAN, 0, EVIDENCE_B)));
-        assertEq(_billingVerdict(), uint8(CLEAN), "fault and clean");
+        _send(_bills(first, _integrity(keyB, CLEAN, 0, EVIDENCE_B)));
+        assertEq(_integrityVerdict(), uint8(CLEAN), "fault and clean");
     }
 
     /// @dev An auditor may send another auditor's audit of its own seller.
-    function test_billing_theSenderMayOwnTheSeller() public {
+    function test_integrity_theSenderMayOwnTheSeller() public {
         identity.setOwner(agentId, sender);
-        AntseedBillingAudits.BillingAudit[] memory audits = new AntseedBillingAudits.BillingAudit[](1);
-        audits[0] = _billing(keyB, CLEAN, 0, EVIDENCE_B);
-        uint256 round = billing.reportRound(agentId, SERVICE);
-        vm.expectEmit(address(billing));
-        emit AntseedBillingAudits.ServiceBillingAudited(
+        AntseedIntegrityAudits.IntegrityAudit[] memory audits = new AntseedIntegrityAudits.IntegrityAudit[](1);
+        audits[0] = _integrity(keyB, CLEAN, 0, EVIDENCE_B);
+        uint256 round = integrity.reportRound(agentId, SERVICE);
+        vm.expectEmit(address(integrity));
+        emit AntseedIntegrityAudits.ServiceIntegrityAudited(
             agentId, SERVICE, auditorB, auditorB, MODEL, CLEAN, 0, round, 1, 1
         );
         _send(audits);
-        assertEq(_billingVerdict(), uint8(CLEAN));
+        assertEq(_integrityVerdict(), uint8(CLEAN));
     }
 
-    function test_billing_ownAuditNeedsNoSignature() public {
-        AntseedBillingAudits.BillingAudit[] memory audits = new AntseedBillingAudits.BillingAudit[](1);
-        audits[0] = _billing(keyA, CLEAN, 0, EVIDENCE_A);
+    function test_integrity_ownAuditNeedsNoSignature() public {
+        AntseedIntegrityAudits.IntegrityAudit[] memory audits = new AntseedIntegrityAudits.IntegrityAudit[](1);
+        audits[0] = _integrity(keyA, CLEAN, 0, EVIDENCE_A);
         audits[0].signature = "";
-        vm.expectEmit(address(billing));
-        emit AntseedBillingAudits.BillingModelAudited(MODEL, auditorA, EPOCH, EVIDENCE_A, URI, 1);
+        vm.expectEmit(address(integrity));
+        emit AntseedIntegrityAudits.IntegrityModelAudited(MODEL, auditorA, EPOCH, EVIDENCE_A, URI, 1);
         vm.prank(auditorA);
-        billing.submitBillingAudits(audits);
-        assertEq(_billingVerdict(), uint8(CLEAN));
-        assertEq(billing.creditedAudits(EPOCH, auditorA, MODEL), 1);
+        integrity.submitIntegrityAudits(audits);
+        assertEq(_integrityVerdict(), uint8(CLEAN));
+        assertEq(integrity.creditedAudits(EPOCH, auditorA, MODEL), 1);
     }
 
-    function test_billing_ownAuditNextToASignedOne() public {
-        AntseedBillingAudits.BillingAudit[] memory audits = _jointFault();
+    function test_integrity_ownAuditNextToASignedOne() public {
+        AntseedIntegrityAudits.IntegrityAudit[] memory audits = _jointFault();
         audits[0].signature = "";
         vm.prank(auditorA);
-        billing.submitBillingAudits(audits);
-        assertEq(_billingVerdict(), uint8(FAULT));
-        assertEq(billing.creditedAudits(EPOCH, auditorA, MODEL), 1);
-        assertEq(billing.creditedAudits(EPOCH, auditorB, MODEL), 1);
+        integrity.submitIntegrityAudits(audits);
+        assertEq(_integrityVerdict(), uint8(FAULT));
+        assertEq(integrity.creditedAudits(EPOCH, auditorA, MODEL), 1);
+        assertEq(integrity.creditedAudits(EPOCH, auditorB, MODEL), 1);
     }
 
-    function test_billing_anothersAuditNeedsItsAuditorsSignature() public {
+    function test_integrity_anothersAuditNeedsItsAuditorsSignature() public {
         bytes4 invalid = AntseedVerificationModuleBase.InvalidSignature.selector;
-        AntseedBillingAudits.BillingAudit[] memory audits = _jointFault();
+        AntseedIntegrityAudits.IntegrityAudit[] memory audits = _jointFault();
         audits[0].signature = "";
         // `auditorA`'s own unsigned audit, sent by somebody else.
         _refused(audits, invalid);
         audits[1].signature = "";
         vm.expectRevert(invalid);
         vm.prank(auditorA);
-        billing.submitBillingAudits(audits);
-        _signBilling(keyA, address(billing), audits[1]);
+        integrity.submitIntegrityAudits(audits);
+        _signIntegrity(keyA, address(integrity), audits[1]);
         vm.expectRevert(invalid);
         vm.prank(auditorA);
-        billing.submitBillingAudits(audits);
+        integrity.submitIntegrityAudits(audits);
         // A shared payout address does not replace the signature.
         audits[1].auditor = auditorA2;
         audits[1].signature = "";
         vm.expectRevert(invalid);
         vm.prank(auditorA);
-        billing.submitBillingAudits(audits);
-        assertEq(billing.creditedAudits(EPOCH, auditorA, MODEL), 0);
+        integrity.submitIntegrityAudits(audits);
+        assertEq(integrity.creditedAudits(EPOCH, auditorA, MODEL), 0);
     }
 
-    function test_billing_refusesASenderWithoutTheRole() public {
-        AntseedBillingAudits.BillingAudit[] memory audits = _jointFault();
+    function test_integrity_refusesASenderWithoutTheRole() public {
+        AntseedIntegrityAudits.IntegrityAudit[] memory audits = _jointFault();
         // Another module's role is not enough.
         _addAuditor(outsider, registry.ROLE_KBF() | registry.ROLE_TEE_ATTESTATION());
         vm.prank(outsider);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        billing.submitBillingAudits(audits);
+        integrity.submitIntegrityAudits(audits);
         audits[0].auditor = outsider;
         vm.prank(outsider);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        billing.submitBillingAudits(audits);
+        integrity.submitIntegrityAudits(audits);
     }
 
     // ── TEE ──
@@ -901,7 +901,7 @@ contract SubmitAuditsTest is ActivityTestBase {
     function test_tee_refusesASenderWithoutTheRole() public {
         AntseedTeeAttestationAudits.TeeAudit[] memory audits = _jointTee(keyA, keyB, FULL);
         // Another module's role is not enough.
-        _addAuditor(outsider, registry.ROLE_KBF() | registry.ROLE_BILLING());
+        _addAuditor(outsider, registry.ROLE_KBF() | registry.ROLE_INTEGRITY());
         vm.prank(outsider);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
         tee.submitTeeAttestations(audits);
