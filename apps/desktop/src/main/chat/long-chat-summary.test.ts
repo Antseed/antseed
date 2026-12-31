@@ -34,7 +34,7 @@ type Seller = {
   failSummaries?: boolean;
   /** How long each reply takes in ms. */
   replyMs?: number;
-  /** The models the gateway lists, by window. Each then counts the prompt itself, and refuses one that is too long. */
+  /** The models the gateway lists, by window. Each then counts the prompt itself, and refuses one that is too long. Changed later, it is another seller's window, which the list doesn't show. */
   windows?: Record<string, number>;
   /** How many old questions the chat has, of about 9,000 tokens each. */
   old?: number;
@@ -79,12 +79,15 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   const shown: string[] = [];
   /** Everything each message carried. */
   const bodies: string[] = [];
+  /** The longest reply each message asked for. */
+  const replyLimits: number[] = [];
+  const announced = { ...windows };
   let summaries = 0;
   let toolRounds = 0;
   const server = createServer(async (req, res) => {
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
-      return json(200, { data: Object.entries(windows).map(([model, window]) => ({
+      return json(200, { data: Object.entries(announced).map(([model, window]) => ({
         id: model, type: 'text', context_length: window, architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] },
       })) });
     }
@@ -97,6 +100,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const asked = /question \w+/.exec(JSON.stringify(body.messages.at(-1)?.content))?.[0];
     const question = asked ?? (tools && 'question A');
     const summary = raw.includes('<conversation>');
+    if (!summary) replyLimits.push(body.max_tokens);
     requests.push(summary ? 'summary' : String(question));
     if (unserved?.()) return json(400, { error: { message: 'no seller for this', type: 'invalid_request_error' } });
     const failure = summary ? summaryFailures[requests.filter((request) => request === 'summary').length - 1] : undefined;
@@ -179,6 +183,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     results: () => readFileSync(manager.getSessionFile()!, 'utf8').trim().split('\n').map((line) => (JSON.parse(line) as { message?: { role: string; content: Array<{ text: string }> } }).message)
       .filter((message) => message?.role === 'toolResult').map((message) => message!.content.map((block) => block.text).join('')),
     bodies,
+    replyLimits,
     engine,
     /** As the Telegram bridge sends: without the window's privacy options. */
     send: (question: string) => engine.sendMessageStream(id, question),
@@ -373,10 +378,10 @@ test('with summaries turned off in the settings, a refused message fails without
 });
 
 /** A chat whose question A is answered with this many tool calls at once, each reading a file of so many tokens. A summary usually keeps 8,000 tokens in its window, and the model answers within 16,000. */
-const readingChat = async (t: TestContext, calls: number, tokens: number) => {
+const readingChat = async (t: TestContext, calls: number, tokens: number, seller: Seller = { windows: { m: 32_000 } }) => {
   const files = Array.from({ length: calls }, (_, n) => path.join(home, `answer-${n}.txt`));
   files.forEach((file, n) => writeFileSync(file, `${'a line of the answer that is a bit longer\n'.repeat(tokens * 4 / 42)}exact value ${n}`));
-  const chat = await longChat(t, { old: 3, windows: { m: 32_000 }, tools: files.map((file) => ({ name: 'read', arguments: { path: file } })) });
+  const chat = await longChat(t, { old: 3, ...seller, tools: files.map((file) => ({ name: 'read', arguments: { path: file } })) });
   return { chat, files };
 };
 
@@ -390,11 +395,31 @@ test('a refused turn goes on with what its last tools answered in full, also whe
   }
 });
 
+test('a refused turn goes on with a shorter reply when what its last tools answered leaves no room for a full one', async (t) => {
+  const { chat, files } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, strict: true });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['question A', 'question A', 'summary', 'summary', 'question A']);
+  for (const n of files.keys()) assert.ok(chat.bodies.at(-1)!.includes(`exact value ${n}`));
+  assert.deepEqual(chat.replyLimits.slice(0, 2), [16_384, 16_384]);
+  assert.ok(chat.replyLimits[2]! >= 4_000 && chat.replyLimits[2]! < 12_000, String(chat.replyLimits[2]));
+  // Only for that turn: the next message gets a full reply again.
+  assert.equal((await chat.send('question B')).ok, true);
+  assert.equal(chat.replyLimits.at(-1), 16_384);
+});
+
+test('a refused turn fails, without a summary, when what its last tools answered leaves no room for a useful reply', async (t) => {
+  const { chat } = await readingChat(t, 5, 11_200, { windows: { m: 64_000 }, strict: true });
+  assert.equal((await chat.send('question A')).ok, false);
+  await sleep(300);
+  assert.deepEqual(chat.requests, ['question A', 'question A']);
+});
+
 test('a refused turn fails, without a summary, when what its last tools answered does not fit', async (t) => {
   const { chat } = await readingChat(t, 4, 9_000);
   const { ok, error } = await chat.send('question A');
   assert.equal(ok, false);
-  assert.match(error!, /maximum context length/);
+  assert.match(error!, /model with a larger context window/);
   await sleep(300);
   assert.deepEqual(chat.requests, ['question A', 'question A']);
 });
@@ -514,28 +539,30 @@ test('a chat refused although it seems to fit keeps less than usual after its su
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question B']);
 });
 
-test('no summary is paid for a message that none makes fit, and a model that refused one is not asked again', async (t) => {
-  const small = { old: 3, sizes: [6_000, 6_000, 6_000], windows: { m: 16_000 } };
-  const tooLong = async (chat: Awaited<ReturnType<typeof longChat>>, question: string) => {
+test('no summary is paid for a message that none makes fit, and the chat says so each time it is refused', async (t) => {
+  const chat = await longChat(t, { old: 3, sizes: [6_000, 6_000, 6_000], windows: { m: 16_000 } });
+  for (const question of ['question A', 'question B', 'question C']) {
     const earlier = chat.requests.length;
-    const { ok, error } = await chat.send(question);
+    const { ok, error, stopReason } = await chat.send(`${question} `.padEnd(60_000, 'a'));
     assert.equal(ok, false);
     assert.match(error!, /model with a larger context window/);
-    assert.deepEqual(chat.requests.slice(earlier), []);
-  };
-  const long = await longChat(t, small);
-  // Asked once: in Auto, another seller may take more than the announced window.
-  assert.equal((await long.send('question A '.padEnd(60_000, 'a'))).ok, false);
-  assert.deepEqual(long.requests, ['question A']);
-  await tooLong(long, 'question B '.padEnd(60_000, 'b'));
-  assert.equal((await long.reopened()).length, 2);
+    // The window shows this one.
+    assert.equal(stopReason?.message, error);
+    assert.deepEqual(chat.requests.slice(earlier), [question]);
+  }
+  assert.equal((await chat.reopened()).length, 3);
+});
 
-  // This seller also counts the reply, which the app learns from its first refusal.
-  const strict = await longChat(t, { ...small, strict: true });
-  assert.equal((await strict.send('question A '.padEnd(24_000, 'a'))).ok, false);
-  assert.equal(strict.requests.at(-1), 'question A');
-  // Also once the messages since then make the chat longer.
-  for (let again = 0; again < 4; again++) await tooLong(strict, 'question B '.padEnd(24_000, 'b'));
+test('after a refusal, the next message is still sent, and a seller with a larger window answers it', async (t) => {
+  const windows = { m: 16_000 };
+  const chat = await longChat(t, { old: 3, sizes: [6_000, 6_000, 6_000], windows });
+  assert.equal((await chat.send('question A '.padEnd(60_000, 'a'))).ok, false);
+  // The same model in Auto, now answered by another seller. The list still shows the smaller window.
+  windows.m = 64_000;
+  const { ok, error } = await chat.send('question B');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['question A', 'question B']);
+  assert.deepEqual((await chat.reopened()).slice(1), ['question B', 'reply to question B']);
 });
 
 test('quitting during the summary keeps the question in the chat, and lets a reply on its way finish', async (t) => {

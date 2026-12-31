@@ -67,15 +67,12 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
-  answeredSinceSummary,
   chatTokenLimits,
-  justRefusedAsTooLong,
   makeGatewayModel,
-  needsSummary,
-  planSummary,
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
+import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, planSummary } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
@@ -121,7 +118,7 @@ import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
-import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
+import type { ChatAiReplyMetaPayload, ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -231,6 +228,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     // Every event of this run's reply names its send too, so a stopped run's
     // late block, delta or tool event can't land in a newer send's reply.
     const emitRunEvent = runEventEmitter(sendToRenderer, options);
+    const emitReplyMeta = (payload: Pick<ChatAiReplyMetaPayload, 'meta' | 'replacedTurns'>) => emitRunEvent('chat:ai-reply-meta', { conversationId, ...payload });
     const trimmedMessage = userMessage.trim();
     const requestedPermissionMode: ChatPermissionMode | null = (
       permissionModeInput === 'manual' || permissionModeInput === 'full'
@@ -589,7 +587,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'turn_start') {
         emitRunEvent('chat:ai-stream-start', { conversationId, turn: turnIndex });
-        emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
+        emitReplyMeta({ meta: { service: replyModel, ...routeMeta() } });
         turnIndex += 1;
         return;
       }
@@ -773,7 +771,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
           replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
-          if (failedTurns.length > 0) emitRunEvent('chat:ai-reply-meta', { conversationId, meta: {}, replacedTurns: failedTurns });
+          if (failedTurns.length > 0) emitReplyMeta({ meta: {}, replacedTurns: failedTurns });
           failedTurns = [];
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
           pendingAssistantMessage = mergeAssistantMessagesForUi(
@@ -864,10 +862,11 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       const images = effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined;
       // The question, counted before it is sent, and saved when it isn't, with the privacy mode a stopped reply would name.
       const question = (): UserMessage => Object.assign({ role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() }, { meta: routeMeta() });
-      type SummaryOutcome = 'summarized' | 'failed' | 'too long' | 'nothing';
+      type SummaryOutcome = 'summarized' | 'failed' | 'nothing';
       /** Summarizes the chat so that `next` fits after it, or without it the turn that was just refused, if a summary can do that. */
       const summarize = async (next?: typeof question): Promise<SummaryOutcome> => {
         let outcome: SummaryOutcome = 'failed';
+        let nextModel = gatewayModel;
         const stop = () => {
           session.abortCompaction();
           // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
@@ -876,20 +875,23 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         const attempt = new AbortController();
         signal.addEventListener('abort', stop, { once: true });
         try {
+          // The turn may still run on a shorter reply, after an earlier summary.
+          session.agent.setModel(gatewayModel);
           const plan = planSummary(session, next?.());
-          if (typeof plan !== 'number') outcome = plan;
+          if (!plan) outcome = 'nothing';
           else {
-            settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan } });
+            settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan.keepRecentTokens } });
             // On the agent only: the session's own `setModel` would save it as the chat's model.
             session.agent.setModel(endedBy(gatewayModel, attempt.signal));
             await session.compact();
             outcome = 'summarized';
+            nextModel = { ...gatewayModel, maxTokens: plan.maxTokens };
           }
         } catch (error) {
           if (!signal.aborted) appendSystemLog(`Could not summarize the chat${next ? ', sending all of it' : ''}: ${asErrorMessage(error)}`);
         } finally {
           attempt.abort();
-          session.agent.setModel(gatewayModel);
+          session.agent.setModel(nextModel);
           settingsManager.applyOverrides({ compaction: { keepRecentTokens: compaction.keepRecentTokens } });
           signal.removeEventListener('abort', stop);
         }
@@ -897,21 +899,11 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         return outcome;
       };
       let summary: SummaryOutcome = needsSummary(session, compaction, question()) ? await summarize(question) : 'nothing';
-      if (summary === 'too long') {
-        const error = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
-        // Kept in the chat as any refused message.
-        sessionManager.appendMessage(question());
-        sessionManager.appendMessage({
-          role: 'assistant', content: [], api: gatewayModel.api, provider: gatewayModel.provider, model: gatewayModel.id, stopReason: 'error', errorMessage: error, timestamp: Date.now(),
-          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-        });
-        throw new Error(error);
-      }
       const track = (request: () => Promise<void>) => trackChatRun((peerId, servedModel) => {
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
         answeringPeerId = peerId;
-        emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
+        emitReplyMeta({ meta: { service: replyModel, ...routeMeta() } });
       }, async () => {
         await request();
         // `prompt` waits for pi's own retries, `continue` does not, and neither for the last reply to be saved.
@@ -924,6 +916,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       // after a summary. Again only once the model has answered since the last one.
       for (let first = true; compaction.enabled && !signal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || answeredSinceSummary(session)); first = false) {
         summary = await summarize();
+        if (summary === 'nothing') {
+          terminalStreamError = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
+          terminalStreamFailure = { ...terminalStreamFailure!, message: terminalStreamError };
+        }
         if (summary !== 'summarized') break;
         appendSystemLog('The model refused the chat as too long. Asking again after a summary.');
         // The refusal, and a failed try before it, stay in the chat's file only: pi can't go on from them.

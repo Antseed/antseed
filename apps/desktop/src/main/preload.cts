@@ -3,7 +3,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { RuntimeMode, RuntimeProcessState } from './runtime/process-manager.js';
 import type { ConnectedAppsState } from './connected-apps/patching/connection.js';
 import type { TelegramBridgeStatus } from './telegram/bridge.js';
-import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy } from '../shared/chat-gateway-types.js';
+import type { ChatAiReplyMetaPayload, ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy } from '../shared/chat-gateway-types.js';
 import type { StudioProjectDetail, StudioProjectSummary } from '../shared/studio.js';
 import type { StudioEditResult, TrackEdit } from '../shared/studio-track.js';
 import type {
@@ -302,8 +302,8 @@ const api = {
     return () => ipcRenderer.off('chat:conversation-title-updated', listener);
   },
   // Streaming events
-  onChatAiReplyMeta(handler: (data: { conversationId: string; sendId?: number; meta: Record<string, unknown>; replacedTurns?: number[] }) => void): () => void {
-    const listener = (_: unknown, data: Parameters<typeof handler>[0]) => handler(data);
+  onChatAiReplyMeta(handler: (data: ChatAiReplyMetaPayload) => void): () => void {
+    const listener = (_: unknown, data: ChatAiReplyMetaPayload) => handler(data);
     ipcRenderer.on('chat:ai-reply-meta', listener);
     return () => ipcRenderer.off('chat:ai-reply-meta', listener);
   },
