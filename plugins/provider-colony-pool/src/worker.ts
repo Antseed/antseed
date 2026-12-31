@@ -37,6 +37,7 @@ import {
   type WorkerStats,
 } from './protocol.js';
 import { parseModelPins } from './model-pins.js';
+import type { SealedService } from './sealed-service.js';
 
 const MAX_BACKOFF_MS = 60_000;
 const CERTIFICATE_LIFETIME_S = 24 * 60 * 60;
@@ -87,6 +88,38 @@ function takeHourlySlot(times: number[], perHour: number): boolean {
   if (times.length >= perHour) return false;
   times.push(now);
   return true;
+}
+
+/** Send sealed answer bytes as response chunks no larger than a frame takes. */
+function sendResponseChunks(id: string, bytes: Uint8Array, send: (out: WorkerFrame) => boolean): void {
+  for (let at = 0; at < bytes.length; at += MAX_CHUNK_BYTES) {
+    send({ t: 'response-chunk', id, data: encodeBody(bytes.subarray(at, at + MAX_CHUNK_BYTES)) });
+  }
+}
+
+/**
+ * The deadline of one upstream call: aborts its `signal` when the request is
+ * cancelled, or when the time last armed runs out. `dispose` it when done.
+ */
+function createUpstreamDeadline(cancel: AbortSignal) {
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  cancel.addEventListener('abort', abort, { once: true });
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return {
+    signal: controller.signal,
+    abort,
+    arm(ms: number): void {
+      clearTimeout(timer);
+      timer = setTimeout(() => { timedOut = true; abort(); }, ms);
+    },
+    didTimeOut: (): boolean => timedOut,
+    dispose(): void {
+      clearTimeout(timer);
+      cancel.removeEventListener('abort', abort);
+    },
+  };
 }
 
 /** Whether `hostname` (as URL parses it) is this machine: localhost, 127.0.0.0/8 or ::1. */
@@ -267,6 +300,8 @@ export interface PoolWorkerOptions {
   privateKey: string;
   /** Key buyers encrypt requests to. */
   encryptionKey: WorkerEncryptionKey;
+  /** See `SealedPoolWorkerOptions`. */
+  sealedService?: never;
   /**
    * Service → the model it runs, `repo@revision` with a pinned revision, reported to the pool (a pool
    * that pins a service's model refuses it from a worker reporting another).
@@ -402,19 +437,43 @@ export function queryWorkerStats(poolUrl: string, privateKey: string, timeoutMs 
 /** Why `drainActiveWork` aborted a request. */
 const SCHEDULED_DRAIN = 'scheduled drain';
 
+/** What serves a worker's requests: a local model it decrypts them for, or a sealed service it relays them to. */
+type LocalUpstream = { kind: 'local'; key: WorkerEncryptionKey; chat: LocalChat };
+type WorkerUpstream = LocalUpstream | { kind: 'sealed'; service: SealedService };
+
+/** A worker in front of a sealed service, which holds the key in this worker's place. */
+export type SealedPoolWorkerOptions = Omit<PoolWorkerOptions, 'encryptionKey' | 'sealedService'> & {
+  encryptionKey?: never;
+  /**
+   * A sealed inference service that holds the decryption key and serves the
+   * requests in place of a local model, instead of `encryptionKey` and
+   * `baseUrl`: the worker certifies the service's key and relays ciphertext it
+   * cannot read. Free requests only (`servePaid` is false): the worker could
+   * not tell what an answer it can't open is owed.
+   */
+  sealedService: SealedService;
+};
+
 /**
  * Reference worker: keeps a connection to a pool open and serves its
- * encrypted requests from a local OpenAI-compatible model server. The pool
- * never sees prompts or answers.
+ * encrypted requests with a local OpenAI-compatible model server, or relays
+ * them to a sealed inference service. The pool never sees prompts or answers.
  */
 export class PoolWorker {
-  private readonly opts: PoolWorkerOptions;
+  private readonly opts: Omit<PoolWorkerOptions, 'encryptionKey' | 'sealedService'>;
   private readonly wallet: Wallet;
   private ws: WebSocket | null = null;
+  /** The sealed service's key as certified on the current connection (hex). */
+  private sealedKey = '';
   private readonly active = new Map<string, AbortController>();
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 1_000;
+  /** The next rejoin for a pool check the sealed service never answered, and how long it waits. */
+  private stalledCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  private stalledCheckMs = 1_000;
+  /** Services whose pool check the sealed service has answered, while offered on the current connection. */
+  private readonly sealedPassed = new Set<string>();
   private paused = false;
   /** Whether the current connection's hello went out paused, so offering nothing. */
   private helloPaused = false;
@@ -453,12 +512,25 @@ export class PoolWorker {
   private readonly otherChannelsCloses = new Set<string>();
   /** When each watched channel was last read (ms). */
   private readonly lastCloseRead = new Map<string, number>();
-  private readonly chat: LocalChat;
+  private readonly upstream: WorkerUpstream;
   private readonly poolUrl: string;
 
-  constructor(opts: PoolWorkerOptions) {
-    this.opts = opts;
-    this.chat = opts.chat ?? httpChat(upstreamChatUrl(opts.baseUrl ?? ''));
+  constructor(opts: PoolWorkerOptions | SealedPoolWorkerOptions) {
+    const invalidUpstream = 'A worker takes an encryption key or a sealed service, not both or neither';
+    if (opts.sealedService) {
+      if (opts.encryptionKey) throw new Error(invalidUpstream);
+      // An attestation says who holds the encryption key, which this machine does not.
+      if (opts.attester) throw new Error('A worker in front of a sealed service cannot attest its key');
+      if (Object.entries(opts.services).some(([service, model]) => service !== model)) {
+        throw new Error('A sealed service picks its own model: give it plain service names, not service=localModel');
+      }
+      this.opts = { ...opts, servePaid: false };
+      this.upstream = { kind: 'sealed', service: opts.sealedService };
+    } else {
+      if (!opts.encryptionKey) throw new Error(invalidUpstream);
+      this.opts = opts;
+      this.upstream = { kind: 'local', key: opts.encryptionKey, chat: opts.chat ?? httpChat(upstreamChatUrl(opts.baseUrl ?? '')) };
+    }
     this.poolUrl = poolSocketUrl(opts.poolUrl);
     this.wallet = new Wallet(opts.privateKey);
     this.payments = new WorkerPaymentLedger(opts.ledgerStore, opts.now);
@@ -489,6 +561,7 @@ export class PoolWorker {
     this.stopped = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    this.cancelStalledCheckRejoin();
     this.cancelActiveWork();
     if (this.closeTimer) clearInterval(this.closeTimer);
     this.closeTimer = null;
@@ -507,7 +580,10 @@ export class PoolWorker {
   }
 
   private sendServices(): void {
-    this.send({ t: 'services', services: this.offeredServices(), ...this.modelsField() });
+    const services = this.offeredServices();
+    // The pool checks a withdrawn service again when it is offered again.
+    for (const service of this.sealedPassed) if (!services.includes(service)) this.sealedPassed.delete(service);
+    this.send({ t: 'services', services, ...this.modelsField() });
   }
 
   /**
@@ -577,7 +653,9 @@ export class PoolWorker {
     ws.on('close', (code, reason) => {
       clearInterval(watchdog);
       this.welcome = null;
+      this.sealedPassed.clear();
       // Requests release their slots as they unwind; their answers can't reach the next connection.
+      this.cancelStalledCheckRejoin();
       this.cancelActiveWork();
       // Nor can the pool say any more whether the buyer took an answer it holds: cut off, not owed.
       for (const [id, pending] of this.undelivered) if (pending.ws === ws) this.settleDelivery(id, false);
@@ -594,7 +672,17 @@ export class PoolWorker {
       case 'challenge': {
         this.seller = frame.seller;
         void this.checkPoolCode(frame.seller);
-        const key = workerKeyHex(this.opts.encryptionKey.publicKey);
+        const ws = this.ws;
+        let key: string;
+        try {
+          key = await this.encryptionKeyHex();
+        } catch (err) {
+          // Retried by the reconnect, with its backoff.
+          this.log(`could not get the sealed service's key: ${err instanceof Error ? err.message : String(err)}`);
+          ws?.terminate();
+          return;
+        }
+        if (ws !== this.ws) return;
         const expires = Math.floor(Date.now() / 1000) + CERTIFICATE_LIFETIME_S;
         const attester = this.opts.attester;
         const [signature, certificate, attestation] = await Promise.all([
@@ -643,7 +731,7 @@ export class PoolWorker {
         return;
       case 'attest':
         if (this.opts.attester) {
-          const attestation = await this.opts.attester.attest(frame.nonce, this.wallet.address, workerKeyHex(this.opts.encryptionKey.publicKey));
+          const attestation = await this.opts.attester.attest(frame.nonce, this.wallet.address, await this.encryptionKeyHex());
           this.send({ t: 'attestation', attestation });
         }
         return;
@@ -663,8 +751,28 @@ export class PoolWorker {
     return `offering ${ramOnly ? 'free ' : ''}${later.join(', ')}${this.paused ? ' once unpaused' : ''}`;
   }
 
+  /**
+   * The key to certify: this worker's own, or the sealed service's, read anew
+   * for each connection. Throws while that service can't serve, so the worker
+   * joins once it can pass the pool's checks.
+   */
+  private async encryptionKeyHex(): Promise<string> {
+    const { upstream } = this;
+    if (upstream.kind === 'local') return workerKeyHex(upstream.key.publicKey);
+    const { service } = upstream;
+    const { key, serving } = await service.key();
+    if (!serving) throw new Error('it is not serving yet');
+    this.sealedKey = key;
+    return this.sealedKey;
+  }
+
   private modelsField(): { models?: Record<string, string> } {
     return this.opts.models && Object.keys(this.opts.models).length > 0 ? { models: this.opts.models } : {};
+  }
+
+  /** How long an upstream has to start answering, then between chunks: a local model and a sealed service alike. */
+  private get upstreamDeadlineMs(): { start: number; idle: number } {
+    return { start: this.opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS, idle: this.opts.upstreamIdleMs ?? DEFAULT_UPSTREAM_IDLE_MS };
   }
 
   /** Room for one more pool check this hour. */
@@ -1017,7 +1125,9 @@ export class PoolWorker {
       if (free && this.opts.freePerHour !== undefined && !takeHourlySlot(this.freeTimes, this.opts.freePerHour)) {
         throw new Error('Free request limit for this hour reached');
       }
-      answered = await this.serveOpened(frame, inspected, buyer, free !== null, signal, send, progress);
+      const { upstream } = this;
+      if (upstream.kind === 'sealed') await this.relaySealed(upstream.service, frame.id, sealedBody, inspected, signal, send);
+      else answered = await this.serveOpened(upstream, frame, inspected, buyer, free !== null, signal, send, progress);
     } finally {
       if (owed) {
         const { channel } = owed;
@@ -1135,11 +1245,117 @@ export class PoolWorker {
   }
 
   /**
+   * After a request the sealed service failed: leave the pool unless it still
+   * serves with the key certified, so buyers are not sent to one that is down,
+   * not ready or rebooted. The reconnect joins again once it serves.
+   */
+  private async leaveUnlessSealedServes(service: SealedService): Promise<void> {
+    const ws = this.ws;
+    const certified = this.sealedKey;
+    const problem = await service.key().then(
+      ({ key, serving }) => (key !== certified ? 'has a new key' : serving ? null : 'is not serving'),
+      () => 'is unreachable',
+    );
+    if (problem === null || ws !== this.ws || ws?.readyState !== WebSocket.OPEN) return;
+    this.log(`the sealed service ${problem}; rejoining the pool once it serves`);
+    ws.close(1000, 'sealed service unavailable');
+  }
+
+  /**
+   * The pool checks a service once, on joining, and routes nothing to one
+   * whose check it cancelled: rejoin to be checked again, backing off for as
+   * long as checks stall. Waits for requests being answered to finish.
+   */
+  private rejoinAfterStalledCheck(): void {
+    const ws = this.ws;
+    if (this.stalledCheckTimer || this.stopped || ws?.readyState !== WebSocket.OPEN) return;
+    const wait = this.stalledCheckMs;
+    const rejoin = (): void => {
+      if (this.active.size > 0) {
+        this.stalledCheckTimer = setTimeout(rejoin, wait);
+        return;
+      }
+      this.stalledCheckTimer = null;
+      ws.close(1000, 'sealed service did not answer a check');
+    };
+    this.log(`the sealed service did not answer a pool check; rejoining the pool in ${Math.round(wait / 1000)}s`);
+    this.stalledCheckTimer = setTimeout(rejoin, wait);
+    this.stalledCheckMs = Math.min(MAX_BACKOFF_MS, wait * 2);
+  }
+
+  private cancelStalledCheckRejoin(): void {
+    if (this.stalledCheckTimer) clearTimeout(this.stalledCheckTimer);
+    this.stalledCheckTimer = null;
+  }
+
+  /**
+   * Hand an admitted request to the sealed service and send on its sealed
+   * answer: a free request's, or a pool check's (no buyer binding). Nothing is
+   * owed for either, and neither is read here.
+   */
+  private async relaySealed(
+    service: SealedService,
+    id: string,
+    sealedBody: Uint8Array,
+    inspected: InspectedRequest,
+    signal: AbortSignal,
+    send: (out: WorkerFrame) => boolean,
+  ): Promise<void> {
+    const { binding: bound } = inspected;
+    if (!this.opts.services[inspected.model] || this.isPaused()) throw new Error(`Not serving ${inspected.model}`);
+    if (!bound && !this.allowCheck()) throw new Error('Check rate limit exceeded');
+    // The service gets the deadlines a local model gets: one to start answering, then one per chunk.
+    const deadline = createUpstreamDeadline(signal);
+    if (signal.aborted) deadline.abort();
+    let status: number | null = null;
+    let answered = false;
+    const { start, idle: idleMs } = this.upstreamDeadlineMs;
+    try {
+      deadline.arm(start);
+      this.log(bound ? `relaying ${inspected.model} free for buyer ${bound.buyer} to the sealed service` : `relaying a pool check for ${inspected.model} to the sealed service`);
+      const request = { worker: inspected.worker, key: this.sealedKey, check: !bound, body: sealedBody };
+      for await (const event of service.serve(request, deadline.signal)) {
+        if (event.type === 'accepted') {
+          send({ t: 'accepted', id });
+        } else if (event.type === 'start') {
+          status = event.status;
+          // One of the two types an answer has, never the service's own text.
+          const contentType = event.contentType.includes('text/event-stream') ? 'text/event-stream' : 'application/json';
+          send({ t: 'response-start', id, status: event.status, headers: { 'content-type': contentType } });
+          deadline.arm(idleMs);
+        } else {
+          if (status === null) throw new Error('The sealed service answered without a status');
+          deadline.arm(idleMs);
+          answered ||= event.data.length > 0;
+          sendResponseChunks(id, event.data, send);
+        }
+      }
+      if (!answered) throw new Error('The sealed service sent no answer');
+      send({ t: 'response-end', id });
+      if (!bound && status === 200) {
+        this.sealedPassed.add(inspected.model);
+        this.stalledCheckMs = 1_000;
+      }
+    } catch {
+      // Only the pool cancels its checks, when one takes too long (a lost connection closes the socket first).
+      // Once a service's has passed, a later one is a health probe: not worth dropping what already works.
+      if (!bound && !this.sealedPassed.has(inspected.model) && (signal.aborted || deadline.didTimeOut())) this.rejoinAfterStalledCheck();
+      // A cancelled request too: a service that hangs is often cancelled before it fails.
+      else void this.leaveUnlessSealedServes(service);
+      // A fixed message: whatever the service said could quote the prompt, and this goes to the pool unsealed.
+      throw new Error(deadline.didTimeOut() ? 'The sealed service timed out' : 'The sealed service failed the request');
+    } finally {
+      deadline.dispose();
+    }
+  }
+
+  /**
    * Decrypt an admitted request and serve it; returns the answer's usage once
    * it was sent whole, null when it owes nothing. `progress` records how far
    * the answer got, for an answer cut off before it was sent whole.
    */
   private async serveOpened(
+    upstream: LocalUpstream,
     frame: RequestFrame,
     inspected: InspectedRequest,
     bound: InspectedRequest['binding'],
@@ -1151,7 +1367,7 @@ export class PoolWorker {
     let opened: OpenedRequest;
     let body: Record<string, unknown>;
     try {
-      opened = decryptRequest(inspected, this.opts.encryptionKey, WORKER_CHAT_ROUTE);
+      opened = decryptRequest(inspected, upstream.key, WORKER_CHAT_ROUTE);
       body = JSON.parse(new TextDecoder().decode(opened.body)) as Record<string, unknown>;
     } catch {
       throw new Error('Request could not be decrypted for this worker');
@@ -1181,7 +1397,7 @@ export class PoolWorker {
         : `serving ${opened.model} for buyer ${bound.buyer} on channel ${bound.channel.slice(0, 18)}…`);
     // Only an answer the pool took whole, on the connection the request came in on, can reach the buyer and be paid.
     let delivered = true;
-    const { status, oversize } = await this.forwardUpstream(frame.id, frame.headers, body, opened.sealer, signal, (out) => {
+    const { status, oversize } = await this.forwardUpstream(upstream.chat, frame.id, frame.headers, body, opened.sealer, signal, (out) => {
       const sent = send(out);
       delivered = sent && delivered;
       if (sent && out.t === 'response-chunk') progress.output = true;
@@ -1217,6 +1433,7 @@ export class PoolWorker {
    * buffered and larger than the pool passes on (MAX_BUFFERED_RESPONSE_BYTES).
    */
   private async forwardUpstream(
+    chat: LocalChat,
     id: string,
     headers: Record<string, string>,
     body: Record<string, unknown>,
@@ -1225,38 +1442,26 @@ export class PoolWorker {
     send: (out: WorkerFrame) => boolean,
   ): Promise<{ status: number; oversize: boolean }> {
     // The local model gets its own deadlines: one to answer, then one per chunk.
-    const upstreamAbort = new AbortController();
-    const onAbort = (): void => upstreamAbort.abort();
-    signal.addEventListener('abort', onAbort, { once: true });
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const arm = (ms: number): void => {
-      clearTimeout(timer);
-      timer = setTimeout(() => { timedOut = true; upstreamAbort.abort(); }, ms);
-    };
-    const idleMs = this.opts.upstreamIdleMs ?? DEFAULT_UPSTREAM_IDLE_MS;
-    const sendChunks = (bytes: Uint8Array): void => {
-      for (let at = 0; at < bytes.length; at += MAX_CHUNK_BYTES) {
-        send({ t: 'response-chunk', id, data: encodeBody(bytes.subarray(at, at + MAX_CHUNK_BYTES)) });
-      }
-    };
-    arm(this.opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
+    const deadline = createUpstreamDeadline(signal);
+    const { start, idle: idleMs } = this.upstreamDeadlineMs;
+    const sendChunks = (bytes: Uint8Array): void => sendResponseChunks(id, bytes, send);
+    deadline.arm(start);
     let oversize = false;
     try {
       // The body goes as the buyer sent it, reasoning fields (`reasoning_effort`,
       // `reasoning`, `thinking`, ...) included: the local server decides whether
       // the model reasons, so this worker neither honors nor drops them.
-      const upstream = await this.chat({
+      const upstream = await chat({
         body: JSON.stringify(body),
         accept: headers['accept'] ?? 'application/json',
-        signal: upstreamAbort.signal,
+        signal: deadline.signal,
       });
       const { status, contentType } = upstream;
       if (contentType.includes('text/event-stream') && upstream.body) {
         send({ t: 'response-start', id, status, headers: { 'content-type': contentType } });
-        arm(idleMs);
+        deadline.arm(idleMs);
         for await (const chunk of upstream.body) {
-          arm(idleMs);
+          deadline.arm(idleMs);
           sendChunks(sealer.pushStream(chunk, status));
         }
         sendChunks(sealer.finishStream(status));
@@ -1265,7 +1470,7 @@ export class PoolWorker {
         if (!plain) {
           // Too large for the pool to pass on: the model stops here, and the buyer gets a sealed size error instead. A 4xx,
           // like any answer to what the buyer asked for: it never counts against the worker, and is owed nothing.
-          upstreamAbort.abort();
+          deadline.abort();
           this.log(`the answer is larger than the ${MAX_BUFFERED_PLAINTEXT_BYTES} bytes this worker sends buffered; answering that it is too large`);
           send({ t: 'response-start', id, status: TOO_LARGE_STATUS, headers: { 'content-type': 'application/json' } });
           sendChunks(sealer.sealBody(tooLargeBody(), TOO_LARGE_STATUS));
@@ -1281,11 +1486,10 @@ export class PoolWorker {
       send({ t: 'response-end', id });
       return { status, oversize };
     } catch (err) {
-      if (timedOut && !signal.aborted) throw new Error('Local model timed out');
+      if (deadline.didTimeOut() && !signal.aborted) throw new Error('Local model timed out');
       throw err;
     } finally {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
+      deadline.dispose();
     }
   }
 
