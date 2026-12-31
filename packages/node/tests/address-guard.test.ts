@@ -842,6 +842,48 @@ describe('SSRF address guard integration', () => {
       expect(await connect(state(first, NOW + 3_000, 'c', 0))).toBe(second);
     });
 
+    /** A state with these services, all at one price. */
+    const offering = (services: string[], ...args: Parameters<typeof state>): PeerInfo => ({
+      ...state(...args),
+      providerServiceApiProtocols: { openai: { services: Object.fromEntries(services.map((service) => [service, ['openai-chat-completions' as const]])) } },
+    });
+
+    it.each([['connection', true], ['dial', false]])('is dialed where its newest announcement says when that one offers more, though it was seen there earlier (%s)', async (_, opens) => {
+      const connect = dialer({ opens: (address) => opens || address !== first });
+      const before = offering(['a'], first, NOW - 3_000, 'c', NOW - 65_000);
+      const after = offering(['a', 'b'], second, NOW - 7_000, 'c', NOW - 60_000);
+      const dial = connect(before).catch(() => undefined);
+      if (opens) expect(await dial).toBe(first);
+      expect(await connect(after)).toBe(second);
+      // A caller that still holds the older state does not move it back.
+      expect(await connect(before)).toBe(second);
+      expect(connectedContact(before)).toEqual({ publicAddress: second, sellerContract: 'c' });
+      // Of the same announcement the later sighting counts.
+      expect(await connect(offering(['a', 'b'], third, NOW - 8_000, 'c', NOW - 60_000))).toBe(second);
+      expect(await connect(offering(['a', 'b'], third, NOW - 5_000, 'c', NOW - 60_000))).toBe(third);
+    });
+
+    it.each([[['a', 'b']], [['a']]])('stays where it was seen last when its newest announcement offers nothing new (%j)', async (services) => {
+      const connect = dialer();
+      expect(await connect(offering(['a', 'b'], first, NOW - 3_000, 'c', NOW - 65_000))).toBe(first);
+      expect(await connect(offering(services, second, NOW - 7_000, 'c', NOW - 60_000))).toBe(first);
+      expect(await connect(offering(services, second, NOW - 1_000, 'c', NOW - 60_000))).toBe(second);
+    });
+
+    it('keeps its connection when it offers more at the same endpoint, and is then compared by that state', async () => {
+      const connect = dialer();
+      expect(await connect(offering(['a'], first, NOW - 3_000, 'c', NOW - 65_000))).toBe(first);
+      expect(await connect(offering(['a', 'b'], first, NOW - 7_000, 'c', NOW - 60_000))).toBe(first);
+      expect(await connect(offering(['a'], second, NOW - 1_000, 'c', NOW - 65_000))).toBe(first);
+    });
+
+    it('is not dialed at the fallback address of an older announcement that offers less', async () => {
+      const latest = offering(['a', 'b'], first, NOW - 7_000, 'c', NOW - 60_000);
+      const old = { ...offering(['a'], first, NOW - 3_000, 'c', NOW - 65_000), discoveryAddress: '34.134.97.133:6882' };
+      const dials = [latest, old].map(dialer({ blocks: first }));
+      for (const result of await Promise.allSettled(dials)) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(BlockedAddressError) });
+    });
+
     it('is known to have answered at the discovery address when that was dialed', async () => {
       const fallback = '34.134.97.133:6882';
       const peer = { ...state(first, NOW, 'c', NOW - 60_000), discoveryAddress: fallback };

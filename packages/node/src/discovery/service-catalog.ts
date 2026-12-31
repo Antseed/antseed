@@ -197,7 +197,8 @@ function announcedServicePairs(peer: NetworkServiceCatalogPeer, modelKey: string
   return pairs;
 }
 
-function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Map<string, Set<string>> {
+/** The services a seller's announcement names, by provider. */
+function listedServicesByProvider(peer: NetworkServiceCatalogPeer): Map<string, Set<string>> {
   const byProvider = new Map<string, Set<string>>();
   const matrices: Array<Record<string, { services?: Record<string, unknown> }> | undefined> = [
     peer.providerPricing,
@@ -208,14 +209,18 @@ function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Ma
   ];
   for (const matrix of matrices) {
     for (const [provider, entry] of Object.entries(matrix ?? {})) {
-      const announcedServiceIds = Object.keys(entry.services ?? {}).filter((serviceId) => serviceId.trim());
+      const announcedServiceIds = Object.keys(entry?.services ?? {}).filter((serviceId) => serviceId.trim());
       if (announcedServiceIds.length === 0) continue;
       const serviceIds = byProvider.get(provider) ?? new Set<string>();
       byProvider.set(provider, serviceIds);
       for (const serviceId of announcedServiceIds) serviceIds.add(serviceId);
     }
   }
+  return byProvider;
+}
 
+function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Map<string, Set<string>> {
+  const byProvider = listedServicesByProvider(peer);
   if (byProvider.size === 0 && peer.services?.length && peer.providers?.length) {
     const serviceIds = peer.services.filter((serviceId) => serviceId.trim());
     for (const provider of peer.providers) {
@@ -225,6 +230,31 @@ function computeAnnouncedServicesByProvider(peer: NetworkServiceCatalogPeer): Ma
     for (const provider of peer.providers) byProvider.set(provider, new Set([provider]));
   }
   return byProvider;
+}
+
+/**
+ * Whether `known` announced everything `peer` offers: each service over the same protocols, which are inferred when none
+ * are announced, and at the same price. An endpoint with the announcement `known` can then serve what `peer` announces.
+ */
+export function offersAllOf(known: NetworkServiceCatalogPeer, peer: NetworkServiceCatalogPeer): boolean {
+  const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+  const priceOf = ({ providerPricing }: NetworkServiceCatalogPeer, provider: string, serviceId: string): unknown =>
+    providerPricing?.[provider]?.services?.[serviceId] ?? providerPricing?.[provider]?.defaults;
+  const protocolsOf = (seller: NetworkServiceCatalogPeer, provider: string, serviceId: string): Array<string | null> => {
+    const announced = seller.providerServiceApiProtocols?.[provider]?.services?.[serviceId] ?? [];
+    return announced.length > 0 ? announced : [inferServiceProtocol(provider)];
+  };
+  const knownServices = listedServicesByProvider(known);
+  return (peer.providers ?? []).every((provider) => known.providers?.includes(provider))
+    && Object.entries(peer.providerPricing ?? {}).every(([provider, { defaults }]) => isSame(defaults, known.providerPricing?.[provider]?.defaults))
+    && [...listedServicesByProvider(peer)].every(([provider, serviceIds]) => [...serviceIds].every((serviceId) => {
+      const knownProtocols = protocolsOf(known, provider, serviceId);
+      return knownServices.get(provider)?.has(serviceId)
+        && protocolsOf(peer, provider, serviceId).every((protocol) => knownProtocols.includes(protocol))
+        && isSame(priceOf(peer, provider, serviceId), priceOf(known, provider, serviceId))
+        && isSame(peer.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId], known.providerServiceUnitBillingModels?.[provider]?.services?.[serviceId])
+        && isSame(peer.providerServiceCapabilities?.[provider]?.services?.[serviceId], known.providerServiceCapabilities?.[provider]?.services?.[serviceId]);
+    }));
 }
 
 function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, serviceId: string) {

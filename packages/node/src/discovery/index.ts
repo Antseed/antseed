@@ -87,6 +87,7 @@ export {
   withServiceCatalogMemo,
   compareNetworkServiceOfferPrice,
   inferServiceProtocol,
+  offersAllOf,
   resolveServiceProtocol,
   selectLowestPricedCanonicalOffers,
   selectLowestPricedNetworkServiceOffer,

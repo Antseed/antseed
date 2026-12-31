@@ -1,4 +1,5 @@
 import { BlockedAddressError, isBlockedHost } from "../discovery/address-guard.js";
+import { offersAllOf } from "../discovery/service-catalog.js";
 import { formatPublicAddress, parsePublicAddress, unwrapBracketedHost } from "../discovery/public-address.js";
 import type { ConnectionConfig } from "../types/connection.js";
 import { ConnectionState } from "../types/connection.js";
@@ -74,7 +75,16 @@ type PeerVersion = {
   sellerContract: string | null;
   announcedAt: number;
   retainedAt: number | undefined;
+  /** The peer as it was announced then, for what it offers. */
+  announced: PeerInfo;
 };
+
+/** Whether the later signed of the two offers something the other does not: an endpoint of that one cannot serve it all. */
+function hasNewOffers(a: PeerVersion, b: PeerVersion): boolean {
+  if (a.announcedAt === b.announcedAt) return false;
+  const [earlier, later] = a.announcedAt < b.announcedAt ? [a, b] : [b, a];
+  return !offersAllOf(earlier.announced, later.announced);
+}
 
 /** Whether `peer` is an older state than `current`, so that its endpoint must not replace the one of `current`. */
 function isOlderVersion(peer: PeerVersion, current: PeerVersion): boolean {
@@ -86,9 +96,9 @@ function isOlderVersion(peer: PeerVersion, current: PeerVersion): boolean {
     if ((peer.retainedAt > now) !== (current.retainedAt > now)) return peer.retainedAt > now;
     return peer.retainedAt < current.retainedAt;
   }
-  // The newest announcement says where the peer is paid, also when it was seen before the older one. State saved by
-  // older versions has no announcement time (0).
-  if (peer.sellerContract !== current.sellerContract && peer.announcedAt !== current.announcedAt) {
+  // The newest announcement says where the peer is paid and serves what it offers, also when it was seen before the older
+  // one. State saved by older versions has no announcement time (0).
+  if (peer.announcedAt !== current.announcedAt && (peer.sellerContract !== current.sellerContract || hasNewOffers(peer, current))) {
     return peer.announcedAt < current.announcedAt;
   }
   return peer.lastSeen < current.lastSeen;
@@ -96,7 +106,7 @@ function isOlderVersion(peer: PeerVersion, current: PeerVersion): boolean {
 
 /** Whether the sightings of the two can be compared. */
 function isComparable(a: PeerVersion, b: PeerVersion): boolean {
-  return a.sellerContract === b.sellerContract && a.retainedAt === b.retainedAt;
+  return a.sellerContract === b.sellerContract && a.retainedAt === b.retainedAt && !hasNewOffers(a, b);
 }
 
 /**
@@ -105,7 +115,7 @@ function isComparable(a: PeerVersion, b: PeerVersion): boolean {
  */
 function adoptVersion(current: PeerVersion, peer: PeerVersion): boolean {
   if (isComparable(current, peer)) {
-    current.announcedAt = Math.max(current.announcedAt, peer.announcedAt);
+    if (peer.announcedAt > current.announcedAt) Object.assign(current, { announcedAt: peer.announcedAt, announced: peer.announced });
     current.lastSeen = Math.max(current.lastSeen, peer.lastSeen);
     return false;
   }
@@ -265,6 +275,7 @@ async function openOrReuse(
     sellerContract: sellerContractKey(peer.metadata),
     announcedAt: peer.metadata?.timestamp ?? 0,
     retainedAt: peer.retainedAt,
+    announced: peer,
   };
   const advertisedEndpoint = peer.publicAddress ? parsePeerAddress(peer.publicAddress) : undefined;
   const discoveryEndpoint = peer.discoveryAddress ? parsePeerAddress(peer.discoveryAddress) : undefined;

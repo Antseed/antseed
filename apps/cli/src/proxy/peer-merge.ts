@@ -11,6 +11,7 @@ import {
   isAheadOfClock,
   isLiveVerificationRead,
   mergeVerdictReads,
+  offersAllOf,
   replacesKnownRead,
   sellerContractKey,
   verdictReadsOf,
@@ -34,8 +35,6 @@ const PEER_CATALOG_FIELDS = [
   'providerServiceHealth',
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
-/** What a request to a seller depends on: the services it serves, over which protocols and at what price. */
-const OFFER_FIELDS = ['providerPricing', 'providerServiceApiProtocols', 'providerServiceUnitBillingModels', 'providerServiceCapabilities'] as const satisfies readonly (typeof PEER_CATALOG_FIELDS)[number][]
 /** Where a seller can be dialed. */
 const ENDPOINT_FIELDS = ['publicAddress', 'discoveryAddress'] as const satisfies readonly (keyof PeerInfo)[]
 /** What the buyer itself knows of when a seller could be reached. Announcements don't carry it. */
@@ -338,18 +337,6 @@ function endpointConfirmedAt(peer: PeerInfo): number {
   return Math.max(peer.lastSeen, peer.endpointReachedAt ?? 0)
 }
 
-/** Whether `known` announced everything `peer` offers, on the same terms. */
-function offersAllOf(known: PeerInfo, peer: PeerInfo): boolean {
-  return peer.providers.every((provider) => known.providers.includes(provider))
-    && OFFER_FIELDS.every((field) => Object.entries(peer[field] ?? {}).every(([provider, entry]) => {
-      // Only prices have defaults.
-      const terms: { defaults?: unknown; services?: Record<string, unknown> } = entry
-      const knownTerms: typeof terms = known[field]?.[provider] ?? {}
-      return JSON.stringify(terms.defaults) === JSON.stringify(knownTerms.defaults)
-        && Object.entries(terms.services ?? {}).every(([service, offer]) => JSON.stringify(offer) === JSON.stringify(knownTerms.services?.[service]))
-    }))
-}
-
 /**
  * Set where to dial `merged`, with the time it was seen there. A seller can run at several endpoints that serve
  * announcements of different age, and be reachable only at the one with the older: what it signed last counts, but it is
@@ -394,11 +381,11 @@ export function mergePeer(known: PeerInfo, report: PeerInfo, now: number): PeerI
   const announced = peer.metadata
   // A known time further ahead than discovery accepts is a clock error, and must not hold back what the seller says now.
   const knownFrom = prev.metadata?.timestamp ?? 0
-  const isOrdered = announced !== undefined && !isAheadOfClock(knownFrom, now)
-  // The same for one that was accepted before the clock was set back and is reported only now: it says nothing about the seller.
-  const isClockError = isOrdered && isAheadOfClock(announced.timestamp, now)
+  // The same for one that was accepted before the clock was set back and is reported only now: it says nothing about the
+  // seller, also not when the known one is from before that too.
+  const isClockError = announced !== undefined && isAheadOfClock(announced.timestamp, now)
   // Two announcements can have one time and differ in all else, so then the one that was seen before does not count.
-  const outdated = isClockError || (isOrdered
+  const outdated = isClockError || (announced !== undefined && !isAheadOfClock(knownFrom, now)
     && (announced.timestamp < knownFrom || (announced.timestamp === knownFrom && peer.lastSeen < endpointConfirmedAt(prev))))
   const merged = outdated ? { ...prev } : mergeAnnouncement(prev, peer)
   if (!isClockError) mergeEndpoint(merged, prev, peer, outdated)

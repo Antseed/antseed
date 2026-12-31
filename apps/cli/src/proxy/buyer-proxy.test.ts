@@ -6996,45 +6996,75 @@ for (const restarted of [false, true]) {
     assert.deepEqual([...endpointOf(seller()), seller().metadata?.sellerContract], [offline, undefined, NOW - 7_000, 'd'.repeat(40)])
   })
 
-  test(`a newer announcement that offers what the one before did not is asked at its own endpoint, though the seller answered at the other since (${when})`, async (t) => {
-    t.mock.timers.enable({ apis: ['Date'], now: NOW - 10_000 })
-    const [before, after] = ['198.51.100.10:14532', '198.51.100.20:14532']
-    const catalog = (services: Record<string, [price: number, ...protocols: string[]]>): Partial<PeerInfo> => ({
-      providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: Object.fromEntries(Object.entries(services)
-        .map(([service, [price]]) => [service, { inputUsdPerMillion: price, outputUsdPerMillion: price }])) } },
-      providerServiceApiProtocols: { openai: { services: Object.fromEntries(Object.entries(services).map(([service, [, ...protocols]]) => [service, protocols])) } },
-    }) as Partial<PeerInfo>
-    const chat = 'openai-chat-completions'
-    const known = { 'model-a': [1, chat], 'model-z': [1, chat] } as Parameters<typeof catalog>[0]
-    const cases: Array<[model: string, services: Parameters<typeof catalog>[0], moves: boolean]> = [
-      ['model-b', { ...known, 'model-b': [1, chat] }, true],
-      ['model-a', { ...known, 'model-a': [2, chat] }, true],
-      ['model-a', { ...known, 'model-a': [1, chat, 'openai-responses'] }, true],
-      ['model-a', known, false],
-      ['model-a', { 'model-a': [1, chat] }, false],
-    ]
-    for (const [model, services, moves] of cases) {
-      t.mock.timers.setTime(NOW - 10_000)
-      const { connect } = await simulatedDialer()
-      let running = discoveringProxy()
-      const asked: string[] = []
-      const answer = () => answerRequests(running, async (peer) => { asked.push(await connect(peer)); if (asked.length === 1) t.mock.timers.setTime(NOW - 1_000) })
-      const ask = (requested: string) => invokeProxy(running.proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': running.seller().peerId }, body: { model: requested, messages: [{ role: 'user', content: 'hi' }] } }))
-      answer()
-      running.discovered(sighting(2_000, NOW - 10_000, before, {}, catalog(known)))
-      assert.equal((await ask('model-a')).statusCode, 200)
-      running = goOn(running)
-      answer()
-      // Seen while that request ran, reported once its identity check ended.
-      running.discovered(sighting(3_000, NOW - 5_000, after, {}, catalog(services)))
-      const expected = moves ? [after, undefined, NOW - 5_000] : [before, undefined, NOW - 10_000]
-      for (const peer of [running.seller(), savedAndLoaded(running.seller())[0]!]) {
-        assert.deepEqual([...endpointOf(peer), peer.providerPricing], [...expected, catalog(services).providerPricing])
+  for (const [since, seenAt] of [['answered', NOW - 10_000], ['was seen and answered', NOW - 3_000]] as const) {
+    test(`a newer announcement that offers what the one before did not is asked at its own endpoint, though the seller ${since} at the other since (${when})`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: NOW - 10_000 })
+      const [before, after] = ['198.51.100.10:14532', '198.51.100.20:14532']
+      const catalog = (services: Record<string, [price: number, ...protocols: string[]]>): Partial<PeerInfo> => ({
+        providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: Object.fromEntries(Object.entries(services)
+          .map(([service, [price]]) => [service, { inputUsdPerMillion: price, outputUsdPerMillion: price }])) } },
+        // Without protocols a service is offered over the one its provider is known for.
+        ...(Object.values(services).some(([, ...protocols]) => protocols.length > 0) ? { providerServiceApiProtocols: { openai: { services: Object.fromEntries(Object.entries(services)
+          .flatMap(([service, [, ...protocols]]) => protocols.length > 0 ? [[service, protocols]] : [])) } } } : {}),
+      }) as Partial<PeerInfo>
+      const chat = 'openai-chat-completions'
+      type Services = Parameters<typeof catalog>[0]
+      const same = { 'model-a': [1, chat], 'model-z': [1, chat] } as Services
+      const cases: Array<[model: string, known: Services, services: Services, moves: boolean]> = [
+        ['model-b', same, { ...same, 'model-b': [1, chat] }, true],
+        ['model-a', same, { ...same, 'model-a': [2, chat] }, true],
+        ['model-a', same, { ...same, 'model-a': [1, chat, 'openai-responses'] }, true],
+        ['model-a', { ...same, 'model-a': [1, 'openai-responses'] }, { 'model-a': [1] }, true],
+        ['model-a', same, same, false],
+        ['model-a', same, { 'model-a': [1, chat] }, false],
+        ['model-a', same, { 'model-a': [1] }, false],
+      ]
+      for (const [model, known, services, moves] of cases) {
+        t.mock.timers.setTime(seenAt)
+        const { connect } = await simulatedDialer()
+        let running = discoveringProxy()
+        const asked: string[] = []
+        let held: PeerInfo | undefined
+        const answer = () => answerRequests(running, async (peer) => { asked.push(await connect(peer)); held ??= peer; t.mock.timers.setTime(NOW - 1_000) })
+        const ask = (requested: string) => invokeProxy(running.proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': running.seller().peerId }, body: { model: requested, messages: [{ role: 'user', content: 'hi' }] } }))
+        answer()
+        running.discovered(sighting(2_000, seenAt, before, {}, catalog(known)))
+        assert.equal((await ask('model-z')).statusCode, 200)
+        running = goOn(running)
+        answer()
+        // Seen while that request ran, reported once its identity check ended.
+        running.discovered(sighting(3_000, NOW - 5_000, after, {}, catalog(services)))
+        const expected = moves ? [after, undefined, NOW - 5_000] : [before, undefined, seenAt]
+        for (const peer of [running.seller(), savedAndLoaded(running.seller())[0]!]) {
+          assert.deepEqual([...endpointOf(peer), peer.providerPricing], [...expected, catalog(services).providerPricing])
+        }
+        running.proxy._cacheLastUpdatedAtMs = Date.now()
+        assert.equal((await ask(model)).statusCode, 200)
+        assert.deepEqual(asked, [before, expected[0]])
+        // A request that still holds the older state does not move the connection back.
+        assert.equal(await connect(held!), expected[0])
       }
-      running.proxy._cacheLastUpdatedAtMs = Date.now()
-      assert.equal((await ask(model)).statusCode, 200)
-      assert.deepEqual(asked, [before, expected[0]])
+    })
+  }
+
+  test(`a late announcement from before the clock was set back does not bring back a payment contract that a later one from then retired (${when})`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW + 315_000 })
+    const early = () => sighting(NOW + 305_000, NOW + 312_000, offline, { sellerContract: 'c'.repeat(40), verifications: portfolioClaim }, { displayName: 'Early', ...chatOffer })
+    const running = discoveringProxy()
+    running.discovered(early())
+    running.discovered(sighting(NOW + 310_000, NOW + 314_000, reachable, { verifications: portfolioClaim }, { displayName: 'Latest' }))
+    t.mock.timers.setTime(NOW)
+    const { discovered, seller } = goOn(running)
+    discovered({ ...chainScored(early(), { onChainStatsFetchedAt: NOW - 200 }), ...verifiedIdentity(NOW - 100), ...verdicts(9_000, NOW - 200, ['gpt-4o']) })
+    for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
+      assert.deepEqual([peer.publicAddress, peer.displayName, peer.providerServiceApiProtocols, peer.metadata?.sellerContract], [reachable, 'Latest', undefined, undefined])
+      assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o'), true)
+      assert.equal(peer.verificationResults?.verified, true)
+      assert.equal(peer.onChainStatsFetchedAt, undefined)
     }
+    // One that is signed after that counts.
+    discovered(sighting(NOW - 1_000, NOW, offline, { sellerContract: 'd'.repeat(40) }))
+    assert.deepEqual([...endpointOf(seller()), seller().metadata?.sellerContract], [offline, undefined, NOW, 'd'.repeat(40)])
   })
 
   for (const moved of [false, true]) {
