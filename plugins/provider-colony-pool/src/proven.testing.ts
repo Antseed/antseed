@@ -148,6 +148,9 @@ export class TestMac {
   private readonly attestation = signingPair();
   report: Partial<WorkerAttestation>;
   welcomed = false;
+  helloSent = false;
+  /** The pinned models the challenge listed. */
+  pins: Record<string, string> | undefined;
   closeCode: number | null = null;
   error = '';
   private ws: WebSocket | null = null;
@@ -158,6 +161,11 @@ export class TestMac {
 
   get address(): string {
     return this.wallet.address.toLowerCase();
+  }
+
+  /** Replaces the services it offers, as the app does once a model loads. */
+  offer(services: string[]): void {
+    this.ws?.send(JSON.stringify({ t: 'services', services }));
   }
 
   private attest(nonce: string): WorkerAttestation {
@@ -182,6 +190,7 @@ export class TestMac {
       const frame = parsePoolFrame(data.toString());
       const send = (out: unknown): void => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(out)); };
       if (frame?.t === 'challenge') {
+        this.pins = frame.models;
         const expires = Math.floor(Date.now() / 1000) + 24 * 3600;
         send({
           t: 'hello',
@@ -197,6 +206,7 @@ export class TestMac {
           attestation: this.attest(frame.nonce),
           ...(this.opts.models ? { models: this.opts.models } : {}),
         });
+        this.helloSent = true;
       } else if (frame?.t === 'attest') {
         if (!this.opts.silent) send({ t: 'attestation', attestation: this.attest(frame.nonce) });
       } else if (frame?.t === 'welcome') {

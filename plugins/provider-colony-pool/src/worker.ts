@@ -974,14 +974,14 @@ export class PoolWorker {
         ? `The pool prices ${inspected.model} above zero: buyer requests must be bound to a payment channel`
         : 'Buyer requests must be signed by the buyer and bound to a payment channel');
     }
+    // Buyer's request or pool's check: a paused worker (or one outside its compute window) starts nothing.
+    if (!this.opts.services.includes(inspected.model) || this.isPaused()) throw new Error(`Not serving ${inspected.model}`);
     if (free) {
-      if (!this.opts.services.includes(inspected.model) || this.isPaused()) throw new Error(`Not serving ${inspected.model}`);
       if (this.opts.serveFree === false) throw new Error('This worker does not serve free requests');
     }
     // The channel and price this request's answer is owed on, once admitted.
     let owed: { channel: string; price: ServicePrice } | null = null;
     if (bound) {
-      if (!this.opts.services.includes(inspected.model) || this.isPaused()) throw new Error(`Not serving ${inspected.model}`);
       if (this.opts.servePaid === false) throw new Error('This worker does not serve paid requests');
       const verdict = await abortable(this.channelVerdict(bound.channel.toLowerCase(), bound.buyer), signal);
       if (verdict === UNVERIFIABLE) throw new Error('This worker has no channel verifier, so it refuses buyer requests; start it with an RPC endpoint');
@@ -1189,9 +1189,8 @@ export class PoolWorker {
     // The service gets one deadline to start answering, then one per chunk.
     const deadline = createUpstreamDeadline(signal);
     if (signal.aborted) deadline.abort();
-    let status: number | null = null;
-    let streamed = false;
-    let reader: SealedAnswerReader | null = null;
+    /** Set by the answer's start: its status, and the reader of the sealed bytes that follow. */
+    let started: { status: number; streamed: boolean; reader: SealedAnswerReader } | null = null;
     let bytes = 0;
     // Only an answer the pool took whole, on the connection the request came in on, can reach the buyer and be paid.
     let delivered = true;
@@ -1204,16 +1203,15 @@ export class PoolWorker {
         if (event.type === 'accepted') {
           send({ t: 'accepted', id });
         } else if (event.type === 'start') {
-          status = event.status;
           // One of the two types an answer has, never the service's own text.
-          streamed = event.contentType.includes('text/event-stream');
-          reader = new SealedAnswerReader(streamed);
+          const streamed = event.contentType.includes('text/event-stream');
+          started = { status: event.status, streamed, reader: new SealedAnswerReader(streamed) };
           delivered = send({ t: 'response-start', id, status: event.status, headers: { 'content-type': streamed ? 'text/event-stream' : 'application/json' } }) && delivered;
           deadline.arm(idleMs);
         } else {
-          if (status === null) throw new Error('The sealed service answered without a status');
+          if (!started) throw new Error('The sealed service answered without a status');
           deadline.arm(idleMs);
-          reader!.push(event.data);
+          started.reader.push(event.data);
           bytes += event.data.length;
           sendResponseChunks(id, event.data, (out) => {
             const sent = send(out);
@@ -1223,9 +1221,9 @@ export class PoolWorker {
           });
         }
       }
-      if (bytes === 0) throw new Error('The sealed service sent no answer');
+      if (bytes === 0 || !started) throw new Error('The sealed service sent no answer');
       delivered = send({ t: 'response-end', id }) && delivered;
-      if (!bound && status === 200) {
+      if (!bound && started.status === 200) {
         this.sealedPassed.add(inspected.model);
         this.stalledCheckMs = 1_000;
       }
@@ -1247,20 +1245,21 @@ export class PoolWorker {
       return null;
     }
     progress.whole = true;
+    const { status, streamed, reader } = answeredWith(started);
     if (!streamed && bytes > MAX_BUFFERED_RESPONSE_BYTES) {
       // The pool discards it whole, so its buyer receives none of it: like an answer that never left, it is not owed.
       this.log(`the answer is larger than the ${MAX_BUFFERED_RESPONSE_BYTES} bytes the pool passes on buffered; it is not owed`);
       return null;
     }
     // An error answer owes nothing, and neither does a free answer or a check.
-    if (status! >= 400 || !bound) return null;
-    const answer = reader!.read();
+    if (status >= 400 || !bound) return null;
+    const answer = reader.read();
     const counts = answer && verifyUsageReceipt(answer.receipt, {
       worker: inspected.worker,
       channel: bound.channel,
       request: requestDigest(inspected.ciphertext),
       answer: answer.digest,
-      status: status!,
+      status,
     }, signingKey);
     if (counts) return counts;
     // Without a receipt that holds, what it used is unknown: it counts against the channel like a
@@ -1277,6 +1276,12 @@ export class PoolWorker {
   private log(line: string): void {
     this.opts.log?.(`[worker] ${line}`);
   }
+}
+
+/** What a relayed answer started with; throws when none did. */
+function answeredWith<T>(started: T | null): T {
+  if (!started) throw new Error('The sealed service sent no answer');
+  return started;
 }
 
 /** How far a request's answer got, for one cut off before it was sent whole. */

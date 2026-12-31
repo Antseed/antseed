@@ -369,6 +369,19 @@ describe('worker in front of a sealed service', () => {
     expect((await dispatchError(next.certificate.worker, next.request)).message).toMatch(/Free request limit/);
   });
 
+  it('starts no pool check once paused', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    let paused = false;
+    startWorker([SERVICE], { refreshSchedule: () => { if (paused) worker.setPaused(true); } });
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
+    const before = service.opened.length;
+    // The window closes after the pool picked the worker, before the check reaches it.
+    paused = true;
+    await expect(pool.probe(SERVICE, enc({ model: SERVICE, messages: [] }), 'late-check')).rejects.toThrow(/Not serving/);
+    expect(service.opened).toHaveLength(before);
+  });
+
   it('refuses work once the clock is past its compute window, before the window\'s own timer fires', async () => {
     worker.stop();
     await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);

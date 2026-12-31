@@ -928,6 +928,8 @@ final class WorkerController: ObservableObject {
                 verdictsSeller = seller.lowercased()
             }
             poolSeller = seller
+            // Before the join too: a Mac whose model failed to load is refused, and picks another from these.
+            if let pins = frame["models"] as? [String: String] { notePoolModels(pins) }
             // Checked from the start, not only once the window shows it: buyers' payments wait on it.
             _ = poolCode
             guard refreshProtection() else { socket?.cancel(with: .goingAway, reason: nil); return }

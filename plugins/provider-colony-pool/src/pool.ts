@@ -1093,10 +1093,13 @@ export class ColonyPool {
       this.log('a connection sent no valid hello in time; closing it');
       ws.close(4001, 'no hello');
     }, HELLO_TIMEOUT_MS);
-    sendFrame(ws, { t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: this.opts.poolId, nonce, seller: this.opts.seller });
+    // The pinned models go out before the join too: a Mac whose model failed to load is refused, and needs
+    // the list to pick another.
+    const models = this.opts.models?.size ? { models: Object.fromEntries(this.opts.models) } : {};
+    sendFrame(ws, { t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: this.opts.poolId, nonce, seller: this.opts.seller, ...models });
     let worker: ConnectedWorker | null = null;
-    /** Its hello is being checked: it proves its machine before it joins. */
-    let joining = false;
+    /** Its hello, while it proves its machine; services it offers meanwhile replace the hello's. */
+    let joining: Extract<WorkerFrame, { t: 'hello' }> | null = null;
     const proofs = new ProofRequests(ws);
 
     ws.on('message', (data, isBinary) => {
@@ -1115,7 +1118,13 @@ export class ColonyPool {
         return;
       }
       if (!worker) {
-        if (joining) return;
+        if (joining) {
+          if (frame.t === 'services') {
+            joining.services = frame.services;
+            if (frame.models) joining.models = frame.models;
+          }
+          return;
+        }
         if (frame.t === 'stats-hello') {
           clearTimeout(helloTimer);
           const address = this.signer(ws, nonce, frame);
@@ -1126,8 +1135,8 @@ export class ColonyPool {
         }
         if (frame.t !== 'hello') return;
         clearTimeout(helloTimer);
-        joining = true;
-        this.join(ws, nonce, frame, proofs, (joined) => { worker = joined; }).catch((err: unknown) => {
+        joining = frame;
+        this.join(ws, nonce, joining, proofs, (joined) => { worker = joined; }).catch((err: unknown) => {
           this.log(`could not admit a worker: ${err instanceof Error ? err.message : String(err)}`);
           ws.close(1011, 'join failed');
         });

@@ -780,6 +780,10 @@ export class AntseedNode extends EventEmitter {
     if (retentionDays !== undefined && !(Number.isInteger(retentionDays) && retentionDays >= 1)) {
       throw new Error(`meteringRetentionDays must be an integer >= 1, got ${retentionDays}`);
     }
+    if ((config as { colonyPoolAllowedTeamIds?: unknown }).colonyPoolAllowedTeamIds !== undefined) {
+      // Refused rather than ignored: ignoring it would encrypt to workers the configuration meant to leave out.
+      throw new Error('colonyPoolAllowedTeamIds was removed: a team ID is a worker\'s own report. Restrict workers with colonyPoolAllowedWorkers');
+    }
     this._config = config;
     this.setBlockedBuyers(config.blockedBuyers ?? []);
   }

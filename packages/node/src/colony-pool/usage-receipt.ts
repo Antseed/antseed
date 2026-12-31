@@ -1,5 +1,6 @@
 import { createHash, sign, verify, type KeyObject } from 'node:crypto';
 import { publicKeyObject } from './p256.js';
+import { eventData, splitEvents } from './sse-events.js';
 
 /**
  * A sealed machine's signed statement of what one answer used. The worker in
@@ -124,12 +125,9 @@ export class SealedAnswerReader {
   push(bytes: Uint8Array): void {
     this.buffer += this.decoder.decode(bytes, { stream: true });
     if (!this.streamed) return;
-    const parts = this.buffer.replace(/\r\n/g, '\n').split('\n\n');
-    this.buffer = parts.pop() ?? '';
-    for (const event of parts) {
-      const data = event.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /, '')).join('\n');
-      this.record(data);
-    }
+    const { events, rest } = splitEvents(this.buffer);
+    this.buffer = rest;
+    for (const event of events) this.record(eventData(event) ?? '');
   }
 
   /** The answer's digest and receipt once it is whole; null when it is not a whole sealed answer. */

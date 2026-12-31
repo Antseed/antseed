@@ -54,6 +54,8 @@ export interface ChallengeFrame {
   nonce: string;
   /** Address buyers pay (the AntseedColonyPool contract); workers certify their encryption key for it. */
   seller: string;
+  /** The pinned models, as in `welcome`, for a worker that can't pass the proof until it picks another. */
+  models?: Record<string, string>;
 }
 
 export interface WelcomeFrame {
@@ -338,7 +340,7 @@ const WORKER_FRAMES: FrameShapes<WorkerFrame> = {
 };
 
 const POOL_FRAMES: FrameShapes<PoolFrame> = {
-  challenge: { version: isNumber, pool: isString, nonce: isString, seller: isString },
+  challenge: { version: isNumber, pool: isString, nonce: isString, seller: isString, models: optional(isStringRecord) },
   welcome: { workerId: isString, accepted: isStringArray, rejected: isStringArray, workerShareBps: isNumber, prices: isPrices, models: optional(isStringRecord) },
   request: { id: isString, method: isString, path: isString, headers: isStringRecord, body: isString, check: optional((value) => value === true) },
   cancel: { id: isString },

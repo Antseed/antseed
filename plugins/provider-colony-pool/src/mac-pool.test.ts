@@ -2,11 +2,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { beginWorkerProof, WORKER_ASSIGN_PATH, workerKeyHex, type WorkerAssignment } from '@antseed/node/worker-e2e';
+import { beginWorkerProof, WORKER_ASSIGN_PATH, workerKeyHex, type WorkerAssignment, type WorkerAttestation } from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
+import { MacDevice } from './mac-devices.js';
 import { ColonyPool, type ColonyPoolOptions } from './pool.js';
 import { ColonyPoolProvider } from './provider.js';
-import { fakeMdm, TEST_TRUST, TEST_UDID, TestMac, type TestMacOptions } from './proven.testing.js';
+import { fakeMdm, testAppleCa, TEST_SERIAL, TEST_TRUST, TEST_UDID, TestMac, type TestMacOptions } from './proven.testing.js';
 
 const SERVICE = 'qwen3.5-2b';
 const SELLER = '0x00000000000000000000000000000000000000aa';
@@ -119,11 +120,64 @@ describe('Macs in a pool: Apple\'s attestation and the app\'s hardening, both ma
     await vi.waitFor(() => expect(provider.services).toContain(SERVICE));
   });
 
+  it('takes the services a Mac offers while it is still proving itself', async () => {
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    const mdm = fakeMdm();
+    await setup({ verifyOnJoin: false, proofTimeoutMs: 5_000, deviceAttestor: { attest: async (udid, nonce) => { await held; return mdm.attest(udid, nonce); } } });
+    const worker = mac({ services: [] });
+    await vi.waitFor(() => expect(worker.helloSent).toBe(true));
+    worker.offer([SERVICE]);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    answer();
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE));
+  });
+
+  it('tells a Mac the pinned models before it joins, so one it refuses can still pick', async () => {
+    const pin = `mlx-community/Qwen3.5-2B@0123456789abcdef`;
+    await setup({ models: new Map([[SERVICE, pin]]) });
+    const worker = mac({ report: { debuggerDenied: false } });
+    await vi.waitFor(() => expect(worker.closeCode).toBe(4003));
+    expect(worker.pins).toEqual({ [SERVICE]: pin });
+  });
+
   it('certifies the key buyers seal to', async () => {
     await setup();
     const worker = mac();
     await vi.waitFor(() => expect(provider.services).toContain(SERVICE));
     const assignment = (JSON.parse(dec((await ask({})).body)) as { workers: WorkerAssignment[] }).workers[0]!;
     expect(assignment.key).toBe(workerKeyHex(worker.encryptionKey.publicKey));
+  });
+});
+
+describe('Apple\'s attestation kept for a connection', () => {
+  const certificate = { worker: `0x${'22'.repeat(20)}`, key: `04${'ab'.repeat(64)}`, attestationKey: `04${'cd'.repeat(64)}`, pool: SELLER, expires: 0, certificate: '0x' };
+  const report = { udid: TEST_UDID, serial: TEST_SERIAL } as unknown as WorkerAttestation;
+  /** Old enough that Apple can issue a new one, so the next call asks again. */
+  const reissuable = () => new Date(Date.now() - 7.5 * 24 * 3600_000);
+
+  function device(answers: Array<{ sip?: boolean } | 'unreachable'>): MacDevice {
+    const attestor = {
+      async attest(udid: string, nonce: Uint8Array): Promise<string[]> {
+        const next = answers.shift()!;
+        if (next === 'unreachable') throw new Error('the MDM did not answer');
+        return testAppleCa.issue({ serialNumber: TEST_SERIAL, udid, nonce, notBefore: reissuable(), ...next });
+      },
+    };
+    return new MacDevice({ attestor, bindings: new Map([[TEST_UDID, certificate.worker]]), roots: [testAppleCa.rootPem], retryMs: 0, log: () => {} });
+  }
+
+  it('keeps the one it holds while the MDM does not answer', async () => {
+    const held = device([{}, 'unreachable']);
+    const first = await held.attest(certificate, report);
+    await expect(held.attest(certificate, report)).resolves.toBe(first);
+  });
+
+  it('drops the one it holds once Apple reports a state it does not allow', async () => {
+    const held = device([{}, { sip: false }, 'unreachable']);
+    await held.attest(certificate, report);
+    await expect(held.attest(certificate, report)).rejects.toThrow(/SIP/);
+    expect(held.current).toBeNull();
+    await expect(held.attest(certificate, report)).rejects.toThrow(/did not answer/);
   });
 });

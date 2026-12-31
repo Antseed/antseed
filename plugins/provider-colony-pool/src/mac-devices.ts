@@ -63,27 +63,32 @@ export class MacDevice {
     if (held && now < held.askAgainAt) return held.attestation;
     const subject = { worker, key, attestationKey };
     const challenge = deviceAttestationChallenge(subject, report.udid);
+    let chain: string[];
     try {
-      const chain = await attestor.attest(report.udid, deviceAttestationNonce(subject, challenge));
-      const check = verifyDeviceAttestation({ chain, challenge }, {
-        ...subject, serialNumber: report.serial, maxAgeS: DEVICE_ATTESTATION_MAX_AGE_S, ...(roots ? { roots } : {}),
-      });
-      if (!check.valid || !check.report || check.validUntil === undefined) throw new Error(check.reason);
-      const answered = Math.floor(Date.now() / 1000);
-      const reissue = check.report.issued + APPLE_ATTESTATION_REISSUE_S;
-      this.held = {
-        udid: report.udid,
-        attestation: { chain, challenge },
-        validUntil: check.validUntil,
-        askAgainAt: reissue > answered ? reissue : answered + Math.ceil((this.options.retryMs ?? DEVICE_ATTESTATION_INTERVAL_MS) / 1000),
-      };
-      log(`Apple attests Mac ${report.serial}, which COLONY_POOL_MDM_DEVICES binds to worker ${worker} (SIP on, ${check.report.osVersion ?? 'macOS'}, issued ${new Date(check.report.issued * 1000).toISOString()})`);
-      return this.held.attestation;
+      chain = await attestor.attest(report.udid, deviceAttestationNonce(subject, challenge));
     } catch (err) {
       // The MDM or the Mac didn't answer: the one held still counts while it stands.
       if (held) return held.attestation;
       this.held = null;
       throw new Error(`Apple does not attest this Mac: ${err instanceof Error ? err.message : String(err)}`);
     }
+    // An answer is a verdict: one that does not pass also ends what an earlier one allowed.
+    const check = verifyDeviceAttestation({ chain, challenge }, {
+      ...subject, serialNumber: report.serial, maxAgeS: DEVICE_ATTESTATION_MAX_AGE_S, ...(roots ? { roots } : {}),
+    });
+    if (!check.valid || !check.report || check.validUntil === undefined) {
+      this.held = null;
+      throw new Error(`Apple does not attest this Mac: ${check.reason}`);
+    }
+    const answered = Math.floor(Date.now() / 1000);
+    const reissue = check.report.issued + APPLE_ATTESTATION_REISSUE_S;
+    this.held = {
+      udid: report.udid,
+      attestation: { chain, challenge },
+      validUntil: check.validUntil,
+      askAgainAt: reissue > answered ? reissue : answered + Math.ceil((this.options.retryMs ?? DEVICE_ATTESTATION_INTERVAL_MS) / 1000),
+    };
+    log(`Apple attests Mac ${report.serial}, which COLONY_POOL_MDM_DEVICES binds to worker ${worker} (SIP on, ${check.report.osVersion ?? 'macOS'}, issued ${new Date(check.report.issued * 1000).toISOString()})`);
+    return this.held.attestation;
   }
 }

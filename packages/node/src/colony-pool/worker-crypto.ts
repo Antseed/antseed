@@ -13,7 +13,7 @@ import { extractUsageBeforeDetailsSubset } from '@antseed/api-adapter';
 import { type ResponseUsage, UsageTally } from '@antseed/buyer-core/response-usage';
 import { getAddress, getBytes, keccak256, solidityPacked, verifyMessage } from 'ethers';
 import { b64url, p256Jwk, publicKeyObject } from './p256.js';
-import type { DeviceAttestation } from './apple-attestation.js';
+import { eventData, splitEvents } from './sse-events.js';
 import {
   AnswerDigest,
   requestDigest,
@@ -22,7 +22,6 @@ import {
   type ReceiptBinding,
   type UsageReceipt,
 } from './usage-receipt.js';
-import type { WorkerAttestation } from './worker-attestation.js';
 import type { WorkerProofClaim } from './worker-proof.js';
 
 /**
@@ -141,12 +140,6 @@ export function verifyWorkerKeyCertificate(cert: WorkerKeyCertificate, pool: str
  */
 export interface WorkerAssignment extends WorkerKeyCertificate {
   proof: WorkerProofClaim;
-}
-
-/** What a Mac's proof is checked from: its own attestation and Apple's, through the pool's MDM. */
-export interface MacProofEvidence {
-  attestation: WorkerAttestation;
-  device: DeviceAttestation;
 }
 
 // ── primitives ──
@@ -548,19 +541,6 @@ export function openRequest(body: Uint8Array, workerAddress: string, workerKey: 
 }
 
 // ── responses ──
-
-function splitEvents(buffer: string): { events: string[]; rest: string } {
-  const normalized = buffer.replace(/\r\n/g, '\n');
-  const parts = normalized.split('\n\n');
-  const rest = parts.pop() ?? '';
-  return { events: parts.filter((event) => event.trim().length > 0), rest };
-}
-
-function eventData(event: string): string | null {
-  const lines = event.split('\n').filter((line) => line.startsWith('data:'));
-  if (lines.length === 0) return null;
-  return lines.map((line) => line.slice(5).replace(/^ /, '')).join('\n');
-}
 
 function usageOf(data: string): UsageLike | null {
   try {
