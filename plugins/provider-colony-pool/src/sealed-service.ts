@@ -1,5 +1,5 @@
 import { connect, isIPv4 } from 'node:net';
-import { decodeBody, encodeBody } from './protocol.js';
+import { decodeBody, encodeBody, MAX_BUFFERED_RESPONSE_BYTES } from './protocol.js';
 
 /**
  * A sealed inference service (github.com/Antseed/spark-seal): it holds the only
@@ -33,8 +33,8 @@ export type SealedServiceEvent =
   | { type: 'start'; status: number; contentType: string }
   | { type: 'data'; data: Uint8Array };
 
-/** Above the largest line it sends: a whole buffered answer, base64. */
-const MAX_LINE_CHARS = 16 * 1024 * 1024;
+/** The largest line: the largest buffered answer the pool passes on, in base64, and the JSON around it. */
+const MAX_LINE_CHARS = Math.ceil(MAX_BUFFERED_RESPONSE_BYTES / 3) * 4 + 1024;
 const KEY_TIMEOUT_MS = 10_000;
 const PUBLIC_KEY = /^04[0-9a-f]{128}$/;
 
@@ -71,7 +71,7 @@ export function sealedService(address: string): SealedService {
           if (end === -1) break;
           const reply = JSON.parse(buffered.slice(0, end)) as Record<string, unknown>;
           buffered = buffered.slice(end + 1);
-          if (typeof reply['error'] === 'string') throw new Error(`The sealed service refused the request (${reply['error']})`);
+          if (typeof reply['error'] === 'string') throw new Error('The sealed service refused the request');
           yield reply;
         }
       }

@@ -423,11 +423,7 @@ seal under its response key.
 - The pool checks each service a worker offers by sending "Reply with the
   single word: ready" and routes it only if the reply's `message.content` is
   "ready" (ignoring case, surrounding quotes, emphasis, punctuation and a
-  `<think>` block). A failed check is retried while the worker stays connected
-  and offers the service: after 5 seconds, doubling to at most 5 minutes, one
-  retry at a time per worker, so retries stay well within the checks a worker
-  answers in an hour. A check that passes resets the wait. A buyer who needs a
-  retry's slot takes it, and the check is tried again later.
+  `<think>` block).
 - Workers may report the model each service runs (`models` in `hello` and
   `services`, `service → repo@revision`; `antseed-pool-worker --models`). With
   `COLONY_POOL_MODELS=service=repo@revision,…` the pool routes a pinned
@@ -1290,7 +1286,8 @@ a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
 - it serves free requests and pool checks only, and refuses paid ones: it
   cannot tell what an answer it cannot open is owed. It does not attest;
 - when a request fails and the service is unreachable, not serving or has a
-  new key (it rebooted), the worker leaves the pool and rejoins once it serves;
+  new key (it rebooted), the worker leaves the pool and rejoins once it serves.
+  What it tells the pool of a failure is a fixed message, never the service's;
 - the address must be on the worker's machine (`localhost`, `127.0.0.0/8` or
   `[::1]`). The service's key answer is not authenticated and the worker
   certifies whatever it says, so it is never read over a network. A worker on
@@ -1299,7 +1296,9 @@ a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
   `--sealed-service 127.0.0.1:8898`. This keeps out whoever is on the network
   between them. It does not stop another program on either machine, or whoever
   administers the service's machine, from answering with a key of its own;
-- it joins only while the service says it is serving, and retries until then;
+- it joins only while the service says it is serving, and retries until then.
+  A join check that fails is not repeated until the worker reconnects, as for
+  any worker;
 - `--services` takes plain names: the sealed service picks its own model.
 
 The identity key, pool connection and payments stay with the worker, outside

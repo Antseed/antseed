@@ -41,15 +41,6 @@ import {
 
 const HELLO_TIMEOUT_MS = 10_000;
 const CANARY_TIMEOUT_MS = 60_000;
-/**
- * A failed join check is retried after this long, doubling up to the cap: one
- * retry at a time per worker, under 20 in its first hour and 12 an hour after,
- * well within the checks a worker answers in an hour (240 by default).
- */
-const DEFAULT_CHECK_RETRY_MS = 5_000;
-const DEFAULT_MAX_CHECK_RETRY_MS = 5 * 60_000;
-/** A retried check's end when a buyer needed its slot: not a failure. */
-const CHECK_PREEMPTED = new Error('The check made way for a buyer');
 const PING_INTERVAL_MS = 15_000;
 /** A worker that misses this many pings in a row is disconnected (a sleeping Mac, a dropped path). */
 const MAX_MISSED_PINGS = 2;
@@ -141,10 +132,6 @@ export interface ColonyPoolOptions {
   allowedWorkers?: Set<string>;
   /** Send each newly offered service a short completion before routing buyers to it. */
   verifyOnJoin?: boolean;
-  /** How long after a failed join check a worker is first checked again (default 5 s); doubles while checks fail. */
-  checkRetryMs?: number;
-  /** The longest wait between those retries (default 5 minutes). */
-  maxCheckRetryMs?: number;
   /** How long a worker has to start answering a request (default 120 s). */
   firstByteTimeoutMs?: number;
   /** How long a worker has to pick a request up with an `accepted` frame (default 20 s). */
@@ -334,8 +321,6 @@ interface InFlight {
   streamed: boolean;
   /** The HTTP status the worker answered with, once it started. */
   status: number | null;
-  /** Gives its slot to a buyer who needs it: a retried check, which a failed service can wait for. */
-  yields: boolean;
 }
 
 export interface RequestTiming {
@@ -399,11 +384,6 @@ interface ConnectedWorker {
   finished: Map<string, RequestTiming>;
   /** Join checks run one at a time, each in a free slot, so they never exceed the worker's capacity. */
   checks: Promise<void>;
-  /** Services that failed their check, in the order they are retried. */
-  failedChecks: Set<string>;
-  /** The next retry, and how long it waits; null when none is due. */
-  checkRetryTimer: ReturnType<typeof setTimeout> | null;
-  checkRetryMs: number;
   /** When buyers were recently assigned to this worker. */
   assignedAt: number[];
   /** Pings sent since the last pong. */
@@ -773,8 +753,7 @@ export class ColonyPool {
     if (this.priority(worker.address) === 0) return refused('the operator routes nothing to it');
     if (now < worker.rank.benchedUntil) return refused('benched after failing to answer');
     if (worker.renewing) return RENEWING;
-    const held = [...worker.inflight.values()].filter((entry) => !entry.yields).length;
-    if (held >= worker.maxConcurrency || this.buyerInflight >= (this.opts.maxConcurrency ?? Infinity)) return AT_CAPACITY;
+    if (worker.inflight.size >= worker.maxConcurrency || this.buyerInflight >= (this.opts.maxConcurrency ?? Infinity)) return AT_CAPACITY;
     return null;
   }
 
@@ -789,7 +768,7 @@ export class ColonyPool {
     return this.sealedRoundTrip(worker, body, requestId, path, this.opts.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS);
   }
 
-  private async sealedRoundTrip(worker: ConnectedWorker, body: Uint8Array, requestId: string, path: string, timeoutMs: number, yields = false): Promise<PlainResponse> {
+  private async sealedRoundTrip(worker: ConnectedWorker, body: Uint8Array, requestId: string, path: string, timeoutMs: number): Promise<PlainResponse> {
     const sealed = await sealRequest({ body, worker: worker.address, workerKey: worker.certificate.key, route: { method: 'POST', path } });
     const req: DispatchRequest = { requestId, method: 'POST', path, headers: { 'content-type': 'application/json' }, body: sealed.body };
     const bytes = requestFrameBytes(req, true);
@@ -812,7 +791,7 @@ export class ColonyPool {
           }
         },
         onError: reject,
-      }, undefined, { firstByteTimeoutMs: timeoutMs, maxBytes: MAX_CHECK_RESPONSE_BYTES, check: true, yields });
+      }, undefined, { firstByteTimeoutMs: timeoutMs, maxBytes: MAX_CHECK_RESPONSE_BYTES, check: true });
     });
   }
 
@@ -921,17 +900,13 @@ export class ColonyPool {
     req: DispatchRequest,
     handlers: DispatchHandlers,
     signal?: AbortSignal,
-    opts: { firstByteTimeoutMs?: number; maxBytes?: number; ranked?: boolean; check?: boolean; yields?: boolean } = {},
+    opts: { firstByteTimeoutMs?: number; maxBytes?: number; ranked?: boolean; check?: boolean } = {},
   ): string {
     if (signal?.aborted) {
       handlers.onError(new Error('Request aborted'));
       return '';
     }
     const table = worker.inflight;
-    // A buyer's request takes the slot of a retried check.
-    if (opts.ranked && table.size >= worker.maxConcurrency) {
-      [...table.values()].find((other) => other.yields)?.cancel(CHECK_PREEMPTED);
-    }
     const firstByteTimeoutMs = opts.firstByteTimeoutMs ?? this.opts.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS;
     const acceptTimeoutMs = Math.min(firstByteTimeoutMs, this.opts.acceptTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS);
     const idleTimeoutMs = this.opts.responseIdleTimeoutMs ?? DEFAULT_RESPONSE_IDLE_TIMEOUT_MS;
@@ -953,7 +928,6 @@ export class ColonyPool {
       started: false,
       accepted: false,
       ranked: opts.ranked ?? false,
-      yields: opts.yields ?? false,
       timer: null,
       accept: () => {
         entry.accepted = true;
@@ -1256,9 +1230,6 @@ export class ColonyPool {
       undecided: new Map(),
       finished: new Map(),
       checks: Promise.resolve(),
-      failedChecks: new Set(),
-      checkRetryTimer: null,
-      checkRetryMs: this.opts.checkRetryMs ?? DEFAULT_CHECK_RETRY_MS,
       assignedAt: [],
       missedPings: 0,
       paused: false,
@@ -1538,9 +1509,6 @@ export class ColonyPool {
     for (const service of [...worker.verified]) {
       if (!worker.offered.has(service)) worker.verified.delete(service);
     }
-    for (const service of [...worker.failedChecks]) {
-      if (!worker.offered.has(service)) worker.failedChecks.delete(service);
-    }
     for (const service of accepted) {
       if (worker.verified.has(service)) continue;
       if (this.opts.verifyOnJoin) worker.checks = worker.checks.then(() => this.verify(worker, service));
@@ -1572,55 +1540,17 @@ export class ColonyPool {
       max_tokens: 16,
       stream: false,
     }));
-    // Only a retry yields to buyers: it keeps its full time to answer, so a slow model still passes.
-    const retry = worker.failedChecks.has(service);
-    const passed = await this.sealedRoundTrip(worker, body, `canary-${randomUUID()}`, '/v1/chat/completions', CANARY_TIMEOUT_MS, retry)
+    const passed = await this.sealedRoundTrip(worker, body, `canary-${randomUUID()}`, '/v1/chat/completions', CANARY_TIMEOUT_MS)
       .then((response) => response.status === 200 && saysReady(Buffer.from(response.body)))
-      .catch((err: unknown) => (err === CHECK_PREEMPTED ? null : false));
+      .catch(() => false);
     if (this.workers.get(worker.address) !== worker || !worker.offered.has(service)) return;
-    if (passed === null) {
-      this.scheduleCheckRetry(worker);
-      return;
-    }
     if (passed) {
-      worker.failedChecks.delete(service);
-      this.resetCheckRetry(worker);
       worker.verified.add(service);
       this.emitChangeIfNeeded();
       this.wakeWaiting();
     } else {
       this.log(`worker ${worker.address} failed the check for ${service}; not routing it`);
-      // To the back of the queue, so one that keeps failing doesn't hold up the others.
-      worker.failedChecks.delete(service);
-      worker.failedChecks.add(service);
-      this.scheduleCheckRetry(worker);
     }
-  }
-
-  /**
-   * Check the next failed service of `worker` again later: what failed it may
-   * have passed, and nothing else would route a buyer to it to find out. Does
-   * nothing while a retry is already due or none has failed.
-   */
-  private scheduleCheckRetry(worker: ConnectedWorker): void {
-    if (worker.checkRetryTimer || worker.failedChecks.size === 0 || this.workers.get(worker.address) !== worker) return;
-    worker.checkRetryTimer = setTimeout(() => {
-      worker.checkRetryTimer = null;
-      const [service] = worker.failedChecks;
-      if (service === undefined) return;
-      // A failure schedules the next one. A renewing worker is checked anew when it reconnects.
-      worker.checks = worker.checks.then(() => this.verify(worker, service));
-    }, worker.checkRetryMs);
-    worker.checkRetryTimer.unref();
-    worker.checkRetryMs = Math.min(this.opts.maxCheckRetryMs ?? DEFAULT_MAX_CHECK_RETRY_MS, worker.checkRetryMs * 2);
-  }
-
-  /** A check passed, so what failed the others may be over: retry them soon again. */
-  private resetCheckRetry(worker: ConnectedWorker): void {
-    if (worker.checkRetryTimer) clearTimeout(worker.checkRetryTimer);
-    worker.checkRetryTimer = null;
-    worker.checkRetryMs = this.opts.checkRetryMs ?? DEFAULT_CHECK_RETRY_MS;
-    this.scheduleCheckRetry(worker);
   }
 
   private handleFrame(worker: ConnectedWorker, frame: WorkerFrame): void {
@@ -1701,7 +1631,6 @@ export class ColonyPool {
     if (worker.attestTimer) clearTimeout(worker.attestTimer);
     if (worker.deviceTimer) clearTimeout(worker.deviceTimer);
     if (worker.renewTimer) clearTimeout(worker.renewTimer);
-    if (worker.checkRetryTimer) clearTimeout(worker.checkRetryTimer);
     if (this.workers.get(worker.address) === worker) {
       this.workers.delete(worker.address);
       if (worker.closedToRenew) {

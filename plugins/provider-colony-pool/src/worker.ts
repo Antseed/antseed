@@ -298,16 +298,10 @@ export interface PoolWorkerOptions {
   services: Record<string, string>;
   /** Worker identity and payout address. */
   privateKey: string;
-  /** Key buyers encrypt requests to; not with `sealedService`. */
-  encryptionKey?: WorkerEncryptionKey;
-  /**
-   * A sealed inference service that holds the decryption key and serves the
-   * requests in place of a local model, instead of `encryptionKey` and
-   * `baseUrl`: the worker certifies the service's key and relays ciphertext it
-   * cannot read. Free requests only (`servePaid` is false): the worker could
-   * not tell what an answer it can't open is owed.
-   */
-  sealedService?: SealedService;
+  /** Key buyers encrypt requests to. */
+  encryptionKey: WorkerEncryptionKey;
+  /** See `SealedPoolWorkerOptions`. */
+  sealedService?: never;
   /**
    * Service → the model it runs, `repo@revision` with a pinned revision, reported to the pool (a pool
    * that pins a service's model refuses it from a worker reporting another).
@@ -452,8 +446,21 @@ const SCHEDULED_DRAIN = 'scheduled drain';
 type LocalUpstream = { kind: 'local'; key: WorkerEncryptionKey; chat: LocalChat };
 type WorkerUpstream = LocalUpstream | { kind: 'sealed'; service: SealedService };
 
+/** A worker in front of a sealed service, which holds the key in this worker's place. */
+export type SealedPoolWorkerOptions = Omit<PoolWorkerOptions, 'encryptionKey' | 'sealedService'> & {
+  encryptionKey?: never;
+  /**
+   * A sealed inference service that holds the decryption key and serves the
+   * requests in place of a local model, instead of `encryptionKey` and
+   * `baseUrl`: the worker certifies the service's key and relays ciphertext it
+   * cannot read. Free requests only (`servePaid` is false): the worker could
+   * not tell what an answer it can't open is owed.
+   */
+  sealedService: SealedService;
+};
+
 export class PoolWorker {
-  private readonly opts: PoolWorkerOptions;
+  private readonly opts: Omit<PoolWorkerOptions, 'encryptionKey' | 'sealedService'>;
   private readonly wallet: Wallet;
   private ws: WebSocket | null = null;
   /** The sealed service's key as certified on the current connection (hex). */
@@ -503,7 +510,7 @@ export class PoolWorker {
   private readonly upstream: WorkerUpstream;
   private readonly poolUrl: string;
 
-  constructor(opts: PoolWorkerOptions) {
+  constructor(opts: PoolWorkerOptions | SealedPoolWorkerOptions) {
     const invalidUpstream = 'A worker takes an encryption key or a sealed service, not both or neither';
     if (opts.sealedService) {
       if (opts.encryptionKey) throw new Error(invalidUpstream);
@@ -1030,8 +1037,7 @@ export class PoolWorker {
       fail('Duplicate request id');
       return;
     }
-    // A cancelled request's slot is free at once, though it may still be unwinding.
-    if ([...this.active.values()].filter((other) => !other.signal.aborted).length >= (this.opts.maxConcurrency ?? 1)) {
+    if (this.active.size >= (this.opts.maxConcurrency ?? 1)) {
       fail('Worker is at capacity');
       return;
     }
@@ -1270,7 +1276,9 @@ export class PoolWorker {
           send({ t: 'accepted', id });
         } else if (event.type === 'start') {
           started = true;
-          send({ t: 'response-start', id, status: event.status, headers: { 'content-type': event.contentType } });
+          // One of the two types an answer has, never the service's own text.
+          const contentType = event.contentType.includes('text/event-stream') ? 'text/event-stream' : 'application/json';
+          send({ t: 'response-start', id, status: event.status, headers: { 'content-type': contentType } });
           deadline.arm(this.opts.upstreamIdleMs ?? DEFAULT_UPSTREAM_IDLE_MS);
         } else {
           if (!started) throw new Error('The sealed service answered without a status');
@@ -1281,10 +1289,10 @@ export class PoolWorker {
       }
       if (!answered) throw new Error('The sealed service sent no answer');
       send({ t: 'response-end', id });
-    } catch (err) {
+    } catch {
       if (!signal.aborted) void this.leaveUnlessSealedServes(service);
-      if (deadline.didTimeOut() && !signal.aborted) throw new Error('The sealed service timed out');
-      throw err;
+      // A fixed message: whatever the service said could quote the prompt, and this goes to the pool unsealed.
+      throw new Error(deadline.didTimeOut() ? 'The sealed service timed out' : 'The sealed service failed the request');
     } finally {
       deadline.dispose();
     }

@@ -280,18 +280,12 @@ async function main(): Promise<void> {
     if (sealed) log('--sealed-service: free requests only; refusing paid, channel-bound buyer requests');
     else if (ramOnly) log('--ram-only: refusing paid, channel-bound buyer requests; pass --allow-paid-channels to accept them');
 
-    const poolWorker = new PoolWorker(applyRamOnly({
+    const options = applyRamOnly({
       poolUrl: values.pool,
       refreshSchedule: () => scheduler?.evaluateNow(),
       services,
       ...(Object.keys(models).length > 0 ? { models } : {}),
       privateKey: loadOrCreateKey(values['key-file']!),
-      ...(sealed
-        ? { sealedService: sealed }
-        : {
-            ...(engine ? { chat: engine.chat } : { baseUrl: values['base-url']! }),
-            encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
-          }),
       channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
       channelsDomain: workerChannelsDomain(values['chain-id']!, values['channels-address']),
       poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url'], values['channels-address']),
@@ -302,7 +296,17 @@ async function main(): Promise<void> {
       servePaid: ramOnly === false,
       ...(freePerHour !== undefined ? { freePerHour } : {}),
       log,
-    }, ramOnly));
+    }, ramOnly);
+    // The upstream goes on after: `applyRamOnly` would lose which of the two it is.
+    const poolWorker = new PoolWorker({
+      ...options,
+      ...(sealed
+        ? { sealedService: sealed }
+        : {
+            ...(engine ? { chat: engine.chat } : { baseUrl: values['base-url']! }),
+            encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
+          }),
+    });
     worker = poolWorker;
     console.log(`worker address: ${poolWorker.address} (earnings go here until you link a payout wallet with --link-payout)`);
 
