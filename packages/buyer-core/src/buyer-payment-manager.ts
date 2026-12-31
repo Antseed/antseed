@@ -24,6 +24,7 @@ import {
   boundServiceMetadata,
 } from '@antseed/protocol/signatures';
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
+import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
@@ -142,8 +143,9 @@ function workerDeliveryProblem(
   if (delivery.state === 'failed' || !delivery.usage) return 'the worker\'s answer did not verify';
   const problem = billedPastWorkerUsage(delivery.usage, payload, pricing, unitBilled);
   // A pool seller on an older release bills one usage shape by its older reading: its claim holds when it fits
-  // the worker's authenticated usage read that way (never the pool's clear copy).
-  const older = delivery.usage.beforeDetailsSubset;
+  // the worker's authenticated usage read that way (never the pool's clear copy). No older seller has cache-write or
+  // long-context prices.
+  const older = hasExtendedTokenPricing(pricing) ? undefined : delivery.usage.beforeDetailsSubset;
   if (problem && older && billedPastWorkerUsage(older, payload, pricing, unitBilled) === null) return null;
   return problem;
 }
@@ -215,6 +217,8 @@ export type PerRequestResponseStats = {
   reportedInputTokens?: bigint;
   reportedOutputTokens?: bigint;
   reportedCachedInputTokens?: bigint;
+  /** The part of the reported fresh input the upstream wrote to its cache. */
+  reportedCacheWriteInputTokens?: bigint;
   unitUsage?: UnitBillingUsage;
   service?: string;
   requestId?: string;
@@ -992,7 +996,8 @@ export class BuyerPaymentManager {
     record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
     // What is owed comes from the worker's authenticated usage alone: an older pool seller's reading of it (never
     // the response the buyer parsed, which the pool's clear usage could have shaped) is the most its claim counts.
-    const older = pricing && usage.beforeDetailsSubset ? computeUsageCostUsdc(usage.beforeDetailsSubset, pricing) : 0n;
+    // Flat prices only, as in `workerDeliveryProblem`.
+    const older = pricing && !hasExtendedTokenPricing(pricing) && usage.beforeDetailsSubset ? computeUsageCostUsdc(usage.beforeDetailsSubset, pricing) : 0n;
     if (older > record.costUsdc) record.olderSellerCostUsdc = older;
     else delete record.olderSellerCostUsdc;
     record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
@@ -2215,6 +2220,7 @@ export class BuyerPaymentManager {
       ? this.getRequestBilling(responseStats.requestId)
       : undefined;
 
+    const cacheWriteInputTokens = Number(responseStats.reportedCacheWriteInputTokens ?? 0n);
     const unitBillingModel = requestBilling?.unitModel;
     if (responseStats.unitUsage && unitBillingModel && requestBilling) {
       // Hybrid image path: token cost is still computed from the token
@@ -2227,7 +2233,7 @@ export class BuyerPaymentManager {
         : estimatedInputTokens;
       const pricing = this._requestPricing(sellerPeerId, responseStats.requestId, responseStats.service, requestBilling);
       const tokenCost = pricing
-        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens))
+        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens), cacheWriteInputTokens)
         : 0n;
       const unitCost = validateUnitNormalizedCost(unitBillingModel, requestBilling.context, responseStats.unitUsage);
       buyerEstimatedRequestCost = tokenCost + unitCost;
@@ -2244,16 +2250,10 @@ export class BuyerPaymentManager {
       const freshInputTokens = cachedInputTokens > 0n
         ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
         : estimatedInputTokens;
-      // Compute cost from reported tokens using service-specific pricing
-      // (a worker's at the request's own pricing, as NeedAuth checks it).
-      const pricing = this._requestPricing(
-        sellerPeerId,
-        responseStats.requestId,
-        responseStats.service,
-        workerUsage ? requestBilling : undefined,
-      );
+      // Compute cost from reported tokens at the request's own pricing, as NeedAuth checks it.
+      const pricing = this._requestPricing(sellerPeerId, responseStats.requestId, responseStats.service, requestBilling);
       if (pricing) {
-        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
+        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens), cacheWriteInputTokens);
         buyerEstimatedRequestCost = cost;
       } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
         // No local pricing available (e.g. after buyer restart before session pricing is restored).
@@ -2272,7 +2272,7 @@ export class BuyerPaymentManager {
         !workerUsage
         && responseStats.sellerClaimedCost != null
         && !this._reportedTokensPaidFor(
-          { inputTokens: estimatedInputTokens, cachedInputTokens, outputTokens: estimatedOutputTokens },
+          { inputTokens: estimatedInputTokens, cachedInputTokens, outputTokens: estimatedOutputTokens, cacheWriteInputTokens },
           responseStats.sellerClaimedCost,
           pricing,
           requestBilling,
@@ -2647,6 +2647,7 @@ export class BuyerPaymentManager {
     let verifiedCostDelta = 0n;
     const reportedInputTokens = BigInt(payload.inputTokens ?? '0');
     const reportedCachedInputTokens = BigInt(payload.cachedInputTokens ?? '0');
+    const reportedCacheWriteInputTokens = BigInt(payload.cacheWriteInputTokens ?? '0');
     const reportedOutputTokens = BigInt(payload.outputTokens ?? '0');
 
     const unitBillingModel = requestBilling?.unitModel;
@@ -2665,7 +2666,7 @@ export class BuyerPaymentManager {
           : reportedInputTokens);
         const pricing = this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling);
         const tokenEstimate = pricing
-          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
+          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens), Number(reportedCacheWriteInputTokens))
           : 0n;
         let acceptedUnitCost = 0n;
         if (!requestBilling || !unitBillingModel) {
@@ -2745,7 +2746,7 @@ export class BuyerPaymentManager {
         const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
           ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
           : sellerIn);
-        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
+        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached), Number(reportedCacheWriteInputTokens));
         const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costTolerance));
         if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
@@ -2816,7 +2817,7 @@ export class BuyerPaymentManager {
     // any cap at the buyer's own record, covers them, priced as signed: total
     // input with its cached share, and output.
     const countsPaidFor = this._reportedTokensPaidFor(
-      { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens },
+      { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens, cacheWriteInputTokens: reportedCacheWriteInputTokens },
       acceptedServiceCost,
       this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling, settledAtNoCost),
       requestBilling,
@@ -3556,11 +3557,18 @@ export class BuyerPaymentManager {
   trackRequestBilling(requestId: string, entry: BuyerRequestBillingEntry): void {
     this._cleanupRequestBillingCache();
     this._requestService.track(requestId, entry.context.service);
+    // Last again if it was tracked before: the oldest is trimmed first.
+    this._requestBillingEntries.delete(requestId);
     this._requestBillingEntries.set(requestId, {
       ...entry,
       createdAtMs: Date.now(),
     });
     this._trimRequestBillingCache();
+  }
+
+  /** Track `entry` again if the request's billing was dropped while it ran, and let it expire only from now. */
+  keepRequestBilling(requestId: string, entry: BuyerRequestBillingEntry): void {
+    this.trackRequestBilling(requestId, this._requestBillingEntries.get(requestId) ?? entry);
   }
 
   /** Record unit usage extracted from the response the buyer received, so

@@ -19,6 +19,7 @@ import {
   type KbfReferenceV1,
 } from '@antseed/fingerprints'
 import {
+  METADATA_VERSION,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   createResponseAuthPayload,
   encodeHttpRequest,
@@ -708,6 +709,18 @@ test('target eligibility skips sellers priced above the model reference price', 
   assert.equal(classifyVerificationTarget(pricedAt(16.99, 84.99), 'gpt-5.6-sol', targetPolicy).eligible, false)
 })
 
+test('target eligibility judges an offer with long-context or cache-write prices at the most it can charge', () => {
+  const judged = (extra: object) => {
+    const seller = pricedAt(3, 20)
+    Object.assign(seller.providerPricing!['test']!.services!['GPT-5.6-SOL']!, extra)
+    const target = classifyVerificationTarget(seller, 'gpt-5.6-sol', targetPolicy)
+    return target.eligible || target.code
+  }
+  const tier = (input: number) => ({ contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: input, outputUsdPerMillion: 20 }] })
+  assert.deepEqual([judged(tier(5)), judged(tier(6))], [true, 'price_above_reference'])
+  assert.deepEqual([judged({ cacheWriteUsdPerMillion: 10 }), judged({ cacheWriteUsdPerMillion: 11 })], [true, 'price_above_reference'])
+})
+
 test('target eligibility refuses cached input priced above input, as the buyer router does', () => {
   // The buyer would refuse this offer, so auditing it could only end UNDETERMINED.
   assert.deepEqual(classifyVerificationTarget(pricedAt(4, 30, 4.5), 'gpt-5.6-sol', targetPolicy), {
@@ -870,7 +883,7 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       state: 'connected',
       pid: process.pid,
       port: 8377,
-      discoveredPeers: [peer()],
+      discoveredPeers: [{ ...peer(), metadataVersion: METADATA_VERSION }],
     }))
     const snapshot = await loadBuyerProxySnapshot(directory)
     assert.equal(snapshot.baseUrl, 'http://127.0.0.1:8377')
@@ -881,7 +894,7 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       state: 'connected',
       pid: process.pid,
       port: 8377,
-      discoveredPeers: [peer()],
+      discoveredPeers: [{ ...peer(), metadataVersion: METADATA_VERSION }],
       settings: {
         minPeerReputation: 5,
         maxPricing: { inputUsdPerMillion: 10, outputUsdPerMillion: 50 },
@@ -892,6 +905,9 @@ test('buyer proxy snapshot requires a connected live daemon and parses peers', a
       maxPricing: { inputUsdPerMillion: 10, outputUsdPerMillion: 50 },
       maxReserveAmountUsdc: null,
     })
+    // A buyer of an older release: its list may lack prices, and the audit can't discover by itself.
+    await writeFile(join(directory, 'buyer.state.json'), JSON.stringify({ state: 'connected', pid: process.pid, port: 8377, discoveredPeers: [peer()] }))
+    await assert.rejects(loadBuyerProxySnapshot(directory), /older version.*restart/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

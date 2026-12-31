@@ -507,6 +507,15 @@ test('the dashboard lets an edit take a provider out of a video service several 
   assert.throws(() => applySellerSettingsPatch(two, { pricing: [{ provider: 'c', service: 'seedance', enabled: true }] }, null, sellerEnv), /a\/seedance, b\/seedance and c\/seedance all offer the video service seedance/)
 })
 
+test('the dashboard keeps a model\'s context tiers and refuses a base price too far below them', () => {
+  const contextTiers = [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 6 }]
+  const raw = () => ({ seller: { providers: { a: { plugin: 'openai', services: { m: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers } } } } } } })
+  const edited = raw()
+  assert.deepEqual(applySellerSettingsPatch(edited, { pricing: [{ provider: 'a', service: 'm', inputUsdPerMillion: 2 }] }), ['pricing'])
+  assert.deepEqual(edited.seller.providers.a.services.m.pricing, { inputUsdPerMillion: 2, outputUsdPerMillion: 1, contextTiers })
+  assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'a', service: 'm', inputUsdPerMillion: 0.5 }] }), /contextTiers\[0\]\.inputUsdPerMillion \(6\) must be at most 10 times .*m\.pricing\.inputUsdPerMillion \(0\.5\)/)
+})
+
 test('the dashboard neither adds nor turns on a Runware model the plugin would refuse at start', () => {
   const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
   const raw = () => ({ seller: { providers: {

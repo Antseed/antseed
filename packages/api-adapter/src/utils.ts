@@ -207,6 +207,11 @@ export interface TokenUsage {
   freshInputTokens: number;
   /** Cached input tokens (prompt cache hits). Independent count, never overlaps freshInputTokens. */
   cachedInputTokens: number;
+  /**
+   * How many of the fresh tokens the upstream wrote to its prompt cache. A part of
+   * `freshInputTokens`, so a reader that ignores it still counts them. Absent when none were reported.
+   */
+  cacheWriteInputTokens?: number;
 }
 
 /**
@@ -372,7 +377,16 @@ function readUsage(parsed: Record<string, unknown>, promptDetailsSelectSubset: b
     ? rawInput
     : rawInput + cachedInputTokens;
 
-  return { inputTokens, outputTokens, freshInputTokens, cachedInputTokens };
+  // A write count says nothing about the shape: it only marks a part of the fresh input.
+  const reportedWrites = promptDetails.cache_write_tokens ?? inputDetails.cache_write_tokens ?? (isSubsetShape ? undefined : usage.cache_creation_input_tokens);
+
+  return {
+    inputTokens,
+    outputTokens,
+    freshInputTokens,
+    cachedInputTokens,
+    ...(reportedWrites != null ? { cacheWriteInputTokens: Math.min(toNonNegativeInt(reportedWrites), freshInputTokens) } : {}),
+  };
 }
 
 export function extractProviderResponseFacts(parsed: Record<string, unknown>): ProviderResponseFacts {

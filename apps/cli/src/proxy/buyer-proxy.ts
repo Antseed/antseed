@@ -65,6 +65,11 @@ import {
   type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
+  requestSentPricing,
+  selectTokenPricing,
+  EXTENDED_TOKEN_PRICING_METADATA_VERSION,
+  hasExtendedTokenPricing,
+  METADATA_VERSION,
   buildNetworkServiceOffers,
   withServiceCatalogMemo,
   type NetworkServiceOffer,
@@ -144,6 +149,8 @@ import {
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
+  withPlanProvider,
+  type RoutePlanOptions,
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
@@ -237,6 +244,7 @@ import {
   routingServicePolicy,
   type PolicyPeerFacts,
 } from './route-policy.js'
+import { hasTokenPrices, highestTokenPrices, maxPricingRejection, requestPricer } from './offer-pricing.js'
 
 // Re-export for backward compatibility (used by tests and other consumers)
 export { selectCandidatePeersForRouting, type CandidatePeerRouteSelection } from './routing.js'
@@ -301,7 +309,9 @@ export interface BuyerProxyConfig {
   /** `buyer.minPeerReputation`, so gateway policies narrow under it (also enforced by the router plugin). */
   minPeerReputation?: number
   /**
-   * The effective `buyer.maxPricing.defaults` the router plugin enforces. Only recorded in
+   * The effective `buyer.maxPricing.defaults`, the only cap a buyer has: the config loader drops provider and
+   * service entries, so the router plugin gets none either. The plugin enforces it, and so does the proxy,
+   * because an installed plugin may predate cache-write prices and context tiers. Also recorded in
    * buyer.state.json (`settings`), so `verifier run` can check it audits under the same limits.
    */
   maxPricing?: TokenPricingUsdPerMillion
@@ -1236,7 +1246,8 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
 /**
  * Parses a buyer.state.json blob into PeerInfo[], dropping entries with
  * missing/invalid peerIds, non-array providers, or lastSeen timestamps older
- * than the carry-forward window. Exported for unit testing.
+ * than the carry-forward window, and entries an older release saved.
+ * Exported for unit testing.
  */
 export function parsePersistedPeers(
   parsed: unknown,
@@ -1251,6 +1262,8 @@ export function parsePersistedPeers(
   for (const raw of discovered) {
     if (!raw || typeof raw !== 'object') continue
     const entry = raw as Record<string, unknown>
+    // An older release saved it without the services that have cache-write or long-context prices.
+    if (!(Number(entry.metadataVersion) >= EXTENDED_TOKEN_PRICING_METADATA_VERSION)) continue
     const peerId = typeof entry.peerId === 'string' ? entry.peerId.toLowerCase() : ''
     if (!/^[0-9a-f]{40}$/.test(peerId)) continue
     if (!Array.isArray(entry.providers)) continue
@@ -2080,6 +2093,13 @@ export class BuyerProxy {
       : null
   }
 
+  /** Why `buyer.maxPricing` refuses what this request can cost at this peer, or null. */
+  private _maxPricingRejection(request: SerializedHttpRequest, peer: PeerInfo): string | null {
+    if (!this._maxPricing) return null
+    const pricing = requestSentPricing(peer, request)
+    return pricing ? maxPricingRejection(pricing, this._maxPricing) : null
+  }
+
   private _policyFacts(
     peer: PeerInfo,
     offer: NetworkServiceOffer | null,
@@ -2095,14 +2115,17 @@ export class BuyerProxy {
     const freeBillingRoute = includeFreeOnly
       ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
+    // Caps judge the most the offer can charge, whatever the request's length.
+    const highest = offer && hasTokenPrices(offer) ? highestTokenPrices(offer) : offer
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
       ...(modelTrust.cut ? { trustPenalty: diffTrustPenalty(modelTrust.raw) } : {}),
       reputation: score,
-      inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
-      outputUsdPerMillion: offer?.outputUsdPerMillion ?? null,
-      cachedInputUsdPerMillion: offer?.cachedInputUsdPerMillion ?? null,
+      inputUsdPerMillion: highest?.inputUsdPerMillion ?? null,
+      outputUsdPerMillion: highest?.outputUsdPerMillion ?? null,
+      cachedInputUsdPerMillion: highest?.cachedInputUsdPerMillion ?? null,
+      cacheWriteUsdPerMillion: highest?.cacheWriteUsdPerMillion ?? null,
       imageUsdPerImage: imageOfferForRequest ? (offer.maxImageUsdPerImage ?? offer.minImageUsdPerImage ?? null) : null,
       ...(freeBillingRoute !== undefined ? { freeBillingRoute } : {}),
       unverifiedReason: this._unverifiedReason(peer),
@@ -2252,6 +2275,7 @@ export class BuyerProxy {
       }
       return cached
     }
+    const pricesOf = requestPricer(request)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
         ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
@@ -2281,14 +2305,17 @@ export class BuyerProxy {
       const requestForPolicy = routedRequestFor(plan.serviceId)
       // Price policy against the provider this route sends through, not the router's own pick.
       const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
-      if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
-        verdict.reasons.push(buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
+      const capRejection = this._maxPricingRejection(policyRequest, peer)
+      if (capRejection || !peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
+        verdict.reasons.push(buyerConfigReason(capRejection ?? policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
         continue
       }
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
         : null
+      const prices = hasTokenPrices(offer) ? pricesOf(offer) : null
       routeCandidates.push({
+        plan,
         offer,
         peer,
         peerId: peer.peerId,
@@ -2298,8 +2325,8 @@ export class BuyerProxy {
         reputation: normalizedModelReputationScore(peer) ?? -1,
         hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
         hasDiffVerdict: hasLiveDiffVerdict(peer, plan.serviceId, this._now()),
-        inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
-        outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
+        inputUsdPerMillion: prices?.inputUsdPerMillion ?? null,
+        outputUsdPerMillion: prices?.outputUsdPerMillion ?? null,
         minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
         speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
       })
@@ -3426,6 +3453,8 @@ export class BuyerProxy {
         discoveryAddress: p.discoveryAddress ?? null,
         providers: p.providers,
         capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
+        // The newest version this buyer reads, on every entry: an older release replaces the entries but keeps other fields of the file.
+        metadataVersion: METADATA_VERSION,
         services,
         providerPricing: p.providerPricing ?? null,
         providerServiceCategories: p.providerServiceCategories ?? null,
@@ -5202,6 +5231,7 @@ export class BuyerProxy {
       res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
     }
     let recommendations: RouteRecommendation[]
+    let routerRanked: RoutePlanOptions['routerRanked']
     try {
       const client = this._modelRoutingClient
       if (!selection.service) throw new Error('Select an exact routing-service target')
@@ -5217,12 +5247,17 @@ export class BuyerProxy {
       }
       // The router may only recommend destinations the buyer's own policies allow.
       const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
-        (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
+        (policyRequest, peer) => this._maxPricingRejection(policyRequest, peer) === null
+          && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
         { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
+        onCandidates: (ranked) => {
+          routerRanked = (peer, provider, serviceId) => !hasExtendedTokenPricing(selectTokenPricing(peer, provider, serviceId))
+            || ranked.some((candidate) => candidate.peerId === peer.peerId && candidate.provider === provider && candidate.serviceId === serviceId)
+        },
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
@@ -5259,7 +5294,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation', routerRanked)
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -5503,6 +5538,7 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
+    routerRanked?: RoutePlanOptions['routerRanked'],
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5625,6 +5661,7 @@ export class BuyerProxy {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
+          routerRanked,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5867,10 +5904,9 @@ export class BuyerProxy {
             res,
             serializedReq,
             selected.peer,
-            modelPlans,
+            selected.plan,
             requestProtocol,
             selected.serviceId,
-            explicitProvider,
             router,
             false,
             signal,
@@ -6001,12 +6037,19 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    const pinnedPlanOptions: RoutePlanOptions = {
+      serviceFilterMode: 'lenient',
+      voice: requestedVoice,
+      preferFreeRoutes: pinnedFreeOnly,
+      requiredParameters,
+      routerRanked,
+    }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      pinnedPlanOptions,
     )
 
     let hasForcedRefresh = false
@@ -6102,12 +6145,7 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedPlanOptions)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -6123,6 +6161,8 @@ export class BuyerProxy {
       }))
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    // Price policy against the provider this route sends through, not the router's own pick.
+    const pinnedPolicyRequest = selectedPlan ? withPlanProvider(pinnedRequest, selectedPeer, selectedPlan.provider, pinnedServiceId) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -6140,7 +6180,6 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
@@ -6156,8 +6195,9 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
-      log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
+    const pinnedCapRejection = this._maxPricingRejection(pinnedPolicyRequest, selectedPeer)
+    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer) || pinnedCapRejection) {
+      log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy${pinnedCapRejection ? ` (${pinnedCapRejection})` : ''}`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
         + 'Pick a different service in Discover or adjust your buyer pricing/reputation limits.',
@@ -6202,10 +6242,9 @@ export class BuyerProxy {
       res,
       pinnedRequest,
       selectedPeer,
-      routingPlans,
+      selectedPlan,
       requestProtocol,
       requestedService,
-      explicitProvider,
       router,
       true,
       signal,
@@ -6363,10 +6402,10 @@ export class BuyerProxy {
     res: ServerResponse,
     serializedReq: SerializedHttpRequest,
     selectedPeer: PeerInfo,
-    routePlanByPeerId: Map<string, PeerProtocolRoutePlan>,
+    /** The plan whose prices and policy were checked. */
+    selectedRoutePlan: PeerProtocolRoutePlan | null,
     requestProtocol: ServiceApiProtocol | null,
     requestedService: string | null,
-    explicitProvider: string | null,
     router: Router | null,
     pinned: boolean,
     requestSignal: AbortSignal,
@@ -6393,9 +6432,6 @@ export class BuyerProxy {
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
-    const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
-
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
     }
@@ -6431,14 +6467,13 @@ export class BuyerProxy {
       ...headersForPeer
     } = serializedReq.headers
     const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
-    let requestForPeer: SerializedHttpRequest = {
+    let requestForPeer = withPlanProvider({
       ...serializedReq,
       headers: {
         ...headersForPeer,
-        'x-antseed-provider': selectedRoutePlan.provider,
         ...(latencyServiceId ? { 'x-antseed-service': latencyServiceId } : {}),
       },
-    }
+    }, selectedPeer, selectedRoutePlan.provider, latencyServiceId)
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
@@ -6535,13 +6570,7 @@ export class BuyerProxy {
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
       }
-      requestForPeer = {
-        ...transformed.request,
-        headers: {
-          ...transformed.request.headers,
-          'x-antseed-provider': selectedRoutePlan.provider,
-        },
-      }
+      requestForPeer = transformed.request
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponseWithOutcome(response, {
           from: strategy.to,
@@ -6584,6 +6613,15 @@ export class BuyerProxy {
           message: `Seller ${short}... is not allowed by the routing policy (resolved billing route is not free, free sellers only).`,
         },
       }))
+    }
+
+    // A request can name its service in more than one field, and a translated one keeps only one, so its price is judged again.
+    // `modelNotFound` here means: not this seller's failure, so ask the next one.
+    const capRejection = selectedRoutePlan.selection?.requiresTransform ? this._maxPricingRejection(requestForPeer, selectedPeer) : null
+    if (capRejection) {
+      const short = selectedPeer.peerId.slice(0, 12)
+      log(`Refusing route to ${short}... over buyer.maxPricing (${capRejection})`)
+      return { ...dispatchFailure(400, { 'content-type': 'text/plain' }, `Seller ${short}... is over your buyer price limits for this request (${capRejection}).`), modelNotFound: true }
     }
 
     if (DEBUG()) {
@@ -6680,7 +6718,9 @@ export class BuyerProxy {
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    let usageCut = false
     const nodeRequestOptions = {
+      onUsageCut: () => { usageCut = true },
       signal: sellerClock.signal,
       pinned,
       onSellerStart: sellerClock.startAttempt,
@@ -6806,7 +6846,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer, usageCut)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
@@ -6826,7 +6866,7 @@ export class BuyerProxy {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer, usageCut)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
@@ -6955,7 +6995,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(response)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer, usageCut)
         const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
         if (answerTrace) {
           answerTrace.noteUsage(telemetry.usage)

@@ -605,6 +605,32 @@ describe('review probes: buyer NeedAuth accounting', () => {
     expect(signed()).toBe(spent);
   });
 
+  it('a colony-pool claim is judged by the current reading alone at long-context prices, which no older seller has', async () => {
+    const worker = '0x1000000000000000000000000000000000000001';
+    const sentPricing = {
+      inputUsdPerMillion: 1, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 1,
+      contextTiers: [{ aboveInputTokens: 32_000, inputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 2 }],
+    };
+    manager.recordWorkerAttribution(sellerPeerId, 'pool-tiered', worker);
+    send('pool-tiered');
+    manager.recordDeliveredResponse(sellerPeerId, 'pool-tiered', { costUsdc: 20_000n, sentPricing });
+    // 20,000 input tokens, 15,000 of them cached. The older reading, 35,000 tokens, would be in the tier and cost 70,000.
+    manager.recordWorkerDelivery(sellerPeerId, 'pool-tiered', {
+      inputTokens: 20_000n, cachedInputTokens: 15_000n, outputTokens: 0n,
+      beforeDetailsSubset: { inputTokens: 35_000n, cachedInputTokens: 15_000n, outputTokens: 0n },
+    }, worker);
+    manager.endPaidRequest(sellerPeerId, 'pool-tiered');
+    expect(manager['_requestLedgers'].get(sellerPeerId)?.get('pool-tiered')?.olderSellerCostUsdc).toBeUndefined();
+    const poolClaim = (cost: bigint, input: string, fresh: string): Partial<NeedAuthPayload> => ({
+      requestId: 'pool-tiered', lastRequestCost: cost.toString(), inputTokens: input, freshInputTokens: fresh,
+      cachedInputTokens: '15000', outputTokens: '0', requiredCumulativeAmount: cost.toString(),
+    });
+    await sellerSends(poolClaim(70_000n, '35000', '20000'));
+    expect(signed()).toBe(0n);
+    await sellerSends(poolClaim(20_000n, '20000', '5000'));
+    expect(signed()).toBe(20_000n);
+  });
+
   it('the older reading only raises the cap for that one answer, at the usual tolerance', async () => {
     const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
     const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
@@ -626,6 +652,26 @@ describe('review probes: buyer NeedAuth accounting', () => {
     answer('other', { prompt_tokens: 100_000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 80_000 } });
     await sellerSends(claim('other', 400_000n, before + 400_000n));
     expect(verified() - before).toBe(BigInt(Math.ceil(100_050 * 1.4)));
+  });
+
+  it('the older reading raises no cap at cache-write and long-context prices, which no older seller has', async () => {
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const pricing = {
+      inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 3.75, outputUsdPerMillion: 15,
+      contextTiers: [{ aboveInputTokens: 32_000, inputUsdPerMillion: 6, cachedInputUsdPerMillion: 0.6, cacheWriteUsdPerMillion: 7.5, outputUsdPerMillion: 22.5 }],
+    };
+    // 2,000 plain, 3,000 written and 15,000 cached tokens. The older reading, 35,000 tokens, would be in the tier.
+    const usage = { input_tokens: 20_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 15_000, cache_write_tokens: 3_000 } };
+    send('tiered');
+    negotiator.estimateCostFromResponse(
+      { peerId: sellerPeerId } as never,
+      { requestId: 'tiered', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ usage })) },
+      undefined, 'tiered', new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] })), 60_000, pricing,
+    );
+    manager.endPaidRequest(sellerPeerId, 'tiered');
+    await sellerSends(claim('tiered', 400_000n, 400_000n));
+    // The buyer's own cost is 21,750, so at the usual tolerance the claim counts up to 30,450.
+    expect(verified()).toBe(30_450n);
   });
 
   it('countWithoutSigning, then a seller prompt, then close: the counted cost is signed once', async () => {

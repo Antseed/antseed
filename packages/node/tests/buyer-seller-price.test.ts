@@ -218,20 +218,59 @@ describe('the price of a request with no billing route', () => {
     ['the same, answers after five minutes', { providers: ['other', 'venice'], providerPricing: byDefaults }, 301_000],
     ['the same, the peer view names no providers', { providers: undefined, providerPricing: byDefaults }, 301_000],
   ];
+  /** Sends 6 requests, each naming `provider`, or none. */
+  async function sendSix(stack: BuyerSellerStack, provider?: string): Promise<void> {
+    for (let i = 0; i < 6; i += 1) {
+      const request = stack.chat(`named-${i}`);
+      const { 'x-antseed-provider': _default, ...headers } = request.headers;
+      expect((await stack.send({ ...request, headers: provider ? { ...headers, 'x-antseed-provider': provider } : headers })).statusCode).toBe(200);
+      await stack.settle();
+    }
+  }
+  async function expectPaidInFull(stack: BuyerSellerStack): Promise<void> {
+    expect(stack.buyerVerified()).toBe(600_000n);
+    await stack.close();
+    await stack.settle();
+    expect(stack.totalSigned()).toBe(600_000n);
+    expect(stack.chain.size).toBe(1);
+  }
+
   for (const [name, view, delayMs] of views) {
     it(`counts an answer at the price of the provider that serves it: ${name}`, async () => {
       const stack = stackFor(view, 20_000, delayMs, undefined, { defaults: FIVE });
-      for (let i = 0; i < 6; i += 1) {
-        const request = stack.chat(`named-${i}`);
-        expect((await stack.send({ ...request, headers: { ...request.headers, 'x-antseed-provider': 'other' } })).statusCode).toBe(200);
-        await stack.settle();
-      }
-      expect(stack.buyerVerified()).toBe(600_000n);
-      await stack.close();
-      await stack.settle();
-      expect(stack.totalSigned()).toBe(600_000n);
-      expect(stack.chain.size).toBe(1);
+      await sendSix(stack, 'other');
+      await expectPaidInFull(stack);
     }, 60_000);
+  }
+
+  // The same request, when one of the providers that have the model has a price the bill can't be held to this way.
+  const tiers = { contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
+  const extended: Array<[string, Record<string, object>]> = [
+    ['a cache-write price', { venice: { ...FIVE, cacheWriteUsdPerMillion: 6 } }],
+    ['context tiers', { venice: { ...FIVE, ...tiers } }],
+    ['context tiers at one of two', { venice: FIVE, third: { ...FIVE, ...tiers } }],
+  ];
+  for (const [name, services] of extended) {
+    it(`refuses the request before it is sent, and pays nothing: ${name}`, async () => {
+      const whileAnswering = vi.fn();
+      const providerPricing = Object.fromEntries(Object.entries({ other: undefined, ...services }).map(([id, price]) => [id, { defaults: ANNOUNCED, ...(price ? { services: { 'chat-model': price } } : {}) }]));
+      const stack = stackFor({ providers: Object.keys(providerPricing), providerPricing } as Partial<PeerInfo>, 20_000, 0, whileAnswering, { defaults: FIVE });
+      await expect(sendSix(stack, 'other')).rejects.toThrow('does not offer "chat-model", but another provider of this seller does');
+      await stack.settle();
+      expect(whileAnswering).not.toHaveBeenCalled();
+      expect([stack.buyerVerified(), stack.sentAuths.length, stack.chain.size]).toEqual([0n, 0, 0]);
+    }, 60_000);
+  }
+
+  // The same sellers, asked without naming a provider: the one that has the model serves it.
+  for (const providerPricing of [pricing, byDefaults]) {
+    for (const delayMs of [0, 301_000]) {
+      it(`pays the provider that has the model in full when none is named: priced by its ${providerPricing === pricing ? 'service' : 'defaults'} (${delayMs / 1000} s)`, async () => {
+        const stack = stackFor({ providers: ['other', 'venice'], providerPricing }, 20_000, delayMs, undefined, { defaults: FIVE });
+        await sendSix(stack);
+        await expectPaidInFull(stack);
+      }, 60_000);
+    }
   }
 });
 

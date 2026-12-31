@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeCostUsdc } from './pricing.js';
+import { computeCostUsdc, computeUsageCostUsdc } from './pricing.js';
 import { parseResponseUsage } from './response-usage.js';
 
 const encoder = new TextEncoder();
@@ -78,5 +78,42 @@ describe('parseResponseUsage on a stream that reports usage more than once', () 
   it('bills an estimate marked as one when the stream reports nothing else', () => {
     const body = stream(chunk({ prompt_tokens: 2_000, completion_tokens: 9, total_tokens: 2_009, estimated: true }, 'Blue.'));
     expect(parseResponseUsage(body)).toEqual({ inputTokens: 2_000, freshInputTokens: 2_000, cachedInputTokens: 0, outputTokens: 9 });
+  });
+});
+
+describe('parseResponseUsage and cache writes', () => {
+  const encode = (events: unknown[]) => new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
+  const start = { type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 1 } } };
+
+  it('bills a flat price the same whether or not a write count comes along, buffered and streamed', () => {
+    const usage = { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 0, input_tokens_details: { cache_write_tokens: 30 } };
+    for (const body of [new TextEncoder().encode(JSON.stringify({ usage })), encode([{ type: 'response.completed', response: { usage } }])]) {
+      const read = parseResponseUsage(body);
+      expect(read).toEqual({ inputTokens: 150, freshInputTokens: 100, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 0 });
+      expect(computeUsageCostUsdc(read, { inputUsdPerMillion: 1, outputUsdPerMillion: 0 })).toBe(150n);
+    }
+  });
+
+  // The order each API documents: Messages counts add up, so the last one is whole; Chat and Responses report once, at the end.
+  const none = { input_tokens: null, cache_creation_input_tokens: null, cache_read_input_tokens: null };
+  const messages = { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30 };
+  const details = { cached_tokens: 50, cache_write_tokens: 30 };
+  const opening = (usage: object) => ({ type: 'message_start', message: { usage } });
+  const closing = (usage: object) => ({ type: 'message_delta', usage });
+  it.each<[string, unknown[]]>([
+    ['Messages with its input at the start', [opening({ ...messages, output_tokens: 1 }), closing({ output_tokens: 10 })]],
+    ['Messages with null for it at the end', [opening({ ...messages, output_tokens: 1 }), closing({ ...none, output_tokens: 10 })]],
+    ['Messages with more input at the end, after a web search', [opening({ ...messages, input_tokens: 20, cache_read_input_tokens: 0, output_tokens: 1 }), closing({ ...messages, output_tokens: 10 })]],
+    ['Messages with its input only at the end', [opening({ ...none, input_tokens: 0, output_tokens: 0 }), closing({ ...messages, output_tokens: 10 })]],
+    ['Chat', [chunk(null, 'Blue'), chunk({ prompt_tokens: 180, completion_tokens: 10, prompt_tokens_details: details })]],
+    ['Responses', [{ type: 'response.created', response: { usage: null } }, { type: 'response.completed', response: { usage: { input_tokens: 180, output_tokens: 10, input_tokens_details: details } } }]],
+  ])('counts a whole stream of %s', (_name, events) => {
+    expect(parseResponseUsage(encode(events))).toEqual({ inputTokens: 180, freshInputTokens: 130, cachedInputTokens: 50, cacheWriteInputTokens: 30, outputTokens: 10 });
+  });
+
+  it('takes it from the report the input comes from', () => {
+    const larger = { type: 'message_delta', usage: { input_tokens: 10, cache_read_input_tokens: 200, output_tokens: 10 } };
+    expect(parseResponseUsage(encode([start, larger])))
+      .toEqual({ inputTokens: 210, freshInputTokens: 10, cachedInputTokens: 200, outputTokens: 10 });
   });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { boundedUsage, usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, computeUsageCostUsdc } from './pricing.js';
+import { computeCostUsdc, computeUsageCostUsdc, type ServicePricing } from './pricing.js';
 
 /**
  * The seller charges an answer by `usageForBilling` → `computeUsageCostUsdc` (seller-request-handler);
@@ -20,14 +20,14 @@ const sse = (usage: Record<string, unknown>): Uint8Array => encoder.encode([
   'data: [DONE]\n\n',
 ].join(''));
 
-function sellerCharge(body: Uint8Array): bigint {
-  return computeUsageCostUsdc(usageForBilling(requestBody, { statusCode: 200, body }).usage, PRICING);
+function sellerCharge(body: Uint8Array, pricing: ServicePricing = PRICING): bigint {
+  return computeUsageCostUsdc(usageForBilling(requestBody, { statusCode: 200, body }).usage, pricing);
 }
 
-function buyerCharge(body: Uint8Array): bigint {
+function buyerCharge(body: Uint8Array, pricing: ServicePricing = PRICING): bigint {
   const reported = usageForBilling(requestBody, { statusCode: 200, body }).usage;
   const usage = boundedUsage(reported, requestBody.length, ELAPSED_MS);
-  return computeCostUsdc(usage.freshInputTokens, usage.outputTokens, PRICING, usage.cachedInputTokens);
+  return computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens, usage.cacheWriteInputTokens);
 }
 
 describe('buyer and seller charge the same answer the same', () => {
@@ -47,6 +47,19 @@ describe('buyer and seller charge the same answer the same', () => {
     for (const body of [json(usage), sse(usage)]) {
       expect(sellerCharge(body)).toBe(charge);
       expect(buyerCharge(body)).toBe(charge);
+    }
+  });
+
+  it('prompt_tokens_details beside input_tokens, at cache-write and long-context prices', () => {
+    const pricing = {
+      ...PRICING, cacheWriteUsdPerMillion: 3.75,
+      contextTiers: [{ aboveInputTokens: 1_200, inputUsdPerMillion: 6, cachedInputUsdPerMillion: 0.6, cacheWriteUsdPerMillion: 7.5, outputUsdPerMillion: 22.5 }],
+    };
+    const usage = { input_tokens: 1_000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 300 } };
+    // 1,000 input tokens, below the tier: 200 plain at 3, 300 written at 3.75, 500 cached at 0.3; and 50 output at 15.
+    for (const body of [json(usage), sse(usage)]) {
+      expect(sellerCharge(body, pricing)).toBe(2_625n);
+      expect(buyerCharge(body, pricing)).toBe(2_625n);
     }
   });
 });

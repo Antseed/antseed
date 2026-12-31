@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
+import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type RouteCandidate, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
-import { RouterCannotRankError } from '@antseed/router-core'
+import { candidatePricing, RouterCannotRankError } from '@antseed/router-core'
 import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 
 const peer = {
@@ -95,8 +95,9 @@ test('a * entry with maxPricing sends only candidates within the limit', async (
     },
   }
   const base = candidates()[0]!
-  const free = { ...base, serviceId: 'free-model', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
-  const paidCache = { ...free, serviceId: 'paid-cache', cachedInputUsdPerMillion: 0.1 }
+  const zero = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+  const free = { ...base, serviceId: 'free-model', ...zero, highestPrices: zero }
+  const paidCache = { ...free, serviceId: 'paid-cache', cachedInputUsdPerMillion: 0.1, highestPrices: { ...zero, cachedInputUsdPerMillion: 0.1 } }
   const args = { node: unusedNode, client, request, peers: [peer], conversationKey: null, signal: new AbortController().signal, selection: routerSelection }
   await executeRouterSelection({ ...args, candidates: [base, free, paidCache] })
   assert.deepEqual(sent, ['free-model'])
@@ -346,4 +347,62 @@ test('one seller advertising a model under several names is sent to the router o
     assert.deepEqual(sent, [{ serviceId: 'glm-5-3', peerId: aliased.peerId }, { serviceId: 'glm-5-3', peerId: other.peerId }])
     assert.deepEqual(routes, [{ serviceId: 'glm-5-3', peerId: aliased.peerId, provider: 'openai' }])
   }
+})
+
+test('a router\'s price limit judges every context tier, while the candidate carries the prices of this request', async () => {
+  const tiered = {
+    ...peer,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: {
+      flat: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      tiered: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] },
+    } } },
+    providerServiceApiProtocols: { openai: { services: { flat: ['openai-chat-completions'], tiered: ['openai-chat-completions'] } } },
+  } as unknown as PeerInfo
+  const long = { ...request, body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] })) }
+  const priceOf = (sent: SerializedHttpRequest) => eligibleRouterCandidates(sent, [tiered], [], null, () => true).find((candidate) => candidate.serviceId === 'tiered')?.inputUsdPerMillion
+  assert.equal(priceOf(request), 3)
+  assert.equal(priceOf(long), 6)
+
+  const sent: Array<Record<string, unknown>> = []
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*', maxPricing: { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 20 } }],
+    async selectRoute(_request, _peers, context) {
+      sent.push(...context.candidates.map((candidate) => ({ ...candidate })))
+      return [{ serviceId: context.candidates[0]!.serviceId }]
+    },
+  }
+  const available = eligibleRouterCandidates(request, [tiered], [], null, () => true)
+  await executeRouterSelection({ node: unusedNode, client, request, peers: [tiered], candidates: available, conversationKey: null, signal: new AbortController().signal, selection: routerSelection })
+  assert.deepEqual(sent.map((candidate) => candidate['serviceId']), ['flat'])
+  assert.equal('highestPrices' in sent[0]!, false)
+})
+
+test('a router ranks a seller whose cache writes cost more than input by the cache-write price', () => {
+  const seller = (id: string, prices: object) => ({ ...peer, peerId: id.repeat(40), providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { outputUsdPerMillion: 2, ...prices } } } } }) as unknown as PeerInfo
+  const found = eligibleRouterCandidates(request, [seller('b', { inputUsdPerMillion: 1, cacheWriteUsdPerMillion: 2 }), seller('c', { inputUsdPerMillion: 1.5 })], [], null, () => true)
+  // Cache hits are still billed at the seller's input price.
+  assert.deepEqual(found.map(candidatePricing), [
+    { inputUsdPerMillion: 2, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+    { inputUsdPerMillion: 1.5, cachedInputUsdPerMillion: 1.5, outputUsdPerMillion: 2 },
+  ])
+})
+
+test('a router\'s price limit judges the input price it is sent, on every level', async () => {
+  const peers = (prices: object) => [{ ...peer, providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...prices } } } } }] as unknown as PeerInfo[]
+  const ranked = async (prices: object, input: number) => {
+    const sent: RouteCandidate[] = []
+    const client = {
+      listModels: async () => [{ id: 'model-a', maxPricing: { inputUsdPerMillion: input, cachedInputUsdPerMillion: 1 } }],
+      selectRoute: async (_request: unknown, _peers: unknown, context: { candidates: RouteCandidate[] }) => { sent.push(...context.candidates); return [{ serviceId: 'model-a' }] },
+    } as unknown as ModelRoutingClientApi
+    const candidates = eligibleRouterCandidates(request, peers(prices), [], null, () => true)
+    await executeRouterSelection({ node: { sendRequest: async () => { throw new Error('unused') } }, client, request, peers: peers(prices), candidates, conversationKey: null, selection: routerSelection, signal: AbortSignal.timeout(1_000) })
+      .catch((error: Error) => { assert.match(error.message, /can be ranked/) })
+    return sent.map(candidatePricing)
+  }
+  const writes = { cacheWriteUsdPerMillion: 2 }
+  assert.deepEqual(await ranked(writes, 1.5), [])
+  // The cached price it falls back to is the input price, not the cache-write price.
+  assert.deepEqual(await ranked(writes, 2), [{ inputUsdPerMillion: 2, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 2 }])
+  assert.deepEqual(await ranked({ contextTiers: [{ aboveInputTokens: 900_000, inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 2 }] }, 1.5), [])
 })

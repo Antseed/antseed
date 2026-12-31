@@ -1,6 +1,7 @@
 import type { Command } from 'commander';
 import chalk from 'chalk';
 import ora from 'ora';
+import type { ServiceTokenPricing } from '@antseed/node';
 import { getGlobalOptions } from '../types.js';
 import { configFromObject, loadConfig, saveConfig } from '../../../config/loader.js';
 import { patchValidatedConfig } from '../../../config/patch.js';
@@ -124,9 +125,10 @@ export function registerConfigCommand(program: Command): void {
           if (hasInput || hasOutput || hasCached) {
             const existing = service.pricing ?? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
             service.pricing = {
+              ...existing,
               inputUsdPerMillion: hasInput ? (options.input as number) : existing.inputUsdPerMillion,
               outputUsdPerMillion: hasOutput ? (options.output as number) : existing.outputUsdPerMillion,
-              ...(hasCached ? { cachedInputUsdPerMillion: options.cached as number } : (existing.cachedInputUsdPerMillion != null ? { cachedInputUsdPerMillion: existing.cachedInputUsdPerMillion } : {})),
+              ...(hasCached ? { cachedInputUsdPerMillion: options.cached as number } : {}),
             };
           }
           if (typeof options.categories === 'string' && options.categories.trim().length > 0) {
@@ -355,7 +357,11 @@ const SERVICE_SHAPE = {
   extraProtocols: true,
   categories: true,
   enabled: true,
-  pricing: PRICING_SHAPE,
+  pricing: {
+    ...PRICING_SHAPE,
+    cacheWriteUsdPerMillion: true,
+    contextTiers: 'any',
+  } satisfies FieldShapes<ServiceTokenPricing>,
   capabilities: 'any',
   unitBillingModels: 'any',
   freeTier: {

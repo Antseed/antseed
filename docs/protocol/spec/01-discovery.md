@@ -67,11 +67,12 @@ Custom bootstrap nodes can be supplied and are merged (deduplicated by `host:por
 **Source:** `packages/protocol/src/peer-metadata.ts`
 
 ```
-METADATA_VERSION = 21
+METADATA_VERSION = 22
 REASONING_EFFORTS_METADATA_VERSION = 19
 FREE_CACHED_INPUT_METADATA_VERSION = 20
 PROMPT_LIMIT_METADATA_VERSION = 21
 QUANTIZATION_METADATA_VERSION = 21
+EXTENDED_TOKEN_PRICING_METADATA_VERSION = 22
 MIN_SUPPORTED_METADATA_VERSION = 10
 LEGACY_METADATA_VERSION = 12   // served to buyers that do not ask for a version
 METADATA_VERSION_HEADER = "x-antseed-metadata-version"
@@ -106,7 +107,7 @@ METADATA_VERSION_HEADER = "x-antseed-metadata-version"
 | provider         | string   | Provider name (e.g. "anthropic")                            |
 | services         | string[] | List of service identifiers                                  |
 | defaultPricing   | object   | Default `{ inputUsdPerMillion, cachedInputUsdPerMillion?, outputUsdPerMillion }` |
-| servicePricing     | object   | Optional per-service map `{ [service]: { inputUsdPerMillion, cachedInputUsdPerMillion?, outputUsdPerMillion } }` |
+| servicePricing     | object   | Optional per-service map `{ [service]: { inputUsdPerMillion, cachedInputUsdPerMillion?, outputUsdPerMillion, cacheWriteUsdPerMillion?, contextTiers? } }`. The last two are v22+: the price of input written to the upstream's prompt cache, and 1 to 4 tiers `{ aboveInputTokens, inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion?, cacheWriteUsdPerMillion? }` for long requests. [04-payments.md](./04-payments.md#token-cost) says how they price a request |
 | serviceCategories  | object   | Optional per-service map `{ [service]: string[] }` with lowercase tags |
 | serviceApiProtocols| object   | Optional per-service map `{ [service]: string[] }` of supported service API protocols |
 | serviceUnitBillingModels | object | v11+. Optional map `{ [service]: { [protocol]: UnitBillingModelV1 } }` for non-token usage such as `output_images` |
@@ -204,6 +205,16 @@ Per provider (repeated providerCount times):
     [service    : N bytes  UTF-8  ]   // a servicePricing entry whose cached input is exactly 0
     A cached-input float32 of 0 means "none" (the input price) unless this block names it, so
     "free" and "none" sign different bytes. Through v19 both sign as 0 and decode as none.
+  [extendedPricingCount : 2 bytes uint16 ]                      // v22+
+  Per service with a cache-write price or context tiers (code-unit sorted on every host; no locale order):
+    [serviceLen : 1 byte   uint8 ]
+    [service    : N bytes  UTF-8  ]   // a servicePricing entry, whose prices this adds to
+    [flags      : 1 byte   uint8 ][cacheWriteUsdPerMillion : float32 ]?
+    [tierCount  : 1 byte   uint8 ]
+    Per tier (ascending aboveInputTokens):
+      [aboveInputTokens : 4 bytes uint32 ][inputUsdPerMillion : float32 ][outputUsdPerMillion : float32 ]
+      [flags : 1 byte uint8 ][cachedInputUsdPerMillion : float32 ]?[cacheWriteUsdPerMillion : float32 ]?
+    Flags say which optional prices follow: 1 = cache write, 2 = cached input.
   [serviceCategoryCount : 1 byte uint8 through v11; 2 bytes uint16 in v12+ ]
   Per service category entry (repeated serviceCategoryCount times):
     [serviceLen : 1 byte   uint8 ]
@@ -355,6 +366,7 @@ Additional validation rules enforced by `validateMetadata()`:
 - Each `servicePricing[service].inputUsdPerMillion` and `servicePricing[service].outputUsdPerMillion` (if present) must be non-negative.
 - Each `servicePricing[service].cachedInputUsdPerMillion` (if present) must be non-negative. Defaults to the service's `inputUsdPerMillion` when omitted.
 - From v20, a cached-input price of exactly 0 is signed as free (see the free cached input block); through v19 it signs the same as an omitted one.
+- `cacheWriteUsdPerMillion` and `contextTiers` require v22, and belong to a service listed in `providers[].services`, never to `defaultPricing`. No other provider of the document may have a name that differs from theirs only in letter case, since a buyer couldn't tell which of the two bills. The service's base input and output prices must not both be 0, nor a tier's. `aboveInputTokens` ascends from at least 16,000 to at most 10,000,000; every price of such a service is at most 1,000,000, and one above 0 must not be 0 as float32; a tier's input and output prices are at most 10 times the service's own input and output price, and a cache-write price at most 2 times the input price of its level (compared as float32, so a price of 0 allows only 0); a cached-input price is at most the input price of its level; and no price of a tier is below the same price of the level before it, where one that is not set is that level's input price. A service with a protocol or a billing model per unit, such as an image or a video, can't have them. A document for an older version leaves such a service out, because its buyers would price the answers lower than the seller bills them.
 - `serviceCategories` (if present) must reference services listed in `providers[].services`.
 - Each category must be lowercase alphanumeric or hyphen: `^[a-z0-9][a-z0-9-]*$`.
 - Categories must be non-empty, unique per service, and within per-service/per-tag limits above.

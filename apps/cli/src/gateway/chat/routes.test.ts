@@ -34,7 +34,8 @@ async function fakeGateway(
       onTurn()
       const last = body.messages[body.messages.length - 1]
       const toolTurn = last.role !== 'tool' && !String(JSON.stringify(last.content)).includes('second question')
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-peer-id': PEER })
+      const extended = JSON.stringify(last.content).includes('tiered') ? { 'x-antseed-extended-pricing': '1' } : {}
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-peer-id': PEER, ...extended })
       const send = (delta: unknown, finish: string | null = null) => res.write(`data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`)
       if (toolTurn) {
         send({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: toolCall }] })
@@ -119,6 +120,17 @@ test('POST /chat runs the agent through the gateway with the member\'s Web chat 
     assert.equal((saved.body as { messages: unknown[] }).messages.length, 4)
     assert.equal((await call(server.port, 'DELETE', `/console/api/chat/threads/chat_1?workspace=${workspace.id}`, { who: 'dana' })).status, 204)
     assert.equal((await call(server.port, 'GET', `/console/api/chat/threads/chat_1?workspace=${workspace.id}`, { who: 'dana' })).status, 404)
+
+    // The model list has base prices of $2 / $10. Where they aren't all of a service's prices, the cost is unknown rather than too low.
+    const costOf = async (id: string, text: string) => {
+      const turn = await call(server.port, 'POST', '/console/api/chat', {
+        who: 'dana', body: { workspaceId: workspace.id, model: 'agent-model', peerId: PEER, id, messages: [{ id: 'u1', role: 'user', parts: [{ type: 'text', text: `${text} (a second question)` }] }] },
+      })
+      const events = turn.text.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6)))
+      return events.find((event) => event.type === 'finish').messageMetadata.costUsd
+    }
+    assert.equal(await costOf('chat_flat', 'flat'), 0.003)
+    assert.equal(await costOf('chat_tiers', 'tiered'), null)
   } finally {
     await server.close()
     await upstream.close()

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedUsage, estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimatePromptTokensForChecks, estimateRequestPromptTokens, promptForChecks, requestInputLimit, usageForBilling } from './estimated-usage.js';
 import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -10,9 +10,15 @@ const request = (written: Record<string, unknown>) => {
   const body = encoder.encode(JSON.stringify(written));
   return { value: JSON.parse(new TextDecoder().decode(body)) as Record<string, unknown>, body };
 };
-const estimate = ({ value, body }: { value: Record<string, unknown>; body: Uint8Array }) => estimatePromptTokensForChecks(value, body);
+const estimate = ({ value, body }: { value: Record<string, unknown>; body: Uint8Array }) => estimateRequestPromptTokens(body, value);
 
-describe('estimatePromptTokensForChecks', () => {
+describe('estimateRequestPromptTokens', () => {
+  it('is what the released name with the request first gives', () => {
+    const value = { model: 'm', messages: [{ role: 'user', content: 'Hello there. '.repeat(50) }] };
+    const body = new TextEncoder().encode(JSON.stringify(value));
+    expect(estimatePromptTokensForChecks(value, body)).toBe(estimateRequestPromptTokens(body));
+  });
+
   it('estimates a request without images from its bytes, as before', () => {
     const plain = request({ model: 'm', messages: [{ role: 'user', content: 'seed '.repeat(50_000) }] });
     expect(estimate(plain)).toBe(estimateTokensFromBytesSampled(plain.body));
@@ -111,7 +117,125 @@ describe('usageForBilling of an answer with no usage figure and encrypted reason
   });
 });
 
+describe('requestInputLimit', () => {
+  const bytes = (request: object) => new TextEncoder().encode(JSON.stringify(request));
+  const chat = (content: unknown, extra: object = {}) => bytes({ model: 'm', messages: [{ role: 'user', content }], ...extra });
+  const PNG = `data:image/png;base64,${'iVBORw0KGgo'.repeat(40_000)}`;
+
+  it('counts the bytes of a request, and 32,768 tokens a seller may add', () => {
+    for (const body of [chat('Hi'), chat('9f86d081'.repeat(500_000)), new TextEncoder().encode('no JSON')]) {
+      expect(requestInputLimit(body)).toEqual({ size: body.length, counted: body.length + 32_768 });
+    }
+  });
+
+  it('counts an image as the largest one an upstream reads, however it is sent, and never by its bytes', () => {
+    const { size } = requestInputLimit(chat([{ type: 'image_url' }]));
+    for (const url of [PNG, 'https://example.com/seed.png']) {
+      const body = chat([{ type: 'image_url', image_url: { url } }]);
+      expect(requestInputLimit(body)).toEqual({ size: size + 5_160, counted: size + 5_160 + 32_768 });
+      // A check without an answer's count goes by twice the estimate.
+      const text = estimateRequestPromptTokens(chat([{ type: 'image_url' }]));
+      expect(promptForChecks(body)).toEqual({ promptTokens: text + 1_290, largestPrompt: text * 2 + 5_160 });
+    }
+  });
+
+  // Every place the three APIs take image data in.
+  const inResult = (content: unknown) => ({ messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content }] }] });
+  const SOURCE = { type: 'base64', media_type: 'image/png', data: PNG };
+  it.each<[string, object]>([
+    ['a Chat answer sent back', { messages: [{ role: 'assistant', content: '', images: [{ type: 'image_url', image_url: { url: PNG } }] }] }],
+    ['a Messages tool result', inResult([{ type: 'image', source: SOURCE }])],
+    ['a Messages document', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'content', content: [{ type: 'image', source: SOURCE }] } }] }] }],
+    ['a Messages document in a tool result', inResult([{ type: 'document', source: { type: 'content', content: [{ type: 'image', source: SOURCE }] } }])],
+    ['a Messages document a web fetch found', { messages: [{ role: 'assistant', content: [{ type: 'web_fetch_tool_result', tool_use_id: 't1', content: { type: 'web_fetch_result', url: 'https://example.com', content: { type: 'document', source: { type: 'content', content: [{ type: 'image', source: SOURCE }] } } } }] }] }],
+    ['a Responses function output', { input: [{ type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: PNG }] }] }],
+    ['a Responses custom tool output', { input: [{ type: 'custom_tool_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: PNG }] }] }],
+    ['a Responses computer output', { input: [{ type: 'computer_call_output', call_id: 'c1', output: { type: 'computer_screenshot', image_url: PNG } }] }],
+    ['a Responses image the model made', { input: [{ type: 'image_generation_call', id: 'ig_1', status: 'completed', result: PNG }] }],
+    ['a Responses code interpreter output', { input: [{ type: 'code_interpreter_call', id: 'ci_1', code: 'plot()', outputs: [{ type: 'image', url: PNG }] }] }],
+  ])('counts the image in %s as an image', (_name, request) => {
+    const body = bytes(request);
+    expect(requestInputLimit(body).size).toBeGreaterThanOrEqual(5_160);
+    expect(requestInputLimit(body).size).toBeLessThan(5_160 + 400);
+  });
+
+  // Only the image's own data is left out: all else counts, wherever parts are read.
+  const TEXT = 'The seller checks every request. '.repeat(4_000);
+  const IMAGES = [{ type: 'image_url', image_url: '' }, { type: 'image_url', image_url: { url: PNG } }, { type: 'input_image', image_url: PNG }, { type: 'computer_screenshot', file_id: 'file_1' },
+    { type: 'image_generation_call', result: PNG }, { type: 'image', url: PNG }, { type: 'image', source: SOURCE },
+    { type: 'image_url', image_url: { url: PNG, detail: TEXT } }, { type: 'image', source: { ...SOURCE, content: TEXT } }];
+  it.each<[string, (part: object) => object]>([
+    ['a message', (part) => ({ messages: [{ role: 'user', ...part, content: TEXT }] })],
+    ['a turn with tool calls', (part) => ({ messages: [{ role: 'assistant', ...part, content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'f', arguments: TEXT } }] }] })],
+    ['a turn with a function call', (part) => ({ messages: [{ role: 'assistant', ...part, content: null, function_call: { name: 'f', arguments: TEXT } }] })],
+    ['a turn with reasoning', (part) => ({ messages: [{ role: 'assistant', ...part, content: null, reasoning_content: TEXT }] })],
+    ['a content part', (part) => ({ messages: [{ role: 'user', content: [{ ...part, text: TEXT }] }] })],
+    ['an image sent back', (part) => ({ messages: [{ role: 'assistant', content: '', images: [{ ...part, text: TEXT }] }] })],
+    ['a tool result', (part) => inResult([{ ...part, text: TEXT }])],
+    ['a document', (part) => ({ messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'content', content: [{ ...part, text: TEXT }] } }] }] })],
+    ['a document in a tool result', (part) => inResult([{ type: 'document', source: { type: 'content', content: [{ ...part, text: TEXT }] } }])],
+    ['a Responses item', (part) => ({ input: [{ ...part, content: TEXT }] })],
+    ['a Responses item with a revised prompt', (part) => ({ input: [{ ...part, revised_prompt: TEXT }] })],
+    ['a Responses output', (part) => ({ input: [{ type: 'computer_call_output', call_id: 'c1', output: { ...part, text: TEXT } }] })],
+    ['a code interpreter output', (part) => ({ input: [{ type: 'code_interpreter_call', id: 'ci_1', outputs: [{ ...part, logs: TEXT }] }] })],
+  ])('counts all but the data of an image in %s', (_name, place) => {
+    const alone = promptForChecks(bytes(place({}))).promptTokens;
+    for (const image of IMAGES) {
+      const body = bytes(place(image));
+      expect(requestInputLimit(body).size).toBeGreaterThan(TEXT.length * (JSON.stringify(image).includes(TEXT) ? 2 : 1));
+      expect(promptForChecks(body).promptTokens).toBeGreaterThanOrEqual(alone);
+    }
+  });
+
+  it.each([
+    ['a stored response', { previous_response_id: 'resp_1' }],
+    ['a conversation', { conversation: 'conv_1' }],
+    ['a conversation object', { conversation: { id: 'conv_1' } }],
+    ['a stored prompt', { prompt: { id: 'pmpt_1', version: '2' } }],
+    ['a stored item', { input: [{ type: 'item_reference', id: 'msg_1' }] }],
+    ['a Chat file by id', { messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file_1' } }] }] }],
+    ['a Chat file sent inline', { messages: [{ role: 'user', content: [{ type: 'file', file: { file_data: 'data:application/pdf;base64,QUJD' } }] }] }],
+    ['a Responses file sent inline', { input: [{ role: 'user', content: [{ type: 'input_file', filename: 'a.pdf', file_data: 'data:application/pdf;base64,QUJD' }] }] }],
+    ['a Messages document sent inline', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'QUJD' } }] }] }],
+    ['a Chat file by link', { messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'a.pdf', file_data: 'https://example.com/a.pdf' } }] }] }],
+    ['a Chat video by link', { messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: 'https://example.com/a.mp4' } }] }] }],
+    ['a Responses video by id', { input: [{ role: 'user', content: [{ type: 'input_video_reference', execution: 'server', file_id: 'file_1' }] }] }],
+    ['a Responses file by link', { input: [{ role: 'user', content: [{ type: 'input_file', file_url: 'https://example.com/a.pdf' }] }] }],
+    ['an uploaded file for the container', { messages: [{ role: 'user', content: [{ type: 'container_upload', file_id: 'file_1' }] }] }],
+    ['a document by link in a tool result', { messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }] }] }],
+    ['web search', { tools: [{ type: 'web_search_20260318', name: 'web_search' }] }],
+    ['file search', { tools: [{ type: 'file_search', vector_store_ids: ['vs_1'] }] }],
+    ['an MCP server', { mcp_servers: [{ type: 'url', url: 'https://example.com/mcp', name: 'a' }] }],
+    ['Chat web search', { web_search_options: {} }],
+  ])('leaves input its size does not tell to the bound of any answer: %s', (_name, request) => {
+    expect(requestInputLimit(bytes(request))).toEqual({ size: bytes(request).length });
+  });
+
+  it('counts a request with empty ids, images by id, documents of text, a message typed as a file and tools the client runs by its size', () => {
+    const tools = [...['bash_20250124', 'text_editor_20250728', 'computer_20251124', 'computer_toolset_20260801', 'memory_20250818', 'custom'].map((type) => ({ type, name: 'web_search' })), { type: 'function', function: { name: 'web_search' } }, { name: 'mcp' }];
+    const content = [{ type: 'input_image', file_id: 'file_1' }, { type: 'image', source: { type: 'file', file_id: 'file_1' } }, { type: 'document', source: { type: 'text', data: 'Hi' } }, { type: 'document', source: { type: 'content', content: 'Hi' } }];
+    const limit = requestInputLimit(chat(content, { tools, previous_response_id: '', conversation: null, mcp_servers: [], prompt: { id: '' }, input: [{ type: 'item_reference', id: '' }, { role: 'user', type: 'file', content: 'Hi' }] }));
+    expect(limit.counted).toBe(limit.size + 32_768);
+  });
+});
+
 describe('boundedUsage', () => {
+  it('keeps the cache writes of a figure it cuts, up to the fresh input that is left', () => {
+    const usage = { inputTokens: 1_000_000, freshInputTokens: 900_000, cachedInputTokens: 100_000, cacheWriteInputTokens: 900_000, outputTokens: 10 };
+    const cut = boundedUsage(usage, 1_000, 0);
+    expect(cut.inputTokens).toBeLessThan(100_000);
+    expect(cut.cacheWriteInputTokens).toBe(cut.freshInputTokens);
+    expect(boundedUsage({ ...usage, cachedInputTokens: 0, freshInputTokens: 1_000_000, cacheWriteInputTokens: 500 }, 1_000, 0)).toMatchObject({ freshInputTokens: 33_768, cacheWriteInputTokens: 500 });
+    const { cacheWriteInputTokens: _none, ...plain } = usage;
+    expect(boundedUsage(plain, 1_000, 0)).not.toHaveProperty('cacheWriteInputTokens');
+  });
+
+  it('never counts more cache writes than fresh input, even within the input bound', () => {
+    const usage = { inputTokens: 100, freshInputTokens: 60, cachedInputTokens: 40, cacheWriteInputTokens: 60, outputTokens: 5 };
+    expect(boundedUsage(usage, 1_000, 1_000)).toBe(usage);
+    expect(boundedUsage({ ...usage, cacheWriteInputTokens: 500 }, 1_000, 1_000)).toEqual(usage);
+  });
+
   const reported = (inputTokens: number) => ({ inputTokens, freshInputTokens: inputTokens, cachedInputTokens: 0, outputTokens: 10 });
 
   it('counts the input added to a request up to 2,000,000 tokens, however long the answer took', () => {

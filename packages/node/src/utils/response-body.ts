@@ -1,4 +1,5 @@
 import { extractUsage, type TokenUsage } from '@antseed/api-adapter';
+import { UsageTally } from './response-usage.js';
 
 /**
  * A response body's cost is the seller's own: whatever an upstream API says
@@ -98,7 +99,7 @@ export class ExposedSseStream {
   // Each stream decodes on its own, since a character split across chunks
   // leaves partial bytes in the decoder until the next chunk.
   private readonly _decoder = new TextDecoder();
-  private readonly _totals: TokenUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+  private readonly _totals = new UsageTally();
 
   constructor(private readonly _cost?: SellerCost) {}
 
@@ -170,13 +171,8 @@ export class ExposedSseStream {
   }
 
   private _rewrite(parsed: unknown): boolean {
-    if (parsed && typeof parsed === 'object' && usageObjects(parsed as Record<string, unknown>).length > 0) {
-      const usage = extractUsage(parsed as Record<string, unknown>);
-      for (const key of Object.keys(this._totals) as (keyof TokenUsage)[]) {
-        this._totals[key] = Math.max(this._totals[key], usage[key]);
-      }
-    }
-    return rewrite(parsed, this._cost, { ...this._totals });
+    this._totals.add(parsed);
+    return rewrite(parsed, this._cost, this._totals.usage);
   }
 }
 

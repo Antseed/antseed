@@ -62,6 +62,8 @@ export interface BuyerSellerStackOptions {
   sellerAnswers?: (response: SerializedHttpResponse) => SerializedHttpResponse;
   /** The buyer's deposit: what its channels on the fake chain may hold in all. Default: $50, never used up. */
   depositUsdc?: bigint;
+  /** What the buyer's connection tells the seller it can do. Default: nothing. */
+  buyerCapabilities?: string[];
   /** A seller from before the catch-up prompt that follows a landed top-up. */
   olderSeller?: boolean;
 }
@@ -89,6 +91,8 @@ export interface BuyerSellerStack {
   buyerVerified(): bigint;
   /** The buyer's payment manager. */
   buyer: BuyerPaymentManager;
+  /** The buyer's view of the seller, which a test may change between requests. */
+  peer: PeerInfo;
   /** The seller's payment manager. */
   seller: SellerPaymentManager;
   buyerPeerId: string;
@@ -169,6 +173,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   };
 
   const { buyerSide, sellerSide } = connectionPair();
+  sellerSide.hasRemoteCapability = (capability) => options.buyerCapabilities?.includes(capability) ?? false;
   const sellerPayment = new PaymentMux(sellerSide);
   const sellerVerification = new VerificationMux(sellerSide);
   sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(buyerIdentity.peerId, payload, sellerPayment); });
@@ -248,6 +253,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     sellerBilled: () => seller.getCumulativeSpend(buyer.getActiveSession(sellerIdentity.peerId)!.sessionId),
     buyerVerified: () => buyer.getVerifiedCost(sellerIdentity.peerId),
     buyer,
+    peer,
     seller,
     buyerPeerId: buyerIdentity.peerId,
     close: (closeOptions) => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide, closeOptions),

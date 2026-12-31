@@ -8,10 +8,11 @@ import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metad
 // codec signed before it was split into per-version files, v13's of the bytes
 // it signed when v14 was added, v14's of the bytes it signed before v15 (speech)
 // was added, v15's of the bytes it signed when v15 was added, and v16-v18's of
-// the bytes they signed when v19 (reasoning efforts) was added, and v19's of the
+// the bytes they signed when v19 (reasoning efforts) was added, v19's of the
 // bytes it signed when v20 (free cached input) was added: buyers verify those
-// exact bytes, so they must never change. v21 is pinned as it was added; its bytes
-// may still move until it is released.
+// exact bytes, so they must never change. v21 (prompt limit and quantization)
+// and v22 (cache-write prices and context tiers) are pinned as they were added;
+// their bytes may still move until they are released.
 const fixture = (version: number): PeerMetadata => {
   const metadata = {
     peerId: "ab".repeat(20), version: 12, region: "eu-west-1", timestamp: 1_700_000_000_000,
@@ -70,6 +71,21 @@ const fixture = (version: number): PeerMetadata => {
     metadata.providers[0].serviceCapabilities.m1.maxPromptTokens = 4000;
     metadata.providers[0].serviceCapabilities.m1.quantization = "fp8";
   }
+  if (version >= 22) {
+    metadata.providers[0].servicePricing.m2 = {
+      ...metadata.providers[0].servicePricing.m2,
+      cacheWriteUsdPerMillion: 3.75,
+      contextTiers: [
+        { aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 8, cachedInputUsdPerMillion: 1 },
+        { aboveInputTokens: 1_000_000, inputUsdPerMillion: 12, outputUsdPerMillion: 16, cacheWriteUsdPerMillion: 15 },
+      ],
+    };
+    // Signed in code-unit order ("Z" before "a"), where a locale order would swap them.
+    for (const service of ["a", "Z"]) {
+      metadata.providers[0].services = [...metadata.providers[0].services, service];
+      metadata.providers[0].servicePricing[service] = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 1.25 };
+    }
+  }
   if (version < 12) {
     metadata.providers = metadata.providers.map((provider: any) => {
       const { serviceCapabilities: _capabilities, ...rest } = provider;
@@ -93,6 +109,7 @@ const GOLDEN_SHA256: Record<number, string> = {
   19: '6f878eb25c152a3a8cf16e618334f8e250310caf01c3c5f7114ce932fc47916b',
   20: '29c315a9f3f2e6dacd245c0b33a6f07effb6a9bd9defcbf054e74b1a1a39e980',
   21: '45e67a618e2a3e37cde3194e4d63ce7c7373b60a5a3882ac5c6c0cac0aeab35c',
+  22: '296f01e195d538899f7d7889ecf2f4ebf7987fa766c4decda408eb30ef23665e',
 };
 
 describe('metadata signing bytes', () => {
@@ -119,7 +136,7 @@ describe('metadata signing bytes', () => {
   // and survive its own codec unchanged.
   for (const version of SERVED_METADATA_VERSIONS) {
     it(`builds a valid v${version} document from the newest metadata`, () => {
-      const latest = { ...fixture(21), signature: 'ab'.repeat(65) };
+      const latest = { ...fixture(METADATA_VERSION), signature: 'ab'.repeat(65) };
       latest.providers = [...latest.providers, {
         // A wildcard provider that describes a speech service and a chat one.
         provider: 'wild', services: [], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },

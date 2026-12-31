@@ -5,6 +5,7 @@ import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { MessageType } from '../src/types/protocol.js';
+import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import { VerificationMux } from '../src/verification/index.js';
@@ -36,11 +37,11 @@ const withScreenshot = (part: Record<string, unknown>) => chat([{ type: 'text', 
 /** A text-only chat of the same size: its bytes are tokens upstream, so it must still count in full. */
 const LONG_TEXT = chat('seed '.repeat(400_000));
 
-function provider(): Provider {
+function provider(pricing: ServiceTokenPricing = PRICE): Provider {
   return {
     name: 'p',
     services: ['test-model'],
-    pricing: { defaults: PRICE },
+    pricing: { defaults: PRICE, services: { 'test-model': pricing } },
     maxConcurrency: 1,
     handleRequest: vi.fn(async (request: SerializedHttpRequest) => ({
       requestId: request.requestId,
@@ -80,10 +81,10 @@ function paymentManager(reserveMax: bigint) {
 }
 
 /** Serves one request and returns the status the buyer is answered. */
-async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }) {
+async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint; pricing?: ServiceTokenPricing }) {
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
-    providers: [provider()],
+    providers: [provider(options.pricing)],
     sellerPaymentManager: paymentManager(options.reserveMax ?? 1_000_000_000n) as any,
     sessionTracker: null,
     channelsClient: {} as any,
@@ -92,7 +93,7 @@ async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; 
     sellerBuyerLimiter: options.limiter ?? null,
     ...(options.reserveEstimateOverdraftUsdc !== undefined ? { reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc } : {}),
   });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => options.pricing !== undefined) };
   const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
   await mux.handleFrame({
     type: MessageType.HttpRequest,
@@ -139,6 +140,9 @@ const IMAGE_SHAPED_TEXT: Array<[string, Uint8Array]> = [
   ] }))],
   ['a tool schema', encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: [{ role: 'user', content: 'Hi.' }],
     tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object', properties: { img: { type: 'image_url', image_url: { url: 'x' }, description: LONG_TEXT_VALUE } } } } }] }))],
+  ['a message with the fields of an image', encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: [
+    { role: 'user', type: 'image_url', image_url: '', content: LONG_TEXT_VALUE },
+  ] }))],
   ['a message field outside its content', encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: [
     { role: 'user', content: 'Hi.', metadata: { type: 'input_image', image_url: LONG_TEXT_VALUE } },
   ] }))],
@@ -196,6 +200,14 @@ describe('seller pre-request size estimate', () => {
 
     it.each(IMAGE_SHAPED_TEXT)('refuses image-shaped text in %s the reserve cannot cover', async (_shape, body) => {
       expect(await serve(body, reserve)).toBe(402);
+    });
+
+    it('allows for images as large as an upstream counts them at context tiers', async () => {
+      const pricing = { ...PRICE, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 10, outputUsdPerMillion: 10 }] };
+      const images = (count: number) => chat(Array.from({ length: count }, () => ({ type: 'image_url', image_url: { url: 'https://example.com/seed.png' } })));
+      // Four at 5,160 tokens reach the tier, three don't.
+      expect(await serve(images(3), { ...reserve, pricing })).toBe(200);
+      expect(await serve(images(4), { ...reserve, pricing })).toBe(402);
     });
   });
 });

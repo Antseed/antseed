@@ -46,6 +46,7 @@ describe('payment payload codec', () => {
       inputTokens: '300000',
       cachedInputTokens: '50000',
       freshInputTokens: '250000',
+      cacheWriteInputTokens: '30000',
       outputTokens: '20000',
       service: 'test-model',
     };

@@ -12,7 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { Interface, Wallet, getAddress, hexlify, randomBytes } from 'ethers'
-import { VerificationStorage } from '@antseed/node'
+import { METADATA_VERSION, VerificationStorage } from '@antseed/node'
 import { VERIFIER_VERDICT, VerifierClient, modelHash, serviceHash, sortServiceResults } from '@antseed/node/payments'
 import {
   FIXTURE_CONFIG,
@@ -1542,6 +1542,7 @@ test('a DIFF from the last epoch holds its seller: run does not plan it and subm
       peerId: peerIdOf(seller),
       providers: ['anthropic'],
       lastSeen: Date.now(),
+      metadataVersion: METADATA_VERSION,
       capabilities: ['verification.response-auth.v1'],
       onChainAgentId: agentId,
       providerPricing: { anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { [model]: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },

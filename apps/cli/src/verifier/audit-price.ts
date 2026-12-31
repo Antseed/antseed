@@ -1,4 +1,6 @@
-import type { TokenPricingUsdPerMillion } from '@antseed/node'
+import { CACHE_WRITE_CAP_INPUT_MULTIPLE, type ServiceTokenPricing, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { formatUsd } from '../format-usd.js'
+import { highestTokenPrices } from '../proxy/offer-pricing.js'
 import type { VerifierCLIConfig, VerifierModelPricingConfig } from '../config/types.js'
 import { findVerifierModel, withAntseedUpstreamRoute } from './model-config.js'
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
@@ -49,7 +51,9 @@ export function resolveAuditPriceCap(
 }
 
 /** Why a seller's advertised price is above the audit cap, or null when it may be audited. */
-export function auditPriceRejection(offer: TokenPricingUsdPerMillion, cap: AuditPriceCap): string | null {
+export function auditPriceRejection(advertised: ServiceTokenPricing, cap: AuditPriceCap): string | null {
+  // The most it can charge: the local buyer caps every context tier and the cache-write price too.
+  const offer = highestTokenPrices(advertised)
   const maxInput = cap.reference.inputUsdPerMillion * cap.ratio
   const maxOutput = cap.reference.outputUsdPerMillion * cap.ratio
   const reference = `the ${cap.model} reference ${formatUsd(cap.reference.inputUsdPerMillion)}/${formatUsd(cap.reference.outputUsdPerMillion)}`
@@ -59,6 +63,9 @@ export function auditPriceRejection(offer: TokenPricingUsdPerMillion, cap: Audit
   }
   if (offer.cachedInputUsdPerMillion != null && offer.cachedInputUsdPerMillion > maxInput) {
     return `cached input priced ${formatUsd(offer.cachedInputUsdPerMillion)} per 1M, above ${reference} input price · not audited`
+  }
+  if ((offer.cacheWriteUsdPerMillion ?? 0) > CACHE_WRITE_CAP_INPUT_MULTIPLE * maxInput) {
+    return `cache writes priced ${formatUsd(offer.cacheWriteUsdPerMillion!)} per 1M, above ${CACHE_WRITE_CAP_INPUT_MULTIPLE}x ${reference} input price · not audited`
   }
   return null
 }
@@ -95,12 +102,6 @@ export function describeAuditPriceCap(cap: AuditPriceCap): string {
     : cap.source === 'configured' ? 'verifier.models pricing'
       : cap.source === 'highest-provider' ? 'highest OpenRouter provider' : 'reference route'
   return `${cap.model} ≤ ${formatUsd(cap.reference.inputUsdPerMillion * cap.ratio)}/${formatUsd(cap.reference.outputUsdPerMillion * cap.ratio)} per 1M (${source})`
-}
-
-/** Up to 4 decimals; a sub-cent price keeps two significant digits so it never reads $0. */
-function formatUsd(value: number): string {
-  if (value > 0 && value < 0.01) return `$${value.toLocaleString('en-US', { maximumSignificantDigits: 2 })}`
-  return `$${Math.round(value * 10_000) / 10_000}`
 }
 
 /**

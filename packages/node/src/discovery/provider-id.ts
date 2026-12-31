@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { inferProviderDefaultServiceApiProtocols } from "@antseed/api-adapter";
 import type { ServiceApiProtocol } from "../types/service-api.js";
 import type { ServiceUnitBillingModelsV1 } from "../types/billing.js";
+import { isUnitBilledProtocol } from "../billing/unit.js";
 
 /**
  * The provider ID a seller announces for one of its providers: 12 lowercase
@@ -44,6 +45,11 @@ export function serviceProtocolsOf(
   if (declared?.length) return declared;
   const billed = Object.keys(provider.serviceUnitBillingModels?.[service] ?? {}) as ServiceApiProtocol[];
   return billed.length > 0 ? billed : nameDefaults;
+}
+
+/** Whether a provider sells `service` through a protocol billed per unit, such as an image or a video. A provider's name implies none. */
+export function isBilledPerUnit(provider: Omit<ServiceProtocolSource, 'name'>, service: string): boolean {
+  return [...provider.serviceApiProtocols?.[service] ?? [], ...Object.keys(provider.serviceUnitBillingModels?.[service] ?? {})].some(isUnitBilledProtocol);
 }
 
 /**

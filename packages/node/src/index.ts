@@ -135,7 +135,7 @@ export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
 // The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
-export { isRequestFreeByPrice, isRouteFreeByPrice, usageForBilling } from '@antseed/buyer-core';
+export { estimateRequestPromptTokens, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectTokenPricing, usageForBilling } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
 export {
@@ -165,6 +165,7 @@ export {
 } from './p2p/identity-envelope.js';
 export { DHTNode, DEFAULT_DHT_CONFIG } from './discovery/dht-node.js';
 export { MAX_SERVICES_PER_PROVIDER, MAX_SERVICE_NAME_LENGTH } from './discovery/metadata-validator.js';
+export { isBilledPerUnit } from './discovery/provider-id.js';
 export { OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, mergeBootstrapNodes, toBootstrapConfig } from './discovery/bootstrap.js';
 export {
   WELL_KNOWN_SERVICE_CATEGORIES,
@@ -178,6 +179,8 @@ export {
   MAX_CAPABILITY_SUPPORTED_PARAMETERS,
   MAX_CAPABILITY_PARAMETER_LENGTH,
   validateServiceCapabilityFields,
+  EXTENDED_TOKEN_PRICING_METADATA_VERSION,
+  METADATA_VERSION,
   METADATA_VERSION_HEADER,
   SERVICE_HEALTH_STATUSES,
   SERVICE_HEALTH_REASONS,
@@ -216,6 +219,9 @@ export {
   CAPABILITY_QUANTIZATION_PATTERN,
   isServiceQuantization,
   speechVoiceProblem,
+  type ContextPricingTier,
+  type PricingLevel,
+  type ServiceTokenPricing,
   type PeerMetadata,
   type PeerVerifications,
   type ProviderAnnouncement,
@@ -292,11 +298,18 @@ export {
   announcedPrice,
   announcedServicePricing,
   computeCostUsdc,
+  computeUsageCostUsdc,
   estimateTokensFromBytes,
   estimateTokensFromBytesSampled,
   estimateTokensFromText,
   type ServicePricing,
 } from './payments/pricing.js';
+export {
+  CACHE_WRITE_CAP_INPUT_MULTIPLE,
+  extendedTokenPricingProblems,
+  hasExtendedTokenPricing,
+  selectPricingLevel,
+} from '@antseed/protocol/token-pricing';
 export { DepositsClient, type DepositsClientConfig, type BuyerBalanceInfo } from './payments/evm/deposits-client.js';
 export {
   DepositRelayClient,

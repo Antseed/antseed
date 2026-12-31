@@ -43,7 +43,9 @@ import type {
   SerializedHttpResponse,
 } from './types/http.js';
 import {
+  billedServicePricing,
   computeCostUsdc,
+  computeMaxCostUsdc,
   computeUsageCostUsdc,
   estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
@@ -51,6 +53,7 @@ import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
 import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
   DEFAULT_FIRST_SIGN_CAP,
   CHANNEL_RESERVE_IN_FLIGHT_CODE,
   DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS,
@@ -77,9 +80,10 @@ import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequest
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
-import type { ServiceCapabilities } from './discovery/peer-metadata.js';
+import { EXTENDED_TOKEN_PRICING_METADATA_VERSION, type ServiceCapabilities, type ServiceTokenPricing } from './discovery/peer-metadata.js';
 import { announcedProviderId, serviceProtocolsOf } from './discovery/provider-id.js';
 import { isNativeVideoProtocol, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
+import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
@@ -87,7 +91,7 @@ import {
   selectTargetProtocolForRequest,
   serviceApiEndpointProtocol,
 } from '@antseed/api-adapter';
-import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
+import { parseResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
@@ -99,8 +103,6 @@ import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUp
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
-
-type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTokenPricingUsdPerMillion;
 
 /** A seller's services of one routing protocol. */
 function routingServices(providers: readonly Provider[], protocol: RoutingProtocol): Array<{ provider: Provider; service: string }> {
@@ -180,6 +182,21 @@ function comparableCapabilities(capabilities: ServiceCapabilities | undefined): 
   return efforts ? { ...capabilities, reasoningEfforts: [...efforts].sort() } : capabilities ?? null;
 }
 
+/**
+ * A colony pool pays each worker from what the worker authenticates, at the flat prices it told the
+ * worker. Neither knows cache-write prices or context tiers, so a pool can't sell a service that has them.
+ */
+export function assertColonyPoolsPricedFlat(providers: readonly Provider[]): void {
+  for (const provider of providers) {
+    if (!provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)) continue;
+    // By price, not by `services`: a pool lists a service only once a worker serves it.
+    const [service] = Object.entries(provider.pricing.services ?? {}).find(([, pricing]) => hasExtendedTokenPricing(pricing)) ?? [];
+    if (service !== undefined) {
+      throw new Error(`The colony pool "${provider.name}" can't sell "${service}" with a cache-write price or context tiers: its workers are paid by flat prices. Remove cacheWriteUsdPerMillion and contextTiers from its pricing.`);
+    }
+  }
+}
+
 /** JSON with object keys sorted, so equal values compare equal. */
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -189,9 +206,9 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
-const FREE_TOKEN_PRICING: ProviderTokenPricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+const FREE_TOKEN_PRICING: ServiceTokenPricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
 
-function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
+function isZeroTokenPricing(pricing: ServiceTokenPricing): boolean {
   return pricing.inputUsdPerMillion === 0
     && pricing.outputUsdPerMillion === 0
     && (pricing.cachedInputUsdPerMillion == null || pricing.cachedInputUsdPerMillion === 0);
@@ -475,7 +492,7 @@ export class SellerRequestHandler {
       // Codex CLI (which appends `?client_version=…`) hit the local fast path.
       const pathOnly = request.path.split('?')[0] ?? request.path;
       if (request.method === 'GET' && (pathOnly === '/v1/models' || pathOnly.startsWith('/v1/models/'))) {
-        const modelsResponse = this._handleModelsRequest(request);
+        const modelsResponse = this._handleModelsRequest(request, conn);
         mux.sendProxyResponse(modelsResponse);
         return;
       }
@@ -579,7 +596,7 @@ export class SellerRequestHandler {
       // payment handshake or upstream forwarding. Rejecting unknown/missing
       // models locally avoids reserving payment for something we won't serve
       // and surfaces a clear error instead of an opaque upstream 4xx.
-      const provider = this.matchProvider(request);
+      const provider = this.matchProvider(request, conn);
       if (!provider) {
         const requested = this._requestedService(request);
         const allServices = this._deps.providers.flatMap((p) => p.services);
@@ -631,6 +648,14 @@ export class SellerRequestHandler {
 
 
       const requestPricing = this.resolveProviderPricing(provider, request);
+      // A buyer that can't read cache-write or context-tier prices would refuse to pay the bill. It does not
+      // see the service in its metadata, but can still ask for it by name: refuse before any work or payment.
+      if (!this._readsPrices(conn, requestPricing)) {
+        this._sendJsonError(mux, request.requestId, 400, 'pricing_upgrade_required', conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)
+          ? 'This service has cache-write or long-context prices, which this seller currently can\'t announce. Use another service or seller.'
+          : 'This service has cache-write or long-context prices, which this buyer does not support. Update the buyer to use it.');
+        return;
+      }
       let requestBilling: SellerBillingContext | null;
       let unitBillingModel: UnitBillingModelV1 | undefined;
       try {
@@ -683,7 +708,7 @@ export class SellerRequestHandler {
       const estimatedRequestCost = requestCostEstimate?.cost ?? 0n;
       // The prompt size counted from the body, estimated at most once for the buyer limits and the channel hold.
       let promptTokens: number | undefined;
-      const estimatedPromptTokens = (): number => (promptTokens ??= this._estimatedPromptTokens(request));
+      const estimatedPromptTokens = (): number => (promptTokens ??= this._estimatedPrompt(request).promptTokens);
       // Held against an unpaid channel's reserve while the request runs, computed only when a
       // channel admission check needs it. One that names no output limit, or whose body names
       // none the seller can read (a multipart form), is held at the default output reservation,
@@ -694,6 +719,11 @@ export class SellerRequestHandler {
         // The estimate already counts the output it names.
         if (isZeroTokenPricing(requestPricing) || requestCostEstimate?.maxOutputTokens) {
           inFlightHoldCost = estimatedRequestCost;
+          return inFlightHoldCost;
+        }
+        if (requestBilling && hasExtendedTokenPricing(requestPricing)) {
+          // Priced as one request: the tier its input can reach sets the output's price too.
+          inFlightHoldCost = this._estimateRequestCostUsdc(request, requestBilling, requestPricing, unitBillingModel, DEFAULT_OUTPUT_RESERVATION_TOKENS)?.cost ?? 0n;
           return inFlightHoldCost;
         }
         const unpricedInputTokens = requestCostEstimate?.inputTokens ? 0 : estimatedPromptTokens();
@@ -1385,7 +1415,7 @@ export class SellerRequestHandler {
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
-            : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
+            : isServedFree ? () => 0 : (usage) => Number(computeUsageCostUsdc(usage, requestPricing)) / 1_000_000;
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);
           // A worker's slot is held only while its buyer can still take the answer.
@@ -1700,6 +1730,7 @@ export class SellerRequestHandler {
               outputTokens: String(usage.outputTokens),
               cachedInputTokens: String(usage.cachedInputTokens),
               freshInputTokens: String(usage.freshInputTokens),
+              ...(usage.cacheWriteInputTokens ? { cacheWriteInputTokens: String(usage.cacheWriteInputTokens) } : {}),
               service: this._extractRequestedService(request) ?? undefined,
               billingUsage: billingUsageReport ?? undefined,
             }, buyerPeerId, 'post-response');
@@ -2083,8 +2114,8 @@ export class SellerRequestHandler {
     }
   }
 
-  private _handleModelsRequest(request: SerializedHttpRequest): SerializedHttpResponse {
-    const allServices = this._deps.providers.flatMap((p) => p.services);
+  private _handleModelsRequest(request: SerializedHttpRequest, conn: PeerConnection): SerializedHttpResponse {
+    const allServices = this._deps.providers.flatMap((p) => p.services.filter((service) => this._readsPrices(conn, p.pricing.services?.[service])));
     const now = Math.floor(Date.now() / 1000);
 
     // GET /v1/models/:id — single model lookup
@@ -2127,7 +2158,7 @@ export class SellerRequestHandler {
 
   // -- Provider matching (public for announcer pricing in _startSeller) --
 
-  matchProvider(request: SerializedHttpRequest): Provider | undefined {
+  matchProvider(request: SerializedHttpRequest, conn?: PeerConnection): Provider | undefined {
     const requestedService = this._extractRequestedService(request);
     if (requestedService === null) {
       return undefined;
@@ -2146,10 +2177,16 @@ export class SellerRequestHandler {
     // even after it starts failing.
     const pick = (candidates: Provider[]): Provider | undefined =>
       (videoRoute ? candidates[0] : preferHealthyUpstream(candidates, requestedService));
-    const serving = providers.filter(matchesService);
+    const offering = providers.filter(matchesService);
+    // A buyer that can't read cache-write or context-tier prices sees only the providers without them.
+    const usable = conn ? offering.filter((provider) => this._readsPrices(conn, provider.pricing.services?.[requestedService])) : offering;
+    const serving = usable.length > 0 ? usable : offering;
     let provider: Provider | undefined;
     if (requestedProvider) {
-      provider = pick(serving.filter((candidate) => this._matchesRequestedProvider(candidate, requestedProvider)));
+      // A named provider whose prices the buyer can't use is still the one it gets, to be refused:
+      // served by another, it could be billed at a price it didn't check.
+      const named = (candidate: Provider): boolean => this._matchesRequestedProvider(candidate, requestedProvider);
+      provider = pick(serving.filter(named)) ?? pick(offering.filter(named));
     }
     if (!provider && !(videoRoute && requestedProvider)) {
       provider = pick(serving);
@@ -2157,15 +2194,27 @@ export class SellerRequestHandler {
     return provider;
   }
 
+  /**
+   * Whether this buyer can read a service's prices. Cache-write prices and context tiers take a buyer that knows
+   * them and a metadata version that carries them, which a seller with too many of them, or one that has signed none yet, can't serve.
+   */
+  private _readsPrices(conn: PeerConnection, pricing: ServiceTokenPricing | undefined): boolean {
+    if (!hasExtendedTokenPricing(pricing)) return true;
+    const { announcer } = this._deps;
+    return conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)
+      && (!announcer || (announcer.getMetadataForVersion(EXTENDED_TOKEN_PRICING_METADATA_VERSION)?.version ?? 0) >= EXTENDED_TOKEN_PRICING_METADATA_VERSION);
+  }
+
+  /** The prices a request is billed at: those the announcer puts in the metadata, by the same helper. */
   resolveProviderPricing(
     provider: Provider,
     request: SerializedHttpRequest,
-  ): ProviderTokenPricing {
+  ): ServiceTokenPricing {
     const requestedService = this._extractRequestedService(request);
     if (requestedService) {
       const servicePricing = provider.pricing.services?.[requestedService];
       if (servicePricing) {
-        return servicePricing;
+        return billedServicePricing(servicePricing);
       }
     }
     return provider.pricing.defaults;
@@ -2413,10 +2462,11 @@ export class SellerRequestHandler {
   private _estimateRequestCostUsdc(
     request: SerializedHttpRequest,
     requestBilling: SellerBillingContext,
-    pricing: ProviderTokenPricing,
+    pricing: ServiceTokenPricing,
     unitModel: UnitBillingModelV1 | undefined,
+    unnamedOutputTokens = 0,
   ): { cost: bigint; inputTokens: number; maxOutputTokens: number } | null {
-    const tokenEstimate = this._estimateMaxTokenRequestCostUsdc(request, pricing);
+    const tokenEstimate = this._estimateMaxTokenRequestCostUsdc(request, pricing, unnamedOutputTokens);
     const unitEstimate = unitModel
       ? this._estimateUnitRequestCostUsdc(requestBilling, unitModel)
       : null;
@@ -2431,21 +2481,24 @@ export class SellerRequestHandler {
 
   private _estimateMaxTokenRequestCostUsdc(
     request: SerializedHttpRequest,
-    pricing: ProviderTokenPricing,
+    pricing: ServiceTokenPricing,
+    /** Output counted for a request that names no limit; without it, one whose body names none the seller can read has no estimate. */
+    unnamedOutputTokens: number,
   ): { cost: bigint; inputTokens: number; maxOutputTokens: number } | null {
     // A free model costs nothing whatever the size: skip parsing and token
     // estimation, which on multi-MB bodies were a large share of the seller's CPU.
     if (isZeroTokenPricing(pricing)) {
       return { cost: 0n, inputTokens: 0, maxOutputTokens: 0 };
     }
-    const maxOutputTokens = this._requestedMaxOutputTokens(request);
-    if (maxOutputTokens === null) {
+    const namedOutputTokens = this._requestedMaxOutputTokens(request);
+    if (namedOutputTokens === null && !unnamedOutputTokens) {
       return null;
     }
+    const maxOutputTokens = namedOutputTokens || unnamedOutputTokens;
 
-    const inputTokens = this._estimatedPromptTokens(request);
+    const { promptTokens: inputTokens, largestPrompt } = this._estimatedPrompt(request);
     return {
-      cost: computeCostUsdc(inputTokens, maxOutputTokens, pricing),
+      cost: computeMaxCostUsdc(inputTokens, maxOutputTokens, pricing, pricing.contextTiers && largestPrompt),
       inputTokens,
       maxOutputTokens,
     };
@@ -2473,10 +2526,10 @@ export class SellerRequestHandler {
    * was estimated as it was read, with each inline image counted as a flat allowance: its base64 is
    * megabytes of body but not of tokens. Any other body counts its bytes.
    */
-  private _estimatedPromptTokens(request: SerializedHttpRequest): number {
+  private _estimatedPrompt(request: SerializedHttpRequest): { promptTokens: number; largestPrompt?: number } {
     const billed = this._requestedServices.get(request);
-    if (billed && billed.service !== null && billed.body === request.body && billed.promptTokens !== undefined) return billed.promptTokens;
-    return estimateTokensFromBytesSampled(request.body);
+    if (billed && billed.service !== null && billed.body === request.body && billed.promptTokens !== undefined) return { promptTokens: billed.promptTokens, largestPrompt: billed.largestPrompt };
+    return { promptTokens: estimateTokensFromBytesSampled(request.body) };
   }
 
   /**
@@ -2766,12 +2819,4 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
     offset += part.byteLength;
   }
   return out;
-}
-
-/** What the seller charges for these tokens, in USD: `computeCostUsdc` before rounding to USDC units. */
-function tokenCostUsd(usage: ResponseUsage, pricing: ProviderTokenPricing): number {
-  const cachedPrice = pricing.cachedInputUsdPerMillion ?? pricing.inputUsdPerMillion;
-  return (usage.freshInputTokens * pricing.inputUsdPerMillion
-    + usage.cachedInputTokens * cachedPrice
-    + usage.outputTokens * pricing.outputUsdPerMillion) / 1_000_000;
 }

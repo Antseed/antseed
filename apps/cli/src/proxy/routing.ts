@@ -11,6 +11,7 @@ import {
   type PeerInfo,
   type SerializedHttpRequest,
   type ServiceHealth,
+  requestBodyService,
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
@@ -21,7 +22,7 @@ import {
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
-import { log, normalizePeerId } from './request-utils.js'
+import { log, normalizePeerId, withProviderHeader } from './request-utils.js'
 
 export type PeerProtocolRoutePlan = {
   provider: string
@@ -98,6 +99,8 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** For a router's pick: whether a service may serve it. One with a cache-write price or context tiers only when the router ranked it, since its price limits judged them. */
+  routerRanked?: (peer: PeerInfo, provider: string, serviceId: string) => boolean
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -184,6 +187,7 @@ function findAdvertisedServiceOffers(
   provider: string,
   requestedService: string,
   includeFailing = false,
+  routerRanked?: RoutePlanOptions['routerRanked'],
 ): NetworkServiceOffer[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
@@ -194,7 +198,8 @@ function findAdvertisedServiceOffers(
     includeFailing,
     modelKey: requestedKey,
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
-      && isRequestedServiceMatch(serviceId, requestedService),
+      && isRequestedServiceMatch(serviceId, requestedService)
+      && routerRanked?.(peer, offerProvider, serviceId) !== false,
   })
 }
 
@@ -239,7 +244,19 @@ export function findExactAdvertisedServiceOffer(
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
       && advertisedService.trim().toLowerCase() === wantedService,
   })
-  return offers[0] ?? null
+  // Two services can differ only in case: the exact one is sent and billed.
+  return offers.find((offer) => offer.serviceId === serviceId) ?? offers[0] ?? null
+}
+
+/**
+ * Names the plan's provider. Not when the proxy read no model (`service`), the body still names one, and
+ * only another provider of the seller has it: the buyer then picks and names that one.
+ */
+export function withPlanProvider(request: SerializedHttpRequest, peer: PeerInfo, provider: string, service: string | null): SerializedHttpRequest {
+  const model = service ? null : requestBodyService(request)
+  if (!model) return withProviderHeader(request, provider)
+  const has = (candidate: string): boolean => findExactAdvertisedServiceOffer(peer, candidate, model, true)?.serviceId === model
+  return !has(provider) && peer.providers.some(has) ? request : withProviderHeader(request, provider)
 }
 
 /**
@@ -437,10 +454,11 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  routerRanked: RoutePlanOptions['routerRanked'],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, routerRanked)
     for (const offer of offers) {
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
@@ -501,7 +519,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], routerRanked } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -531,7 +549,7 @@ export function resolvePeerRoutePlan(
         let fallback: PeerProtocolRoutePlan | null = null
         let capableFallback: PeerProtocolRoutePlan | null = null
         for (const provider of candidates) {
-          const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+          const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, routerRanked)
           if (offers.length === 0) continue
           const capable = requiredParameters.length > 0
             ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
@@ -567,6 +585,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        routerRanked,
       )
       if (exactPlan) return exactPlan
     }
