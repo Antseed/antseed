@@ -2,6 +2,7 @@ export {
   HttpRelay,
   RATE_LIMIT_HANDLED_BY_BUYER,
   RATE_LIMIT_HANDLED_BY_HEADER,
+  RATE_LIMIT_RETRIES_SKIPPED_HEADER,
   fallbackServesService,
   getHeader,
   type RelayConfig,

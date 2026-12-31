@@ -20,6 +20,14 @@ export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
  */
 export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
 export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';
+/**
+ * Response header, `1`, of a seller that got `RATE_LIMIT_HANDLED_BY_HEADER` and
+ * left out retries of an upstream 429 it would have made without it. It is also
+ * on a 503 that stands for such a 429 (a service the seller's own health check
+ * marks failing). Without it, as from an older seller, the buyer takes the
+ * seller's retries as used up. The buyer keeps it from its client.
+ */
+export const RATE_LIMIT_RETRIES_SKIPPED_HEADER = 'x-antseed-rate-limit-retries-skipped';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
 export const VIDEO_DOWNLOAD_STREAM_VERSION = 'video-stream-v1';
 /** Default maximum size (bytes) for a streamed native-video download (512 MiB). */

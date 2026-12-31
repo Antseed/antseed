@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
-import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
+import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import {
   RATE_LIMIT_HANDLED_BY_BUYER as NODE_RATE_LIMIT_HANDLED_BY_BUYER,
   RATE_LIMIT_HANDLED_BY_HEADER as NODE_RATE_LIMIT_HANDLED_BY_HEADER,
+  RATE_LIMIT_RETRIES_SKIPPED_HEADER as NODE_RATE_LIMIT_RETRIES_SKIPPED_HEADER,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
   type SerializedHttpResponseChunk,
@@ -655,8 +656,74 @@ describe('HttpRelay', () => {
     expect(Object.keys(retryHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
   });
 
-  it('names the rate-limit header as the buyer does', () => {
-    expect([RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_HANDLED_BY_BUYER]).toEqual([NODE_RATE_LIMIT_HANDLED_BY_HEADER, NODE_RATE_LIMIT_HANDLED_BY_BUYER]);
+  it('names the rate-limit headers as the buyer does', () => {
+    expect([RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_RETRIES_SKIPPED_HEADER])
+      .toEqual([NODE_RATE_LIMIT_HANDLED_BY_HEADER, NODE_RATE_LIMIT_HANDLED_BY_BUYER, NODE_RATE_LIMIT_RETRIES_SKIPPED_HEADER]);
+  });
+
+  describe('a 429 left to the buyer', () => {
+    const toBuyer = { 'content-type': 'application/json', [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER };
+    const limited = () => new Response('{"error":"primary limited"}', { status: 429, headers: { 'retry-after': '7' } });
+    const answerOf = async (config: Partial<RelayConfig>, headers: Record<string, string>, upstream: Array<Response | Error>) => {
+      for (const next of upstream) {
+        if (next instanceof Error) fetchMock.mockRejectedValueOnce(next);
+        else fetchMock.mockResolvedValueOnce(next);
+      }
+      const responses: SerializedHttpResponse[] = [];
+      const relay = new HttpRelay(makeConfig({ retryBaseDelayMs: 1, ...config }), { onResponse: (response) => { responses.push(response); } });
+      await relay.handleRequest(makeRequest({ headers }));
+      expect(responses).toHaveLength(1);
+      expect(relay.getActiveCount()).toBe(0);
+      const { statusCode, headers: sent, body } = responses[0]!;
+      return { status: statusCode, skipped: sent[RATE_LIMIT_RETRIES_SKIPPED_HEADER], retryAfter: sent['retry-after'], body: new TextDecoder().decode(body) };
+    };
+    const retries = { retryOn5xx: 1, retryStatusCodes: [429] };
+    const withBackup = { ...retries, fallbackUpstreams: [{ baseUrl: 'https://backup.example' }] };
+
+    it.each([
+      ['a relay that would have retried it says so', retries, toBuyer, '1'],
+      ['one that never retries a 429 does not', { retryOn5xx: 1 }, toBuyer, undefined],
+      ['nor one that lists 429 but makes no retries', { retryStatusCodes: [429] }, toBuyer, undefined],
+    ])('%s', async (_name, config, headers, skipped) => {
+      expect(await answerOf(config, headers, [limited()])).toMatchObject({ status: 429, skipped, retryAfter: '7' });
+    });
+
+    it('is not marked when it ends the retries of another failure', async () => {
+      expect(await answerOf(retries, toBuyer, [new Response('{}', { status: 503 }), limited()])).toMatchObject({ status: 429, skipped: undefined });
+    });
+
+    it('is not claimed by an upstream, nor after the relay made its retries', async () => {
+      const claimed = () => new Response('{}', { status: 429, headers: { [RATE_LIMIT_RETRIES_SKIPPED_HEADER]: '1' } });
+      expect(await answerOf(retries, { 'content-type': 'application/json' }, [claimed(), claimed()])).toMatchObject({ status: 429, skipped: undefined });
+    });
+
+    it.each([
+      ['answers 503', () => [new Response('{}', { status: 503 }), new Response('{}', { status: 503 })]],
+      ['cannot be reached', () => [new Error('refused'), new Error('refused')]],
+      ['lacks the model', () => [new Response('{}', { status: 404 })]],
+    ])('is the answer when the backup upstream %s', async (_name, backup) => {
+      expect(await answerOf(withBackup, toBuyer, [limited(), ...backup()]))
+        .toEqual({ status: 429, skipped: '1', retryAfter: '7', body: '{"error":"primary limited"}' });
+    });
+
+    it.each([
+      ['serves', () => new Response('{"ok":true}', { status: 200 }), 200],
+      ['refuses the request itself', () => new Response('{}', { status: 400 }), 400],
+    ])('is dropped when the backup upstream %s', async (_name, backup, status) => {
+      expect(await answerOf(withBackup, toBuyer, [limited(), backup()])).toMatchObject({ status, skipped: undefined });
+    });
+
+    it('is not kept for a buyer that leaves the retries to the relay: the last upstream answers', async () => {
+      const down = () => new Response('{}', { status: 503 });
+      expect(await answerOf(withBackup, { 'content-type': 'application/json' }, [limited(), limited(), down(), down()]))
+        .toMatchObject({ status: 503, skipped: undefined });
+    });
+
+    it('gives way to the backup upstream\'s failure when its connection drops before its body is read', async () => {
+      const dropped = new Response(new ReadableStream({ pull: (controller) => controller.error(new Error('reset')) }), { status: 429 });
+      const down = () => new Response('{}', { status: 503 });
+      expect(await answerOf(withBackup, toBuyer, [dropped, down(), down()])).toMatchObject({ status: 503, skipped: undefined });
+    });
   });
 
   it.each([

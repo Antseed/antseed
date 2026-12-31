@@ -1,6 +1,6 @@
 import type { ServiceHealth } from '../discovery/peer-metadata.js';
 import { describeServiceHealth, SELLER_SELF_HEALTH_FAILING_CODE } from '../discovery/peer-metadata.js';
-import type { SerializedHttpResponse } from '../types/http.js';
+import { RATE_LIMIT_RETRIES_SKIPPED_HEADER, type SerializedHttpResponse } from '../types/http.js';
 import { tryParseJsonObject } from '../utils/json-codec.js';
 import { isContentFreeLogging, upstreamErrorCode } from '../utils/debug.js';
 import { isUpstreamOutOfCredit } from './upstream-credit.js';
@@ -37,7 +37,8 @@ function upstreamErrorType(body: Uint8Array | undefined): string | undefined {
 /**
  * The error a buyer gets when a request to a service the seller's own health
  * check marks failing also fails upstream. The upstream's rate limit and
- * retry headers are kept; its status and error type move into the body, and
+ * retry headers are kept, and with them word that retries of a 429 were left to
+ * the buyer; its status and error type move into the body, and
  * its error message (which can quote the seller's credentials) is dropped.
  */
 export function buildSelfHealthErrorResponse(
@@ -192,11 +193,21 @@ export const UPSTREAM_RATE_LIMITED_CODE = 'upstream_rate_limited';
  * `retry-after`, so buyers back off or retry as before, but none of the
  * upstream's body, which can name the seller's plan and when its limit resets.
  */
-export function buildUpstreamRateLimitedResponse(requestId: string, service: string, retryAfter: string | undefined): SerializedHttpResponse {
+export function buildUpstreamRateLimitedResponse(
+  requestId: string,
+  service: string,
+  retryAfter: string | undefined,
+  /** The provider left its own retries of this 429 to the buyer, which must learn it. */
+  retriesSkipped = false,
+): SerializedHttpResponse {
   return {
     requestId,
     statusCode: 429,
-    headers: { 'content-type': 'application/json', ...(retryAfter ? { 'retry-after': retryAfter } : {}) },
+    headers: {
+      'content-type': 'application/json',
+      ...(retryAfter ? { 'retry-after': retryAfter } : {}),
+      ...(retriesSkipped ? { [RATE_LIMIT_RETRIES_SKIPPED_HEADER]: '1' } : {}),
+    },
     body: new TextEncoder().encode(JSON.stringify({
       error: {
         type: UPSTREAM_RATE_LIMITED_CODE,

@@ -40,6 +40,7 @@ export {
   ANTSEED_REQUIRE_TEE_HEADER,
   RATE_LIMIT_HANDLED_BY_BUYER,
   RATE_LIMIT_HANDLED_BY_HEADER,
+  RATE_LIMIT_RETRIES_SKIPPED_HEADER,
 } from './types/http.js';
 export {
   ModelHealthChecker,

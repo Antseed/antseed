@@ -31,8 +31,7 @@ export class SellerQueue<T> {
 
   /** Whether any seller may still be asked. */
   hasRemaining(): boolean {
-    const canServe = (seller: QueuedSeller<T>): boolean => this.canServe(seller)
-    return this.untried.some(canServe) || this.waiting.some(canServe)
+    return this.nextUntried() !== undefined || this.hasRetry()
   }
 
   /** Whether a seller not asked yet may still be asked and passes `accepts`. */

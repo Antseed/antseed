@@ -22,7 +22,7 @@ The seller's path from a plugin to its upstream: `HttpRelay`, `BaseProvider` aro
 | The relay never follows an upstream redirect unless a plugin sets `redirect: 'follow'`. | `src/http-relay-timeout.test.ts` (307, 308) |
 | Streaming chat completions get `stream_options.include_usage: true` unless the caller set it. Without usage the seller bills zero. | `src/http-relay.test.ts` |
 | `injectJsonFields` never reaches `/v1/images/` or `/v1/audio/`. A buyer request error (400, 413, 422) is returned as-is and never fails over. | `src/http-relay.test.ts` |
-| A 429 in `retryStatusCodes` is retried by the relay, except for a buyer that sends `RATE_LIMIT_HANDLED_BY_HEADER`: it asks another healthy seller at once. | `src/http-relay.test.ts` |
+| A 429 in `retryStatusCodes` is retried by the relay, except for a buyer that sends `RATE_LIMIT_HANDLED_BY_HEADER`: it asks another healthy seller at once. The relay then marks the 429 with `RATE_LIMIT_RETRIES_SKIPPED_HEADER`, and returns it when every backup upstream fails too. | `src/http-relay.test.ts` |
 | The idle timeout covers headers and each body read, not total stream length; a stalled body frees its capacity slot. | `src/http-relay-timeout.test.ts` |
 | A config parser accepts only what the announce path accepts (`validateServiceCapabilityFields` in node). | `src/config-utils.test.ts` |
 | A short stream is logged by size, model and URL, never its content. | `deploy/tee-seller/check-lock.mjs` |

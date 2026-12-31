@@ -17,6 +17,8 @@ export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
  */
 export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
 export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';
+/** On the 429 of a relay that left out its own retries for such a buyer. Mirrors the constant in `@antseed/node` too. */
+export const RATE_LIMIT_RETRIES_SKIPPED_HEADER = 'x-antseed-rate-limit-retries-skipped';
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
@@ -375,6 +377,20 @@ export class HttpRelay {
     // Increment active count
     this._activeCount++;
 
+    // A 429 whose retries were left to the buyer, its body unread: the answer when no other upstream serves.
+    let skipped429: UpstreamAttempt | undefined;
+    const deliverSkipped429 = async (): Promise<boolean> => {
+      if (!skipped429) return false;
+      try {
+        skipped429.refreshTimeout();
+        if (!isStreamingAttempt(skipped429)) skipped429.body = await readUpstreamBody(skipped429);
+      } catch {
+        // Its connection is gone: the last upstream's own failure goes out.
+        return false;
+      }
+      await this._deliver(request, skipped429);
+      return true;
+    };
     try {
       const service = this._upstreams.length > 1 ? serviceOfRequest(request, jsonBody) : '';
       const candidates = this._candidateUpstreams(service);
@@ -385,7 +401,10 @@ export class HttpRelay {
           try {
             attempt = await this._fetchUpstream(request, upstream, jsonBody);
           } catch (err) {
-            if (isLast) throw err;
+            if (isLast) {
+              if (await deliverSkipped429()) return;
+              throw err;
+            }
             this._coolDown(index, service, null);
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, err instanceof Error ? err.message : String(err));
             continue;
@@ -393,8 +412,14 @@ export class HttpRelay {
           if (!isLast && FAILOVER_STATUS_CODES.has(attempt.response.status)) {
             this._coolDown(index, service, attempt.response.headers.get('retry-after'));
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, `HTTP ${attempt.response.status}`);
+            if (attempt.skipped429Retries && !skipped429) {
+              attempt.pauseTimeout();
+              skipped429 = attempt;
+              attempt = undefined;
+            }
             continue;
           }
+          if (attempt.response.status !== 429 && FAILOVER_STATUS_CODES.has(attempt.response.status) && await deliverSkipped429()) return;
           if (!isStreamingAttempt(attempt)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.
@@ -402,7 +427,10 @@ export class HttpRelay {
               attempt.body = await readUpstreamBody(attempt);
             } catch (err) {
               const error = attempt.signal.aborted ? attempt.signal.reason : err;
-              if (isLast) throw error;
+              if (isLast) {
+                if (await deliverSkipped429()) return;
+                throw error;
+              }
               this._coolDown(index, service, null);
               this._logFailover(service, upstream, candidates[position + 1]!.upstream, error instanceof Error ? error.message : String(error));
               continue;
@@ -411,6 +439,7 @@ export class HttpRelay {
           if (attempt.response.status < 400) {
             this._cooldownUntil.delete(`${index}:${service}`);
           }
+          skipped429?.dispose();
           await this._deliver(request, attempt);
           return;
         } finally {
@@ -425,6 +454,7 @@ export class HttpRelay {
       const sanitized = errMsg.replace(/sk-ant-[a-zA-Z0-9_-]+/g, 'sk-***');
       this._sendError(request.requestId, 502, `Upstream error: ${sanitized}`);
     } finally {
+      skipped429?.dispose();
       this._activeCount--;
     }
   }
@@ -660,7 +690,8 @@ export class HttpRelay {
     const maxRetries = this._config.retryOn5xx ?? 0;
     const baseDelay = this._config.retryBaseDelayMs ?? 1000;
     const retryableStatusCodes = new Set(this._config.retryStatusCodes ?? []);
-    if (getHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER) retryableStatusCodes.delete(429);
+    const skips429Retries = getHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER
+      && retryableStatusCodes.delete(429);
 
     const runFetch = this._limiter
       ? (headers: Record<string, string>) => this._limiter!.schedule(() => doFetch(headers))
@@ -677,6 +708,7 @@ export class HttpRelay {
         try {
           const result = await runFetch(currentHeaders);
           if (attempt === maxRetries || (result.response.status < 500 && !retryableStatusCodes.has(result.response.status))) {
+            result.skipped429Retries = skips429Retries && attempt < maxRetries && result.response.status === 429;
             return result;
           }
           result.dispose();
@@ -745,6 +777,9 @@ export class HttpRelay {
     // Node.js fetch auto-decompresses gzip/br responses, so we must strip
     // content-encoding to prevent the client from double-decompressing.
     const responseHeaders = stripRelayResponseHeaders(fetchResponse);
+    // Only this relay says it, never its upstream.
+    delete responseHeaders[RATE_LIMIT_RETRIES_SKIPPED_HEADER];
+    if (attempt.skipped429Retries) responseHeaders[RATE_LIMIT_RETRIES_SKIPPED_HEADER] = '1';
 
     if (isSSE && fetchResponse.body) {
       responseHeaders[ANTSEED_STREAMING_RESPONSE_HEADER] = '1';
@@ -828,6 +863,8 @@ interface UpstreamAttempt {
   dispose: () => void;
   /** The complete response body, once buffered for a non-streaming response. */
   body?: Uint8Array;
+  /** A 429 the relay would have retried, had the buyer not asked for it at once. */
+  skipped429Retries?: boolean;
 }
 
 async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {

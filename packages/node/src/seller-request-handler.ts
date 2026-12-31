@@ -65,6 +65,7 @@ import { VerificationMux } from './verification/verification-mux.js';
 import { createResponseAuthPayload, createStreamingResponseHash, hashRequest } from './verification/response-auth.js';
 import {
   ANTSEED_STREAMING_RESPONSE_HEADER,
+  RATE_LIMIT_RETRIES_SKIPPED_HEADER,
   VIDEO_DOWNLOAD_HARD_MAX_BYTES,
   VIDEO_DOWNLOAD_STREAM_HEADER,
   VIDEO_DOWNLOAD_STREAM_VERSION,
@@ -1472,7 +1473,10 @@ export class SellerRequestHandler {
             response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
             statusCode = response.statusCode;
           } else if (!streamedResponseStarted && statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
-            response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
+            response = buildUpstreamRateLimitedResponse(
+              request.requestId, requestedModel, headerOf(response.headers, 'retry-after'),
+              headerOf(response.headers, RATE_LIMIT_RETRIES_SKIPPED_HEADER) === '1',
+            );
           }
           const health = serviceHealthOf(provider.serviceHealth, requestedModel);
           if (!streamedResponseStarted && isServiceHealthFailing(health) && isUpstreamFailureStatus(statusCode)) {

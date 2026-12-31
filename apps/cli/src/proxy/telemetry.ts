@@ -1,4 +1,4 @@
-import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { computeCostUsdc, isExposedResponseHeader, RATE_LIMIT_RETRIES_SKIPPED_HEADER, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -171,8 +171,11 @@ export const ROUTER_PEER_ID_HEADER = 'x-antseed-router-peer-id'
 export const ROUTER_SERVICE_HEADER = 'x-antseed-router-service'
 export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 
-/** Headers only the buyer sets: which router ranked a request, and why routing picked its seller. */
-const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
+/**
+ * Headers a client never gets from a seller: those only the buyer sets (which router ranked a
+ * request, and why routing picked its seller), and the seller's word to the buyer about a 429.
+ */
+const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER])
 
 /**
  * The seller's headers a buyer passes on to its client: Antseed's own and the

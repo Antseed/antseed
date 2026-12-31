@@ -40,6 +40,8 @@ import {
   type ServiceApiProtocol,
   FlaggedPeers,
   RATE_LIMIT_HANDLED_BY_HEADER,
+  RATE_LIMIT_RETRIES_SKIPPED_HEADER,
+  buildSelfHealthErrorResponse,
 } from '@antseed/node'
 import { HttpRelay } from '@antseed/provider-core'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
@@ -9533,6 +9535,14 @@ const tooManyRequests = (requestId: string, retryAfter: string, code = 'buyer_us
   return { ...response, headers: { ...response.headers, 'retry-after': retryAfter } }
 }
 
+/** The same from a seller that left its own retries of the upstream's 429 to this buyer. */
+const skippedRetries = (response: SerializedHttpResponse): SerializedHttpResponse =>
+  ({ ...response, headers: { ...response.headers, [RATE_LIMIT_RETRIES_SKIPPED_HEADER]: '1' } })
+
+/** A reply the seller's free allowance covered: the buyer pays nothing for it, an empty answer included. */
+const uncharged = (response: SerializedHttpResponse): SerializedHttpResponse =>
+  ({ ...response, headers: { ...response.headers, 'x-antseed-free-tier': 'covered' } })
+
 test('a seller\'s 429 with a retry-after of more than 10 seconds is not retried while another seller is left', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
   const clock = makeTestClock()
@@ -9860,7 +9870,7 @@ for (const [name, status, body] of [
     const attempts: string[] = []
     ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
       attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, status, body)
+      if (peer.peerId === extra.peerId) return uncharged(jsonResponse(request.requestId, status, body))
       return attempts.filter((seller) => seller === 'cheap').length <= busyTurns
         ? tooManyRequests(request.requestId, '0', 'rate_limited')
         : jsonResponse(request.requestId, 200, answer('served'))
@@ -9925,7 +9935,7 @@ for (const [name, emptyBody, secondServes, expected] of [
       if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 400, { error: { message: 'this seller does not take the parameter' } })
       if (attempts.length <= 2 || (peer.peerId === pricier.peerId && !secondServes)) return tooManyRequests(request.requestId, '0', 'rate_limited')
       if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, 200, answer('served'))
-      return emptyBody ? jsonResponse(request.requestId, 200, emptyBody) : { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
+      return emptyBody ? uncharged(jsonResponse(request.requestId, 200, emptyBody)) : { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
     }
     const res = await invokeProxy(proxy, modelRequest())
     const failures = sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0
@@ -10183,7 +10193,7 @@ for (const [name, refusal, status] of [
     const attempts: string[] = []
     ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
       attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
-      if (peer.peerId === pricier.peerId) return jsonResponse(request.requestId, status, refusal)
+      if (peer.peerId === pricier.peerId) return uncharged(jsonResponse(request.requestId, status, refusal))
       if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down for now' } })
       return tooManyRequests(request.requestId, '0', 'rate_limited')
     }
@@ -10260,7 +10270,7 @@ for (const [name, { upstream, others }, expected] of [
       asked.push(`${seller}${request.headers[RATE_LIMIT_HANDLED_BY_HEADER] ? '*' : ''}`)
       if (seller === 'cheap') return answerThroughRelay(request, 1)
       const reply = others[seller === 'pricier' ? 0 : 1]!
-      if (reply === 'empty') return jsonResponse(request.requestId, 200, answer(''))
+      if (reply === 'empty') return uncharged(jsonResponse(request.requestId, 200, answer('')))
       return jsonResponse(request.requestId, reply, reply === 200 ? answer('other') : { error: { message: 'other seller' } })
     }
     const res = await invokeProxy(proxy, modelRequest())
@@ -11771,7 +11781,7 @@ test('after a 200 with no body, a failing retry returns that 200 without asking 
       attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
       if (peer.peerId === pricier.peerId) return { ...jsonResponse(request.requestId, 200, ''), body: Buffer.alloc(0) }
       if (peer.peerId === cheap.peerId) {
-        if (attempts.length === 1) return tooManyRequests(request.requestId, retryAfter, 'rate_limited')
+        if (attempts.length === 1) return skippedRetries(tooManyRequests(request.requestId, retryAfter, 'rate_limited'))
         return retryStatus === 429
           ? tooManyRequests(request.requestId, '0', 'rate_limited')
           : jsonResponse(request.requestId, 503, { error: { message: 'down' } })
@@ -11858,3 +11868,134 @@ test('a rate-limited seller gets three tries at most, also when another seller\'
   assert.deepEqual(asked, ['cheap', 'pricier', 'cheap', 'pricier', 'cheap', 'extra', 'pricier'])
   assert.deepEqual(toldNotToRetry, ['cheap 1'], 'a seller on its last try keeps its own retries')
 })
+
+// A paid empty answer: the buyer signs for its tokens before routing reads it.
+const paidEmptyAnswer = { ...answer(''), usage: { prompt_tokens: 1_000, completion_tokens: 0, total_tokens: 1_000 } }
+for (const [name, { reply, withThird }, expected] of [
+  ['reports usage', { reply: 'paid', withThird: false }, { status: 200, attempts: ['busy', 'empty'], body: /"content":""/ }],
+  ['reports usage, with a third seller left', { reply: 'paid', withThird: true }, { status: 200, attempts: ['busy', 'empty'], body: /"content":""/ }],
+  ['reports none, so it is charged by estimate', { reply: 'estimated', withThird: false }, { status: 200, attempts: ['busy', 'empty'], body: /"content":""/ }],
+  ['says it failed and reports usage', { reply: 'failed', withThird: false }, { status: 424, attempts: ['busy', 'empty'], body: /could not complete/ }],
+  ['is covered by a free allowance', { reply: 'covered', withThird: false }, { status: 200, attempts: ['busy', 'empty', 'busy'], body: /served/ }],
+  ['comes from a free seller', { reply: 'free seller', withThird: false }, { status: 200, attempts: ['busy', 'empty', 'busy'], body: /served/ }],
+] as const) {
+  test(`a rate-limited seller is asked again after another one's empty 200 only when the buyer pays nothing for that: it ${name}`, async () => {
+    const { cheap, pricier, extra } = makeModelSellers()
+    if (reply === 'failed') pricier.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+    if (reply === 'free seller') {
+      const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+      for (const seller of [cheap, pricier]) seller.providerPricing = { openai: { defaults: free, services: { 'gpt-5': free } } }
+    }
+    const peers = withThird ? [cheap, pricier, extra] : [cheap, pricier]
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    let firstAsked: string | null = null
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      // By the order asked: two free sellers cost the same, so either may come first.
+      firstAsked ??= peer.peerId
+      const seller = peer.peerId === firstAsked ? 'busy' : peer.peerId === extra.peerId ? 'third' : 'empty'
+      attempts.push(seller)
+      if (attempts.length === 1) return tooManyRequests(request.requestId, '0', 'rate_limited')
+      if (seller !== 'empty') return jsonResponse(request.requestId, 200, answer('served'))
+      if (reply === 'failed') return jsonResponse(request.requestId, 200, { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [], usage: { input_tokens: 1_000, output_tokens: 0 } })
+      const empty = jsonResponse(request.requestId, 200, reply === 'estimated' ? answer('') : paidEmptyAnswer)
+      return reply === 'covered' ? uncharged(empty) : empty
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual({ status: res.statusCode, attempts }, { status: expected.status, attempts: expected.attempts })
+    assert.match(res.body, expected.body)
+  })
+}
+
+test('a paid empty answer on a busy seller\'s retry ends the request with the held refusal, not another busy seller', async () => {
+  const { cheap, pricier, extra } = makeModelSellers()
+  const peers = [cheap, pricier, extra]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra')
+    if (attempts.length <= 2) return tooManyRequests(request.requestId, '0', 'rate_limited')
+    if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 409, { error: { message: 'extra refuses' } })
+    return jsonResponse(request.requestId, 200, peer.peerId === cheap.peerId ? paidEmptyAnswer : answer('served'))
+  }
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.deepEqual({ status: res.statusCode, attempts, retry: res.headers['x-should-retry'] }, { status: 409, attempts: ['cheap', 'pricier', 'extra', 'cheap'], retry: 'false' })
+})
+
+for (const [name, confirms, expected] of [
+  ['does not say so, as an older one', false, { status: 503, asked: ['cheap', 'extra'] }],
+  ['says so', true, { status: 200, asked: ['cheap', 'extra', 'cheap'] }],
+] as const) {
+  test(`a seller asking for 30 seconds is asked again as a last resort only if it left its own retries to the buyer: it ${name}`, async () => {
+    const { cheap, extra } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+      if (asked.length > 1) return jsonResponse(request.requestId, 200, answer('served'))
+      const limited = tooManyRequests(request.requestId, '30', 'rate_limited')
+      return confirms ? skippedRetries(limited) : limited
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual({ status: res.statusCode, asked }, expected)
+    // Either way the seller goes last for other requests until then.
+    asked.length = 0
+    await invokeProxy(proxy, modelRequest())
+    assert.equal(asked[0], confirms ? 'cheap' : 'extra', 'an answer ends the mark')
+  })
+}
+
+test('a seller whose backup upstream also fails is asked again for the 429 it did not retry', async (t) => {
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+  const upstreamCalls: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const upstream = new URL(url).hostname.split('.')[0]!
+    upstreamCalls.push(upstream)
+    if (upstream === 'backup') return new Response('{"error":{"message":"down"}}', { status: 503 })
+    return upstreamCalls.filter((name) => name === 'primary').length === 1
+      ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'retry-after': '0' } })
+      : new Response(JSON.stringify(answer('recovered')), { status: 200, headers: { 'content-type': 'application/json' } })
+  })
+  let deliver!: (response: SerializedHttpResponse) => void
+  const relay = new HttpRelay({
+    baseUrl: 'https://primary.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
+    retryOn5xx: 1, retryBaseDelayMs: 1, retryStatusCodes: [429], fallbackUpstreams: [{ baseUrl: 'https://backup.example' }],
+  }, { onResponse: (response) => deliver(response) })
+  const asked: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+    const answered = new Promise<SerializedHttpResponse>((resolve) => { deliver = resolve })
+    await relay.handleRequest(request)
+    return answered
+  }
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.deepEqual({ status: res.statusCode, asked }, { status: 200, asked: ['cheap', 'extra', 'cheap'] })
+  assert.match(res.body, /recovered/)
+})
+
+for (const [name, { retryAfter, confirms, recovers }, expected] of [
+  ['recovers', { retryAfter: '0', confirms: true, recovers: true }, { status: 200, asked: ['cheap', 'extra', 'cheap'] }],
+  ['recovers, after asking for 30 seconds', { retryAfter: '30', confirms: true, recovers: true }, { status: 200, asked: ['cheap', 'extra', 'cheap'] }],
+  ['stays down', { retryAfter: '30', confirms: true, recovers: false }, { status: 503, asked: ['cheap', 'extra', 'cheap'] }],
+  ['did not skip its retries, so it is just down', { retryAfter: '0', confirms: false, recovers: true }, { status: 503, asked: ['cheap', 'extra'] }],
+] as const) {
+  test(`a seller whose failing health check hides the 429 it left to the buyer is asked again: it ${name}`, async () => {
+    const { cheap, extra } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const failing = { status: 'failing' as const, reason: 'timeout' as const, consecutiveFailures: 3, failingSince: 1_700_000_000_000 }
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+      if (recovers && asked.length > 1) return jsonResponse(request.requestId, 200, answer('served'))
+      const limited = tooManyRequests(request.requestId, retryAfter, 'rate_limited')
+      return buildSelfHealthErrorResponse(request.requestId, 'gpt-5', failing, confirms ? skippedRetries(limited) : limited)
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual({ status: res.statusCode, asked }, expected)
+    assert.equal(res.headers[RATE_LIMIT_RETRIES_SKIPPED_HEADER], undefined, 'the header is for the buyer, not its client')
+  })
+}
