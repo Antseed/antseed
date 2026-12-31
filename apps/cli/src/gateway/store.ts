@@ -1413,18 +1413,16 @@ export class GatewayStore {
 
   /** `error` is kept for failed requests (code ≤ 100, message ≤ 500 characters). */
   finishRequest(tag: string, result: { status: number; buyerRequestId: string | null; error?: RequestError | null }): void {
+    const { code, message } = storedError(result.error)
     this._stmt(`
       UPDATE gateway_requests SET status = ?, buyer_request_id = ?, finished_at = ?, error_code = ?, error_message = ? WHERE tag = ?
-    `).run(
-      result.status, result.buyerRequestId, this._now(),
-      result.error?.code?.slice(0, MAX_ERROR_CODE) || null, result.error?.message?.slice(0, MAX_ERROR_MESSAGE) || null, tag,
-    )
+    `).run(result.status, result.buyerRequestId, this._now(), code, message, tag)
   }
 
   /** Why the answer of a finished request did not reach the client that asked for it again. Its status, which says how the buyer answered, stays. */
   recordDeliveryError(tag: string, error: RequestError): void {
-    this._stmt('UPDATE gateway_requests SET error_code = ?, error_message = ? WHERE tag = ?')
-      .run(error.code?.slice(0, MAX_ERROR_CODE) || null, error.message?.slice(0, MAX_ERROR_MESSAGE) || null, tag)
+    const { code, message } = storedError(error)
+    this._stmt('UPDATE gateway_requests SET error_code = ?, error_message = ? WHERE tag = ?').run(code, message, tag)
   }
 
   /** Seller, speed, end user and video job of a request; null fields leave what is stored. */
@@ -3065,6 +3063,11 @@ const SETTINGS_TTL_MS = 5_000
 const MAX_CACHED_STATEMENTS = 500
 const MAX_ERROR_CODE = 100
 const MAX_ERROR_MESSAGE = 500
+
+/** A request's error as it is stored: its fields cut to their limits, and null when empty. */
+function storedError(error: RequestError | null | undefined): { code: string | null; message: string | null } {
+  return { code: error?.code?.slice(0, MAX_ERROR_CODE) || null, message: error?.message?.slice(0, MAX_ERROR_MESSAGE) || null }
+}
 /** A failed request: finished with an error status. One still in flight is not a failure. */
 const FAILED_SQL = '(r.finished_at IS NOT NULL AND (r.status IS NULL OR r.status >= 400))'
 /**

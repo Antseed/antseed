@@ -8773,7 +8773,7 @@ test('a keepalive-only Chat stream translated to Messages is scored as an unfini
   assert.equal(store.lastAnsweredBy(`claude-code:${session}`), null)
 })
 
-test('a completed Responses stream followed by a stray response.failed translated to Messages still counts as a seller success', async () => {
+test('a completed Responses stream followed by a response.failed translated to Messages ends with an error, and is no seller success', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
   cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
@@ -8793,13 +8793,12 @@ test('a completed Responses stream followed by a stray response.failed translate
     body: { model: 'gpt-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hello' }] },
   }))
   assert.equal(res.statusCode, 200)
-  assert.match(res.body, /event: message_stop/)
-  assert.doesNotMatch(res.body, /event: error/)
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 1)
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
-  const store = conversationStoreForTest(proxy)
-  assert.equal(store.get(`claude-code:${session}`)?.pinnedModel, `${cheap.peerId}@gpt-5`)
-  assert.equal(store.lastAnsweredBy(`claude-code:${session}`), `${cheap.peerId}@gpt-5`)
+  assert.match(res.body, /Done\./)
+  assert.doesNotMatch(res.body, /event: message_stop/)
+  assert.equal(res.body.match(/^event: error$/gm)?.length, 1)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 1)
+  assert.equal(conversationStoreForTest(proxy).lastAnsweredBy(`claude-code:${session}`), null)
 })
 
 test('a streamed Responses refusal translated to Messages delivers the refusal and counts as a seller success', async () => {
@@ -10660,7 +10659,7 @@ test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending
   }
 })
 
-test('mid-stream buyer-stream-limit reports the local buffer limit on translated streams and aborts if already ended', async () => {
+test('mid-stream buyer-stream-limit reports the local buffer limit on translated streams, also after their end', async () => {
   const peer = chatOnlySeller('d')
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
   ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
@@ -10679,7 +10678,7 @@ test('mid-stream buyer-stream-limit reports the local buffer limit on translated
   assert.doesNotMatch(res.body, /upstream ended the stream/i)
   assert.doesNotMatch(res.body, /event: message_stop/)
 
-  // If the adapter already ended cleanly (e.g. Anthropic message_stop) before trailing bytes hit buyer-stream-limit, abort instead of res.end().
+  // The end the adapter gave before trailing bytes hit buyer-stream-limit was held back: the client gets the error in its place.
   const anthropicPeer = makePeer('e', ['anthropic'])
   anthropicPeer.providerServiceApiProtocols = {
     anthropic: { services: { 'example-model': ['anthropic-messages'] } },
@@ -10701,8 +10700,10 @@ test('mid-stream buyer-stream-limit reports the local buffer limit on translated
     body: { model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] },
   }))
   assert.equal(trailingOverflow.statusCode, 200)
-  assert.equal(trailingOverflow.destroyed, true)
-  assert.equal(trailingOverflow.writableEnded, false)
+  assert.equal(trailingOverflow.destroyed, false)
+  assert.equal(trailingOverflow.writableEnded, true)
+  assert.match(trailingOverflow.body, /done[^]*local stream buffer limit/)
+  assert.doesNotMatch(trailingOverflow.body, /\[DONE\]|"finish_reason":"/)
 })
 
 test('sealed Responses stream holds event-name-only response.completed so later buyer-stream-limit delivers translated error', async () => {
@@ -11059,6 +11060,15 @@ const LOST = 'connection lost' as const
 /** More characters than the buyer reads of one event. */
 const TOO_LARGE = 4 * 1024 * 1024 + 1
 
+/** What a native client gets of a seller's `frames`: all whole events before its stream's end, and an error the seller sent `after` that. */
+function passedOn(frames: string, path: string | undefined, after = false): string {
+  const last = /"finish_reason":"[^"]|message_stop|"stop_reason":"[^"]|response\.(?:completed|incomplete)/
+  const events = frames.split(/(?<=\n\n)/).filter((event) => event !== '\n\n')
+  const end = events.findIndex((event) => !event.endsWith('\n\n') || (last.test(event) && !event.startsWith('event: ping\n')) || (path !== '/v1/messages' && event.includes('[DONE]')))
+  if (end === -1) return frames.trim() === '' ? events.join('') : frames
+  return events.slice(0, end).join('') + (after ? events.slice(end).find((event) => event.includes('"error"')) ?? '' : '')
+}
+
 test('a native stream that did not finish never ends like a whole answer', async (t) => {
   const manyChoices = Array.from({ length: 65 }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'x' }, finish_reason: null }] })}\n\n`).join('')
   const oversized = chatEvent({ content: 'x'.repeat(5 * 1024 * 1024) })
@@ -11124,7 +11134,7 @@ test('a native stream that did not finish never ends like a whole answer', async
       ['Chat: an error after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + 'data: {"error":{"message":"upstream failed"}}\n\n' }],
       ['Chat: an error event after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + ERROR_EVENT }],
       ['Responses: an error after [DONE]', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + DONE + ERROR_EVENT }],
-    ] as Array<[string, Parameters<typeof streamOverHttp>[0]]>).map(([label, options]) => [`${label}, ${end}`, { ...options, ...(end === LOST ? { end } : {}) }, 'broken off'])),
+    ] as Array<[string, Parameters<typeof streamOverHttp>[0]]>).map(([label, options]) => [`${label}, ${end}`, { ...options, ...(end === LOST ? { end } : {}) }, label.includes('error') ? 'told' : 'broken off'])),
     // What an error says cannot be told when it is no text, or too large to read.
     ...([['Chat', { frames: CHAT_HALF }], ['Messages', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF }], ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF }]] as Array<[string, Parameters<typeof streamOverHttp>[0]]>)
       .flatMap(([label, options]): typeof cases => ([
@@ -11142,14 +11152,18 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['connection lost, another format', { frames: namedEvent('image_generation.partial_image', { b64_json: 'AAAA' }), end: LOST }, 'broken off'],
     ['connection lost, no SSE', { frames: 'ID3 audio', sellerHeaders: { 'content-type': 'audio/mpeg' }, end: LOST }, 'broken off'],
     ['half, timeout', { frames: CHAT_HALF, end: 'timeout' }, 'broken off'],
-    ['whole, then held open until the timeout', { frames: CHAT_HALF + CHAT_STOP + DONE, end: 'timeout' }, 'told'],
+    ['whole, then held open until the timeout', { frames: CHAT_HALF + CHAT_STOP + DONE, end: 'timeout' }, 'broken off'],
+    ['Messages: whole, then held open until the timeout', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop'), end: 'timeout' }, 'broken off'],
+    ['Responses: whole, then held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }), end: 'timeout' }, 'broken off'],
+    ['a [DONE] with more data in its event before the answer', { frames: 'data: [DONE]\ndata: garbage\n\n' + CHAT_HALF + CHAT_STOP + DONE }, 'broken off'],
+    ['a [DONE] with more on its line before the answer', { frames: 'data: [DONE] garbage\n\n' + CHAT_HALF + CHAT_STOP + DONE }, 'broken off'],
     ['a worker stream the buyer rejected', { frames: CHAT_HALF + ERROR_EVENT, end: 'rejected' }, 'told'],
   ]
   for (const [label, options, ended] of cases) {
     await t.test(label, async () => {
       const run = await streamOverHttp(options)
       assert.equal(run.outcome.statusCode, 200)
-      assert.equal(run.outcome.body, options.frames, 'the client gets all the seller sent')
+      assert.equal(run.outcome.body, options.sellerHeaders?.['content-type'] ? options.frames : passedOn(options.frames, options.path, ended === 'told'), 'the client gets all but the end')
       assert.equal(run.ended, ended)
       assert.equal(run.clientLeft, false, 'the client did not leave')
       assert.equal(run.telemetry, 'failed')
@@ -11211,6 +11225,8 @@ test('an answer after a [DONE] fails for a client that stops reading there, and 
       ]),
     ['Responses: [DONE] after its first event', NATIVE_RESPONSES, created + DONE, RESPONSES_HALF + completed],
     ['Responses: [DONE] before its last frame', NATIVE_RESPONSES, created + RESPONSES_HALF + DONE, completed],
+    ['Responses: [DONE] with more in its event, before its last frame', NATIVE_RESPONSES, created + RESPONSES_HALF + 'data: [DONE]\ndata: garbage\n\n', completed],
+    ['Chat: [DONE] with more in its event first', {}, 'data: [DONE]\ndata: garbage\n\n', chat],
     ['Responses: [DONE] first, then an event too large to read', NATIVE_RESPONSES, DONE, `data: {"type":"response.output_text.delta","delta":"${'x'.repeat(TOO_LARGE)}"}\n\n`],
   ]
   for (const [label, options, first, rest] of failures) {
@@ -11291,7 +11307,7 @@ test('a translated stream that failed says so in a trailer', async (t) => {
     ['an error event', { ...toMessages, frames: CHAT_HALF + ERROR_EVENT }, 'told', /event: error/],
     ['half, connection lost', { ...toMessages, frames: CHAT_HALF, end: LOST }, 'told', /event: error/],
     ['an answer with nothing in it, to a Responses client', { path: '/v1/responses', frames: chatEvent({ role: 'assistant' }) + CHAT_STOP + DONE }, 'told', /event: response\.failed/],
-    ['whole, then held open until the timeout', { ...toMessages, frames: whole, end: 'timeout' }, 'told', /event: message_stop/],
+    ['whole, then held open until the timeout', { ...toMessages, frames: whole, end: 'timeout' }, 'told', /event: error/],
     ['more text after the finish reason', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + chatEvent({ content: 'tail' }) }, 'told', /event: error/],
     ['more text after the finish reason, connection lost', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + chatEvent({ content: 'tail' }), end: LOST }, 'told', /event: error/],
     ['more text after [DONE], connection lost', { ...toMessages, frames: whole + chatEvent({ content: 'tail' }), end: LOST }, 'told', /event: error/],
@@ -11307,7 +11323,7 @@ test('a translated stream that failed says so in a trailer', async (t) => {
     ['whole with a usage chunk', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE + DONE }, 'whole', /event: message_stop/],
     ['whole with a usage chunk, connection lost', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE, end: LOST }, 'whole', /event: message_stop/],
     ['whole', { ...toMessages, frames: whole }, 'whole', /event: message_stop/],
-    ['whole, then an error the client never sees', { ...toMessages, frames: whole + ERROR_EVENT }, 'whole', /event: message_stop/],
+    ['whole, then an error', { ...toMessages, frames: whole + ERROR_EVENT }, 'told', /event: error/],
     ['whole, connection lost', { ...toMessages, frames: whole, end: LOST }, 'whole', /event: message_stop/],
   ]
   for (const [label, options, ended, body] of cases) {
@@ -11395,7 +11411,7 @@ test('a Messages stream whose answer is in an event named ping is never a whole 
           if (hold) {
             assert.equal(run.outcome.body.match(/^event: error$/gm)?.length, 1, 'one error')
             assert.doesNotMatch(run.outcome.body, /message_stop|"stop_reason":"/, 'never both an error and an end')
-          } else assert.equal(run.outcome.body, frames)
+          } else assert.equal(run.outcome.body, passedOn(frames, '/v1/messages'))
           assert.equal(run.telemetry, 'failed')
           assert.ok(!run.routerResults.includes(true), 'no success for the seller')
         })
@@ -11516,6 +11532,10 @@ test('a client that asks for it gets the end of a stream only once it is known h
       ]),
     ]),
     ['[DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['[DONE] before the answer, with more data in its event', { frames: 'data: [DONE]\ndata: garbage\n\n' + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['Responses translated, an error in a list', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":["invalid input"]}\n\n` }, /event: response\.failed\ndata: .*"error":\{"code":"upstream_error","message":"invalid input"\}/],
+    ['Responses translated, a server_error that says why', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":{"code":"server_error","message":"invalid input"}}\n\n` }, /event: response\.failed\ndata: .*"error":\{"code":"upstream_error","message":"invalid input"\}/],
+    ['Responses translated, an error of which no client gets anything', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":{"code":"unknown_vendor_code"}}\n\n` }, /event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted"/],
     ['a usage chunk and [DONE] before the answer', { frames: CHAT_USAGE + DONE + CHAT_HALF + CHAT_STOP + DONE }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
     ['Messages, a ping before half an answer', { ...NATIVE_MESSAGES, frames: namedEvent('ping') + MESSAGES_HALF }, /event: error\ndata: \{"type":"error"/],
     ['more text after the end, and an end again', { frames: CHAT_HALF + CHAT_STOP + DONE + CHAT_HALF + DONE }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
@@ -11663,7 +11683,6 @@ test('an HTTP/1.0 client sees a stream that did not finish as a failed transfer'
     ['half, closes', CHAT_HALF, 'closes', true],
     ['half, connection lost', CHAT_HALF, LOST, true],
     ['half, timeout', CHAT_HALF, 'timeout', true],
-    // It cannot get the trailer that says so.
     ['whole, then held open until the timeout', CHAT_HALF + CHAT_STOP + DONE, 'timeout', true],
     ['an error event, then a timeout', CHAT_HALF + 'data: {"error":{"message":"upstream failed"}}\n\n', 'timeout', false],
     ['whole', CHAT_HALF + CHAT_STOP + DONE, 'closes', false],
@@ -11685,7 +11704,7 @@ test('an HTTP/1.0 client sees a stream that did not finish as a failed transfer'
           socket.once('close', () => resolve({ statusCode: 200, headers: {}, trailers: {}, body: raw, endedCleanly: !failed, complete: !failed, failed, timedOut: false }))
         }),
       })
-      assert.ok(raw.endsWith(frames), 'the client gets all the seller sent')
+      assert.ok(raw.endsWith(`\r\n\r\n${failed ? CHAT_HALF : frames}`), 'the client gets the end only of a whole answer')
       assert.equal(seen, failed ? 'ECONNRESET' : 'end')
     })
   }
@@ -11762,8 +11781,6 @@ test('a translated stream with more text after its end tells the client it faile
       const { path, error, ended } = clients[client]
       for (const [label, frames, then] of splits) {
         for (const end of ['closes', LOST] as const) {
-          // A connection lost before that event is whole: the client already has its end, and is broken off (tested below).
-          if (end === LOST && seller === 'openai-responses' && label.includes('no blank line')) continue
           await t.test(`${seller} to ${client}: ${label}, ${end}`, async () => {
             const run = await streamOverHttp({ seller, path, frames, then, end })
             assert.match(run.outcome.body, /half/)
@@ -11810,11 +11827,9 @@ test('a translated stream keeps all text up to its end when more comes after tha
           ] as const) {
             const run = await streamOverHttp({ seller, path: sellers[client].path, ...split, then: [...('then' in split ? split.then : [''])], ...(hold ? { clientHeaders: { 'x-antseed-hold-stream-end': '1' } } : {}) })
             assert.equal(visibleText(run.outcome.body), 'half kept last', how)
-            // A client that has its end already, as it came apart, can only be broken off.
-            const hadEnd = !hold && how === 'apart' && seller !== 'openai-chat-completions'
-            assert.equal(run.ended, hadEnd ? 'broken off' : 'told', how)
-            assert.equal(run.outcome.body.match(/^event: (?:error|response\.failed)$|^data: \{"error":/gm)?.length ?? 0, hadEnd ? 0 : 1, `${how}: one error`)
-            if (!hadEnd) assert.doesNotMatch(run.outcome.body, /\[DONE\]|"finish_reason":"|message_stop|response\.completed/, `${how}: never both an error and an end`)
+            assert.equal(run.ended, 'told', how)
+            assert.equal(run.outcome.body.match(/^event: (?:error|response\.failed)$|^data: \{"error":/gm)?.length, 1, `${how}: one error`)
+            assert.doesNotMatch(run.outcome.body, /\[DONE\]|"finish_reason":"|message_stop|response\.completed/, `${how}: never both an error and an end`)
             assert.equal(run.telemetry, 'failed', how)
             assert.ok(!run.routerResults.includes(true), how)
           }
@@ -11912,24 +11927,24 @@ test('a broken stream that cannot be flushed is destroyed at once', async (t) =>
   assert.deepEqual(flushLimits.map((call) => (call.result as unknown as { _destroyed: boolean })._destroyed), [true])
 })
 
-test('a translated stream that goes on after its last event is told so, or broken off when the client already has its end', async () => {
+test('a client of a translated stream that goes on after its last event is told so', async () => {
   const completed = namedEvent('response.completed', { response: { id: 'r1', status: 'completed', output: [] } })
   const tail = namedEvent('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'tail' })
   const stopped = messagesStop('end_turn') + namedEvent('message_stop')
   const messagesTail = namedEvent('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'tail' } })
-  for (const [seller, frames, then, ended] of [
-    ['openai-responses', RESPONSES_HALF + completed + tail, [''], 'told'],
-    ['openai-responses', RESPONSES_HALF + completed, [tail, ''], 'broken off'],
-    ['openai-responses', RESPONSES_HALF + completed + tail.trimEnd(), [''], 'broken off'],
-    ['anthropic-messages', MESSAGES_HALF + stopped + messagesTail, [''], 'told'],
-    ['anthropic-messages', MESSAGES_HALF + stopped, [messagesTail, ''], 'broken off'],
+  for (const [seller, frames, then] of [
+    ['openai-responses', RESPONSES_HALF + completed + tail, ['']],
+    ['openai-responses', RESPONSES_HALF + completed, [tail, '']],
+    ['openai-responses', RESPONSES_HALF + completed + tail.trimEnd(), ['']],
+    ['anthropic-messages', MESSAGES_HALF + stopped + messagesTail, ['']],
+    ['anthropic-messages', MESSAGES_HALF + stopped, [messagesTail, '']],
   ] as const) {
     for (const end of ['closes', LOST] as const) {
       const label = `${seller}, ${JSON.stringify(frames.slice(-40))}, ${then.length} more, ${end}`
       const run = await streamOverHttp({ seller, frames, then: [...then], end })
-      assert.equal(run.ended, ended, label)
-      assert.equal(/\[DONE\]/.test(run.outcome.body), ended === 'broken off', label)
-      assert.doesNotMatch(run.outcome.body, /tail/, label)
+      assert.equal(run.ended, 'told', label)
+      assert.equal(run.outcome.body.match(/^data: \{"error":/gm)?.length, 1, label)
+      assert.doesNotMatch(run.outcome.body, /tail|\[DONE\]|"finish_reason":"/, label)
       assert.equal(run.telemetry, 'failed', label)
       assert.ok(!run.routerResults.includes(true), label)
     }

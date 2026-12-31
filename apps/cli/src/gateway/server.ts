@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { detectRequestServiceApiProtocol, nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
-import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_HOLD_STREAM_END_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
@@ -949,11 +949,16 @@ export class GatewayServer {
       let finished = false
       // The answer, when it is kept for a retry of this request (see stream-resume.ts).
       let resumable: ResumableStream | null = null
-      // Set once the client was told that its answer failed here, although the buyer's reply did not: records that.
-      let finishOverflowed: (() => StreamError) | null = null
+      // Why the client was told that its answer failed here, although the buyer's reply did not: recorded in place of how that ended.
+      let overflow = null as StreamError | null
+      let buyerRequestId: string | null = null
       finish = (status: number, buyerRequestId: string | null, acceptanceStatus: number = status): void => {
         if (finished) return
         finished = true
+        if (overflow) {
+          gatewayError = overflow
+          status = 502
+        }
         const finishedAt = Date.now()
         const latencyMs = reportedLatency ?? finishedAt - startedAt
         const responseContent = observability.logContent ? truncateContent(Buffer.concat(responseChunks)) : null
@@ -1013,6 +1018,8 @@ export class GatewayServer {
       headers['content-length'] = String(body.length)
       headers['x-antseed-system-proxy-source'] = tunnelRequestSource(req.headers)
       headers[SPEND_ATTRIBUTION_HEADER] = tag
+      // To an HTTP/1.0 client a reply that breaks off can look whole, or make its reverse proxy hide why: the buyer tells it in the stream.
+      if (req.httpVersion === '1.0') headers[ANTSEED_HOLD_STREAM_END_HEADER] = '1'
       // The buyer prices the video and refuses one that costs more than the key has left.
       if (request.video?.action === 'create' && request.remainingUsdc !== null) {
         headers[MAX_VIDEO_COST_HEADER] = String(Math.max(0, Math.floor(request.remainingUsdc)))
@@ -1041,7 +1048,7 @@ export class GatewayServer {
           ...(request.buyerAgent ? { agent: request.buyerAgent } : {}),
         }, (upstreamRes) => {
           const status = upstreamRes.statusCode ?? 502
-          const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
+          buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null
           router = routerHeaders(upstreamRes.headers)
@@ -1088,11 +1095,7 @@ export class GatewayServer {
               }
               return
             }
-            finishOverflowed = () => {
-              gatewayError = error
-              finish!(502, buyerRequestId, status)
-              return error
-            }
+            overflow = error
           }
           // A streamed answer is kept while it streams, so a client that drops can take it up again with a retry.
           if (request.resumeKey !== null && status === 200 && contentType.startsWith('text/event-stream') && !request.modelListPolicy) {
@@ -1110,7 +1113,6 @@ export class GatewayServer {
               ? `Upstream response stream interrupted: ${detail}`
               : 'Upstream response stream ended before completing'
             this._log(`gateway upstream stream interrupted: key=${key.id} tag=${tag} (${message})`)
-            if (finishOverflowed) finishOverflowed()
             if (!gatewayError) {
               gatewayError = { code: 'upstream_stream_interrupted', message }
             }
@@ -1132,8 +1134,7 @@ export class GatewayServer {
           // A client that dropped while its answer is kept is not finished yet: the answer is still being generated.
           res.once('close', () => {
             if (resumable?.waitingForRetry) return
-            if (finishOverflowed) finishOverflowed()
-            else finish!(status, buyerRequestId)
+            finish!(status, buyerRequestId)
           })
           const modelListPolicy = request.modelListPolicy
           if ((modelListPolicy || request.hideVideoModels) && status === 200) {
@@ -1209,8 +1210,7 @@ export class GatewayServer {
           }
           res.writeHead(status, withStreamErrorTrailer(status, responseHeaders, upstreamRes, res))
           const finishCompleteStream = (): StreamError | null => {
-            if (finishOverflowed) return finishOverflowed()
-            const streamError = readStreamErrorTrailer(upstreamRes)
+            const streamError = overflow ?? readStreamErrorTrailer(upstreamRes)
             if (streamError) {
               gatewayError = streamError
               finish!(status >= 400 ? status : 502, buyerRequestId, status)
@@ -1273,8 +1273,8 @@ export class GatewayServer {
         upstream.end(body)
       }
       const closedByClient = (): void => {
-        if (finishOverflowed) {
-          finishOverflowed()
+        if (overflow) {
+          finish!(502, buyerRequestId)
           return
         }
         // stop() closes what is left after its drain; that is not the client's cancel.

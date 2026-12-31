@@ -11,6 +11,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareChainState } from './chain.mjs';
 import { SCENARIOS, shardOf } from './scenarios.mjs';
+import { FAULTS_GATE } from './stream-faults.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 
@@ -22,9 +23,7 @@ const GATES = {
   c64: { minOk: 0.99 },
   smallreserve: { minOk: 0.99 },
   images: { minOk: 0.99 },
-  // Faults are injected upstream: only those may fail. A stream cut there has to break off for the client too: one
-  // that ends normally without its [DONE] (`stream-truncated`) looks like a whole answer.
-  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-broken-off)$/ },
+  faults: FAULTS_GATE,
   // Requests in flight while a peer restarts may fail; none outside that window.
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },

@@ -18,7 +18,7 @@ import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
 import { SseStreamTracker } from '../proxy/response-quality.js'
 import { StreamEndHold } from '../proxy/stream-end-hold.js'
 import { StreamFailureReport } from '../http/stream-failure-report.js'
-import { observeResponseInterruption, readStreamErrorTrailer, SELLER_DID_NOT_FINISH, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
+import { isSseContentType, observeResponseInterruption, readStreamErrorTrailer, SELLER_DID_NOT_FINISH, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -416,7 +416,7 @@ export class SystemProxyServer {
     })
 
     const adapter = new ConversationSseAdapter(context)
-    const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
+    const isSse = isSseContentType(proxyRes.headers['content-type'])
     const chunks: Buffer[] = []
     let settled = false
 
@@ -438,7 +438,7 @@ export class SystemProxyServer {
 
     proxyRes.on('data', (chunk: Buffer) => {
       if (settled) return
-      if (contentType.includes('text/event-stream')) {
+      if (isSse) {
         for (const out of adapter.feed(chunk, false)) {
           res.write(out)
         }
@@ -454,7 +454,7 @@ export class SystemProxyServer {
       const streamError = readStreamErrorTrailer(proxyRes)
       const out = streamError
         ? adapter.error(streamError.message)
-        : (contentType.includes('text/event-stream')
+        : (isSse
           ? adapter.feed(Buffer.alloc(0), true)
           : adapter.fromJsonResponse(Buffer.concat(chunks)))
       for (const chunk of out) {
@@ -480,8 +480,7 @@ export class SystemProxyServer {
     forwardRule?: SystemProxyForwardRule,
   ): (message: string) => void {
     const resHeaders = buildResponseHeaders(proxyRes, originalReq, forwardRule)
-    const contentType = String(proxyRes.headers['content-type'] ?? '').toLowerCase()
-    if (!contentType.includes('text/event-stream')) {
+    if (!isSseContentType(proxyRes.headers['content-type'])) {
       return pipeBuyerResponse(proxyRes, res, resHeaders, path, 'responses non-sse error')
     }
 

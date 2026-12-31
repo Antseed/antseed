@@ -30,8 +30,9 @@ export interface StreamingResponseAdapter {
    */
   outcome?(): StreamingResponseOutcome | null;
   /**
-   * Whether the stream failed with no reason from a vendor: it was cut off, a relay said so in plain text, or its
-   * error has nothing in it. The words the client got for it are then the relay's or this adapter's own.
+   * Whether the stream failed and the client got no reason from a vendor: it was cut off, a relay said so in plain
+   * text, or the vendor's error has nothing in it that the client's protocol can say, such as only a code of its own.
+   * The words the client got for it are then the relay's or this adapter's.
    */
   failedUnexplained?(): boolean;
 }
@@ -982,16 +983,29 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
   return encoder.encode(chunks.join(''));
 }
 
+/** The message of an error that says nothing itself. */
+export const UPSTREAM_ERROR = 'Upstream error';
+
+/** What an error body in any of the standards says in words, also in a list of errors; null when it says nothing. */
+export function errorText(parsed: Record<string, unknown>): string | null {
+  const { error, message } = parsed;
+  return typeof error === 'string' ? textOf(message) ?? textOf(error) : textOf(error) ?? textOf(message);
+}
+
+/** A text, the `message` of an object or of the `error` it wraps, or those of a list, up to three levels down. */
+function textOf(value: unknown, levels = 3): string | null {
+  if (typeof value === 'string') return value.trim().length > 0 ? value : null;
+  if (value === null || typeof value !== 'object' || levels === 0) return null;
+  if (!Array.isArray(value)) {
+    const { message, error } = value as Record<string, unknown>;
+    return textOf(message, levels - 1) ?? textOf(error, levels - 1);
+  }
+  return value.map((item) => textOf(item, levels - 1)).filter((text) => text !== null).join('; ') || null;
+}
+
 /** The message of an error body in any of the standards, or a generic one. */
 export function extractErrorMessage(parsed: Record<string, unknown>): string {
-  const error = parsed.error;
-  if (error && typeof error === 'object' && !Array.isArray(error)) {
-    const message = (error as Record<string, unknown>).message;
-    if (typeof message === 'string' && message.length > 0) return message;
-  }
-  if (typeof parsed.message === 'string' && parsed.message.length > 0) return parsed.message;
-  if (typeof error === 'string' && error.length > 0) return error;
-  return 'Upstream error';
+  return errorText(parsed) ?? UPSTREAM_ERROR;
 }
 
 /**

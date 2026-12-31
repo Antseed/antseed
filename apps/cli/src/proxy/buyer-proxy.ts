@@ -6458,6 +6458,8 @@ export class BuyerProxy {
       [ANTSEED_HOLD_STREAM_END_HEADER]: holdStreamEnd,
       ...headersForPeer
     } = serializedReq.headers
+    // The client asked for the stream's end to wait until it is known how it ended, and to be told of any failure in the stream.
+    const holdAsked = holdStreamEnd?.trim() === '1'
     const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
     let requestForPeer: SerializedHttpRequest = {
       ...serializedReq,
@@ -6584,6 +6586,8 @@ export class BuyerProxy {
           to: strategy.from,
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
+          // Apps that ask for the hold repeat a request by themselves on a `server_error`, whatever else the vendor said.
+          ...(holdAsked ? { genericErrorCode: 'upstream_error' } : {}),
         })
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
@@ -6727,7 +6731,8 @@ export class BuyerProxy {
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
-    // Set when the client asked for the stream's end to wait until it is known how it ended (`ANTSEED_HOLD_STREAM_END_HEADER`).
+    // Holds back the end of a completion stream until it is known how it ended: apps stop reading there. Set for any
+    // stream when the client asked for it (`ANTSEED_HOLD_STREAM_END_HEADER`).
     let endHold = null as StreamEndHold | null
     let holdKeepalive: ReturnType<typeof setInterval> | undefined
     // Asked once the seller's stream has ended, before the adapter ends the client's; answered once.
@@ -6737,17 +6742,17 @@ export class BuyerProxy {
     // `rest`: what of the seller's stream the adapter has not read. The client gets the answer in it, up to its end.
     const failDroppedAnswer = (rest?: Uint8Array): SerializedHttpResponseChunk[] => streamResponseAdapter?.failStream(
       requestForPeer.requestId, 'Part of the answer from the seller was lost', SELLER_DID_NOT_FINISH.code, rest) ?? []
-    // Ends a started stream that failed. A client that was told by an `error` in the stream gets a normal end, with a
-    // trailer, which the gateway and the system proxy pass on. So does one that got a `whole` answer, but only when
-    // its reply can carry the trailer. Any other must not take what it got for a whole answer.
-    const endFailedStream = (got: 'error' | 'whole' | 'part', { code, message }: StreamError): void => {
+    // Ends a started stream that failed. A client that was `told` by an error event in the stream gets a normal end,
+    // with a trailer, which the gateway and the system proxy pass on. Any other must not take what it got for a whole
+    // answer: many clients never see a trailer.
+    const endFailedStream = (told: boolean, { code, message }: StreamError): void => {
       if (endHold) {
-        // An aborted transfer makes apps repeat a request too.
-        res.write(endHold.fail(safeStreamError(code)))
-        got = 'error'
+        const error = endHold.fail(safeStreamError(code))
+        if (error.length > 0) res.write(error)
+        told = endHold.told
         if (endHold.overflowed) ({ code, message } = HELD_STREAM_LIMIT)
       }
-      if (got === 'part' || (got === 'whole' && !advertisedStreamErrorTrailer)) {
+      if (!told) {
         breakOffReply(res)
         return
       }
@@ -6767,15 +6772,16 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
-    // How a client whose stream is held is told of a translated failure that no vendor explained: the words the
+    // How a client that asked for the hold is told of a translated failure that no vendor explained: the words the
     // adapter has for it, such as a relay's `timed out`, make apps repeat the request.
     const unexplainedFailure = (): StreamError | undefined =>
       streamResponseAdapter?.failedUnexplained() ? SELLER_DID_NOT_FINISH : undefined
-    // `failure`: how a client whose stream is held is told of a failure in `bytes` that is not the vendor's own.
+    // `failure`: how a client that asked for the hold is told of a failure in `bytes` that is not the vendor's own.
     const writeToClient = (bytes: Uint8Array, failure?: StreamError): void => {
       if (bytes.length === 0) return
       flushStreamHead()
-      res.write(endHold ? endHold.push(bytes, failure) : Buffer.from(bytes))
+      // Written even when all of it is held back: that sends the headers.
+      res.write(Buffer.from(endHold ? endHold.push(bytes, holdAsked ? failure : undefined) : bytes))
       clientTracker?.feed(bytes)
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
@@ -6790,9 +6796,9 @@ export class BuyerProxy {
             sellerClock.stopDeadline()
             const at = Date.now()
             // A stream the upstream sent without a content type is read as SSE, as it is served.
-            // So is any stream an adapter translates, and a completion whose end is held: the SDKs read it as SSE whatever its type.
-            const holdsCompletion = holdStreamEnd?.trim() === '1' && isCompletionRequestPath(requestForPeer.path)
-            const tracker = new SseStreamTracker(streamContentType(streamResponseAdapter || holdsCompletion ? undefined : startResponse.headers['content-type']), streamResponseAdapter ? null : requestProtocol)
+            // So is any stream an adapter translates, and a completion whose client asked for the hold: the SDKs read it as SSE whatever its type.
+            const isCompletion = isCompletionRequestPath(requestForPeer.path)
+            const tracker = new SseStreamTracker(streamContentType(streamResponseAdapter || (holdAsked && isCompletion) ? undefined : startResponse.headers['content-type']), streamResponseAdapter ? null : requestProtocol)
             stream.start = { at, body: startResponse.body, tracker }
             // Read first, as every chunk is: part of the answer may come after its end.
             tracker.feed(startResponse.body)
@@ -6820,8 +6826,15 @@ export class BuyerProxy {
             if (advertisedStreamErrorTrailer) streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
             const sse = isSseContentType(streamingHeaders['content-type'])
             // A stream that is not read as SSE can be binary, such as speech.
-            if (holdStreamEnd?.trim() === '1' && requestProtocol && streamsAnswer && tracker.sse) {
-              const hold = endHold = new StreamEndHold(requestProtocol)
+            if (requestProtocol && streamsAnswer && tracker.sse && (holdAsked || isCompletion)) {
+              // Without the header a native stream keeps events that no app reads, and is broken off where the seller
+              // did not say itself that it failed. An aborted transfer makes apps repeat a request too.
+              endHold = holdAsked
+                ? new StreamEndHold(requestProtocol)
+                : new StreamEndHold(requestProtocol, undefined, false, streamResponseAdapter !== null)
+            }
+            if (holdAsked && endHold) {
+              const hold = endHold
               // Only whole events are passed on, so a comment never lands inside one.
               holdKeepalive = setInterval(() => {
                 if (res.headersSent && !res.writableEnded && (sse || hold.sawEvent)) res.write(': keepalive\n\n')
@@ -7003,7 +7016,7 @@ export class BuyerProxy {
               const trace = traceFor(res)
               if (trace && endHold?.overflowed) trace.interrupted ??= 'buyer'
               else if (trace && interruptionReason) trace.interrupted ??= 'seller'
-              endFailedStream(clientEnding === 'failed' ? 'error' : 'part', SELLER_DID_NOT_FINISH)
+              endFailedStream(clientEnding === 'failed', SELLER_DID_NOT_FINISH)
             } else {
               res.end(endHold?.release())
             }
@@ -7199,10 +7212,7 @@ export class BuyerProxy {
           if (saidAll || (finishedAnswer !== null && clientEnding !== 'failed' && !endHold?.failed)) {
             res.end(endHold?.release())
           } else {
-            // At the local limit, what came after a whole answer was dropped.
-            const whole = clientEnding === 'finished' && !hitBufferLimit && !adapterDroppedAnswer()
-            const got = streamedStatusCode < 200 ? 'part' : clientEnding === 'failed' ? 'error' : whole ? 'whole' : 'part'
-            endFailedStream(got, { code: failureCode, message: hitBufferLimit ? HELD_STREAM_LIMIT.message : message })
+            endFailedStream(streamedStatusCode >= 200 && clientEnding === 'failed', { code: failureCode, message: hitBufferLimit ? HELD_STREAM_LIMIT.message : message })
           }
         }
         if (finishedAnswer !== null && endHold?.overflowed) return { done: true, outcome: 'buyer-interrupted' }

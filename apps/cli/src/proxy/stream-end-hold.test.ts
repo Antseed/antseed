@@ -39,9 +39,10 @@ test('a held stream passes its text on at once, and its end when released', () =
 test('a held stream starts at the first event any client takes for the end', () => {
   const text = chatFrame({ content: 'x' })
   for (const [label, end, broken = false] of [
-    ['the second choice stops first', 'data: {"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null},{"index":1,"delta":{},"finish_reason":"stop"}]}\n\n'],
+    ['a finish reason', chatFrame({}, 'stop')],
     ['[DONE], whatever the protocol', 'data: [DONE]\n\n'],
     ['[DONE] on a line of its own', 'data: {"choices":[]}\ndata: [DONE]\n\n', true],
+    ['[DONE] with more after it, at which SDKs stop', 'data: [DONE]\ndata: garbage\n\n'],
     ['a stop on a line of its own', `${chatFrame({ content: 'x' }).trimEnd()}\n${chatFrame({}, 'stop')}`, true],
     ['the name of a last event whose data is broken', 'event: response.completed\ndata: {\n\n', true],
   ] as const) {
@@ -52,6 +53,28 @@ test('a held stream starts at the first event any client takes for the end', () 
     const strict = new StreamEndHold('openai-responses')
     assert.equal(strict.push(Buffer.from(text + end + text)).startsWith(`${text}event: error\n`), broken, label)
     assert.equal(strict.broken, broken, label)
+  }
+})
+
+test('a chat answer with several choices goes on while the end of one is held', () => {
+  const choice = (index: number, content: string, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index, delta: { content }, finish_reason: finish }] })}\n\n`
+  const hold = new StreamEndHold('openai-chat-completions')
+  const push = (text: string): string => hold.push(Buffer.from(text))
+  assert.equal(push(choice(0, 'a') + choice(1, 'b')), choice(0, 'a') + choice(1, 'b'))
+  assert.equal(push(choice(1, '', 'stop') + choice(0, 'c')), choice(0, 'c'))
+  // More of the choice that ended, and all after the last end, waits.
+  assert.equal(push(choice(1, 'late') + choice(0, 'd') + choice(0, '', 'stop') + 'data: [DONE]\n\n' + choice(2, 'e')), choice(0, 'd'))
+  assert.equal(hold.release(), choice(1, '', 'stop') + choice(1, 'late') + choice(0, '', 'stop') + 'data: [DONE]\n\n' + choice(2, 'e'))
+})
+
+test('a hold that tells of no failure itself passes on only what the seller says of one', () => {
+  const error = 'data: {"error":{"message":"refused"}}\n\n'
+  const plain = 'event: error\ndata: terminated\n\n'
+  for (const [frames, passed, told] of [[error, error, true], [plain, plain, false], ['data: [DONE]\n\n', '', false]] as const) {
+    const hold = new StreamEndHold('openai-chat-completions', undefined, false, false)
+    assert.equal(hold.push(Buffer.from(chatFrame({ content: 'x' }) + frames)), chatFrame({ content: 'x' }) + passed)
+    assert.equal(hold.fail({ code: 'c', message: 'it failed' }), '')
+    assert.deepEqual([hold.failed, hold.told, hold.release()], [true, told, ''])
   }
 })
 

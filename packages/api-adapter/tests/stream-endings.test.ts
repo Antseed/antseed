@@ -273,9 +273,26 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     expect(unexplained([...source.text, 'event: error\ndata: 404\n\n'])).toBe(true);
     expect(unexplained([...source.text, 'event: error\ndata: \n\n'])).toBe(true);
     expect(unexplained([...source.text, 'event: error\ndata: {"error":0}\n\n'])).toBe(true);
-    expect(unexplained([...source.text, 'event: error\ndata: {"error":{"code":0}}\n\n'])).toBe(false);
+    // No protocol's stream has a place for a number, or a code of the vendor's own but as a chat error's type.
+    expect(unexplained([...source.text, 'event: error\ndata: {"error":{"code":0}}\n\n'])).toBe(true);
+    expect(unexplained([...source.text, frame({ error: { code: 'unknown_vendor_code' } })])).toBe(to !== CHAT);
+    expect(unexplained([...source.text, frame({ error: { code: 'invalid_prompt' } })])).toBe(to === MESSAGES);
+    expect(unexplained([...source.text, frame({ error: { type: 'server_error' } })])).toBe(to !== CHAT);
+    expect(unexplained([...source.text, frame({ error: { note: 'not a field that any client gets' } })])).toBe(true);
     for (const error of [null, {}, [], '', { message: '' }]) expect(unexplained([...source.text, frame({ error })])).toBe(true);
     expect(unexplained(source.text)).toBe(true);
+  });
+
+  it.each([
+    [['invalid input'], 'invalid input'],
+    [[{ message: 'invalid input' }, 'too long', {}], 'invalid input; too long'],
+    [{ message: ['invalid input'] }, 'invalid input'],
+    [{ error: { message: 'invalid input' } }, 'invalid input'],
+  ])('keeps what a vendor says in an error of the shape %j', (error, message) => {
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
+    const [chunk] = adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame({ error })), done: false });
+    expect(decoder.decode(chunk!.data)).toContain(JSON.stringify(message));
+    expect(adapter.failedUnexplained()).toBe(false);
   });
 
   it('reports a failure before any output', () => {

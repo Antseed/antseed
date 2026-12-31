@@ -467,6 +467,10 @@ type LineReading = {
   unread: boolean
   /** The answer in them goes on: no line ended it, or more came after that. */
   open: boolean
+  /** One of them was a `[DONE]`. */
+  done: boolean
+  /** More of the answer came after that. */
+  outputAfterDone: boolean
   content: AnswerContent
   finishReason: FinishReason | null
 }
@@ -497,14 +501,13 @@ export class SseStreamTracker {
   private sawEvent = false
   /** The protocol of its first event that has one: only that protocol's end ends it. */
   private protocol: StreamProtocol | null = null
-  private ended = false
+  /** Whether it has come to its end, which more of the answer takes back: at a stop reason, or with its protocol's last frame. */
+  private end: 'open' | 'stopped' | 'last_frame' = 'open'
   /** It came to an end at least once: an adapter that translates it ends the client's stream there. */
   private endedOnce = false
   /** More of the answer came after that. */
   private continued = false
-  /** It ended with its protocol's last frame, not only a stop reason. */
-  private sawLastFrame = false
-  /** More of the answer came after its protocol's last frame: clients stopped reading there, whatever ends the stream later. */
+  /** More of the answer came after its protocol's last frame, or a `[DONE]` line: clients stopped reading there, whatever ends the stream later. */
   private outputAfterLastFrame = false
   /** It had a `[DONE]`, also one before its protocol was known: the OpenAI SDKs read nothing after it. */
   private sawDone = false
@@ -512,6 +515,8 @@ export class SseStreamTracker {
   private doneEarly = false
   /** Some of the answer came before that, in events that do not tell its protocol. */
   private answeredBeforeDone = false
+  /** An event had a `[DONE]` among its lines: clients that read each line on its own stopped there. */
+  private doneInLines = false
   /** A complete event was too large to read, and its name does not say what it was. */
   private unread = false
   /** It had a blank line, a comment or a field that brings no data (`event`, `id`, `retry`, an empty `data`). */
@@ -630,7 +635,7 @@ export class SseStreamTracker {
     if (this.lostAnswer || this.outputAfterLastFrame || this.answerAfterEarlyDone) return 'unfinished'
     if (!this.sawEvent && this.protocol === null) return this.sawMetadata && !this.sawOther ? 'unfinished' : 'no_events'
     if (this.protocol === null) return 'answered'
-    if (!this.ended && !(this.protocol === 'chat' && this.choices.ended) && !this.unread) return 'unfinished'
+    if (this.end === 'open' && !(this.protocol === 'chat' && this.choices.ended) && !this.unread) return 'unfinished'
     // A cut at the output cap is not judged empty: the request's own max_tokens may have caused it.
     // Nor is a Responses stream that never said what its output was.
     if (this.content.answered || this.content.truncated) return 'answered'
@@ -641,22 +646,21 @@ export class SseStreamTracker {
     if (this.hasError) return this.errorDelivered ? 'failed' : 'cut_off'
     if (state === 'unfinished') return 'cut_off'
     if (this.protocol === null || this.unread || this.choices.overflowed) return 'unknown'
-    return this.sawLastFrame ? 'finished' : 'stopped'
+    return this.end === 'last_frame' ? 'finished' : 'stopped'
   }
 
   /** The event just read ended the stream (`last`: with its protocol's last frame). */
   private noteEnd(last: boolean): void {
-    this.ended = true
+    if (last || this.end === 'open') this.end = last ? 'last_frame' : 'stopped'
     this.endedOnce = true
-    this.sawLastFrame ||= last
   }
 
   /** The event just read carried more of the answer: the stream goes on. */
   private noteAnswer(): void {
     if (this.endedOnce) this.continued = true
-    if (this.sawLastFrame) this.outputAfterLastFrame = true
-    this.ended = false
-    this.sawLastFrame = false
+    // An adapter reads on after a `[DONE]` in a seller's Messages or Responses stream.
+    if (this.end === 'last_frame' || (this.doneInLines && (this.client !== null || this.protocol === 'chat'))) this.outputAfterLastFrame = true
+    this.end = 'open'
   }
 
   /** The event just read is no whole JSON: cut, or never closed. */
@@ -733,6 +737,8 @@ export class SseStreamTracker {
           error: false,
           unread: false,
           open: true,
+          done: false,
+          outputAfterDone: false,
           content: new AnswerContent(),
           finishReason: null,
         }
@@ -784,7 +790,7 @@ export class SseStreamTracker {
     if (this.dataLineCount === 0) return null
     if (this.data.overflowed) return { kind: 'overflow' }
     const payload = this.data.text.trim()
-    if (payload === '[DONE]') return { kind: 'done' }
+    if (payload === '[DONE]' || isDoneMarker(this.client, payload)) return { kind: 'done' }
     const event = payload.startsWith('{') ? parseJsonObject(payload) : null
     return event ? { kind: 'json', event } : null
   }
@@ -841,33 +847,43 @@ export class SseStreamTracker {
       return
     }
     if (pending?.kind === 'done') {
+      // What it has beside the `[DONE]`.
+      if (this.lines) this.consumeLines(pending, name, closed)
       if (!closed) return
       this.sawDone = true
       // Only a chat stream ends with it.
       if (this.protocol === 'chat') this.noteEnd(true)
       // An event too large to read may have been the last frame.
-      else if (!this.doneEarly && (this.protocol === null || (this.protocol === 'responses' && !this.sawLastFrame && !this.unread))) {
+      else if (!this.doneEarly && (this.protocol === null || (this.protocol === 'responses' && this.end !== 'last_frame' && !this.unread))) {
         this.doneEarly = true
         this.answeredBeforeDone = this.content.output || this.loose.output
       }
       return
     }
     if (this.linesStandAlone(pending, name)) {
-      const lines = this.lines
-      // Its first line says whether it is one object that never closed, or one object per line.
-      if (pending === null && lines?.firstLineStatus !== 'parsed' && this.data.text.startsWith('{')) this.noteBroken(name, closed)
-      if (!lines) return
-      if (pending === null && lines.content.recognised) this.linesOpen = lines.open
-      if (lines.error) this.hasError = true
-      this.loose.merge(lines.content)
-      if (lines.unread) this.loose.output = true
-      this.finishReason = lines.finishReason ?? this.finishReason
+      this.consumeLines(pending, name, closed)
       return
     }
     if (pending?.kind === 'overflow') {
       if (closed) this.dispatchOverflow(name)
       else this.lostEvent = this.trailing.output = true
     }
+  }
+
+  /** An event that is not one JSON object: what its lines carry, each read on its own. */
+  private consumeLines(pending: PendingData, name: string, closed: boolean): void {
+    const { lines } = this
+    const whole = pending?.kind !== 'overflow'
+    // Its first line says whether it is one object that never closed, or one object per line.
+    if (whole && lines?.firstLineStatus !== 'parsed' && this.data.text.startsWith('{')) this.noteBroken(name, closed)
+    if (!lines) return
+    if (whole && lines.content.recognised) this.linesOpen = lines.open
+    if (lines.error) this.hasError = true
+    if (lines.outputAfterDone || (this.doneInLines && lines.content.output)) this.lostEvent = true
+    this.doneInLines ||= lines.done
+    this.loose.merge(lines.content)
+    if (lines.unread) this.loose.output = true
+    this.finishReason = lines.finishReason ?? this.finishReason
   }
 
   /**
@@ -937,8 +953,12 @@ export class SseStreamTracker {
       return false
     }
     const text = line.text.trim()
-    // A `[DONE]` among other lines ends nothing: clients read the lines joined, which is not `[DONE]`.
-    if (text === '' || text === '[DONE]') return false
+    if (text === '') return false
+    // Among other lines it ends nothing for clients that read the lines joined, only for those that read each on its own.
+    if (text === '[DONE]' || isDoneMarker(this.client, text)) {
+      lines.done ||= isDoneMarker(this.client, text)
+      return false
+    }
     // Not a whole JSON object on its own: part of one event spread over lines.
     const event = text.startsWith('{') ? parseJsonObject(text) : null
     if (!event) {
@@ -950,6 +970,7 @@ export class SseStreamTracker {
     if (isStreamError(event)) lines.error = true
     const { content, ends, finishReason } = readEvent(event)
     lines.content.merge(content)
+    if (lines.done && content.output) lines.outputAfterDone = true
     if (finishReason !== null || ends) lines.open = false
     else if (content.output) lines.open = true
     lines.finishReason = finishReason ?? lines.finishReason
@@ -1048,8 +1069,16 @@ export function clientSkipsEvent(protocol: ServiceApiProtocol | null, name: stri
 }
 
 /** Whether a client of `protocol` reads nothing after a `[DONE]`. The Messages API has none, and its SDK goes on reading. */
-export function clientStopsAtDone(protocol: ServiceApiProtocol | null): boolean {
+function clientStopsAtDone(protocol: ServiceApiProtocol | null): boolean {
   return protocol !== 'anthropic-messages'
+}
+
+/**
+ * Whether `text`, an event's data or one line of it, is the stream's end to a client of `protocol`: the OpenAI SDKs
+ * stop at data that begins with `[DONE]`, whatever follows it, and clients that read line by line at such a line.
+ */
+export function isDoneMarker(protocol: ServiceApiProtocol | null, text: string): boolean {
+  return clientStopsAtDone(protocol) && text.trimStart().startsWith('[DONE]')
 }
 
 /** The Messages API's `ping`, named by its type or, without one, by its `event:` line, with no part of an answer and no error in it. */

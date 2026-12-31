@@ -144,7 +144,7 @@ export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, 
     maxTokens: Math.min(maxTokens ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, Math.floor(window / 2)),
     headers: {
       ...gatewayRequestHeaders(endpoint),
-      // pi reads with Fetch, which hides the trailer that says a stream failed after its last event.
+      // pi repeats a request by itself when its connection is dropped: a stream that failed has to say so in an event.
       [ANTSEED_HOLD_STREAM_END_HEADER]: '1',
       ...(conversationId ? { [DESKTOP_SESSION_HEADER]: conversationId } : {}),
       ...(preferredPeerId ? { [PREFER_PEER_HEADER]: preferredPeerId } : {}),

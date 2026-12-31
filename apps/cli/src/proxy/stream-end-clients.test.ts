@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import http from 'node:http'
+import https from 'node:https'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import type { ServiceApiProtocol } from '@antseed/api-adapter'
+import { AntseedRequestError, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest } from '@antseed/node'
+import { GatewayAccounting } from '../gateway/accounting.js'
+import { GatewayServer } from '../gateway/server.js'
+import { GatewayStore } from '../gateway/store.js'
+import { CAManager } from '../system-proxy/ca-manager.js'
+import { CertCache } from '../system-proxy/cert-cache.js'
+import { SystemProxyServer } from '../system-proxy/proxy-server.js'
+import { BuyerProxy } from './buyer-proxy.js'
+
+const PEER_ID = 'c'.repeat(40)
+const event = (type: string, value: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`
+const chunk = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'open-model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+
+/** One answer in each protocol, and the event at which an app stops reading it. */
+const PROTOCOLS = {
+  'openai-chat-completions': {
+    path: '/v1/chat/completions',
+    last: /^data: \[DONE\]/m,
+    text: chunk({ role: 'assistant', content: 'an answer' }),
+    end: `${chunk({}, 'stop')}data: [DONE]\n\n`,
+  },
+  'anthropic-messages': {
+    path: '/v1/messages',
+    last: /^event: message_stop$/m,
+    text: event('message_start', { message: { id: 'm1', type: 'message', role: 'assistant', model: 'open-model', content: [], usage: { input_tokens: 5, output_tokens: 1 } } })
+      + event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
+      + event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'an answer' } }),
+    end: event('content_block_stop', { index: 0 }) + event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } }) + event('message_stop', {}),
+  },
+  'openai-responses': {
+    path: '/v1/responses',
+    last: /^event: response\.completed$/m,
+    text: event('response.created', { response: { id: 'r1', status: 'in_progress', output: [] } }) + event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'an answer' }),
+    end: event('response.completed', { response: { id: 'r1', status: 'completed', output: [] } }),
+  },
+} as const
+type Protocol = keyof typeof PROTOCOLS
+
+/** How a seller goes on after its answer's last event. */
+const SELLERS = {
+  'closes': null,
+  'stalls until the timeout': '',
+  'sends more text, and stalls until the timeout': chunk({ content: 'more' }),
+} as const
+
+/** An app that stops reading at its protocol's last event, or at an error, and never looks at trailers. */
+function readToTheEnd(send: (onResponse: (res: http.IncomingMessage) => void) => http.ClientRequest, last: RegExp, body: string): Promise<{ finished: boolean; text: string }> {
+  return new Promise((resolve, reject) => {
+    let text = ''
+    const request = send((res) => {
+      const stop = (finished: boolean) => {
+        resolve({ finished, text })
+        request.destroy()
+      }
+      res.setEncoding('utf8')
+      res.on('data', (data: string) => {
+        text += data
+        if (/^data: \{(?:"type":"error"|"type":"response\.failed"|"error")/m.test(text)) stop(false)
+        else if (last.test(text)) stop(true)
+      })
+      res.once('error', () => stop(false))
+      res.once('end', () => stop(false))
+    })
+    request.once('error', () => resolve({ finished: false, text }))
+    request.setTimeout(5_000, () => reject(new Error('no end in time')))
+    request.end(body)
+  })
+}
+
+test('an app that stops reading at the last event sees a stream that failed after it as failed', { timeout: 60_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-stream-end-'))
+  let seller: Protocol = 'openai-chat-completions'
+  let after: string | null = null
+  const proxy = new BuyerProxy({
+    port: 0,
+    dataDir: join(dir, 'buyer'),
+    node: {
+      router: { allowsPeerForPolicy: () => true, onResult: () => {} },
+      sendRequestStream: async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+        const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+        const { text, end } = PROTOCOLS[seller]
+        callbacks.onResponseStart?.(head, { streaming: true })
+        callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(text), done: false })
+        callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(end), done: false })
+        if (after !== null) {
+          await new Promise((resolve) => setTimeout(resolve, 30))
+          if (after) callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(after), done: false })
+          throw new AntseedRequestError('Request timed out', 'request-timeout', 'unknown')
+        }
+        callbacks.onResponseChunk?.({ requestId: sent.requestId, data: new Uint8Array(), done: true })
+        return { ...head, body: Buffer.from(text + end) }
+      },
+    } as never,
+  })
+  ;(proxy as any)._getPeers = async () => [{
+    peerId: PEER_ID, lastSeen: Date.now(), providers: ['openai'],
+    providerServiceApiProtocols: { openai: { services: { 'open-model': [seller] } } },
+  } as unknown as PeerInfo]
+  const buyer = http.createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+  await new Promise<void>((resolve) => buyer.listen(0, '127.0.0.1', resolve))
+  const buyerPort = (buyer.address() as AddressInfo).port
+
+  const store = new GatewayStore(dir)
+  const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+  const gateway = new GatewayServer({
+    store, accounting, buyerPort,
+    identityAddress: async () => null, spendFeedState: () => 'reporting' as const, refreshSpendFeed: async () => {},
+  })
+  const gatewayPort = await gateway.start()
+  const { secret } = store.createKey({ label: 'k', expiresAt: null, limits: { total: null, daily: null, weekly: null, monthly: null } })
+
+  const caKeys = await new CAManager(dir).generate()
+  const paths = Object.values(PROTOCOLS).map(({ path }) => path)
+  const systemProxy = new SystemProxyServer({
+    port: 0,
+    buyerProxyPort: buyerPort,
+    certCache: new CertCache(caKeys),
+    proxiedDomains: new Set(['api.example.test']),
+    proxiedPathPrefixes: new Map([['api.example.test', new Set(paths)]]),
+    proxiedSources: new Map([['api.example.test', new Map(paths.map((path) => [path, 'api-profile']))]]),
+    systemProxyForwardRules: new Map(),
+    defaultPeerId: PEER_ID,
+    defaultModel: 'open-model',
+    servedModels: new Set(['open-model']),
+  })
+  await systemProxy.start()
+
+  type Send = (path: string, length: number, onResponse: (res: http.IncomingMessage) => void) => http.ClientRequest
+  const headers = (length: number) => ({ 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': length })
+  const ways: Record<string, Send> = {
+    'the buyer proxy': (path, length, onResponse) => http.request({ host: '127.0.0.1', port: buyerPort, path, method: 'POST', headers: headers(length) }, onResponse),
+    'the gateway': (path, length, onResponse) => http.request({ host: '127.0.0.1', port: gatewayPort, path, method: 'POST', headers: { ...headers(length), authorization: `Bearer ${secret}` } }, onResponse),
+    'the system proxy': (path, length, onResponse) => https.request({ host: '127.0.0.1', port: systemProxy.innerTlsPort, servername: 'api.example.test', ca: caKeys.certPem, path, method: 'POST', headers: { ...headers(length), host: 'api.example.test' } }, onResponse),
+  }
+  try {
+    for (const [way, send] of Object.entries(ways)) {
+      for (const from of Object.keys(PROTOCOLS) as Protocol[]) {
+        for (const to of Object.keys(PROTOCOLS) as Protocol[]) {
+          for (const [how, then] of Object.entries(SELLERS)) {
+            if (then && from !== 'openai-chat-completions') continue
+            await t.test(`${way}: ${to satisfies ServiceApiProtocol} from a seller of ${from} that ${how}`, async () => {
+              seller = from
+              after = then
+              const { path, last } = PROTOCOLS[to]
+              const body = JSON.stringify(to === 'openai-responses'
+                ? { model: 'open-model', stream: true, input: 'hi' }
+                : { model: 'open-model', stream: true, max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] })
+              const { finished, text } = await readToTheEnd((onResponse) => send(path, Buffer.byteLength(body), onResponse), last, body)
+              assert.match(text, /an answer/)
+              assert.equal(finished, then === null)
+            })
+          }
+        }
+      }
+    }
+  } finally {
+    await systemProxy.stop()
+    await gateway.stop()
+    accounting.dispose()
+    store.close()
+    buyer.closeAllConnections()
+    await new Promise<void>((resolve) => buyer.close(() => resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})

@@ -252,7 +252,7 @@ describe('Desktop chat: how a streamed answer ended', () => {
       const { reply, sellerCalls } = await chat(protocol, text + end, refused, { http10: true });
       expect(sellerCalls).toBe(1);
       expect(reply.stopReason).toBe('error');
-      expect(reply.errorMessage).toContain('failed verification');
+      expect(reply.errorMessage).toContain('The seller did not finish the answer');
       const whole = await chat(protocol, text + end, undefined, { http10: true });
       expect(whole.reply.stopReason).toBe('stop');
     });
@@ -379,6 +379,24 @@ describe('Desktop chat: how a streamed answer ended', () => {
       expect(reply.errorMessage).toContain('The seller did not finish the answer');
       expect(reachedEnd).toBe(false);
     }, 20_000);
+  }
+
+  // What of a seller's error survives translation is told; the word the chat repeats a request on is not.
+  for (const [label, error, told] of [
+    ['in a list', ['invalid input'], 'invalid input'],
+    ['that says why, with a code of server_error', { code: 'server_error', message: 'invalid input' }, 'invalid input'],
+    ['of a code no Responses client gets', { code: 'unknown_vendor_code' }, 'The seller did not finish the answer'],
+    ['of nothing any client gets', { note: 'invalid input' }, 'The seller did not finish the answer'],
+  ] as const) {
+    it(`openai-responses, translated from openai-chat-completions: half, then an error ${label}: one request, and an error`, async () => {
+      const { reply, sellerCalls, later } = await chat('openai-responses', `${ANSWERS['openai-chat-completions'].text}data: ${JSON.stringify({ error })}\n\n`, undefined, { seller: 'openai-chat-completions' });
+      expect(reply.stopReason).toBe('error');
+      expect(reply.errorMessage).toContain(told);
+      expect(reply.errorMessage).not.toContain('server_error');
+      expect(JSON.stringify(reply.content)).toContain('an answer');
+      expect(sellerCalls).toBe(1);
+      expect(later().sellerCalls).toBe(1);
+    });
   }
 
   for (const [label, failure] of [['response.failed with empty data', 'event: response.failed\ndata: {}\n\n'], ['an error with no type', 'event: error\ndata: {"message":"x"}\n\n']] as const) {

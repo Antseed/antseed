@@ -10,9 +10,9 @@ export const ANTSEED_STREAMING_RESPONSE_HEADER = 'x-antseed-streaming';
  */
 export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
 /**
- * `1` holds back the last events of a streamed answer until the buyer knows how the stream ended: a failure
- * after them then comes as an error event in their place. For clients that cannot read the reply's trailers,
- * such as Fetch, and read it to its end. The buyer reads it; no seller gets it.
+ * `1` makes the buyer end a streamed answer that failed with an error event the client can read, never with a dropped
+ * connection, on which some clients repeat the request. The answer's last events wait until the buyer knows how the
+ * stream ended, as in every streamed completion. The buyer reads it; no seller gets it.
  */
 export const ANTSEED_HOLD_STREAM_END_HEADER = 'x-antseed-hold-stream-end';
 export const VIDEO_DOWNLOAD_STREAM_HEADER = 'x-antseed-video-download';
