@@ -364,8 +364,13 @@ test('nobody pays for a request that gets no answer, and only the operator learn
     await refused(/^gateway did not answer a sold request: payer=alice /)
   }
   assert.match(logged.at(-1)!, /longer than 4194304 bytes$/)
-  // An answer that cannot be kept could not be sent again.
+  // Answers take up a gigabyte at most.
   answers.buyer = buyer
+  assert.equal(store.soldAnswerBytes(), '{"id":1,"choices":[{"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}]}'.length)
+  const bytes = t.mock.method(GatewayStore.prototype, 'soldAnswerBytes', () => 1024 ** 3)
+  await refused(/the stored answers take up 1073741824 bytes$/)
+  bytes.mock.restore()
+  // An answer that cannot be kept could not be sent again.
   store.database.exec("CREATE TRIGGER full BEFORE INSERT ON sold_answers BEGIN SELECT RAISE(ABORT, 'disk full'); END")
   await refused(/disk full$/)
   store.database.exec('DROP TRIGGER full')

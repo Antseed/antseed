@@ -31,6 +31,8 @@ const MAX_SALES = 100
 const MAX_UNPAID_ANSWERS = 4
 /** A longer response is no answer to a sold request, whose output is limited. */
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024
+/** Nothing more is sold while the stored answers take up this much: they must not fill the disk, which the gateway needs for its other data. */
+const MAX_STORED_BYTES = 1024 ** 3
 /** Told to a client that gets no answer; the log says why. */
 const REQUEST_FAILED = "The request can't be answered now. Send it again, with the same PAYMENT-SIGNATURE if it had one. Sign a new payment only if that one has expired without charging your wallet."
 const CLIENT_LEFT = 'the client has left before it paid'
@@ -307,6 +309,7 @@ export class X402Requests {
       sendError(res, 429, 'rate_limit_error', 'too_many_unpaid_requests', `This payer has ${MAX_UNPAID_ANSWERS} other requests that are not paid for. Wait for them, or send one again to pay for it.`)
       return null
     }
+    if (this._store.soldAnswerBytes() >= MAX_STORED_BYTES) throw new Error(`the stored answers take up ${MAX_STORED_BYTES} bytes`)
     sale.answering = true
     const answer = await this._askGateway(payer, request, gateway)
     const { status, headers, body } = answer

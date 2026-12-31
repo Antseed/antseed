@@ -850,6 +850,10 @@ export class GatewayStore {
     `, payer, termsHash, this._now() - SOLD_REQUEST_TTL_MS, this._now() - PAYMENT_OPEN_MS)
   }
 
+  soldAnswerBytes(): number {
+    return this._stmt('SELECT COALESCE(SUM(LENGTH(answer)), 0) FROM sold_answers').pluck().get() as number
+  }
+
   insertUnpaidAnswer(payer: string, requestHash: string, termsHash: string, answer: Buffer): number {
     return Number(this._stmt('INSERT INTO sold_answers (payer, request_hash, terms_hash, created_at, answer) VALUES (?, ?, ?, ?, ?)')
       .run(payer, requestHash, termsHash, this._now(), answer).lastInsertRowid)
