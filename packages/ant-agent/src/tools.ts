@@ -282,15 +282,14 @@ export function stripInternalToolCalls(
     if (!Array.isArray(choices)) return responseBody;
     const cleaned = choices.map(choice => {
       const calls = choice?.message?.tool_calls as ({ function?: { name?: unknown } } | null)[] | undefined;
-      if (!Array.isArray(calls) || !calls.some(tc => isInternal(tc?.function))) return choice;
-      const msg: Record<string, unknown> = { ...choice?.message };
-      msg.tool_calls = calls.filter(tc => !isInternal(tc?.function));
-      if ((msg.tool_calls as unknown[]).length === 0) {
-        delete msg.tool_calls;
-        const endedForTool = choice?.finish_reason === 'tool_calls' || choice?.finish_reason === 'function_call';
-        return { ...choice, message: msg, ...(endedForTool ? { finish_reason: 'stop' } : {}) };
-      }
-      return { ...choice, message: msg };
+      if (!Array.isArray(calls)) return choice;
+      const buyerCalls = calls.filter(tc => !isInternal(tc?.function));
+      if (buyerCalls.length === calls.length) return choice;
+      if (buyerCalls.length > 0) return { ...choice, message: { ...choice?.message, tool_calls: buyerCalls } };
+      const message = { ...choice?.message };
+      delete message.tool_calls;
+      const endedForTool = choice?.finish_reason === 'tool_calls' || choice?.finish_reason === 'function_call';
+      return { ...choice, message, ...(endedForTool ? { finish_reason: 'stop' } : {}) };
     });
     return cleaned.some((choice, index) => choice !== choices[index]) ? { ...responseBody, choices: cleaned } : responseBody;
   }

@@ -305,17 +305,17 @@ describe('ant-agent usage and framing regressions', () => {
   });
 
   /** A provider that sends its JSON answers through the stream callbacks too. */
-  function streamingJson(specs: { body: string; type?: string; status?: number }[]): Provider {
+  function streamingJson(specs: { body: string; type?: string | null; status?: number; at?: number }[]): Provider {
     let i = 0;
     return {
       ...scripted([]),
       handleRequestStream: async (req, callbacks) => {
-        const { body, type = 'application/json', status = 200 } = specs[i++]!;
-        const start = { requestId: req.requestId, statusCode: status, headers: { 'Content-Type': type }, body: new Uint8Array(0) };
+        const { body, type = 'application/json', status = 200, at = 9 } = specs[i++]!;
+        const start = { requestId: req.requestId, statusCode: status, headers: (type === null ? {} : { 'Content-Type': type }) as Record<string, string>, body: new Uint8Array(0) };
         callbacks.onResponseStart(start);
         const data = encoder.encode(body);
-        callbacks.onResponseChunk({ requestId: req.requestId, data: data.slice(0, 9), done: false });
-        callbacks.onResponseChunk({ requestId: req.requestId, data: data.slice(9), done: true });
+        callbacks.onResponseChunk({ requestId: req.requestId, data: data.slice(0, at), done: false });
+        callbacks.onResponseChunk({ requestId: req.requestId, data: data.slice(at), done: true });
         return { ...start, body: data };
       },
     };
@@ -466,12 +466,11 @@ describe('ant-agent usage and framing regressions', () => {
     expect(text).toContain(`"content":"${expected}"`);
   });
 
-  it.each([['length', 6600], ['error', 0]])('a late chat JSON answer with an empty tool call list still ends with "%s"', async (reason, price) => {
-    const { req, received, text } = await run(scripted([{ body: chatRound }, { body: jsonOf({ role: 'assistant', content: 'It is', tool_calls: [] }, reason), stream: false }]), PATHS.chat);
-    expect(text).toContain(`"finish_reason":"${reason}"`);
+  it('a late chat JSON answer with an empty tool call list still ends with "length"', async () => {
+    const { req, received, text } = await run(scripted([{ body: chatRound }, { body: jsonOf({ role: 'assistant', content: 'It is', tool_calls: [] }, 'length'), stream: false }]), PATHS.chat);
+    expect(text).toContain('"finish_reason":"length"');
     expect(text).not.toContain('"finish_reason":"stop"');
-    if (price) expect(cost(req.body, received)).toBe(price);
-    else expect(cost(req.body, received)).toBeLessThan(6600);
+    expect(cost(req.body, received)).toBe(6600);
   });
 
   /** Every call, or with `onlyLast` the last one, comes whole with the start of its stream, or all but its last `rest` bytes. */
@@ -607,14 +606,148 @@ describe('ant-agent usage and framing regressions', () => {
     expect(cost(req.body, received)).toBe(6600);
   });
 
-  it('JSON streamed without a content type is returned as it was sent, so buyer and seller bill the same bytes', async () => {
-    const answerOf = (block: unknown) => JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', content: [block], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } });
-    const { returned, text } = await run(streamingJson([
-      { body: answerOf({ type: 'tool_use', id: 'tu_1', name: 'antseed_load_knowledge', input: { name: 'facts' } }), type: '' },
-      { body: answerOf({ type: 'text', text: 'It is 42.' }), type: '' },
-    ]), PATHS.messages);
+  const usageIn = (req: SerializedHttpRequest, body: Uint8Array) => usageForBilling(req.body, { statusCode: 200, body }).usage;
+  const jsonAnswerOf = {
+    chat: jsonAnswer,
+    messages: JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'It is 42.' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } }),
+    responses: JSON.stringify({ id: 'r1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is 42.' }] }], usage: { input_tokens: 1000, output_tokens: 20 } }),
+  };
+  const FORMATS = ['chat', 'messages', 'responses'] as const;
+  // The first chunk is a part of the JSON, only the white space before it, or empty.
+  const UNLABELED = FORMATS.flatMap((format) => ([['none', null], ['an empty one', '']] as const).flatMap(([name, type]) => [9, 2, 0].map((at) => [format, name, at, type] as const)));
+
+  it.each(UNLABELED)('JSON streamed without a content type costs every call (%s, type: %s, first chunk: %i bytes)', async (format, _name, at, type) => {
+    for (const maxIterations of [5, 1]) {
+      const specs = [jsonRoundOf[format], jsonAnswerOf[format]].map((json) => ({ body: `\n ${json}`, type, at }));
+      const { req, starts, returned, received, text, ends } = await run(streamingJson(specs), PATHS[format], maxIterations);
+      expect(starts.map(({ headers }) => headers)).toEqual([type === null ? {} : { 'Content-Type': type }]);
+      expect(usageIn(req, received)).toMatchObject({ inputTokens: 2000, outputTokens: 40 });
+      expect(JSON.parse(text)).toMatchObject({ usage: format === 'chat' ? { prompt_tokens: 2000, completion_tokens: 40 } : { input_tokens: 2000, output_tokens: 40 } });
+      expect(text).toContain('It is 42.');
+      expect(text).not.toContain('antseed_');
+      expect(decoder.decode(returned.body)).toBe(text);
+      expect(ends).toBe(1);
+    }
+  });
+
+  it.each(UNLABELED)('JSON without a content type reaches a buyer whose stream has begun as events, and costs every call (%s, type: %s, first chunk: %i bytes)', async (format, _name, at, type) => {
+    const round = { chat: chatRound, messages: messagesRound, responses: responsesRound }[format];
+    const answer = { chat: chatAnswer, messages: messagesAnswer, responses: responsesAnswer }[format];
+    const json = (body: string) => ({ body: `\n ${body}`, type, at });
+    for (const later of [[json(jsonAnswerOf[format])], [json(jsonRoundOf[format]), json(jsonAnswerOf[format])], [json(jsonRoundOf[format]), { body: answer, type: SSE }]]) {
+      for (const maxIterations of [5, later.length]) {
+        const { req, starts, returned, received, text, ends } = await run(streamingJson([{ body: round, type: SSE }, ...later]), PATHS[format], maxIterations);
+        expect(starts).toHaveLength(1);
+        expect(usageIn(req, received)).toMatchObject({ inputTokens: 1000 * (later.length + 1), outputTokens: 20 * (later.length + 1) });
+        expect(text).toContain('It is 42.');
+        expect(text).not.toContain('antseed_');
+        // Every line belongs to an event: no raw JSON.
+        expect(text.split('\n').filter((line) => line !== '' && !/^(event|data): /.test(line))).toEqual([]);
+        expect(decoder.decode(returned.body)).toBe(text);
+        expect(ends).toBe(1);
+      }
+    }
+  });
+
+  it.each(FORMATS)('events without a content type still arrive while the call goes on (%s)', async (format) => {
+    const round = { chat: chatRound, messages: messagesRound, responses: responsesRound }[format];
+    const [answer, rest] = [{ chat: chatAnswer, messages: messagesAnswer, responses: responsesAnswer }[format]].flatMap((body) => [body.slice(0, body.indexOf('It is 42.')), body.slice(body.indexOf('It is 42.'))]);
+    const seen: string[] = [];
+    let calls = 0;
+    const inner: Provider = {
+      ...scripted([]),
+      handleRequestStream: async (req, callbacks) => {
+        const isLast = ++calls === 2;
+        const parts = isLast ? [': keep-alive\n\n', answer!, rest!] : ['\n', round];
+        const start = { requestId: req.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
+        callbacks.onResponseStart(start);
+        for (const part of parts) {
+          callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(part), done: false });
+          if (isLast && part !== rest) seen.push('keep-alive');
+        }
+        callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return { ...start, body: encoder.encode(parts.join('')) };
+      },
+    };
+    const req = makeReq(PATHS[format]);
+    const chunks: Uint8Array[] = [];
+    const returned = await new AntAgentProvider(inner, agent).handleRequestStream!(req, {
+      onResponseStart: () => { seen.push('start'); },
+      onResponseChunk: ({ data }) => { chunks.push(data); if (decoder.decode(data).includes('keep-alive')) seen.push('sent'); },
+    });
+    expect(seen.slice(0, 3)).toEqual(['start', 'sent', 'keep-alive']);
+    const text = decoder.decode(Buffer.concat(chunks));
     expect(text).toContain('It is 42.');
-    expect(decoder.decode(returned.body)).toBe(text);
+    expect(text).not.toContain('antseed_');
+    expect(usageIn(req, returned.body)).toMatchObject({ inputTokens: 2000, outputTokens: 40 });
+  });
+
+  it.each([[200, jsonAnswer], [400, '{"error":{"message":"bad request"}}']])('one JSON answer without a content type arrives byte for byte (%s)', async (status, body) => {
+    for (const maxIterations of [5, 0]) {
+      const { starts, returned, text, ends } = await run(streamingJson([{ body, status, type: null }]), PATHS.chat, maxIterations);
+      expect(starts.map(({ statusCode }) => statusCode)).toEqual([status]);
+      expect(text).toBe(body);
+      expect(decoder.decode(returned.body)).toBe(body);
+      expect(ends).toBe(1);
+    }
+  });
+
+  it('a start without a content type waits for the outcome of a call that sends nothing', async () => {
+    // One that breaks off leaves the buyer with one whole answer, the retry's. One that only returns its answer gets that sent.
+    for (const breaks of [true, false]) {
+      let calls = 0;
+      const inner: Provider = {
+        ...scripted([{ body: jsonAnswer }]),
+        handleRequestStream: async (req, callbacks) => {
+          const isLast = ++calls === 2;
+          const start = { requestId: req.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) };
+          callbacks.onResponseStart(start);
+          const body = encoder.encode(isLast ? jsonAnswer : jsonRound);
+          if (isLast && breaks) throw new Error('upstream closed the connection');
+          if (!isLast) callbacks.onResponseChunk({ requestId: req.requestId, data: body, done: true });
+          return { ...start, body };
+        },
+      };
+      const { req, starts, received, text, ends } = await run(inner, PATHS.chat);
+      expect(starts).toHaveLength(1);
+      expect(JSON.parse(text)).toMatchObject({ choices: [{ message: { content: 'It is 42.' } }] });
+      expect(usageIn(req, received)).toMatchObject({ inputTokens: 2000, outputTokens: 40 });
+      expect(ends).toBe(1);
+    }
+  });
+
+  const failedChoices = {
+    'an error as its finish reason': [{ index: 0, message: { role: 'assistant', content: 'It is' }, finish_reason: 'error' }],
+    'an error of its own': [{ index: 0, message: { role: 'assistant', content: 'It is' }, finish_reason: null, error: { code: 502, message: 'overloaded' } }],
+    'an error next to a whole answer': [{ index: 0, message: { role: 'assistant', content: 'It is 42.' }, finish_reason: 'stop' }, { index: 1, message: { role: 'assistant', content: 'It is' }, finish_reason: 'error' }],
+  };
+  it.each(Object.entries(failedChoices))('a chat answer in JSON with %s ends an open stream as a failure and is not charged', async (_name, choices) => {
+    const failed = JSON.stringify({ id: 'c1', choices, ...chatUsage });
+    /** Its last call returns the failed answer, or breaks off after the headers and gets it from the retry. */
+    const failing = (breaks: boolean): Provider => {
+      const { handleRequestStream, ...inner } = scripted([{ body: chatRound }, { body: failed, stream: false }]);
+      let calls = 0;
+      return {
+        ...inner,
+        handleRequestStream: async (req, callbacks) => {
+          if (++calls === 1 || !breaks) return handleRequestStream!(req, callbacks);
+          callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': SSE }, body: new Uint8Array(0) });
+          throw new Error('upstream closed the connection');
+        },
+      };
+    };
+    for (const breaks of [false, true]) {
+      for (const maxIterations of [5, 1]) {
+        const { starts, returned, text, ends } = await run(failing(breaks), PATHS.chat, maxIterations);
+        expect(starts.map(({ statusCode }) => statusCode)).toEqual([200]);
+        expect(returned.statusCode).toBe(502);
+        expect(text).toContain('The model call failed');
+        expect(text).not.toContain('It is');
+        // The only counts are those of the round before, as an estimate.
+        for (const [, usage] of text.matchAll(/"usage":(\{[^}]*\})/g)) expect(JSON.parse(usage!)).toMatchObject({ estimated: true });
+        expect(ends).toBe(1);
+      }
+    }
   });
 
   const bothTools = jsonOf({ role: 'assistant', content: null, tool_calls: [chatTool, { ...chatTool, id: 'call_2', function: { name: 'get_weather', arguments: '{}' } }] }, 'tool_calls');
@@ -704,12 +837,12 @@ describe('ant-agent usage and framing regressions', () => {
   }
 
   /** The body a request with `limits` is answered with, by the buffered loop and by the streaming one. */
-  async function answersTo(format: 'chat' | 'messages' | 'responses', limits: Limits, each: number, rounds: number) {
+  async function answersTo(format: 'chat' | 'messages' | 'responses', limits: Limits, each: number, rounds: number, maxIterations = rounds) {
     const req = makeReq(PATHS[format]);
     req.body = encoder.encode(JSON.stringify({ ...JSON.parse(decoder.decode(req.body)), ...limits }));
     return Promise.all([false, true].map(async (isStream) => {
       const { inner, requests } = writing(format, each, rounds);
-      const provider = new AntAgentProvider(inner, agent, { maxIterations: rounds });
+      const provider = new AntAgentProvider(inner, agent, { maxIterations });
       const chunks: Uint8Array[] = [];
       const returned = isStream ? await provider.handleRequestStream!(req, { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } }) : await provider.handleRequest(req);
       const body = isStream ? new Uint8Array(Buffer.concat(chunks)) : returned.body;
@@ -736,8 +869,8 @@ describe('ant-agent usage and framing regressions', () => {
         expect(text).toContain('It is 42.');
         // Every call may write as much as the buyer allowed: any of them can be the answer.
         for (const request of requests) expect(request).toMatchObject(limits);
-        // The model is told to answer only where the budget ends the loop.
-        expect(requests.map(({ tool_choice }) => tool_choice).filter(Boolean)).toEqual(rounds > 2 ? [format === 'messages' ? { type: 'none' } : 'none'] : []);
+        // Only the last call is told to answer.
+        expect(requests.map(({ tool_choice }) => tool_choice)).toEqual([...Array(calls - 1).fill(undefined), format === 'messages' ? { type: 'none' } : 'none']);
       }
     }
   });
@@ -746,7 +879,6 @@ describe('ant-agent usage and framing regressions', () => {
     passMinutes();
     for (const { requests, usage } of await answersTo(format, limits, each / 5, 5)) {
       expect(requests).toHaveLength(6);
-      expect(requests.at(-1)).not.toHaveProperty('tool_choice');
       expect(usage.outputTokens).toBe(6 * each / 5);
     }
   });
@@ -764,6 +896,28 @@ describe('ant-agent usage and framing regressions', () => {
       expect(requests.at(-1)!.tools).toHaveLength(1);
       expect(text).toContain('It is 42.');
       expect(usage).toMatchObject({ inputTokens: 40, outputTokens: 400 });
+    }
+  });
+
+  const weather = {
+    chat: { type: 'function', function: { name: 'get_weather', parameters: {} } },
+    responses: { type: 'function', name: 'get_weather', parameters: {} },
+    messages: { name: 'get_weather', input_schema: {} },
+  };
+  it.each((['chat', 'responses', 'messages'] as const).flatMap((format) => [1, 0].flatMap((maxIterations) => [true, false].map((hasOwn) => [format, maxIterations, hasOwn] as const))))('a model that calls the agent\'s tool whenever it can still answers after the last allowed round, and every call is billed (%s, %i rounds, buyer tools: %s)', async (format, maxIterations, hasOwn) => {
+    const auto = format === 'messages' ? { type: 'auto' } : 'auto';
+    const none = format === 'messages' ? { type: 'none' } : 'none';
+    const own = hasOwn ? { tools: [weather[format]], tool_choice: auto } : {};
+    passMinutes();
+    for (const { requests, text, usage } of await answersTo(format, own, 20, 99, maxIterations)) {
+      expect(requests).toHaveLength(maxIterations + 1);
+      const last = requests.at(-1)!;
+      if (hasOwn) expect(last).toMatchObject(own);
+      if (hasOwn) expect(last.tools).toHaveLength(1);
+      else expect(last.tool_choice).toEqual(none);
+      expect(text).toContain('It is 42.');
+      expect(text).not.toContain('antseed_');
+      expect(usage).toMatchObject({ inputTokens: 10 * requests.length, outputTokens: 20 * requests.length });
     }
   });
 

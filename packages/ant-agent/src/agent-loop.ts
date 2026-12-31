@@ -21,7 +21,7 @@ import {
   withoutAgentTools,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { isEventStream, parseSSEResponse, readEvent, separateEvents, SSE_EVENT_DELIMITER, type Item } from './sse-parser.js';
+import { createSseEventBuffer, isEventStream, parseSSEResponse, readEvent, type Item, type SseEventBuffer } from './sse-parser.js';
 import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
@@ -67,50 +67,6 @@ function debugLog(...args: unknown[]): void {
 }
 
 /**
- * Re-frame raw network chunks into complete SSE events.
- *
- * Network chunk boundaries don't align with SSE event boundaries, so a chunk
- * can end in the middle of an event. Suppression and message-envelope checks
- * must only ever see (and forward) whole events: buffering partial events
- * across chunks prevents a truncated event from reaching the buyer and a
- * legitimate event tail from being glued to (or dropped with) the next chunk.
- */
-function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: () => string[] } {
-  const streamDecoder = new TextDecoder();
-  let buffer = '';
-
-  function drain(final: boolean): string[] {
-    const events: string[] = [];
-    for (;;) {
-      const match = SSE_EVENT_DELIMITER.exec(buffer);
-      if (!match) break;
-      const end = match.index + match[0].length;
-      // A trailing CR may be the first half of a CRLF split across chunks;
-      // wait for the next chunk so its LF stays with this event.
-      if (!final && end === buffer.length && buffer.endsWith('\r')) break;
-      events.push(buffer.slice(0, end));
-      buffer = buffer.slice(end);
-    }
-    if (final && buffer.length > 0) {
-      events.push(buffer);
-      buffer = '';
-    }
-    return events;
-  }
-
-  return {
-    push: (data: Uint8Array): string[] => {
-      buffer += streamDecoder.decode(data, { stream: true });
-      return drain(false);
-    },
-    flush: (): string[] => {
-      buffer += streamDecoder.decode();
-      return drain(true);
-    },
-  };
-}
-
-/**
  * Forward one raw network chunk as whole SSE events through an event-level
  * filter. Empty keep-alive chunks pass through untouched; nonempty fragments
  * stay buffered until an event completes so a partial event never reaches the
@@ -120,7 +76,7 @@ function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: 
  */
 function forwardChunkAsEvents(
   chunk: SerializedHttpResponseChunk,
-  eventBuffer: { push: (data: Uint8Array) => string[]; flush: () => string[] },
+  eventBuffer: SseEventBuffer,
   forwardEvent: (event: string) => void,
   forwardRaw: (chunk: SerializedHttpResponseChunk) => void,
 ): void {
@@ -128,7 +84,7 @@ function forwardChunkAsEvents(
     ...(chunk.data.length > 0 ? eventBuffer.push(chunk.data) : []),
     ...(chunk.done ? eventBuffer.flush() : []),
   ];
-  for (const event of events.flatMap(separateEvents)) forwardEvent(event);
+  for (const event of events) forwardEvent(event);
   if (chunk.data.length === 0) {
     // Empty keep-alive or terminal marker — no new payload to frame, but a
     // terminal chunk may still flush a nonempty unterminated tail buffered
@@ -238,9 +194,9 @@ export async function runAgentLoop(
     body = appendToolLoop(body, responseBody, results, format);
   }
 
-  // Out of iterations or output budget — one final call
+  // Out of iterations (maxIterations can be 0) or output budget — one final call, which no tool round follows
   debugLog(`${reqTag}: tool rounds ended after ${usage.calls} of ${maxIterations}, making final call`);
-  if (!usage.hasRoomForRound()) body = withoutAgentTools(body, format);
+  body = withoutAgentTools(body, format);
   const finalReq: SerializedHttpRequest = {
     ...req,
     body: encoder.encode(JSON.stringify(body)),
@@ -272,9 +228,9 @@ export async function runAgentLoopStream(
   /** The headers of the event stream the buyer receives, once it started. */
   let streamHeaders: Record<string, string> | undefined;
   let messageStartSent = false;
-  const onResponseStart = (res: SerializedHttpResponse, end: AnswerEnd): void => {
-    if (headerValue(res.headers, 'content-type').toLowerCase().includes('json')) end.jsonStart = res;
-    if (end.jsonStart || streamHeaders) return;
+  const startResponse = (res: SerializedHttpResponse, end: AnswerEnd, isJson: boolean): void => {
+    if (isJson) end.jsonStart = res;
+    if (isJson || streamHeaders) return;
     streamHeaders = res.headers;
     const start = { ...res, body: new Uint8Array(0) };
     sent.push(start.body);
@@ -284,7 +240,21 @@ export async function runAgentLoopStream(
   const streamCall = async (send: (callbacks: ProviderStreamCallbacks) => Promise<SerializedHttpResponse>, end: AnswerEnd, forwardEvent: (event: string) => void, isSuppressing = (): boolean => false): Promise<SerializedHttpResponse> => {
     const eventBuffer = createSseEventBuffer();
     let isDone = false;
+    /** The start of a call that names no content type, and its chunks until their text tells JSON from events. */
+    let unlabeled: { start: SerializedHttpResponse; chunks: SerializedHttpResponseChunk[] } | undefined;
+    const label = (body: Uint8Array): void => {
+      const { start, chunks } = unlabeled!;
+      unlabeled = undefined;
+      startResponse(start, end, decoder.decode(body).trimStart().startsWith('{'));
+      chunks.forEach(onResponseChunk);
+    };
     const onResponseChunk = (chunk: SerializedHttpResponseChunk): void => {
+      if (unlabeled) {
+        unlabeled.chunks.push(chunk);
+        const received = Buffer.concat(unlabeled.chunks.map(({ data }) => data));
+        if (decoder.decode(received).trim() !== '') label(received);
+        return;
+      }
       if (end.jsonStart) return;
       isDone ||= chunk.done;
       end.isUsed ||= chunk.done || chunk.data.length > 0;
@@ -296,15 +266,19 @@ export async function runAgentLoopStream(
     };
     const response = await send({
       onResponseStart: (res) => {
-        onResponseStart(res, end);
+        const contentType = headerValue(res.headers, 'content-type').toLowerCase();
+        if (contentType) startResponse(res, end, contentType.includes('json'));
+        else unlabeled = { start: res, chunks: [] };
         if (res.body?.length > 0) onResponseChunk({ requestId: req.requestId, data: res.body, done: false });
       },
       onResponseChunk,
     });
+    // Nothing was sent that tells what the call answers in: what it returned does.
+    if (unlabeled) label(response.body);
     // A buyer whose stream has begun also gets the events of a call that only returned them.
     if (streamHeaders && !end.isUsed && !end.jsonStart && response.statusCode < 400 && isEventStream(response.body)) onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
     // Without a done chunk, what follows the last blank line is still to be sent.
-    if (!isDone) for (const event of eventBuffer.flush().flatMap(separateEvents)) forwardEvent(event);
+    if (!isDone) for (const event of eventBuffer.flush()) forwardEvent(event);
     return response;
   };
   /** End the loop with a call's response. One without events, after the stream began, is delivered as events. One that `isHidden` in part still has to end its stream. */
@@ -398,9 +372,9 @@ export async function runAgentLoopStream(
     body = appendToolLoop(body, responseBody, results, format);
   }
 
-  // Out of iterations (maxIterations can be 0) or output budget — one final streaming call
+  // Out of iterations (maxIterations can be 0) or output budget — one final streaming call, which no tool round follows
   debugLog(`${reqTag}: tool rounds ended after ${usage.calls} of ${maxIterations}, making final streaming call`);
-  if (!usage.hasRoomForRound()) body = withoutAgentTools(body, format);
+  body = withoutAgentTools(body, format);
   const { response, end, isHidden, isRetry } = await callModel(true);
   return finish(response, end, isHidden, isRetry);
 }

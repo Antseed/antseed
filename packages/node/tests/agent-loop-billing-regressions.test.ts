@@ -460,16 +460,55 @@ describe('agent loop billing and framing regressions', () => {
   const small = (protocol: keyof typeof OPENING, isLast: boolean) => OPENING[protocol].call(isLast).replaceAll(String(LARGE), '1000');
   const VERIFIED = { verified: true, verificationError: null };
 
-  it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an agent request (%s) whose last call returns JSON that is no answer costs nothing', async (protocol) => {
-    const { answers, spent, signed, settled, responseAuths } = await paidLoop(protocol, [small(protocol, false), '{"error":{"message":"rejected"}}']);
+  const REJECTED = '{"error":{"message":"rejected"}}';
+  const FAILED_CHOICE = JSON.stringify({ id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: 'It is' }, finish_reason: 'error' }], usage: { prompt_tokens: 1000, completion_tokens: 20 } });
+  it.each([
+    ...(Object.keys(OPENING) as (keyof typeof OPENING)[]).map((protocol) => [protocol, 'an error', REJECTED] as const),
+    ['openai-chat-completions', 'a choice that failed, with usage', FAILED_CHOICE] as const,
+  ])('an agent request (%s) whose last call returns JSON with %s costs nothing', async (protocol, _name, json) => {
+    const { answers, spent, signed, settled, responseAuths } = await paidLoop(protocol, [small(protocol, false), json]);
     for (const res of answers) {
       expect(res.statusCode).toBe(200);
       expect(decoder.decode(res.body)).toContain('The model call failed');
+      expect(decoder.decode(res.body)).not.toContain('It is');
     }
     expect(responseAuths).toEqual([VERIFIED, VERIFIED]);
     expect({ spent, settled }).toEqual({ spent: 0n, settled: 0n });
     // The seller asked for nothing beyond what opened the channel.
     expect(signed).toBe(0n);
+  });
+
+  it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an agent request (%s) whose model calls the agent\'s tool as long as it is offered is answered after the last round, and every call is paid', async (protocol) => {
+    const requests: Record<string, unknown>[] = [];
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      protocol,
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        const request = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
+        requests.push(request);
+        const isOffered = JSON.stringify(request.tools ?? []).includes(TOOL) && !JSON.stringify(request.tool_choice ?? '').includes('none');
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: encoder.encode(small(protocol, !isOffered)) };
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: res.body, done: true });
+        return res;
+      },
+    });
+    const question = [{ role: 'user', content: 'hi' }];
+    const res = await h.buyerHandler.sendRequest(
+      h.peer,
+      { requestId: 'req-1', method: 'POST', path: OPENING[protocol].path, headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' }, body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, ...(protocol === 'openai-responses' ? { input: question } : { messages: question }) })) },
+      { onResponseStart() {}, onResponseChunk() {} },
+    );
+    await h.settle();
+    const text = decoder.decode(res.body);
+    expect(text).toContain('It is 42.');
+    expect(text).not.toContain(TOOL);
+    // Five rounds and the answer.
+    expect(requests).toHaveLength(6);
+    expect(h.responseAuths).toEqual([VERIFIED]);
+    expect(h.seller.getCumulativeSpend(h.channelId())).toBe(6n * 3300n);
+    expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(6n * 3300n);
   });
 
   it('usage of a failed chat tool round that the buyer saw is not charged', async () => {

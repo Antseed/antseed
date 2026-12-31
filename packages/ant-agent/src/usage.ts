@@ -1,6 +1,6 @@
 import { extractReportedUsage, extractUsage, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol, type TokenUsage } from '@antseed/api-adapter';
 import { boundedUsage, outputBudget, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { answerEvents, eventsOf, eventText, failureEvent, isEventStream, isItem, parseObject, parseSSEResponse, readEvent, resultOf, separateEvents, SSE_EVENT_DELIMITER, withLineFeeds, type Item as Json } from './sse-parser.js';
+import { answerEvents, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isItem, parseObject, parseSSEResponse, readEvent, resultOf, withLineFeeds, type Item as Json, type SseEvent } from './sse-parser.js';
 import { callsOnlyAgentTools, isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 /** Tokens the way a request is priced: fresh input, cached input and output, counted apart. `written` is the part of `fresh` written to a cache, `reasoning` the part of `output` spent on it: NaN if a call did not say. */
@@ -21,9 +21,6 @@ const WRITTEN: Record<RequestFormat, (tokens: Tokens, kept: Record<string, Json 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/** The place after an event's blank line. */
-const AFTER_EVENT = new RegExp(`(?<=${SSE_EVENT_DELIMITER.source})`);
-
 /** `event` with `payload` as its data, in one line. Its other lines stay, and a `[DONE]` next to the data follows in an event of its own: readers take an event's data as one JSON value. */
 function withPayload(event: string, payload: Json): string {
   let line = `data: ${JSON.stringify(payload)}`;
@@ -36,18 +33,22 @@ function withPayload(event: string, payload: Json): string {
   return readEvent(event).data.includes('[DONE]') ? `${text}data: [DONE]${eol}${eol}` : text;
 }
 
+/** An event's text, and how it reads. */
+interface ReadText { text: string; read: SseEvent }
+
 /** `event` with every payload changed by `change`, or as it is if that changes none. Data lines that don't form one payload are read one by one, as buyer and seller read them to bill. */
-function changePayloads(event: string, change: (payload: Json) => Json): string {
-  const { payload } = readEvent(event);
-  if (payload) {
-    const changed = change(payload);
-    return changed === payload ? event : withPayload(event, changed);
+function changePayloads(event: string, change: (payload: Json) => Json): ReadText {
+  const read = readEvent(event);
+  if (read.payload) {
+    const payload = change(read.payload);
+    return payload === read.payload ? { text: event, read } : { text: withPayload(event, payload), read: { ...read, payload, payloads: [payload] } };
   }
-  return event.replace(/^data:([^\r\n]*)/gm, (line, data: string) => {
+  const text = event.replace(/^data:([^\r\n]*)/gm, (line, data: string) => {
     const each = parseObject(data);
     const changed = each && change(each);
     return changed === each ? line : `data: ${JSON.stringify(changed)}`;
   });
+  return { text, read: text === event ? read : readEvent(text) };
 }
 
 /** Whether a payload of a Responses stream has a call of one of the agent's tools. The tool's name alone is none: an upstream can repeat the request's tools in its events. */
@@ -66,7 +67,7 @@ export const withoutAgentRequest = (event: string, instructions: unknown): strin
   if (!repeatsTools && !repeatsPrompt) return payload;
   const cleaned = { ...response, ...(repeatsTools ? { tools } : {}), ...(repeatsPrompt ? { instructions: instructions ?? null } : {}) };
   return response === payload ? cleaned : { ...payload, response: cleaned };
-});
+}).text;
 
 /** Whether an SSE event opens an answer, by its own name or type: its text can quote either. */
 export function isStart(event: string): boolean {
@@ -88,8 +89,8 @@ export function hasContent(event: string): boolean {
 /** Whether a payload's type, or an event's name, is that of a failure. */
 const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|cancelled))$/.test(String(type));
 
-/** Whether a chat choice finishes with an error, which some upstreams send in place of an error event. */
-const hasFailedChoice = (payload: Json | undefined): boolean => Array.isArray(payload?.choices) && payload.choices.some((choice) => isItem(choice) && choice.finish_reason === 'error');
+/** Whether a chat choice reports an error or finishes with one, which some upstreams send in place of an error of the whole answer. */
+const hasFailedChoice = (payload: Json | undefined): boolean => Array.isArray(payload?.choices) && payload.choices.some((choice) => isItem(choice) && (choice.finish_reason === 'error' || isItem(choice.error)));
 
 /** Whether a stream event's payload reports a failure. */
 const isFailure = (payload: Json | undefined): boolean => Boolean(payload?.error) || isFailureType(payload?.type) || hasFailedChoice(payload);
@@ -137,7 +138,7 @@ function reportsTokens(payload: Json | undefined): boolean {
 }
 
 /** Whether a JSON answer says that the call failed. */
-const saysFailure = (json: Json, format: RequestFormat): boolean => isFailureType(json.type) || saysItFailed(json, PROTOCOLS[format]) || (format === 'openai-responses' && !isFinal(json));
+const saysFailure = (json: Json, format: RequestFormat): boolean => isFailureType(json.type) || saysItFailed(json, PROTOCOLS[format]) || hasFailedChoice(json) || (format === 'openai-responses' && !isFinal(json));
 
 /** Whether a JSON body is the result of a call that did not fail: it reports tokens or has the list its format answers in. */
 const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(json, format) && (reportsTokens(json) || Array.isArray(json[ANSWER_LIST[format]]));
@@ -146,7 +147,7 @@ const isResult = (json: Json, format: RequestFormat): boolean => !saysFailure(js
 function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
   const json = parseObject(text);
   if (statusCode >= 400) return undefined;
-  if (json) return isResult(json, format) && !hasFailedChoice(json) ? [json] : undefined;
+  if (json) return isResult(json, format) ? [json] : undefined;
   const events = eventsOf(text);
   // A failure also counts in a single line, as the shared usage reader reads it.
   if (events.some(({ names, payloads }) => names.some(isFailureType) || payloads.some(isFailure))) return undefined;
@@ -187,7 +188,7 @@ function partsOf(billed: TokenUsage, reports: Report[], format: RequestFormat): 
 function usageOf(tokens: Tokens, format: RequestFormat, reported?: unknown): Json {
   const kept = JSON.parse(JSON.stringify({ ...(reported as Json | undefined), estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
   const reasoningTokens = Number.isNaN(tokens.reasoning) ? undefined : tokens.reasoning;
-  const itemised = Object.entries(reasoningUsageFields({ ...extractUsage({}), reasoningTokens }, PROTOCOLS[format]));
+  const itemised = Object.entries(reasoningUsageFields({ reasoningTokens }, PROTOCOLS[format]));
   return { ...kept, ...Object.fromEntries(itemised.map(([details, count]) => [details, { ...kept[details], ...(count as Json) }])), ...WRITTEN[format](tokens, kept) };
 }
 
@@ -254,27 +255,28 @@ export class LoopUsage {
   }
 
   /** `event` with its usage changed by `change`. The last report then has to say what the request costs. */
-  private _withReports(event: string, change: (payload: Json) => Json): string {
+  private _withReports(event: string, change: (payload: Json) => Json): ReadText {
     const changed = changePayloads(event, change);
-    this._needsSum ||= changed !== event;
+    this._needsSum ||= changed.text !== event;
     return changed;
   }
 
   /** `event` with no more usage than the buyer counts at this moment. */
-  boundedEvent(event: string): string {
+  boundedEvent(event: string): ReadText {
     return this._withReports(event, (payload) => this._boundedPayload(payload));
   }
 
   /** `event` of a call that goes on, with its usage as an estimate. */
   provisionalEvent(event: string): string {
-    return this._withReports(event, asEstimate);
+    return this._withReports(event, asEstimate).text;
   }
 
   /** The end of a stream that a provider returned whole, without sending it: read like one that was sent, so that its last report can take the sum. */
   private _returnedStream({ requestId, body }: SerializedHttpResponse): AnswerEnd {
     const end = new AnswerEnd(requestId, { onResponseStart: () => {}, onResponseChunk: () => {} }, this._format, this, []);
     end.isUsed = true;
-    for (const event of decoder.decode(body).split(AFTER_EVENT).flatMap(separateEvents)) end.event(event);
+    const buffer = createSseEventBuffer();
+    for (const event of [...buffer.push(body), ...buffer.flush()]) end.event(event);
     return end;
   }
 
@@ -339,9 +341,8 @@ export class AnswerEnd {
   }
 
   event(received: string): void {
-    const event = this._usage.boundedEvent(withLineFeeds(received));
-    const chunk = { requestId: this._requestId, data: encoder.encode(event), done: false };
-    const { data: lines, payload } = readEvent(event);
+    const { text, read: { data: lines, payload } } = this._usage.boundedEvent(withLineFeeds(received));
+    const chunk = { requestId: this._requestId, data: encoder.encode(text), done: false };
     const isDone = lines.includes('[DONE]');
     // A Messages stop reason comes with the last usage report, before the end.
     const hasStopReason = (each?: Json): boolean => isItem(each?.delta) && isReason(each.delta.stop_reason);

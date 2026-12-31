@@ -1320,8 +1320,8 @@ export class SellerRequestHandler {
       let chatFailed = false;
       let bufferedOutput = false;
       let responseForAuth: SerializedHttpResponse | null = null;
-      let streamAuthStatusCode = 0;
-      let streamAuthHeaders: Record<string, string> | null = null;
+      /** The status and headers the buyer's stream began with. The buyer checks the signature against these, also if the answer ends with others. */
+      let streamStart = null as Pick<SerializedHttpResponse, 'statusCode' | 'headers'> | null;
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
@@ -1401,8 +1401,7 @@ export class SellerRequestHandler {
               streamedResponseStarted = true;
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
-              streamAuthStatusCode = streamResponseStart.statusCode;
-              streamAuthHeaders = { ...streamResponseStart.headers };
+              streamStart = { statusCode: streamResponseStart.statusCode, headers: { ...streamResponseStart.headers } };
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
@@ -1490,8 +1489,7 @@ export class SellerRequestHandler {
           responseBody = response.body ?? new Uint8Array(0);
           responseForAuth = response;
           if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
-          // The buyer checks the signature against the status and headers its stream began with; an agent's later call has others.
-          else if (streamedResponseStarted) responseForAuth = { ...response, statusCode: streamAuthStatusCode, headers: streamAuthHeaders ?? response.headers };
+          else if (streamStart) responseForAuth = { ...response, ...streamStart };
           if (statusCode >= 400) {
             const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);
@@ -1577,14 +1575,7 @@ export class SellerRequestHandler {
               data: new Uint8Array(0),
               done: true,
             });
-            if (streamAuthHeaders !== null) {
-              responseForAuth = {
-                requestId: request.requestId,
-                statusCode: streamAuthStatusCode,
-                headers: streamAuthHeaders,
-                body: errorFrame,
-              };
-            }
+            if (streamStart) responseForAuth = { requestId: request.requestId, ...streamStart, body: errorFrame };
           } else {
             const health = serviceHealthOf(provider.serviceHealth, requestedModel);
             responseForAuth = isServiceHealthFailing(health)

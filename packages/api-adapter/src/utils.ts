@@ -254,7 +254,7 @@ export function extractReportedUsage(parsed: Record<string, unknown>, protocol: 
 
 /** The reasoning token count as `protocol` itemises it in a usage object; nothing when the reply reported none. */
 export function reasoningUsageFields(
-  usage: ReportedUsage,
+  usage: Pick<ReportedUsage, 'reasoningTokens'>,
   protocol: ReasoningUsageProtocol,
 ): Record<string, unknown> {
   if (usage.reasoningTokens === undefined) return {};

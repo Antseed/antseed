@@ -150,11 +150,7 @@ export function chatOutputLimit(request: Record<string, unknown> | null): number
 /** The output limit a chat, messages or responses request sets for itself, or 0. */
 export function requestedMaxOutputTokens(body: Uint8Array): number {
   const parsed = tryParseJsonObject(body);
-  const responsesLimit = parsed?.max_output_tokens;
-  if (typeof responsesLimit === 'number' && Number.isFinite(responsesLimit) && responsesLimit >= 1) {
-    return Math.floor(responsesLimit);
-  }
-  return chatOutputLimit(parsed ?? null);
+  return positive(parsed?.max_output_tokens) || chatOutputLimit(parsed ?? null);
 }
 
 /**

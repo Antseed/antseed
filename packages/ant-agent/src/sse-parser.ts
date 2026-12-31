@@ -67,6 +67,58 @@ export function separateEvents(event: string): string[] {
   return events.map((each, index) => (index < events.length - 1 ? each + eol : each));
 }
 
+export interface SseEventBuffer {
+  /** The events that `data` completes. */
+  push: (data: Uint8Array) => string[];
+  /** What is left at the end of the stream. */
+  flush: () => string[];
+}
+
+/**
+ * Re-frame raw network chunks into complete SSE events.
+ *
+ * Network chunk boundaries don't align with SSE event boundaries, so a chunk
+ * can end in the middle of an event. Suppression and message-envelope checks
+ * must only ever see (and forward) whole events: buffering partial events
+ * across chunks prevents a truncated event from reaching the buyer and a
+ * legitimate event tail from being glued to (or dropped with) the next chunk.
+ * Events without a blank line between them are taken apart.
+ */
+export function createSseEventBuffer(): SseEventBuffer {
+  const streamDecoder = new TextDecoder();
+  let buffer = '';
+
+  function drain(final: boolean): string[] {
+    const events: string[] = [];
+    for (;;) {
+      const match = SSE_EVENT_DELIMITER.exec(buffer);
+      if (!match) break;
+      const end = match.index + match[0].length;
+      // A trailing CR may be the first half of a CRLF split across chunks;
+      // wait for the next chunk so its LF stays with this event.
+      if (!final && end === buffer.length && buffer.endsWith('\r')) break;
+      events.push(buffer.slice(0, end));
+      buffer = buffer.slice(end);
+    }
+    if (final && buffer.length > 0) {
+      events.push(buffer);
+      buffer = '';
+    }
+    return events.flatMap(separateEvents);
+  }
+
+  return {
+    push: (data: Uint8Array): string[] => {
+      buffer += streamDecoder.decode(data, { stream: true });
+      return drain(false);
+    },
+    flush: (): string[] => {
+      buffer += streamDecoder.decode();
+      return drain(true);
+    },
+  };
+}
+
 /** The events of a whole stream. */
 export const eventsOf = (text: string): SseEvent[] => text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).map(readEvent);
 
