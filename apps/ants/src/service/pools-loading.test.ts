@@ -33,13 +33,15 @@ function setup(indexedEpoch = 2, historical = true, currentEpoch = 2) {
   } as unknown as AntsContext;
   const methods: string[] = [];
   // The policy's `maxPoolShareBps`; null is a policy that is not the pool power cap.
-  const cap: { share: bigint | null; totalPoints: bigint } = { share: null, totalPoints: 100n };
+  const cap: { share: bigint | null } = { share: null };
   vi.mocked(multicallRead).mockImplementation(async (_provider, requests) => requests.map(r => {
     // The real reader encodes every request first, so a method missing from its ABI fails the batch.
     r.iface.encodeFunctionData(r.method, r.args ?? []);
     methods.push(r.method);
-    if (r.method === 'totalWeightedPoolPointsByEpoch') return [cap.totalPoints];
     if (r.method === 'maxPoolShareBps') return cap.share === null ? null : [cap.share];
+    if (r.method === 'pointsPolicy' || r.method === 'policyAt') return [address];
+    if (r.method === 'policyCount') return [1n];
+    if (r.method === 'pointsCap') return [5000n, 4000n];
     if (r.method === 'identityRegistry' || r.method === 'stakingSource') return [address];
     if (r.method === 'ownerOf') return [`0x${(1000n + BigInt(r.args![0] as number)).toString(16).padStart(40, '0')}`];
     if (r.method === 'getAgentId') {
@@ -126,25 +128,14 @@ describe('pool loading', () => {
     expect(list.pools[0]?.yield).toMatchObject({ reward: '5', budget: null });
     expect(list.pools[0]?.liveYield).toMatchObject({ reward: '5', budget: null });
   });
-  it('projects the last epoch under the pool power cap beside what it paid', async () => {
-    const { ctx, accounting, cap } = setup();
-    accounting.poolWeightPolicy.mockImplementation(async () => '0x00000000000000000000000000000000000000ca');
-    cap.share = 1500n;
-    // The pool's one point is the whole network's, so its usage accounts for every point.
-    cap.totalPoints = 1n;
-    // The pool holds 90 of the source epoch's 100 power: the other 10 allow 10 × 15 / 85 = 1.
-    const list = (await poolsView(ctx)).pools[0]!;
-    expect(list.yield).toMatchObject({ reward: '5', status: 'settled', underCap: { reward: '5', countedPower: '1', powerCeiling: '1', rivals: [] } });
-    expect(list.weight).toBe('100');
-    expect((await singlePool(ctx, 1)).yield).toEqual(list.yield);
-  });
-  it('omits the projection and the budget when the pools do not add up to the network points', async () => {
-    const { ctx, accounting, cap } = setup();
-    accounting.poolWeightPolicy.mockImplementation(async () => '0x00000000000000000000000000000000000000ca');
-    cap.share = 1500n;
-    const pool = (await poolsView(ctx)).pools[0]!;
-    expect(pool.yield).toMatchObject({ reward: '5', budget: null });
-    expect(pool.yield?.underCap).toBeUndefined();
+  it('counts capped power and reads the capped pool\'s usage limit', async () => {
+    const { ctx: capped, indexed, accounting: policies, cap: share } = setup();
+    policies.poolWeightPolicy.mockImplementation(async () => '0x00000000000000000000000000000000000000ca');
+    share.share = 1500n;
+    // The pool holds 180 of 200 power: the other 20 allow 20 × 15 / 85 = 3.
+    indexed.pools[0]!.weight = '180';
+    indexed.network.current!.totalPowerWeight = '200';
+    expect((await poolsView(capped)).pools[0]).toMatchObject({ weight: '180', countedWeight: '3', usageLimit: { limit: '5000', used: '4000' } });
   });
   it('publishes no live yield from a lagging index against current-epoch chain totals', async () => {
     // The index still reports epoch 1, so its pool points must not be divided by epoch 2's live network total.

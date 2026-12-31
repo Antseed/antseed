@@ -22,6 +22,7 @@ export function registerAntsPoolCommand(antsCmd: Command): void {
         ['Power', `${formatAnts(pool.countedWeight ?? pool.weight, 0)} (${formatBps(pool.powerShareBps)} of all pools)`],
         ['Security share', formatBps(pool.securityShareBps)],
         ['Volume by epoch', pool.volumes.map((row) => `e${row.epoch} ${usdc(row.usdc)}`).join('  ')],
+        ...(pool.usageLimit ? [['Usage limit (epoch)', `${usdc(pool.usageLimit.used, 0)} of ${usdc(pool.usageLimit.limit, 0)} rewarded${pool.countedWeight !== pool.weight ? '. At the power cap: unless volume grows, added stake lowers the APR' : ''}`] as [string, string]] : []),
         ['Usage points (epoch)', `${pool.usagePoints} (weighted ${pool.weightedUsagePoints})`],
         ['Last epoch pool emission', pool.lastEpochEmission === null ? 'not settled' : `${ants(pool.lastEpochEmission)} (${pool.lastEpochRewardPer1kPower ? formatAnts(pool.lastEpochRewardPer1kPower, 2) : '—'} ANTS per 1k power)`],
         ['Projected this epoch', pool.projectedRewardPer1kPower ? `${formatAnts(pool.projectedRewardPer1kPower, 2)} ANTS per 1k power` : '—'],

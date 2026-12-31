@@ -173,28 +173,11 @@ export interface SellerModelsView {
   usage: Array<{ serviceId: string; name: string; requests: string; inputTokens: string; outputTokens: string; volumeUsdc: string }>;
 }
 
-/** A pool held down by the power cap: its reward, raw power and every other pool's power. */
-export interface CappedPool { reward: string; power: string; others: string; }
-export interface PoolCapProjection {
-  /** The epoch whose share applies: the next one. */
-  epoch: number;
-  shareBps: number;
-  reward: string;
-  countedPower: string;
-  powerCeiling: string | null;
-  rivals: CappedPool[];
-  apr: number | null;
-}
 export interface PoolYield {
   reward?: string | null;
   power?: string | null;
   /** Staker budget for the epoch; lets a new stake's own points join the pool's share. */
   budget?: string | null;
-  /**
-   * This epoch priced under the power cap that stake added now earns under. The fields above stay
-   * what the epoch paid. Absent without a cap, or when not every pool's usage is known.
-   */
-  underCap?: PoolCapProjection;
   minLockEpochs?: number | null;
   maxLockEpochs?: number | null;
   epoch: number;
@@ -279,6 +262,12 @@ export interface PoolView {
   nextWeight?: string;
   /** `nextWeight` limited by next epoch's pool power cap. */
   nextCountedWeight?: string;
+  /**
+   * The stake-backed usage limit for this epoch, in USDC base units: how much of the seller's usage
+   * can be rewarded and how much already is. Absent without such a limit, and in the list for pools
+   * under the power cap.
+   */
+  usageLimit?: { limit: string; used: string };
   yourStake: string;
   /** Your stake in this pool whose activation epoch is still ahead. */
   yourPendingStake: string;

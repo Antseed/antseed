@@ -144,7 +144,10 @@ export function nextEpochChange(pool: Pick<PoolView, 'activeStake' | 'weight' | 
   const stake = BigInt(pool.nextActiveStake) - bigOrZero(pool.activeStake);
   const weight = bigOrZero(pool.countedWeight ?? pool.weight);
   const power = BigInt(pool.nextCountedWeight ?? pool.nextWeight) - weight;
-  const powerBps = weight > 0n && power !== 0n && (stake !== 0n || power > 0n) ? Number((power * 10_000n) / weight) : null;
+  // A tighter cap also takes power next epoch; unlike lock decay, that drop is worth showing.
+  const cut = BigInt(pool.weight) - weight;
+  const nextCut = BigInt(pool.nextWeight) - BigInt(pool.nextCountedWeight ?? pool.nextWeight);
+  const powerBps = weight > 0n && power !== 0n && (stake !== 0n || power > 0n || nextCut > cut) ? Number((power * 10_000n) / weight) : null;
   return stake === 0n && powerBps === null ? null : { stake, powerBps };
 }
 
@@ -352,7 +355,9 @@ export function PoolDrawer({ pool: initialPool, view, onClose, stake }: { pool: 
             <div><span className="tile-label">Last epoch volume</span><strong>{latest && history.volumeStatus === 'available' ? formatUsdcCompact(latest.usdc) : '—'} <small>USDC</small></strong><span className="small"><VolumeChange change={volumeChange(history, historyEpoch)} /></span></div>
             <div><span className="tile-label">Power share</span><strong>{formatBps(pool.powerShareBps)}</strong><span className="small muted">{pool.countedWeight !== undefined && pool.countedWeight !== pool.weight ? 'of network power, at the pool power cap' : "of all pools' staking power"}</span></div>
             <div><span className="tile-label">Last epoch rewards</span><strong>{pool.lastEpochEmission != null ? formatAnts(pool.lastEpochEmission) : '—'} <small>ANTS</small></strong><span className="small muted">{pool.lastEpochEmission != null ? (pool.lastEpochEmissionSettled ? 'settled to stakers' : 'estimated, not settled') : 'no usage yet'}</span></div>
+            {pool.usageLimit ? <div><span className="tile-label">Usage limit</span><strong>{formatUsdcCompact(pool.usageLimit.used)} <small>of {formatUsdcCompact(pool.usageLimit.limit)} USDC</small></strong><span className="small muted">rewarded this epoch; more stake raises the limit</span></div> : null}
           </div>
+          {pool.countedWeight !== undefined && pool.countedWeight !== pool.weight ? <p className="hint">This pool is at the power cap. Added stake does not raise the weight of its usage: unless volume grows, it lowers the APR for everyone staking here. The APR below is what the last complete epoch paid and may be lower now.</p> : null}
           <section className="pool-apy-section" aria-label="Estimated APR by lock">
             <div className="pool-section-heading"><h3>Estimated APR by lock</h3><span className="small muted">New 10,000 ANTS stake · longer locks earn more power</span></div>
             <PoolAprEstimates pool={pool} />
@@ -468,7 +473,7 @@ export function PoolAprEstimates({ pool }: { pool: PoolView }) {
       return <div key={period.label} title={period.status === 'unsupported'
         ? `${period.label} is not supported by this pool's whole-epoch lock limits.`
         : period.apr === null ? 'APR is unavailable because reward or epoch data is missing.'
-          : `New 10,000 ANTS stake. ${period.epochs} epoch(s), ${period.actualDays} days of power. Last complete epoch (${pool.yield!.epoch}) repeated for a year, not compounded; not the return over this lock.${pool.yield?.underCap ? ' Priced under the pool power cap that new stake earns under.' : ''}${pool.yield?.status === 'estimated' ? ' Rewards are not yet settled.' : ''}`}>
+          : `New 10,000 ANTS stake. ${period.epochs} epoch(s), ${period.actualDays} days of power. Last complete epoch (${pool.yield!.epoch}) repeated for a year, not compounded; not the return over this lock.${pool.yield?.status === 'estimated' ? ' Rewards are not yet settled.' : ''}`}>
         <dt>{period.label}</dt>
         <dd>{period.status === 'unsupported' ? <span className="pool-apy-unavailable">Unsupported</span> : <>
           {percent(period.apr)}{period.apr !== null && period.apr <= YIELD_DISPLAY_LIMIT && pool.yield?.status === 'estimated' ? <span className="dim small"> est.</span> : null}
