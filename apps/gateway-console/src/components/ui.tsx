@@ -19,15 +19,25 @@ export function ErrorAlert({ error, onRetry, title = 'Could not load this' }: { 
 }
 
 /** Renders loading/error states for a react-query result, then `children(data)`. */
-export function QueryView<T>({ query, children, rows }: {
+export function QueryView<T>({ query, children, rows, keepDataOnError = false, refreshErrorTitle = 'Could not refresh' }: {
   query: { data: T | undefined; error: unknown; isLoading: boolean; refetch: () => unknown }
   children: (data: T) => ReactNode
   rows?: number
+  /** Keeps `children(data)` mounted when a background refetch fails, rendering a non-blocking banner above it. */
+  keepDataOnError?: boolean
+  refreshErrorTitle?: string
 }) {
   if (query.isLoading) return <LoadingRows rows={rows} />
-  if (query.error) return <ErrorAlert error={query.error} onRetry={() => void query.refetch()} />
+  if (query.error && (!keepDataOnError || query.data === undefined)) {
+    return <ErrorAlert error={query.error} onRetry={() => void query.refetch()} />
+  }
   if (query.data === undefined) return null
-  return <>{children(query.data)}</>
+  return (
+    <>
+      {keepDataOnError && query.error ? <ErrorAlert error={query.error} title={refreshErrorTitle} onRetry={() => void query.refetch()} /> : null}
+      {children(query.data)}
+    </>
+  )
 }
 
 export function Mono({ children, title }: { children: ReactNode; title?: string }) {
