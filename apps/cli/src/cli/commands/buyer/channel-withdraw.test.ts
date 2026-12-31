@@ -215,6 +215,17 @@ test('channels request-close without --json prints text', async (context) => {
   assert.throws(() => JSON.parse(stdout));
 });
 
+test('channels close asks the running buyer, which can hold the data directory for its total budget', async (context) => {
+  const harness = await buyerCommandHarness(context);
+  const id = '0x' + 'a5'.repeat(32);
+  harness.seed(buyerChannel(id, harness.buyer));
+  const result = { channelId: id, status: 'closed', txHash: 'close-tx', finalAmount: '0' };
+  const request = context.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, result }));
+  const { stdout } = await harness.run(registerBuyerChannelsCommand, ['channels', 'close', id, '--json'], {});
+  assert.deepEqual(JSON.parse(stdout), result);
+  assert.match(String(request.mock.calls[0]!.arguments[0]), /\/_antseed\/channels\/close$/);
+});
+
 test('channels --status active leaves out a channel the seller settled on-chain', async (context) => {
   const harness = await buyerCommandHarness(context);
   const settledId = '0x' + 'ee'.repeat(32);
