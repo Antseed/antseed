@@ -30,6 +30,10 @@ import type { Provider } from '../../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../../src/types/http.js';
 import type { CloseChannelResultPayload, SpendingAuthPayload } from '../../src/types/protocol.js';
 import { fakeChannelChain, type ChainChannel } from './fake-channel-chain.js';
+import { CHAIN_CONFIGS } from '../../src/payments/chain-config.js';
+
+// The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
+const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
 
 export type { ChainChannel };
 
@@ -58,6 +62,8 @@ export interface BuyerSellerStackOptions {
   sellerAnswers?: (response: SerializedHttpResponse) => SerializedHttpResponse;
   /** The buyer's deposit: what its channels on the fake chain may hold in all. Default: $50, never used up. */
   depositUsdc?: bigint;
+  /** A seller from before the catch-up prompt that follows a landed top-up. */
+  olderSeller?: boolean;
 }
 
 export interface BuyerSellerStack {
@@ -83,8 +89,11 @@ export interface BuyerSellerStack {
   buyerVerified(): bigint;
   /** The buyer's payment manager. */
   buyer: BuyerPaymentManager;
+  /** The seller's payment manager. */
+  seller: SellerPaymentManager;
+  buyerPeerId: string;
   /** The buyer asks the seller to close the live channel, signing first for what it still owes. */
-  close(): Promise<CloseChannelResultPayload>;
+  close(options?: { timeoutMs?: number }): Promise<CloseChannelResultPayload>;
   cleanup(): void;
 }
 
@@ -100,7 +109,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
 
   vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({ available: 50_000_000n, reserved: 0n, lastActivityAt: 0n });
 
-  const common = { rpcUrl: 'http://127.0.0.1:1', chainId: 31337, channelsContractAddress: '0x' + 'cc'.repeat(20) };
+  const common = { rpcUrl: 'http://127.0.0.1:1', chainId: LOCAL_CHAIN.evmChainId, channelsContractAddress: LOCAL_CHAIN.channelsContractAddress };
   const buyer = new BuyerPaymentManager(buyerIdentity, {
     ...common,
     depositsContractAddress: '0x' + 'dd'.repeat(20),
@@ -112,7 +121,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     dataDir: join(directory, 'buyer'),
   }, buyerStore);
   buyer.setSigner(buyerIdentity.wallet);
-  const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore);
+  const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore, options.olderSeller ? undefined : () => sellerPayment);
 
   const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,
@@ -239,7 +248,9 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     sellerBilled: () => seller.getCumulativeSpend(buyer.getActiveSession(sellerIdentity.peerId)!.sessionId),
     buyerVerified: () => buyer.getVerifiedCost(sellerIdentity.peerId),
     buyer,
-    close: () => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide),
+    seller,
+    buyerPeerId: buyerIdentity.peerId,
+    close: (closeOptions) => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide, closeOptions),
     totalSigned: () => [...signedByChannel().values()].reduce((a, b) => a + b, 0n),
     cleanup: () => {
       negotiator.cleanup();

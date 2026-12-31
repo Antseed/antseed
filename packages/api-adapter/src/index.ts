@@ -14,6 +14,8 @@ export {
 
 export {
   errorEventStreamAsJson,
+  chatResponseFailure,
+  type ChatFailure,
   transformResponse,
   transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,
@@ -29,6 +31,8 @@ export {
   DEFAULT_ANTHROPIC_MAX_TOKENS,
   anthropicReasoningEffortFields,
 } from './canonical.js';
+
+export { isResponsesCompactPath, serviceApiEndpointProtocol } from './endpoints.js';
 
 export {
   detectRequestServiceApiProtocol,
