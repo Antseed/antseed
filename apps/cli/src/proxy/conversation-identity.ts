@@ -292,12 +292,14 @@ export function extractConversationIdentity(
   }
 }
 
-/** What a derived session id is bound to, so no two buyers derive the same one. */
+/** What a derived session id is bound to, so no two buyers, or two API keys of a gateway, derive the same one. */
 export type SessionHashScope = {
   /** Random bytes the buyer makes at start. In memory only: never stored, logged or sent. */
   secret: Uint8Array
   /** The buyer identity (wallet) the request pays from; null for the default one. */
   buyerIdentity: string | null
+  /** The gateway API key the request came with; null for a direct call. */
+  keyScope: string | null
 }
 
 const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
@@ -362,6 +364,16 @@ export function storedContinuation(body: Record<string, unknown> | null): Stored
 }
 
 /**
+ * Whether a Responses request may continue what an upstream stored. Wider than
+ * `storedContinuation`, for a gateway whose keys share one upstream account:
+ * any value of those fields counts, and so does a body that can't be read
+ * (`null`: compressed, say), which could hold one.
+ */
+export function mayContinueStored(body: Record<string, unknown> | null): boolean {
+  return !body || Boolean(body['previous_response_id']) || Boolean(body['conversation'])
+}
+
+/**
  * The upstream session of a request that has no conversation identity (a plain
  * SDK call), or null. Such a request is never a tracked chat, and separate
  * calls can share one opening, so the id says nothing about who continues whom.
@@ -391,7 +403,7 @@ export function deriveSession(body: Record<string, unknown>, scope: SessionHashS
       digest = createHash('sha256').update(digest).update(canonicalJson(messageItem(item))).digest('base64')
       if (index >= start) history.push(digest)
     }
-    const opening = canonicalJson([scope.buyerIdentity ?? '', body['instructions'] ?? null, messageContent(body['system']), history[0]])
+    const opening = canonicalJson([scope.buyerIdentity ?? '', scope.keyScope, body['instructions'] ?? null, messageContent(body['system']), history[0]])
     return {
       id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
       history,

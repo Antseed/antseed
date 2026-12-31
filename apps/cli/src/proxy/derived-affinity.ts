@@ -10,8 +10,9 @@ import { isSameProvider, type SellerRoute } from './seller-route.js'
  * (`routeFor`). One that names a stored response, whether or not its client
  * names a session, can only be served by the seller that stored it
  * (`ownersOf`). In memory only, and the oldest are dropped past a limit: a
- * request whose seller is forgotten is routed freely, and a stored response may
- * then be named to a seller that doesn't hold it.
+ * request whose seller is forgotten is routed freely, and a direct call may then
+ * name a stored response to a seller that doesn't hold it. One with a gateway
+ * API key is refused.
  */
 
 type Json = Record<string, unknown>

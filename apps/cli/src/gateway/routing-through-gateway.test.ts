@@ -9,7 +9,8 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import type { PeerInfo, SerializedHttpRequest } from '@antseed/node'
+import { gzipSync } from 'node:zlib'
+import type { PeerInfo, RequestStreamCallbacks, SerializedHttpRequest } from '@antseed/node'
 import { BuyerProxy } from '../proxy/buyer-proxy.js'
 import { GATEWAY_CONTROL_SECRET_FILE } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
@@ -109,11 +110,11 @@ async function setup(t: TestContext, { gatewaySecret = SECRET, buyerSecret = tru
   }
   const streamed = {
     ...node,
-    sendRequestStream: async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
+    sendRequestStream: async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
       const response = await node.sendRequest(peer, request)
       const start = { ...response, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n') }
-      callbacks.onResponseStart(start, { streaming: true })
-      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+      callbacks.onResponseStart!(start, { streaming: true })
+      callbacks.onResponseChunk!({ requestId: request.requestId, data: new Uint8Array(0), done: true })
       return start
     },
   }
@@ -171,7 +172,7 @@ async function setup(t: TestContext, { gatewaySecret = SECRET, buyerSecret = tru
     try { json = JSON.parse(text) } catch { /* not json */ }
     return { status: res.status, json, text, headers: res.headers }
   }
-  return { store, feed, call, sent, buyerPort, rankedCandidates, failingPeers, failed200Peers, ranking, sellerHeaders }
+  return { store, feed, call, sent, port, buyerPort, rankedCandidates, failingPeers, failed200Peers, ranking, sellerHeaders }
 }
 
 const chatBody = { model: ROUTER_MODEL, messages: [{ role: 'user', content: 'Hello' }], routing: { cost_quality_tradeoff: 7 } }
@@ -420,6 +421,57 @@ test('a response id two keys got from two sellers goes on at the seller of each'
     assert.equal((await send(one, goOn)).text, 'Test seller a goes on.', JSON.stringify(chat))
     assert.equal((await send(two, goOn)).text, 'Test seller b goes on.', JSON.stringify(chat))
   }
+})
+
+test('a key continues only a response it got itself, and nobody is asked for any other', async (t) => {
+  const ctx = await setup(t, { native: true })
+  const [one, two] = ['one', 'two'].map((label) => ctx.store.createKey({ label, limits: NO_LIMITS, expiresAt: null, routingPolicy: null }).secret) as [string, string]
+  const stored = await ctx.call(one, '/v1/responses', { model: `${first.peerId}@gpt-5`, input: 'Refactor the payment service.' })
+  assert.deepEqual([stored.status, stored.json.id], [200, 'resp_1'])
+
+  const routes: Record<string, { model: string; headers?: Record<string, string> }> = {
+    automatic: { model: 'gpt-5' },
+    'pinned by the model': { model: `${first.peerId}@gpt-5` },
+    'pinned by a header': { model: 'gpt-5', headers: { 'x-antseed-pin-peer': first.peerId } },
+    'pinned with its provider': { model: 'gpt-5', headers: { 'x-antseed-pin-peer': first.peerId, 'x-antseed-provider': 'openai' } },
+    'a routing service': { model: ROUTER_MODEL },
+  }
+  const unknown = 'previous_response_not_found'
+  const unowned: Array<[secret: string, fields: Record<string, unknown>, code: string]> = [
+    [two, { previous_response_id: 'resp_1' }, unknown],
+    [one, { previous_response_id: 'resp_never_seen' }, unknown],
+    [one, { previous_response_id: ['resp_1'] }, unknown],
+    // The gateway makes no conversations, so this is no key's own, also beside a response that is.
+    ...[one, two].flatMap((secret) => ['conv_1', { id: 'conv_1' }].map((conversation): [string, Record<string, unknown>, string] => [secret, { conversation }, 'unsupported_parameter'])),
+    [one, { previous_response_id: 'resp_1', conversation: 'conv_1' }, 'unsupported_parameter'],
+  ]
+  const asked = ctx.sent.length
+  for (const [name, { model, headers }] of Object.entries(routes)) {
+    for (const chat of [{}, { session_id: 'chat-1' }] as Array<Record<string, string>>) {
+      for (const [secret, fields, code] of unowned) {
+        const res = await ctx.call(secret, '/v1/responses', { model, input: 'Go on.', store: false, ...fields }, { ...headers, ...chat })
+        const label = `${name}, ${JSON.stringify(chat)}, ${secret === one ? 'one' : 'two'} ${JSON.stringify(fields)}`
+        assert.deepEqual([res.status, res.json?.error?.code, ctx.sent.length], [400, code, asked], label)
+      }
+      const mine = await ctx.call(one, '/v1/responses', { model, input: 'Go on.', previous_response_id: 'resp_1', store: false }, { ...headers, ...chat })
+      assert.deepEqual([mine.status, mine.json?.output?.[0].content[0].text], [200, 'Test seller a goes on.'], `${name}, ${JSON.stringify(chat)}`)
+      ctx.sent.length = asked
+    }
+  }
+
+  // A body the buyer can't read could name anything.
+  const zipped = await fetch(`http://127.0.0.1:${ctx.port}/v1/responses`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${two}`, 'content-type': 'application/json', 'content-encoding': 'gzip', 'x-antseed-pin-peer': first.peerId },
+    body: gzipSync(JSON.stringify({ model: 'gpt-5', input: 'Go on.', previous_response_id: 'resp_1' })),
+  })
+  assert.deepEqual([zipped.status, ((await zipped.json()) as { error: { code: string } }).error.code, ctx.sent.length], [400, 'invalid_json', asked])
+
+  // A direct call has no key to keep apart.
+  const direct = await fetch(`http://127.0.0.1:${ctx.buyerPort}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5', input: 'Go on.', conversation: 'conv_1' }),
+  })
+  assert.deepEqual([direct.status, ctx.sent.length], [200, asked + 1])
 })
 
 test('a buyer that can\'t check which key a chat came with gets none, and direct calls to it go on', async (t) => {

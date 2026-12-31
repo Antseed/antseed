@@ -385,7 +385,7 @@ test('a request carries earlier turns when it has an answered assistant message,
 })
 
 test('a request with no identity gets a session id derived from its opening, bound to the buyer', () => {
-  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null, keyScope: null }
   const id = (body: Record<string, unknown>, s = scope) => deriveSession(body, s)?.id ?? null
   const opening = [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'What is 2+2?' }]
 
@@ -402,8 +402,11 @@ test('a request with no identity gets a session id derived from its opening, bou
   assert.notEqual(id({ system: 'A', messages: [opening[1]] }), id({ system: 'B', messages: [opening[1]] }))
 
   // Another buyer or wallet never derives the same id.
-  assert.notEqual(id({ messages: opening }, { secret: randomBytes(32), buyerIdentity: null }), first)
+  assert.notEqual(id({ messages: opening }, { secret: randomBytes(32), buyerIdentity: null, keyScope: null }), first)
   assert.notEqual(id({ messages: opening }, { ...scope, buyerIdentity: 'team-a' }), first)
+  // Nor do two API keys of one gateway, or one of them and a direct call.
+  const ofKeys = ['key-1', 'key-2'].map((keyScope) => id({ messages: opening }, { ...scope, keyScope }))
+  assert.equal(new Set([first, ...ofKeys]).size, 3)
 
   // Nothing to derive from: a stored Responses conversation, no user message.
   assert.equal(id({ previous_response_id: 'resp_1', input: 'And 3+3?' }), null)
@@ -413,7 +416,7 @@ test('a request with no identity gets a session id derived from its opening, bou
 })
 
 test('a derived session id is the same for one opening in any shape: a string, a text part, a typed message, a moved cache marker', () => {
-  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null, keyScope: null }
   const id = (body: Record<string, unknown>) => deriveSession(body, scope)?.id
 
   // Responses: a string input, then the same turn replayed as a message in the forms an SDK sends.
@@ -451,6 +454,6 @@ test('a derived session id is the same for one opening in any shape: a string, a
 })
 
 test('a derived session id reads the input when the messages list holds no user message', () => {
-  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null, keyScope: null }
   assert.deepEqual(deriveSession({ messages: [], input: 'hello' }, scope), deriveSession({ input: 'hello' }, scope))
 })

@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
+import { nativeVideoAcceptance, nativeVideoRoute, parseJsonObject, type NativeVideoRoute } from '@antseed/api-adapter'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, GATEWAY_KEY_SCOPE_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
@@ -43,7 +43,7 @@ import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
-import { extractConversationIdentity, isCompletionRequestPath, isSessionHeader, parseRequestBodyObject, type ConversationIdentity } from '../proxy/conversation-identity.js'
+import { extractConversationIdentity, isCompletionRequestPath, isSessionHeader, mayContinueStored, parseRequestBodyObject, type ConversationIdentity } from '../proxy/conversation-identity.js'
 import { encodeKeyScope, GATEWAY_KEY_SCOPE_HEADER } from '../routing-policy/key-scope.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
@@ -115,6 +115,7 @@ const TOPUP_PATH = '/v1/key/topup'
 const KEY_REWARDS_PATH = '/v1/key/rewards'
 const KEY_SAVINGS_PATH = '/v1/key/savings'
 const MODELS_PATH = '/v1/models'
+const RESPONSES_PATH = '/v1/responses'
 /** `GET /v1/models/<id>`: one model of the catalog, logged and policed as `/v1/models`. */
 const MODEL_DETAIL_PREFIX = `${MODELS_PATH}/`
 
@@ -131,7 +132,7 @@ const ALLOWED_ROUTES: ReadonlyArray<{ method: string; prefix: string; paid: bool
   { method: 'POST', prefix: '/v1/messages', paid: true },
   { method: 'POST', prefix: '/v1/messages/count_tokens', paid: false },
   { method: 'POST', prefix: '/v1/chat/completions', paid: true },
-  { method: 'POST', prefix: '/v1/responses', paid: true },
+  { method: 'POST', prefix: RESPONSES_PATH, paid: true },
   { method: 'POST', prefix: '/v1/images/generations', paid: true },
   { method: 'POST', prefix: '/v1/images/edits', paid: true },
   // Decision models (SystemOne): JSON with a `model`, answered like any model request.
@@ -559,7 +560,9 @@ export class GatewayServer {
       const { controlSecret } = this._options
       let keyScope: string | null = null
       // Clients pick their session ids, and upstreams their response ids: two keys can have the same one.
-      if (controlSecret && conversation) {
+      // And an upstream goes on with any response it stored, whichever key of the gateway names it.
+      const continuesStored = route.prefix === RESPONSES_PATH && mayContinueStored(parseJsonObject(body))
+      if (conversation && (controlSecret || continuesStored)) {
         const buyer = bound ?? await this._bindBuyerOnceBack(res)
         if (buyer === 'client-closed' || buyer === 'unreachable') {
           this._options.accounting.cancelAdmission(tag)
@@ -567,11 +570,11 @@ export class GatewayServer {
           return
         }
         bound = buyer
-        if (buyer?.capabilities.includes(GATEWAY_KEY_SCOPE_CAPABILITY)) keyScope = encodeKeyScope(controlSecret, key.id)
-        else if (chat) {
+        if (controlSecret && buyer?.capabilities.includes(GATEWAY_KEY_SCOPE_CAPABILITY)) keyScope = encodeKeyScope(controlSecret, key.id)
+        else if (chat || continuesStored) {
           this._options.accounting.cancelAdmission(tag)
           sendError(res, 503, 'api_error', 'chat_isolation_unavailable',
-            "The buyer did not confirm that it keeps the chats of this gateway's API keys apart; upgrade it to the gateway's version, and run both with the same data dir so they share the control secret")
+            "The buyer did not confirm that it keeps the chats and stored responses of this gateway's API keys apart; upgrade it to the gateway's version, and run both with the same data dir so they share the control secret")
           return
         }
       }

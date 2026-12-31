@@ -8,7 +8,7 @@ import { isOnRoute, type SellerRoute } from './seller-route.js'
 
 type Body = Record<string, unknown>
 
-const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
+const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null, keyScope: null }
 const turnOf = (body: Body, buyerIdentity: string | null = null) => deriveSession(body, { ...scope, buyerIdentity })!
 const holder: ResponseHolder = { buyerIdentity: null, keyScope: null }
 const user = (content: string) => ({ role: 'user', content })

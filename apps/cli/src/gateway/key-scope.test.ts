@@ -31,7 +31,7 @@ function buyerServer(capabilities: string[] | null, scopes: Array<string | null>
   })
 }
 
-async function setup(t: TestContext, routingPolicy: RoutingPolicy | null = null) {
+async function setup(t: TestContext, routingPolicy: RoutingPolicy | null = null, controlSecret: string | null = SECRET) {
   const { store, cleanup } = tempDataDir()
   const scopes: Array<string | null> = []
   let buyer: http.Server | null = null
@@ -51,9 +51,9 @@ async function setup(t: TestContext, routingPolicy: RoutingPolicy | null = null)
   }
   await startBuyer(null)
   const accounting = new GatewayAccounting(store, { holdUsdc: 100_000, settleGraceMs: 20 })
-  const feed = new SpendFeedPoller({ buyerPort: port, controlSecret: SECRET, onPage: (page) => { accounting.ingest(page.bootId, page.events) }, intervalMs: 60_000 })
+  const feed = new SpendFeedPoller({ buyerPort: port, controlSecret, onPage: (page) => { accounting.ingest(page.bootId, page.events) }, intervalMs: 60_000 })
   const gateway = new GatewayServer({
-    store, accounting, buyerPort: port, controlSecret: SECRET, console: null, identityAddress: async () => null,
+    store, accounting, buyerPort: port, controlSecret, console: null, identityAddress: async () => null,
     spendFeedState: () => feed.state, refreshSpendFeed: () => feed.pollOnce(), buyerHasCapability: (name) => feed.hasCapability(name),
   })
   const gatewayPort = await gateway.start()
@@ -94,6 +94,30 @@ test('a buyer is told which key a request came with only once it says it keeps k
     assert.deepEqual([status, typeof scope], [200, 'string'])
     assert.deepEqual((await send({}, { input: 'Hi' }, '/v1/responses')).scopes, [scope])
   }
+})
+
+test('a stored response is continued only through a buyer that keeps keys apart, whether or not the request names a chat', async (t) => {
+  const continuations = [{ previous_response_id: 'resp_1' }, { conversation: 'conv_1' }, { conversation: { id: 'conv_1' } }]
+  const { send, startBuyer } = await setup(t)
+  for (const older of [null, [], [FREE_ONLY_ROUTING_CAPABILITY]]) {
+    await startBuyer(older)
+    for (const headers of [{}, chat, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
+      for (const fields of continuations) {
+        assert.deepEqual(await send(headers, { input: 'Go on.', ...fields }, '/v1/responses'), refused, JSON.stringify([older, headers, fields]))
+      }
+    }
+  }
+  await startBuyer([GATEWAY_KEY_SCOPE_CAPABILITY])
+  for (const fields of continuations) {
+    const { status, scopes: [scope] } = await send({}, { input: 'Go on.', ...fields }, '/v1/responses')
+    assert.deepEqual([status, typeof scope], [200, 'string'])
+  }
+
+  // Without a control secret the gateway can't tell the buyer of any key.
+  const { send: unsigned, startBuyer: start } = await setup(t, null, null)
+  await start([GATEWAY_KEY_SCOPE_CAPABILITY])
+  assert.deepEqual(await unsigned({}, { input: 'Go on.', previous_response_id: 'resp_1' }, '/v1/responses'), refused)
+  assert.equal((await unsigned({}, { input: 'Hi' }, '/v1/responses')).status, 200)
 })
 
 test('a chat waits for a buyer that is restarting', async (t) => {

@@ -171,6 +171,7 @@ import {
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
+  mayContinueStored,
   storedContinuation,
   type StoredContinuation,
   withUpstreamSessionHeader,
@@ -1096,6 +1097,27 @@ function pickStoredOwner(owners: readonly StoredOwner[], peerId: string | null, 
     return previousResponseNotFound('Several providers gave a response with this id, so it does not tell which one to continue. '
       + 'Send the whole conversation in "input" instead, or name the seller (x-antseed-pin-peer) and its provider (x-antseed-provider).')
   } }
+}
+
+/**
+ * Why a Responses request with a gateway API key can't go out; null when it
+ * can. The keys of a gateway share the sellers' upstream accounts, which would
+ * go on with any stored response they hold, so a key continues only one this
+ * buyer knows it got (`owner`). It never continues a `conversation`: the
+ * gateway has no call that makes one, so it can't be the key's own.
+ */
+function unownedContinuation(body: Record<string, unknown> | null, owner: StoredOwner | null): (() => DispatchFailure) | null {
+  if (!mayContinueStored(body)) return null
+  const refuse = (code: string, message: string, param: string | null) => (): DispatchFailure => {
+    log(`Request rejected: ${message}`)
+    return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({ error: { type: 'invalid_request_error', code, message, param } }))
+  }
+  if (!body) return refuse('invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.', null)
+  if (body['conversation']) {
+    return refuse('unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.', 'conversation')
+  }
+  if (owner) return null
+  return refuse('previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.', 'previous_response_id')
 }
 
 function isBuyerFault(result: DispatchFailure): boolean {
@@ -2728,8 +2750,12 @@ export class BuyerProxy {
       return (offer && modelRouteTotalPrice(offer)) ?? Infinity
     }
     const policy = requestPolicy ? narrowPolicy(this._buyerPolicy(), requestPolicy) : null
-    return (policy?.sort === 'price' && priceOf(usual) < priceOf(remembered))
-      || ((policy ?? this._routingPreferences)?.preferFreePeers === true && priceOf(usual) === 0 && priceOf(remembered) !== 0)
+    const byPrice = policy?.sort === 'price'
+    const freeFirst = (policy ?? this._routingPreferences)?.preferFreePeers === true
+    if (!byPrice && !freeFirst) return false
+    const usualPrice = priceOf(usual)
+    const rememberedPrice = priceOf(remembered)
+    return (byPrice && usualPrice < rememberedPrice) || (freeFirst && usualPrice === 0 && rememberedPrice !== 0)
   }
 
   /** The mark under `key` that has not run out yet; one that has is dropped. */
@@ -5255,7 +5281,7 @@ export class BuyerProxy {
     // A client that names no session (a plain SDK call) is not a chat, but its
     // conversation still needs one upstream session for its prompt cache.
     const derivedSession = conversationBody && !conversationIdentity
-      ? deriveSession(conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null })
+      ? deriveSession(conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null, keyScope })
       : null
     // Internal marker from the system proxy: source profile used only for
     // local conversation attribution. Stripped here so it never reaches a seller.
@@ -5354,18 +5380,18 @@ export class BuyerProxy {
       ? { ...baseSelection, options: { ...baseSelection.options, ...routingOptions } }
       : baseSelection
     // Read on every path taken as a Responses request, tracked as a chat turn or not.
-    const responsesBody = method === 'POST' && detectRequestServiceApiProtocol(serializedReq) === 'openai-responses'
-      ? conversationBody ?? parseJsonObject(serializedReq.body)
-      : null
+    const isResponsesRequest = method === 'POST' && detectRequestServiceApiProtocol(serializedReq) === 'openai-responses'
+    const responsesBody = isResponsesRequest ? conversationBody ?? parseJsonObject(serializedReq.body) : null
     const stored = storedContinuation(responsesBody)
     // A model the system proxy set at connect time is no choice of this request, and a named router no seller.
     const modelPin = rawService && !systemRoutedModel && !pinnedRouter ? parsePeerPinnedService(rawService)?.peerId : null
     const requestedPeerId = getExplicitPeerIdOverride(serializedReq, undefined, modelPin)
     const namedSession = conversationIdentity?.namedByClient ? routingConversationKey : null
-    const { owner: storedOwner, refuse: refuseStored } = pickStoredOwner(
+    const { owner: storedOwner, refuse: refuseOwners } = pickStoredOwner(
       stored?.responseId ? this._derivedAffinity.ownersOf({ buyerIdentity: buyerIdentity ?? null, keyScope }, stored.responseId) : [],
       requestedPeerId, getExplicitProviderOverride(serializedReq), namedSession,
     )
+    const refuseStored = refuseOwners ?? (isResponsesRequest && keyScope !== null ? unownedContinuation(responsesBody, storedOwner) : null)
     const context: BuyerDispatchContext = {
       request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,

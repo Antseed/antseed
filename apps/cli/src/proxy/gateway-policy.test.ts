@@ -2109,6 +2109,23 @@ test('a chat is kept under its gateway key only when the gateway says so, and no
   assert.deepEqual(ids().map(({ sessionKey }) => sessionKey), ['chat-1', 'chat-1', 'chat-1'])
 })
 
+test('two gateway keys and a direct call that open alike and get the same answer each go on at their own seller', async (t) => {
+  const one = { openai: { 'gpt-5': { usd: 1 } } }
+  const h = await startHarness(t, ['a', 'b', 'c'].map((seed) => sellerOf(seed, one)), { routingPreferences: prefs60 })
+  const send = storeResponses(h)
+  const callers: Array<[seed: string, headers: Record<string, string>]> = [
+    ['a', { [GATEWAY_KEY_SCOPE_HEADER]: encodeKeyScope(SECRET, 'key-1') }],
+    ['b', { [GATEWAY_KEY_SCOPE_HEADER]: encodeKeyScope(SECRET, 'key-2') }],
+    ['c', {}],
+  ]
+  for (const [seed, headers] of callers) await send({ input: PINNED_TURN.input.slice(0, 1) }, { ...headers, 'x-antseed-pin-peer': seed.repeat(40) })
+  for (const [, headers] of callers) await send(PINNED_TURN, headers)
+  assert.deepEqual(servedBy(h), ['a', 'b', 'c', 'a', 'b', 'c'].map((seed) => `${seed}/openai`))
+  const sessions = h.dispatched.map((entry) => entry.headers['session_id'])
+  assert.equal(new Set(sessions.slice(0, 3)).size, 3)
+  assert.deepEqual(sessions.slice(3), sessions.slice(0, 3), 'each keeps its session')
+})
+
 test('a stored response id that several providers gave goes to the one the request names, and to none when it names no single one', async (t) => {
   const both = { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 1 } } }
   const h = await startHarness(t, [sellerOf('a', both), sellerOf('b', both)], { routingPreferences: prefs60 })
