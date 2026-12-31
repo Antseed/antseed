@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import { parse as parseYaml } from 'yaml'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
-import { measuredAppFromEventLog, rtmr3Events, type DstackEvent } from './dstack-event-log.js'
-import { IMAGE_BUILD, SLSA_PROVENANCE_V1, bodyText, githubJson, githubRecords, remember, subjectDigests, verifyImageBuild, verifySignedRecord } from './image-provenance.js'
+import { measuredAppFromEventLog, rtmr3Events, runtimeEventDigest, type DstackEvent } from './dstack-event-log.js'
+import { IMAGE_BUILD, SLSA_PROVENANCE_V1, bodyText, githubJson, githubRecords, lookupCache, subjectDigests, verifyImageBuild, verifySignedRecord } from './image-provenance.js'
 import { isObj } from './seller-config-rules.js'
 
 /**
@@ -47,6 +47,8 @@ export interface PublishedReleaseRule {
   /** Where the provider serves its boot log and deployment file. */
   eventLogUrl: string
   appComposeUrl: string
+  /** The response header in which the provider names the instance that answered. */
+  instanceHeader: string
 }
 
 export type ProviderCodeRule = SignedReleaseRule | PublishedReleaseRule
@@ -150,6 +152,17 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
   }
 }
 
+/** What the seller knows about the provider's boot besides the quote. */
+export interface ProviderReport {
+  eventLog?: unknown
+  appCompose?: string
+  /** The instance that signed the quote (hex), as the provider's response names it. */
+  instanceId?: string
+}
+
+/** Apart from the seller's own image record, so that a provider that boots often can't push that one out. */
+const remember = lookupCache(64)
+
 const FETCH_TIMEOUT_MS = 10_000
 const MAX_FILE_BYTES = 512 * 1024
 /** A page of releases, with their notes. */
@@ -191,8 +204,16 @@ async function signedRecord(rule: ProviderCodeRule, digest: string, fetchImpl: t
   throw error
 }
 
+/** The boot log as another replica has it. A wrong guess is harmless: the log then doesn't replay to the quote's RTMR3. */
+function asInstance(eventLog: readonly DstackEvent[], instanceId: string): DstackEvent[] {
+  const payload = Buffer.from(instanceId, 'hex')
+  return eventLog.map((e) => (e.event === 'instance-id'
+    ? { ...e, event_payload: payload.toString('hex'), digest: runtimeEventDigest(e.event, payload, e.version ?? 1).toString('hex') }
+    : e))
+}
+
 /** Collect the proof for the app behind `rtmr3`, and check it as the buyer will. */
-async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: { eventLog?: unknown; appCompose?: string }, fetchImpl: typeof fetch, now: number): Promise<ProviderCodeEvidence> {
+async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: ProviderReport, fetchImpl: typeof fetch, now: number): Promise<ProviderCodeEvidence> {
   let log = report.eventLog
   let appCompose = report.appCompose
   if (rule.kind === 'published-release') {
@@ -202,8 +223,13 @@ async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: {
     appCompose = file
   }
   if (log === undefined || appCompose === undefined) throw new Error('the provider\'s report has no boot log or deployment file')
-  const eventLog = rtmr3Events(log)
-  const app = measuredAppFromEventLog(eventLog, rtmr3)
+  let eventLog = rtmr3Events(log)
+  let app = measuredAppFromEventLog(eventLog, rtmr3)
+  if ('error' in app && report.instanceId) {
+    // Another replica may have answered. Its log of the same release differs only in the instance id.
+    eventLog = asInstance(eventLog, report.instanceId)
+    app = measuredAppFromEventLog(eventLog, rtmr3)
+  }
   if ('error' in app) throw new Error(app.error)
 
   const { composeFile } = readAppCompose(appCompose)
@@ -221,10 +247,17 @@ async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: {
   return evidence
 }
 
+/**
+ * Where RTMR3 starts in a raw TDX quote: 472 bytes into the TD report, which follows the 48-byte header
+ * and, in version 5, a 6-byte body descriptor (type and size).
+ */
+const RTMR3_OFFSET_V4 = 48 + 472
+const RTMR3_OFFSET_V5 = 48 + 6 + 472
+
 /** RTMR3 in a raw TDX quote, version 4 or 5. Only a key for the lookup: the buyer reads it from the verified quote. */
 function quoteRtmr3(quote: Uint8Array): Uint8Array {
   const raw = Buffer.from(quote)
-  const at = raw.length > 2 && raw.readUInt16LE(0) === 5 ? 526 : 520
+  const at = raw.length > 2 && raw.readUInt16LE(0) === 5 ? RTMR3_OFFSET_V5 : RTMR3_OFFSET_V4
   if (raw.length < at + 48) throw new Error('the provider\'s quote is too short')
   return raw.subarray(at, at + 48)
 }
@@ -237,7 +270,7 @@ function quoteRtmr3(quote: Uint8Array): Uint8Array {
  */
 export async function withProviderCode(
   evidence: Uint8Array,
-  report: { eventLog?: unknown; appCompose?: string },
+  report: ProviderReport,
   log: (reason: string) => void,
   { fetchImpl = fetch, now = Date.now(), deadline = now + 8_000 }: { fetchImpl?: typeof fetch; now?: number; deadline?: number } = {},
 ): Promise<Uint8Array> {

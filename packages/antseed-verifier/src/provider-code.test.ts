@@ -221,6 +221,17 @@ describe('withProviderCode (seller)', () => {
     expect(decodeTeeTdxEvidence(await withProviderCode(evidence, {}, log, { fetchImpl: slow })).code).toBeDefined()
   })
 
+  it('proves a quote from one replica with the boot log of another, if it knows which one signed', async () => {
+    const [signer, other] = [publicBoot(zeroG), publicBoot(zeroG)]
+    const instanceId = signer.eventLog.find((e) => e.event === 'instance-id')!.event_payload
+    const evidence = evidenceFor(signer, zeroG.origins[0]!)
+    const log = vi.fn()
+    expect(await withProviderCode(evidence, { instanceId: 'ab'.repeat(20) }, log, { fetchImpl: web(other), now: 0 })).toBe(evidence)
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/does not replay/))
+    const out = decodeTeeTdxEvidence(await withProviderCode(evidence, { instanceId }, log, { fetchImpl: web(other), now: 61_000 }))
+    expect(await checkProviderCode(published, out, signer.rtmr3)).toHaveProperty('runs')
+  })
+
   it('finds a release that is not on the first page', async () => {
     const composeFile = `# older\n${ZERO_G_COMPOSE}`
     const boot = { ...publicBoot(zeroG), ...bootOf(zeroGApp(composeFile)) }

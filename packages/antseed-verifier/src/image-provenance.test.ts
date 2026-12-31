@@ -2,7 +2,7 @@ import { createHash, type KeyObject } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { describe, it, expect } from 'vitest'
 import record from './image-build.fixture.json' with { type: 'json' }
-import { IMAGE_BUILD, IMAGES_BUILT_AFTER, composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild } from './image-provenance.js'
+import { IMAGE_BUILD, IMAGES_BUILT_AFTER, composeImageDigest, imageBuildRecord, lookupCache, tokenImageDigest, verifyImageBuild } from './image-provenance.js'
 
 /** The build record GitHub serves for TEE seller image 0.1.234 (attestation of the Publish TEE seller image workflow on main). */
 const DIGEST = 'sha256:74972a3ce21531fcfc4bdd48a3cac95d20afe39f234cb7c472fae2e004e605bc'
@@ -70,6 +70,24 @@ describe('the seller image digest', () => {
     expect(tokenImageDigest(token({ submods: { container: { image_digest: DIGEST } } }))).toBe(DIGEST)
     expect(tokenImageDigest(token({ submods: {} }))).toBeUndefined()
     expect(tokenImageDigest('garbage')).toBeUndefined()
+  })
+})
+
+describe('lookupCache', () => {
+  it('drops the least recently used key, and does not touch the seller image records', async () => {
+    const digest = `sha256:${'7'.repeat(64)}`
+    let calls = 0
+    const once = (async () => { calls++; return new Response(JSON.stringify({ attestations: [{ bundle: { a: 1 } }] })) }) as unknown as typeof fetch
+    await imageBuildRecord(digest, once)
+    const before = calls
+    const remember = lookupCache(2)
+    const lookups: string[] = []
+    const get = (key: string) => remember(key, async () => { lookups.push(key); return key })
+    for (const key of ['a', 'b', 'a', 'c', 'a', 'b']) await get(key)
+    expect(lookups).toEqual(['a', 'b', 'c', 'b'])
+    for (let i = 0; i < 100; i++) await get(`boot ${i}`)
+    expect(await imageBuildRecord(digest, once)).toEqual({ a: 1 })
+    expect(calls).toBe(before)
   })
 })
 

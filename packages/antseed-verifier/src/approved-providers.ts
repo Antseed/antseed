@@ -54,6 +54,13 @@ export const APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
       settings: ['0ab8503887be609089a9abfacbfabb262abe4a530192f37fe4d00c1c518b5fa4'],
       eventLogUrl: 'https://router-api.0g.ai/evidences/quote.json',
       appComposeUrl: 'https://router-api.0g.ai/v1/gateway/app-compose',
+      instanceHeader: 'x-0g-gateway-instance',
     },
   },
 ]
+
+/** The instance id an approved provider's response names in its headers, if it does. */
+export function providerInstance(origin: string, headers: Headers): string | undefined {
+  const rule = APPROVED_PROVIDERS.find((p) => p.origins.includes(origin))?.code
+  return rule?.kind === 'published-release' ? headers.get(rule.instanceHeader) ?? undefined : undefined
+}

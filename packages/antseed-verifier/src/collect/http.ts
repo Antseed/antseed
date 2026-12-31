@@ -22,7 +22,7 @@ const FETCH_TIMEOUT_MS = 20_000
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 /** Replace {nonce}, fetch with a timeout and size guard, then parse JSON. */
-async function fetchAttestJson(urlTemplate: string, nonce: Uint8Array): Promise<unknown> {
+async function fetchAttest(urlTemplate: string, nonce: Uint8Array): Promise<{ json: unknown; headers: Headers }> {
   const url = urlTemplate.replace(/\{nonce\}/g, Buffer.from(nonce).toString('hex'))
   // No redirects, so the evidence comes from the configured URL's origin, which the buyer checks.
   const resp = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
@@ -33,21 +33,26 @@ async function fetchAttestJson(urlTemplate: string, nonce: Uint8Array): Promise<
   if (declared > MAX_RESPONSE_BYTES) {
     throw new Error(`http attestation response too large (${declared} bytes)`)
   }
-  return resp.json()
+  return { json: await resp.json(), headers: resp.headers }
+}
+
+async function fetchAttestJson(urlTemplate: string, nonce: Uint8Array): Promise<unknown> {
+  return (await fetchAttest(urlTemplate, nonce)).json
 }
 
 /**
  * Fetch the provider evidence route once. It returns the base64-decoded quote and, when a pubkey
  * field is named, the report_data-binding pubkey string. One fetch keeps the quote and the pubkey
  * from the same response — a two-fetch split could pair a quote with a different instance's key.
+ * The response's headers come with them: some providers name the instance that answered there.
  */
 export async function collectTdxAndPubkey(
   urlTemplate: string,
   nonce: Uint8Array,
   quoteField: string,
   pubkeyField?: string,
-): Promise<{ quote: Uint8Array; pubkey?: string }> {
-  const json = await fetchAttestJson(urlTemplate, nonce)
+): Promise<{ quote: Uint8Array; pubkey?: string; headers: Headers }> {
+  const { json, headers } = await fetchAttest(urlTemplate, nonce)
   const q = pluck(json, quoteField)
   if (typeof q !== 'string' || q.length === 0) {
     throw new Error(`http attestation response has no base64 quote at "${quoteField}"`)
@@ -56,12 +61,12 @@ export async function collectTdxAndPubkey(
   if (quote.length === 0) {
     throw new Error(`http attestation quote at "${quoteField}" is not valid base64`)
   }
-  if (!pubkeyField) return { quote }
+  if (!pubkeyField) return { quote, headers }
   const pk = pluck(json, pubkeyField)
   if (typeof pk !== 'string' || pk.length === 0) {
     throw new Error(`http attestation response has no string at "${pubkeyField}"`)
   }
-  return { quote, pubkey: pk }
+  return { quote, pubkey: pk, headers }
 }
 
 export async function collectViaHttp(

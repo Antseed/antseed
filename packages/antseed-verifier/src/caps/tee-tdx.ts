@@ -3,6 +3,7 @@ import type { Capability, CapabilityCollectInput, CapabilityVerifyInput, VerifyR
 import { claimId, computeReportData } from '../shared.js'
 import { generateTdxQuote } from '../collect/configfs.js'
 import { generateDstackAttestation } from '../collect/dstack.js'
+import { providerInstance } from '../approved-providers.js'
 import { composeHashFromEventLog, parseDstackEventLog, rtmr3Events, type DstackEvent } from '../dstack-event-log.js'
 import { collectViaHttp, collectTdxAndPubkey } from '../collect/http.js'
 import { antseedRdV1, verifyReportData, type BindingIngredients } from '../report-data.js'
@@ -609,7 +610,10 @@ export function makeTdxCap(
         // pubkey) so the buyer can verify the quote is bound to this round. Both come from one
         // fetch, so the quote and the pubkey are from the same response (no cross-fetch skew).
         const pubkeyField = input.config[tdxConfigKey(id, 'binding.pubkeyField')]
-        const { quote, pubkey } = await collectTdxAndPubkey(url, input.nonce, field, pubkeyField)
+        const { quote, pubkey, headers } = await collectTdxAndPubkey(url, input.nonce, field, pubkeyField)
+        // For the prover, which looks up the proof of an approved provider's code (provider-code.ts).
+        const instance = providerInstance(origin, headers)
+        if (instance) input.config[tdxConfigKey(id, 'instance')] = instance
         const ingredients = pubkey ? { e2ePubkey: pubkey } : {}
         return encodeTeeTdxEvidence(quote, undefined, { scheme, ingredients }, { origin })
       }

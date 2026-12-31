@@ -225,28 +225,32 @@ async function fetchImageBuild(digest: string, fetchImpl: typeof fetch): Promise
   return record
 }
 
-/** Lookups kept. The least recently used one goes first: a provider's proof has a new key after each of its boots. */
-const MAX_REMEMBERED = 64
-const cache = new Map<string, { at: number; value: Promise<unknown> }>()
-
-/** Look something up once and keep it; a failed lookup is remembered for a while, then tried again. */
-export async function remember<T>(key: string, lookup: () => Promise<T>, now = Date.now(), retryAfterMs = RETRY_AFTER_MS): Promise<T> {
-  const hit = cache.get(key)
-  if (hit) {
+/**
+ * A cache for lookups, by key. A found result is kept; a failed lookup is remembered for a while, then
+ * tried again. It holds `max` keys and drops the least recently used one first.
+ */
+export function lookupCache(max: number) {
+  const cache = new Map<string, { at: number; value: Promise<unknown> }>()
+  return async function remember<T>(key: string, lookup: () => Promise<T>, now = Date.now(), retryAfterMs = RETRY_AFTER_MS): Promise<T> {
+    const hit = cache.get(key)
+    if (hit) {
+      cache.delete(key)
+      cache.set(key, hit)
+      if (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false))) return hit.value as Promise<T>
+    }
+    const value = lookup()
+    value.catch(() => undefined)
     cache.delete(key)
-    cache.set(key, hit)
-    if (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false))) return hit.value as Promise<T>
+    cache.set(key, { at: now, value })
+    for (const oldest of cache.keys()) {
+      if (cache.size <= max) break
+      cache.delete(oldest)
+    }
+    return value
   }
-  const value = lookup()
-  value.catch(() => undefined)
-  cache.delete(key)
-  cache.set(key, { at: now, value })
-  for (const oldest of cache.keys()) {
-    if (cache.size <= MAX_REMEMBERED) break
-    cache.delete(oldest)
-  }
-  return value
 }
+
+const rememberImage = lookupCache(16)
 
 /**
  * The seller's own image build record, fetched once per digest and kept; a failed or empty lookup
@@ -254,5 +258,5 @@ export async function remember<T>(key: string, lookup: () => Promise<T>, now = D
  */
 export async function imageBuildRecord(digest: string | undefined, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<unknown> {
   if (!digest) return undefined
-  return remember(`image ${digest}`, () => fetchImageBuild(digest, fetchImpl), now).catch(() => undefined)
+  return rememberImage(digest, () => fetchImageBuild(digest, fetchImpl), now).catch(() => undefined)
 }
