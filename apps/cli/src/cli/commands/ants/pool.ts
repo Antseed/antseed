@@ -27,6 +27,9 @@ export function registerAntsPoolCommand(antsCmd: Command): void {
         ['Projected this epoch', pool.projectedRewardPer1kPower ? `${formatAnts(pool.projectedRewardPer1kPower, 2)} ANTS per 1k power` : '—'],
         ['Your stake / power', `${ants(pool.yourStake)} / ${formatAnts(pool.yourPower, 0)} (${formatBps(pool.yourPoolShareBps)} of pool)${pool.yourPositionIds.length ? ` positions ${pool.yourPositionIds.join(', ')}` : ''}`],
       );
+      if (pool.countedWeight !== undefined) {
+        table.push(['Counted power', `${formatAnts(pool.countedWeight, 0)}. Over the pool power cap: if the reward stays the same, added stake lowers the APR`]);
+      }
       if (pool.profile) {
         table.push(['Explorer profile', `${pool.profile.modelsServed ?? '?'} models, ${pool.profile.uniqueBuyers ?? '?'} buyers, lifetime ${usdc(pool.profile.lifetimeVolumeUsdc ?? '0')}, ghost rate ${pool.profile.ghostRate ?? '?'}%`]);
       }
