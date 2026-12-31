@@ -6852,7 +6852,7 @@ async function simulatedDialer({ opensLater = [], blocked }: { opensLater?: stri
   return {
     connect: async (peer: PeerInfo): Promise<string> =>
       (await getOrOpenOutboundConnection(manager, peer, new Map(), () => {}, { allowPrivateAddresses: blocked === undefined })).address,
-    open: () => { for (const conn of waiting.splice(0)) conn.turn('open') },
+    open: () => { for (const conn of waiting.splice(0)) if (conn.state === 'connecting') conn.turn('open') },
   }
 }
 
@@ -7286,6 +7286,23 @@ for (const streamed of [false, true]) {
     running.discovered(seen(b, x, NOW - 55_000, NOW - 5_000))
     await askSeller(running, streamed)
     assert.deepEqual(asked, [a, a, b])
+  })
+
+  test(`a move that follows a contract change during one dial is asked at its new endpoint, by a ${kind} request`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW - 3_000 })
+    const { connect, open } = await simulatedDialer({ opensLater: [a] })
+    const running = discoveringProxy()
+    const asked: string[] = []
+    answerRequests(running, async (peer) => { asked.push(await connect(peer)) })
+    const requests: Array<ReturnType<typeof askSeller>> = []
+    for (const peer of [seen(a, x, NOW - 65_000, NOW - 3_000), seen(a, y, NOW - 60_000, NOW - 7_000), seen(b, x, NOW - 55_000, NOW - 5_000)]) {
+      running.discovered(peer)
+      requests.push(askSeller(running, streamed))
+      await settled()
+    }
+    open()
+    await Promise.all(requests)
+    assert.deepEqual(asked, [b, b, b])
   })
 
   test(`a signed contract change is followed off a connection opened from state without an announcement time, by a ${kind} request`, async (t) => {

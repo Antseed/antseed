@@ -106,6 +106,7 @@ function isComparable(a: PeerVersion, b: PeerVersion): boolean {
 function adoptVersion(current: PeerVersion, peer: PeerVersion): boolean {
   if (isComparable(current, peer)) {
     current.announcedAt = Math.max(current.announcedAt, peer.announcedAt);
+    current.lastSeen = Math.max(current.lastSeen, peer.lastSeen);
     return false;
   }
   Object.assign(current, peer);
@@ -147,6 +148,8 @@ type DialAttempt = {
 type InFlightDial = {
   /** The latest state among the callers that share the dial. */
   version: PeerVersion;
+  /** What is recorded for the connection being opened now, kept in step with `version`. */
+  recorded?: RecordedEndpoints;
   endpointKey: string;
   attempt: DialAttempt;
   promise: Promise<PeerConnection>;
@@ -299,9 +302,12 @@ async function openOrReuse(
     const existingInFlight = managerInFlight.get(peer.peerId);
     if (existingInFlight && (followedReplacement || existingInFlight.endpointKey === targetKey || isOlderVersion(version, existingInFlight.version))) {
       if (existingInFlight.endpointKey === targetKey) {
-        const { attempt, version: shared } = existingInFlight;
-        if (!isOlderVersion(version, shared) && adoptVersion(shared, version)) attempt.fallbackLastSeen = -Infinity;
-        if (!attempt.fallback || isComparable(version, shared)) {
+        const { attempt, version: shared, recorded } = existingInFlight;
+        if (!isOlderVersion(version, shared)) {
+          if (adoptVersion(shared, version)) attempt.fallbackLastSeen = -Infinity;
+          if (recorded) adoptVersion(recorded, version);
+        }
+        if (isComparable(version, shared)) {
           recordFallback(attempt, usableDiscovery, advertisedEndpoint, peerLastSeen);
         }
       }
@@ -425,17 +431,18 @@ async function openOrReuse(
         for (const seenKey of attempt.seenFallbacks) {
           if (seenKey !== targetKeyStr) recordedSuperseded.add(seenKey);
         }
-        connectionReuseEndpoints.set(conn, {
-          ...version,
+        entry.recorded = {
+          ...entry.version,
           advertised: advertisedEndpoint ?? target,
           publicAddress: peer.publicAddress,
           dialed: target,
           lastSeen: recordedLastSeen,
           supersededFallbacks: recordedSuperseded,
-        });
+        };
+        connectionReuseEndpoints.set(conn, entry.recorded);
       }
       await waitForOpen(conn, peer.peerId);
-      // A caller that joined meanwhile can have brought a later state of the peer.
+      // A fallback is recorded with its own sighting time: the peer can have been seen later.
       const recorded = connectionReuseEndpoints.get(conn);
       if (recorded) adoptVersion(recorded, entry.version);
       if (!isCurrentEntry() || (shouldAccept && !shouldAccept())) {
@@ -479,7 +486,7 @@ async function openOrReuse(
               throw lastErr;
             }
             triedFallback = fallback;
-            const fallbackLastSeen = Number.isFinite(attempt.fallbackLastSeen) ? attempt.fallbackLastSeen : peerLastSeen;
+            const fallbackLastSeen = Number.isFinite(attempt.fallbackLastSeen) ? attempt.fallbackLastSeen : entry.version.lastSeen;
             debugWarn(`[Node] Advertised endpoint blocked for ${peer.peerId.slice(0, 12)}..., falling back to discovery endpoint ${fallback.host}:${fallback.port}`);
             try {
               const conn = await dialEndpoint(

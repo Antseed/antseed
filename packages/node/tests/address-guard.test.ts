@@ -773,6 +773,58 @@ describe('SSRF address guard integration', () => {
       expect(await connect(state(second, NOW - 5_000, 'c', NOW - 55_000))).toBe(second);
     });
 
+    const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    it('is dialed where a third state says while the dial that a second one joined has not ended', async () => {
+      const connect = dialer({ opens: (address) => address !== first });
+      const dials = [
+        state(first, NOW - 3_000, 'c', NOW - 65_000), state(first, NOW - 7_000, 'd', NOW - 60_000), state(second, NOW - 5_000, 'c', NOW - 55_000),
+      ].map(connect);
+      await settled();
+      connect.open();
+      expect(await Promise.all(dials)).toEqual([second, second, second]);
+    });
+
+    it.each([['c', NOW - 55_000], ['d', NOW - 66_000]])('is dialed where a third state says while the fallback for a second one is dialed (contract %s)', async (contract, timestamp) => {
+      const fallback = '34.134.97.133:6882';
+      const connect = dialer({ blocks: first, opens: (address) => address !== fallback });
+      const dials = [{ ...state(first, NOW - 3_000, 'c', NOW - 65_000), discoveryAddress: fallback }, state(first, NOW - 7_000, 'd', NOW - 60_000)].map(connect);
+      await settled();
+      dials.push(connect(state(second, NOW - 5_000, contract, timestamp)));
+      await settled();
+      connect.open();
+      expect(await Promise.all(dials)).toEqual([second, second, second]);
+    });
+
+    it.each([['connection', true], ['dial', false]])('stays where it was seen last when a caller holds an earlier sighting elsewhere (%s)', async (_, opens) => {
+      const connect = dialer({ opens: () => opens });
+      const dials = [];
+      for (const peer of [state(first, NOW - 10_000, 'c', NOW - 60_000), state(first, NOW - 1_000, 'c', NOW - 60_000), state(second, NOW - 5_000, 'c', NOW - 60_000)]) {
+        dials.push(connect(peer));
+        await settled();
+      }
+      connect.open();
+      expect(await Promise.all(dials)).toEqual([first, first, first]);
+    });
+
+    it('keeps the fallback address it was seen at last, until a later sighting names another', async () => {
+      const [current, other] = ['34.134.97.133:6882', '34.134.97.200:6882'];
+      const seen = (lastSeen: number, discoveryAddress: string) => ({ ...state(first, lastSeen, 'c', NOW - 60_000), discoveryAddress });
+      const connect = dialer({ blocks: first });
+      expect(await connect(seen(NOW - 10_000, current))).toBe(current);
+      expect(await connect(seen(NOW - 1_000, current))).toBe(current);
+      expect(await connect(seen(NOW - 5_000, other))).toBe(current);
+      expect(await connect(seen(NOW, other))).toBe(other);
+    });
+
+    it.each([
+      ['from before the clock was set back', state(first, NOW, 'c', NOW - 60_000, NOW), state(first, NOW + 300_500, 'c', NOW - 60_000)],
+      ['with the seller contract before', state(first, NOW - 7_000, 'd', NOW - 60_000), state(first, NOW - 3_000, 'c', NOW - 65_000)],
+    ])('is not dialed at the fallback address of a state %s that joined', async (_, latest, old) => {
+      const dials = [latest, { ...old, discoveryAddress: '34.134.97.133:6882' }].map(dialer({ blocks: first }));
+      for (const result of await Promise.allSettled(dials)) expect(result).toMatchObject({ status: 'rejected', reason: expect.any(BlockedAddressError) });
+    });
+
     it('is dialed at the fallback address of the latest state that joined, not of one from before the clock was set back', async () => {
       const [before, after] = ['34.134.97.133:6882', '34.134.97.200:6882'];
       const old = { ...state(first, NOW + 300_500, 'c', NOW - 60_000), discoveryAddress: before };
