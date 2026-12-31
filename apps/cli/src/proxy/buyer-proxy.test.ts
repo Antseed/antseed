@@ -13,7 +13,7 @@ import {
   STREAM_ERROR_MESSAGE_TRAILER,
   STREAM_ERROR_TRAILER_HEADER,
 } from '../http/stream-interruption.js'
-import test, { type TestContext } from 'node:test'
+import test, { after, type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -71,6 +71,12 @@ import {
   overrideRoutedModelInBody,
   SYSTEM_ROUTED_MODEL_HEADER,
 } from './request-utils.js'
+
+const DATA_DIRS = mkdtempSync(join(tmpdir(), 'antseed-buyer-proxy-'))
+after(() => rmSync(DATA_DIRS, { recursive: true, force: true }))
+/** A data dir of its own for each proxy: what one buyer keeps on disk is not another's. */
+const ownDataDir = (): string => mkdtempSync(join(DATA_DIRS, 'buyer-'))
+
 
 /** The proxy's conversation store, typed, without widening the proxy's API. */
 function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
@@ -2088,7 +2094,7 @@ function makeBuyerProxyWithPeers(
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     modelRoutingClient,
     node: {
       router,
@@ -2164,7 +2170,7 @@ function spyOnDispatch(t: TestContext, proxy: BuyerProxy): unknown[] {
 test('BuyerProxy defaults to the configured 5 min background refresh interval', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
 
@@ -2174,7 +2180,7 @@ test('BuyerProxy defaults to the configured 5 min background refresh interval', 
 test('BuyerProxy accepts a custom background refresh interval', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
     backgroundRefreshIntervalMs: 15_000,
   })
@@ -2185,7 +2191,7 @@ test('BuyerProxy accepts a custom background refresh interval', () => {
 test('BuyerProxy rewrites upstream 413 responses into a clear request size error', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
   const upstream = {
@@ -2361,7 +2367,7 @@ test('sweep control endpoint validates and dispatches sequentially via the runni
   const listeners = new Map<string, (event: unknown) => void>()
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: {
       router: null,
       on: (event: string, listener: (event: unknown) => void) => listeners.set(event, listener),
@@ -6559,7 +6565,7 @@ test('route control endpoint sets, persists, and returns the default routed mode
 test('buyer-usage endpoint reports lastActivityAt, null until a request is dispatched', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null, getBuyerUsageTotals: () => ({ totalRequests: 0 }) } as any,
   })
 
@@ -7151,7 +7157,7 @@ test('sweepStaleStateTmpFiles: tolerates a missing directory', async () => {
 test('deposits/status reports no watcher until one is attached', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
 
@@ -7341,7 +7347,7 @@ test('deposits/status reports the recorded watcher-absence reason and payments h
   }
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null, getPaymentsStatus: () => paymentsStatus } as any,
   })
   proxy.setDepositWatcher(null, 'payments-disabled')
@@ -7364,7 +7370,7 @@ test('deposits/status reports the recorded watcher-absence reason and payments h
 test('deposits/watch returns 503 when no watcher is attached', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
 
@@ -7376,7 +7382,7 @@ test('deposits/watch returns 503 when no watcher is attached', async () => {
 test('deposits/watch promotes and demotes an attached watcher and returns its status', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
   const calls: string[] = []
@@ -7412,7 +7418,7 @@ test('deposits/watch promotes and demotes an attached watcher and returns its st
 test('getSweepReceipt returns cached relayer receipts case-insensitively', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
-    dataDir: '/tmp/antseed-test',
+    dataDir: ownDataDir(),
     node: { router: null } as any,
   })
   const nonce = '0x' + 'AB'.repeat(32)
@@ -7990,7 +7996,7 @@ test('a seller whose signed response fails verification falls behind; buyer-side
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const node = Object.assign(new EventEmitter(), { router: permissiveRouter() })
-  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: node as any, now: clock.now, routingPreferences: priceAndTrustPreferences })
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: ownDataDir(), node: node as any, now: clock.now, routingPreferences: priceAndTrustPreferences })
   ;(proxy as any)._getPeers = async () => [cheap, pricier]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
   const attempts: string[] = []
@@ -9126,7 +9132,7 @@ test('traffic is spread across sellers close in cost, not sent to one', async ()
   let draw = 0
   const proxy = new BuyerProxy({
     adaptiveRouting: { random: () => { draw = (draw + 0.37) % 1; return draw }, explorationRate: 0 },
-    port: 0, dataDir: '/tmp/antseed-test', node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
+    port: 0, dataDir: ownDataDir(), node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
   })
   ;(proxy as any)._getPeers = async () => peers
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
@@ -9374,7 +9380,7 @@ test('requests of one identified conversation stay on one seller; others spread'
   const { cheap, pricier } = makeModelSellers()
   const proxy = new BuyerProxy({
     adaptiveRouting: { random: Math.random, explorationRate: 0 },
-    port: 0, dataDir: '/tmp/antseed-test', node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
+    port: 0, dataDir: ownDataDir(), node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
   })
   ;(proxy as any)._getPeers = async () => [cheap, pricier]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
@@ -10112,7 +10118,7 @@ test('spreading stays on sellers with an open channel instead of reserving on ne
   const { cheap, pricier } = makeModelSellers()
   const proxy = new BuyerProxy({
     adaptiveRouting: { random: Math.random },
-    port: 0, dataDir: '/tmp/antseed-test',
+    port: 0, dataDir: ownDataDir(),
     node: { router: permissiveRouter(), getActiveBuyerChannels: () => [{ peerId: pricier.peerId }] } as any,
     now: clock.now, routingPreferences: priceAndTrustPreferences,
   })
@@ -10137,7 +10143,7 @@ test('listing models reads the open channels once, not once per model', async ()
   }
   let reads = 0
   const proxy = new BuyerProxy({
-    port: 0, dataDir: '/tmp/antseed-test',
+    port: 0, dataDir: ownDataDir(),
     node: { router: permissiveRouter(), getActiveBuyerChannels: () => { reads += 1; return [{ peerId: pricier.peerId }] } } as any,
     routingPreferences: priceAndTrustPreferences,
   })
@@ -10334,7 +10340,7 @@ test('a seller drawn to share traffic but asked to retry later leaves the draw t
   const proxy = new BuyerProxy({
     // The draw always takes the pool's first seller: the best one with an open channel.
     adaptiveRouting: { random: () => 0, explorationRate: 0, spreadTolerance: 100 },
-    port: 0, dataDir: '/tmp/antseed-test',
+    port: 0, dataDir: ownDataDir(),
     node: { router: permissiveRouter(), getActiveBuyerChannels: () => [{ peerId: middle.peerId }, { peerId: pricier.peerId }] } as any,
     now: clock.now, routingPreferences: priceAndTrustPreferences,
   })

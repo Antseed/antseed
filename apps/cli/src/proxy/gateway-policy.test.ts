@@ -1854,37 +1854,6 @@ test('a named chat\'s stored response is remembered too, and goes on only with t
   }
 })
 
-test('a response id that a plain call and a named chat both got goes on at the seller of each', async (t) => {
-  const at = (seed: string): Record<string, string> => ({ 'x-antseed-pin-peer': seed.repeat(40) })
-  for (const chat of [{ session_id: 'chat-1' }, { 'x-session-id': 'chat-1' }] as Array<Record<string, string>>) {
-    const name = JSON.stringify(chat)
-    const one = { openai: { 'gpt-5': { usd: 1 } } }
-    const h = await startHarness(t, [sellerOf('a', one), sellerOf('b', one)], { routingPreferences: prefs60 })
-    const dispatch = h.node.sendRequest
-    h.node.sendRequest = async (...args) => ({ ...await dispatch(...args), body: Buffer.from(JSON.stringify({
-      id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
-    })) })
-    const goesOn = async (body: Record<string, unknown>, headers: Record<string, string>) => {
-      const sent = h.dispatched.length
-      const response = await fetch(`${h.url}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5', ...body }) })
-      return response.status === 200 ? servedBy(h).slice(sent) : ((await response.json()) as { error: { code: string } }).error.code
-    }
-    const next = { input: 'Go on.', previous_response_id: 'resp_1' }
-
-    await goesOn({ input: 'Refactor the payment service.' }, at('a'))
-    // Not stored: only the seller of the plain call has it.
-    await goesOn({ input: 'Write the release notes.', store: false }, { ...chat, ...at('b') })
-    assert.equal(await goesOn(next, { ...chat, ...at('b') }), 'previous_response_not_found', name)
-
-    await goesOn({ input: 'Write the release notes.' }, { ...chat, ...at('b') })
-    assert.deepEqual(await goesOn({ ...next, store: false }, { ...chat, ...at('b') }), ['b/openai'], name)
-    // Unpinned, the chat's own seller tells which one is meant. Without a chat nothing does.
-    assert.deepEqual(await goesOn({ ...next, store: false }, chat), ['b/openai'], name)
-    assert.equal(await goesOn(next, {}), 'previous_response_not_found', name)
-    assert.deepEqual(await goesOn(next, at('a')), ['a/openai'], name)
-  }
-})
-
 /** Sellers a and b, who both call every response they give `resp_1`; `ask` returns the providers asked, or the code of the refusal. */
 async function sameIds(t: TestContext) {
   const one = { openai: { 'gpt-5': { usd: 1 } } }
@@ -1901,6 +1870,26 @@ async function sameIds(t: TestContext) {
   }
   return { h, ask }
 }
+
+test('a response id that a plain call and a named chat both got goes on at the seller of each', async (t) => {
+  for (const chat of [{ session_id: 'chat-1' }, { 'x-session-id': 'chat-1' }] as Array<Record<string, string>>) {
+    const name = JSON.stringify(chat)
+    const { ask } = await sameIds(t)
+    const next = { input: 'Go on.', previous_response_id: 'resp_1' }
+
+    await ask({ input: 'Refactor the payment service.' }, {}, 'a')
+    // Not stored: only the seller of the plain call has it.
+    await ask({ input: 'Write the release notes.', store: false }, chat, 'b')
+    assert.equal(await ask(next, chat, 'b'), 'previous_response_not_found', name)
+
+    await ask({ input: 'Write the release notes.' }, chat, 'b')
+    assert.equal(await ask({ ...next, store: false }, chat, 'b'), 'b/openai', name)
+    // Unpinned, the chat's own seller tells which one is meant. Without a chat nothing does.
+    assert.equal(await ask({ ...next, store: false }, chat), 'b/openai', name)
+    assert.equal(await ask(next, {}), 'previous_response_not_found', name)
+    assert.equal(await ask(next, {}, 'a'), 'a/openai', name)
+  }
+})
 
 test('a response id several chats got goes on only in the chat that got it, whichever seller answered it last', async (t) => {
   const goOn = { input: 'Go on.', previous_response_id: 'resp_1', store: false }
@@ -2114,8 +2103,8 @@ test('two gateway keys and a direct call that open alike and get the same answer
   const h = await startHarness(t, ['a', 'b', 'c'].map((seed) => sellerOf(seed, one)), { routingPreferences: prefs60 })
   const send = storeResponses(h)
   const callers: Array<[seed: string, headers: Record<string, string>]> = [
-    ['a', { [GATEWAY_KEY_SCOPE_HEADER]: encodeKeyScope(SECRET, 'key-1') }],
-    ['b', { [GATEWAY_KEY_SCOPE_HEADER]: encodeKeyScope(SECRET, 'key-2') }],
+    ['a', ofKey('key-1')],
+    ['b', ofKey('key-2')],
     ['c', {}],
   ]
   for (const [seed, headers] of callers) await send({ input: PINNED_TURN.input.slice(0, 1) }, { ...headers, 'x-antseed-pin-peer': seed.repeat(40) })
@@ -2124,6 +2113,61 @@ test('two gateway keys and a direct call that open alike and get the same answer
   const sessions = h.dispatched.map((entry) => entry.headers['session_id'])
   assert.equal(new Set(sessions.slice(0, 3)).size, 3)
   assert.deepEqual(sessions.slice(3), sessions.slice(0, 3), 'each keeps its session')
+})
+
+const ofKey = (key: string): Record<string, string> => ({ [GATEWAY_KEY_SCOPE_HEADER]: encodeKeyScope(SECRET, key) })
+
+test('a restarted buyer still knows which key got a stored response, and from whom', async (t) => {
+  for (const crashed of [false, true]) {
+    const peers = ['a', 'b'].map((seed) => sellerOf(seed, { openai: { 'gpt-5': { usd: seed === 'a' ? 5 : 1 } } }))
+    const before = await startHarness(t, peers, { routingPreferences: prefs60 })
+    const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
+    assert.equal((await storeResponses(before)({ input: 'Refactor the payment service.' }, { ...ofKey('key-1'), ...pin })).status, 200)
+    if (!crashed) await before.proxy.stop()
+
+    const after = await startHarness(t, peers, { routingPreferences: prefs60, dataDir: (before.proxy as any)._stateDir })
+    const goOn = async (headers: Record<string, string>) => {
+      const sent = after.dispatched.length
+      const response = await fetch(`${after.url}/v1/responses`, {
+        method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5', input: 'Go on.', previous_response_id: 'resp_1' }),
+      })
+      return response.status === 200 ? servedBy(after).slice(sent) : ((await response.json()) as { error: { code: string } }).error.code
+    }
+    for (const headers of [{}, pin]) {
+      assert.deepEqual(await goOn({ ...ofKey('key-1'), ...headers }), ['a/openai'], `crashed ${crashed}, ${JSON.stringify(headers)}`)
+      assert.equal(await goOn({ ...ofKey('key-2'), ...headers }), 'previous_response_not_found')
+    }
+  }
+})
+
+test('a stored response with nothing in it goes on for the key that got it, and still counts as no answer', async (t) => {
+  const response = { id: 'resp_1', object: 'response', status: 'completed', store: true, output: [] }
+  for (const stream of [false, true]) {
+    for (const pin of [{ 'x-antseed-pin-peer': 'a'.repeat(40) }, {}] as Array<Record<string, string>>) {
+      const h = await startHarness(t, [sellerOf('a', { openai: { 'gpt-5': { usd: 1 } } })], { routingPreferences: prefs60 })
+      const answer = h.node.sendRequest
+      h.node.sendRequest = async (...args) => ({ ...await answer(...args), body: Buffer.from(JSON.stringify(response)) })
+      h.node.sendRequestStream = async (peer, request, callbacks) => {
+        const sent = await answer(peer, request)
+        const start = { ...sent, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(`event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response })}\n\n`) }
+        callbacks.onResponseStart!(start, { streaming: true })
+        callbacks.onResponseChunk!({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+        return start
+      }
+      const send = (key: string, body: Record<string, unknown>) => fetch(`${h.url}/v1/responses`, {
+        method: 'POST', headers: { 'content-type': 'application/json', ...ofKey(key), ...pin }, body: JSON.stringify({ model: 'gpt-5', ...body }),
+      })
+      const name = `stream ${stream}, ${JSON.stringify(pin)}`
+      const first = await send('key-1', { input: 'Remember this.', stream })
+      assert.deepEqual([first.status, (await first.text()).includes('resp_1')], [200, true], name)
+      // As before, it counts against a seller the buyer picked itself.
+      if (!('x-antseed-pin-peer' in pin)) assert.equal(sellerStats(h.proxy, 'a'.repeat(40), 'gpt-5')?.successes ?? 0, 0, name)
+      const goOn = { input: 'Go on.', previous_response_id: 'resp_1' }
+      const refused = await send('key-2', goOn)
+      assert.deepEqual([refused.status, ((await refused.json()) as { error: { code: string } }).error.code, h.dispatched.length], [400, 'previous_response_not_found', 1], name)
+      assert.deepEqual([(await send('key-1', goOn)).status, h.dispatched.length], [200, 2], name)
+    }
+  }
 })
 
 test('a stored response id that several providers gave goes to the one the request names, and to none when it names no single one', async (t) => {

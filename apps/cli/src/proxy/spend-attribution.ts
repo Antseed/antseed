@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
+import { openSqliteFile } from './sqlite-file.js'
 
 /**
  * Opaque tag a trusted local front end (the API-key gateway) attaches to a
@@ -137,7 +136,7 @@ export class SpendAttributionFeed {
   private _lastPruneAt: number | null = null
 
   constructor(private readonly _now: () => number = () => Date.now(), options: SpendAttributionFeedOptions = {}) {
-    this._db = openFeedDatabase(options)
+    this._db = openSqliteFile(options.path, (reason) => options.onLog?.(`spend attribution: cannot open ${options.path} (${reason}); spend events will not survive a restart`))
     this._db.exec(`
       CREATE TABLE IF NOT EXISTS request_tags (request_id TEXT PRIMARY KEY, tag TEXT NOT NULL, tracked_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS request_tags_time ON request_tags(tracked_at);
@@ -368,21 +367,4 @@ function addColumnIfMissing(db: Database.Database, table: string, column: string
   const name = column.split(' ')[0]
   const columns = db.prepare(`SELECT name FROM pragma_table_info(?)`).all(table) as Array<{ name: string }>
   if (!columns.some((existing) => existing.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`)
-}
-
-/** The feed's database file, or a temporary one when it has none or the file cannot be opened. */
-function openFeedDatabase(options: SpendAttributionFeedOptions): Database.Database {
-  if (options.path) {
-    try {
-      mkdirSync(dirname(options.path), { recursive: true })
-      const db = new Database(options.path)
-      db.pragma('journal_mode = WAL')
-      db.pragma('synchronous = NORMAL')
-      db.pragma('busy_timeout = 2000')
-      return db
-    } catch (error) {
-      options.onLog?.(`spend attribution: cannot open ${options.path} (${error instanceof Error ? error.message : String(error)}); spend events will not survive a restart`)
-    }
-  }
-  return new Database('')
 }

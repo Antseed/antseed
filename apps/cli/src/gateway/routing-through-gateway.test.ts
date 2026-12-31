@@ -423,7 +423,7 @@ test('a response id two keys got from two sellers goes on at the seller of each'
   }
 })
 
-test('a key continues only a response it got itself, and nobody is asked for any other', async (t) => {
+test('a key uses only a response it got itself, and nobody is asked for anything else stored', async (t) => {
   const ctx = await setup(t, { native: true })
   const [one, two] = ['one', 'two'].map((label) => ctx.store.createKey({ label, limits: NO_LIMITS, expiresAt: null, routingPolicy: null }).secret) as [string, string]
   const stored = await ctx.call(one, '/v1/responses', { model: `${first.peerId}@gpt-5`, input: 'Refactor the payment service.' })
@@ -437,6 +437,8 @@ test('a key continues only a response it got itself, and nobody is asked for any
     'a routing service': { model: ROUTER_MODEL },
   }
   const unknown = 'previous_response_not_found'
+  const reference = { type: 'item_reference', id: 'msg_1' }
+  const message = { role: 'user', content: 'Go on.' }
   const unowned: Array<[secret: string, fields: Record<string, unknown>, code: string]> = [
     [two, { previous_response_id: 'resp_1' }, unknown],
     [one, { previous_response_id: 'resp_never_seen' }, unknown],
@@ -444,6 +446,10 @@ test('a key continues only a response it got itself, and nobody is asked for any
     // The gateway makes no conversations, so this is no key's own, also beside a response that is.
     ...[one, two].flatMap((secret) => ['conv_1', { id: 'conv_1' }].map((conversation): [string, Record<string, unknown>, string] => [secret, { conversation }, 'unsupported_parameter'])),
     [one, { previous_response_id: 'resp_1', conversation: 'conv_1' }, 'unsupported_parameter'],
+    // Nor does the buyer know whose an item is. Its type may be left out, and an input that is no list could be one.
+    ...[one, two].flatMap((secret) => [[message, reference], [message, { id: 'msg_1' }], [message, 'msg_1'], reference]
+      .map((input): [string, Record<string, unknown>, string] => [secret, { input }, 'unsupported_parameter'])),
+    [one, { previous_response_id: 'resp_1', input: [reference] }, 'unsupported_parameter'],
   ]
   const asked = ctx.sent.length
   for (const [name, { model, headers }] of Object.entries(routes)) {
@@ -467,11 +473,18 @@ test('a key continues only a response it got itself, and nobody is asked for any
   })
   assert.deepEqual([zipped.status, ((await zipped.json()) as { error: { code: string } }).error.code, ctx.sent.length], [400, 'invalid_json', asked])
 
+  // Items sent whole, with the ids they came with, name nothing stored.
+  const whole = [message, { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }, { type: 'function_call_output', call_id: 'call_1', output: 'ok' }, message]
+  assert.equal((await ctx.call(two, '/v1/responses', { model: 'gpt-5', input: whole })).status, 200)
+
   // A direct call has no key to keep apart.
-  const direct = await fetch(`http://127.0.0.1:${ctx.buyerPort}/v1/responses`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5', input: 'Go on.', conversation: 'conv_1' }),
-  })
-  assert.deepEqual([direct.status, ctx.sent.length], [200, asked + 1])
+  for (const fields of [{ conversation: 'conv_1' }, { input: [message, reference] }]) {
+    const before = ctx.sent.length
+    const direct = await fetch(`http://127.0.0.1:${ctx.buyerPort}/v1/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5', input: 'Go on.', ...fields }),
+    })
+    assert.deepEqual([direct.status, ctx.sent.length], [200, before + 1])
+  }
 })
 
 test('a buyer that can\'t check which key a chat came with gets none, and direct calls to it go on', async (t) => {
@@ -479,18 +492,17 @@ test('a buyer that can\'t check which key a chat came with gets none, and direct
     const ctx = await setup(t, setting)
     const { secret } = ctx.store.createKey({ label: 'one', limits: NO_LIMITS, expiresAt: null, routingPolicy: null })
     const body = { model: 'gpt-5', messages: [{ role: 'user', content: 'Hi' }] }
-    for (const headers of [{ session_id: 'chat-1' }, { 'x-session-id': 'chat-1' }] as Array<Record<string, string>>) {
+    // Also a plain call: such a buyer may be one that makes a chat of it.
+    for (const headers of [{ session_id: 'chat-1' }, { 'x-session-id': 'chat-1' }, {}] as Array<Record<string, string>>) {
       const refused = await ctx.call(secret, '/v1/chat/completions', body, headers)
       assert.deepEqual([refused.status, refused.json?.error?.code], [503, 'chat_isolation_unavailable'], refused.text)
     }
     assert.equal(ctx.sent.length, 0)
-    // A plain call makes no chat, so there is nothing to keep apart.
-    assert.equal((await ctx.call(secret, '/v1/chat/completions', body)).status, 200)
     const direct = await fetch(`http://127.0.0.1:${ctx.buyerPort}/v1/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json', session_id: 'chat-1' }, body: JSON.stringify(body),
     })
     assert.equal(direct.status, 200)
-    assert.equal(ctx.sent.length, 2)
+    assert.equal(ctx.sent.length, 1)
   }
 })
 

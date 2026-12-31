@@ -4,7 +4,7 @@ import * as http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CAPABILITIES_ONLY_PARAM, SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
+import { CAPABILITIES_ONLY_PARAM, GATEWAY_KEY_SCOPE_CAPABILITY, SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
@@ -68,7 +68,7 @@ async function fakeBuyer(options: FakeBuyerOptions = {}) {
       }
       const after = Number(new URL(req.url, 'http://x').searchParams.get('after') ?? '0')
       const page = feed.page(after)
-      const body = options.capabilities ? { ok: true, ...page, capabilities: options.capabilities } : { ok: true, ...page }
+      const body = { ok: true, ...page, capabilities: [GATEWAY_KEY_SCOPE_CAPABILITY, ...options.capabilities ?? page.capabilities ?? []] }
       res.writeHead(200, { 'content-type': 'application/json', ...(options.closeOnSpendFeed ? { connection: 'close' } : {}) }).end(JSON.stringify(body))
       return
     }

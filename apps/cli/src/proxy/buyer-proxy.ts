@@ -171,13 +171,14 @@ import {
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
-  mayContinueStored,
   storedContinuation,
+  storedReference,
   type StoredContinuation,
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
-import { DerivedAffinity, ReplyReader, type StoredOwner } from './derived-affinity.js'
+import { DerivedAffinity, ReplyReader } from './derived-affinity.js'
+import { sessionDigest, STORED_RESPONSES_DB_FILE, StoredResponses, type StoredOwner } from './stored-responses.js'
 import { isOnRoute, type SellerRoute } from './seller-route.js'
 import { GATEWAY_KEY_SCOPE_HEADER, readKeyScope } from '../routing-policy/key-scope.js'
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
@@ -1012,6 +1013,11 @@ function isDispatchAnswer(result: CompletedPeerDispatch, statusCode: number): bo
   return statusCode < 400 && (result.outcome === 'completed' || result.outcome === 'incomplete-client-answer')
 }
 
+/** Whether the client got the seller's reply, so it may continue a response stored with it: also one with nothing in it, which is no answer. */
+function isDeliveredReply(result: CompletedPeerDispatch, statusCode: number): boolean {
+  return isDispatchAnswer(result, statusCode) || (statusCode < 400 && result.outcome === 'empty')
+}
+
 /**
  * A dispatch answer the client also got whole. It says nothing of whether
  * Node finished writing the reply (see `_recordConversationRoute`).
@@ -1102,22 +1108,26 @@ function pickStoredOwner(owners: readonly StoredOwner[], peerId: string | null, 
 /**
  * Why a Responses request with a gateway API key can't go out; null when it
  * can. The keys of a gateway share the sellers' upstream accounts, which would
- * go on with any stored response they hold, so a key continues only one this
- * buyer knows it got (`owner`). It never continues a `conversation`: the
- * gateway has no call that makes one, so it can't be the key's own.
+ * use anything stored there, whoever names it. So a key continues only a
+ * response this buyer knows it got (`owner`). It never names a stored
+ * conversation, which the gateway has no call to make, nor a stored item, which
+ * the buyer doesn't keep a record of.
  */
-function unownedContinuation(body: Record<string, unknown> | null, owner: StoredOwner | null): (() => DispatchFailure) | null {
-  if (!mayContinueStored(body)) return null
-  const refuse = (code: string, message: string, param: string | null) => (): DispatchFailure => {
+function unownedReference(body: Record<string, unknown> | null, owner: StoredOwner | null): (() => DispatchFailure) | null {
+  const field = storedReference(body)
+  if (!field || (field === 'previous_response_id' && owner)) return null
+  const [code, message] = {
+    body: ['invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.'],
+    conversation: ['unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.'],
+    input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item (item_reference). Send every item of "input" whole instead.'],
+    previous_response_id: ['previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.'],
+  }[field]
+  return () => {
     log(`Request rejected: ${message}`)
-    return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({ error: { type: 'invalid_request_error', code, message, param } }))
+    return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+      error: { type: 'invalid_request_error', code, message, param: field === 'body' ? null : field },
+    }))
   }
-  if (!body) return refuse('invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.', null)
-  if (body['conversation']) {
-    return refuse('unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.', 'conversation')
-  }
-  if (owner) return null
-  return refuse('previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.', 'previous_response_id')
 }
 
 function isBuyerFault(result: DispatchFailure): boolean {
@@ -1785,6 +1795,7 @@ export class BuyerProxy {
   /** Keys every session id this buyer derives, so no other buyer derives the same one. Never stored. */
   private readonly _sessionHashSecret = randomBytes(32)
   private readonly _derivedAffinity = new DerivedAffinity()
+  private readonly _storedResponses: StoredResponses
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -1945,6 +1956,7 @@ export class BuyerProxy {
       path: join(config.dataDir, SPEND_ATTRIBUTION_DB_FILE),
       onLog: (message) => console.warn(`[proxy] ${message}`),
     })
+    this._storedResponses = new StoredResponses(join(config.dataDir, STORED_RESPONSES_DB_FILE), (message) => console.warn(`[proxy] ${message}`))
     this._configPath = config.configPath ?? null
     this._pinnedPeer = config.pinnedPeerId?.toLowerCase() ?? null
     this._routingPreferences = config.routingPreferences
@@ -3324,6 +3336,7 @@ export class BuyerProxy {
     this._peerStatePersistClosed = true
     await this._flushPeerState().catch(() => {})
     this._spendAttribution.close()
+    this._storedResponses.close()
   }
 
   private _watchStateFile(): void {
@@ -5386,12 +5399,12 @@ export class BuyerProxy {
     // A model the system proxy set at connect time is no choice of this request, and a named router no seller.
     const modelPin = rawService && !systemRoutedModel && !pinnedRouter ? parsePeerPinnedService(rawService)?.peerId : null
     const requestedPeerId = getExplicitPeerIdOverride(serializedReq, undefined, modelPin)
-    const namedSession = conversationIdentity?.namedByClient ? routingConversationKey : null
+    const namedSession = conversationIdentity?.namedByClient && routingConversationKey ? sessionDigest(routingConversationKey) : null
     const { owner: storedOwner, refuse: refuseOwners } = pickStoredOwner(
-      stored?.responseId ? this._derivedAffinity.ownersOf({ buyerIdentity: buyerIdentity ?? null, keyScope }, stored.responseId) : [],
+      stored?.responseId ? this._storedResponses.ownersOf({ buyerIdentity: buyerIdentity ?? null, keyScope }, stored.responseId) : [],
       requestedPeerId, getExplicitProviderOverride(serializedReq), namedSession,
     )
-    const refuseStored = refuseOwners ?? (isResponsesRequest && keyScope !== null ? unownedContinuation(responsesBody, storedOwner) : null)
+    const refuseStored = refuseOwners ?? (isResponsesRequest && keyScope !== null ? unownedReference(responsesBody, storedOwner) : null)
     const context: BuyerDispatchContext = {
       request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
@@ -6252,8 +6265,8 @@ export class BuyerProxy {
             if (trackedConversationId && answered) {
               this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
-            if (reply && answered) {
-              this._recordReply(context, reply, { peerId: selected.peer.peerId, provider: selected.offer.provider, serviceId: selected.serviceId })
+            if (reply && isDeliveredReply(result, res.statusCode)) {
+              this._recordReply(context, reply, answered, { peerId: selected.peer.peerId, provider: selected.offer.provider, serviceId: selected.serviceId })
             }
             return result
           }
@@ -6618,8 +6631,8 @@ export class BuyerProxy {
     if (result.done && trackedConversationId && attempt.serviceId && (source === 'direct' || answered)) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${attempt.serviceId}`, conversationPinAtRouting, result)
     }
-    if (reply && attempt.plan && answered) {
-      this._recordReply(context, reply, { peerId: selectedPeer.peerId, provider: attempt.plan.provider, serviceId: attempt.serviceId })
+    if (reply && attempt.plan && result.done && isDeliveredReply(result, res.statusCode)) {
+      this._recordReply(context, reply, answered, { peerId: selectedPeer.peerId, provider: attempt.plan.provider, serviceId: attempt.serviceId })
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it,
@@ -6637,10 +6650,10 @@ export class BuyerProxy {
     return derivedSession || storesResponse ? new ReplyReader(derivedSession !== null) : null
   }
 
-  /** Remembers who gave a reply the client got: the response it stored, and the answer when its client named no session. */
-  private _recordReply({ request, keyScope, namedSession, derivedSession, storesResponse }: BuyerDispatchContext, reply: ReplyReader, route: SellerRoute): void {
-    if (storesResponse) this._derivedAffinity.recordStored({ buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] ?? null, keyScope }, namedSession, reply, route)
-    if (derivedSession) this._derivedAffinity.record(derivedSession, reply, route)
+  /** Remembers who gave a reply the client got: the response it stored, and, when it `answered` a client that named no session, the answer. */
+  private _recordReply({ request, keyScope, namedSession, derivedSession, storesResponse }: BuyerDispatchContext, reply: ReplyReader, answered: boolean, route: SellerRoute): void {
+    if (storesResponse) this._storedResponses.record({ buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] ?? null, keyScope }, namedSession, reply, route)
+    if (derivedSession && answered) this._derivedAffinity.record(derivedSession, reply, route)
   }
 
   /** The same request under its own billing id, for a purchase of its own. */

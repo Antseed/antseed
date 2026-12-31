@@ -1,18 +1,14 @@
-import { createHash } from 'node:crypto'
 import { isModelItem, type DerivedSession } from './conversation-identity.js'
 import { Answer, asList, asText, ReadLimit } from './model-answer.js'
 import { asObject, type AnswerListener } from './response-quality.js'
-import { isSameProvider, type SellerRoute } from './seller-route.js'
+import type { SellerRoute } from './seller-route.js'
 
 /**
  * Which seller gave an answer. A request of a client that names no session (a
  * plain SDK call) and sends an answer back prefers the seller that gave it
- * (`routeFor`). One that names a stored response, whether or not its client
- * names a session, can only be served by the seller that stored it
- * (`ownersOf`). In memory only, and the oldest are dropped past a limit: a
- * request whose seller is forgotten is routed freely, and a direct call may then
- * name a stored response to a seller that doesn't hold it. One with a gateway
- * API key is refused.
+ * (`routeFor`). In memory only, and the oldest are dropped past a limit: a
+ * request whose seller is forgotten is routed freely. Which seller stored a
+ * response is kept apart, see `stored-responses.ts`.
  */
 
 type Json = Record<string, unknown>
@@ -21,9 +17,6 @@ type Json = Record<string, unknown>
 const MAX_SESSIONS = 10_000
 /** Answers remembered per derived session: conversations can share one opening. */
 const MAX_ANSWERS_PER_SESSION = 8
-const MAX_STORED_RESPONSES = 10_000
-/** Providers remembered per response id: each upstream makes its own ids, so two can make the same one. */
-const MAX_OWNERS_PER_RESPONSE = 8
 /** A Responses event about a part of the answer (`response.output_item.done`). The others carry the response itself, which says whether it is stored. */
 const PART_EVENT = /^response\.\w+\.\w/
 
@@ -41,37 +34,15 @@ type Answered = {
   route: SellerRoute
 }
 
-/** Whose stored responses these are: two wallets, or two of a gateway's API keys, never share one. */
-export type ResponseHolder = { buyerIdentity: string | null; keyScope: string | null }
-
-/** Who stored a response, and the session that got it; null when its client named none. */
-export type StoredOwner = SellerRoute & { session: string | null }
-
 export class DerivedAffinity {
   /** By derived session id, the oldest answer first. */
   private readonly sessions = new Map<string, Answered[]>()
-  /** By wallet and response id (`responseKey`). */
-  private readonly responses = new Map<string, StoredOwner[]>()
   /** What `continued` found when a turn was routed, for when its reply is recorded. */
   private readonly continuedBy = new WeakMap<DerivedSession, { answered: Answered | undefined }>()
 
   /** Where the answer this turn sends back was given; null when it continues none this buyer knows. Only a preference: any seller can take the turn. */
   routeFor(session: DerivedSession): SellerRoute | null {
     return this.continued(session)?.route ?? null
-  }
-
-  /** The only routes that can continue a stored response `responseId` of this holder, each its own one; none when this buyer doesn't know it. */
-  ownersOf(holder: ResponseHolder, responseId: string): readonly StoredOwner[] {
-    return this.responses.get(responseKey(holder, responseId)) ?? []
-  }
-
-  /** Remembers that `route` stored the response in its `reply`, if it did, for the `session` of the holder that got it. */
-  recordStored(holder: ResponseHolder, session: string | null, reply: ReplyReader, route: SellerRoute): void {
-    if (!reply.responseId) return
-    // The provider's upstream holds a stored response, whichever model continues it.
-    const owner = { ...route, serviceId: null, session }
-    const others = this.ownersOf(holder, reply.responseId).filter((known) => !isSameProvider(known, owner))
-    setNewest(this.responses, responseKey(holder, reply.responseId), [...others, owner].slice(-MAX_OWNERS_PER_RESPONSE), MAX_STORED_RESPONSES)
   }
 
   /** Remembers that `route` gave the answers in its `reply` to a request of `session`. */
@@ -120,11 +91,6 @@ export class DerivedAffinity {
     const digest = replayed.digest()
     return digest === null ? undefined : answers.find(({ request, answer }) => request === history[index] && answer === digest)
   }
-}
-
-/** Hashed, so what a seller calls its responses takes no more room. */
-function responseKey({ buyerIdentity, keyScope }: ResponseHolder, responseId: string): string {
-  return createHash('sha256').update(JSON.stringify([buyerIdentity, keyScope, responseId])).digest('base64')
 }
 
 /** Makes `key` the newest entry of `map`, and drops the oldest one past `max`. */

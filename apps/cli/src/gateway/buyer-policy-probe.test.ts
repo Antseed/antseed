@@ -4,6 +4,7 @@ import * as http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { ATTRIBUTED_SPEND_PATH, GATEWAY_KEY_SCOPE_CAPABILITY } from '../proxy/spend-attribution.js'
 import { GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { BuyerPolicyProbe, probeBuyerPolicySupport } from './buyer-policy-probe.js'
@@ -128,6 +129,7 @@ test('the server refuses paid requests from seller-restricting keys while the bu
   const store = new GatewayStore(dir)
   let forwarded = 0
   const buyer = await listen((req, res) => {
+    if (req.url?.startsWith(ATTRIBUTED_SPEND_PATH)) return void res.writeHead(200).end(JSON.stringify({ capabilities: [GATEWAY_KEY_SCOPE_CAPABILITY] }))
     req.resume()
     req.on('end', () => {
       forwarded += 1

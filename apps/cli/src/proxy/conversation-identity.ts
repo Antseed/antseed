@@ -364,13 +364,29 @@ export function storedContinuation(body: Record<string, unknown> | null): Stored
 }
 
 /**
- * Whether a Responses request may continue what an upstream stored. Wider than
- * `storedContinuation`, for a gateway whose keys share one upstream account:
- * any value of those fields counts, and so does a body that can't be read
- * (`null`: compressed, say), which could hold one.
+ * Whether an item of a Responses `input` names a stored one instead of being
+ * sent whole. The type of a reference may be left out. What is no item at all
+ * counts too: nothing tells what an upstream makes of it.
  */
-export function mayContinueStored(body: Record<string, unknown> | null): boolean {
-  return !body || Boolean(body['previous_response_id']) || Boolean(body['conversation'])
+function isStoredItem(item: unknown): boolean {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return true
+  const { type, id, content } = item as Record<string, unknown>
+  return type === 'item_reference' || (type == null && id != null && content == null)
+}
+
+/**
+ * The field by which a Responses request may use what an upstream stored, or
+ * null. Wider than `storedContinuation`, for a gateway whose keys share one
+ * upstream account: any value counts, and so does a body or an input that
+ * can't be read, which could name anything. `previous_response_id` only when
+ * it is the only one: a key may use that one, for a response of its own.
+ */
+export function storedReference(body: Record<string, unknown> | null): 'body' | 'conversation' | 'input' | 'previous_response_id' | null {
+  if (!body) return 'body'
+  if (body['conversation']) return 'conversation'
+  const input = body['input'] ?? ''
+  if (Array.isArray(input) ? input.some(isStoredItem) : typeof input !== 'string') return 'input'
+  return body['previous_response_id'] ? 'previous_response_id' : null
 }
 
 /**
@@ -575,8 +591,10 @@ export function hasEarlierTurns(parsedBody: Record<string, unknown> | null): boo
 
 /** Convenience: parse a raw body for identity extraction. */
 export function parseRequestBodyObject(body: Uint8Array, headers: Record<string, string>): Record<string, unknown> | null {
-  if (!getHeader(headers, 'content-type').toLowerCase().includes('application/json') || body.length === 0) {
-    return null
-  }
-  return parseJsonObject(body)
+  return isJsonRequest(headers) && body.length > 0 ? parseJsonObject(body) : null
+}
+
+/** Whether the buyer reads a request's body for its conversation. */
+export function isJsonRequest(headers: Record<string, string>): boolean {
+  return getHeader(headers, 'content-type').toLowerCase().includes('application/json')
 }

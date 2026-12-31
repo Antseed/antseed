@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import test from 'node:test'
 import { deriveSession, type SessionHashScope } from './conversation-identity.js'
-import { DerivedAffinity, ReplyReader, type ResponseHolder } from './derived-affinity.js'
+import { DerivedAffinity, ReplyReader } from './derived-affinity.js'
 import { readAnswerBody } from './response-quality.js'
 import { isOnRoute, type SellerRoute } from './seller-route.js'
+import { StoredResponses, type ResponseHolder } from './stored-responses.js'
 
 type Body = Record<string, unknown>
 
@@ -149,23 +150,24 @@ test('one opening keeps 8 answers, and a turn takes the place of the one it cont
 
 test('the buyer remembers at most 10,000 derived sessions and 10,000 stored responses, dropping the oldest', () => {
   const affinity = new DerivedAffinity()
+  const responses = new StoredResponses()
   for (let n = 0; n <= 10_000; n += 1) {
     const reply = new ReplyReader()
     reply.readEvent({ type: 'response.completed', response: { id: `resp_${n}`, output: [{ role: 'assistant', content: 'Done' }] } })
     affinity.record(turnOf({ input: `Task ${n}` }), reply, routeTo('seller'))
-    affinity.recordStored(holder, null, reply, routeTo('seller'))
+    responses.record(holder, null, reply, routeTo('seller'))
   }
   const next = (n: number) => affinity.routeFor(turnOf({ input: [user(`Task ${n}`), assistant('Done'), user('Go on')] }))
-  const chained = (n: number) => affinity.ownersOf(holder, `resp_${n}`)[0] ?? null
+  const chained = (n: number) => responses.ownersOf(holder, `resp_${n}`)[0] ?? null
   assert.deepEqual([next(0), next(1)?.peerId, next(10_000)?.peerId], [null, 'seller', 'seller'])
   assert.deepEqual([chained(0), chained(1)?.peerId, chained(10_000)?.peerId], [null, 'seller', 'seller'])
 })
 
 test('a stored response is found by its id, for the wallet and gateway key that got it, whichever model continues it', () => {
-  const affinity = new DerivedAffinity()
+  const responses = new StoredResponses()
   const stored = (id: string, extra: Body = {}) => replyOf({ id, output: [], ...extra })
-  const routeOf = (id: string, other: Partial<ResponseHolder> = {}) => affinity.ownersOf({ ...holder, ...other }, id)[0] ?? null
-  affinity.recordStored(holder, null, stored('resp_1'), routeTo('Seller'))
+  const routeOf = (id: string, other: Partial<ResponseHolder> = {}) => responses.ownersOf({ ...holder, ...other }, id)[0] ?? null
+  responses.record(holder, null, stored('resp_1'), routeTo('Seller'))
   const route = routeOf('resp_1')!
   assert.equal(isOnRoute(route, 'seller', 'OpenAI', 'another-model'), true)
   assert.equal(isOnRoute(route, 'seller', 'other', 'example-model'), false)
@@ -173,10 +175,10 @@ test('a stored response is found by its id, for the wallet and gateway key that 
   assert.equal(routeOf('resp_1', { keyScope: 'key-a' }), null)
 
   // Nobody stored these: the seller says so, or the id is one the buyer made in translation.
-  affinity.recordStored(holder, null, stored('resp_2', { store: false }), routeTo('seller'))
+  responses.record(holder, null, stored('resp_2', { store: false }), routeTo('seller'))
   const translated = stored('resp_3')
   translated.translated = true
-  affinity.recordStored(holder, null, translated, routeTo('seller'))
+  responses.record(holder, null, translated, routeTo('seller'))
   assert.deepEqual(['resp_2', 'resp_3'].map(id => routeOf(id)), [null, null])
 
   // Read for its id alone, a reply holds no answer to go on with.
@@ -186,14 +188,14 @@ test('a stored response is found by its id, for the wallet and gateway key that 
 })
 
 test('each provider that gave a wallet a response with the same id is remembered once, the last eight of them', () => {
-  const affinity = new DerivedAffinity()
-  const store = (peerId: string, provider: string) => affinity.recordStored(holder, null, replyOf({ id: 'resp_1', output: [] }), { peerId, provider, serviceId: 'example-model' })
-  const owners = () => affinity.ownersOf(holder, 'resp_1').map(({ peerId, provider }) => `${peerId}/${provider}`)
+  const responses = new StoredResponses()
+  const store = (peerId: string, provider: string) => responses.record(holder, null, replyOf({ id: 'resp_1', output: [] }), { peerId, provider, serviceId: 'example-model' })
+  const owners = () => responses.ownersOf(holder, 'resp_1').map(({ peerId, provider }) => `${peerId}/${provider}`)
   for (const [peerId, provider] of [['a', 'openai'], ['b', 'openai'], ['a', 'other'], ['A', 'OpenAI']] as const) store(peerId, provider)
   assert.deepEqual(owners(), ['b/openai', 'a/other', 'A/OpenAI'])
   for (let n = 0; n < 7; n += 1) store(`s${n}`, 'openai')
   assert.deepEqual(owners(), ['A/OpenAI', ...Array.from({ length: 7 }, (_, n) => `s${n}/openai`)])
-  assert.deepEqual(affinity.ownersOf({ ...holder, buyerIdentity: 'team-a' }, 'resp_1'), [])
+  assert.deepEqual(responses.ownersOf({ ...holder, buyerIdentity: 'team-a' }, 'resp_1'), [])
 })
 
 test('an older tool call written otherwise is the same history, in any protocol', () => {
@@ -250,9 +252,9 @@ test('a seller that says anywhere in a stream that it did not store the response
   for (const [stores, stored] of [
     [[undefined, undefined], true], [[true, true], true], [[undefined, false], false], [[false, undefined], false], [[true, false, true], false],
   ] as Array<[Array<boolean | undefined>, boolean]>) {
-    const affinity = new DerivedAffinity()
-    affinity.recordStored(holder, null, streamOf(...events(...stores)), routeTo('seller'))
-    assert.equal(affinity.ownersOf(holder, 'resp_1').length > 0, stored, JSON.stringify(stores))
+    const responses = new StoredResponses()
+    responses.record(holder, null, streamOf(...events(...stores)), routeTo('seller'))
+    assert.equal(responses.ownersOf(holder, 'resp_1').length > 0, stored, JSON.stringify(stores))
   }
 })
 
@@ -278,12 +280,13 @@ test('an answer of more than 4 MiB is not read for affinity, however it comes; t
   // One event too long to read leaves the answer incomplete: what else came is not taken for it.
   const long = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: part.repeat(5) }] }
   const affinity = new DerivedAffinity()
+  const responses = new StoredResponses()
   const cut = streamOf({ type: 'response.created', response: { id: 'resp_1', output: [] } },
     { type: 'response.output_item.done', item: { ...long, content: [{ type: 'output_text', text: 'Short.' }] } }, { type: 'response.output_item.done', item: long })
   affinity.record(turnOf({ input: 'Hi' }), cut, routeTo('seller'))
-  affinity.recordStored(holder, null, cut, routeTo('seller'))
+  responses.record(holder, null, cut, routeTo('seller'))
   assert.equal(affinity.routeFor(turnOf({ input: [user('Hi'), assistant('Short.'), user('Go')] })), null)
-  assert.equal(affinity.ownersOf(holder, 'resp_1')[0]?.peerId, 'seller')
+  assert.equal(responses.ownersOf(holder, 'resp_1')[0]?.peerId, 'seller')
 })
 
 test('a stored response is not remembered when the event that says whether it was is too long to read', () => {
@@ -305,9 +308,9 @@ test('a stored response is not remembered when the event that says whether it wa
       if (!named && name === 'a long item, no end') continue
       const reply = new ReplyReader()
       readAnswerBody('text/event-stream', Buffer.from(events.map(event => `${named ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')), reply)
-      const affinity = new DerivedAffinity()
-      affinity.recordStored(holder, null, reply, routeTo('seller'))
-      assert.equal(affinity.ownersOf(holder, 'resp_1').length > 0, stored, `${name}, ${named ? 'named' : 'unnamed'}`)
+      const responses = new StoredResponses()
+      responses.record(holder, null, reply, routeTo('seller'))
+      assert.equal(responses.ownersOf(holder, 'resp_1').length > 0, stored, `${name}, ${named ? 'named' : 'unnamed'}`)
     }
   }
 })

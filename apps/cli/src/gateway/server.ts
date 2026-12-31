@@ -43,7 +43,7 @@ import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
-import { extractConversationIdentity, isCompletionRequestPath, isSessionHeader, mayContinueStored, parseRequestBodyObject, type ConversationIdentity } from '../proxy/conversation-identity.js'
+import { extractConversationIdentity, isCompletionRequestPath, isJsonRequest, isSessionHeader, storedReference, type ConversationIdentity } from '../proxy/conversation-identity.js'
 import { encodeKeyScope, GATEWAY_KEY_SCOPE_HEADER } from '../routing-policy/key-scope.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
@@ -513,7 +513,7 @@ export class GatewayServer {
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
     const conversation = route.paid && isCompletionRequestPath(route.prefix)
-    const chat = conversation ? requestChat(req.headers, body) : null
+    const chat = conversation ? requestChat(req.headers, parsed) : null
     const resumeKey = streamResume && route.paid && !video && method === 'POST'
       ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers, chat), body)
       : null
@@ -560,9 +560,9 @@ export class GatewayServer {
       const { controlSecret } = this._options
       let keyScope: string | null = null
       // Clients pick their session ids, and upstreams their response ids: two keys can have the same one.
-      // And an upstream goes on with any response it stored, whichever key of the gateway names it.
-      const continuesStored = route.prefix === RESPONSES_PATH && mayContinueStored(parseJsonObject(body))
-      if (conversation && (controlSecret || continuesStored)) {
+      // An older buyer makes a chat even of a call that names none, by its first messages. And an
+      // upstream uses anything it stored, whichever key of the gateway names it.
+      if (conversation && (controlSecret || (route.prefix === RESPONSES_PATH && storedReference(parsed)))) {
         const buyer = bound ?? await this._bindBuyerOnceBack(res)
         if (buyer === 'client-closed' || buyer === 'unreachable') {
           this._options.accounting.cancelAdmission(tag)
@@ -571,7 +571,7 @@ export class GatewayServer {
         }
         bound = buyer
         if (controlSecret && buyer?.capabilities.includes(GATEWAY_KEY_SCOPE_CAPABILITY)) keyScope = encodeKeyScope(controlSecret, key.id)
-        else if (chat || continuesStored) {
+        else {
           this._options.accounting.cancelAdmission(tag)
           sendError(res, 503, 'api_error', 'chat_isolation_unavailable',
             "The buyer did not confirm that it keeps the chats and stored responses of this gateway's API keys apart; upgrade it to the gateway's version, and run both with the same data dir so they share the control secret")
@@ -1639,15 +1639,11 @@ function sendBodyTooLarge(res: http.ServerResponse): void {
   sendError(res, 413, 'invalid_request_error', 'request_too_large', `Request bodies are limited to ${MAX_BODY_BYTES / 1024 / 1024} MiB`)
 }
 
-/** A JSON object body, or null (empty, not JSON, not an object). */
+/** A JSON object body, read with the buyer's own parser, or null (empty, not JSON, not an object). */
 function parseJsonBody(body: Buffer, contentType: string | undefined): Record<string, unknown> | null {
   if (body.length === 0) return null
-  if (contentType && !contentType.includes('json')) return null
-  try {
-    return jsonObject(JSON.parse(body.toString('utf8')))
-  } catch {
-    return null
-  }
+  if (contentType && !contentType.toLowerCase().includes('json')) return null
+  return parseJsonObject(body)
 }
 
 /** What a gateway key holder is told when the workspace wallet cannot pay a seller. */
@@ -1855,13 +1851,13 @@ function generationRequirements(incoming: http.IncomingHttpHeaders, policyHeader
 }
 
 /** The chat the buyer will take a request for, read as it reads it; null when it names none. */
-function requestChat(incoming: http.IncomingHttpHeaders, body: Buffer): ConversationIdentity | null {
+function requestChat(incoming: http.IncomingHttpHeaders, parsed: Record<string, unknown> | null): ConversationIdentity | null {
   const headers: Record<string, string> = {}
   for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
     if (value !== undefined) headers[name] = Array.isArray(value) ? value.join(', ') : String(value)
   }
   headers[SYSTEM_PROXY_SOURCE_HEADER] = tunnelRequestSource(incoming)
-  return extractConversationIdentity(headers, parseRequestBodyObject(body, headers))
+  return extractConversationIdentity(headers, isJsonRequest(headers) ? parsed : null)
 }
 
 function truncateContent(body: Buffer): string {
