@@ -1,9 +1,10 @@
 import { createElement, type ComponentProps } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { effectiveTeeLevel } from '@antseed/node/tee-status'
 import type { NetworkModelOffer, Peer } from '../api/types'
 import { TeeBadge, TeeCard } from '../components/TeeBadge'
-import { modelTee, peerTee, policyTeeLevel } from './tee'
+import { modelTee, peerTee } from './tee'
 
 const badge = (tee: ComponentProps<typeof TeeBadge>['tee'], showUpstream = false) => renderToStaticMarkup(createElement(TeeBadge, { tee, showUpstream }))
 const cardOf = (tee: ComponentProps<typeof TeeCard>['tee']) => renderToStaticMarkup(createElement(TeeCard, { tee, seller: 'aa11', name: 'Example Seller' }))
@@ -36,10 +37,10 @@ describe('TeeCard', () => {
 
 describe('tiers', () => {
   it('reads requireTee alone as Sealed, never Private', () => {
-    expect(policyTeeLevel(null)).toBe('none')
-    expect(policyTeeLevel({ requireTee: true })).toBe('sealed')
-    expect(policyTeeLevel({ requireTee: true, teeLevel: 'private' })).toBe('private')
-    expect(policyTeeLevel({ teeLevel: 'sealed' })).toBe('sealed')
+    expect(effectiveTeeLevel(null)).toBe('none')
+    expect(effectiveTeeLevel({ requireTee: true })).toBe('sealed')
+    expect(effectiveTeeLevel({ requireTee: true, teeLevel: 'private' })).toBe('private')
+    expect(effectiveTeeLevel({ teeLevel: 'sealed' })).toBe('sealed')
   })
   it('takes the best tier and only its own upstreams', () => {
     const offers = [{ teeTier: 'sealed', teeUpstreams: ['api.example.com'] }, { teeTier: 'none', teeUpstreams: ['relay.example'] }, { tee: true }] as NetworkModelOffer[]

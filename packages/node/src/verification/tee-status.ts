@@ -220,6 +220,14 @@ export function maxTeeRequirement(a: TeeRequirement, b: TeeRequirement): TeeRequ
 }
 
 /**
+ * The one reading of `teeLevel` and `requireTee` together, in a routing policy or a request:
+ * `requireTee` alone, from before there were levels, asks for `sealed`, and nothing lowers it.
+ */
+export function effectiveTeeLevel(asked: { requireTee?: unknown; teeLevel?: unknown } | null | undefined): TeeRequirement {
+  return maxTeeRequirement(isValidTeeRequirement(asked?.teeLevel) ? asked.teeLevel : 'none', asked?.requireTee === true ? 'sealed' : 'none')
+}
+
+/**
  * The level a request asks for with its `x-antseed-require-tee` and `x-antseed-tee-level` headers.
  * `'invalid'` when the level is anything but `sealed` or `private`: the request must be refused,
  * since sending it on would ignore a protection it asked for.
@@ -391,6 +399,62 @@ function pluginName(raw: unknown): string {
   return typeof raw === 'string' ? raw.trim().replace(/^@antseed\/provider-/, '') : ''
 }
 
+/** One provider of a seller's attested config, with every destination it can send to. */
+interface AttestedProvider {
+  entry: Record<string, unknown>
+  plugin: string
+  primary: TeeDestination
+  fallbacks: { entry: Record<string, unknown>; destination: TeeDestination }[]
+}
+
+/** Every provider of the attested config; empty when the config is unreadable. */
+function attestedProviders(sellerConfig: AttestedSellerConfig, policy: TeeUpstreamPolicy): AttestedProvider[] {
+  let config: unknown
+  try {
+    config = parseStrictJson(sellerConfig.configJson)
+  } catch {
+    return []
+  }
+  const seller = isPlainObject(config) ? config['seller'] : undefined
+  const providers = isPlainObject(seller) ? seller['providers'] : undefined
+  if (!isPlainObject(providers)) return []
+  return Object.entries(providers).map(([name, value]): AttestedProvider => {
+    const entry = isPlainObject(value) ? value : {}
+    const plugin = pluginName(entry['plugin'])
+    const destination = (url: unknown, fallback: boolean): TeeDestination => ({
+      ...classifyDestination(typeof url === 'string' ? url : undefined, plugin, policy),
+      plugin,
+      provider: name,
+      ...(fallback ? { fallback } : {}),
+    })
+    const defaultUrl = Object.hasOwn(TEE_PLUGIN_DEFAULT_URLS, plugin) ? TEE_PLUGIN_DEFAULT_URLS[plugin] : undefined
+    const fallbacks = entry['fallbackUpstreams'] ?? []
+    return {
+      entry,
+      plugin,
+      primary: destination(entry['baseUrl'] ?? defaultUrl, false),
+      // Anything but a list of upstreams is an upstream nobody can name.
+      fallbacks: (Array.isArray(fallbacks) ? fallbacks : [undefined])
+        .map((fallback: unknown) => (isPlainObject(fallback) ? fallback : {}))
+        .map((fallback) => ({ entry: fallback, destination: destination(fallback['baseUrl'], true) })),
+    }
+  })
+}
+
+/** The destinations of those providers a request for this service can reach. */
+function destinationsServing(providers: readonly AttestedProvider[], { provider, serviceId }: TeeServiceRef): TeeDestination[] {
+  const service = serviceId?.trim() ? serviceId : undefined
+  const matches = providers.map((candidate) => ({ candidate, match: service === undefined ? 'exact' : servesService(candidate.entry, service) }))
+  const exact = matches.filter(({ match }) => match === 'exact')
+  const serving = (exact.length > 0 ? exact : matches.filter(({ match }) => match !== null)).map(({ candidate }) => candidate)
+  const wanted = provider?.trim().toLowerCase()
+  const named = wanted ? serving.filter((candidate) => candidate.plugin.toLowerCase() === wanted) : []
+  return (named.length > 0 ? named : serving).flatMap(({ primary, fallbacks }) => [
+    primary,
+    ...fallbacks.filter((fallback) => fallbackServes(fallback.entry, service)).map((fallback) => fallback.destination),
+  ])
+}
+
 /**
  * Every destination a request can reach under a seller's attested config: the primary upstream and
  * all its fallbacks, of every provider that could take the request. Without a `serviceId` that is
@@ -403,42 +467,7 @@ export function resolveAttestedDestinations(
   sellerConfig: AttestedSellerConfig,
   { provider, serviceId, policy = DEFAULT_TEE_UPSTREAM_POLICY }: TeeServiceRef & { policy?: TeeUpstreamPolicy } = {},
 ): TeeDestination[] {
-  let config: unknown
-  try {
-    config = parseStrictJson(sellerConfig.configJson)
-  } catch {
-    return []
-  }
-  const seller = isPlainObject(config) ? config['seller'] : undefined
-  const providers = isPlainObject(seller) ? seller['providers'] : undefined
-  if (!isPlainObject(providers)) return []
-  const service = serviceId?.trim() ? serviceId : undefined
-  const entries = Object.entries(providers).map(([name, value]) => {
-    const entry = isPlainObject(value) ? value : {}
-    return { name, entry, plugin: pluginName(entry['plugin']), match: service === undefined ? 'exact' : servesService(entry, service) }
-  })
-  const exact = entries.filter((entry) => entry.match === 'exact')
-  const serving = exact.length > 0 ? exact : entries.filter((entry) => entry.match !== null)
-  const wanted = provider?.trim().toLowerCase()
-  const named = wanted ? serving.filter((entry) => entry.plugin.toLowerCase() === wanted) : []
-  return (named.length > 0 ? named : serving).flatMap(({ name, entry, plugin }): TeeDestination[] => {
-    const destination = (url: unknown, fallback: boolean): TeeDestination => ({
-      ...classifyDestination(typeof url === 'string' ? url : undefined, plugin, policy),
-      plugin,
-      provider: name,
-      ...(fallback ? { fallback } : {}),
-    })
-    const defaultUrl = Object.hasOwn(TEE_PLUGIN_DEFAULT_URLS, plugin) ? TEE_PLUGIN_DEFAULT_URLS[plugin] : undefined
-    const fallbacks = entry['fallbackUpstreams'] ?? []
-    return [
-      destination(entry['baseUrl'] ?? defaultUrl, false),
-      // Anything but a list of upstreams is an upstream nobody can name.
-      ...(Array.isArray(fallbacks) ? fallbacks : [undefined])
-        .map((fallback: unknown) => (isPlainObject(fallback) ? fallback : {}))
-        .filter((fallback) => fallbackServes(fallback, service))
-        .map((fallback) => destination(fallback['baseUrl'], true)),
-    ]
-  })
+  return destinationsServing(attestedProviders(sellerConfig, policy), { provider, serviceId })
 }
 
 /**
@@ -575,7 +604,8 @@ export function classifyTeeEvidence(evidence: TeeEvidence | null | undefined, op
   if (!ignoreExpiry && !(evidence.expiresAt > now)) return result('none', [], [], 'The attestation is out of date')
 
   const { sellerConfig } = evidence
-  const destinations = sellerConfig ? resolveAttestedDestinations(sellerConfig, { provider: options.provider, serviceId: options.serviceId, policy }) : []
+  const providers = sellerConfig ? attestedProviders(sellerConfig, policy) : []
+  const destinations = destinationsServing(providers, options)
   if (facts?.malformedPolicy) {
     return result('none', destinations, ['malformed_policy'], 'This buyer\'s approved-measurement policy cannot be read')
   }
@@ -607,7 +637,7 @@ export function classifyTeeEvidence(evidence: TeeEvidence | null | undefined, op
   if (destinations.every((destination) => destination.approved)) {
     // The claim lists every upstream of the measured config, so one it leaves out means the returned
     // config is not the measured one, and so does one the whole returned config doesn't name.
-    const everywhere = new Set(resolveAttestedDestinations(sellerConfig, { policy }).map((destination) => destination.origin))
+    const everywhere = new Set(destinationsServing(providers, {}).map((destination) => destination.origin))
     if (claimed.length === 0 || !origins.every((item) => claimed.includes(item)) || !claimed.every((item) => everywhere.has(item))) {
       return result('none', destinations, [...multiple, ...shortfalls],
         'The seller\'s attestation does not confirm the upstreams its attested config names')

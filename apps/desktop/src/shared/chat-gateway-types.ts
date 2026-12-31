@@ -1,4 +1,5 @@
 /** Plain data the chat IPC carries between the main process, preload and renderer. Types only. */
+import type { FreeTierLimit } from '@antseed/node';
 import type { TeeTier } from '@antseed/node/tee-status';
 import type { GatewayPrivacyMode } from './gateway-types.js';
 
@@ -173,6 +174,37 @@ export type TeePolicyBlock = {
   message: string;
   /** Set when the prompt may have gone out before the refusal: to a routing service, or in an earlier request of the same run. */
   promptSent?: boolean;
+};
+
+export type ChatStreamStopKind =
+  /** Never from `classifyChatStreamFailure`: `toGatewayStopReason` maps the gateway's 402s (and insufficient-funds bodies) onto it. */
+  | 'payment_required'
+  | 'aborted'
+  | 'timeout'
+  | 'http_error'
+  | 'network_error'
+  | 'stream_error'
+  | 'unknown';
+
+export type ChatStreamStopSource =
+  | 'billing'
+  | 'user'
+  | 'transport'
+  | 'upstream'
+  | 'unknown';
+
+/** Why a chat request stopped, as its result and the `chat:ai-stream-error` event carry it. */
+export type ChatStreamStopReason = {
+  kind: ChatStreamStopKind;
+  source: ChatStreamStopSource;
+  retryable: boolean;
+  message: string;
+  statusCode?: number;
+  errorCode?: string;
+  /** Set when a seller's free tier ran out: its limit and staked tiers (only stake in that seller's pool counts). */
+  freeTier?: FreeTierLimit;
+  /** Set when no seller met the TEE level the request asked for: nothing was sent, and a retry changes nothing. */
+  teeBlock?: TeePolicyBlock;
 };
 
 /**

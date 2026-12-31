@@ -1,8 +1,8 @@
 import type { BuyerLimits, PeerList, RoutingPolicy, RoutingSort } from '../api/types'
 import { formatPricePerMillion } from './format'
 import { samePeerId } from './peer-id'
-import type { TeeRequirement } from '@antseed/node/tee-status'
-import { policyTeeLevel, TEE_LEVEL_LABELS } from './tee'
+import { effectiveTeeLevel, type TeeRequirement } from '@antseed/node/tee-status'
+import { TEE_LEVEL_LABELS } from './tee'
 
 /**
  * Form state for the routing policy editor. Peer lists are stored by
@@ -195,7 +195,7 @@ export function describePolicy(policy: RoutingPolicy | null | undefined): string
     const lists = p.blockedPeerLists?.length ? ` + ${p.blockedPeerLists.length} list${p.blockedPeerLists.length === 1 ? '' : 's'}` : ''
     parts.push(`${p.blockedPeerIds?.length ?? 0} blocked${lists}`)
   }
-  const teeLevel = policyTeeLevel(p)
+  const teeLevel = effectiveTeeLevel(p)
   if (teeLevel !== 'none') parts.push(TEE_LEVEL_LABELS[teeLevel])
   if (p.requireVerified) parts.push('verified only')
   if (p.minTrustScore !== undefined) parts.push(`trust ≥ ${p.minTrustScore}`)
@@ -275,7 +275,7 @@ export function policyChips(policy: RoutingPolicy | null | undefined): string[] 
     const ids = p.blockedPeerIds?.length ?? 0
     chips.push(`Block ${ids ? plural(ids, 'seller') + lists(p.blockedPeerLists?.length) : plural(p.blockedPeerLists!.length, 'list')}`)
   }
-  const teeLevel = policyTeeLevel(p)
+  const teeLevel = effectiveTeeLevel(p)
   if (teeLevel !== 'none') chips.push(TEE_LEVEL_LABELS[teeLevel])
   if (p.requireVerified) chips.push('Verified only')
   if (p.minTrustScore !== undefined) chips.push(`Trust ≥ ${p.minTrustScore}`)

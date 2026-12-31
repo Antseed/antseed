@@ -53,11 +53,14 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   const pinnedOffer = pin ? onlyOfferOf(model.offers, pinned?.peerId) : pinned
   const route = pinned ? chosen : ''
   const setRoute = (next: Route) => (pin ? pin.onChange(next || null) : setLocalRoute(next))
-  const tee = modelTee(model)
   // The seller a request goes to: the pinned one, else the first in routing order.
   const autoPeer = preview?.candidates.find((candidate) => candidate.eligible && candidate.rank === 1)?.peerId
   // A chat pinned to a seller that dropped the model isn't served by Auto's pick.
-  const servingOffer = pinned || pin?.peerId ? pinnedOffer : onlyOfferOf(model.offers, autoPeer)
+  const onPin = Boolean(pinned || pin?.peerId)
+  const servingOffer = onPin ? pinnedOffer : onlyOfferOf(model.offers, autoPeer)
+  // On Auto the best tier any seller earns; pinned, only what that one offer earned, and nothing while it is unclear which one serves.
+  const best = modelTee(model)
+  const routeTee = onPin ? pinnedOffer : { teeTier: best.tier, teeUpstreams: best.upstreams }
   const callModel = pinned ? pinnedModelId(pinned.peerId, pinnedOffer?.serviceId ?? model.id) : model.id
   // A chat pins a seller, not a service: one entry each.
   const listedRoutes = new Set<Route>()
@@ -120,7 +123,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
           <span className="gc-peer-id"><Mono title={model.id}>{model.id}</Mono><CopyButton iconOnly value={model.id} label="Copy model id" /></span>
           <Badge>{MODEL_TYPE_LABELS[model.type]}</Badge>
           {model.free && <Badge tone="success">Free</Badge>}
-          <TeeBadge tee={{ teeTier: tee.tier, teeUpstreams: tee.upstreams }} />
+          {routeTee && <TeeBadge tee={routeTee} />}
         </span>
         <DetailList items={[
           ['Context', context(model.contextLength)],

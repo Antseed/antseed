@@ -1,4 +1,5 @@
 import { ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_LEVEL_HEADER } from '@antseed/node';
+import { effectiveTeeLevel } from '@antseed/node/tee-status';
 import type { GatewayPrivacyMode } from '../../shared/gateway-types.js';
 
 /** What makes every request sent with an endpoint ask for TEE sellers of at least this level. */
@@ -15,10 +16,9 @@ export function teeRequestLevel(mode: GatewayPrivacyMode | null): TeeRequestLeve
  * run, it holds even if the key's policy is relaxed while the run goes on.
  */
 export function gatewayRequestHeaders(endpoint: { apiKey: string } & TeeRequestLevel): Record<string, string> {
+  const level = effectiveTeeLevel(endpoint);
   return {
     authorization: `Bearer ${endpoint.apiKey}`,
-    ...(endpoint.requireTee || endpoint.teeLevel
-      ? { [ANTSEED_REQUIRE_TEE_HEADER]: '1', [ANTSEED_TEE_LEVEL_HEADER]: endpoint.teeLevel ?? 'sealed' }
-      : {}),
+    ...(level === 'none' ? {} : { [ANTSEED_REQUIRE_TEE_HEADER]: '1', [ANTSEED_TEE_LEVEL_HEADER]: level }),
   };
 }

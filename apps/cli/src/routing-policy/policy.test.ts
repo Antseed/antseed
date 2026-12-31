@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { effectiveTeeLevel } from '@antseed/node/tee-status'
 import {
   decodePolicyHeader,
-  effectiveTeeLevel,
   encodePolicyHeader,
   expandPeerLists,
   findModelRoute,

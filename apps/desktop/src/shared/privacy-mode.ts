@@ -4,7 +4,7 @@
  * before the modes were split says only "TEE sellers", which is Sealed: it is
  * never read as Private, since nothing checked the model provider then.
  */
-import type { TeeRequirement } from '@antseed/node/tee-status';
+import { effectiveTeeLevel, type TeeRequirement } from '@antseed/node/tee-status';
 import type { GatewayPrivacyMode } from './gateway-types.js';
 
 const STRICTNESS: Record<GatewayPrivacyMode, number> = { anonymous: 0, sealed: 1, private: 2 };
@@ -35,9 +35,8 @@ export function teeRequirement(mode: GatewayPrivacyMode | null | undefined): Tee
 
 /** The mode a routing policy amounts to. */
 export function privacyFromPolicy(policy: Record<string, unknown> | null | undefined): GatewayPrivacyMode {
-  const level = policy?.['teeLevel'];
-  if (level === 'private' || level === 'sealed') return level;
-  return policy?.['requireTee'] === true ? 'sealed' : 'anonymous';
+  const level = effectiveTeeLevel(policy);
+  return level === 'none' ? 'anonymous' : level;
 }
 
 /** Marks a settings file saved since the modes were split; without it, a saved "private" meant any TEE seller. */

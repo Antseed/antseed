@@ -15,13 +15,14 @@ import type {
   UsageGroupBy, Workspace, WorkspaceRole,
   RouteSelection,
 } from '../api/types'
+import { effectiveTeeLevel } from '@antseed/node/tee-status'
 import { LIMIT_PERIODS } from '../lib/format'
 import { isNeverJoined } from '../lib/members'
 import { MASKED_VALUE } from '../lib/headers'
 import { tighterLimits } from '../lib/key-layers'
 import { samePeerId } from '../lib/peer-id'
 import { combinePolicies, expandLists } from '../lib/policy-match'
-import { meetsTeeLevel, policyTeeLevel } from '../lib/tee'
+import { meetsTeeLevel } from '../lib/tee'
 import { fakeAddress, mockNetworkModels, mockNetworkRouters, mockRouteSelection, mockTee, seed } from './data'
 // The card renderer is the seller service's own (no copy in the console).
 import { sellerCardSvg } from '../../../cli/src/seller-monitor/card'
@@ -474,7 +475,7 @@ function preview(query: URLSearchParams): RoutePreview {
       reasons.push(lacking.length ? `not in the ${lacking.join(' and ')} allow list` : 'not in the allow list')
     }
     if (policy.minTrustScore !== undefined && (peer.trustScore ?? 0) < policy.minTrustScore) reasons.push(`trust below ${policy.minTrustScore}`)
-    const teeLevel = policyTeeLevel(policy)
+    const teeLevel = effectiveTeeLevel(policy)
     if (!meetsTeeLevel(peer.teeTier, teeLevel)) reasons.push(`not ${teeLevel === 'private' ? 'Private' : 'Sealed'} (TEE)`)
     if (policy.requireVerified && !peer.verified) reasons.push('not verified')
     if (policy.maxInputUsdPerMillion !== undefined && (service.inputUsdPerMillion ?? 0) > policy.maxInputUsdPerMillion) reasons.push('over input price cap')

@@ -1,5 +1,6 @@
 import { servedPeerFromResponse } from './served-peer.js';
 import { randomUUID } from 'node:crypto';
+import { effectiveTeeLevel } from '@antseed/node/tee-status';
 import { BlockList, isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import { readFile } from 'node:fs/promises';
@@ -10,7 +11,8 @@ import { resolveAttachmentPath, saveAttachment } from './attachments/store.js';
 import type { AiChatMessage } from './conversation-types.js';
 import type { PiConversationStore } from './conversation-store.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
-import { teePolicyBlockFrom, teePolicyStopReason, type ChatStreamStopReason } from './stream-stop.js';
+import { teePolicyBlockFrom, teePolicyStopReason } from './stream-stop.js';
+import type { ChatStreamStopReason } from '../../shared/chat-gateway-types.js';
 import { replyPrivacy } from '../../shared/privacy-mode.js';
 import type { GatewayPrivacyMode } from '../../shared/gateway-types.js';
 
@@ -234,7 +236,8 @@ export async function generateChatImage(
     }
 
     // A request that asks for a TEE level went out in that mode, whatever the mode reads now.
-    const privacy = replyPrivacy(endpoint.teeLevel ?? (endpoint.requireTee ? 'sealed' : dependencies.privacyMode?.() ?? null));
+    const asked = effectiveTeeLevel(endpoint);
+    const privacy = replyPrivacy(asked === 'none' ? dependencies.privacyMode?.() ?? null : asked);
     const response = await fetch(`${endpoint.origin}${apiPath}`, {
       method: 'POST',
       headers,

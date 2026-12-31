@@ -3,7 +3,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { RuntimeMode, RuntimeProcessState } from './runtime/process-manager.js';
 import type { ConnectedAppsState } from './connected-apps/patching/connection.js';
 import type { TelegramBridgeStatus } from './telegram/bridge.js';
-import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy, TeePolicyBlock } from '../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ChatStreamStopReason, ConversationFlags, OutgoingPrivacy, TeePolicyBlock } from '../shared/chat-gateway-types.js';
 import type { StudioProjectDetail, StudioProjectSummary } from '../shared/studio.js';
 import type { StudioEditResult, TrackEdit } from '../shared/studio-track.js';
 import type {
@@ -99,37 +99,6 @@ type ToolApprovalRequest = {
   canAlwaysAllow: boolean;
 };
 
-// NOTE: Source of truth lives in apps/desktop/src/main/chat/stream-stop.ts
-// (`ChatStreamStopReason`). This preload runs in a sandboxed context and
-// cannot import from main, so the shape is mirrored here for IPC. Keep the
-// `kind`, `source`, and field set in sync with the source-of-truth type —
-// and with the renderer copy in apps/desktop/src/renderer/types/bridge.ts.
-// Mirrors ChatModel in apps/desktop/src/main/chat/gateway-model.ts.
-type ChatAiStreamStopReason = {
-  kind: 'payment_required' | 'aborted' | 'timeout' | 'http_error' | 'network_error' | 'stream_error' | 'unknown';
-  source: 'billing' | 'user' | 'transport' | 'upstream' | 'unknown';
-  retryable: boolean;
-  message: string;
-  statusCode?: number;
-  errorCode?: string;
-  /** Set when a seller's free tier ran out: its limit and staked tiers (only stake in that seller's pool counts). */
-  freeTier?: {
-    peerId: string | null;
-    /** `stake_required`: the model is free on that seller only for its stakers. */
-    limitedBy: 'address' | 'ip' | 'stake' | 'stake_required';
-    limit: number | null;
-    windowMs: number | null;
-    retryAfterSeconds: number | null;
-    stakeTiers: Array<{ minPower: number; multiplier: number | 'unlimited' }>;
-    stakePower: number;
-    /** Requests per window the tier multipliers apply to; null from sellers that don't send it. */
-    baseLimit: number | null;
-    stakersOnly: boolean;
-  };
-  /** Set when no seller met the TEE level the request asked for: nothing was sent, and a retry changes nothing. */
-  teeBlock?: TeePolicyBlock;
-};
-
 const api = {
   // Synchronous platform info from the Node side of the preload. Renderer
   // code can use this without a round-trip to the main process — useful for
@@ -222,7 +191,7 @@ const api = {
   chatGenerateImage(payload: { conversationId: string; prompt: string; model: string; moderation?: 'auto' | 'low'; sourceImageAttachmentId?: string } & OutgoingPrivacy): Promise<{ ok: boolean; user?: unknown; assistant?: unknown; error?: string; stopReason?: { kind: string; message: string; errorCode?: string; teeBlock?: TeePolicyBlock } }> {
     return ipcRenderer.invoke('chat:generate-image', payload);
   },
-  chatAiSendStream(conversationId: string, message: string, model?: string, attachments?: PreparedChatAttachment[], permissionMode?: ChatPermissionMode, options?: OutgoingPrivacy): Promise<{ ok: boolean; error?: string; stopReason?: ChatAiStreamStopReason }> {
+  chatAiSendStream(conversationId: string, message: string, model?: string, attachments?: PreparedChatAttachment[], permissionMode?: ChatPermissionMode, options?: OutgoingPrivacy): Promise<{ ok: boolean; error?: string; stopReason?: ChatStreamStopReason }> {
     return ipcRenderer.invoke('chat:ai-send-stream', conversationId, message, model, attachments, permissionMode, options);
   },
   chatPermissionModeGet(modelId: string): Promise<{ ok: boolean; mode?: ChatPermissionMode; error?: string }> {
@@ -334,8 +303,8 @@ const api = {
     ipcRenderer.on('chat:ai-stream-done', listener);
     return () => ipcRenderer.off('chat:ai-stream-done', listener);
   },
-  onChatAiStreamError(handler: (data: { conversationId: string; error: string; stopReason?: ChatAiStreamStopReason; sendId?: number }) => void): () => void {
-    const listener = (_: unknown, data: { conversationId: string; error: string; stopReason?: ChatAiStreamStopReason; sendId?: number }) => handler(data);
+  onChatAiStreamError(handler: (data: { conversationId: string; error: string; stopReason?: ChatStreamStopReason; sendId?: number }) => void): () => void {
+    const listener = (_: unknown, data: { conversationId: string; error: string; stopReason?: ChatStreamStopReason; sendId?: number }) => handler(data);
     ipcRenderer.on('chat:ai-stream-error', listener);
     return () => ipcRenderer.off('chat:ai-stream-error', listener);
   },

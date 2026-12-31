@@ -1,8 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { ModelRoutingPreferences } from '@antseed/node'
-import { teeTierSatisfies, type TeeDisclosure, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
+import { effectiveTeeLevel, teeTierSatisfies, type TeeDisclosure, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
 import {
-  effectiveTeeLevel,
   findModelRoute,
   isFreeOnlyPolicy,
   normalizePeerId,

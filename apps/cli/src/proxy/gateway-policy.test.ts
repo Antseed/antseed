@@ -2815,10 +2815,20 @@ test('a seller planned again with another alias takes its place in the policy\'s
   assert.equal((await chat(h, withPolicy({ teeLevel: 'sealed', sort: 'price' }), 'glm-5.3')).status, 200)
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [other.peerId])
 
-  const alone = await startHarness(t, [peer], { verifier: { require: false } })
-  attest(alone, outcomes)
-  assert.notEqual((await chat(alone, withPolicy({ teeLevel: 'sealed', maxInputUsdPerMillion: 10 }), 'glm-5.3')).status, 200)
-  assert.deepEqual(alone.dispatched, [])
+  // The first request finds the dearer alias by its own check, the second by the verdict that left: both name the same reason.
+  const capped = withPolicy({ teeLevel: 'sealed', maxInputUsdPerMillion: 10 })
+  for (const pin of [{}, { 'x-antseed-pin-peer': peer.peerId }] as Array<Record<string, string>>) {
+    const fresh = await startHarness(t, [peer], { verifier: { require: false } })
+    const runs = attest(fresh, outcomes)
+    for (const known of [false, true]) {
+      const res = await chat(fresh, { ...capped, ...pin }, 'glm-5.3')
+      const refused = await teeError(res)
+      const expected = 'x-antseed-pin-peer' in pin ? [403, 'peer_not_allowed'] : [502, 'model_not_found']
+      assert.deepEqual([res.status, refused.code], expected, `${known ? 'known' : 'first'}: ${refused.message}`)
+      assert.doesNotMatch(refused.message, /TEE/)
+    }
+    assert.deepEqual([runs, fresh.dispatched], [[peer.peerId], []])
+  }
 })
 
 test('a seller outside a strict model route is never offered as the lower tier available', async (t) => {

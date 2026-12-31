@@ -1,14 +1,9 @@
-import { formatTeeBadge, isValidTeeRequirement, maxTeeRequirement, teeTierSatisfies, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
+import { effectiveTeeLevel, formatTeeBadge, maxTeeRequirement, teeTierSatisfies, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
 import type { NetworkModel, Peer, RoutingPolicy, TeeTierView } from '../api/types'
-
-/** The TEE level a policy asks for. `requireTee` alone, as saved before the levels existed, asks for Sealed. */
-export function policyTeeLevel(policy: Pick<RoutingPolicy, 'requireTee' | 'teeLevel'> | null | undefined): TeeRequirement {
-  return maxTeeRequirement(isValidTeeRequirement(policy?.teeLevel) ? policy.teeLevel : 'none', policy?.requireTee === true ? 'sealed' : 'none')
-}
 
 /** This policy's own TEE level when the levels above already ask for as much, so it changes nothing; null otherwise. */
 export function redundantTeeLevel(own: { requireTee?: boolean; teeLevel?: RoutingPolicy['teeLevel'] | '' }, floor: TeeRequirement): 'sealed' | 'private' | null {
-  const level = policyTeeLevel({ requireTee: own.requireTee, teeLevel: own.teeLevel || undefined })
+  const level = effectiveTeeLevel({ requireTee: own.requireTee, teeLevel: own.teeLevel || undefined })
   return level !== 'none' && teeTierSatisfies(floor, level) ? level : null
 }
 

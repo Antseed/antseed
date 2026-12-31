@@ -7,9 +7,10 @@ import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, TEE_LEVEL_CAPAB
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
-import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, effectiveTeeLevel, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
+import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, requestedPolicy, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
+import { effectiveTeeLevel } from '@antseed/node/tee-status'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
-import { probeBuyerCapabilities } from './buyer-capability-probe.js'
+import { probeBuyerCapabilities, type BuyerCapabilityProbe } from './buyer-capability-probe.js'
 import { withDeadlineFallback } from '../deadline.js'
 import { errorMessage } from './errors.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
@@ -545,9 +546,10 @@ export class GatewayServer {
     }
     if (needsFreeOnlyBuyer) {
       const bound = await this._bindCapableBuyerForResponse(res, [FREE_ONLY_ROUTING_CAPABILITY, ...(needsTeeBuyer ? [TEE_LEVEL_CAPABILITY] : [])],
-        needsTeeBuyer, (lacking) => { missing = lacking })
-      if (bound === 'client-closed') return
-      buyerAgent = bound === 'unavailable' ? null : bound
+        needsTeeBuyer)
+      if (bound.status === 'client-closed') return
+      if (bound.status === 'bound') buyerAgent = bound.agent
+      else if (bound.status === 'missing') missing = bound.missing
       if (!buyerAgent && (policy.explicitFreeOnly || !route.paid)) {
         sendUpgradeRequired()
         return
@@ -569,23 +571,23 @@ export class GatewayServer {
       if (needsTeeBuyer && !buyerAgent) {
         // Bound only now: admission can wait for a restarting buyer, which would outlive an earlier socket.
         const cappedVideoCreate = video?.action === 'create' && admission.remainingUsdc !== null
-        let bound: Awaited<ReturnType<GatewayServer['_bindCapableBuyerForResponse']>> = null
+        let bound: Awaited<ReturnType<GatewayServer['_bindCapableBuyerForResponse']>> | null = null
         try {
           bound = await this._bindCapableBuyerForResponse(res,
             [TEE_LEVEL_CAPABILITY, ...(cappedVideoCreate ? [VIDEO_BUDGET_CAPABILITY] : [])], !cappedVideoCreate)
         } finally {
-          if (bound === null || typeof bound === 'string') this._options.accounting.cancelAdmission(admission.tag)
+          if (bound?.status !== 'bound') this._options.accounting.cancelAdmission(admission.tag)
         }
-        if (bound === 'client-closed') return
-        if (bound === 'unavailable') {
+        if (bound.status === 'client-closed') return
+        if (bound.status === 'refused') {
           sendError(res, 502, 'api_error', 'buyer_unavailable', 'Antseed buyer proxy is unavailable')
           return
         }
-        if (!bound) {
+        if (bound.status !== 'bound') {
           this._sendTeeUpgradeRequired(res)
           return
         }
-        buyerAgent = bound
+        buyerAgent = bound.agent
       }
       const { tag } = admission
 
@@ -813,46 +815,41 @@ export class GatewayServer {
   /**
    * Binds one live keep-alive connection to a buyer advertising every one of `capabilities`, tied to
    * `res`'s lifecycle. With `holdForRestart` a buyer that refuses connections is waited for, as a
-   * forwarded request does, and the one that comes back is asked; `'unavailable'` when none does.
+   * forwarded request does, and the one that comes back is asked; `refused` when none does.
    */
   private async _bindCapableBuyerForResponse(
     res: http.ServerResponse,
     capabilities: readonly string[],
     holdForRestart = false,
-    onMissing?: (missing: string[]) => void,
-  ): Promise<http.Agent | null | 'client-closed' | 'unavailable'> {
-    if (res.destroyed || res.writableEnded) return 'client-closed'
-    if (!this._options.buyerHasCapability) return null
+  ): Promise<BuyerCapabilityProbe | { status: 'client-closed' }> {
+    if (res.destroyed || res.writableEnded) return { status: 'client-closed' }
+    if (!this._options.buyerHasCapability) return { status: 'failed' }
     const probeAbort = new AbortController()
     const onClientClose = (): void => {
       if (!res.writableFinished) probeAbort.abort()
     }
     res.once('close', onClientClose)
-    let agent: http.Agent | null = null
-    let refused = false
+    let probed: BuyerCapabilityProbe
     try {
       const since = Date.now()
       for (;;) {
-        const probed = await probeBuyerCapabilities({
+        probed = await probeBuyerCapabilities({
           port: this._options.buyerPort,
           controlSecret: this._options.controlSecret,
           capabilities,
           signal: probeAbort.signal,
-          ...(onMissing ? { onMissing } : {}),
         })
-        refused = probed === 'refused'
-        agent = probed === 'refused' ? null : probed
-        if (!refused || !holdForRestart || probeAbort.signal.aborted || !this._holdForBuyer(since)) break
+        if (probed.status !== 'refused' || !holdForRestart || probeAbort.signal.aborted || !this._holdForBuyer(since)) break
         await new Promise((resolve) => setTimeout(resolve, BUYER_RETRY_INTERVAL_MS))
       }
     } finally {
       res.removeListener('close', onClientClose)
     }
     if (probeAbort.signal.aborted || res.destroyed || res.writableEnded) {
-      agent?.destroy()
-      return 'client-closed'
+      if (probed.status === 'bound') probed.agent.destroy()
+      return { status: 'client-closed' }
     }
-    return refused ? 'unavailable' : agent
+    return probed
   }
 
   private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse): void {

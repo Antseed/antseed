@@ -12,25 +12,34 @@ export interface BuyerCapabilityProbeOptions {
   /** Every capability the buyer must advertise. */
   capabilities: readonly string[]
   signal?: AbortSignal
-  /** Called with the ones a buyer that did answer doesn't advertise. */
-  onMissing?: (missing: string[]) => void
 }
+
+export type BuyerCapabilityProbe =
+  /** The buyer advertises every capability; the agent forwards one request to that very process. */
+  | { status: 'bound'; agent: http.Agent }
+  /** The buyer answered without these. */
+  | { status: 'missing'; missing: string[] }
+  /** Nothing listens on the port: the buyer is down or restarting. */
+  | { status: 'refused' }
+  /** No usable answer: a timeout, an abort, an oversize body or an error. */
+  | { status: 'failed' }
+
+type ProbeAnswer = { status: 'answered'; socket: Socket } | Exclude<BuyerCapabilityProbe, { status: 'bound' }>
+
+const FAILED = { status: 'failed' } as const
 
 /**
  * Opens one keep-alive TCP connection to the local buyer, checks
  * `GET /_antseed/attributed-spend?capabilitiesOnly=1` on that socket for
- * every one of `capabilities`, and returns a single-use `http.Agent` locked to that live
- * socket. The returned agent can reuse the probed socket once for forwarding
+ * every one of `capabilities`, and when it has them all binds a single-use `http.Agent` to that
+ * live socket. The agent can reuse the probed socket once for forwarding
  * and refuses to open any second connection, so the forwarded request can only
- * reach the exact buyer process that answered. Returns `null` (and destroys
- * the agent) on any timeout, abort, oversize body, error, or missing capability,
- * and `'refused'` when nothing listens on the port: the buyer is down or restarting.
+ * reach the exact buyer process that answered. In every other case it is destroyed.
  */
-export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOptions): Promise<http.Agent | null | 'refused'> {
-  const { port, controlSecret, capabilities, signal, onMissing } = options
-  if (signal?.aborted) return null
+export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOptions): Promise<BuyerCapabilityProbe> {
+  const { port, controlSecret, capabilities, signal } = options
+  if (signal?.aborted) return FAILED
   let connected = false
-  let refused = false
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
   const baseCreate = agent.createConnection.bind(agent)
   agent.createConnection = ((connOptions, callback) => {
@@ -46,23 +55,23 @@ export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOption
     return baseCreate(connOptions, callback)
   }) as typeof agent.createConnection
   try {
-    const socket = await new Promise<Socket | null>((resolve) => {
+    const answer = await new Promise<ProbeAnswer>((resolve) => {
       let settled = false
       let probe: http.ClientRequest | null = null
       let probeResRef: http.IncomingMessage | null = null
-      const settle = (value: Socket | null): void => {
+      const settle = (value: ProbeAnswer): void => {
         if (settled) return
         settled = true
         clearTimeout(deadline)
         signal?.removeEventListener('abort', onAbort)
-        if (!value) {
+        if (value.status !== 'answered') {
           probeResRef?.destroy()
           probe?.destroy()
         }
         resolve(value)
       }
-      const onAbort = (): void => settle(null)
-      const deadline = setTimeout(() => settle(null), PROBE_DEADLINE_MS)
+      const onAbort = (): void => settle(FAILED)
+      const deadline = setTimeout(() => settle(FAILED), PROBE_DEADLINE_MS)
       deadline.unref?.()
       signal?.addEventListener('abort', onAbort, { once: true })
       probe = http.request({
@@ -84,40 +93,36 @@ export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOption
         probeRes.on('data', (chunk: Buffer) => {
           totalBytes += chunk.length
           if (totalBytes > MAX_PROBE_BODY_BYTES) {
-            settle(null)
+            settle(FAILED)
             return
           }
           chunks.push(chunk)
         })
         probeRes.on('end', () => {
           if (settled) return
-          if (probeRes.statusCode !== 200) { settle(null); return }
+          if (probeRes.statusCode !== 200) { settle(FAILED); return }
           try {
             const page = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { capabilities?: unknown }
             const advertised: unknown[] = Array.isArray(page.capabilities) ? page.capabilities : []
             const missing = capabilities.filter((capability) => !advertised.includes(capability))
-            if (missing.length > 0) onMissing?.(missing)
-            settle(missing.length === 0 ? responseSocket : null)
+            settle(missing.length === 0 ? { status: 'answered', socket: responseSocket } : { status: 'missing', missing })
           } catch {
-            settle(null)
+            settle(FAILED)
           }
         })
-        probeRes.on('error', () => settle(null))
+        probeRes.on('error', () => settle(FAILED))
       })
-      probe.on('timeout', () => settle(null))
+      probe.on('timeout', () => settle(FAILED))
       probe.on('error', (error) => {
-        refused = (error as NodeJS.ErrnoException).code === 'ECONNREFUSED'
-        settle(null)
+        settle((error as NodeJS.ErrnoException).code === 'ECONNREFUSED' ? { status: 'refused' } : FAILED)
       })
       probe.end()
     })
-    if (signal?.aborted || !socket || socket.destroyed || !socket.writable) {
-      agent.destroy()
-      return refused && !signal?.aborted ? 'refused' : null
-    }
-    return agent
+    if (!signal?.aborted && answer.status === 'answered' && !answer.socket.destroyed && answer.socket.writable) return { status: 'bound', agent }
+    agent.destroy()
+    return signal?.aborted || answer.status === 'answered' ? FAILED : answer
   } catch {
     agent.destroy()
-    return null
+    return FAILED
   }
 }

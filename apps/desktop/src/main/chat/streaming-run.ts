@@ -41,7 +41,6 @@ import {
   teePolicyStopReason,
   formatChatStreamStopForLog,
   toGatewayStopReason,
-  type ChatStreamStopReason,
 } from './stream-stop.js';
 import {
   allowToolForModel,
@@ -91,6 +90,7 @@ import {
   toToolOutputString,
 } from './message-projection.js';
 import { CHAT_AGENT_DIR, PiConversationStore } from './conversation-store.js';
+import { takeBackTurn } from './unsent-turn.js';
 import {
   attemptCountBucket,
   classifyServiceCategory,
@@ -121,7 +121,7 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiredPrivacy, type PrivacyGate } from './privacy-gate.js';
 import { replyPrivacy, strictestPrivacy } from '../../shared/privacy-mode.js';
 import { teeRequestLevel } from '../gateway/request-headers.js';
-import type { ChatAiStreamDonePayload, OutgoingPrivacy, TeePolicyBlock, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, ChatStreamStopReason, OutgoingPrivacy, TeePolicyBlock, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -753,8 +753,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
               ? 'Request aborted'
               : 'The request ended unexpectedly.');
             terminalStreamFailure = classifyRunFailure(message, terminalStreamError, message.stopReason);
-            // Nothing went out, so the saved turn must not hold the chat to this mode.
-            if (refusedUnsent(terminalStreamFailure)) (message as AssistantMessage & { meta?: AiMessageMeta }).meta = { ...(servedPeer ?? {}) };
             pendingAssistantMessage = null;
             return;
           }
@@ -850,6 +848,11 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       })).catch(() => {});
     }
 
+    const beforePrompt = sessionManager.getLeafId();
+    /** A prompt no seller got stays out of the history later requests carry: the window keeps it, for Try again. */
+    const takeBackUnsent = (reason: ChatStreamStopReason): void => {
+      if (refusedUnsent(reason)) takeBackTurn(sessionManager, beforePrompt);
+    };
     try {
       // The last check before anything is sent or any tool can run: a Stop
       // during session setup lands here.
@@ -876,6 +879,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         const errorText = streamFailure.kind === 'payment_required' || streamFailure.teeBlock
           ? streamFailure.message
           : terminalStreamError ?? streamFailure.message;
+        takeBackUnsent(streamFailure);
         emitChatStreamError({ conversationId, error: errorText, stopReason: streamFailure });
         appendSystemLog(`Pi chat error: ${formatChatStreamStopForLog(streamFailure)}`);
         finishTelemetry(streamFailure.kind === 'aborted' ? 'cancelled' : 'failed', streamFailure, terminalStreamError ?? streamFailure.message);
@@ -940,6 +944,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       const message = asErrorMessage(error);
       const reason = classifyRunFailure(error, message, 'error');
       const errorText = reason.kind === 'payment_required' || reason.teeBlock ? reason.message : message;
+      takeBackUnsent(reason);
       emitChatStreamError({ conversationId, error: errorText, stopReason: reason });
       appendSystemLog(`Pi chat error: ${formatChatStreamStopForLog(reason)}`);
       finishTelemetry('failed', reason, message);

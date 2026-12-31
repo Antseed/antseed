@@ -1,8 +1,8 @@
 import type { Peer, PeerList, RoutingPolicy } from '../api/types'
 import { normalizePeerId } from './peer-id'
 import { offerTrust } from './model-check'
-import { maxTeeRequirement } from '@antseed/node/tee-status'
-import { meetsTeeLevel, policyTeeLevel, serviceTier } from './tee'
+import { effectiveTeeLevel, maxTeeRequirement } from '@antseed/node/tee-status'
+import { meetsTeeLevel, serviceTier } from './tee'
 
 /**
  * Client-side approximation of the gateway's policy combination and seller
@@ -90,7 +90,7 @@ export function matchingPeers(policy: RoutingPolicy, peers: readonly Peer[], lis
   const p = expandLists(policy, lists)
   const allowed = p.allowedPeerIds ? new Set(p.allowedPeerIds.map(normalizePeerId)) : null
   const blocked = new Set((p.blockedPeerIds ?? []).map(normalizePeerId))
-  const teeLevel = policyTeeLevel(p)
+  const teeLevel = effectiveTeeLevel(p)
   return peers.filter((peer) => {
     const id = normalizePeerId(peer.peerId)
     if (blocked.has(id)) return false

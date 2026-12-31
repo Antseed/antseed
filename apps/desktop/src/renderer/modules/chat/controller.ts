@@ -146,6 +146,9 @@ type StopNotice =
   /** `refusedId`: the selection it was refused on, its pin included. */
   | { tee: NonNullable<RendererUiState['chatTeeNotice']>; refusedId: string };
 
+/** `unlisted`: Sealed's list left the chat's own model or its pinned seller out, so a later one may still bring it back. */
+type ModeMove = { from: string; to: string; unlisted?: true };
+
 type ImageRequest = { prompt: string; model: string; sourceImageAttachmentId?: string };
 
 export function initChatModule({
@@ -243,6 +246,17 @@ export function initChatModule({
     }
   }
 
+  /**
+   * A prompt refused for its TEE level before it left is no part of the chat's history: it is shown
+   * to be tried again, and goes once the user dismisses it or sends something else.
+   */
+  function dropUnsentPrompt(convId: string): void {
+    const notice = stopNoticeByConversation.get(convId);
+    if (!notice || !('tee' in notice) || notice.tee.block.promptSent) return;
+    const messages = messagesForConversation(convId);
+    if (messages.at(-1)?.role === 'user') projectConversationMessages(convId, messages.slice(0, -1), Date.now());
+  }
+
   function forgetStopNotice(convId: string): void {
     stopNoticeByConversation.delete(convId);
     imageRetryByConversation.delete(convId);
@@ -299,8 +313,8 @@ export function initChatModule({
    * again, each chat still on the model the mode chose goes back, open or not.
    * `privateChoice` is the latest, which new chats start on meanwhile.
    */
-  const privateMoves = new Map<string, { from: string; to: string }>();
-  let privateChoice: { from: string; to: string } | null = null;
+  const privateMoves = new Map<string, ModeMove>();
+  let privateChoice: ModeMove | null = null;
   /** The mode the user chose to carry each chat's more private history into. */
   const historyAllowedIn = new Map<string, GatewayPrivacyMode>();
   /** A model the user chose that only Sealed sellers serve: under Private it stays, with a note why, rather than being swapped. */
@@ -309,8 +323,11 @@ export function initChatModule({
   const sealedOnlySeen = new Set<string>();
   /** Picks the default once a mode switch settles, when a list read meanwhile couldn't be used for it. */
   let defaultAfterSwitch: Promise<void> | null = null;
-  /** Sealed landed but its list couldn't be read: chats Private moved go back once a list read under Sealed arrives. */
-  let sealedRestorePending = false;
+  /**
+   * What the next list read under Sealed does for the chats a mode moved: `first`, the one the
+   * switch itself couldn't read, puts them back; `later` ones only those an earlier list left out.
+   */
+  let sealedRestore: 'off' | 'first' | 'later' = 'off';
   /** Stop presses per conversation: a request checks its count is unchanged after every wait. */
   /**
    * Which request owns each conversation's "sending" state. Only the owner may
@@ -453,9 +470,9 @@ export function initChatModule({
           else scheduleModelRetry({ force: true });
           uiState.chatModelsError = null;
           applyDefaultModel();
-          if (sealedRestorePending && listReadFor('sealed')) {
-            sealedRestorePending = false;
-            if (restoreForSealed()) judgeForTeeMode(uiState.chatSelectedModelId);
+          if (sealedRestore !== 'off' && listReadFor('sealed')) {
+            if (sealedRestore === 'later') restoreUnlisted();
+            else if (restoreForSealed()) judgeForTeeMode(uiState.chatSelectedModelId);
           }
           if (uiState.chatImageModelId && !findChatModel(uiState.chatModels, uiState.chatImageModelId)) {
             uiState.chatImageModelId = null;
@@ -501,28 +518,28 @@ export function initChatModule({
    * goes back to its own, whether it is open or not. One the user moved since
    * keeps the user's choice. `backTo` says what the new mode lists for a chat's
    * own model: null leaves the chat where it is, and one that differs (its pin
-   * left out) counts as a move too, undone when that mode ends.
+   * left out) counts as a move too, undone when that mode ends or lists it.
    */
-  function restorePrivateMoves(backTo: (modelId: string) => string | null = (modelId) => modelId): void {
+  function restorePrivateMoves(backTo: (modelId: string, move: ModeMove) => string | null = (modelId) => modelId): void {
     const moves = [...privateMoves].flatMap(([key, move]) => {
-      const own = backTo(move.from);
+      const own = backTo(move.from, move);
       return own === null || (own === move.to && own !== move.from) ? [] : [{ key, move, own }];
     });
     for (const { key } of moves) privateMoves.delete(key);
-    const choice = privateChoice && backTo(privateChoice.from);
-    if (privateChoice && choice) privateChoice = choice === privateChoice.from ? null : { from: privateChoice.from, to: choice };
+    const choice = privateChoice && backTo(privateChoice.from, privateChoice);
+    if (privateChoice && choice) privateChoice = choice === privateChoice.from ? null : { from: privateChoice.from, to: choice, unlisted: true };
     const active = uiState.chatActiveConversation;
     for (const { key, move, own } of moves) {
       if (key === DRAFT) {
         if (active || uiState.chatSelectedModelId !== move.to) continue;
-        if (own !== move.from) privateMoves.set(key, { from: move.from, to: own });
+        if (own !== move.from) privateMoves.set(key, { from: move.from, to: own, unlisted: true });
         uiState.chatSelectedModelId = own;
         void refreshPermissionModeForModel(own);
         continue;
       }
       const saved = pendingModelUpdates.get(key)?.modelId ?? modelChoices.get(key)?.modelId ?? findConversationSummary(key)?.service;
       if (saved !== move.to) continue;
-      if (own !== move.from) privateMoves.set(key, { from: move.from, to: own });
+      if (own !== move.from) privateMoves.set(key, { from: move.from, to: own, unlisted: true });
       if (key === active) {
         uiState.chatSelectedModelId = own;
         void refreshPermissionModeForModel(own);
@@ -541,7 +558,20 @@ export function initChatModule({
     const key = uiState.chatActiveConversation ?? DRAFT;
     const moved = privateMoves.get(key);
     restorePrivateMoves((id) => listedSelection(uiState.chatModels, id));
-    return moved !== undefined && privateMoves.get(key) !== moved;
+    const restored = moved !== undefined && privateMoves.get(key) !== moved;
+    for (const move of [...privateMoves.values(), ...(privateChoice ? [privateChoice] : [])]) {
+      if (listedSelection(uiState.chatModels, move.from) !== move.from) move.unlisted = true;
+    }
+    sealedRestore = 'later';
+    return restored;
+  }
+
+  /** A later list under Sealed: a chat goes back to what an earlier one left out, where it would answer now. */
+  function restoreUnlisted(): void {
+    restorePrivateMoves((id, move) => {
+      const own = move.unlisted ? listedSelection(uiState.chatModels, id) : null;
+      return own !== null && chooseModelForTeeMode(uiState.chatModels, own, selectHasFunds(uiState)) === null ? own : null;
+    });
   }
 
   /** Moves the chat on screen off `own` when the mode's list says it wouldn't answer there. */
@@ -574,7 +604,7 @@ export function initChatModule({
   /** Once the gateway has switched: its list now says what each model costs under this mode. */
   async function privacySwitchLanded(mode: GatewayPrivacyMode): Promise<void> {
     keptSealedOnly = null;
-    sealedRestorePending = false;
+    sealedRestore = 'off';
     if (mode === 'anonymous') {
       restorePrivateMoves();
       await refreshChatModels({ force: true });
@@ -595,7 +625,7 @@ export function initChatModule({
     // A read that failed leaves an older list, and a newer switch may have brought its own:
     // neither's sellers and prices say anything about this mode now.
     if (!listReadFor(mode)) {
-      sealedRestorePending = mode === 'sealed';
+      if (mode === 'sealed') sealedRestore = 'first';
       return;
     }
     const restored = mode === 'sealed' && restoreForSealed();
@@ -1534,6 +1564,7 @@ export function initChatModule({
     }
     const content = text.trim();
     clearChatNotices();
+    dropUnsentPrompt(convId);
     stopNoticeByConversation.delete(convId);
     const token = reserved ?? beginSend(convId);
     void (async () => {
@@ -1831,7 +1862,10 @@ export function initChatModule({
 
   function dismissFundsNotice(): void {
     const convId = uiState.chatActiveConversation;
-    if (convId) forgetStopNotice(convId);
+    if (convId) {
+      dropUnsentPrompt(convId);
+      forgetStopNotice(convId);
+    }
     displayStopNotice(undefined);
     notifyUiStateChanged();
   }
@@ -2001,7 +2035,8 @@ export function initChatModule({
       }
 
       clearChatNotices();
-      // This prompt supersedes one waiting on funds.
+      // This prompt supersedes one waiting on funds or on the TEE level.
+      dropUnsentPrompt(convId);
       stopNoticeByConversation.delete(convId);
       imageRetryByConversation.delete(convId);
       const existingBeforeRequest = await conversationHistory(convId);

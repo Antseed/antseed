@@ -201,6 +201,7 @@ import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispat
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import {
+  effectiveTeeLevel,
   maxTeeRequirement,
   TEE_MAX_AGE_MS,
   TEE_VERIFIER_ID,
@@ -226,7 +227,6 @@ import {
   GATEWAY_CONTROL_SECRET_FILE,
   ROUTING_POLICY_HEADER,
   decodePolicyHeader,
-  effectiveTeeLevel,
   findModelRoute,
   isFreeOnlyPolicy,
   meaningfulPolicy,
@@ -5873,17 +5873,19 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, selections, firstPick } = plan
-      let { explored } = plan
+      const { candidates, effectivePolicy, selections, firstPick } = plan
+      let { explored, verdicts } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const teeLevel = effectiveTeeLevel(effectivePolicy)
       const noSellerMeets = source === 'recommendation'
         ? `The router selected "${requestedService}", and no seller of it this request may use meets`
         : `No seller of "${requestedService}" this request may use meets`
-      if (candidates.length === 0) {
+      const teeBlocks: TeeBlock[] = []
+      // Why no seller can take the request, by the latest plan's verdicts and the checks made for it.
+      const noRouteFailure = (): DispatchFailure => {
         // Every seller that could take it otherwise is below the TEE level asked for: say what there is instead.
-        const block = nearestTeeBlock(verdicts.flatMap((verdict) => (verdict.teeBlock ? [verdict.teeBlock] : [])))
-        if (block && !this._initialDiscoveryRunning()) {
+        const block = nearestTeeBlock([...teeBlocks, ...verdicts.flatMap((verdict) => (verdict.teeBlock ? [verdict.teeBlock] : []))])
+        if (block && (teeBlocks.length > 0 || !this._initialDiscoveryRunning())) {
           log(`Request rejected: no seller of ${requestedService} meets the ${teeLevel} TEE level: ${block.detail}`)
           return teeBlockedFailure(502, teeLevel, block, noSellerMeets, unsent)
         }
@@ -5977,10 +5979,10 @@ export class BuyerProxy {
               },
         }))
       }
+      if (candidates.length === 0) return noRouteFailure()
 
       let lastRetry: PeerDispatchResult | null = null
       let lastVerificationError: string | null = null
-      const teeBlocks: TeeBlock[] = []
       // A check that could not be completed proves nothing against a seller, so it is no policy block.
       let verificationUnavailable = false
       // Set once a seller refused for lack of deposits: every other paid
@@ -6035,8 +6037,6 @@ export class BuyerProxy {
           })
           teeBinding = outcome.boundTo ?? null
           if (!outcome.ok) {
-            if (outcome.teeBlock) teeBlocks.push(outcome.teeBlock)
-            else verificationUnavailable = true
             // The check that ruled this service out says what the seller's others earn. When one of them
             // meets the level, the sellers not tried yet are planned again with it, in the policy's order.
             if (outcome.judgeTee && !teeChecked.has(selected.peerId)) {
@@ -6050,6 +6050,9 @@ export class BuyerProxy {
               if (other?.serviceId && outcome.judgeTee({ provider: other.provider, serviceId: other.serviceId }) === null) {
                 log(`Peer ${selected.peer.peerId.slice(0, 12)}... meets the ${teeLevel} TEE level with ${other.provider}/${other.serviceId}, not ${selected.offer.provider}/${selected.serviceId}; planning again.`)
                 const again = planRoutes(remaining)
+                // The other service is judged in full: it may miss a price cap this one kept, and that is then the reason.
+                const judgedAgain = new Set(again.verdicts.map((verdict) => verdict.peer.peerId))
+                verdicts = [...verdicts.filter((verdict) => !judgedAgain.has(verdict.peer.peerId)), ...again.verdicts]
                 candidates.splice(index, candidates.length - index, ...again.candidates)
                 for (const [candidate, selection] of again.selections) selections.set(candidate, selection)
                 explored = again.explored
@@ -6057,6 +6060,8 @@ export class BuyerProxy {
                 continue
               }
             }
+            if (outcome.teeBlock) teeBlocks.push(outcome.teeBlock)
+            else verificationUnavailable = true
             lastVerificationError = `Peer ${selected.peer.peerId.slice(0, 12)}... failed required verification (${outcome.reason ?? 'failed'}).`
             log(`${lastVerificationError} Trying the next model peer.`)
             continue
@@ -6213,13 +6218,7 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      const block = nearestTeeBlock([
-        ...teeBlocks,
-        ...verdicts.flatMap((verdict) => (verdict.teeBlock ? [verdict.teeBlock] : [])),
-      ])
-      if (!lastRetry && teeBlocks.length > 0 && !verificationUnavailable && block) {
-        return teeBlockedFailure(502, teeLevel, block, noSellerMeets, unsent)
-      }
+      if (!lastRetry && !verificationUnavailable) return noRouteFailure()
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',

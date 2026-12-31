@@ -24,9 +24,9 @@ const sealed = offer('aa', 'example-model', { teeTier: 'sealed', teeUpstreams: [
 const secret = offer('aa', 'example-model-tee', { inputUsdPerMillion: 7, teeTier: 'private', teeUpstreams: ['tee.example'] })
 const single = offer('bb', 'example-model', { teeTier: 'sealed', teeUpstreams: ['eu.example.net'] })
 
-const model = (offers: NetworkModelOffer[]) => ({
+const model = (offers: NetworkModelOffer[], extra: Partial<NetworkModel> = {}) => ({
   id: 'example-model', name: 'Example Model', type: 'text', free: false, contextLength: null, capabilities: [], tags: [], aliases: [], offers,
-  inputUsdPerMillion: null, outputUsdPerMillion: null, sealedTeeSellers: 1, privateTeeSellers: 0,
+  inputUsdPerMillion: null, outputUsdPerMillion: null, sealedTeeSellers: 1, privateTeeSellers: 0, ...extra,
 }) as unknown as NetworkModel
 
 /** Automatic routing in the order given. */
@@ -35,9 +35,9 @@ const preview = (...peerIds: string[]) => ({
   candidates: peerIds.map((peerId, index) => ({ peerId, displayName: null, rank: index + 1, eligible: true, reasons: [], selection: null })),
 }) as unknown as RoutePreview
 
-function render(offers: NetworkModelOffer[], order: string[], pinnedPeer?: string | null): string {
+function render(offers: NetworkModelOffer[], order: string[], pinnedPeer?: string | null, extra: Partial<NetworkModel> = {}): string {
   const pin = pinnedPeer === undefined ? undefined : { peerId: pinnedPeer, onChange: () => {} }
-  return renderToStaticMarkup(createElement(ModelDetails, { model: model(offers), preview: preview(...order), previewLoading: false, pin }))
+  return renderToStaticMarkup(createElement(ModelDetails, { model: model(offers, extra), preview: preview(...order), previewLoading: false, pin }))
 }
 const PROOF = 'View technical proof'
 
@@ -65,6 +65,22 @@ describe('ModelDetails', () => {
   it('shows no other seller\'s proof while the chat is pinned to one that dropped the model', () => {
     expect(render([single], ['bb'], 'cc')).not.toContain(PROOF)
     expect(render([single], ['bb'], null)).toContain(PROOF)
+  })
+
+  it('shows the best tier of any seller on Auto, and once pinned only what that route earned', () => {
+    const plain = offer('cc', 'example-model')
+    const offers = [offer('dd', 'example-model', { teeTier: 'private', teeUpstreams: ['tee.example'] }), sealed, secret, plain]
+    /** The tiers named above the seller list, where the model and the route stand. */
+    const badges = (pinnedPeer: string | null) => {
+      const html = render(offers, ['dd', 'aa', 'cc'], pinnedPeer, { privateTeeSellers: 2 })
+      expect(html).toContain('data-peer="dd"')
+      return html.slice(0, html.indexOf('data-peer')).match(/(Private|Sealed) \(TEE\)(?=<\/span>)/g) ?? []
+    }
+    expect(badges(null)).toEqual(['Private (TEE)'])
+    expect(badges('dd')).toEqual(['Private (TEE)'])
+    // No tier, several services to choose from, and a seller that left: nothing is claimed for the route.
+    for (const peer of ['cc', 'aa', 'ee']) expect(badges(peer), peer).toEqual([])
+    expect(render([single, plain], ['bb', 'cc'], 'bb').split('data-peer')[0]).toContain('Sealed (TEE)</span>')
   })
 
   it('gives every service of a seller its own price, badge and Pin', () => {

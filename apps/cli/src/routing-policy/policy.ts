@@ -14,7 +14,7 @@
  */
 
 import { canonicalModelKey } from '@antseed/node/model-identity'
-import { maxTeeRequirement, requestedTeeLevel, type TeeRequirement } from '@antseed/node/tee-status'
+import { effectiveTeeLevel, maxTeeRequirement, requestedTeeLevel, type TeeRequirement } from '@antseed/node/tee-status'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Set by the gateway on `/v1/models` requests whose key has a $0 spend limit so video protocols/offers are excluded before grouping. */
@@ -131,12 +131,6 @@ export function withoutPriceCaps(policy: RoutingPolicy): RoutingPolicy {
     ...rest
   } = policy
   return rest
-}
-
-/** The least TEE tier the policy accepts. The one reading of `requireTee` and `teeLevel` together. */
-export function effectiveTeeLevel(policy: RoutingPolicy | null | undefined): TeeRequirement {
-  if (policy?.teeLevel === 'private') return 'private'
-  return policy?.teeLevel === 'sealed' || policy?.requireTee === true ? 'sealed' : 'none'
 }
 
 /** One allow spec: a seller matches when it is in `peerIds` or in any of `peerLists`. */

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyTeeEvidence,
   DEFAULT_TEE_UPSTREAM_POLICY,
+  effectiveTeeLevel,
   formatTeeBadge,
   inspectAttestedBodyInject,
   isValidTeeRequirement,
@@ -76,6 +77,12 @@ describe('TEE requirement order', () => {
   });
 });
 
+it('reads teeLevel and the older requireTee as one level, the stricter of the two', () => {
+  for (const asked of [null, undefined, {}, { requireTee: false }, { teeLevel: 'none' }, { teeLevel: 'platinum' }]) expect(effectiveTeeLevel(asked)).toBe('none');
+  for (const asked of [{ requireTee: true }, { teeLevel: 'sealed' }, { requireTee: true, teeLevel: 'none' }, { requireTee: true, teeLevel: 'platinum' }]) expect(effectiveTeeLevel(asked)).toBe('sealed');
+  for (const requireTee of [true, false, undefined]) expect(effectiveTeeLevel({ requireTee, teeLevel: 'private' })).toBe('private');
+});
+
 describe('typed TEE facts', () => {
   it('accepts well-formed facts only, and copies only the known fields', () => {
     expect(parseAttestedTeeFacts({ ...privateFacts, extra: 'x' })).toEqual(privateFacts);
@@ -133,6 +140,14 @@ describe('attested destinations', () => {
   it('counts a provider without a service list as able to serve anything', () => {
     const open = config({ a: { plugin: 'anthropic', services: { m: {} } }, b: { plugin: 'openai', baseUrl: 'https://my-vps.example' } });
     expect(classify(evidence(open), { serviceId: 'm' }).tier).toBe('none');
+  });
+  it('are read from the config once for a verdict, whatever service it is for', () => {
+    let reads = 0;
+    const counted: AttestedSellerConfig = { platform: 'dstack', get configJson() { reads += 1; return multi.configJson; } };
+    const item = evidence(counted);
+    reads = 0;
+    expect(classify(item, { serviceId: 'claude' }).tier).toBe('sealed');
+    expect(reads).toBe(1);
   });
   it('fails closed on a config it cannot read', () => {
     for (const configJson of ['nonsense', '[]', '{}', '{"seller":{"providers":[]}}',

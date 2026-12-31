@@ -519,7 +519,7 @@ describe('Sealed and Private', () => {
       expect(uiState.chatSelectedModelId).toBe('open-model');
       await api.openConversation('conv-a');
     }
-    return { api, uiState, pinned, list: (next: unknown[]) => { listed = next; } };
+    return { api, uiState, bridge, pinned, list: (next: unknown[]) => { listed = next; } };
   }
 
   it('a chat pinned to a seller Sealed leaves out gets its model back without the pin, and the pin once Anonymous', async () => {
@@ -583,11 +583,45 @@ describe('Sealed and Private', () => {
       await api.refreshChatModels({ force: true });
       expect(chatAiSetModel.mock.calls).toEqual([['conv-a', 'closed-model']]);
       expect(uiState.chatSelectedModelId).toBe(stayOpen ? 'closed-model' : 'open-model');
-      // Once: a later list doesn't move the chat again.
+      // A later list with the pinned seller brings the pin back, once.
       answer = { ok: true, privacy: 'sealed', data: [{ ...closed, sellerIds: [PIN] }, open] };
-      await api.refreshChatModels({ force: true });
-      expect(chatAiSetModel).toHaveBeenCalledTimes(1);
+      for (let read = 0; read < 2; read += 1) await api.refreshChatModels({ force: true });
+      expect(chatAiSetModel.mock.calls).toEqual([['conv-a', 'closed-model'], ['conv-a', pinned]]);
     }
+  });
+
+  it('a pin missing from the first Sealed list comes back with a later one, while the chat is still where Sealed put it', async () => {
+    for (const stayOpen of [false, true]) {
+      const { api, uiState, bridge, pinned, list } = await pinnedChatFromPrivateToSealed(['b'.repeat(40)], stayOpen);
+      const later = [{ ...closed, sellers: 2, sellerIds: ['b'.repeat(40), PIN] }, open];
+      expect(uiState.chatSelectedModelId).toBe('closed-model');
+      if (!stayOpen) await api.openConversation('conv-b');
+      // Nothing new in this one, so nothing moves.
+      await api.refreshChatModels({ force: true });
+      const saves = vi.mocked(bridge.chatAiSetModel).mock.calls.length;
+      list(later);
+      for (let read = 0; read < 2; read += 1) await api.refreshChatModels({ force: true });
+      expect(vi.mocked(bridge.chatAiSetModel).mock.calls.slice(saves)).toEqual([['conv-a', pinned]]);
+      await api.openConversation('conv-a');
+      expect(uiState.chatSelectedModelId).toBe(pinned);
+    }
+
+    // The model alone, chosen by the user since, is a choice: the pin stays away.
+    const chosen = await pinnedChatFromPrivateToSealed(['b'.repeat(40)], true);
+    chosen.api.selectChatModel('closed-model');
+    chosen.list([{ ...closed, sellers: 1, sellerIds: [PIN] }, open]);
+    await chosen.api.refreshChatModels({ force: true });
+    expect(chosen.uiState.chatSelectedModelId).toBe('closed-model');
+  });
+
+  it('a later Sealed list moves no chat to a pin its user can\'t pay for', async () => {
+    const { api, uiState, bridge, list } = await pinnedChatFromPrivateToSealed(['b'.repeat(40)], true);
+    uiState.creditsTotalOwnedUsdc = '0';
+    const saves = vi.mocked(bridge.chatAiSetModel).mock.calls.length;
+    list([{ ...closed, sellers: 1, sellerIds: [PIN] }, { ...open, free: true }]);
+    for (let read = 0; read < 2; read += 1) await api.refreshChatModels({ force: true });
+    expect(vi.mocked(bridge.chatAiSetModel)).toHaveBeenCalledTimes(saves);
+    expect(uiState.chatSelectedModelId).toBe('closed-model');
   });
 
   it('a Sealed list read that comes back after Private is on again moves no chat', async () => {
@@ -950,6 +984,40 @@ describe('Sealed and Private', () => {
       await tick();
       expect(chatAiSendStream).toHaveBeenCalledTimes(sends);
     }
+  });
+
+  it('a prompt refused unsent stays on screen to try again, and is gone once dismissed or replaced', async () => {
+    const texts = (messages: unknown[]) => (messages as Array<{ content: unknown }>).map((message) => JSON.stringify(message.content));
+    for (const [end, left] of [['message', 1], ['image', 1], ['dismiss', 0], ['retry', 1]] as const) {
+      let answer: unknown = blocked;
+      const { api, uiState } = setup({ send: async () => answer });
+      privacyResource.setData(privacy('private'));
+      await api.openConversation('conv-1');
+      api.sendMessage('my private question');
+      await tick(20);
+      expect(texts(uiState.chatMessages)).toEqual([expect.stringContaining('my private question')]);
+
+      answer = { ok: true };
+      privacyResource.setData(privacy(end === 'retry' ? 'private' : 'anonymous'));
+      uiState.chatImageModelId = 'image-model';
+      if (end === 'message') api.sendMessage('something else');
+      else if (end === 'image') api.generateImage('a cat');
+      else if (end === 'dismiss') api.dismissFundsNotice();
+      else api.retryAfterPayment();
+      await tick(20);
+      const prompts = texts(uiState.chatMessages.filter((message) => (message as { role: string }).role === 'user'));
+      expect(prompts, end).toHaveLength(left);
+      expect(prompts.join().includes('my private question'), end).toBe(end === 'retry');
+    }
+
+    // One that may have gone out is part of the chat, whatever follows.
+    const sent = setup({ send: async () => ({ ...blocked, stopReason: { ...blocked.stopReason, teeBlock: { ...block, promptSent: true } } }) });
+    privacyResource.setData(privacy('private'));
+    await sent.api.openConversation('conv-1');
+    sent.api.sendMessage('my private question');
+    await tick(20);
+    sent.api.dismissFundsNotice();
+    expect(texts(sent.uiState.chatMessages)).toHaveLength(1);
   });
 
   it('a prompt refused in a chat Private had moved can still go out once Sealed gives the chat its model back', async () => {

@@ -10,8 +10,8 @@ import {
   buyerPolicy, draftToPolicy, emptyDraft, mergeTemplate, POLICY_TEMPLATES, SORT_LABELS, templateConflicts, templateDraft, templatePolicy,
   type DraftRoute, type PolicyDraft, type TemplateId, withTeeLevel,
 } from '../lib/policy'
-import { maxTeeRequirement, teeTierSatisfies, type TeeRequirement } from '@antseed/node/tee-status'
-import { policyTeeLevel, redundantTeeLevel, TEE_LEVEL_HELP, TEE_LEVEL_LABELS } from '../lib/tee'
+import { effectiveTeeLevel, maxTeeRequirement, teeTierSatisfies, type TeeRequirement } from '@antseed/node/tee-status'
+import { redundantTeeLevel, TEE_LEVEL_HELP, TEE_LEVEL_LABELS } from '../lib/tee'
 import { formatPricePerMillion } from '../lib/format'
 import { combinePolicies, matchingPeers } from '../lib/policy-match'
 import { ChipsInput, PeerPicker } from './PeerPicker'
@@ -81,8 +81,8 @@ export function PolicyEditor({ value, onChange, peers, lists, showTemplates = tr
   const buyer = buyerPolicy(useBuyerLimits().data)
   // What this level narrows: the buyer's own config, then the gateway levels above it.
   const above = useMemo(() => (buyer || parent ? combinePolicies(buyer, parent) : null), [buyer, parent])
-  const teeFloor = policyTeeLevel(above)
-  const teeLevel = maxTeeRequirement(policyTeeLevel({ requireTee: value.requireTee, teeLevel: value.teeLevel || undefined }), teeFloor)
+  const teeFloor = effectiveTeeLevel(above)
+  const teeLevel = maxTeeRequirement(effectiveTeeLevel({ requireTee: value.requireTee, teeLevel: value.teeLevel || undefined }), teeFloor)
   const redundantTee = redundantTeeLevel(value, teeFloor)
   const aboveLabel = buyer && parent ? 'the buyer config and the levels above' : buyer ? 'the buyer config' : parent ? 'the levels above' : ''
   const floorSource = (key: 'minTrustScore' | 'minReputation') =>

@@ -1,43 +1,7 @@
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, TEE_POLICY_BLOCKED_CODE } from '@antseed/node/types';
 import { PRIVACY_NAMES } from '../../shared/privacy-mode.js';
 import { FREE_TIER_EXHAUSTED_ERROR_ID, readFreeTierLimit, type FreeTierLimit } from '@antseed/node';
-import type { TeePolicyBlock, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
-
-// Note: `payment_required` is part of this union but is never produced by
-// `classifyChatStreamFailure`; `toGatewayStopReason` maps the gateway's 402s
-// (and insufficient-funds bodies) onto it.
-// This type is also mirrored (for IPC) in:
-//   - apps/desktop/src/main/preload.cts (ChatAiStreamStopReason)
-//   - apps/desktop/src/renderer/types/bridge.ts (ChatAiStreamStopReason)
-// Keep those in sync when fields change.
-export type ChatStreamStopKind =
-  | 'payment_required'
-  | 'aborted'
-  | 'timeout'
-  | 'http_error'
-  | 'network_error'
-  | 'stream_error'
-  | 'unknown';
-
-export type ChatStreamStopSource =
-  | 'billing'
-  | 'user'
-  | 'transport'
-  | 'upstream'
-  | 'unknown';
-
-export type ChatStreamStopReason = {
-  kind: ChatStreamStopKind;
-  source: ChatStreamStopSource;
-  retryable: boolean;
-  message: string;
-  statusCode?: number;
-  errorCode?: string;
-  /** Set when a seller's free tier ran out: its limit and staked tiers (only stake in that seller's pool counts). */
-  freeTier?: FreeTierLimit;
-  /** Set when no seller met the TEE level the request asked for: nothing was sent, and a retry changes nothing. */
-  teeBlock?: TeePolicyBlock;
-};
+import type { ChatStreamStopReason, TeePolicyBlock, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 
 /**
  * The refusal in a gateway error body, or null for any other body. Only the

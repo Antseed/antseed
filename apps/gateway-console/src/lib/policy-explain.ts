@@ -3,12 +3,13 @@
  * keeps a seller out of a model's route. Client-side, like `policy-match`:
  * the buyer stays authoritative, the route preview shows the real result.
  */
+import { effectiveTeeLevel } from '@antseed/node/tee-status'
 import type { Peer, PeerList, RoutePreview, RoutingPolicy } from '../api/types'
 import { formatPricePerMillion, shortId } from './format'
 import { DIFF_ROUTING_SHARE, hasDiffVerdict } from './model-check'
 import { normalizePeerId } from './peer-id'
 import { expandLists } from './policy-match'
-import { meetsTeeLevel, policyTeeLevel } from './tee'
+import { meetsTeeLevel } from './tee'
 
 function names(peerIds: readonly string[], peers: readonly Peer[] | undefined, max = 3): string {
   const named = peerIds.map((id) => peers?.find((peer) => normalizePeerId(peer.peerId) === normalizePeerId(id))?.displayName ?? shortId(id, 8, 4))
@@ -37,7 +38,7 @@ export function policySentences(policy: RoutingPolicy | null | undefined, peers:
     const parts = [p.blockedPeerIds?.length ? names(p.blockedPeerIds, peers) : '', listNames(p.blockedPeerLists, lists)].filter(Boolean)
     out.push(`Never uses ${parts.join(', ')}.`)
   }
-  const teeLevel = policyTeeLevel(p)
+  const teeLevel = effectiveTeeLevel(p)
   if (teeLevel === 'sealed') out.push('Only Sealed (TEE) or Private (TEE) sellers.')
   if (teeLevel === 'private') out.push('Only Private (TEE) sellers.')
   if (p.requireVerified) out.push('Only sellers with a verified domain or GitHub account.')
@@ -71,7 +72,7 @@ function exclusion(policy: RoutingPolicy, candidate: Candidate, peer: Peer | und
   const id = normalizePeerId(candidate.peerId)
   if (policy.blockedPeerIds?.some((entry) => normalizePeerId(entry) === id)) return 'blocks it'
   if (policy.allowedPeerIds && !policy.allowedPeerIds.some((entry) => normalizePeerId(entry) === id)) return 'does not allow it'
-  const teeLevel = policyTeeLevel(policy)
+  const teeLevel = effectiveTeeLevel(policy)
   if (!meetsTeeLevel(candidate.teeTier, teeLevel)) return teeLevel === 'private' ? 'requires Private (TEE)' : 'requires Sealed (TEE) or stricter'
   if (policy.requireVerified && peer && !peer.verified) return 'requires a verified seller'
   if (policy.minTrustScore !== undefined) {

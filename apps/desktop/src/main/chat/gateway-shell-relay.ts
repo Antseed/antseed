@@ -11,7 +11,7 @@ import http from 'node:http';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_LEVEL_HEADER } from '@antseed/node';
-import { maxTeeRequirement, requestedTeeLevel } from '@antseed/node/tee-status';
+import { effectiveTeeLevel, maxTeeRequirement, requestedTeeLevel } from '@antseed/node/tee-status';
 import { gatewayRequestHeaders, type TeeRequestLevel } from '../gateway/request-headers.js';
 
 /** `/v1/...` for text and images; `/api/v1/video`, `/fal/...` for the video skill's retrievals. */
@@ -65,7 +65,7 @@ function forward(req: http.IncomingMessage, res: http.ServerResponse): void {
     return;
   }
   // A run's TEE level is a minimum, as a key's policy is: the shell can ask for a stricter one, never a looser one.
-  const runLevel = gateway.teeLevel ?? (gateway.requireTee ? 'sealed' : 'none');
+  const runLevel = effectiveTeeLevel(gateway);
   const level = runLevel === 'none' ? 'none' : maxTeeRequirement(runLevel, asked);
   const headers: http.OutgoingHttpHeaders = {
     ...req.headers,
