@@ -402,6 +402,23 @@ describe('stripInternalToolCalls', () => {
     expect(toolCalls[0].function.name).toBe('buyer_search');
   });
 
+  it('treats a call in the older field of chat like one in tool_calls', () => {
+    const answer = (message: Record<string, unknown>, finish_reason: string) => ({ choices: [{ message: { content: null, ...message }, finish_reason }] });
+    const [buyers, agents] = ['buyer_search', 'antseed_load_knowledge'].map((name) => ({ name, arguments: '{}' }));
+    const tool_calls = [{ id: 'tc1', type: 'function', function: agents }];
+    // The buyer's call is still what the answer ended for.
+    expect(stripInternalToolCalls(answer({ function_call: buyers, tool_calls }, 'function_call'), 'openai')).toEqual(answer({ function_call: buyers }, 'function_call'));
+    for (const message of [{ function_call: agents }, { function_call: agents, tool_calls }]) {
+      expect(stripInternalToolCalls(answer(message, 'function_call'), 'openai')).toEqual(answer({}, 'stop'));
+      expect(stripInternalToolCalls(answer(message, 'length'), 'openai')).toEqual(answer({}, 'length'));
+    }
+    // Some upstreams always send the field.
+    const empty = { name: '', arguments: '' };
+    expect(stripInternalToolCalls(answer({ function_call: empty, tool_calls }, 'tool_calls'), 'openai')).toEqual(answer({ function_call: empty }, 'stop'));
+    const own = answer({ function_call: buyers, tool_calls: [] }, 'function_call');
+    expect(stripInternalToolCalls(own, 'openai')).toBe(own);
+  });
+
   it('preserves stop_reason when nothing is stripped (Anthropic)', () => {
     const response = {
       content: [{ type: 'text', text: 'truncated' }],

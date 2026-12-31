@@ -294,14 +294,14 @@ export function stripInternalToolCalls(
     const choices = responseBody.choices as ({ message?: Record<string, unknown>; finish_reason?: unknown } | null)[] | undefined;
     if (!Array.isArray(choices)) return responseBody;
     const cleaned = choices.map(choice => {
-      const calls = choice?.message?.tool_calls as unknown[] | undefined;
-      if (!Array.isArray(calls)) return choice;
-      const buyerCalls = calls.filter(tc => !isInternal({ name: chatCallName(tc) }));
-      if (buyerCalls.length === calls.length) return choice;
-      if (buyerCalls.length > 0) return { ...choice, message: { ...choice?.message, tool_calls: buyerCalls } };
-      const message = { ...choice?.message };
-      delete message.tool_calls;
-      const endedForTool = choice?.finish_reason === 'tool_calls' || choice?.finish_reason === 'function_call';
+      const { tool_calls: calls, function_call: older, ...rest } = choice?.message ?? {};
+      const buyerCalls = Array.isArray(calls) ? (calls as unknown[]).filter(tc => !isInternal({ name: chatCallName(tc) })) : [];
+      // The older field for a call holds one.
+      const hidesOlder = isItem(older) && isInternal(older);
+      if (!hidesOlder && (!Array.isArray(calls) || buyerCalls.length === calls.length)) return choice;
+      const message = { ...rest, ...(older !== undefined && !hidesOlder ? { function_call: older } : {}), ...(buyerCalls.length > 0 ? { tool_calls: buyerCalls } : {}) };
+      const callsBuyerTool = buyerCalls.length > 0 || (isItem(older) && Boolean(older.name) && !hidesOlder);
+      const endedForTool = !callsBuyerTool && (choice?.finish_reason === 'tool_calls' || choice?.finish_reason === 'function_call');
       return { ...choice, message, ...(endedForTool ? { finish_reason: 'stop' } : {}) };
     });
     return cleaned.some((choice, index) => choice !== choices[index]) ? { ...responseBody, choices: cleaned } : responseBody;

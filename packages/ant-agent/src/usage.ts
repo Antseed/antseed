@@ -150,21 +150,27 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
 }
 
 /** Where a part of an answer, or a piece of one that is streamed, has what a buyer can read. */
-const READABLE = ['text', 'content', 'thinking', 'reasoning', 'reasoning_content', 'reasoning_details', 'summary', 'refusal', 'transcript', 'audio', 'images', 'tool_calls'];
+const READABLE = ['text', 'content', 'thinking', 'reasoning', 'reasoning_content', 'reasoning_details', 'summary', 'refusal', 'transcript', 'images', 'tool_calls'];
 
 /** Types that say nothing to a buyer without a readable field: arguments of a call, reasoning that is not shown, and parts that are only opened. */
-const SAYS_NOTHING = /^(input_json_delta|signature_delta|redacted_thinking|reasoning\.encrypted|text|output_text|thinking|reasoning|message)$/;
+const SAYS_NOTHING = /^(input_json_delta|signature_delta|redacted_thinking|reasoning\.encrypted|text|output_text|output_audio|thinking|reasoning|message)$/;
+
+/** Whether a name is that of a call the buyer gets. */
+const isBuyersName = (name: unknown): boolean => typeof name === 'string' && name !== '' && !isInternal({ name });
 
 /** Whether the buyer gets anything from a part of an answer: text that is not blank, a call of its own tool, or data such as an image or a result. */
 function isShown(part: unknown): boolean {
   if (typeof part === 'string') return part.trim() !== '';
   if (Array.isArray(part)) return part.some(isShown);
   if (!isItem(part)) return false;
-  const name = chatCallName(part) ?? part.name;
   const type = typeof part.type === 'string' ? part.type : '';
   if (isItem(part.function) || /^(function|custom|tool_use|function_call)$/.test(type)) {
-    return typeof name === 'string' && name !== '' && !isInternal({ name });
+    return isBuyersName(chatCallName(part) ?? part.name);
   }
+  // The older field for a call in chat, and sound, which can come without a transcript. Other data can be reasoning that is not shown.
+  if (isItem(part.function_call) && isBuyersName(part.function_call.name)) return true;
+  const sound = type === 'output_audio' ? part : part.audio;
+  if (isItem(sound) && (isShown(sound.data) || isShown(sound.transcript))) return true;
   const readable = READABLE.filter((field) => field in part);
   return readable.length > 0 ? readable.some((field) => isShown(part[field])) : type !== '' && !SAYS_NOTHING.test(type);
 }
@@ -173,7 +179,12 @@ function isShown(part: unknown): boolean {
 function partsIn(payload: Json, format: RequestFormat): unknown[] {
   if (format === 'openai') return (Array.isArray(payload.choices) ? payload.choices.filter(isItem) : []).flatMap(({ message, delta }) => [message, delta]);
   if (format === 'anthropic') return [payload.content, payload.content_block, payload.delta];
-  return [resultOf(payload).output, payload.item, payload.part, payload.type === 'response.function_call_arguments.delta' ? undefined : payload.delta];
+  const type = typeof payload.type === 'string' ? payload.type : '';
+  // What a call is made with comes with the item that names it.
+  const isInput = /^response\.(\w+_arguments|custom_tool_call_input)\./.test(type);
+  // An event that ends a text repeats it whole, and can be the only one that tells it.
+  const whole = type.endsWith('.done') ? [payload.text, payload.refusal, payload.transcript] : [];
+  return [resultOf(payload).output, payload.item, payload.part, ...(isInput ? [] : [payload.delta, ...whole])];
 }
 
 /** Whether a call's answer ends the loop with something for the buyer: it doesn't only call the agent's tools, which the buyer never sees. One that can't be read does not. */

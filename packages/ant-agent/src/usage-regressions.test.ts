@@ -1167,7 +1167,12 @@ describe('ant-agent usage and framing regressions', () => {
   const message = (text: string) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
   const reasoning = (summary: unknown[]) => ({ type: 'reasoning', id: 'rs_1', summary, encrypted_content: 'b64' });
 
-  it.each<[name: string, format: keyof typeof bufferedRounds, isShown: boolean, stream: string, json: string]>([
+  const chatBoth = (extra: Record<string, unknown>): [string, string] => [chatCut(extra), chatJson({ content: null, ...extra, tool_calls: [jsonCut] }, 'length')];
+  /** A Responses stream that tells `fields` only in an event of their own, and the JSON answer with `item`. */
+  const responsesBoth = (type: string, fields: Record<string, unknown>, item?: unknown): [string, string] => [responsesStream(undefined, [type, { type, output_index: 1, ...fields }]), JSON.stringify(responsesCut(item))];
+  const audio = { id: 'audio_1', data: 'QUJDRA==', expires_at: 123456 };
+
+  it.each<[name: string, format: keyof typeof bufferedRounds, isShown: boolean, stream: string, json: string, seen?: string]>([
     ['Messages, text', 'messages', true, messagesCut(block({ type: 'text', text: '' }, { type: 'text_delta', text: 'It is' })), messagesJson([{ type: 'text', text: 'It is' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
     ['Messages, thinking', 'messages', true, messagesCut(block({ type: 'thinking', thinking: '', signature: '' }, { type: 'thinking_delta', thinking: 'Let me see' })), messagesJson([{ type: 'thinking', thinking: 'Let me see', signature: 'b64' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
     ['Messages, a result of the upstream\'s own tool', 'messages', true, messagesCut(block({ type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [{ type: 'web_search_result', url: 'https://example.com', title: 'Example' }] })), messagesJson([{ type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
@@ -1180,19 +1185,36 @@ describe('ant-agent usage and framing regressions', () => {
     ['chat, nothing', 'chat', false, chatCut({ content: null }), chatJson({ content: null, refusal: null, annotations: [], tool_calls: [jsonCut] }, 'length')],
     ['chat, blank text', 'chat', false, chatCut({ content: '\n' }), chatJson({ content: '\n', tool_calls: [jsonCut] }, 'length')],
     ['chat, reasoning that is not shown', 'chat', false, chatCut({ reasoning_details: [{ type: 'reasoning.encrypted', data: 'b64' }] }), chatJson({ content: '', reasoning_details: [{ type: 'reasoning.encrypted', data: 'b64' }], tool_calls: [jsonCut] }, 'length')],
+    ['chat, a call of the buyer\'s in the older field', 'chat', true, ...chatBoth({ function_call: { name: 'buyer_weather', arguments: '{}' } }), 'buyer_weather'],
+    ['chat, audio with an empty transcript', 'chat', true, ...chatBoth({ audio: { ...audio, transcript: '' } }), audio.data],
+    ['chat, audio without a transcript', 'chat', true, ...chatBoth({ audio }), audio.data],
+    ['chat, a call of the agent\'s in the older field', 'chat', false, ...chatBoth({ function_call: { name: 'antseed_lookup', arguments: '{}' } })],
+    ['chat, a call without a name in the older field', 'chat', false, ...chatBoth({ function_call: { name: '', arguments: '{}' } })],
+    ['chat, audio without data', 'chat', false, ...chatBoth({ audio: { ...audio, data: '', transcript: '' } })],
     ['Responses, text', 'responses', true, responsesStream(message('It is')), JSON.stringify(responsesCut(message('It is')))],
     ['Responses, text that the end does not list', 'responses', true, responsesStream(undefined, ['response.output_text.delta', { type: 'response.output_text.delta', output_index: 1, delta: 'It is' }]), JSON.stringify(responsesCut(message('It is')))],
     ['Responses, reasoning', 'responses', true, responsesStream(reasoning([{ type: 'summary_text', text: 'Let me see' }])), JSON.stringify(responsesCut(reasoning([{ type: 'summary_text', text: 'Let me see' }])))],
     ['Responses, a call of the upstream\'s own tool', 'responses', true, responsesStream({ type: 'web_search_call', id: 'ws_1', status: 'completed' }), JSON.stringify(responsesCut({ type: 'web_search_call', id: 'ws_1', status: 'completed' }))],
+    ['Responses, text that only its done event tells', 'responses', true, ...responsesBoth('response.output_text.done', { text: 'visible' }, message('visible')), 'visible'],
+    ['Responses, a refusal that only its done event tells', 'responses', true, ...responsesBoth('response.refusal.done', { refusal: 'visible' }, { ...message(''), content: [{ type: 'refusal', refusal: 'visible' }] }), 'visible'],
+    ['Responses, a reasoning summary that only its done event tells', 'responses', true, ...responsesBoth('response.reasoning_summary_text.done', { text: 'visible' }, reasoning([{ type: 'summary_text', text: 'visible' }])), 'visible'],
+    ['Responses, a transcript that only its done event tells', 'responses', true, ...responsesBoth('response.audio_transcript.done', { transcript: 'visible' }, { ...message(''), content: [{ type: 'output_audio', data: 'b64', transcript: 'visible' }] }), 'visible'],
+    ['Responses, audio with an empty transcript', 'responses', true, ...responsesBoth('response.content_part.done', { part: { type: 'output_audio', data: audio.data, transcript: '' } }, { ...message(''), content: [{ type: 'output_audio', data: audio.data, transcript: '' }] }), audio.data],
+    ['Responses, the arguments of the agent\'s call', 'responses', false, ...responsesBoth('response.function_call_arguments.done', { output_index: 0, name: 'antseed_lookup', arguments: '{"wo' })],
+    ['Responses, stray input of a custom call', 'responses', false, ...responsesBoth('response.custom_tool_call_input.done', { input: 'visible' })],
+    ['Responses, a stray piece of input of a custom call', 'responses', false, ...responsesBoth('response.custom_tool_call_input.delta', { delta: 'visible' })],
+    ['Responses, done events with nothing in them', 'responses', false, ...responsesBoth('response.output_text.done', { text: '' }, message(''))],
+    ['Responses, an empty reasoning summary', 'responses', false, ...responsesBoth('response.reasoning_summary_text.done', { text: '\n' }, reasoning([{ type: 'summary_text', text: '' }]))],
     ['Responses, nothing', 'responses', false, responsesStream(undefined, ['response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"wo' }]), JSON.stringify(responsesCut(undefined))],
     ['Responses, an empty message', 'responses', false, responsesStream(message('')), JSON.stringify(responsesCut(message('')))],
     ['Responses, reasoning that is not shown', 'responses', false, responsesStream(reasoning([])), JSON.stringify(responsesCut(reasoning([])))],
-  ])('an answer that ends on a cut-off call of the agent\'s tool costs every call if the buyer gets anything else of it (%s)', async (_name, format, isShown, stream, json) => {
+  ])('an answer that ends on a cut-off call of the agent\'s tool costs every call if the buyer gets anything else of it (%s)', async (_name, format, isShown, stream, json, seen = '') => {
     lookup.mockClear();
     const path = PATHS[format];
     const priceOf = (rounds: number) => 1500 * 3 + 20 * 15 + (isShown ? rounds * 3300 : 0);
     for (const { rounds, text, price } of await lastAnswers(path, streamedRounds[format](), stream)) {
       expect(text).not.toContain('antseed_');
+      expect(text).toContain(seen);
       expect(price).toBe(priceOf(rounds));
     }
     // The same answer in JSON: to a request that is not streamed, to one that is, and after a round that was streamed.
@@ -1207,6 +1229,7 @@ describe('ant-agent usage and framing regressions', () => {
       ];
       for (const { body } of answers) {
         expect(decoder.decode(body)).not.toContain('antseed_');
+        expect(decoder.decode(body)).toContain(seen);
         expect(cost(req.body, body)).toBe(priceOf(rounds));
       }
     }
