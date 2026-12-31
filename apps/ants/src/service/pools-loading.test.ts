@@ -136,6 +136,16 @@ describe('pool loading', () => {
     indexed.pools[0]!.weight = '180';
     indexed.network.current!.totalPowerWeight = '200';
     expect((await poolsView(capped)).pools[0]).toMatchObject({ weight: '180', countedWeight: '3', usageLimit: { limit: '5000', used: '4000' } });
+    // The wallet's own figures stay raw: its slice of a pool follows raw power.
+    expect((await singlePool(capped, 1)).countedWeight).toBe('3');
+  });
+  it('leaves counted power out when the index lags the chain\'s epoch', async () => {
+    const { ctx, accounting, cap } = setup(1, true, 2);
+    accounting.poolWeightPolicy.mockImplementation(async () => '0x00000000000000000000000000000000000000ca');
+    cap.share = 1500n;
+    const pool = (await poolsView(ctx)).pools[0]!;
+    expect(pool.countedWeight).toBeUndefined();
+    expect(pool.usageLimit).toBeUndefined();
   });
   it('publishes no live yield from a lagging index against current-epoch chain totals', async () => {
     // The index still reports epoch 1, so its pool points must not be divided by epoch 2's live network total.

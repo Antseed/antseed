@@ -1,3 +1,4 @@
+import type { PoolView } from '../../src/api-types';
 import type { PoolsView } from '../../src/api-types';
 
 export const poolDataOptions = {
@@ -9,3 +10,7 @@ export const poolDataOptions = {
 export const poolDetailOptions = {
   isSyncing: (value: { walletSyncing?: boolean }) => !!value.walletSyncing,
 };
+
+export function isPowerCapped(pool: Pick<PoolView, 'weight' | 'countedWeight'>): boolean {
+  return pool.countedWeight !== undefined && pool.countedWeight !== pool.weight;
+}

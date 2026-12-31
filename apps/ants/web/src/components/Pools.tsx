@@ -1,6 +1,6 @@
 import { poolAprRange, poolAprEstimates, poolHeadlineApr, formatYieldPercent as percent, EXTREME_YIELD_NOTE, YIELD_DISPLAY_LIMIT } from '../pool-yield';
 import { usePageData } from '../data';
-import { poolDetailOptions } from '../pool-data';
+import { isPowerCapped, poolDetailOptions } from '../pool-data';
 import { api } from '../api';
 import { Button, Card } from './ui';
 import { Modal } from '@antseed/ui';
@@ -142,12 +142,14 @@ interface NextEpochChange { stake: bigint; powerBps: number | null }
 export function nextEpochChange(pool: Pick<PoolView, 'activeStake' | 'weight' | 'nextActiveStake' | 'nextWeight' | 'countedWeight' | 'nextCountedWeight'>): NextEpochChange | null {
   if (pool.nextActiveStake == null || pool.nextWeight == null) return null;
   const stake = BigInt(pool.nextActiveStake) - bigOrZero(pool.activeStake);
-  const weight = bigOrZero(pool.countedWeight ?? pool.weight);
-  const power = BigInt(pool.nextCountedWeight ?? pool.nextWeight) - weight;
+  // Counted power only when both epochs have it; raw beside raw otherwise.
+  const counted = pool.countedWeight !== undefined && pool.nextCountedWeight !== undefined;
+  const weight = bigOrZero(counted ? pool.countedWeight! : pool.weight);
+  const nextWeight = BigInt(counted ? pool.nextCountedWeight! : pool.nextWeight);
+  const power = nextWeight - weight;
   // A tighter cap also takes power next epoch; unlike lock decay, that drop is worth showing.
-  const cut = BigInt(pool.weight) - weight;
-  const nextCut = BigInt(pool.nextWeight) - BigInt(pool.nextCountedWeight ?? pool.nextWeight);
-  const powerBps = weight > 0n && power !== 0n && (stake !== 0n || power > 0n || nextCut > cut) ? Number((power * 10_000n) / weight) : null;
+  const showDrop = counted && BigInt(pool.nextWeight) - nextWeight > BigInt(pool.weight) - weight;
+  const powerBps = weight > 0n && power !== 0n && (stake !== 0n || power > 0n || showDrop) ? Number((power * 10_000n) / weight) : null;
   return stake === 0n && powerBps === null ? null : { stake, powerBps };
 }
 
@@ -353,11 +355,11 @@ export function PoolDrawer({ pool: initialPool, view, onClose, stake }: { pool: 
           <div className="pool-metrics">
             <div><span className="tile-label">Total value locked</span><strong>{formatAnts(pool.activeStake)} <small>ANTS</small></strong>{poolChange ? <span className="small stake-change"><NextEpochLine change={poolChange} unit=" ANTS" /></span> : poolPending > 0n ? <span className="small pending-amount">+{formatAnts(poolPending)} ANTS pending activation</span> : null}</div>
             <div><span className="tile-label">Last epoch volume</span><strong>{latest && history.volumeStatus === 'available' ? formatUsdcCompact(latest.usdc) : '—'} <small>USDC</small></strong><span className="small"><VolumeChange change={volumeChange(history, historyEpoch)} /></span></div>
-            <div><span className="tile-label">Power share</span><strong>{formatBps(pool.powerShareBps)}</strong><span className="small muted">{pool.countedWeight !== undefined && pool.countedWeight !== pool.weight ? 'of network power, at the pool power cap' : "of all pools' staking power"}</span></div>
+            <div><span className="tile-label">Power share</span><strong>{formatBps(pool.powerShareBps)}</strong><span className="small muted">{isPowerCapped(pool) ? 'of network power, at the pool power cap' : "of all pools' staking power"}</span></div>
             <div><span className="tile-label">Last epoch rewards</span><strong>{pool.lastEpochEmission != null ? formatAnts(pool.lastEpochEmission) : '—'} <small>ANTS</small></strong><span className="small muted">{pool.lastEpochEmission != null ? (pool.lastEpochEmissionSettled ? 'settled to stakers' : 'estimated, not settled') : 'no usage yet'}</span></div>
-            {pool.usageLimit ? <div><span className="tile-label">Usage limit</span><strong>{formatUsdcCompact(pool.usageLimit.used)} <small>of {formatUsdcCompact(pool.usageLimit.limit)} USDC</small></strong><span className="small muted">rewarded this epoch; more stake raises the limit</span></div> : null}
+            {pool.usageLimit ? <div><span className="tile-label">Usage limit</span><strong>{formatUsdcCompact(pool.usageLimit.used)} <small>of {formatUsdcCompact(pool.usageLimit.limit)} points</small></strong><span className="small muted">reward points booked this epoch, indicative; more stake raises the limit</span></div> : null}
           </div>
-          {pool.countedWeight !== undefined && pool.countedWeight !== pool.weight ? <p className="hint">This pool is at the power cap. Added stake does not raise the weight of its usage: unless volume grows, it lowers the APR for everyone staking here. The APR below is what the last complete epoch paid and may be lower now.</p> : null}
+          {isPowerCapped(pool) ? <p className="hint">This pool is at the power cap: added stake does not raise the weight of its usage. If the pool’s reward stays the same, it lowers the APR for everyone staking here. It does raise the usage limit, which can let more of the same volume earn points. The APR below is what the last complete epoch paid and may be lower now.</p> : null}
           <section className="pool-apy-section" aria-label="Estimated APR by lock">
             <div className="pool-section-heading"><h3>Estimated APR by lock</h3><span className="small muted">New 10,000 ANTS stake · longer locks earn more power</span></div>
             <PoolAprEstimates pool={pool} />
