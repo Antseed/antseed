@@ -187,7 +187,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { classifySellerStream, isDoneMarker, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict, type SseStreamSummary } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict, type SseStreamSummary } from './response-quality.js'
 import { SseStart } from './sse-start.js'
 import { HELD_STREAM_LIMIT, StreamEndHold } from './stream-end-hold.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
@@ -6804,10 +6804,11 @@ export class BuyerProxy {
       const found = bytes ? sseStart.push(bytes) : sseStart.flush()
       writeToClient(found.before)
       if (!found.events || !stream.start || !requestProtocol) return
-      const { skippedEvent, startedInLine } = sseStart
+      const { skippedEvent, startedInLine, brokenOpener } = sseStart
       sseStart = null
       stream.start.tracker = new SseStreamTracker(streamContentType(undefined), requestProtocol)
       if (skippedEvent) stream.start.tracker.noteUnreadEvent()
+      if (brokenOpener) stream.start.tracker.noteBrokenOpener()
       stream.start.tracker.feed(found.events)
       endHold = new StreamEndHold(requestProtocol, { failsOnBroken: false, tellsFailures: false })
       if (startedInLine) {
@@ -6866,7 +6867,7 @@ export class BuyerProxy {
                 ? new StreamEndHold(requestProtocol)
                 : new StreamEndHold(requestProtocol, { failsOnBroken: false, tellsFailures: streamResponseAdapter !== null })
             }
-            else if (requestProtocol && streamsAnswer && isCompletion) sseStart = new SseStart(isDoneMarker(requestProtocol, '[DONE]'))
+            else if (requestProtocol && streamsAnswer && isCompletion) sseStart = new SseStart(requestProtocol)
             if (holdAsked && endHold) {
               const hold = endHold
               // Only whole events are passed on, so a comment never lands inside one.

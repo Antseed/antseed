@@ -409,6 +409,7 @@ describe('Desktop chat: how a streamed answer ended', () => {
     { error: { error: 'server_error' }, message: { message: 'invalid input' } },
     { error: ['invalid input'], message: ['upstream/timeout'] },
     { error: ['server_error', 'invalid input'] },
+    { error: { message: ['HTTP 503: server_error', 'invalid input'] } },
   ]) for (const client of ['anthropic-messages', 'openai-responses'] as const) {
     it(`${client}, translated from openai-chat-completions: half, then ${JSON.stringify(failure)}: one request, and the message`, async () => {
       const { text } = ANSWERS['openai-chat-completions'];
@@ -435,6 +436,8 @@ describe('Desktop chat: how a streamed answer ended', () => {
     for (const failure of [
       { error: ['server_error'] },
       { error: ['HTTP/1.1 503'] },
+      { error: ['HTTP 503 / HTTP 503'] },
+      { error: ['HTTP 503 (503)'] },
       { error: { error: 'server_error' } },
       { error: ['HTTP/503'] },
       { error: { error: 'upstream/timeout' } },

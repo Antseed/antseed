@@ -711,6 +711,23 @@ test('how a stream ended for its client', () => {
     ['Responses, whole, then more text and its end again', (responses + completed).repeat(2), 'cut_off'],
     ['chat, [DONE] twice', half + stop + done + done, 'finished'],
     ['Messages, more text after the stop reason, then its end', messages + stopReason('end_turn') + messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],
+    // A usage chunk that cannot be read, after every choice has its finish reason or before.
+    ...[usage.replace('}\n\n', '\n\n'), usage.replace('data: ', 'data: \u00a0')].flatMap((broken): typeof cases => [
+      ['chat, broken usage after the finish reason', half + stop + broken, 'stopped'],
+      ['chat, broken usage after the finish reason, and [DONE]', half + stop + broken + done, 'finished'],
+      ['chat, broken usage after both choices finished', choices(2) + [0, 1].map((index) => `data: ${JSON.stringify({ choices: [{ index, delta: {}, finish_reason: 'stop' }] })}\n\n`).join('') + broken + done, 'finished'],
+      ['chat, broken usage while one choice goes on', choices(2) + stop + broken + done, 'cut_off'],
+      ['chat, broken usage first', broken + half + stop + done, 'cut_off'],
+    ]),
+    // The joined data of a complete event is no JSON, though each line of it is, or something comes before it.
+    ['chat, two usage chunks in one event first', `${usage.trimEnd()}\n${usage}${half}${stop}${done}`, 'cut_off'],
+    ...['data: {"type":"content_block_stop"}\ndata: {"index":0}', 'data: \u200b{"type":"content_block_stop","index":0}'].map((data): typeof cases[number] => [
+      `Messages, ${JSON.stringify(data)} before its end`, `${messages}event: content_block_stop\n${data}\n\n${stopReason('end_turn')}${namedFrame({ type: 'message_stop' })}`, 'cut_off']),
+    ['chat, text after a zero-width space', half + half.replace('data: ', 'data: \u200b') + stop + done, 'cut_off'],
+    // Fields further in say nothing of the event.
+    ...['data: \u00a0{"type":"metadata","poll":{"choices":[]}}', 'data: {"type":"metadata","poll":{"choices":[]}', 'data: {"note":"\\"choices\\":[]","poll":{"type":"message_start"}'].map((data): typeof cases[number] => [
+      `Messages, metadata as ${JSON.stringify(data)}`, `event: metadata\n${data}\n\n${messages}${stopReason('end_turn')}${namedFrame({ type: 'message_stop' })}`, 'finished']),
+    ['another format with broken data that has choices further in', 'data: \u00a0{"type":"forecast","poll":{"choices":[]}}\n\ndata: {"type":"forecast"}\n\n', 'unknown'],
     // A client reads an error by its own protocol; plain text is none of any.
     ...[half, messages, responses].map((start, index): [string, string, string] => [`an error event in plain text, ${index}`, start + 'event: error\ndata: upstream failed\n\n', 'cut_off']),
     ['an error event in plain text alone', 'event: error\ndata: upstream failed\n\n', 'cut_off'],

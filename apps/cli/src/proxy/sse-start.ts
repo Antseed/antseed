@@ -1,5 +1,5 @@
-import { parseSseBlock, type ParsedSseEvent } from '@antseed/api-adapter'
-import { isCompletionEvent } from './response-quality.js'
+import { parseSseBlock, type ParsedSseEvent, type ServiceApiProtocol } from '@antseed/api-adapter'
+import { isBrokenCompletionEvent, isCompletionEvent, isDoneMarker } from './response-quality.js'
 
 /** How a line starts that may belong to an event of a completion: also after a byte order mark. In Latin-1, one character per byte. */
 const STARTS = ['data:', 'event:', '\u00ef\u00bb\u00bfdata:', '\u00ef\u00bb\u00bfevent:']
@@ -36,8 +36,11 @@ export class SseStart {
   /** The stream was found at a `[DONE]` in a line whose start was passed on already. */
   startedInLine = false
 
-  /** `stopsAtDone`: its client reads nothing after a `[DONE]`. */
-  constructor(private readonly stopsAtDone = true) {}
+  /** An event of a completion that its client cannot read came before the stream that was found. */
+  brokenOpener = false
+
+  /** `client`: the protocol its client reads it by. */
+  constructor(private readonly client: ServiceApiProtocol | null = null) {}
 
   /** `before`: what is no event stream. `events`: the stream from its start on, once it has one; nothing more may be pushed then. */
   push(chunk: Uint8Array): { before: Uint8Array; events: Uint8Array | null } {
@@ -88,7 +91,7 @@ export class SseStart {
     if (DONE.startsWith(next) && next !== DONE) return at
     this.blankLine = false
     this.read = at
-    this.startedInLine = next === DONE && this.stopsAtDone
+    this.startedInLine = next === DONE && isDoneMarker(this.client, DONE)
     // The line goes on with other data, unless it ends here.
     this.skipping = !/^[\r\n]/.test(next)
     this.skippedEvent ||= this.skipping && next !== DONE
@@ -107,7 +110,12 @@ export class SseStart {
     if (end === start) {
       const event = this.event
       this.event = null
-      if (event === null || !this.isCompletion(event, end)) return false
+      if (event === null) return false
+      if (!this.isCompletion(event, end)) {
+        const broken = this.parse(event, end)
+        this.brokenOpener ||= broken !== null && isBrokenCompletionEvent(this.client, broken)
+        return false
+      }
       this.event = event
       return true
     }

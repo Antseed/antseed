@@ -11409,11 +11409,47 @@ test('a native stream with an event after a blank that is not ASCII, which no ap
   }
 })
 
+test('a native stream with an event that no app can read ends whole only when nothing of the answer comes after it', async (t) => {
+  const cut = (frames: string): string => frames.replace('}\n\n', '\n\n')
+  const messagesEnd = messagesStop('end_turn') + namedEvent('message_stop')
+  const responsesEnd = namedEvent('response.completed', { response: { status: 'completed', output: [] } })
+  const two = [0, 1].map((index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'half' }, finish_reason: null }] })}\n\n`).join('')
+  const twoStops = [0, 1].map((index) => `data: ${JSON.stringify({ choices: [{ index, delta: {}, finish_reason: 'stop' }] })}\n\n`)
+  const padded = CHAT_USAGE.replace('data: ', 'data: \u00a0')
+  const cases: Array<[label: string, native: Partial<Parameters<typeof streamOverHttp>[0]>, frames: string, whole: boolean]> = [
+    ['message_start cut', NATIVE_MESSAGES, cut(MESSAGES_HALF) + messagesEnd, false],
+    ['response.created cut', NATIVE_RESPONSES, cut(RESPONSES_HALF) + responsesEnd, false],
+    ['a first usage chunk cut', {}, cut(CHAT_USAGE) + CHAT_HALF + CHAT_STOP + DONE, false],
+    ['two usage chunks in one event', {}, `${CHAT_USAGE.trimEnd()}\n${CHAT_USAGE}${CHAT_HALF}${CHAT_STOP}${DONE}`, false],
+    ['two lines of JSON in a block stop', NATIVE_MESSAGES, `${MESSAGES_HALF}event: content_block_stop\ndata: {"type":"content_block_stop"}\ndata: {"index":0}\n\n${messagesEnd}`, false],
+    ['a block stop after a zero-width space', NATIVE_MESSAGES, `${MESSAGES_HALF}event: content_block_stop\ndata: \u200b{"type":"content_block_stop","index":0}\n\n${messagesEnd}`, false],
+    ['the usage cut while one choice goes on', {}, two + twoStops[0] + cut(CHAT_USAGE) + DONE, false],
+    ['the usage cut after the finish reason', {}, CHAT_HALF + CHAT_STOP + cut(CHAT_USAGE) + DONE, true],
+    ['the usage cut after the finish reason, no [DONE]', {}, CHAT_HALF + CHAT_STOP + cut(CHAT_USAGE), true],
+    ['the usage after the finish reason and a blank', {}, CHAT_HALF + CHAT_STOP + padded + DONE, true],
+    ['the usage cut after two choices finished', {}, two + twoStops.join('') + cut(CHAT_USAGE) + DONE, true],
+    ['an event of another kind that a Messages app skips', NATIVE_MESSAGES, `event: metadata\ndata: \u00a0{"type":"metadata","poll":{"choices":[]}}\n\n${MESSAGES_HALF}${messagesEnd}`, true],
+  ]
+  for (const type of ['text/event-stream', 'text/plain']) for (const [label, native, frames, whole] of cases) for (const chunks of ['one', 'bytes'] as const) {
+    await t.test(`${type}, ${label}, seller chunks: ${chunks}`, async () => {
+      const run = await streamOverHttp({ ...native, frames, chunks, sellerHeaders: { 'content-type': type } })
+      assert.equal(run.ended, whole ? 'whole' : 'broken off')
+      if (whole) assert.equal(run.outcome.body, frames)
+      else assert.doesNotMatch(run.outcome.body, /\[DONE\]|message_stop|response\.completed/)
+      assert.equal(run.telemetry, whole ? 'success' : 'failed')
+      assert.deepEqual(run.routerResults, [whole])
+    })
+  }
+})
+
 test('a translated answer stays whole when an event with nothing of it cannot be read', async () => {
   const padded = (frames: string): string => frames.replace('data: ', 'data: \u00a0')
   for (const [label, options] of [
     ['a usage chunk', { path: '/v1/messages', seller: 'openai-chat-completions', frames: padded(CHAT_USAGE) + CHAT_HALF + CHAT_STOP + DONE }],
     ['message_start', { path: '/v1/responses', seller: 'anthropic-messages', frames: padded(MESSAGES_HALF) + messagesStop('end_turn') + namedEvent('message_stop') }],
+    ['a usage chunk that is cut', { path: '/v1/messages', seller: 'openai-chat-completions', frames: CHAT_USAGE.replace('}\n\n', '\n\n') + CHAT_HALF + CHAT_STOP + DONE }],
+    ['two usage chunks in one event', { path: '/v1/responses', seller: 'openai-chat-completions', frames: `${CHAT_USAGE.trimEnd()}\n${CHAT_USAGE}${CHAT_HALF}${CHAT_STOP}${DONE}` }],
+    ['a block stop after a zero-width space', { path: '/v1/chat/completions', seller: 'anthropic-messages', frames: `${MESSAGES_HALF}event: content_block_stop\ndata: \u200b{"type":"content_block_stop","index":0}\n\n${messagesStop('end_turn')}${namedEvent('message_stop')}` }],
   ] as const) {
     const run = await streamOverHttp(options)
     assert.equal(run.ended, 'whole', label)
@@ -11481,6 +11517,7 @@ test('a native completion that is no event stream keeps every byte, also where a
     ['text/plain', Buffer.from('event: error\nsee the trace: 12\ndata: {"a":1}\n\n')],
     ['text/plain', Buffer.from('event: error\nnot sse\n')],
     ['text/plain', Buffer.from('event: error\n\n')],
+    ['text/plain', Buffer.from('event: message_start\ndata: {"type":"message_start"\n\nand then')],
     ['application/octet-stream', Buffer.from('ff000a646174613a20fe0d0a', 'hex')],
   ] as const) {
     for (const chunks of ['one', 'bytes', 'last'] as const) {

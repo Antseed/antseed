@@ -353,7 +353,7 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     { error: { message: '\u200b' }, message: 'upstream/timeout' },
     { error: { message: '\u200b' }, message: 'HTTP/1.1 503' },
     { error: { message: ['HTTP/1.1 503'] }, message: 'upstream/timeout' },
-    ...['HTTP/1.1 503', 'HTTP 503', 'HTTP/2 502', 'HTTP/1.1\u00a0503.', 'HTTP 503!', '(HTTP 503)', 'HTTP/2\u200b 502\ufe0f'].map((status) => ({ error: [status] })),
+    ...['HTTP/1.1 503', 'HTTP 503', 'HTTP/2 502', 'HTTP/1.1\u00a0503.', 'HTTP 503!', '(HTTP 503)', 'HTTP 503: server_error', 'HTTP 503 / HTTP 503', 'HTTP 503 (503)', '502 503', 'HTTP/2\u200b 502\ufe0f'].map((status) => ({ error: [status] })),
     ...['\u000b', '\f', '\t', '\r\n', '\u00a0', '\ufeff'].map((blank) => ({ error: [`upstream/${blank}timeout`], message: ['invalid_prompt'] })),
     ...['\ufe0f', '\u0301', ' ⚠️', '…'].map((mark) => ({ error: [`upstream/timeout${mark}`] })),
     { error: ['server\ufefferror'] },
@@ -377,7 +377,8 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     // A status with its reason is no bare one.
     [{ error: { message: ['HTTP/1.1 503 Service Unavailable'] }, message: 'HTTP 403 Forbidden' }, 'HTTP 403 Forbidden'],
     [{ error: { message: ['the server is busy'] }, message: 'HTTP/1.1 401 Unauthorized' }, 'HTTP/1.1 401 Unauthorized'],
-    [{ error: ['HTTP 403 Forbidden'] }, 'HTTP 403 Forbidden'],
+    ...['HTTP 403 Forbidden', 'HTTP 403 Verboten', 'HTTP 403 拒绝', 'HTTP 403: Forbidden!', 'HTTP 413 Max 4096 tokens'].map((text): [object, string] => [{ error: [text] }, text]),
+    [{ error: { message: ['HTTP 503: server_error', 'invalid input'] } }, 'invalid input'],
     [{ error: { message: ['HTTP/1.1 503', 'invalid input'] } }, 'invalid input'],
     [{ error: ['The upstream sent HTTP 503 twice'] }, 'The upstream sent HTTP 503 twice'],
     [{ error: 'refused' }, 'refused'],

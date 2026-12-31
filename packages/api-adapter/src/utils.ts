@@ -1004,15 +1004,22 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
 export const UPSTREAM_ERROR = 'Upstream error';
 
 /** Words, as in a sentence: two with nothing but blanks between them, or one in another script. `server_error` or `HTTP/503 !` has none. */
-const WORDS = /[\p{L}\p{N}]\s+[\p{L}\p{N}]|(?![\x00-\x7f])\p{L}/u;
+const WORDS = /\p{L}\s+[\p{L}\p{N}]|\p{N}\s+\p{L}|(?![\x00-\x7f])\p{L}/u;
 
 /** A text without the characters that show nothing, such as NUL, a zero-width space or a variation selector. */
 const visible = (text: string): string => text.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?!\s)\p{Cc}/gu, '').trim();
 
-/** Only an HTTP status, such as `HTTP/1.1 503`: a code, though it has a blank in it. With its reason, such as `HTTP 403 Forbidden`, it is none. */
-const HTTP_STATUS = /^[^\p{L}\p{N}]*HTTP(?:\/\d+(?:\.\d+)?)?\s+\d{3}[^\p{L}\p{N}]*$/iu;
+/** An HTTP status, such as `HTTP/1.1 503`: a code, though it has a blank in it. */
+const HTTP_STATUS = /(?<![\p{L}\p{N}])HTTP(?:\/\d+(?:\.\d+)?)?\s+\d{3}(?![\p{L}\p{N}])/giu;
 
-const explains = (text: string): boolean => WORDS.test(visible(text)) && !HTTP_STATUS.test(visible(text));
+/** What is left beside a status when it is one plain word, its reason: `HTTP 403 Forbidden`, not `HTTP 503: server_error`. */
+const REASON = /^[^\p{L}\p{N}]*\p{L}\p{Ll}*[^\p{L}\p{N}]*$/u;
+
+function explains(text: string): boolean {
+  const shown = visible(text);
+  const rest = shown.replace(HTTP_STATUS, '');
+  return WORDS.test(rest) || (rest !== shown && REASON.test(rest));
+}
 
 /** One plain word, such as `refused` or `Invalid.`, and no code such as `server_error`, `HTTP/503` or `TIMEOUT`. */
 const isWord = (text: string): boolean => /^\p{L}\p{Ll}*[.!?]*$/u.test(visible(text));

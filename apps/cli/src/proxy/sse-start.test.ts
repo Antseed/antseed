@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import type { ServiceApiProtocol } from '@antseed/api-adapter'
 import { SseStart } from './sse-start.js'
 
 /** What `body` gives in chunks of `size` bytes: all before its event stream, and the stream from there on. */
@@ -145,8 +146,8 @@ test('after an event that is too long to keep, a stream is found at the next one
 test('a line of blanks too long to keep passes on as it comes, and a [DONE] in it is still found', () => {
   const MIB = 1024 * 1024
   /** All that passes of `blanks` in 64 KiB chunks and then `rest` in chunks of `size`, and what is found. */
-  const run = (blanks: string, rest: string, size: number, stopsAtDone = true) => {
-    const start = new SseStart(stopsAtDone)
+  const run = (blanks: string, rest: string, size: number, client: ServiceApiProtocol = 'openai-chat-completions') => {
+    const start = new SseStart(client)
     const split = (bytes: Buffer, length: number) => Array.from({ length: Math.ceil(bytes.length / length) }, (_, index) => bytes.subarray(index * length, (index + 1) * length))
     const chunks = [...split(Buffer.from(blanks), 65_536), ...split(Buffer.from(rest), size)]
     const passed: Uint8Array[] = []
@@ -204,7 +205,31 @@ test('a line of blanks too long to keep passes on as it comes, and a [DONE] in i
   assert.equal(lines.events?.endsWith('data: [DONE]\n\n'), true)
   assert.equal(lines.before.includes('['), false)
   // A client that reads on after a `[DONE]` loses nothing at it.
-  const messages = run(`data: ${' '.repeat(5 * MIB)}`, `[DONE]\n\n${CHAT}\n\n`, 1, false)
+  const messages = run(`data: ${' '.repeat(5 * MIB)}`, `[DONE]\n\n${CHAT}\n\n`, 1, 'anthropic-messages')
   assert.equal(messages.events, `${CHAT}\n\n`)
   assert.equal(messages.start.skippedEvent, false)
+})
+
+test('an event of a completion that no client can read is no start of a stream, and is told once one starts', () => {
+  const usage = '{"choices":[],"usage":{"completion_tokens":2}'
+  for (const [before, broken, client = null] of [
+    [`data: ${usage}\n\n`, true], [`event: message_start\ndata: {"type":"message_start","message":{}\n\n`, true], ['data: {"type":"response.created","response":{"id":"r1"}\n\n', true],
+    ['event: content_block_stop\ndata: \u200b{"type":"content_block_stop"}\n\n', true],
+    ['data: {"a":1\n\n', false], ['event: tomorrow\ndata: at noon\n\n', false], [`data: {"type":"metadata","poll":${usage}}\n\n`, false],
+    [`event: metadata\ndata: ${usage}\n\n`, false, 'anthropic-messages'], [`event: metadata\ndata: ${usage}\n\n`, true, 'openai-chat-completions'],
+  ] as const) {
+    for (const size of [1, 10_000]) {
+      const start = new SseStart(client)
+      const body = Buffer.from(`${before}${CHAT}\n\n`)
+      let passed = ''
+      let found = false
+      for (let at = 0; at < body.length && !found; at += size) {
+        const { before: bytes, events } = start.push(body.subarray(at, at + size))
+        passed += Buffer.from(bytes).toString('latin1')
+        found = events !== null
+      }
+      assert.equal(passed, Buffer.from(before).toString('latin1'))
+      assert.equal(start.brokenOpener, broken, before)
+    }
+  }
 })
