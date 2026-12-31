@@ -132,6 +132,7 @@ import {
 } from './network-models.js'
 import {
   findFailingServiceRoutes,
+  findMissingRequiredParameters,
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
   findExactAdvertisedServiceOffer,
@@ -2155,11 +2156,11 @@ export class BuyerProxy {
   }
 
   /** How the policy's price caps and the buyer's own choose among one seller's offers, the same for every kind of request. */
-  private _priceRouteOptions(policy: RoutingPolicy | null, request: SerializedHttpRequest, requestFor = routedRequests(request)): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinPriceCaps'> {
+  private _priceRouteOptions(policy: RoutingPolicy | null, request: SerializedHttpRequest, requestFor = routedRequests(request)): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> {
     const preferFreeRoutes = isFreeOnlyPolicy(policy)
     return {
       preferFreeRoutes,
-      withinPriceCaps: (peer, offer, targetProtocol) =>
+      allowedByPolicy: (peer, offer, targetProtocol) =>
         (!policy || preferFreeRoutes || pricingExclusionReasons(policy, offerPriceFacts(offer, targetProtocol)).length === 0)
         // The request that would be sent, as the last check before dispatch judges it: a router may read any of its fields.
         && peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, withProviderHeader(requestFor(offer.serviceId, offer.protocol), offer.provider), peer),
@@ -2269,7 +2270,7 @@ export class BuyerProxy {
     modelPeers: PeerInfo[]
     modelPlans: Map<string, PeerProtocolRoutePlan>
     request: SerializedHttpRequest
-    /** The request to judge each offer by, when `request` is not one a client sent; `request` itself without it. */
+    /** The request to judge each offer by: `routedRequests(request)` unless the caller shares its own or has no real request. */
     requestFor?: OfferRequest
     /** `requestShape(request)`, read once by the caller, which plans the same request more than once. */
     shape: RouteRequestShape
@@ -4834,13 +4835,18 @@ export class BuyerProxy {
       && policyExclusionReasons(this._buyerPolicy(), facts).length === 0
   }
 
-  /** `_policyAllowsOffer` and the buyer's own router, for a list: with no request to judge, the router is asked about a sample one. */
+  /**
+   * `_policyAllowsOffer` and the buyer's own router, for a list: with no request to judge, the router is
+   * asked about a sample one. An image model that takes an input image is usable when either image request is.
+   */
   private _canListOffer(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer): boolean {
-    return peer !== undefined && this._policyAllowsOffer(requestPolicy, peer, offer) && peerAllowedByPolicy(
-      this._node.router as BuyerPolicyRouter | null,
-      withProviderHeader(sampleRequest(offer.serviceId, offer.protocol), offer.provider),
-      peer,
-    )
+    if (!peer || !this._policyAllowsOffer(requestPolicy, peer, offer)) return false
+    const sample = withProviderHeader(sampleRequest(offer.serviceId, offer.protocol), offer.provider)
+    const router = this._node.router as BuyerPolicyRouter | null
+    return peerAllowedByPolicy(router, sample, peer)
+      || (offer.protocol === 'openai-images'
+        && findMissingRequiredParameters(peer, offer.provider, offer.serviceId, ['image'], true).length === 0
+        && peerAllowedByPolicy(router, { ...sample, path: '/v1/images/edits' }, peer))
   }
 
   private async _handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -5673,10 +5679,11 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
+      const requestFor = routedRequests(serializedReq)
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
           voice: requestedVoice,
-          ...this._priceRouteOptions(requestPolicy, serializedReq),
+          ...this._priceRouteOptions(requestPolicy, serializedReq, requestFor),
           requiredParameters: routeRequiredParameters,
         })
       let discoveredPeers = peers
@@ -5710,6 +5717,7 @@ export class BuyerProxy {
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
         request: serializedReq,
+        requestFor,
         shape,
         requestProtocol,
         requestedService,
@@ -6053,12 +6061,13 @@ export class BuyerProxy {
       return match ? [match] : sources
     }
 
+    const requestFor = routedRequests(serializedReq)
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, ...this._priceRouteOptions(requestPolicy, serializedReq), requiredParameters },
+      { serviceFilterMode: 'lenient', voice: requestedVoice, ...this._priceRouteOptions(requestPolicy, serializedReq, requestFor), requiredParameters },
     )
 
     let hasForcedRefresh = false
@@ -6157,7 +6166,7 @@ export class BuyerProxy {
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
         serviceFilterMode: 'lenient',
         voice: requestedVoice,
-        ...this._priceRouteOptions(requestPolicy, serializedReq),
+        ...this._priceRouteOptions(requestPolicy, serializedReq, requestFor),
         requiredParameters,
       })
     if (selectedPlan) routingPlans.set(selectedPeer.peerId, selectedPlan)
@@ -6175,7 +6184,7 @@ export class BuyerProxy {
         },
       }))
     }
-    const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    const pinnedRequest = pinnedServiceId ? requestFor(pinnedServiceId, null) : serializedReq
     // As in automatic routing, priced through the provider this pin sends through, not the router's own pick.
     const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is

@@ -6,6 +6,16 @@ function isNonNegativeFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+/** The optional cached-input cap of one pricing level; without it, the router caps cached input at the input cap. */
+function cachedInputCap(pricing: object, path: string): { cachedInputUsdPerMillion?: number } {
+  const cached = (pricing as Record<string, unknown>)['cachedInputUsdPerMillion'];
+  if (cached === undefined || cached === null) return {};
+  if (!isNonNegativeFinite(cached)) {
+    throw new Error(`ANTSEED_MAX_PRICING_JSON.${path}.cachedInputUsdPerMillion must be a non-negative number`);
+  }
+  return { cachedInputUsdPerMillion: cached };
+}
+
 function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | undefined {
   if (!raw) return undefined;
 
@@ -36,6 +46,7 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
     defaults: {
       inputUsdPerMillion: input,
       outputUsdPerMillion: output,
+      ...cachedInputCap(defaults, 'defaults'),
     },
   };
 
@@ -67,6 +78,7 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
         providerOut.defaults = {
           inputUsdPerMillion: providerInput,
           outputUsdPerMillion: providerOutput,
+          ...cachedInputCap(providerDefaults, `providers.${provider}.defaults`),
         };
       }
 
@@ -89,6 +101,7 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
           servicesOut[service] = {
             inputUsdPerMillion: serviceInput,
             outputUsdPerMillion: serviceOutput,
+            ...cachedInputCap(servicePricingRaw, `providers.${provider}.services.${service}`),
           };
         }
 

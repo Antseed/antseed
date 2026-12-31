@@ -96,8 +96,8 @@ export interface RoutePlanOptions {
   voice?: unknown
   /** Prefer a free offer within the current compatible pool; retain the ordinary fallback so downstream policy can explain the rejection. */
   preferFreeRoutes?: boolean
-  /** Whether an offer's prices are within the policy's caps. Such offers are preferred before the cheapest is taken, with the same fallback. */
-  withinPriceCaps?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
+  /** Whether the policy's price caps and the buyer's own router allow an offer. Such offers are preferred before the cheapest is taken, with the same fallback. */
+  allowedByPolicy?: (peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
 }
@@ -496,7 +496,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, withinPriceCaps, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, allowedByPolicy, requiredParameters = [] } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -523,7 +523,7 @@ export function resolvePeerRoutePlan(
   // tie-break ahead of a free one, nor a cheaper offer over a cap hide one within them all.
   const isPreferredByPrice = (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null): boolean =>
     (!preferFreeRoutes || isOfferFreeByPrice(peer, offer, targetProtocol))
-    && (!withinPriceCaps || withinPriceCaps(peer, offer, targetProtocol))
+    && (!allowedByPolicy || allowedByPolicy(peer, offer, targetProtocol))
 
   if (!requestProtocol) {
     if (requestedService) {

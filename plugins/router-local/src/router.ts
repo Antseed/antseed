@@ -43,6 +43,8 @@ export class LocalRouter implements Router {
   private readonly _now: () => number;
   private readonly _weights: Partial<ScoringWeights> | undefined;
   private readonly _metrics: PeerMetricsTracker;
+  /** The service each request body names, so an upload is read once however many sellers are judged. A rewritten body is a new array. */
+  private readonly _requestedServices = new WeakMap<Uint8Array, { contentType: string; service: string | null }>();
 
   constructor(config?: LocalRouterConfig) {
     this._minReputation = config?.minReputation ?? 0;
@@ -180,7 +182,7 @@ export class LocalRouter implements Router {
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
-    const named = Object.entries(req.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1]?.trim().toLowerCase();
+    const named = headerOf(req, 'x-antseed-provider').trim().toLowerCase();
     if (!named) return null;
     return peer.providers.map((provider) => provider.trim()).find((provider) => provider.toLowerCase() === named) ?? null;
   }
@@ -191,9 +193,14 @@ export class LocalRouter implements Router {
 
   /** The service a JSON or multipart body names, read as billing reads it, so the price judged is the price billed. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
+    const contentType = headerOf(req, 'content-type');
+    const known = this._requestedServices.get(req.body);
+    if (known?.contentType === contentType) return known.service;
     const fields = requestBodyFields(req);
-    const service = fields?.['service'] ?? fields?.['model'];
-    return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
+    const named = fields?.['service'] ?? fields?.['model'];
+    const service = typeof named === 'string' && named.trim().length > 0 ? named.trim() : null;
+    this._requestedServices.set(req.body, { contentType, service });
+    return service;
   }
 
   /**
@@ -319,17 +326,23 @@ export class LocalRouter implements Router {
   /** Which of the offer's prices exceeds the buyer's cap, or null when none does. */
   private _maxPriceRejection(offer: TokenPricingUsdPerMillion, max: TokenPricingUsdPerMillion): string | null {
     const maxCachedInput = max.cachedInputUsdPerMillion ?? max.inputUsdPerMillion;
+    // A seller that names no cached price bills cached input at its input price.
+    const cachedInput = offer.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion;
     if (offer.inputUsdPerMillion > max.inputUsdPerMillion) {
       return `input price ${formatUsd(offer.inputUsdPerMillion)} over buyer cap ${formatUsd(max.inputUsdPerMillion)}`;
     }
     if (offer.outputUsdPerMillion > max.outputUsdPerMillion) {
       return `output price ${formatUsd(offer.outputUsdPerMillion)} over buyer cap ${formatUsd(max.outputUsdPerMillion)}`;
     }
-    if (offer.cachedInputUsdPerMillion != null && offer.cachedInputUsdPerMillion > maxCachedInput) {
-      return `cached input price ${formatUsd(offer.cachedInputUsdPerMillion)} over buyer cap ${formatUsd(maxCachedInput)}`;
+    if (cachedInput > maxCachedInput) {
+      return `cached input price ${formatUsd(cachedInput)} over buyer cap ${formatUsd(maxCachedInput)}`;
     }
     return null;
   }
+}
+
+function headerOf(req: SerializedHttpRequest, name: string): string {
+  return Object.entries(req.headers).find(([key]) => key.toLowerCase() === name)?.[1] ?? '';
 }
 
 /** Up to 4 decimals; a sub-cent price keeps two significant digits so it never reads $0. */

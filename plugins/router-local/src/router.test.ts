@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
 import { LocalRouter } from './router.js';
 
@@ -211,6 +211,52 @@ describe('LocalRouter', () => {
     });
 
     expect(router.selectPeer(makeRequest(), [expensiveCachedInputPeer])).toBeNull();
+  });
+
+  it('holds a seller without a cached input price to the buyer cached max at its input price, which it bills', () => {
+    const maxPricing = { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 2 } };
+    const router = new LocalRouter({ maxPricing });
+    const priced = (inputUsdPerMillion: number) => makePeer({
+      providerPricing: { anthropic: { defaults: { inputUsdPerMillion, outputUsdPerMillion: 5 } } },
+    });
+
+    expect(router.selectPeer(makeRequest(), [priced(5)])).toBeNull();
+    expect(router.allowsPeerForPricing(makeRequest(), priced(5))).toBe(false);
+    expect(router.explainPolicyRejection(makeRequest(), priced(5))).toBe('cached input price $5 over buyer cap $2');
+
+    expect(router.allowsPeerForPricing(makeRequest(), priced(2))).toBe(true);
+    const withoutCachedMax = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 20 } } });
+    expect(withoutCachedMax.allowsPeerForPricing(makeRequest(), priced(5))).toBe(true);
+  });
+
+  it('reads a form once however many sellers it is judged for, and again when its body or boundary changes', () => {
+    const prices = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const over = { inputUsdPerMillion: 9, outputUsdPerMillion: 9 };
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } });
+    const sellers = ['1', '2', '3'].map((seed) => makePeer({
+      peerId: seed.repeat(40) as PeerInfo['peerId'],
+      providerPricing: { anthropic: { defaults: over, services: { cheap: prices, dear: over } } },
+    }));
+    const form = (model: string, boundary = 'b'): SerializedHttpRequest => ({
+      ...makeRequest(),
+      path: '/v1/images/edits',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+      body: new TextEncoder().encode(`--b\r\nContent-Disposition: form-data; name="model"\r\n\r\n${model}\r\n--b--\r\n`),
+    });
+    const judge = (req: SerializedHttpRequest) => sellers.flatMap((seller) =>
+      [router.allowsPeerForPolicy({ ...req }, seller), router.allowsPeerForPricing({ ...req }, seller)]);
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode');
+    try {
+      const request = form('cheap');
+      expect(judge(request)).toEqual(Array(6).fill(true));
+      const reads = decode.mock.contexts.filter((decoder) => (decoder as TextDecoder).encoding === 'windows-1252').length;
+      expect(reads).toBe(1);
+      expect(judge({ ...request, body: form('dear').body })).toEqual(Array(6).fill(false));
+      // Under another boundary the same bytes name no model, so the provider's default price is judged.
+      expect(judge({ ...request, headers: form('cheap', 'other').headers })).toEqual(Array(6).fill(false));
+    } finally {
+      decode.mockRestore();
+    }
   });
 
   it('checks pricing-only and full pinned-peer policies separately', () => {

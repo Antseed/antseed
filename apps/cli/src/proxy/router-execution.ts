@@ -65,7 +65,7 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
-  options: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinPriceCaps'> = {},
+  options: Pick<RoutePlanOptions, 'preferFreeRoutes' | 'allowedByPolicy'> = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)

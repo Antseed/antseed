@@ -48,6 +48,8 @@ interface Harness {
   dispatched: Array<{ peerId: string; headers: Record<string, string>; body?: Uint8Array; buyerIdentity?: string; channelBinding?: string }>
   /** The session hash the buyer's node reports for its connection to any seller. */
   binding: { current: string | null }
+  /** The buyer's node: a test sets its own `router`, or how requests are sent. */
+  node: any
 }
 
 async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<BuyerProxyConfig> = {}, withSecret = true): Promise<Harness> {
@@ -77,7 +79,7 @@ async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<Bu
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())))
   const { port } = server.address() as AddressInfo
-  return { proxy, url: `http://127.0.0.1:${port}`, dispatched, binding }
+  return { proxy, url: `http://127.0.0.1:${port}`, dispatched, binding, node }
 }
 
 function chat(h: Harness, headers: Record<string, string> = {}, model = 'gpt-5'): Promise<Response> {
@@ -1629,6 +1631,18 @@ function makeImagePeer(seed: string, perImage: number, perMillionTokens: number,
   }
 }
 
+/** One provider's price per image of `img-model`. */
+const images = (priceUsd: number) => ({ services: { 'img-model': { 'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd }] } } } })
+
+/** Sends an image edit as a form that names its model in `field`. */
+function edit(h: Harness, headers: Record<string, string> = {}, field = 'model'): Promise<Response> {
+  const form = new FormData()
+  form.set(field, 'img-model')
+  form.set('prompt', 'An ant')
+  form.set('image', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), 'ant.png')
+  return fetch(`${h.url}/v1/images/edits`, { method: 'POST', headers, body: form })
+}
+
 function draw(h: Harness, headers: Record<string, string> = {}, model = 'img-model'): Promise<Response> {
   return fetch(`${h.url}/v1/images/generations`, {
     method: 'POST',
@@ -1745,11 +1759,10 @@ for (const [limits, policy, maxPricing] of [
     const pinRefusal = maxPricing ? 502 : 403
     const start = async (peer: PeerInfo): Promise<Harness> => {
       const h = await startHarness(t, [peer])
-      if (maxPricing) (h.proxy as any)._node.router = await buyerRouter(maxPricing)
+      if (maxPricing) h.node.router = await buyerRouter(maxPricing)
       return h
     }
     const tokens = (input: number, output: number) => ({ defaults: tokenPrice(input, output) })
-    const images = (priceUsd: number) => ({ services: { 'img-model': { 'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd }] } } } })
     const seller = (model: string, protocol: 'openai-images' | 'openai-chat-completions', over: PeerInfo['providerPricing'], extra: Partial<PeerInfo> = {}): PeerInfo => ({
       ...makePeer('a', { input: 0, output: 0, trust: 80 }),
       providers: ['over', 'within'],
@@ -1807,7 +1820,7 @@ test('a paid router is offered the name of a model that is within the buyer\'s o
   for (const headers of [{}, withPolicy({ maxInputUsdPerMillion: 10, maxOutputUsdPerMillion: 10 })]) {
     const contexts: Array<{ candidates: Array<{ peerId?: string; serviceId?: string }> }> = []
     const h = await startHarness(t, [seller, router], { modelRoutingClient: routerClient(seller, contexts, 'glm-5-3') as any })
-    ;(h.proxy as any)._node.router = await buyerRouter({ defaults: tokenPrice(1, 2) })
+    h.node.router = await buyerRouter({ defaults: tokenPrice(1, 2) })
     const res = await chat(h, headers, `${router.peerId}@alpha-route`)
     assert.equal(res.status, 200, await res.text())
     assert.deepEqual(contexts[0]!.candidates.map((candidate) => candidate.serviceId), ['glm-5-3'])
@@ -1944,7 +1957,7 @@ test('a buyer\'s router that reads the request is asked about the real one, for 
   for (const headers of [{}, withPolicy({ maxInputUsdPerMillion: 10, maxOutputUsdPerMillion: 10 })]) {
     const contexts: Array<{ candidates: Array<{ peerId?: string; serviceId?: string }> }> = []
     const h = await startHarness(t, [seller, router], { modelRoutingClient: routerClient(seller, contexts, 'glm-5-3') as any })
-    const node = (h.proxy as any)._node
+    const { node } = h
     node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
     // Allows only streamed requests, and only at an input price of $1 or less.
     node.router = {
@@ -1988,7 +2001,7 @@ for (const [router, input, withPricing, allowed] of [
     const pricing = await buyerRouter({ defaults: tokenPrice(2, 2) }) as unknown as { allowsPeerForPricing: (req: SerializedHttpRequest, peer: PeerInfo) => boolean }
     for (const headers of [{}, withPolicy({ maxInputUsdPerMillion: 10 })]) {
       const h = await startHarness(t, [seller, routingPeer], { modelRoutingClient: routerClient(seller) as any })
-      const node = (h.proxy as any)._node
+      const { node } = h
       node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
       node.router = {
         allowsPeerForPolicy: (req: SerializedHttpRequest) => JSON.parse(Buffer.from(req.body).toString('utf8')).stream === true,
@@ -2018,7 +2031,6 @@ for (const [router, input, withPricing, allowed] of [
 
 test('an image edit sent as a form is held to the buyer\'s cap on the price of its model, not of its provider', async (t) => {
   const image = { services: { 'img-model': { supportedParameters: ['image'] } } }
-  const images = (priceUsd: number) => ({ services: { 'img-model': { 'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd }] } } } })
   const seller = (providerDefault: number, model: number): PeerInfo => ({
     ...makeImagePeer('a', 0.04, 9),
     providers: ['first', 'second'],
@@ -2029,18 +2041,60 @@ test('an image edit sent as a form is held to the buyer\'s cap on the price of i
   })
   for (const [peer, pinned, automatic] of [[seller(1, 9), 502, 422], [seller(9, 1), 200, 200]] as const) {
     const h = await startHarness(t, [peer])
-    ;(h.proxy as any)._node.router = await buyerRouter({ defaults: tokenPrice(2, 2) })
+    h.node.router = await buyerRouter({ defaults: tokenPrice(2, 2) })
     for (const field of ['model', 'service']) {
       for (const [headers, status] of [[{ 'x-antseed-pin-peer': peer.peerId }, pinned], [{}, automatic]] as Array<[Record<string, string>, number]>) {
-        const form = new FormData()
-        form.set(field, 'img-model')
-        form.set('prompt', 'An ant')
-        form.set('image', new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }), 'ant.png')
-        const res = await fetch(`${h.url}/v1/images/edits`, { method: 'POST', headers, body: form })
+        const res = await edit(h, headers, field)
         assert.equal(res.status, status, `${field}: ${await res.text()}`)
       }
     }
     assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), pinned === 200 ? Array(4).fill('second') : [])
+  }
+})
+
+test('the buyer\'s cached-input cap is held against the input price of a provider that lists no cached price', async (t) => {
+  const services = { services: { 'gpt-5': ['openai-chat-completions' as const] } }
+  const seller: PeerInfo = {
+    ...makePeer('a', { input: 0, output: 0, trust: 80 }),
+    providers: ['over', 'uncached'],
+    providerPricing: { over: { defaults: tokenPrice(11, 0) }, uncached: { defaults: tokenPrice(9, 5) } },
+    providerServiceApiProtocols: { over: services, uncached: services },
+  }
+  const h = await startHarness(t, [seller])
+  h.node.router = await buyerRouter({ defaults: { ...tokenPrice(10, 10), cachedInputUsdPerMillion: 1 } })
+  assert.equal((await chat(h)).status, 502)
+  assert.equal((await chat(h, { 'x-antseed-pin-peer': seller.peerId })).status, 502)
+  assert.equal(h.dispatched.length, 0)
+  h.node.router = await buyerRouter({ defaults: tokenPrice(10, 10) })
+  assert.equal((await chat(h)).status, 200)
+  assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['uncached'])
+})
+
+test('an uploaded image is read as often for many sellers as for one', async (t) => {
+  let reads = 0
+  const decode = TextDecoder.prototype.decode
+  t.mock.method(TextDecoder.prototype, 'decode', function (this: InstanceType<typeof TextDecoder>, ...args: Parameters<typeof decode>) {
+    if (this.encoding === 'windows-1252') reads += 1
+    return decode.apply(this, args)
+  })
+  // Under its own name and under another one, for which the body is rewritten.
+  for (const service of ['img-model', 'openai/img-model']) {
+    const counts: number[] = []
+    for (const seeds of ['a', 'abcdef']) {
+      const h = await startHarness(t, [...seeds].map((seed): PeerInfo => ({
+        ...makeImagePeer(seed, 0.04, 1),
+        providerServiceApiProtocols: { openai: { services: { [service]: ['openai-images'] } } },
+        providerServiceCapabilities: { openai: { services: { [service]: { supportedParameters: ['image'] } } } },
+        providerServiceUnitBillingModels: { openai: { services: { [service]: images(0.04).services['img-model'] } } },
+      })))
+      h.node.router = await buyerRouter({ defaults: tokenPrice(2, 2) })
+      reads = 0
+      const res = await edit(h)
+      assert.equal(res.status, 200, await res.text())
+      counts.push(reads)
+    }
+    assert.ok(counts[0]! > 0)
+    assert.equal(counts[1], counts[0], service)
   }
 })
 
@@ -2711,7 +2765,7 @@ test('a router that judges image requests by path lists and routes compliant ima
   }
   for (const checks of [{ allowsPeerForPolicy: byPathLimit }, { allowsPeerForPolicy: () => true, allowsPeerForPricing: byPathLimit }]) {
     const hSingle = await startHarness(t, [single])
-    ;(hSingle.proxy as any)._node.router = { ...checks, onResult: () => {} }
+    hSingle.node.router = { ...checks, onResult: () => {} }
     assert.equal((await draw(hSingle)).status, 200)
     assert.equal((await draw(hSingle, { 'x-antseed-pin-peer': single.peerId })).status, 200)
     const listed = (await (await fetch(`${hSingle.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
@@ -2728,12 +2782,12 @@ test('a router that judges image requests by path lists and routes compliant ima
       'image-only': { services: { 'img-model': ['openai-images'] } },
     },
     providerServiceUnitBillingModels: {
-      'chat-only': { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } } },
-      'image-only': { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.01 }] } } } },
+      'chat-only': images(0.04),
+      'image-only': images(0.01),
     },
   }
   const hMulti = await startHarness(t, [multi])
-  ;(hMulti.proxy as any)._node.router = {
+  hMulti.node.router = {
     allowsPeerForPolicy: (req: SerializedHttpRequest) => req.headers['x-antseed-provider'] === (req.path.startsWith('/v1/images/') ? 'image-only' : 'chat-only'),
     onResult: () => {},
   }
@@ -2742,6 +2796,23 @@ test('a router that judges image requests by path lists and routes compliant ima
   // The preview chooses the same provider: the other one is refused.
   assert.deepEqual(await previewed(hMulti, 'img-model'), [true])
   assert.deepEqual(hMulti.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['image-only', 'image-only'])
+})
+
+test('an image model is listed when the buyer\'s router allows either image request its seller takes', async (t) => {
+  const editor: PeerInfo = { ...makeImagePeer('a', 0.04, 1), providerServiceCapabilities: { openai: { services: { 'img-model': { supportedParameters: ['image'] } } } } }
+  for (const [seller, allowedPaths, expected] of [
+    [editor, ['/v1/images/edits'], ['img-model']],
+    [editor, ['/v1/images/generations'], ['img-model']],
+    [editor, [], []],
+    // This seller takes no input image, so nothing it offers is allowed.
+    [makeImagePeer('b', 0.04, 1), ['/v1/images/edits'], []],
+  ] as Array<[PeerInfo, string[], string[]]>) {
+    const h = await startHarness(t, [seller])
+    h.node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => allowedPaths.includes(req.path), onResult: () => {} }
+    const listed = (await (await fetch(`${h.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
+    assert.deepEqual(listed.data.map((entry) => entry.id), expected, allowedPaths.join())
+    if (seller === editor) assert.equal((await edit(h)).status, allowedPaths.includes('/v1/images/edits') ? 200 : 422)
+  }
 })
 
 test('a router that judges requests by path is asked about each kind of model at its own path, and about chat models at the chat one', async (t) => {
@@ -2757,7 +2828,7 @@ test('a router that judges requests by path is asked about each kind of model at
   ] as const) {
     const seller: PeerInfo = { ...makePeer('a', { input: 1, output: 1, trust: 80 }), providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } } }
     const h = await startHarness(t, [seller])
-    const node = (h.proxy as any)._node
+    const { node } = h
     node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest) => node.sendRequest(peer, request)
     const stream = path === '/v1/chat/completions' ? true : undefined
     const ownKind = (req: SerializedHttpRequest) => req.path === path && JSON.parse(Buffer.from(req.body).toString('utf8')).stream === stream
