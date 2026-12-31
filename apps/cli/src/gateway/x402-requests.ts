@@ -47,7 +47,8 @@ export const LOOPBACK_ADDRESSES: ReadonlyMap<string, string> = new Map([
 const ConfigSchema = z.strictObject({
   /** The API key sold requests run under: its spend limits and routing policy apply. */
   keyId: z.string(),
-  facilitator: z.url(),
+  /** Gets signed payments: over HTTPS, or on this computer. */
+  facilitator: z.union([z.url({ protocol: /^https$/ }), z.url({ protocol: /^http$/, hostname: /^(localhost|127\.0\.0\.1|\[::1\])$/ })], 'Not an https URL'),
   /** The Canton party that is paid. */
   payTo: z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID'),
   /** US dollars per request, by model. */
@@ -137,7 +138,7 @@ export class X402Requests {
   private readonly _extras = new ChainReadCache()
 
   constructor(private readonly _config: X402RequestsConfig, private readonly _store: GatewayStore) {
-    this._facilitator = new X402Facilitator({ url: _config.facilitator })
+    this._facilitator = facilitatorAt(_config.facilitator)
     this._request = soldRequest(_config)
   }
 
@@ -287,7 +288,7 @@ export class X402Requests {
   private async _settle({ payment, paymentId }: Sale, { facilitator, requirements }: SoldRequestRecord): Promise<Settlement> {
     // If so, the facilitator's answer got lost, or another gateway on the same data folder still waits for it.
     const sentBefore = this._store.countAnswerPaymentSent(paymentId) > 1
-    const { success, transaction, errorReason } = await new X402Facilitator({ url: facilitator }).settleOrThrow(payment, requirements)
+    const { success, transaction, errorReason } = await facilitatorAt(facilitator).settleOrThrow(payment, requirements)
     const settled = success || (sentBefore && transaction && errorReason === ALREADY_SETTLED)
     if (settled && this._store.settleAnswerPayment(paymentId, transaction)) return { success: true, transaction }
     const refusal = settled ? DUPLICATE : errorReason
@@ -313,6 +314,11 @@ export class X402Requests {
     if (!answer) throw new Error(`the answer is longer than ${MAX_ANSWER_BYTES} bytes`)
     return { status: response.statusCode ?? 502, headers: response.headers, body: answer }
   }
+}
+
+/** Signed payments go to this URL only: a redirect would take them elsewhere, maybe over plain HTTP. */
+function facilitatorAt(url: string): X402Facilitator {
+  return new X402Facilitator({ url, fetchImpl: (input, init) => fetch(input, { ...init, redirect: 'manual' }) })
 }
 
 /** Why a sold request has no answer that its client could use. */

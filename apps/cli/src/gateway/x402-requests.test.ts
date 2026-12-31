@@ -475,6 +475,24 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
   assert.equal(served.length, lost.length)
 })
 
+test('a signed payment goes nowhere else than to the facilitator in the file', async (t) => {
+  const { answers, logged, ask } = await sell(t)
+  for (const step of ['verify', 'settle'] as const) {
+    const answer = answers[step]
+    const asked: string[] = []
+    answers[step] = (res, req, body) => {
+      asked.push(req.url!)
+      if (req.url === `/${step}`) res.writeHead(307, { location: `/elsewhere/${step}` }).end()
+      else answer(res, req, body)
+    }
+    assert.equal((await ask('alice-1')).status, 503)
+    assert.deepEqual(asked, [`/${step}`])
+    assert.match(logged.at(-1)!, new RegExp(`Facilitator /${step} answered 307 without a JSON body$`))
+    answers[step] = answer
+  }
+  assert.equal((await ask('alice-1')).status, 200)
+})
+
 test('an answer is sold once, also when nobody knows whether its payment settled', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const { store, paid, answers, served, ask } = await sell(t)
@@ -743,7 +761,8 @@ test('a gateway does not start to sell with a wrong file, or on an address where
     assert.deepEqual(read({}).prices, { 'deepseek-v4-flash': 10_000, 'glm-5': 50_000 })
     for (const [change, reason] of [
       [{ token: 'USDC' }, /x402-requests\.json.*token/s],
-      [{ facilitator: 'facilitator.example.com' }, /facilitator/],
+      ...['facilitator.example.com', 'http://facilitator.example.com', 'http://localhost.example.com', 'http://127.0.0.1@example.com', 'ftp://localhost']
+        .map((facilitator) => [{ facilitator }, /Not an https URL.*facilitator/s]),
       [{ payTo: 'operator' }, /party.*payTo/s],
       [{ payto: 'operator::1220aa' }, /payto/],
       [{ maxInputBytes: 0 }, /maxInputBytes/],
@@ -752,7 +771,8 @@ test('a gateway does not start to sell with a wrong file, or on an address where
       [{ prices: { 'glm-5': '0' } }, /prices/],
       ...['', ' ', ' glm-5', 'glm-5@seller'].map((name) => [{ prices: { [name]: '0.01' } }, /prices/]),
     ] as Array<[object, RegExp]>) assert.throws(() => read(change), reason)
-    read({})
+    // A facilitator on this computer needs no certificate.
+    for (const facilitator of ['http://localhost:4022', 'http://127.0.0.1:4022', 'http://[::1]:4022', FILE.facilitator]) assert.equal(read({ facilitator }).facilitator, facilitator)
     for (const host of [undefined, '127.0.0.1', '::1', '0.0.0.0', '::']) assert.ok(x402RequestsConfig({ x402Requests: file, host }))
     for (const host of ['localhost', '192.168.1.5']) assert.throws(() => x402RequestsConfig({ x402Requests: file, host }), /needs --host 127\.0\.0\.1/)
     assert.equal(x402RequestsConfig({ host: '192.168.1.5' }), undefined)
