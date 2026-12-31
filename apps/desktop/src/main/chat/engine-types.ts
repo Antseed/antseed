@@ -73,6 +73,8 @@ export type ActiveRun = {
   conversationId: string;
   session: AgentSession;
   unsubscribe: () => void;
+  /** Set synchronously when Stop or a newer run aborts this run, before async teardown settles. */
+  aborted?: boolean;
 };
 
 /**

@@ -65,6 +65,8 @@ export class PiConversationStore {
   private readonly ready: Promise<void>;
   private readonly pathCache = new Map<string, string>();
   private readonly pendingManagers = new Map<string, SessionManager>();
+  /** The model last picked for each chat, a new object for every pick. */
+  private readonly modelChoices = new Map<string, { readonly modelId: string }>();
   private readonly summaryCache = new Map<string, CachedSummary>();
   private refreshInFlight: Promise<AiConversationSummary[]> | null = null;
 
@@ -303,12 +305,19 @@ export class PiConversationStore {
     if (!manager) return;
     clearLegacySellerPin(manager);
     manager.appendModelChange(GATEWAY_PROVIDER_ID, modelId);
+    this.modelChoices.set(id, { modelId });
+  }
+
+  /** The latest pick saved for a chat since the app started. Compared by identity, it tells whether one came since. */
+  latestModelChoice(id: string): { readonly modelId: string } | undefined {
+    return this.modelChoices.get(id);
   }
 
   async delete(id: string): Promise<void> {
     const pending = this.pendingManagers.get(id);
     const pendingPath = pending?.getSessionFile() ?? null;
     this.pendingManagers.delete(id);
+    this.modelChoices.delete(id);
 
     const sessionPath = (await this.resolvePath(id)) ?? pendingPath;
     if (!sessionPath) {

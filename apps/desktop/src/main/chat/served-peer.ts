@@ -46,7 +46,7 @@ type ChatRun = {
   lastStream: Promise<boolean> | null;
   /** Set while the latest response is the buyer's refusal under a TEE level. */
   teeBlock: TeePolicyBlock | null;
-  /** Whether a request of this run may have reached a seller: any that the buyer did not refuse. */
+  /** Whether a request since the prompt went out may have reached a seller: any that the buyer did not refuse. */
   promptSent: boolean;
 };
 
@@ -73,10 +73,20 @@ async function reachedStreamEnd(response: Response): Promise<boolean> {
   }
 }
 
-/** The refusal in an error response's body, read before the agent library reduces it to its message. */
-async function teeBlockOf(response: Response): Promise<TeePolicyBlock | null> {
+/** An error response's body, read before the agent library reduces it to its message. */
+async function errorBodyOf(response: Response): Promise<unknown> {
   if (response.ok || !response.headers.get('content-type')?.includes('application/json')) return null;
-  return teePolicyBlockFrom(await response.clone().json().catch(() => null));
+  return response.clone().json().catch(() => null);
+}
+
+/**
+ * Whether the buyer itself answered that it is still looking for sellers and passed the request to
+ * nobody. One that names a seller came from that seller, who can write any body it likes.
+ */
+function refusedWhileDiscovering(response: Response, body: unknown): boolean {
+  if (response.status !== 503 || response.headers.has(SERVED_PEER_HEADER)) return false;
+  const error = (body as { error?: { code?: unknown; prompt_sent?: unknown } | null } | null)?.error;
+  return error?.code === 'discovery_in_progress' && error.prompt_sent === false;
 }
 
 function originOf(input: Parameters<typeof fetch>[0] | string): string | null {
@@ -104,8 +114,9 @@ function observeFetch(): void {
     }
     const peerId = servedPeerFromResponse(response);
     if (peerId) run.onPeer(peerId, servedModelFromResponse(response));
-    const teeBlock = await teeBlockOf(response);
-    if (!teeBlock || teeBlock.promptSent) run.promptSent = true;
+    const errorBody = await errorBodyOf(response);
+    const teeBlock = teePolicyBlockFrom(errorBody);
+    if (teeBlock ? teeBlock.promptSent : !refusedWhileDiscovering(response, errorBody)) run.promptSent = true;
     run.teeBlock = teeBlock && run.promptSent ? { ...teeBlock, promptSent: true } : teeBlock;
     if (response.ok && response.headers.get('content-type')?.includes('text/event-stream')) {
       run.lastStream = reachedStreamEnd(response.clone());
@@ -119,13 +130,19 @@ function observeFetch(): void {
  * inside it to the gateway at `gatewayOrigin`. `lastStreamEnded` resolves once `run` is over: false when the
  * last stream it read stopped before its end. `run` gets a reader of the
  * refusal its latest request got under its TEE level (null when it got none),
- * for the failures it reports while it runs.
+ * for the failures it reports while it runs, and `startPrompt`, to call when the
+ * prompt itself is about to go out: the requests before it (a compaction of the
+ * earlier turns) say nothing about whether the prompt was sent.
  */
-export function trackChatRun<T>(gatewayOrigin: string, onPeer: (peerId: string, servedModel: string | null) => void, run: (teeBlock: () => TeePolicyBlock | null) => Promise<T>): { result: Promise<T>; lastStreamEnded: () => Promise<boolean> } {
+export function trackChatRun<T>(gatewayOrigin: string, onPeer: (peerId: string, servedModel: string | null) => void, run: (teeBlock: () => TeePolicyBlock | null, startPrompt: () => void) => Promise<T>): { result: Promise<T>; lastStreamEnded: () => Promise<boolean> } {
   observeFetch();
   const chatRun: ChatRun = { gatewayOrigin: originOf(gatewayOrigin) ?? gatewayOrigin, onPeer, lastStream: null, teeBlock: null, promptSent: false };
+  const startPrompt = (): void => {
+    chatRun.teeBlock = null;
+    chatRun.promptSent = false;
+  };
   return {
-    result: currentRun.run(chatRun, () => run(() => chatRun.teeBlock)),
+    result: currentRun.run(chatRun, () => run(() => chatRun.teeBlock, startPrompt)),
     lastStreamEnded: () => chatRun.lastStream ?? Promise.resolve(true),
   };
 }

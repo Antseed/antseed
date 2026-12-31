@@ -471,19 +471,20 @@ function selectAdvertisedServiceByProtocol(
       })
     }
   }
-  // A speech request goes to the cheapest provider that offers its voice. When
-  // none does, the cheapest provider is still planned, so routing can tell the
-  // caller which voices are on offer instead of claiming the model is missing.
-  const voiced = voice === undefined
-    ? compatible
-    : compatible.filter((candidate) => !speechVoiceProblem(candidate.offer.capabilities?.speech, voice))
-  let pool = voiced.length > 0 ? voiced : compatible
   // The TEE level is a hard requirement, so it narrows first: a seller's more capable
   // offer below the level must not hide the one that meets it.
+  let pool = compatible
   if (teeEligible) {
     const eligible = pool.filter((candidate) => teeEligible(peer, { provider: candidate.plan.provider, serviceId: candidate.offer.serviceId }))
     if (eligible.length > 0) pool = eligible
   }
+  // A speech request goes to the cheapest provider that offers its voice. When
+  // none does, the cheapest provider is still planned, so routing can tell the
+  // caller which voices are on offer instead of claiming the model is missing.
+  const voiced = voice === undefined
+    ? pool
+    : pool.filter((candidate) => !speechVoiceProblem(candidate.offer.capabilities?.speech, voice))
+  if (voiced.length > 0) pool = voiced
   if (requiredParameters.length > 0) {
     // Check required parameters before narrowing to a single free/cheapest offer
     // so an incapable free offer cannot hide a capable free offer on the same peer.

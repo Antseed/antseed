@@ -25,6 +25,8 @@ const conv = (id: string, service: string) => ({ id, title: id, service, message
 const lowFunds = { ok: false, error: 'Too low.', stopReason: { kind: 'payment_required', message: 'Too low.' } };
 const privacy = (mode: 'anonymous' | 'sealed' | 'private') => ({ mode, editable: true, requiredAbove: false });
 
+type StreamHandler = (data: { conversationId: string; error?: string; stopReason?: unknown; sendId?: number }) => void;
+
 function setup(options: { lastModel?: string; listModels?: () => Promise<unknown>; stored?: Record<string, string>; send?: () => Promise<unknown>; image?: () => Promise<unknown>; models?: unknown[]; conversations?: Array<ReturnType<typeof conv>> } = {}) {
   vi.stubGlobal('window', {
     localStorage: {
@@ -48,6 +50,7 @@ function setup(options: { lastModel?: string; listModels?: () => Promise<unknown
     conversations.push(created);
     return { ok: true, data: created };
   });
+  const events: { error?: StreamHandler; done?: StreamHandler } = {};
   const bridge = {
     chatAiListConversations: async () => ({ ok: true, data: [...conversations] }),
     chatAiGetConversation: async (id: string) => ({ ok: true, data: { ...conversations.find((candidate) => candidate.id === id)! } }),
@@ -57,11 +60,13 @@ function setup(options: { lastModel?: string; listModels?: () => Promise<unknown
     chatPrepareAttachments: async () => ({ ok: true, data: [] }),
     chatAiSendStream,
     chatGenerateImage,
+    onChatAiStreamError: (handler: StreamHandler) => { events.error = handler; },
+    onChatAiStreamDone: (handler: StreamHandler) => { events.done = handler; },
     ...(options.listModels ? { chatListModels: options.listModels } : {}),
   };
   (globalThis as unknown as { __lastBridge?: unknown }).__lastBridge = bridge;
   const api = initChatModule({ bridge: bridge as never, uiState, appendSystemLog: () => undefined });
-  return { api, uiState, bridge, conversations, chatAiSendStream, chatGenerateImage, chatAiCreateConversation, chatAiSetModel: bridge.chatAiSetModel };
+  return { api, uiState, bridge, conversations, chatAiSendStream, chatGenerateImage, chatAiCreateConversation, chatAiSetModel: bridge.chatAiSetModel, events };
 }
 
 describe('privacy at the moment a request leaves', () => {
@@ -1432,6 +1437,319 @@ describe('Sealed and Private', () => {
     api.retryAfterPayment();
     await tick();
     expect(chatAiSendStream).toHaveBeenCalledTimes(2);
+  });
+
+  describe('a refusal reported by both the answer and the error event', () => {
+    const history = [{ role: 'user', content: 'older', createdAt: 1 }, { role: 'assistant', content: 'answer', createdAt: 2 }];
+    const ORDERS = [['event', 'answer'], ['answer', 'event']] as const;
+    /** A chat whose sends are answered, and their error events raised, when the test says so. */
+    async function openChat(messages: unknown[] = history) {
+      const answers: Array<(value: unknown) => void> = [];
+      const chat = setup({
+        send: () => new Promise((resolve) => { answers.push(resolve); }),
+        conversations: [{ ...conv('conv-1', 'model-b'), messages: messages as never[] }, conv('conv-2', 'model-b')],
+      });
+      privacyResource.setData(privacy('private'));
+      await chat.api.openConversation('conv-1');
+      const sendIdOf = (index: number) => (chat.chatAiSendStream.mock.calls[index]?.[5] as { sendId: number }).sendId;
+      const report = async (index: number, by: 'event' | 'answer', refusal: { error: string; stopReason?: unknown } = blocked): Promise<void> => {
+        if (by === 'answer') answers[index]!({ ...refusal, ok: false });
+        else chat.events.error!({ conversationId: 'conv-1', error: refusal.error, stopReason: refusal.stopReason, sendId: sendIdOf(index) });
+        await tick();
+      };
+      return {
+        ...chat,
+        report,
+        answer: async (index: number) => { answers[index]!({ ok: true }); await tick(); },
+        finish: async (index: number) => {
+          chat.events.done!({ conversationId: 'conv-1', sendId: sendIdOf(index) });
+          answers[index]!({ ok: true });
+          await tick();
+        },
+        prompts: () => chat.chatAiSendStream.mock.calls.map((call) => (call as unknown[])[1]),
+        shown: () => (chat.uiState.chatMessages as Array<{ role: string; content: string | Array<{ text?: string }> }>)
+          .map(({ content }) => (typeof content === 'string' ? content : content.map((part) => part.text ?? '').join(''))),
+      };
+    }
+
+    for (const order of ORDERS) {
+      const first = `${order[0]} first`;
+
+      it(`Try again sends the refused prompt, not an older one, however often it is refused (${first})`, async () => {
+        for (const messages of [history, []]) {
+          const before = messages.map(({ content }) => content);
+          const { api, uiState, report, answer, prompts, shown } = await openChat(messages);
+          api.sendMessage('new refused');
+          await tick();
+          expect(shown()).toEqual([...before, 'new refused']);
+          for (const attempt of [0, 1]) {
+            for (const by of order) {
+              await report(attempt, by);
+              // From the first report on. The prompt stays on screen, once, to be tried again.
+              expect(shown()).toEqual([...before, 'new refused']);
+              expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block });
+              expect(uiState.chatPrivacyByConversation).toEqual({});
+            }
+            api.retryAfterPayment();
+            await tick();
+            expect(shown()).toEqual([...before, 'new refused']);
+          }
+          await answer(2);
+          expect(prompts()).toEqual(['new refused', 'new refused', 'new refused']);
+          expect(shown()).toEqual([...before, 'new refused']);
+          expect(uiState.chatTeeNotice).toBeNull();
+        }
+      });
+
+      it(`Try again between the two reports sends the prompt once, and the second one leaves it alone (${first})`, async () => {
+        const { api, uiState, report, answer, prompts, shown } = await openChat();
+        api.sendMessage('new refused');
+        await tick();
+        await report(0, order[0]);
+        api.retryAfterPayment();
+        await tick();
+        await report(0, order[1]);
+        expect(shown()).toEqual(['older', 'answer', 'new refused']);
+        expect(uiState.chatTeeNotice).toBeNull();
+        expect(uiState.chatSending).toBe(true);
+        await answer(1);
+        expect(prompts()).toEqual(['new refused', 'new refused']);
+      });
+
+      it(`a message sent between the two reports keeps its place, its privacy mark and its state (${first})`, async () => {
+        const { api, uiState, report, finish, prompts, shown } = await openChat();
+        api.sendMessage('new refused');
+        await tick();
+        await report(0, order[0]);
+        api.sendMessage('follow-up');
+        await tick();
+        await report(0, order[1]);
+        expect(shown()).toEqual(['older', 'answer', 'follow-up']);
+        expect(uiState.chatSending).toBe(true);
+        await finish(1);
+        expect(uiState.chatTeeNotice).toBeNull();
+        expect(uiState.chatPrivacyByConversation).toEqual({ 'conv-1': 'private' });
+        expect(prompts()).toEqual(['new refused', 'follow-up']);
+      });
+
+      it(`the refused prompt keeps its files (${first})`, async () => {
+        const file = { attachmentId: 'file-1', name: 'notes.txt', mimeType: 'text/plain', size: 5, kind: 'text', status: 'ready', text: 'notes' };
+        const { api, bridge, chatAiSendStream, report, shown } = await openChat();
+        bridge.chatPrepareAttachments = (async () => ({ ok: true, data: [file] })) as never;
+        api.sendMessage('read this', [{ id: 'raw-1', name: 'notes.txt', mimeType: 'text/plain', size: 5, base64: 'bm90ZXM=' }] as never);
+        await tick();
+        for (const by of order) await report(0, by);
+        api.retryAfterPayment();
+        await tick();
+        expect(shown()).toHaveLength(3);
+        expect(chatAiSendStream.mock.calls[1]?.slice(0, 4)).toEqual(['conv-1', 'read this', 'model-b', [file]]);
+      });
+
+      it(`a refusal that arrives while another chat is open waits in its own (${first})`, async () => {
+        const { api, uiState, report, prompts, shown } = await openChat();
+        api.sendMessage('new refused');
+        await tick();
+        await api.openConversation('conv-2');
+        await report(0, order[0]);
+        await api.openConversation('conv-1');
+        expect(shown()).toEqual(['older', 'answer', 'new refused']);
+        await api.openConversation('conv-2');
+        await report(0, order[1]);
+        expect([uiState.chatTeeNotice, shown()]).toEqual([null, []]);
+
+        await api.openConversation('conv-1');
+        expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block });
+        api.retryAfterPayment();
+        await tick();
+        expect(prompts()).toEqual(['new refused', 'new refused']);
+        expect(shown()).toEqual(['older', 'answer', 'new refused']);
+      });
+    }
+
+    it('an event that comes after a newer message was refused or answered changes nothing', async () => {
+      for (const newer of ['refused', 'answered'] as const) {
+        const { api, uiState, report, finish, prompts, shown } = await openChat();
+        api.sendMessage('first');
+        await tick();
+        await report(0, 'answer');
+        api.sendMessage('second');
+        await tick();
+        if (newer === 'refused') await report(1, 'answer');
+        else await finish(1);
+        await report(0, 'event');
+        expect(shown()).toEqual(['older', 'answer', 'second']);
+        expect(uiState.chatTeeNotice === null).toBe(newer === 'answered');
+        api.retryAfterPayment();
+        await tick();
+        expect(prompts()).toEqual(['first', 'second', ...(newer === 'refused' ? ['second'] : [])]);
+      }
+    });
+
+    it('a stopped prompt that turns out refused can be tried again, and is gone once dismissed', async () => {
+      for (const order of ORDERS) {
+        const { api, uiState, report, prompts, shown } = await openChat();
+        api.sendMessage('new refused');
+        await tick();
+        await api.abortChat();
+        for (const by of order) await report(0, by);
+        expect(uiState.chatTeeNotice).not.toBeNull();
+        api.retryAfterPayment();
+        await tick();
+        expect(prompts()).toEqual(['new refused', 'new refused']);
+        for (const by of order) await report(1, by);
+        api.dismissFundsNotice();
+        expect(shown()).toEqual(['older', 'answer']);
+      }
+    });
+
+    it('a prompt first stopped for funds, then refused on Try again, is the one a dismissal takes off', async () => {
+      for (const order of ORDERS) {
+        const { api, uiState, report, prompts, shown } = await openChat();
+        api.sendMessage('new refused');
+        await tick();
+        for (const by of order) await report(0, by, lowFunds);
+        expect(shown()).toEqual(['older', 'answer', 'new refused']);
+        expect(uiState.chatFundsNotice).not.toBeNull();
+        api.retryAfterPayment();
+        await tick();
+        for (const by of order) await report(1, by);
+        api.retryAfterPayment();
+        await tick();
+        expect(prompts()).toEqual(['new refused', 'new refused', 'new refused']);
+        expect(shown()).toEqual(['older', 'answer', 'new refused']);
+        for (const by of order) await report(2, by);
+        api.dismissFundsNotice();
+        expect(shown()).toEqual(['older', 'answer']);
+      }
+    });
+
+    it('a dismissal between the two reports is not undone by the second, and a late one repeats nothing', async () => {
+      for (const order of ORDERS) {
+        const { api, uiState, report, shown } = await openChat();
+        api.sendMessage('new refused');
+        await tick();
+        await report(0, order[0]);
+        api.dismissFundsNotice();
+        for (const by of [order[1], 'event', 'event'] as const) await report(0, by);
+        expect(uiState.chatTeeNotice).toBeNull();
+        expect(shown()).toEqual(['older', 'answer']);
+      }
+    });
+
+    it('a refused prompt never on screen is not replaced by an older one on Try again', async () => {
+      for (const order of ORDERS) {
+        const { api, uiState, report, prompts, shown } = await openChat();
+        api.sendMessage('new refused');
+        await tick();
+        // As when the chat was read again from its history, which doesn't have it.
+        await api.abortChat();
+        await api.openConversation('conv-1');
+        expect(shown()).toEqual(['older', 'answer']);
+        for (const by of order) await report(0, by);
+        expect(uiState.chatTeeNotice).not.toBeNull();
+        api.retryAfterPayment();
+        await tick();
+        expect(prompts()).toEqual(['new refused', 'new refused']);
+        expect(shown()).toEqual(['older', 'answer', 'new refused']);
+      }
+    });
+
+    it('a model the chat got while its image was out is not taken for the refused one, so Try again holds the image back', async () => {
+      const image = { attachmentId: 'file-1', name: 'cat.png', mimeType: 'image/png', size: 5, kind: 'image', status: 'ready' };
+      for (const order of ORDERS) {
+        const { api, uiState, bridge, chatAiSendStream, report } = await openChat();
+        uiState.chatModels = [{ ...model('model-b'), supportsImages: true }, model('model-c')] as never;
+        bridge.chatPrepareAttachments = (async () => ({ ok: true, data: [image] })) as never;
+        api.sendMessage('what is this', [{ id: 'raw-1', name: 'cat.png', mimeType: 'image/png', size: 5, base64: 'cG5n' }] as never);
+        await tick();
+        api.selectChatModel('model-c');
+        for (const by of order) await report(0, by);
+        expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block, modelChanged: true });
+
+        api.retryAfterPayment();
+        await tick();
+        expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+        expect(uiState.chatError).toMatch(/model-c doesn't accept images, so this message wasn't sent/);
+        expect(uiState.chatTeeNotice).not.toBeNull();
+
+        api.selectChatModel('model-b');
+        expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block });
+        api.retryAfterPayment();
+        await tick();
+        expect(chatAiSendStream.mock.calls[1]?.slice(0, 4)).toEqual(['conv-1', 'what is this', 'model-b', [image]]);
+      }
+    });
+
+    it('a pinned seller given back while an image is out is not taken for the refused one either', async () => {
+      for (const order of ORDERS) {
+        const { api, uiState, report } = await openChat();
+        uiState.chatModels = [{ ...model('model-b'), sellers: 1, sellerIds: ['a'.repeat(40)] }] as never;
+        api.sendMessage('hello');
+        await tick();
+        api.selectChatModel(`${'a'.repeat(40)}@model-b`);
+        for (const by of order) await report(0, by);
+        expect(uiState.chatTeeNotice).toEqual({ model: 'model-b', block, modelChanged: true });
+      }
+    });
+
+    it('an automatic Sealed catalog restoration while an image request is in flight still holds back an incompatible Try again, for TEE and funds notices', async () => {
+      const image = { attachmentId: 'file-1', name: 'cat.png', mimeType: 'image/png', size: 5, kind: 'image', status: 'ready' };
+      const vision = { ...model('open-model'), supportsImages: true };
+      const textOnlyPinned = { ...model('closed-model'), sellers: 1, sellerIds: [PIN], supportsImages: false };
+      for (const order of ORDERS) {
+        for (const kind of ['tee', 'funds'] as const) {
+          let listed: ChatModel[] = [vision];
+          let currentPrivacy: GatewayPrivacyMode = 'private';
+          const sends: Array<{ sendId?: number; resolve: (value: unknown) => void }> = [];
+          const { api, uiState, bridge, chatAiSendStream, events } = setup({
+            models: [textOnlyPinned, vision],
+            conversations: [conv('conv-a', `${PIN}@closed-model`)],
+            listModels: async () => ({ ok: true, privacy: currentPrivacy, data: listed }),
+            send: (_convId, _content, _modelId, _attachments, _perm, opts) =>
+              new Promise((resolve) => { sends.push({ sendId: opts?.sendId, resolve }); }),
+          });
+          bridge.chatPrepareAttachments = (async () => ({ ok: true, data: [image] })) as never;
+          // Private moves conv-a from pinned text-only closed-model to image-capable open-model.
+          privacyResource.setData(privacy('private'));
+          await api.openConversation('conv-a');
+          await api.privacySwitchLanded('private');
+          expect(uiState.chatSelectedModelId).toBe('open-model');
+
+          // Switch to Sealed with closed-model still absent from the first list so conv-a stays on open-model.
+          currentPrivacy = 'sealed';
+          privacyResource.setData(privacy('sealed'));
+          await api.privacySwitchLanded('sealed');
+          expect(uiState.chatSelectedModelId).toBe('open-model');
+
+          // Send an image on open-model; while it is in flight, Sealed's catalog brings pinned text-only closed-model back.
+          api.sendMessage('describe this', [{ id: 'raw-1', name: 'cat.png', mimeType: 'image/png', size: 5, base64: 'cG5n' }] as never);
+          await tick();
+          expect(sends).toHaveLength(1);
+          listed = [textOnlyPinned, vision];
+          await api.refreshChatModels({ force: true });
+
+          const failure = kind === 'tee'
+            ? blocked
+            : { ok: false, error: 'Insufficient balance', stopReason: { kind: 'payment_required', message: 'Insufficient balance', errorCode: 'insufficient_balance' } };
+          for (const by of order) {
+            if (by === 'event') events.error?.({ conversationId: 'conv-a', error: failure.error, stopReason: failure.stopReason, sendId: sends[0]!.sendId });
+            else sends[0]!.resolve(failure);
+            await tick();
+          }
+
+          // Automatic restoration moved conv-a back to pinned text-only closed-model once the request ended.
+          expect(uiState.chatSelectedModelId).toBe(`${PIN}@closed-model`);
+          if (kind === 'tee') expect(uiState.chatTeeNotice).toEqual({ model: 'open-model', block, modelChanged: true });
+          else expect(uiState.chatFundsNotice).not.toBeNull();
+
+          // Try again must hold the image back instead of dropping it onto text-only closed-model.
+          api.retryAfterPayment();
+          await tick();
+          expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+          expect(uiState.chatError).toMatch(/closed-model doesn't accept images, so this message wasn't sent/);
+        }
+      }
+    });
   });
 
   it('a refused prompt kept for another model belongs to its chat, and a new message or Dismiss ends it', async () => {

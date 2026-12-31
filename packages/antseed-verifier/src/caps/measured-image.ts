@@ -6,10 +6,10 @@ import { claimId } from '../shared.js'
 /**
  * Capability 'seller-provider-measured-image': proves the inference provider booted a
  * specific, approved software image. It compares the provider TDX quote's authenticated
- * measurements (MRTD + RTMR0-3) to a buyer-supplied allow-list. The approved measurements
- * are pure data passed in via policy — never fetched, never hardcoded — so the SDK stays
- * provider-agnostic. With no policy it returns ok:false; it never passes by default. It
- * derives from the provider quote, so it has no own evidence.
+ * measurements (MRTD + RTMR0-3) to an allow-list. The approved measurements are pure data
+ * passed in via policy — never fetched, never known here — so the capability stays
+ * provider-agnostic; the default list is in approved-provider-measurements.ts. With no
+ * policy it returns ok:false. It derives from the provider quote, so it has no own evidence.
  */
 
 const CAP_ID = 'seller-provider-measured-image'
@@ -21,6 +21,11 @@ export interface ApprovedMeasurement {
   rtmr1?: string
   rtmr2?: string
   rtmr3?: string
+  /**
+   * When present, the match counts only for a quote a verified seller node fetched from one of these
+   * https origins, so a relay can't pass on another's.
+   */
+  origins?: readonly string[]
 }
 
 export interface MeasuredImagePolicy {
@@ -33,9 +38,14 @@ function hex(b: Uint8Array): string {
   return Buffer.from(b).toString('hex')
 }
 
-/** A measurement matches only if every field it specifies equals the quote's value. */
-function matches(m: ApprovedMeasurement, td: ParsedTdxQuote['td']): boolean {
+/**
+ * A measurement matches only if every field it specifies equals the quote's value, and the quote came
+ * from one of its origins. `verifiedOrigin` is the origin a verified seller node vouches for: the one
+ * the quote's own evidence names is only the seller's word.
+ */
+function matches(m: ApprovedMeasurement, { td, origin }: ParsedTdxQuote, verifiedOrigin: string | undefined): boolean {
   if (!td) return false
+  if (m.origins && (verifiedOrigin === undefined || verifiedOrigin !== origin || !m.origins.includes(verifiedOrigin))) return false
   const eq = (expected: string | undefined, actual: Uint8Array): boolean =>
     expected === undefined || expected.toLowerCase() === hex(actual)
   return (
@@ -66,12 +76,12 @@ export const measuredImageCapability: Capability = {
     if (!approved || approved.length === 0) {
       return { claim, ok: false, detail: 'no approved measurement set configured' }
     }
-    if (!approved.some((m) => matches(m, p.td))) {
+    const facts = input.round?.providerFacts
+    if (!approved.some((m) => matches(m, p, facts?.origin))) {
       return { claim, ok: false, detail: `MRTD ${hex(p.td.mrTd).slice(0, 16)}… matches no approved measurement` }
     }
     // A matching measurement alone says nothing about freshness. Without a report_data scheme
     // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
-    const facts = input.round?.providerFacts
     if (facts?.teeVerified && facts.freshnessBound) facts.measured = true
     const caveat = p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
     return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(p.td.mrTd).slice(0, 16)}…)${caveat}` }

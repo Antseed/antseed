@@ -195,7 +195,9 @@ export function registerPiChatHandlers({
 
   const abortAndClearActiveRun = async (run: ActiveRun | null): Promise<void> => {
     if (!run) return;
+    run.aborted = true;
     try {
+      run.session.abortCompaction();
       await run.session.abort();
     } catch {
       // Ignore abort races.

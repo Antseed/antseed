@@ -320,6 +320,8 @@ export const DEFAULT_TEE_UPSTREAM_POLICY: TeeUpstreamPolicy = Object.freeze({
     'api.mistral.ai': 'Mistral',
     'api.cohere.com': 'Cohere',
     'api.deepseek.com': 'DeepSeek',
+    'api.venice.ai': 'Venice.ai',
+    'openrouter.ai': 'OpenRouter',
   }),
   allowManagedCloud: false,
 })
@@ -331,8 +333,11 @@ const MANAGED_CLOUDS: readonly { label: string; host: RegExp }[] = [
 
 /** Hosts that pass prompts on to other parties; only named so they are described as such. */
 const INTERMEDIARY_HOSTS: ReadonlySet<string> = new Set([
-  'openrouter.ai', 'together.xyz', 'api.together.xyz', 'api.venice.ai', 'api.typesafe.ai', 'dashscope-intl.aliyuncs.com',
+  'together.xyz', 'api.together.xyz', 'api.typesafe.ai', 'dashscope-intl.aliyuncs.com',
 ])
+
+/** Approved hosts that serve other labs' models, so their own terms apply and never a lab's. */
+const APPROVED_PLATFORM_HOSTS: ReadonlySet<string> = new Set(['api.venice.ai', 'openrouter.ai'])
 
 /**
  * The plugins a TEE seller may run and where each sends prompts when its config names no `baseUrl`.
@@ -378,13 +383,14 @@ function classifyDestination(url: string | undefined, plugin: string, policy: Te
   const host = publicHttpsHost(url)
   if (host === undefined) return { ...base, destinationClass: 'unapproved', approved: false }
   if (Object.hasOwn(policy.allowedCommercialHosts, host)) {
-    return { ...base, label: policy.allowedCommercialHosts[host]!, destinationClass: knownPlugin ? 'first_party_lab' : 'unapproved', approved: knownPlugin }
+    const approvedClass = APPROVED_PLATFORM_HOSTS.has(host) ? 'intermediary' : 'first_party_lab'
+    return { ...base, label: policy.allowedCommercialHosts[host]!, destinationClass: knownPlugin ? approvedClass : 'unapproved', approved: knownPlugin }
   }
   const extra = knownPlugin && policy.extraApprovedOrigins?.includes(origin) === true
   const cloud = MANAGED_CLOUDS.find((entry) => entry.host.test(host))
   if (cloud) return { ...base, label: cloud.label, destinationClass: 'managed_cloud', approved: knownPlugin && (policy.allowManagedCloud || extra) }
   // An origin the buyer added itself is accepted without a claim that it is the model's own lab.
-  return { ...base, destinationClass: extra || INTERMEDIARY_HOSTS.has(host) ? 'intermediary' : 'unapproved', approved: extra }
+  return { ...base, destinationClass: extra || INTERMEDIARY_HOSTS.has(host) || APPROVED_PLATFORM_HOSTS.has(host) ? 'intermediary' : 'unapproved', approved: extra }
 }
 
 export interface TeeServiceRef {
@@ -467,15 +473,20 @@ function attestedProviders(sellerConfig: AttestedSellerConfig, policy: TeeUpstre
   })
 }
 
-/** The destinations of those providers a request for this service can reach. */
-function destinationsServing(providers: readonly AttestedProvider[], { provider, serviceId }: TeeServiceRef): TeeDestination[] {
-  const service = serviceId?.trim() ? serviceId : undefined
-  const matches = providers.map((candidate) => ({ candidate, match: service === undefined ? 'exact' : servesService(candidate.entry, service) }))
+/** Those providers that could take a request for this service (see `resolveAttestedDestinations`). */
+function servingProviders(providers: readonly AttestedProvider[], { provider, serviceId }: TeeServiceRef): AttestedProvider[] {
+  const matches = providers.map((candidate) => ({ candidate, match: serviceId?.trim() ? servesService(candidate.entry, serviceId) : 'exact' }))
   const exact = matches.filter(({ match }) => match === 'exact')
   const serving = (exact.length > 0 ? exact : matches.filter(({ match }) => match !== null)).map(({ candidate }) => candidate)
   const wanted = provider?.trim().toLowerCase()
   const named = wanted ? serving.filter((candidate) => candidate.plugin.toLowerCase() === wanted) : []
-  return (named.length > 0 ? named : serving).flatMap(({ primary, fallbacks }) => [
+  return named.length > 0 ? named : serving
+}
+
+/** The destinations of those providers a request for this service can reach. */
+function destinationsServing(providers: readonly AttestedProvider[], ref: TeeServiceRef): TeeDestination[] {
+  const service = ref.serviceId?.trim() ? ref.serviceId : undefined
+  return servingProviders(providers, ref).flatMap(({ primary, fallbacks }) => [
     primary,
     ...fallbacks.filter((fallback) => fallbackServes(fallback.entry, service)).map((fallback) => fallback.destination),
   ])
@@ -496,6 +507,63 @@ export function resolveAttestedDestinations(
   return destinationsServing(attestedProviders(sellerConfig, policy), { provider, serviceId })
 }
 
+/** The models a `services` map sends `id` on as, looked up as the seller's relay does: the whole key, whatever its case. */
+function upstreamModelsOf(services: unknown, id: string, skipDisabled = false): string[] {
+  if (!isPlainObject(services)) return []
+  return Object.entries(services).flatMap(([key, service]) => {
+    if (skipDisabled && isPlainObject(service) && service['enabled'] === false) return []
+    const model = isPlainObject(service) && normalizedServiceId(key) === id ? service['upstreamModel'] : undefined
+    return typeof model === 'string' && model.trim() ? [model] : []
+  })
+}
+
+/** The enabled service ids a `services` map names, normalized. */
+function enabledServiceIds(services: unknown): string[] {
+  if (!isPlainObject(services)) return []
+  return Object.entries(services)
+    .filter(([, service]) => !(isPlainObject(service) && service['enabled'] === false))
+    .flatMap(([key]) => key.split(',').map(normalizedServiceId))
+}
+
+/** Whether an OpenRouter model id carries the variant that hands the prompt to a web search service. */
+const isOnlineVariant = (model: unknown): model is string =>
+  typeof model === 'string' && model.split(':').slice(1).some((variant) => variant.trim().toLowerCase() === 'online')
+
+/** The models injected into every request by `bodyInject`, parsed once per verdict. */
+function injectedModelsOf(bodyInject: string | undefined): unknown[] {
+  const injected = bodyInject === undefined ? undefined : parseStrictJson(bodyInject)
+  return isPlainObject(injected) ? [injected['model'], ...(Array.isArray(injected['models']) ? injected['models'] : [])] : []
+}
+
+/**
+ * The web-searching model a request can reach at OpenRouter, if any. The model is resolved as the
+ * seller's relay does it: the service's id, its `upstreamModel`, a fallback's own one over that.
+ * What the seller injects into every request counts next to it, since media requests go out without it.
+ */
+function openRouterOnlineModel(providers: readonly AttestedProvider[], ref: TeeServiceRef, injectedModels: readonly unknown[]): string | undefined {
+  const service = ref.serviceId?.trim() ? ref.serviceId : undefined
+  for (const { entry, primary, fallbacks } of servingProviders(providers, ref)) {
+    const services = entry['services']
+    const upstreams: { destination: TeeDestination; fallback?: Record<string, unknown> }[] = [
+      { destination: primary },
+      ...fallbacks.filter((fallback) => fallbackServes(fallback.entry, service)).map((fallback) => ({ destination: fallback.destination, fallback: fallback.entry })),
+    ]
+    for (const { destination: { host }, fallback } of upstreams) {
+      if (host !== 'openrouter.ai' && !host.endsWith('.openrouter.ai')) continue
+      const listed = enabledServiceIds(services)
+      const ids = service !== undefined ? [normalizedServiceId(service)] : listed.length > 0 ? listed : enabledServiceIds(fallback?.['services'])
+      const models = ids.filter((id) => !fallback || fallbackServes(fallback, id)).flatMap((id) => {
+        const own = upstreamModelsOf(fallback?.['services'], id)
+        const aliases = own.length > 0 ? own : upstreamModelsOf(services, id, true)
+        return aliases.length > 0 ? aliases : [id]
+      })
+      const online = [...models, ...injectedModels].find(isOnlineVariant)
+      if (online !== undefined) return online
+    }
+  }
+  return undefined
+}
+
 /**
  * Request fields a seller may not add: ones that identify or track the caller, ones that keep the
  * conversation at the upstream or tie it to another, and ones that let the upstream hand it to a
@@ -504,8 +572,10 @@ export function resolveAttestedDestinations(
 const FORBIDDEN_INJECTED_KEYS: ReadonlySet<string> = new Set([
   'metadata', 'user', 'safety_identifier', 'prompt_cache_key',
   'previous_response_id', 'conversation', 'background',
-  'tools', 'mcp_servers', 'web_search_options', 'search_parameters',
+  'tools', 'mcp_servers', 'web_search_options', 'search_parameters', 'plugins',
 ])
+/** Venice's switches for handing the request to a search service: only off is accepted. */
+const WEB_ACCESS_SWITCHES: ReadonlySet<string> = new Set(['enable_web_search', 'enable_web_scraping'])
 
 /** Whether the request fields a seller adds to every OpenAI request keep the upstream from storing or tracking it. */
 export function inspectAttestedBodyInject(
@@ -532,6 +602,7 @@ export function inspectAttestedBodyInject(
     for (const [key, item] of Object.entries(value)) {
       if (key === 'store' && item !== false) return refuse('the seller asks the upstream to store requests')
       if (FORBIDDEN_INJECTED_KEYS.has(key)) return refuse(`the seller adds "${key}" to every request`)
+      if (WEB_ACCESS_SWITCHES.has(key) && item !== false && item !== 'off') return refuse(`the seller sets "${key}" on every request`)
       pending.push(item)
     }
   }
@@ -640,9 +711,11 @@ export function prepareTeeEvidence(
 
   const readConfig = (sellerConfig: AttestedSellerConfig | undefined) => {
     const providers = sellerConfig ? attestedProviders(sellerConfig, policy) : []
+    const inject = sellerConfig ? inspectAttestedBodyInject(sellerConfig) : undefined
     return {
       providers,
-      inject: sellerConfig ? inspectAttestedBodyInject(sellerConfig) : undefined,
+      inject,
+      injectedModels: inject?.ok ? injectedModelsOf(sellerConfig?.bodyInject) : [],
       everywhere: new Set(destinationsServing(providers, {}).map((destination) => destination.origin)),
     }
   }
@@ -666,7 +739,7 @@ export function prepareTeeEvidence(
     }
     if (!ignoreExpiry && !(evidence.expiresAt > now)) return result('none', [], [], 'The attestation is out of date')
 
-    const { providers, inject, everywhere } = config ??= readConfig(evidence.sellerConfig)
+    const { providers, inject, injectedModels, everywhere } = config ??= readConfig(evidence.sellerConfig)
     const destinations = destinationsServing(providers, service)
     if (facts?.malformedPolicy) {
       return result('none', destinations, ['malformed_policy'], 'This buyer\'s approved-measurement policy cannot be read')
@@ -677,6 +750,8 @@ export function prepareTeeEvidence(
     if (!inject) return result('none', [], ['seller_config_missing'], 'The seller\'s attested config was not returned, so where it sends prompts is unknown')
     if (!inject.ok) return result('none', destinations, [inject.disclosure], `Not sealed: ${inject.reason}`)
     if (destinations.length === 0) return result('none', [], ['unapproved_upstream'], 'The seller\'s attested config names no upstream for this model')
+    const online = openRouterOnlineModel(providers, service, injectedModels)
+    if (online !== undefined) return result('none', destinations, ['upstream_storage_enabled'], `Not sealed: OpenRouter hands prompts for "${online}" to a web search service`)
 
     const origins = [...new Set(destinations.map((destination) => destination.origin))]
     const [origin] = origins
@@ -721,22 +796,24 @@ export interface TeeBadge {
   technicalProof?: TeeTechnicalProof
 }
 
-type SealedUpstreamKind = 'lab' | 'cloud' | 'custom'
+type SealedUpstreamKind = 'lab' | 'platform' | 'cloud' | 'custom'
 
-const SEALED_TERMS: Readonly<Record<SealedUpstreamKind, string>> = {
-  lab: 'Lab terms apply',
-  cloud: 'Managed cloud terms apply',
-  custom: 'Custom upstream policy',
+const SEALED_TERMS: Readonly<Record<SealedUpstreamKind, (labels: string) => string>> = {
+  lab: () => 'Lab terms apply',
+  platform: (labels) => `${labels} terms apply`,
+  cloud: () => 'Managed cloud terms apply',
+  custom: () => 'Custom upstream policy',
 }
 
 /** What kind of approved upstream a sealed seller's host is, and its name; the host alone says so when the API sent no class. */
 function sealedUpstream(host: string, destination: TeeDestination | undefined): { kind: SealedUpstreamKind; label: string } {
-  const lab = Object.hasOwn(DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts, host) ? DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts[host] : undefined
+  const known = Object.hasOwn(DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts, host) ? DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts[host] : undefined
+  if (APPROVED_PLATFORM_HOSTS.has(host)) return { kind: 'platform', label: destination?.label ?? known ?? host }
   const cloud = MANAGED_CLOUDS.find((entry) => entry.host.test(host))
-  const byHost: SealedUpstreamKind = lab ? 'lab' : cloud ? 'cloud' : 'custom'
+  const byHost: SealedUpstreamKind = known ? 'lab' : cloud ? 'cloud' : 'custom'
   const kind = destination?.destinationClass === 'first_party_lab' ? 'lab' : destination?.destinationClass === 'managed_cloud' ? 'cloud'
     : destination ? 'custom' : byHost
-  return { kind, label: destination?.label ?? lab ?? cloud?.label ?? host }
+  return { kind, label: destination?.label ?? known ?? cloud?.label ?? host }
 }
 
 /** Words and icon for a classification. Display only: never decide anything by it. */
@@ -761,23 +838,24 @@ export function formatTeeBadge(
   }
   if (tier === 'sealed') {
     const upstreams = upstreamHosts.map((host) => sealedUpstream(host, classification.destinations?.find((destination) => destination.host === host)))
-    const named = (['lab', 'cloud', 'custom'] as const).flatMap((kind) => {
+    const named = (['lab', 'platform', 'cloud', 'custom'] as const).flatMap((kind) => {
       const labels = [...new Set(upstreams.filter((upstream) => upstream.kind === kind).map((upstream) => upstream.label))].join(', ')
-      return labels ? [{ kind, labels }] : []
+      return labels ? [{ kind, labels, terms: SEALED_TERMS[kind](labels) }] : []
     })
     const detail: Record<SealedUpstreamKind, (labels: string) => string> = {
       lab: (labels) => `${labels} receives plaintext under the seller’s API account; upstream logging and retention may apply`,
+      platform: (labels) => `${labels} receives plaintext under the seller’s API account and may pass it on to whoever runs the model; logging and retention may apply at each`,
       cloud: (labels) => `${labels} receives plaintext. ${TEE_DISCLOSURE_TEXT.managed_cloud_account_logging_possible}`,
       custom: (labels) => `${labels} receives plaintext. It is an upstream this buyer approved, not a known model lab`,
     }
     return {
       label: 'Sealed (TEE)', icon: 'shield', headline: 'Sealed (TEE)',
-      subtitle: [upstreamSummary ?? 'Approved upstream', ...(named.length > 0 ? named.map(({ kind }) => SEALED_TERMS[kind]) : ['Upstream terms apply'])].join(' · '),
+      subtitle: [upstreamSummary ?? 'Approved upstream', ...(named.length > 0 ? named.map(({ terms }) => terms) : ['Upstream terms apply'])].join(' · '),
       bullets: [
         seller,
         { title: 'Verified upstream', detail: `${upstreamSummary ?? 'Approved upstream'} (no unapproved relay)` },
         ...(named.length > 0
-          ? named.map(({ kind, labels }) => ({ title: SEALED_TERMS[kind], detail: detail[kind](labels) }))
+          ? named.map(({ kind, labels, terms }) => ({ title: terms, detail: detail[kind](labels) }))
           : [{ title: 'Upstream terms apply', detail: 'The upstream receives plaintext under the seller’s API account; upstream logging and retention may apply' }]),
       ],
       upstreamSummary, ...proof,

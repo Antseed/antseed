@@ -214,7 +214,7 @@ describe('sealed', () => {
       expect(classify(evidence(upstream(`https://${host}`))).tier).toBe('sealed');
     }
     for (const url of [
-      'https://my-vps.example', 'https://openrouter.ai', 'https://api.together.xyz', 'https://together.xyz', 'https://api.venice.ai',
+      'https://my-vps.example', 'https://api.together.xyz', 'https://together.xyz', 'https://eu.openrouter.ai', 'https://venice.ai',
       'https://api.typesafe.ai', 'https://dashscope-intl.aliyuncs.com', 'http://api.openai.com', 'https://api.openai.com:8443',
       'https://api.openai.com.', 'https://user@api.openai.com', 'https://api.openai.com@evil.example', 'https://eu.api.openai.com',
       'https://api.openai.com.evil.example', 'https://xn--api-openai-x.com', 'https://api.open\u0430i.com', 'https://127.0.0.1', 'https://[::1]',
@@ -226,15 +226,94 @@ describe('sealed', () => {
       expect(result.disclosures, url).toContain('unapproved_upstream');
       expect(formatTeeBadge(result)).toMatchObject({ label: null, icon: null, reason: expect.any(String) });
     }
-    expect(classify(evidence(upstream('https://openrouter.ai')))).toMatchObject({ upstreamHosts: ['openrouter.ai'], destinations: [{ destinationClass: 'intermediary' }] });
-    expect(classify(evidence(config({ a: { plugin: 'venice-video' } }))).tier).toBe('none');
+    expect(classify(evidence(upstream('https://api.together.xyz')))).toMatchObject({ upstreamHosts: ['api.together.xyz'], destinations: [{ destinationClass: 'intermediary', approved: false }] });
+    expect(classify(evidence(config({ a: { plugin: 'alibaba-video' } }))).tier).toBe('none');
+  });
+  it('approves Venice.ai and OpenRouter as platforms, on their own terms and never a lab\'s', () => {
+    for (const [sellerConfig, host, label] of [
+      [upstream('https://api.venice.ai/api'), 'api.venice.ai', 'Venice.ai'],
+      [config({ a: { plugin: 'venice-video' } }), 'api.venice.ai', 'Venice.ai'],
+      [upstream('https://openrouter.ai/api'), 'openrouter.ai', 'OpenRouter'],
+    ] as const) {
+      const result = classify(evidence(sellerConfig));
+      expect(result).toMatchObject({ tier: 'sealed', upstreamHosts: [host], disclosures: ['upstream_receives_plaintext'], destinations: [{ destinationClass: 'intermediary', label, approved: true }] });
+      const badge = formatTeeBadge(result);
+      expect(badge.subtitle).toBe(`Direct to ${host} · ${label} terms apply`);
+      expect(badge.bullets[2]).toMatchObject({ title: `${label} terms apply`, detail: expect.stringMatching(/receives plaintext .*may pass it on/) });
+      expect(JSON.stringify(badge)).not.toMatch(/Lab terms|Custom upstream/);
+      expect(formatTeeBadge({ tier: 'sealed', upstreamHosts: [host] })).toEqual({ ...badge, technicalProof: undefined });
+    }
+    // A buyer can still leave one out of its own policy.
+    const { 'openrouter.ai': _left, ...allowedCommercialHosts } = DEFAULT_TEE_UPSTREAM_POLICY.allowedCommercialHosts;
+    expect(classify(evidence(upstream('https://openrouter.ai')), { policy: { ...DEFAULT_TEE_UPSTREAM_POLICY, allowedCommercialHosts } }))
+      .toMatchObject({ tier: 'none', destinations: [{ destinationClass: 'intermediary', approved: false }] });
+  });
+  it('accepts no web access a seller turns on at a platform', () => {
+    const venice = upstream('https://api.venice.ai/api');
+    const openRouter = upstream('https://openrouter.ai/api');
+    for (const bodyInject of [
+      '{"plugins":[{"id":"web"}]}', '{"plugins":[]}', '{"venice_parameters":{"enable_web_search":"auto"}}', '{"venice_parameters":{"enable_web_search":"on"}}',
+      '{"venice_parameters":{"enable_web_search":true}}', '{"venice_parameters":{"enable_web_scraping":true}}', '{"enable_web_search":"OFF"}', '{"enable_web_scraping":null}',
+    ]) {
+      for (const sellerConfig of [venice, openRouter]) expect(classify(evidence({ ...sellerConfig, bodyInject })), bodyInject).toMatchObject({ tier: 'none', disclosures: ['upstream_storage_enabled'] });
+    }
+    const off = '{"store":false,"venice_parameters":{"enable_web_search":"off","enable_web_scraping":false}}';
+    expect(classify(evidence({ ...venice, bodyInject: off })).tier).toBe('sealed');
+  });
+  describe('OpenRouter\'s web-searching :online models', () => {
+    const OPENROUTER = 'https://openrouter.ai/api';
+    const LAB = 'https://api.openai.com';
+    const ONLINE = 'vendor/model:online';
+    const tiers = (sellerConfig: AttestedSellerConfig, ...serviceIds: string[]) =>
+      [undefined, ...serviceIds].map((serviceId) => classify(evidence(sellerConfig), { serviceId }).tier);
+    const seller = (services: unknown, baseUrl = OPENROUTER, fallbackUpstreams?: unknown[]) =>
+      config({ main: { plugin: 'openai', baseUrl, services, ...(fallbackUpstreams ? { fallbackUpstreams } : {}) } });
+
+    it('never earn Sealed by the service\'s own id, in any case', () => {
+      expect(tiers(seller({ m: {} }), 'm')).toEqual(['sealed', 'sealed']);
+      for (const id of ['m:online', 'vendor/m:Online', 'vendor/m:free:online', 'a, m:online']) {
+        const [service] = id.split(',').slice(-1);
+        expect(tiers(seller({ [id]: {} }), service!.trim()), id).toEqual(['none', 'none']);
+      }
+      expect(classify(evidence(seller({ 'm:online': {} })))).toMatchObject({ disclosures: ['upstream_storage_enabled'], reason: expect.stringMatching(/web search/) });
+      // Other variants, and a model merely named so, search nothing.
+      expect(tiers(seller({ 'm:free': {}, 'online/m-online': {} }), 'm:free')).toEqual(['sealed', 'sealed']);
+    });
+    it('count as the model the service is sent on as, for that service only', () => {
+      const mixed = seller({ web: { upstreamModel: ONLINE }, plain: { upstreamModel: 'vendor/model' }, off: { upstreamModel: ONLINE, enabled: false } });
+      expect(tiers(mixed, 'web', 'WEB', 'plain')).toEqual(['none', 'none', 'none', 'sealed']);
+      // A disabled service is never sent, and an id that only looks online is replaced by its model.
+      expect(tiers(seller({ plain: {}, off: { upstreamModel: ONLINE, enabled: false } }), 'plain')).toEqual(['sealed', 'sealed']);
+      expect(tiers(seller({ 'm:online': { upstreamModel: 'vendor/model' } }), 'm:online')).toEqual(['sealed', 'sealed']);
+      // A disabled duplicate key with a plain alias is dropped at seller startup and never masks an enabled :online service.
+      expect(tiers(seller({ 'm:online': {}, 'M:ONLINE': { upstreamModel: 'vendor/model', enabled: false } }), 'm:online')).toEqual(['none', 'none']);
+    });
+    it('count behind a fallback, its own or the primary\'s inherited', () => {
+      const own = seller({ m: {}, other: {} }, LAB, [{ baseUrl: OPENROUTER, services: { m: { upstreamModel: ONLINE }, other: {} } }]);
+      expect(tiers(own, 'm', 'other')).toEqual(['none', 'none', 'sealed']);
+      for (const fallback of [{ baseUrl: OPENROUTER }, { baseUrl: OPENROUTER, services: { M: {} } }]) {
+        expect(tiers(seller({ m: { upstreamModel: ONLINE } }, LAB, [fallback]), 'm')).toEqual(['none', 'none']);
+      }
+      // The fallback's own model replaces the primary's, and one that doesn't serve the service gets no request for it.
+      expect(tiers(seller({ m: { upstreamModel: ONLINE } }, LAB, [{ baseUrl: OPENROUTER, services: { m: { upstreamModel: 'vendor/model' } } }]), 'm')).toEqual(['sealed', 'sealed']);
+      expect(tiers(seller({ m: { upstreamModel: ONLINE }, other: {} }, LAB, [{ baseUrl: OPENROUTER, services: { other: {} } }]), 'm', 'other')).toEqual(['sealed', 'sealed', 'sealed']);
+    });
+    it('count when the seller injects them into every request that reaches OpenRouter', () => {
+      for (const bodyInject of [{ model: ONLINE }, { models: [ONLINE] }, { models: ['vendor/model', ONLINE] }]) {
+        const injected = { bodyInject: JSON.stringify(bodyInject) };
+        expect(tiers({ ...seller({ m: {} }), ...injected }, 'm'), injected.bodyInject).toEqual(['none', 'none']);
+        expect(tiers({ ...seller({ m: {} }, LAB, [{ baseUrl: OPENROUTER }]), ...injected }, 'm')).toEqual(['none', 'none']);
+        expect(tiers({ ...seller({ m: {} }, LAB), ...injected }, 'm')).toEqual(['sealed', 'sealed']);
+      }
+      expect(tiers({ ...seller({ m: {} }), bodyInject: '{"model":"vendor/model","models":["vendor/other"]}' }, 'm')).toEqual(['sealed', 'sealed']);
+    });
   });
   it('needs every fallback approved, and says when there are several upstreams', () => {
     const withFallback = (baseUrl: string) => config({ a: { plugin: 'openai', services: { m: {} }, fallbackUpstreams: [{ baseUrl }] } });
     const labs = classify(evidence(withFallback('https://api.x.ai')));
     expect(labs).toMatchObject({ tier: 'sealed', disclosures: ['upstream_receives_plaintext', 'multiple_upstreams'] });
     expect(formatTeeBadge(labs).subtitle).toBe('Routes to api.openai.com, api.x.ai · Lab terms apply');
-    expect(classify(evidence(withFallback('https://openrouter.ai'))).tier).toBe('none');
+    expect(classify(evidence(withFallback('https://api.together.xyz'))).tier).toBe('none');
   });
   it('accepts managed clouds only when the buyer opts in', () => {
     const policy = { ...DEFAULT_TEE_UPSTREAM_POLICY, allowManagedCloud: true };
@@ -388,6 +467,10 @@ describe('sealed badge wording', () => {
     const mixed = badge('https://api.openai.com', custom, 'https://global-aiplatform.googleapis.com');
     expect(mixed.subtitle).toBe('Routes to api.openai.com, global-aiplatform.googleapis.com · Lab terms apply · Managed cloud terms apply');
     expect(mixed.bullets.slice(2).map((bullet) => bullet.detail)).toEqual([expect.stringMatching(/^OpenAI /), expect.stringMatching(/^Google Vertex AI /)]);
+  });
+  it('keeps a platform apart from a lab', () => {
+    const mixed = badge('https://api.openai.com', custom, 'https://openrouter.ai');
+    expect(mixed.subtitle).toBe('Routes to api.openai.com, openrouter.ai · Lab terms apply · OpenRouter terms apply');
   });
   it('claims no lab when the upstream is unknown', () => {
     expect(JSON.stringify(formatTeeBadge({ tier: 'sealed', upstreamHosts: [] }))).not.toContain('Lab');

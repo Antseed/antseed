@@ -421,6 +421,8 @@ interface ModelRouteVerdict {
   reasons: string[]
   /** Set when the TEE level asked for is the only thing that rules this seller out. */
   teeBlock?: TeeBlock
+  /** Proven to meet the TEE level asked for, and ruled out by something else, such as a price cap or a missing parameter. */
+  meetsTeeLevel?: true
   /** Eligible sellers: the numbers automatic routing ranked it by. */
   selection?: RouteSelection
 }
@@ -2384,6 +2386,22 @@ export class BuyerProxy {
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     const teeEligible = this._teeOfferEligibility(requestPolicy, input.teeChecked)
+    const teeLevel = effectiveTeeLevel(effectivePolicy)
+    const strictRoute = effectivePolicy ? findModelRoute(effectivePolicy, requestedService) : undefined
+    const strictSellers = strictRoute?.strict ? new Set(strictRoute.peerIds.map(normalizePolicyPeerId)) : null
+    /** Rules a seller out for something other than its TEE, or for more than that, noting one that meets the TEE level asked for. */
+    const exclude = (verdict: ModelRouteVerdict | undefined, ...reasons: string[]): void => {
+      if (!verdict) return
+      const outsideStrict = strictSellers !== null && !strictSellers.has(normalizePolicyPeerId(verdict.peer.peerId))
+      verdict.reasons.push(
+        ...reasons,
+        ...(outsideStrict && !reasons.includes(OUTSIDE_STRICT_ROUTE_REASON) ? [OUTSIDE_STRICT_ROUTE_REASON] : []),
+      )
+      if (teeLevel === 'none' || outsideStrict || reasons.includes(OUTSIDE_STRICT_ROUTE_REASON)) return
+      const judge = input.teeChecked?.get(verdict.peer.peerId)
+      const facts = this._teeFacts(verdict.peer, verdict.offer)
+      if (judge ? judge(verdict.offer) === null : facts.teeTier !== undefined && teeBlock(teeLevel, facts) === null) verdict.meetsTeeLevel = true
+    }
     // Reuse one body rewrite per distinct alias spelling so multipart uploads are not copied per seller.
     const rewrittenByService = new Map<string, SerializedHttpRequest>()
     const routedRequestFor = (serviceId: string): SerializedHttpRequest => {
@@ -2408,23 +2426,23 @@ export class BuyerProxy {
           `Capability filter: peer ${peer.peerId.slice(0, 12)}... service="${plan.serviceId}" `
           + `missing required parameter(s): ${missingRequired.join(', ')}`,
         )
-        verdict.reasons.push(`missing required parameter(s): ${missingRequired.join(', ')}`)
+        exclude(verdict, `missing required parameter(s): ${missingRequired.join(', ')}`)
         continue
       }
       if (voice !== undefined && speechVoiceProblem(offer.capabilities?.speech, voice)) {
         log(`Voice filter: peer ${peer.peerId.slice(0, 12)}... service="${plan.serviceId}" does not offer the requested voice`)
-        verdict.reasons.push(UNSUPPORTED_VOICE_REASON)
+        exclude(verdict, UNSUPPORTED_VOICE_REASON)
         continue
       }
       if (this._flaggedSellers.has(peer.peerId)) {
-        verdict.reasons.push('flagged: reported usage it could not have served')
+        exclude(verdict, 'flagged: reported usage it could not have served')
         continue
       }
       const requestForPolicy = routedRequestFor(plan.serviceId)
       // Price policy against the provider this route sends through, not the router's own pick.
       const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
       if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
-        verdict.reasons.push(buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
+        exclude(verdict, buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
         continue
       }
       const nativeBillingReason = freeOnlyPlan
@@ -2477,8 +2495,6 @@ export class BuyerProxy {
       // policy exactly when excluded by either level.
       const buyerPreferences = this._buyerPreferencePolicy()
       const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
-      const modelRoute = findModelRoute(effectivePolicy, requestedService)
-      const strictSellers = modelRoute?.strict ? new Set(modelRoute.peerIds.map(normalizePolicyPeerId)) : null
       const allowed = ranked.filter((candidate) => {
         const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
         const reasons = policyExclusionReasons(requestPolicy, facts)
@@ -2493,7 +2509,7 @@ export class BuyerProxy {
         // `orderByPolicy` leaves out the rest of a strict route; a seller it would leave out anyway is no near miss.
         if (strictSellers && !strictSellers.has(normalizePolicyPeerId(candidate.peerId))) reasons.push(OUTSIDE_STRICT_ROUTE_REASON)
         const verdict = verdicts.get(candidate.peerId)
-        verdict?.reasons.push(...reasons)
+        exclude(verdict, ...reasons)
         if (verdict && tee && reasons.length === 1) verdict.teeBlock = tee
         return false
       })
@@ -2579,7 +2595,7 @@ export class BuyerProxy {
       })
       for (const candidate of candidates) {
         const reason = ordering.excluded.get(normalizePolicyPeerId(candidate.peerId))
-        if (reason) verdicts.get(candidate.peerId)?.reasons.push(reason)
+        if (reason) exclude(verdicts.get(candidate.peerId), reason)
       }
       candidates = ordering.ordered
       chainPosition = ordering.chainPosition
@@ -3957,7 +3973,8 @@ export class BuyerProxy {
     return this._cachedPeers
   }
 
-  private _discoveryInProgressFailure(requestedService: string | null): DispatchFailure {
+  /** `promptUnsent`: nobody got any of the request, so a client may treat it as never sent. */
+  private _discoveryInProgressFailure(requestedService: string | null, promptUnsent: boolean): DispatchFailure {
     const seconds = Math.max(1, Math.round((Date.now() - this._startedAtMs) / 1000))
     const what = requestedService ? `no usable seller of "${requestedService}" found yet` : 'no sellers found yet'
     return dispatchFailure(503, {
@@ -3969,6 +3986,7 @@ export class BuyerProxy {
         code: DISCOVERY_IN_PROGRESS_CODE,
         message: `The buyer started ${seconds} s ago and is still discovering sellers (${what}). Retry in a few seconds.`,
         ...(requestedService ? { param: 'model' } : {}),
+        ...(promptUnsent ? { prompt_sent: false } : {}),
       },
     }))
   }
@@ -5792,7 +5810,7 @@ export class BuyerProxy {
     if (peers.length === 0 && !explicitPeerId) {
       if (this._initialDiscoveryRunning()) {
         log('No sellers found yet; discovery still running')
-        return this._discoveryInProgressFailure(null)
+        return this._discoveryInProgressFailure(null, source === 'direct')
       }
       log('No sellers available')
       const clockHint = this._node.discoveryClockSkewSuspected ? ` ${DISCOVERY_CLOCK_HINT}` : ''
@@ -5861,18 +5879,23 @@ export class BuyerProxy {
         teeChecked,
         ...(deterministic ? { deterministic } : {}),
       })
+      const startedDuringDiscovery = this._initialDiscoveryRunning()
       let plan = planRoutes(selection)
-      if (plan.candidates.length === 0 && this._initialDiscoveryRunning()) {
-        // Just started: the first discovery sweep may not have reached a seller
-        // of this model yet, or the trust data that lets the routing policy take one.
+      // Sellers this request's own check ruled out: they are not tried again, even when nothing of the check was kept.
+      const ruledOut = new Set<string>()
+      const untried = (planned: typeof plan) => planned.candidates.filter((candidate) => !ruledOut.has(candidate.peerId))
+      // Just started: the first discovery sweep may not have reached a seller
+      // of this model yet, or the trust data that lets the routing policy take one.
+      const planAfterDiscovery = async (): Promise<void> => {
         discoveredPeers = await this._waitForInitialDiscovery((found) => {
           const available = selectModelPeers(found)
-          return available.candidatePeers.length > 0 && planRoutes(available, true).candidates.length > 0
+          return available.candidatePeers.length > 0 && untried(planRoutes(available, true)).length > 0
         }, signal, discoveryDeadline)
         selection = selectModelPeers(discoveredPeers)
         plan = planRoutes(selection)
       }
-      const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
+      if (plan.candidates.length === 0 && this._initialDiscoveryRunning()) await planAfterDiscovery()
+      let { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
       const { candidates, effectivePolicy, selections, firstPick } = plan
       let { explored, verdicts } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
@@ -5880,18 +5903,22 @@ export class BuyerProxy {
       const noSellerMeets = source === 'recommendation'
         ? `The router selected "${requestedService}", and no seller of it this request may use meets`
         : `No seller of "${requestedService}" this request may use meets`
-      const teeBlocks: TeeBlock[] = []
-      // Why no seller can take the request, by the latest plan's verdicts and the checks made for it.
+      // The sellers this request's own checks found below the TEE level.
+      const teeBlockByPeer = new Map<string, TeeBlock>()
+      // Why no seller can take the request, by the latest plan's verdicts and the checks made for it: the same
+      // answer whether an earlier check ruled the sellers out before anything was tried, or this request's own did.
       const noRouteFailure = (): DispatchFailure => {
         // Every seller that could take it otherwise is below the TEE level asked for: say what there is instead.
-        const block = nearestTeeBlock([...teeBlocks, ...verdicts.flatMap((verdict) => (verdict.teeBlock ? [verdict.teeBlock] : []))])
-        if (block && (teeBlocks.length > 0 || !this._initialDiscoveryRunning())) {
+        // With one that meets the level and only another rule keeps out, the level isn't what refuses the request.
+        const block = nearestTeeBlock([...teeBlockByPeer.values(), ...verdicts.flatMap((verdict) => (verdict.teeBlock ? [verdict.teeBlock] : []))])
+        if (block && !verdicts.some((verdict) => verdict.meetsTeeLevel && !verdict.reasons.includes(OUTSIDE_STRICT_ROUTE_REASON)) && !this._initialDiscoveryRunning()) {
           log(`Request rejected: no seller of ${requestedService} meets the ${teeLevel} TEE level: ${block.detail}`)
           return teeBlockedFailure(502, teeLevel, block, noSellerMeets, unsent)
         }
-        // Every seller of the model was left out only for not offering the voice asked for.
-        const voiceVerdicts = verdicts.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
-        if (voiceVerdicts.length > 0 && voiceVerdicts.length === verdicts.length) {
+        // Every seller of the model that isn't below the TEE level (and is allowed by any strict route) was left out only for not offering the voice asked for.
+        const atLevel = verdicts.filter((verdict) => !verdict.teeBlock && !teeBlockByPeer.has(verdict.peer.peerId) && !verdict.reasons.includes(OUTSIDE_STRICT_ROUTE_REASON))
+        const voiceVerdicts = atLevel.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
+        if (voiceVerdicts.length > 0 && voiceVerdicts.length === atLevel.length) {
           const voices = [...new Set(voiceVerdicts.flatMap((verdict) => verdict.offer.capabilities?.speech?.voices ?? []))].sort()
           const voice = extractRequestBodyFields(serializedReq.headers, serializedReq.body)?.['voice']
           log(`Request rejected: no seller of ${requestedService} offers voice ${JSON.stringify(voice)}`)
@@ -5942,8 +5969,13 @@ export class BuyerProxy {
         }
         // The model exists on the network but only behind an API this
         // request does not speak (e.g. a decision model asked via chat).
-        // Say so instead of claiming nobody serves it.
-        const advertisedProtocols = capabilityRequired ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
+        // Say so instead of claiming nobody serves it. Not when a seller could
+        // take it, translated or not: then something else rules that one out.
+        const compatibleRouteExists = modelPeers.some((peer) => {
+          const peerPlan = modelPlans.get(peer.peerId)
+          return peerPlan?.serviceId != null && peerPlan.selection != null
+        })
+        const advertisedProtocols = capabilityRequired || compatibleRouteExists ? [] : findAdvertisedServiceProtocols(discoveredPeers, requestedService)
         if (advertisedProtocols.length > 0 && (!requestProtocol || !advertisedProtocols.includes(requestProtocol))) {
           const hint = advertisedProtocols.includes('typesafe-systemone')
             ? ` "${requestedService}" is a decision model; call POST /v1/systemone.`
@@ -5961,7 +5993,7 @@ export class BuyerProxy {
         }
         if (this._initialDiscoveryRunning()) {
           log(`Request rejected: no seller of ${requestedService} usable yet; discovery still running`)
-          return this._discoveryInProgressFailure(requestedService)
+          return this._discoveryInProgressFailure(requestedService, source === 'direct')
         }
         return dispatchFailure(capabilityRequired ? 422 : fastMiss ? 404 : 502, { 'content-type': 'application/json' }, JSON.stringify({
           error: capabilityRequired
@@ -5980,11 +6012,19 @@ export class BuyerProxy {
         }))
       }
       if (candidates.length === 0) return noRouteFailure()
+      /** For a request whose own checks ruled every seller out: the same wait as for one they were already ruled out for. */
+      const addDiscoveredCandidates = async (): Promise<void> => {
+        await planAfterDiscovery()
+        ;({ candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection)
+        ;({ explored, verdicts } = plan)
+        candidates.push(...untried(plan))
+        for (const [candidate, picked] of plan.selections) selections.set(candidate, picked)
+      }
 
       let lastRetry: PeerDispatchResult | null = null
-      let lastVerificationError: string | null = null
-      // A check that could not be completed proves nothing against a seller, so it is no policy block.
-      let verificationUnavailable = false
+      // The first check that could not be completed. It proves nothing against its seller, so it is no
+      // policy block, and what rules out the sellers after it doesn't answer for it.
+      let verificationUnavailableReason: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
       // seller would too, so only free ones are still worth trying.
       let unfunded = false
@@ -6022,7 +6062,16 @@ export class BuyerProxy {
         trace.freeSellersKnown = candidates.filter((candidate) => modelRouteTotalPrice(candidate) === 0).length
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
-      for (let index = 0; index < candidates.length; index += 1) {
+      let replannedAfterDiscovery = false
+      for (let index = 0; ; index += 1) {
+        if (index >= candidates.length) {
+          // Not once a seller has got the request. If discovery finished while verification ran, replan once from the updated cache.
+          const discoveryRunning = this._initialDiscoveryRunning()
+          if (lastRetry || (!discoveryRunning && (!startedDuringDiscovery || replannedAfterDiscovery))) break
+          if (!discoveryRunning) replannedAfterDiscovery = true
+          await addDiscoveredCandidates()
+          if (index >= candidates.length) break
+        }
         const selected = candidates[index]!
         if (unfunded && !servesUnfunded(selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
@@ -6049,6 +6098,7 @@ export class BuyerProxy {
                 })
               if (other?.serviceId && outcome.judgeTee({ provider: other.provider, serviceId: other.serviceId }) === null) {
                 log(`Peer ${selected.peer.peerId.slice(0, 12)}... meets the ${teeLevel} TEE level with ${other.provider}/${other.serviceId}, not ${selected.offer.provider}/${selected.serviceId}; planning again.`)
+                for (const [peerId, route] of remaining.routePlanByPeerId) modelPlans.set(peerId, route)
                 const again = planRoutes(remaining)
                 // The other service is judged in full: it may miss a price cap this one kept, and that is then the reason.
                 const judgedAgain = new Set(again.verdicts.map((verdict) => verdict.peer.peerId))
@@ -6060,10 +6110,11 @@ export class BuyerProxy {
                 continue
               }
             }
-            if (outcome.teeBlock) teeBlocks.push(outcome.teeBlock)
-            else verificationUnavailable = true
-            lastVerificationError = `Peer ${selected.peer.peerId.slice(0, 12)}... failed required verification (${outcome.reason ?? 'failed'}).`
-            log(`${lastVerificationError} Trying the next model peer.`)
+            ruledOut.add(selected.peerId)
+            const failure = `Peer ${selected.peer.peerId.slice(0, 12)}... failed required verification (${outcome.reason ?? 'failed'}).`
+            if (outcome.teeBlock) teeBlockByPeer.set(selected.peerId, outcome.teeBlock)
+            else verificationUnavailableReason ??= failure
+            log(`${failure} Trying the next model peer.`)
             continue
           }
         }
@@ -6218,12 +6269,13 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      if (!lastRetry && !verificationUnavailable) return noRouteFailure()
-      return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+      if (lastRetry) return lastRetry
+      if (verificationUnavailableReason === null) return noRouteFailure()
+      return dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
           code: 'peer_verification_failed',
-          message: lastVerificationError ?? `No verified peer currently serves model "${requestedService}".`,
+          message: verificationUnavailableReason,
         },
       }))
     }

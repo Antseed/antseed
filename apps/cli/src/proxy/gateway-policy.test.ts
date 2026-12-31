@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test, { type TestContext } from 'node:test'
+import test, { describe, type TestContext } from 'node:test'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_TEE_LEVEL_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { resolveAttestedDestinations, TEE_MAX_AGE_MS, type AttestedSellerConfig, type AttestedTeeFacts } from '@antseed/node/tee-status'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
@@ -861,6 +861,7 @@ test('while the first discovery runs, a model nobody serves yet gets a retryable
   const error = ((await res.json()) as any).error
   assert.equal(error.code, 'discovery_in_progress')
   assert.equal(error.param, 'model')
+  assert.equal(error.prompt_sent, false)
   assert.match(error.message, /still discovering sellers \(no usable seller of "qwen3-coder" found yet\)\. Retry in a few seconds\./)
   // The same through a gateway policy.
   assert.equal((await chat(h, withPolicy({ sort: 'price' }), 'qwen3-coder')).status, 503)
@@ -2461,7 +2462,7 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
 
 const TEE_CAPS = ['verifier.antseed-verifier']
 const LAB = 'https://api.openai.com'
-const RELAY = 'https://openrouter.ai'
+const RELAY = 'https://api.together.xyz'
 const ENCLAVE = 'https://enclave.example'
 const enclaveFacts: AttestedTeeFacts = {
   schemaVersion: 1, nodeVerified: true, providerTeeVerified: true, providerFreshnessBound: true, providerMeasured: true,
@@ -2514,10 +2515,10 @@ test('sealed sends nothing to a genuine TEE seller behind an unapproved relay, a
       assert.equal(res.headers.get(ANTSEED_FAULT_ATTRIBUTION_HEADER), 'buyer')
       assert.equal(res.headers.get('x-should-retry'), 'false')
       const { message, ...error } = await teeError(res)
-      assert.match(message, /openrouter\.ai/)
+      assert.match(message, /api\.together\.xyz/)
       assert.deepEqual(error, {
         type: 'tee_policy_blocked', code: 'tee_policy_blocked', teeLevel: 'sealed',
-        blockedReason: 'unapproved_upstream', availableTier: 'none', upstreams: ['openrouter.ai'],
+        blockedReason: 'unapproved_upstream', availableTier: 'none', upstreams: ['api.together.xyz'],
       })
     }
   }
@@ -2612,7 +2613,7 @@ test('a level is judged for the very service the request goes to', async (t) => 
     relay: { plugin: 'openai', baseUrl: RELAY, services: { 'open-model': {} } },
   } } }) } } })
   assert.equal((await chat(h, withPolicy({ teeLevel: 'sealed' }), 'lab-model')).status, 200)
-  assert.deepEqual((await teeError(await chat(h, withPolicy({ teeLevel: 'sealed' }), 'open-model'))).upstreams, ['openrouter.ai'])
+  assert.deepEqual((await teeError(await chat(h, withPolicy({ teeLevel: 'sealed' }), 'open-model'))).upstreams, ['api.together.xyz'])
   assert.equal(h.dispatched.length, 1)
 
   const list = await fetch(`${h.url}/v1/models`, { headers: withPolicy({ teeLevel: 'sealed' }) })
@@ -2688,7 +2689,7 @@ test('a routing service reads the conversation only at the level asked for, and 
   // The ranking was bought and read the conversation, so the refusal does not claim that nothing was sent.
   assert.equal(blocked.promptSent, true)
   assert.equal(blocked.message, 'The router selected a seller that does not meet the required Sealed (TEE) level, so the inference request was not sent: '
-    + 'The seller runs in a TEE but sends prompts to openrouter.ai, which is not an approved upstream.')
+    + 'The seller runs in a TEE but sends prompts to api.together.xyz, which is not an approved upstream.')
   assert.deepEqual(misled.dispatched.map((entry) => entry.peerId), [router.peerId])
 })
 
@@ -2698,11 +2699,11 @@ test('a refusal after ranking names the router pick, one before it says nothing 
   attest(h, { ...everySeller, [router.peerId]: { sellerConfig: configTo(RELAY) } })
   const before = await teeError(await chat(h, withPolicy({ teeLevel: 'sealed' }), `${router.peerId}@alpha-route`))
   assert.equal(before.message, 'The routing service does not meet the required Sealed (TEE) level, so nothing was sent: '
-    + 'The seller runs in a TEE but sends prompts to openrouter.ai, which is not an approved upstream.')
+    + 'The seller runs in a TEE but sends prompts to api.together.xyz, which is not an approved upstream.')
   assert.deepEqual(h.dispatched, [])
   const direct = await teeError(await chat(h, { ...withPolicy({ teeLevel: 'sealed' }), 'x-antseed-pin-peer': relaySeller.peerId }))
   assert.equal(direct.message, `Pinned peer ${relaySeller.peerId.slice(0, 12)}... does not meet the required Sealed (TEE) level, so nothing was sent: `
-    + 'The seller runs in a TEE but sends prompts to openrouter.ai, which is not an approved upstream.')
+    + 'The seller runs in a TEE but sends prompts to api.together.xyz, which is not an approved upstream.')
 })
 
 test('a router pick refused for its TEE level does not hide the failure of an earlier pick that got the request', async (t) => {
@@ -2795,7 +2796,7 @@ test('a level picks the provider that meets it among one seller\'s, and never le
     }
     assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['openai', 'openai'])
     const named = await teeError(await chat(h, { ...headers, 'x-antseed-provider': 'relayer' }))
-    assert.deepEqual([named.code, named.upstreams], ['tee_policy_blocked', ['openrouter.ai']])
+    assert.deepEqual([named.code, named.upstreams], ['tee_policy_blocked', ['api.together.xyz']])
     assert.equal(h.dispatched.length, 2)
 
     const cold = await startHarness(t, [peer], { verifier: { require: false } })
@@ -2829,6 +2830,272 @@ test('a seller planned again with another alias takes its place in the policy\'s
     }
     assert.deepEqual([runs, fresh.dispatched], [[peer.peerId], []])
   }
+
+  // One above the cap that was never proven to meet the level hides no TEE refusal.
+  const unproven = makePeer('f', { input: 50, output: 50, trust: 50, capabilities: TEE_CAPS })
+  const relayed = await startHarness(t, [relaySeller, unproven], { verifier: { require: false } })
+  attest(relayed, { ...everySeller, [unproven.peerId]: { sellerConfig: configTo(RELAY) } })
+  assert.equal((await teeError(await chat(relayed, capped))).code, 'tee_policy_blocked')
+})
+
+describe('a refusal reads the same whether this request\'s own checks or earlier ones ruled the sellers out', () => {
+  const CAP = { maxInputUsdPerMillion: 10 }
+  const NEED_SEED = { 'x-antseed-required-parameters': 'seed' }
+  const notAllowed = { type: 'model_not_found', code: 'model_not_found', message: 'No policy-allowed peer currently serves model "glm-5.3".', param: 'model' }
+  const seedUnavailable = {
+    type: 'required_capability_unavailable', code: 'required_capability_unavailable',
+    message: 'No policy-allowed seller for model "glm-5.3" advertises required parameter(s): seed.', param: 'x-antseed-required-parameters',
+  }
+  const unavailable = { ok: false, verified: false, sellerNodeVerified: false, transient: true, reason: 'timed out' }
+  const timedOut = (peer: PeerInfo) => ({
+    type: 'peer_verification_failed', code: 'peer_verification_failed',
+    message: `Peer ${peer.peerId.slice(0, 12)}... failed required verification (timed out).`,
+  })
+  /** The alias seller, its approved alias above the price cap. */
+  const capped = () => aliasSeller('c', { relayed: 1, lab: 50 })
+  /** Another seller of the same model, at `price`. */
+  const seller = (seed: string, price: number): PeerInfo => {
+    const peer = makePeer(seed, { input: price, output: price, trust: 50, capabilities: TEE_CAPS })
+    peer.providerServiceApiProtocols = { openai: { services: { 'glm-5.3': ['openai-chat-completions'] } } }
+    return peer
+  }
+  const withSeed = (peer: PeerInfo, ...serviceIds: string[]): PeerInfo => {
+    peer.providerServiceCapabilities = { openai: { services: Object.fromEntries(serviceIds.map((id) => [id, { supportedParameters: ['seed'] }])) } }
+    return peer
+  }
+  async function assertRefusals(
+    t: TestContext, sellers: Array<{ peer: PeerInfo; outcome: Record<string, unknown> }>,
+    headers: Record<string, string>, expected: [number, Record<string, unknown>],
+  ): Promise<void> {
+    const h = await startHarness(t, sellers.map(({ peer }) => peer), { verifier: { require: false } })
+    const runs = attest(h, Object.fromEntries(sellers.map(({ peer, outcome }) => [peer.peerId, outcome])))
+    for (const checked of ['by this request', 'earlier']) {
+      const res = await chat(h, headers, 'glm-5.3')
+      assert.deepEqual([res.status, await teeError(res)], expected, `checked ${checked}`)
+      assert.ok(runs.length > 0)
+    }
+    assert.deepEqual(h.dispatched, [])
+  }
+  const sealed = (policy: RoutingPolicy = {}): Record<string, string> => withPolicy({ teeLevel: 'sealed', ...policy })
+
+  test('its approved alias is above the price cap', async (t) => {
+    await assertRefusals(t, [capped()], sealed(CAP), [502, notAllowed])
+  })
+
+  test('the same, next to a seller below the TEE level, whichever is checked first', async (t) => {
+    for (const price of [0.5, 2]) {
+      await assertRefusals(t, [capped(), { peer: seller('e', price), outcome: { sellerConfig: configTo(RELAY) } }], sealed(CAP), [502, notAllowed])
+    }
+  })
+
+  test('the same, next to a seller whose check timed out, whichever is checked first', async (t) => {
+    for (const price of [0.5, 2]) {
+      const slow = seller('e', price)
+      await assertRefusals(t, [capped(), { peer: slow, outcome: unavailable }], sealed(CAP), [502, timedOut(slow)])
+    }
+  })
+
+  test('its approved alias lacks a required parameter', async (t) => {
+    const alias = aliasSeller()
+    withSeed(alias.peer, 'glm-5-3')
+    await assertRefusals(t, [alias], { ...sealed(), ...NEED_SEED }, [422, seedUnavailable])
+    // A seller below the level that has the parameter doesn't make it a TEE refusal.
+    for (const price of [0.5, 2]) {
+      const relay = { peer: withSeed(seller('e', price), 'glm-5.3'), outcome: { sellerConfig: configTo(RELAY) } }
+      await assertRefusals(t, [alias, relay], { ...sealed(), ...NEED_SEED }, [422, seedUnavailable])
+    }
+  })
+
+  test('its approved alias is above the price cap and speaks another protocol, which the buyer translates', async (t) => {
+    const alias = capped()
+    for (const cheaper of ['openai-chat-completions', 'anthropic-messages'] as const) {
+      alias.peer.providerServiceApiProtocols = { openai: { services: { 'glm-5-3': [cheaper], 'glm-5.3': ['anthropic-messages'] } } }
+      await assertRefusals(t, [alias], sealed(CAP), [502, notAllowed])
+    }
+    // Within the cap it serves, translated.
+    const h = await startHarness(t, [alias.peer], { verifier: { require: false } })
+    attest(h, { [alias.peer.peerId]: alias.outcome })
+    await chat(h, sealed(), 'glm-5.3')
+    assert.deepEqual(sentModels(h), ['glm-5.3'])
+  })
+
+  test('a timed-out check is what it names, whichever seller below the TEE level is checked after it', async (t) => {
+    // Cheapest first, so each order of the two checks is tried.
+    for (const [slowPrice, relayPrice] of [[0.5, 2], [2, 0.5]] as const) {
+      const slow = seller('e', slowPrice)
+      const relay = { peer: seller('f', relayPrice), outcome: { sellerConfig: configTo(RELAY) } }
+      await assertRefusals(t, [capped(), { peer: slow, outcome: unavailable }, relay], sealed({ ...CAP, sort: 'price' }), [502, timedOut(slow)])
+    }
+  })
+
+  test('its approved alias does not offer the requested voice, next to a relay seller, cold or cached', async (t) => {
+    for (const price of [0.5, 2]) {
+      const alias = aliasSeller('d', { relayed: 1, lab: 2 })
+      alias.peer.providerServiceApiProtocols = { openai: { services: { 'glm-5-3': ['openai-audio-speech'], 'glm-5.3': ['openai-audio-speech'] } } }
+      alias.peer.providerServiceCapabilities = { openai: { services: { 'glm-5-3': { speech: { voices: ['alloy'] } }, 'glm-5.3': { speech: { voices: ['nova'] } } } } }
+      const relay = seller('f', price)
+      relay.providerServiceApiProtocols = { openai: { services: { 'glm-5.3': ['openai-audio-speech'] } } }
+      relay.providerServiceCapabilities = { openai: { services: { 'glm-5.3': { speech: { voices: ['alloy'] } } } } }
+      const h = await startHarness(t, [alias.peer, relay], { verifier: { require: false } })
+      attest(h, {
+        [alias.peer.peerId]: alias.outcome,
+        [relay.peerId]: { sellerConfig: configTo(RELAY) },
+      })
+      for (const checked of ['by this request', 'earlier']) {
+        const res = await fetch(`${h.url}/v1/audio/speech`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...sealed() },
+          body: JSON.stringify({ model: 'glm-5.3', input: 'hello', voice: 'alloy' }),
+        })
+        const body = await teeError(res)
+        assert.deepEqual([res.status, body.code, body.available_voices], [400, 'unsupported_voice', ['nova']], `price=${price}, checked ${checked}`)
+      }
+      assert.deepEqual(h.dispatched, [])
+    }
+  })
+
+  test('an unrelated peer with inferred protocol support does not suppress unsupported_protocol for a decision-only model', async (t) => {
+    const decision = makePeer('e', { input: 1, output: 1, trust: 50, capabilities: TEE_CAPS })
+    decision.providers = ['typesafe']
+    decision.providerPricing = { typesafe: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } }
+    decision.providerServiceApiProtocols = { typesafe: { services: { 'decider-1': ['typesafe-systemone'] } } }
+    const unrelated = makePeer('f', { input: 1, output: 1, trust: 50, capabilities: TEE_CAPS })
+    unrelated.providers = ['openai']
+    unrelated.providerServiceApiProtocols = { openai: { services: { 'other-model': ['openai-chat-completions'] } } }
+    const h = await startHarness(t, [decision, unrelated], { verifier: { require: false } })
+    const res = await chat(h, {}, 'decider-1')
+    const body = await teeError(res)
+    assert.deepEqual([res.status, body.code], [400, 'unsupported_protocol'])
+    assert.deepEqual(h.dispatched, [])
+  })
+})
+
+describe('while the first discovery runs, sellers this request\'s own checks rule out are waited past like ones ruled out before', () => {
+  const sealed = withPolicy({ teeLevel: 'sealed' })
+  const unavailable = { ok: false, verified: false, sellerNodeVerified: false, transient: true, reason: 'timed out' }
+  /** Two requests on a buyer that just started: the first checks the sellers itself, the second goes by the verdicts that left. */
+  async function eachRequest(t: TestContext, waitMs: number, run: (h: Harness, peers: PeerInfo[], known: boolean) => Promise<void>, outcomes: Record<string, Record<string, unknown>> = everySeller): Promise<void> {
+    for (const known of [false, true]) {
+      const peers = [relaySeller]
+      const h = await startHarness(t, peers, { verifier: { require: false } })
+      attest(h, outcomes)
+      if (known) await chat(h, sealed)
+      startDiscovery(h, { waitMs, peers })
+      await run(h, peers, known)
+    }
+  }
+
+  test('one found in time serves the request', async (t) => {
+    await eachRequest(t, 5_000, async (h, peers, known) => {
+      setTimeout(() => peers.push(labSeller), 300)
+      const res = await chat(h, sealed)
+      assert.equal(res.status, 200, `known: ${known}`)
+      assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [labSeller.peerId])
+    })
+  })
+
+  test('one found that is below the level too is checked once, and the wait goes on within its one budget', async (t) => {
+    const other = makePeer('f', { input: 2, output: 2, trust: 50, capabilities: TEE_CAPS })
+    await eachRequest(t, 1_500, async (h, peers, known) => {
+      setTimeout(() => peers.push(other), 200)
+      const started = Date.now()
+      const res = await chat(h, sealed)
+      const elapsed = Date.now() - started
+      assert.deepEqual([res.status, (await teeError(res)).code], [503, 'discovery_in_progress'], `known: ${known}`)
+      assert.ok(elapsed >= 1_400 && elapsed < 2_600, `took ${elapsed} ms`)
+      assert.deepEqual(h.dispatched, [])
+    }, { ...everySeller, [other.peerId]: { sellerConfig: configTo(RELAY) } })
+  })
+
+  test('with none found it answers that it is still looking, and says that nothing was sent', async (t) => {
+    await eachRequest(t, 300, async (h, _peers, known) => {
+      const started = Date.now()
+      const res = await chat(h, sealed)
+      const error = await teeError(res)
+      assert.deepEqual([res.status, error.code, error.prompt_sent, res.headers.get('x-antseed-peer-id')], [503, 'discovery_in_progress', false, null], `known: ${known}`)
+      assert.ok(Date.now() - started >= 250)
+      assert.deepEqual(h.dispatched, [])
+    })
+  })
+
+  test('once discovery ends without one, the refusal names the TEE level', async (t) => {
+    await eachRequest(t, 5_000, async (h, _peers, known) => {
+      setTimeout(() => { (h.proxy as any)._initialDiscoveryPending = false }, 300)
+      const res = await chat(h, sealed)
+      assert.deepEqual([res.status, (await teeError(res)).code], [502, 'tee_policy_blocked'], `known: ${known}`)
+    })
+  })
+
+  test('a seller whose check could not be completed is asked once, and still named when no other turns up', async (t) => {
+    const h = await startHarness(t, [relaySeller], { verifier: { require: false } })
+    const runs = attest(h, { [relaySeller.peerId]: unavailable })
+    startDiscovery(h, { waitMs: 700, peers: [relaySeller] })
+    const res = await chat(h, sealed)
+    const error = await teeError(res)
+    assert.deepEqual([res.status, error.code], [502, 'peer_verification_failed'])
+    assert.match(error.message, /timed out/)
+    assert.deepEqual(runs, [relaySeller.peerId])
+  })
+
+  test('a request a seller has failed waits for no other', async (t) => {
+    const h = await startHarness(t, [labSeller], { verifier: { require: false } })
+    attest(h, everySeller)
+    ;(h.proxy as any)._dispatchToPeer = async () => ({ done: false, statusCode: 500, responseBody: Buffer.from('{}'), responseHeaders: {}, errorMessage: null })
+    startDiscovery(h, { waitMs: 5_000, peers: [labSeller] })
+    const started = Date.now()
+    assert.equal((await chat(h, sealed)).status, 500)
+    assert.ok(Date.now() - started < 3_000)
+  })
+
+  test('a seller discovered right before discovery finishes during cold verification still serves the request', async (t) => {
+    const peers = [relaySeller]
+    const h = await startHarness(t, peers, { verifier: { require: false } })
+    startDiscovery(h, { waitMs: 5_000, peers })
+    ;(h.proxy as any)._runVerifier = async (peer: PeerInfo) => {
+      if (peer.peerId === relaySeller.peerId) {
+        // Discovery adds the qualifying seller and completes while the cold relay check is in flight.
+        peers.push(labSeller)
+        ;(h.proxy as any)._initialDiscoveryPending = false
+        return { ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier', claims: claimsFor(configTo(RELAY)), sellerConfig: configTo(RELAY), channelBinding: h.binding.current }
+      }
+      return { ok: true, verified: true, sellerNodeVerified: true, sdk: 'antseed-verifier', claims: claimsFor(configTo(LAB)), sellerConfig: configTo(LAB), channelBinding: h.binding.current }
+    }
+    const res = await chat(h, sealed)
+    assert.equal(res.status, 200)
+    assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [labSeller.peerId])
+  })
+})
+
+test('a cached qualifying seller outside a strict route does not suppress tee_policy_blocked for the in-route seller', async (t) => {
+  const outside = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: TEE_CAPS })
+  const h = await startHarness(t, [relaySeller, outside], { verifier: { require: false } })
+  attest(h, { ...everySeller, [outside.peerId]: { sellerConfig: configTo(LAB) } })
+  const headers = withPolicy({ teeLevel: 'sealed', modelRoutes: { 'gpt-5': { peerIds: [relaySeller.peerId], strict: true } } })
+  // Cold request (outside not checked yet) and cached request (outside already proven Sealed) must agree.
+  assert.equal((await teeError(await chat(h, headers))).code, 'tee_policy_blocked')
+  ;(h.proxy as any)._checkTeeSellers([outside])
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const cached = await teeError(await chat(h, headers))
+  assert.deepEqual([cached.code, cached.availableTier], ['tee_policy_blocked', 'none'])
+  assert.deepEqual(h.dispatched, [])
+
+  // Even when the outside cached Sealed seller fails an early check (missing required parameter), the strict-route TEE refusal stays intact.
+  const inRoute = makePeer('d', { input: 1, output: 1, trust: 50, capabilities: TEE_CAPS })
+  inRoute.providerServiceCapabilities = { openai: { services: { 'gpt-5': { supportedParameters: ['seed'] } } } }
+  const outMissingSeed = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: TEE_CAPS })
+  const h2 = await startHarness(t, [inRoute, outMissingSeed], { verifier: { require: false } })
+  attest(h2, { [inRoute.peerId]: { sellerConfig: configTo(RELAY) }, [outMissingSeed.peerId]: { sellerConfig: configTo(LAB) } })
+  const seedHeaders = {
+    ...withPolicy({ teeLevel: 'sealed', modelRoutes: { 'gpt-5': { peerIds: [inRoute.peerId], strict: true } } }),
+    'x-antseed-required-parameters': 'seed',
+  }
+  const coldSeed = await chat(h2, seedHeaders)
+  assert.deepEqual([coldSeed.status, (await teeError(coldSeed)).code], [502, 'tee_policy_blocked'])
+  ;(h2.proxy as any)._checkTeeSellers([outMissingSeed])
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const cachedSeed = await chat(h2, seedHeaders)
+  assert.deepEqual([cachedSeed.status, (await teeError(cachedSeed)).code], [502, 'tee_policy_blocked'])
+  assert.deepEqual(h2.dispatched, [])
 })
 
 test('a seller outside a strict model route is never offered as the lower tier available', async (t) => {
@@ -2840,7 +3107,7 @@ test('a seller outside a strict model route is never offered as the lower tier a
   const strict = (strictRoute: boolean): Record<string, string> =>
     withPolicy({ teeLevel: 'private', modelRoutes: { 'gpt-5': { peerIds: [relaySeller.peerId], strict: strictRoute } } })
   const blocked = await teeError(await chat(h, strict(true)))
-  assert.deepEqual([blocked.code, blocked.availableTier, blocked.upstreams], ['tee_policy_blocked', 'none', ['openrouter.ai']])
+  assert.deepEqual([blocked.code, blocked.availableTier, blocked.upstreams], ['tee_policy_blocked', 'none', ['api.together.xyz']])
   // A route that only sets the order leaves the other seller usable, so there it is the nearest one.
   assert.equal((await teeError(await chat(h, strict(false)))).availableTier, 'sealed')
   const preview = await (await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: strict(true) })).json() as { candidates: Array<{ peerId: string; reasons: string[] }> }
@@ -2897,7 +3164,7 @@ test('lists under a named level hold only sellers proven to meet it, and preview
   const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({ teeLevel: 'private' }) })
   const { candidates } = await preview.json() as { candidates: Array<{ peerId: string; eligible: boolean; reasons: string[]; teeOnly?: boolean; teeTier?: string; teeUpstreams?: string[] }> }
   const byId = new Map(candidates.map((candidate) => [candidate.peerId, candidate]))
-  assert.deepEqual([byId.get(relaySeller.peerId)?.teeTier, byId.get(relaySeller.peerId)?.teeUpstreams, byId.get(relaySeller.peerId)?.eligible], ['none', ['openrouter.ai'], false])
+  assert.deepEqual([byId.get(relaySeller.peerId)?.teeTier, byId.get(relaySeller.peerId)?.teeUpstreams, byId.get(relaySeller.peerId)?.eligible], ['none', ['api.together.xyz'], false])
   assert.deepEqual(byId.get(labSeller.peerId)?.reasons, ['Sealed (TEE) only (api.openai.com); Private (TEE) requires end-to-end confidential inference'])
   assert.deepEqual([byId.get(enclaveSeller.peerId)?.teeTier, byId.get(enclaveSeller.peerId)?.eligible], ['private', true])
   assert.equal(byId.get(cheap.peerId)?.teeTier, undefined)

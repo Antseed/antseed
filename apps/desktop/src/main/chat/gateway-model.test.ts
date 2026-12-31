@@ -343,10 +343,10 @@ test('a model shows its best tier with that tier\'s upstreams, and none for sell
     const { tee: badge, teeTier, teeUpstreams, teeHasSealed, teeHasPrivate } = toChatModel({ id: 'm', peers });
     return { badge, teeTier, teeUpstreams, teeHasSealed, teeHasPrivate };
   };
-  const relay = teePeer('relay', 'none', 1, { teeUpstreams: ['openrouter.ai'] });
+  const relay = teePeer('relay', 'none', 1, { teeUpstreams: ['relay.example.com'] });
   const lab = teePeer('lab', 'sealed', 1, { teeUpstreams: ['api.anthropic.com'] });
   const sealed = teePeer('end-to-end', 'private', 1, { teeUpstreams: ['inference.example'] });
-  assert.deepEqual(tee(relay), { badge: false, teeTier: 'none', teeUpstreams: ['openrouter.ai'], teeHasSealed: undefined, teeHasPrivate: undefined });
+  assert.deepEqual(tee(relay), { badge: false, teeTier: 'none', teeUpstreams: ['relay.example.com'], teeHasSealed: undefined, teeHasPrivate: undefined });
   assert.deepEqual(tee(relay, lab), { badge: true, teeTier: 'sealed', teeUpstreams: ['api.anthropic.com'], teeHasSealed: true, teeHasPrivate: undefined });
   assert.deepEqual(tee(lab, sealed), { badge: true, teeTier: 'private', teeUpstreams: ['inference.example'], teeHasSealed: true, teeHasPrivate: true });
   // A tier on a seller that doesn't list the TEE verifier, or one this app doesn't know, says nothing.

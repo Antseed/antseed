@@ -167,9 +167,9 @@ describe('runVerify — happy path (one claim per capability)', () => {
     expect(findClaim(r, BOUND)?.ok).toBe(true)
     // provider tee is present and genuine, but informational. It is not in the required set.
     expect(findClaim(r, PROVIDER)?.ok).toBe(true)
-    // measured-image derives from the provider quote but never passes without a policy.
+    // measured-image derives from the provider quote, which runs no image on the built-in list.
     expect(findClaim(r, MEASURED)?.ok).toBe(false)
-    expect(findClaim(r, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(r, MEASURED)?.detail).toMatch(/matches no approved measurement/)
   })
 
   it('fails the provider tee when the attested provider is not where the seller sends prompts', async () => {
@@ -255,11 +255,11 @@ describe('runVerify — measured-image policy from env', () => {
     }
   })
 
-  it('still reports measured-image ok:false with no policy configured', async () => {
+  it('reports measured-image ok:false for an image not on the built-in list, with no policy configured', async () => {
     const { ctx } = makeCtx(async (nonce) => ok200(await fullBundleEvidence(nonce)))
     const r = await runVerify(ctx, okVerify)
     expect(findClaim(r, MEASURED)?.ok).toBe(false)
-    expect(findClaim(r, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(r, MEASURED)?.detail).toMatch(/matches no approved measurement/)
   })
 })
 
@@ -319,7 +319,7 @@ describe('runVerify — typed TEE facts', () => {
     }
   })
 
-  it('is fresh but not measured without a measured-image policy', async () => {
+  it('is fresh but not measured when its image is not on the built-in list', async () => {
     expect((await round()).facts).toMatchObject({ providerFreshnessBound: true, providerMeasured: false })
   })
 
@@ -363,7 +363,7 @@ describe('runVerify — typed TEE facts', () => {
   it('treats a blank policy as none', async () => {
     process.env[POLICY] = '  '
     const { result, facts } = await round()
-    expect(findClaim(result, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(findClaim(result, MEASURED)?.detail).toMatch(/matches no approved measurement/)
     expect(facts).not.toHaveProperty('malformedPolicy')
   })
 })

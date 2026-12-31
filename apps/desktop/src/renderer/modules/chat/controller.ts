@@ -143,9 +143,19 @@ const historyRefusal = (history: GatewayPrivacyMode, mode: GatewayPrivacyMode): 
 
 /** Why a chat's last request stopped, when the user can do something about it and send it again. */
 type StopNotice =
-  | { funds: { message: string; canAddFunds: boolean } }
-  /** `refusedId`: the selection it was refused on, its pin included. */
-  | { tee: NonNullable<RendererUiState['chatTeeNotice']>; refusedId: string };
+  | { funds: { message: string; canAddFunds: boolean }; refusedId: string }
+  /** `refusedId`: the selection it was refused on, its pin included. `prompt`: the text prompt that never went out, kept here since the chat's history doesn't have it. */
+  | { tee: NonNullable<RendererUiState['chatTeeNotice']>; refusedId: string; prompt?: OutgoingPrompt };
+
+type SentPrompt = { content: string; attachments: PreparedChatAttachment[] };
+
+type RequestStop = { kind: string; message: string; errorCode?: string; teeBlock?: TeePolicyBlock };
+
+/**
+ * A text prompt handed to the main process: the send it is, which its message on screen is marked
+ * with, and the selection it went out on, its pin included. `unmarkRefused`: see `clearForPrivacy`.
+ */
+type OutgoingPrompt = SentPrompt & { sendId: number; modelId: string; unmarkRefused: (stopReason: RequestStop | undefined) => void };
 
 /** `due`: to be undone as soon as it can be. Sealed's list left the chat's own selection out or had it only for funds the user lacks, or the chat had a request out. */
 type ModeMove = { from: string; to: string; due?: true };
@@ -203,7 +213,10 @@ export function initChatModule({
   type ConversationTurn = { startedAt: number; waitingForProviderSince: number | null; earlierTextBlocks: number };
   const turnsByConversation = new Map<string, ConversationTurn>();
   const streamCompletedAtByConversation = new Map<string, number>();
-  const streamFailedAtByConversation = new Map<string, number>();
+  /** The send whose failure each conversation has taken in: its answer and its error event both report it, in either order. */
+  const failedSends = new Map<string, number>();
+  /** Each conversation's latest text prompt out, until its send is over. */
+  const outgoingPrompts = new Map<string, OutgoingPrompt>();
   const localConversationMessages = new Map<string, ChatMessage[]>();
   const streamingMessagesByConversation = new Map<string, ChatMessage>();
   const pendingStreamingUiFlushes = new Set<string>();
@@ -270,7 +283,11 @@ export function initChatModule({
   function dropUnsentPrompt(convId: string, notice = stopNoticeByConversation.get(convId)): void {
     if (!notice || !('tee' in notice) || notice.tee.block.promptSent) return;
     const messages = messagesForConversation(convId);
-    if (messages.at(-1)?.role === 'user') projectConversationMessages(convId, messages.slice(0, -1), Date.now());
+    // An image's prompt has no send to be known by, but is the chat's last message for as long as its notice.
+    const kept = notice.prompt
+      ? messages.filter((message) => message.sendId !== notice.prompt!.sendId)
+      : messages.at(-1)?.role === 'user' ? messages.slice(0, -1) : messages;
+    if (kept.length < messages.length) projectConversationMessages(convId, kept, Date.now());
   }
 
   function forgetStopNotice(convId: string): void {
@@ -431,9 +448,9 @@ export function initChatModule({
     return token;
   }
   const ownsSend = (convId: string, token: number): boolean => sendOwners.get(convId) === token;
-  /** A done or error event from a send that a newer one has replaced: it must not touch the chat. */
+  /** A done or error event from a send that a newer one has replaced, even one that is over: it must not touch the chat. */
   const isStaleStreamEvent = (data: { conversationId: string; sendId?: number }): boolean =>
-    staleStreamEvent(sendOwners.get(data.conversationId), data.sendId);
+    staleStreamEvent(latestSends.get(data.conversationId), data.sendId);
   /** Output of a send that no longer holds the chat (stopped, or replaced): it must not reach the chat's reply. */
   const isStaleReplyEvent = (data: { conversationId: string; sendId?: number }): boolean =>
     staleReplyEvent(sendOwners.get(data.conversationId), data.sendId);
@@ -1454,6 +1471,7 @@ export function initChatModule({
       // messages, its funds notice and the request Try again would resend.
       localConversationMessages.delete(convId);
       stopNoticeByConversation.delete(convId);
+      outgoingPrompts.delete(convId);
       imageRetryByConversation.delete(convId);
       if (Object.hasOwn(uiState.chatPrivacyByConversation, convId)) {
         const { [convId]: _deleted, ...kept } = uiState.chatPrivacyByConversation;
@@ -1713,11 +1731,29 @@ export function initChatModule({
       const localMessages = await conversationHistory(convId);
       // Stopped while the history loaded: nothing is sent.
       if (!ownsSend(convId, token)) return;
-      const nextMessages = [...localMessages, { role: 'user' as const, content: buildUserMessageContent(content, preparedAttachments), createdAt: Date.now() }];
-      projectConversationMessages(convId, nextMessages, Date.now());
-      notifyUiStateChanged();
+      showUserPrompt(convId, localMessages, { content, attachments: preparedAttachments }, token);
       void dispatchChatRequest(convId, token, content, preparedAttachments, privacyAtSubmit);
     })();
+  }
+
+  /** Shows a prompt on its way out after the chat's `history`, marked with its send. */
+  function showUserPrompt(convId: string, history: ChatMessage[], { content, attachments }: SentPrompt, sendId: number): void {
+    const now = Date.now();
+    projectConversationMessages(convId, [...history, { role: 'user', content: buildUserMessageContent(content, attachments), createdAt: now, sendId }], now);
+    notifyUiStateChanged();
+  }
+
+  /**
+   * A prompt tried again belongs to send `sendId` from here. It is on screen already: marked with
+   * the send `refusedAs` when it never went out, else the chat's last prompt.
+   */
+  function showPromptAgain(convId: string, prompt: SentPrompt, sendId: number, refusedAs: number | undefined): void {
+    const messages = messagesForConversation(convId);
+    const shown = refusedAs === undefined
+      ? messages.map((message) => message.role).lastIndexOf('user')
+      : messages.findIndex((message) => message.sendId === refusedAs);
+    if (shown < 0) showUserPrompt(convId, messages, prompt, sendId);
+    else projectConversationMessages(convId, messages.map((message, index) => (index === shown ? { ...message, sendId } : message)), Date.now());
   }
 
   const hasReadyImage = (attachments: PreparedChatAttachment[]): boolean => attachments.some((attachment) => attachment.kind === 'image' && attachment.status === 'ready');
@@ -1731,22 +1767,36 @@ export function initChatModule({
   }
   const sendingWithoutImages = (model: ChatModel): string => `${model.label} doesn't accept images. Sending without image input for this turn.`;
 
-  type RequestStop = { kind: string; message: string; errorCode?: string; teeBlock?: TeePolicyBlock };
-
   /** A stop the user can fix and send again: neither kind is retried on its own. */
   function stopNoticeFor(stopReason: RequestStop | undefined, modelId: string): StopNotice | null {
     if (stopReason?.teeBlock) return { tee: { model: modelLabel(modelId), block: stopReason.teeBlock }, refusedId: modelId };
     const funds = fundsNoticeFromStopReason(stopReason);
-    return funds ? { funds } : null;
+    return funds ? { funds, refusedId: modelId } : null;
   }
 
   const modelLabel = (modelId: string): string => findChatModel(uiState.chatModels, modelId)?.label ?? splitPinnedModel(modelId).modelId;
   const chatModelId = (convId: string): string => findConversationSummary(convId)?.service || uiState.chatSelectedModelId;
 
-  function handleSendFailure(convId: string, result: { error?: string; stopReason?: RequestStop }): void {
-    const notice = stopNoticeFor(result.stopReason, chatModelId(convId));
+  /** Whether the prompt was refused under its TEE level before any of it went out. */
+  const refusedUnsent = (stopReason: RequestStop | undefined): boolean => stopReason?.teeBlock !== undefined && !stopReason.teeBlock.promptSent;
+
+  /**
+   * Takes in the failure of send `sendId`, once: its answer and its error event both report it, in
+   * either order. The notice names the model it went out on, whatever the chat is on by now.
+   */
+  function finishFailedSend(convId: string, sendId: number | undefined, result: { error?: string; stopReason?: RequestStop }): void {
+    if (sendId !== undefined) {
+      if (failedSends.get(convId) === sendId) return;
+      failedSends.set(convId, sendId);
+    }
+    const latest = outgoingPrompts.get(convId);
+    const sent = latest?.sendId === sendId ? latest : undefined;
+    if (sent) outgoingPrompts.delete(convId);
+    sent?.unmarkRefused(result.stopReason);
+    const notice = stopNoticeFor(result.stopReason, sent?.modelId ?? chatModelId(convId));
     if (notice) {
-      showStopNotice(convId, notice);
+      const kept = sent && 'tee' in notice && refusedUnsent(result.stopReason) ? { ...notice, prompt: sent } : notice;
+      showStopNotice(convId, stopNoticeOn(kept, chatModelId(convId)));
       return;
     }
     if (result.error === 'Request aborted' || result.error === 'Aborted' || result.stopReason?.kind === 'aborted') return;
@@ -1768,8 +1818,8 @@ export function initChatModule({
     if (ownsSend(convId, token) && catalogStale()) await refreshChatModels({ force: true });
   }
 
-  /** Try again on a text prompt: `imageRefusal` says why it can't go out on a model, `keep` leaves it one to try again. */
-  type TextRetry = { hasImages: boolean; imageRefusal: (modelId: string) => string | null; keep: () => void };
+  /** Try again on a text prompt: `imageRefusal` says why it can't go out on a model, `keep` leaves it one to try again, `leaving` runs as it goes out. */
+  type TextRetry = { hasImages: boolean; imageRefusal: (modelId: string) => string | null; keep: () => void; leaving: () => void };
 
   /** `token`: the request's ownership of the conversation (see `beginSend`); losing it cancels the request. */
   async function dispatchChatRequest(convId: string, token: number, content: string, attachments?: PreparedChatAttachment[], privacyAtSubmit?: GatewayPrivacyMode, retry?: TextRetry): Promise<void> {
@@ -1801,11 +1851,15 @@ export function initChatModule({
     // never runs with more access than is saved.
     const permissionMode = permissionModeModelId === modelId.trim() ? uiState.chatPermissionMode : undefined;
 
+    retry?.leaving();
     const requestStartedAt = Date.now();
     streamCompletedAtByConversation.delete(convId);
-    streamFailedAtByConversation.delete(convId);
-    // `sendId` comes back on the run's done and error events (see `isStaleStreamEvent`).
-    const send = () => whileOut(convId, () => bridge.chatAiSendStream!(convId, content || ' ', modelId, attachments, permissionMode, { ...privacy.outgoing, sendId: token }));
+    const send = () => {
+      failedSends.delete(convId);
+      outgoingPrompts.set(convId, { content, attachments: attachments ?? [], sendId: token, modelId, unmarkRefused: privacy.unmarkRefused });
+      // `sendId` comes back on the run's done and error events (see `isStaleStreamEvent`).
+      return whileOut(convId, () => bridge.chatAiSendStream!(convId, content || ' ', modelId, attachments, permissionMode, { ...privacy.outgoing, sendId: token }));
+    };
     try {
       let result = await send();
       // Stopped or replaced meanwhile: its answer is no send's on screen, and
@@ -1818,11 +1872,8 @@ export function initChatModule({
         result = await send();
         if (!ownsSend(convId, token)) return;
       }
-      privacy.unmarkRefused(result.stopReason);
-      // The stream-error event already reported failures that reached the stream.
-      const streamEnded = (streamCompletedAtByConversation.get(convId) ?? 0) >= requestStartedAt
-        || (streamFailedAtByConversation.get(convId) ?? 0) >= requestStartedAt;
-      if (!result.ok && !streamEnded) handleSendFailure(convId, result);
+      if (result.ok) outgoingPrompts.delete(convId);
+      else if ((streamCompletedAtByConversation.get(convId) ?? 0) < requestStartedAt) finishFailedSend(convId, token, result);
     } catch (err) {
       if (ownsSend(convId, token)) reportChatError(err, 'Request failed');
     } finally {
@@ -1882,7 +1933,7 @@ export function initChatModule({
     if (mode && allowed && privacyCovers(mode, allowed)) historyAllowedIn.set(convId, mode);
     const carried = historyAllowedIn.get(convId);
     const unmarkRefused = (stopReason: RequestStop | undefined): void => {
-      if (!stopReason?.teeBlock || stopReason.teeBlock.promptSent) return;
+      if (!refusedUnsent(stopReason)) return;
       // Consent given since then is the user's latest word, and stays.
       if (allowed && historyAllowedIn.get(convId) === carried) historyAllowedIn.set(convId, allowed);
       const { [convId]: current, ...others } = uiState.chatPrivacyByConversation;
@@ -1906,7 +1957,7 @@ export function initChatModule({
     return true;
   }
 
-  function lastUserMessage(convId: string): { content: string; attachments: PreparedChatAttachment[] } | null {
+  function lastUserMessage(convId: string): SentPrompt | null {
     const messages = messagesForConversation(convId);
     const last = [...messages].reverse().find((message) => message.role === 'user');
     if (!last) return null;
@@ -1968,7 +2019,9 @@ export function initChatModule({
       void runImageRequest(convId, imageRequest, privacyAtSubmit, token, { notice, refusal: editRefusal });
       return;
     }
-    const last = lastUserMessage(convId);
+    const unsent = 'tee' in notice ? notice.prompt : undefined;
+    // One that never went out is not in the chat's history: the last prompt there may be an older one.
+    const last = unsent ?? ('tee' in notice && !notice.tee.block.promptSent ? null : lastUserMessage(convId));
     if (!last) return;
     const hasImages = hasReadyImage(last.attachments);
     const writtenFor = 'refusedId' in notice ? notice.refusedId : chatModelId(convId);
@@ -1994,7 +2047,12 @@ export function initChatModule({
     clearChatNotices();
     if (textOnly) showChatError(sendingWithoutImages(textOnly));
     const token = beginSend(convId);
-    void dispatchChatRequest(convId, token, last.content, last.attachments.length > 0 ? last.attachments : undefined, privacyAtSubmit, { hasImages, imageRefusal, keep: () => keepRetry(token) });
+    void dispatchChatRequest(convId, token, last.content, last.attachments.length > 0 ? last.attachments : undefined, privacyAtSubmit, {
+      hasImages,
+      imageRefusal,
+      keep: () => keepRetry(token),
+      leaving: () => showPromptAgain(convId, last, token, unsent?.sendId),
+    });
   }
 
   function dismissFundsNotice(): void {
@@ -2610,7 +2668,6 @@ export function initChatModule({
       // Keep whatever already streamed in — users never lose visible content
       // because the stream didn't finish; the error shows below it.
       keepStreamedPart(data.conversationId);
-      streamFailedAtByConversation.set(data.conversationId, Date.now());
 
       if (data.conversationId === uiState.chatActiveConversation) {
         // Clear the waiting flag even if the error beat chat:ai-stream-start.
@@ -2621,8 +2678,8 @@ export function initChatModule({
         setConversationSending(data.conversationId, false);
         if (data.conversationId !== uiState.chatActiveConversation) notifyUiStateChanged();
       }
+      finishFailedSend(data.conversationId, data.sendId ?? latestSends.get(data.conversationId), { error: data.error, ...(stopReason ? { stopReason } : {}) });
       if (isAbort) return;
-      handleSendFailure(data.conversationId, { error: data.error, ...(stopReason ? { stopReason } : {}) });
       appendSystemLog(`AI Chat error (${stopReason?.kind ?? 'unknown'}): ${data.error}`);
     });
   }

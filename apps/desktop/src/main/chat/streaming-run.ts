@@ -225,14 +225,15 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     permissionModeInput?: unknown,
     options: OutgoingPrivacy = {},
   ): Promise<StreamingRunResult> => {
-    // Terminal events name the send they end, so a late one can't end a newer send.
     // The refusal the run's latest request got under its TEE level, once there is a run.
     let latestTeeBlock: () => TeePolicyBlock | null = () => null;
+    let startPrompt = (): void => undefined;
     const classifyRunFailure = (error: unknown, message: string, stopReason: 'error' | 'aborted'): ChatStreamStopReason => {
       const reason = classifyGatewayFailure(error, message, stopReason);
       const teeBlock = reason.kind === 'aborted' ? null : latestTeeBlock();
       return teeBlock ? teePolicyStopReason(teeBlock, reason.statusCode) : reason;
     };
+    // Terminal events name the send they end, so a late one can't end a newer send.
     const sendTag = sendTagOf(options);
     const emitChatStreamError = (payload: ChatStreamErrorPayload): void => emitStreamError({ ...payload, ...sendTag });
     // Every event of this run's reply names its send too, so a stopped run's
@@ -250,6 +251,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       return { ok: false, error: 'Empty message' };
     }
 
+    const modelChoiceBefore = store.latestModelChoice(conversationId);
     const existingRun = activeRunsByConversation.get(conversationId);
     if (existingRun) {
       appendSystemLog(
@@ -360,6 +362,24 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
+    let terminalStreamFailure: ChatStreamStopReason | null = null;
+    let beforePrompt: string | null = null;
+    let activeRun: ActiveRun | null = null;
+    const isRunCancelled = (): boolean => signal.aborted
+      || activeRun?.aborted === true
+      || (activeRun !== null && activeRunsByConversation.get(conversationId) !== activeRun);
+    const unsentTurnExtension = (pi: ExtensionAPI) => {
+      // Pi may first compact the earlier turns. That is done by now and stays: the prompt starts here.
+      pi.on('before_agent_start', () => {
+        if (isRunCancelled()) return;
+        beforePrompt = sessionManager.getLeafId();
+        startPrompt();
+      });
+      // A refused or stopped prompt is not summarized: that would send it or keep a cancelled run going.
+      pi.on('session_before_compact', () => (
+        isRunCancelled() || (terminalStreamFailure && refusedUnsent(terminalStreamFailure)) ? { cancel: true } : undefined
+      ));
+    };
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
@@ -414,7 +434,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       agentDir: CHAT_AGENT_DIR,
       settingsManager,
       additionalSkillPaths: resolveBundledChatSkillPaths(),
-      extensionFactories: [toolApprovalExtension],
+      extensionFactories: [unsentTurnExtension, toolApprovalExtension],
       systemPrompt: buildVprSystemPrompt(userSystemPrompt, chatWorkspaceDir, permissionMode),
     });
     await resourceLoader.reload();
@@ -477,7 +497,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let streamDone = false;
     let pendingAssistantMessage: AiChatMessage | null = null;
     let terminalStreamError: string | null = null;
-    let terminalStreamFailure: ChatStreamStopReason | null = null;
     let automaticRetryAttempted = false;
     let automaticRetrySucceeded = false;
     let hadPartialOutput = false;
@@ -804,6 +823,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     });
 
     const run: ActiveRun = { conversationId, session, unsubscribe };
+    activeRun = run;
     if (!registerActiveRun(activeRunsByConversation, run, signal)) {
       // Stopped during session setup: a newer run may own this chat now, so
       // this one tears down only what it made and sends nothing.
@@ -848,23 +868,37 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       })).catch(() => {});
     }
 
-    const beforePrompt = sessionManager.getLeafId();
+    beforePrompt = sessionManager.getLeafId();
     /** A prompt no seller got stays out of the history later requests carry: the window keeps it, for Try again. */
     const takeBackUnsent = (reason: ChatStreamStopReason): void => {
-      if (refusedUnsent(reason)) takeBackTurn(sessionManager, beforePrompt);
+      if (!refusedUnsent(reason)) return;
+      session.abortCompaction();
+      // A newer run on this chat writes to the same file: its turn stays the latest.
+      if (activeRunsByConversation.get(conversationId) !== run) return;
+      takeBackTurn(sessionManager, beforePrompt);
+      // A model picked while the prompt was out was saved on the turn just taken back.
+      const modelChoice = store.latestModelChoice(conversationId);
+      if (modelChoice && modelChoice !== modelChoiceBefore) sessionManager.appendModelChange(GATEWAY_PROVIDER_ID, modelChoice.modelId);
     };
     try {
       // The last check before anything is sent or any tool can run: a Stop
-      // during session setup lands here.
-      if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+      // during session setup lands here, and the wrapper below enforces it again
+      // after any pre-prompt compaction finishes.
+      if (isRunCancelled()) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+      const rawAgentPrompt = session.agent.prompt;
+      session.agent.prompt = ((...promptArgs: unknown[]) => {
+        if (isRunCancelled()) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+        return Reflect.apply(rawAgentPrompt, session.agent, promptArgs);
+      }) as typeof session.agent.prompt;
       const promptText = [trimmedMessage, attachmentPromptText].filter((part) => part.length > 0).join('\n\n');
       const chatRun = trackChatRun(endpoint.origin, (peerId, servedModel) => {
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
         answeringPeerId = peerId;
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
-      }, (teeBlock) => {
+      }, (teeBlock, onPromptStart) => {
         latestTeeBlock = teeBlock;
+        startPrompt = onPromptStart;
         return session.prompt(promptText || ' ', { images: effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined });
       });
       await chatRun.result;

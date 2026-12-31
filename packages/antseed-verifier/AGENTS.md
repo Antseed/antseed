@@ -16,7 +16,7 @@ TEE attestation as one plugin: the default export is the buyer verifier and `pro
 | Evidence caps register before `seller-bound`. Evidence set outside the collect loop also sets `evidenceConfigKey`. | review only |
 | A `report_data` scheme outside the frozen registry fails. | `src/report-data.test.ts` |
 | A claim outside `PROVIDER_CLAIMS_MENU` never passes. | `src/caps/provider-claims.test.ts` |
-| With no buyer policy, measured-image reports `ok: false`. Read the verdict's `ok`, not each claim. | `src/verifier.test.ts` |
+| With no buyer policy, measured-image checks the built-in list in `src/approved-provider-measurements.ts`, the only provider-specific data here; a buyer policy replaces it, and a malformed one reports `ok: false`. An entry with `origins` needs the origin a verified seller node vouches for. Read the verdict's `ok`, not each claim. | `src/approved-provider-measurements.test.ts`, `src/verifier.test.ts` |
 | A version bump changes `package.json`, `src/verifier.ts`, `src/prover.ts` and the registry pin together. | review only |
 | Verifier and claim ids match `packages/node/src/verification/tee-status.ts`. Vendored types match `packages/node/src/interfaces/plugin.ts`. | review only |
 | The node quote binds the buyer's own connection; no binding (WebRTC) or another session's quote fails. The prover omits the node cap rather than mint it unbound. | `src/caps/tee-tdx.test.ts`, `src/prover-binding.test.ts` |
