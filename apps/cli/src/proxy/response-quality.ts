@@ -346,7 +346,7 @@ function finishReasonOfEvent(event: Json, protocol: StreamProtocol | null): Fini
  * end event: a finish reason on each of a chat stream's choices, a chat
  * stream's `[DONE]`, Anthropic's stop reason or `message_stop`, or the
  * Responses API's last event, with no more of the answer after it; also one
- * with nothing but blank lines, comments and lines that carry no data, or with some of the
+ * with nothing but blank lines, comments, `ping` events and lines that carry no data, or with some of the
  * answer in an event clients cannot read), `empty` (ended with
  * no text, refusal or tool call, and not cut at the output cap), `no_events`
  * (no complete event with a JSON payload at all) or `answered`. A stream in a
@@ -481,7 +481,8 @@ type LineReading = {
  * arrived. A body that is not SSE is not read, and counts as an answer.
  */
 export class SseStreamTracker {
-  private readonly sse: boolean
+  /** It is read as an event stream. */
+  readonly sse: boolean
   private readonly decoder = new TextDecoder('utf-8', { fatal: false })
   private readonly lineScanner = new SseLineScanner()
   private readonly choices = new ChatChoices()
@@ -515,8 +516,10 @@ export class SseStreamTracker {
   private unread = false
   /** It had a blank line, a comment or a field that brings no data (`event`, `id`, `retry`, an empty `data`). */
   private sawMetadata = false
-  /** It had any other line. */
+  /** It had any other line, but for those of a heartbeat. */
   private sawOther = false
+  /** The event being read has such a line. */
+  private otherInEvent = false
   /** Some of the answer came in an event with broken JSON, or with no blank line after it: clients drop it. */
   private lostEvent = false
   /** `LineReading.open` of the last event read by its lines. */
@@ -617,6 +620,7 @@ export class SseStreamTracker {
     this.noteField()
     this.finishCurrentDataLine(false)
     this.consumePendingEvent(name, false)
+    this.sawOther ||= this.otherInEvent
     this.data.reset()
     this.line.reset()
     this.lines = null
@@ -772,7 +776,7 @@ export class SseStreamTracker {
       ? SSE_FIELDS.some((field) => field.startsWith(name))
       : name === 'data' ? noData : SSE_FIELDS.includes(name))
     if (bringsNothing) this.sawMetadata = true
-    else this.sawOther = true
+    else this.otherInEvent = true
   }
 
   /** The data of the event being read, decoded. */
@@ -789,6 +793,8 @@ export class SseStreamTracker {
   private dispatch(): void {
     const name = this.eventName.trim()
     this.consumePendingEvent(name, true)
+    this.sawOther ||= this.otherInEvent
+    this.otherInEvent = false
     this.eventName = ''
     this.paddedName = false
     this.dataLineCount = 0
@@ -807,6 +813,12 @@ export class SseStreamTracker {
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
     if (pending?.kind === 'json') {
+      if (isHeartbeat(pending.event, name)) {
+        // As a comment: it says that the stream is open, and nothing of the answer.
+        this.sawMetadata = true
+        this.otherInEvent = false
+        return
+      }
       if (isStreamError(pending.event)) this.hasError = true
       if (closed) {
         this.feedEvent(pending.event, name)
@@ -1007,6 +1019,11 @@ export function clientReadsFailure(protocol: ServiceApiProtocol | null, name: st
   if (hasErrorDetail(event['error'])) return true
   return (protocol === 'openai-responses' || protocol === null) && isStreamErrorType(event['type'])
     && [event['message'], event['code'], event['response']].some((part) => hasErrorDetail(part))
+}
+
+/** The Messages API's `ping`, named by its type or, without one, by its `event:` line, with no part of an answer and no error in it. */
+function isHeartbeat(event: Json, eventName: string): boolean {
+  return (event['type'] ?? eventName) === 'ping' && protocolOf(event) === null && !isStreamError(event)
 }
 
 /** One parsed event with its type: its own, or the one its `event:` line gives it (`typeFromEventName`). */

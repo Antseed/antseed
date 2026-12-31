@@ -1421,6 +1421,12 @@ export class GatewayStore {
     )
   }
 
+  /** Why the answer of a finished request did not reach the client that asked for it again. Its status, which says how the buyer answered, stays. */
+  recordDeliveryError(tag: string, error: RequestError): void {
+    this._stmt('UPDATE gateway_requests SET error_code = ?, error_message = ? WHERE tag = ?')
+      .run(error.code?.slice(0, MAX_ERROR_CODE) || null, error.message?.slice(0, MAX_ERROR_MESSAGE) || null, tag)
+  }
+
   /** Seller, speed, end user and video job of a request; null fields leave what is stored. */
   recordRequestOutcome(tag: string, outcome: RequestOutcome): void {
     const router = outcome.router ?? null

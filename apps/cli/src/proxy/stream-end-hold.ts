@@ -38,8 +38,9 @@ function isBroken(data: string): boolean {
 /**
  * Passes a stream on to a client of `protocol` event by event, and holds back its end, with all that comes after,
  * until its reader knows how the stream went on. The client is told of one failure at most, and nothing after it.
- * Line breaks come out as LF; `rewrite` gives each event as the client gets it. An event whose JSON is broken is a
- * failure, unless `failsOnBroken` is false: it then passes on as it is.
+ * Line breaks come out as LF; `rewrite` gives each event as the client gets it, from its text and its fields as they
+ * were read (`whole`: its data as one object). An event whose JSON is broken is a failure, unless `failsOnBroken` is
+ * false: it then passes on as it is.
  */
 export class StreamEndHold {
   /** The client was told that the stream failed. */
@@ -59,7 +60,7 @@ export class StreamEndHold {
 
   constructor(
     private readonly protocol: ServiceApiProtocol,
-    private readonly rewrite: (block: string) => string = (block) => `${block}\n\n`,
+    private readonly rewrite: (block: string, event: ParsedSseEvent | null, whole: Json | null) => string = (block) => `${block}\n\n`,
     private readonly failsOnBroken = true,
   ) {}
 
@@ -81,8 +82,8 @@ export class StreamEndHold {
         return out + this.fail(SELLER_DID_NOT_FINISH)
       }
       if (ending === 'end') this.holding = this.scanner.dropComments = true
-      if (!this.holding) out += this.rewrite(block)
-      else if (event) this.held += this.rewrite(block)
+      if (!this.holding) out += this.rewrite(block, event, whole)
+      else if (event) this.held += this.rewrite(block, event, whole)
     }
     if (this.held.length + this.scanner.pendingLength <= MAX_HELD_CHARS) return out
     this.overflowed = true
@@ -101,7 +102,9 @@ export class StreamEndHold {
   fail(error: StreamError): string {
     if (this.failed) return ''
     this.noteFailure()
-    return this.rewrite(streamErrorEvent(this.protocol, error).trimEnd())
+    const block = streamErrorEvent(this.protocol, error).trimEnd()
+    const event = parseSseBlock(block)
+    return this.rewrite(block, event, event && parseJsonObject(event.data))
   }
 
   /** As `fail`, once nothing more comes: a last event that tells of the failure itself, and only lacks its blank line, passes on instead. */
@@ -116,7 +119,7 @@ export class StreamEndHold {
   private passFailure(block: string, event: ParsedSseEvent, whole: Json | null): string {
     if (!whole || !clientReadsFailure(this.protocol, event.event, whole)) return this.fail(SELLER_DID_NOT_FINISH)
     this.noteFailure()
-    return this.rewrite(block)
+    return this.rewrite(block, event, whole)
   }
 
   private noteFailure(): void {

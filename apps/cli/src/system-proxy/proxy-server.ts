@@ -3,7 +3,7 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
-import { detectRequestServiceApiProtocol, isStreamError, parseJsonObject, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
+import { detectRequestServiceApiProtocol, isStreamError, parseJsonObject, parseSseBlock, SseBlockScanner, type ParsedSseEvent } from '@antseed/api-adapter'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -1002,7 +1002,7 @@ export class ConversationSseAdapter {
 
 export class ResponsesSseNormalizer {
   /** The buyer's trailer can still say the reply failed after its last event. */
-  private readonly hold = new StreamEndHold('openai-responses', (block) => this.normalizeBlock(block))
+  private readonly hold = new StreamEndHold('openai-responses', (block, frame, parsed) => this.normalizeBlock(block, frame, parsed))
   /** Nothing of the reply has arrived. */
   private nothing = true
   /** Reads the reply until its first event: one that ends before it may be of another format, or have nothing in it. */
@@ -1030,10 +1030,8 @@ export class ResponsesSseNormalizer {
     return out.length > 0 ? [Buffer.from(out, 'utf8')] : []
   }
 
-  private normalizeBlock(block: string): string {
-    const frame = parseSseBlock(block)
+  private normalizeBlock(block: string, frame: ParsedSseEvent | null, parsed: Record<string, unknown> | null): string {
     const event = frame?.event?.trim()
-    const parsed = frame ? parseJsonObject(frame.data) : null
     if (!frame || !event) {
       return `${block}\n\n`
     }

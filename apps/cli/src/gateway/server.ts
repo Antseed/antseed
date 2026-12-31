@@ -1079,6 +1079,15 @@ export class GatewayServer {
           const protocol = detectRequestServiceApiProtocol({ path: request.requestPath, headers: {} })
           const onOverflow = (error: StreamError): void => {
             this._log(`gateway could not pass on a stream: key=${key.id} tag=${tag} (${error.message})`)
+            if (finished) {
+              // A retry got an answer that is recorded and settled already: only its delivery failed.
+              try {
+                this._options.store.recordDeliveryError(tag, error)
+              } catch (storeError) {
+                this._log(`gateway could not record request ${tag}: ${errorMessage(storeError)}`)
+              }
+              return
+            }
             finishOverflowed = () => {
               gatewayError = error
               finish!(502, buyerRequestId, status)
@@ -1092,7 +1101,7 @@ export class GatewayServer {
               clientClosed = true
               closedByClient()
               upstream.destroy()
-            }, protocol, onOverflow) ?? null
+            }, { protocol, onOverflow }) ?? null
           }
           const abortUpstreamStream = (detail?: string): void => {
             if (finished || upstreamInterrupted || clientClosed || upstreamRes.complete) return

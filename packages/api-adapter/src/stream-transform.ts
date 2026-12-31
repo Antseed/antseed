@@ -169,15 +169,22 @@ export function createStreamingAdapter(
     requestId: string,
     message: string,
     code: string | null = null,
+    rest: Uint8Array = new Uint8Array(0),
   ): SerializedHttpResponseChunk[] => {
     if (ending !== null) return [];
     ending = 'error';
-    unexplained = true;
-    return renderer.render(
-      [{ type: 'response_error', message, code, explained: false }],
-      { requestId, data: new Uint8Array(0), done: true },
-      ending,
-    );
+    const events: CanonicalStreamEvent[] = [];
+    let failure: CanonicalStreamEvent & { type: 'response_error' } = { type: 'response_error', message, code, explained: false };
+    for (const event of normalizer.feed({ requestId, data: rest, done: false })) {
+      if (event.type === 'response_done') break;
+      if (event.type === 'response_error') {
+        failure = event;
+        break;
+      }
+      events.push(event);
+    }
+    unexplained = !failure.explained;
+    return renderer.render([...events, failure], { requestId, data: new Uint8Array(0), done: true }, ending);
   };
 
   return {

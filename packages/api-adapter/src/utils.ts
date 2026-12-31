@@ -19,8 +19,10 @@ export interface StreamingResponseAdapter {
   /**
    * Ends an unfinished translated stream with an explicit protocol-native error event carrying
    * `message` (and optional `code`). Returns `[]` if the stream already reached a terminal state.
+   * `rest`: the last of the stream. The client gets what it carries up to its end, and the error in place of that
+   * end; an error in it before its end is told instead.
    */
-  failStream?(requestId: string, message: string, code?: string | null): SerializedHttpResponseChunk[];
+  failStream?(requestId: string, message: string, code?: string | null, rest?: Uint8Array): SerializedHttpResponseChunk[];
   /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and

@@ -649,6 +649,7 @@ test('how a stream ended for its client', () => {
   const choices = (count: number) => Array.from({ length: count }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'hi' }, finish_reason: null }] })}\n\n`).join('')
   const oversized = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'x'.repeat(5 * 1024 * 1024) } }] })}\n\n`
 
+  const ping = namedFrame({ type: 'ping' })
   const cases: Array<[label: string, body: string, ending: string]> = [
     ['chat, whole', half + stop + done, 'finished'],
     ['chat, whole with a usage chunk', half + stop + usage + done, 'finished'],
@@ -669,6 +670,15 @@ test('how a stream ended for its client', () => {
     ['Messages, an empty stop reason', messages + stopReason(''), 'cut_off'],
     ['Messages, more text after the stop reason', messages + stopReason('end_turn') + messages, 'cut_off'],
     ['Messages, half and [DONE]', messages + done, 'cut_off'],
+    ['Messages, only a ping', ping, 'cut_off'],
+    ['Messages, pings and comments', ping + ': keepalive\n\n' + ping, 'cut_off'],
+    ['Messages, a ping with no blank line after it', ping.trimEnd(), 'cut_off'],
+    ['Messages, a ping with no type in its data', 'event: ping\ndata: {}\n\n', 'cut_off'],
+    ['Messages, a ping with an error of null', ping.replace('}', ',"error":null}'), 'cut_off'],
+    ['Messages, a ping before a whole answer', ping + messages + ping + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],
+    ['chat, a ping before a whole answer', ping + half + stop + done, 'finished'],
+    ['a ping and another format', ping + 'data: {"progress":1}\n\n', 'unknown'],
+    ['a ping and text that is no event', ping + 'hello\n\n', 'unknown'],
     ['Responses, whole', responses + completed, 'finished'],
     ['Responses, incomplete', responses + namedFrame({ type: 'response.incomplete', response: { status: 'incomplete', output: [] } }), 'finished'],
     ['Responses, half and [DONE]', responses + done, 'cut_off'],
@@ -789,7 +799,7 @@ test('how a stream ended for its client', () => {
 
   // What cannot be judged is still not held against its seller; keepalives alone are, as in a translated stream.
   for (const body of [choices(65), oversized, half + oversized]) assert.equal(classifySellerStream(summarize(body), false), 'other')
-  assert.equal(classifySellerStream(summarize(': keepalive\n\n'), false), 'unfinished')
+  for (const body of [': keepalive\n\n', ping]) assert.equal(classifySellerStream(summarize(body), false), 'unfinished')
   assert.equal(classifySellerStream(summarize(': keepalive\n\n'), true), 'other', 'the client left first')
 })
 

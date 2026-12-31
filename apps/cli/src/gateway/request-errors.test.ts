@@ -915,6 +915,10 @@ test('an HTTP/1.0 client that leaves once it is told of more than the gateway ho
         })
       })
       const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+      const finishes: string[] = []
+      const finish = accounting.finish.bind(accounting)
+      accounting.finish = (tag) => { finishes.push(tag); finish(tag) }
+      let before: Awaited<ReturnType<typeof waitForFinishedRequest>> | undefined
       const logs: string[] = []
       const onLog = (line: string): void => { logs.push(line) }
       const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000, onLog })
@@ -944,8 +948,9 @@ test('an HTTP/1.0 client that leaves once it is told of more than the gateway ho
             first.end(body)
           })
           for (let i = 0; i < 200 && !logs.some((line) => line.includes('kept for its retry')); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
-          if (answered) assert.equal((await waitForFinishedRequest(store)).status, 200)
+          if (answered) before = await waitForFinishedRequest(store)
         }
+        if (answered) assert.deepEqual([before?.status, before?.errorCode], [200, null])
         // Reads until it is told, then hangs up.
         const reply = await new Promise<string>((resolve, reject) => {
           let text = ''
@@ -965,7 +970,11 @@ test('an HTTP/1.0 client that leaves once it is told of more than the gateway ho
         assert.equal(reply.split('"error"').length - 1, 1, 'told once')
         const recorded = await waitForFinishedRequest(store)
         assert.equal(recorded.status, answered ? 200 : 502)
-        assert.equal(recorded.errorCode, answered ? null : 'buyer_stream_limit')
+        assert.equal(recorded.errorCode, 'buyer_stream_limit')
+        assert.equal(recorded.errorMessage, 'Response exceeded local stream buffer limit')
+        // The buyer's answer stays recorded and settled as it was: only its delivery failed.
+        if (answered) assert.deepEqual(recorded, { ...before, errorCode: recorded.errorCode, errorMessage: recorded.errorMessage })
+        assert.equal(finishes.length, 1, 'finished once')
         for (let i = 0; i < 200 && streamResume.size > 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
         assert.equal(streamResume.size, 0, 'a retry does not get the failed answer again')
         assert.equal(logs.filter((line) => line.includes('Response exceeded local stream buffer limit')).length, 1, 'logged once')

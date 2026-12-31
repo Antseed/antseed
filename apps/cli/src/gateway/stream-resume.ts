@@ -39,6 +39,14 @@ export interface StreamResumeOptions {
   pid?: number
 }
 
+/** How the client of a stream is told that its answer failed. */
+export interface StreamFailureHandling {
+  /** The API the client asked over. */
+  protocol: ServiceApiProtocol | null
+  /** See `StreamFailureReport`; called for whichever client is being served. */
+  onOverflow: (error: StreamError) => void
+}
+
 /** What the gateway can pause and resume: the buyer's response. */
 export interface StreamSource {
   /** The headers it came with: they say whether it may end with a stream error trailer. */
@@ -125,12 +133,11 @@ export class StreamResumeStore {
    * Starts keeping a streamed answer. `abandon` cancels the generation; it is
    * called when the client stays away past the grace period. Null when the
    * same request is already streaming (two identical requests at once are
-   * delivered as before, each to its own client). `protocol`: the API the client asked over. `onOverflow`: see
-   * `StreamFailureReport`, for whichever client is being served.
+   * delivered as before, each to its own client).
    */
-  start(fingerprint: string, tag: string, status: number, headers: http.OutgoingHttpHeaders, source: StreamSource, abandon: () => void, protocol: ServiceApiProtocol | null = null, onOverflow: (error: StreamError) => void = () => {}): ResumableStream | null {
+  start(fingerprint: string, tag: string, status: number, headers: http.OutgoingHttpHeaders, source: StreamSource, abandon: () => void, failures: StreamFailureHandling = { protocol: null, onOverflow: () => {} }): ResumableStream | null {
     if (this._closing || this._streams.has(fingerprint)) return null
-    const stream = new ResumableStream(this, fingerprint, tag, status, headers, source, abandon, protocol, onOverflow)
+    const stream = new ResumableStream(this, fingerprint, tag, status, headers, source, abandon, failures)
     this._streams.set(fingerprint, stream)
     return stream
   }
@@ -227,8 +234,7 @@ export class ResumableStream {
     private readonly _headers: http.OutgoingHttpHeaders,
     private readonly _source: StreamSource,
     private readonly _abandon: () => void,
-    private readonly _protocol: ServiceApiProtocol | null,
-    private readonly _onOverflow: (error: StreamError) => void,
+    private readonly _failures: StreamFailureHandling,
   ) {}
 
   /** A dropped stream that is still recorded in full. */
@@ -388,9 +394,9 @@ export class ResumableStream {
   }
 
   private _reportTo(res: http.ServerResponse): StreamFailureReport {
-    return new StreamFailureReport(res, this._headers, this._protocol, (error) => {
+    return new StreamFailureReport(res, this._headers, this._failures.protocol, (error) => {
       this._overflowed = true
-      this._onOverflow(error)
+      this._failures.onOverflow(error)
     })
   }
 
