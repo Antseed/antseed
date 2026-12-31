@@ -39,7 +39,7 @@ Find the error code or symptom, then apply the fix. API errors from the gateway 
 | `503 routing_policy_unavailable`, `503 buyer_policy_unsupported` | The key has a policy that restricts sellers, and the buyer can't apply it. | Upgrade the buyer to the gateway's version, and run both with the same data dir. |
 | `400 previous_response_not_found` | The buyer doesn't know a response with this `previous_response_id` that this API key got: another key got it, it is no longer among the newest 10,000, its seller can't continue it now, or it is from before an upgrade (see [below](#400-previous_response_not_found-after-an-upgrade)) or [a move to a server](/docs/gateway/migrate#stored-responses). | Send the whole conversation in `input`. |
 | `400 unsupported_parameter` on `conversation`, `input`, `tools` or `prompt` | An API key can't use what is stored at a provider: a conversation, an item or file (an `item_reference`, an `image_generation_call` without its `result`, or a `file_id` or `container_id` in it, as in a `code_interpreter_call`), a file, vector store, container or skill a tool names, or a prompt. | Send the whole conversation in `input`, every item in full, and a file as its data (`file_data`) or URL (`file_url`, `image_url`). Send a `code_interpreter_call` as text (its code and output), let a tool make its own container, and send a prompt's text in `instructions`. |
-| `503 chat_isolation_unavailable` | The buyer did not confirm that it keeps the chats and stored responses of this gateway's API keys apart: it is older than the gateway, or has another control secret. A gateway that finds such a buyer running does not start, and prints the same reason (`gateway-key-scope`). | Upgrade the buyer to the gateway's version and restart it with the gateway's data dir, then start the gateway. |
+| `503 chat_isolation_unavailable` | The buyer did not confirm that it keeps the chats and stored responses of this gateway's API keys apart: it is older than the gateway, or has another control secret. The gateway logs a warning when it starts in front of such a buyer (`gateway-key-scope`). Its console and `/healthz` stay up, but it refuses every chat completions, messages and responses request. | Upgrade the buyer to the gateway's version and restart it with the gateway's data dir. The gateway checks again on each request and needs no restart. |
 
 Requests the gateway refuses itself (an invalid key, a disallowed model, a spent budget) are not added to the request log.
 
@@ -59,7 +59,7 @@ An API key can only continue a response (`previous_response_id`) that the buyer 
 - **Before you upgrade the gateway**, let the clients that chain with `previous_response_id` finish their conversations.
 - **Or have the client handle the error**: on `previous_response_not_found`, send the whole conversation in `input` without `previous_response_id`, then chain from the new response.
 
-Clients that send the whole conversation with each request are not affected.
+Clients that send the whole conversation with each request have no such chain to lose. A request that still names something stored at a provider, such as a `file_search` tool with `vector_store_ids`, gets `400 unsupported_parameter` instead: see [its row above](#api-errors).
 
 ### A provider doesn't find a stored response
 

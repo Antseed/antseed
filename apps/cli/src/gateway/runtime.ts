@@ -7,7 +7,7 @@ import { DEFAULT_MAX_PER_REQUEST_USDC, GatewayAccounting } from './accounting.js
 import { loadOrCreateControlSecret, recordGatewayBuyerPort } from './buyer-control.js'
 import { createKeyWalletReader } from './key-wallet.js'
 import { fetchComparableRetailPrices } from '../retail-prices.js'
-import { requireKeyScopeSupport } from './buyer-capability-probe.js'
+import { warnWithoutKeyScope } from './buyer-capability-probe.js'
 import { BuyerPolicyProbe } from './buyer-policy-probe.js'
 import { parseBaseUnits, parseUsdToUsdc } from './money.js'
 import { GatewayServer, type GatewayServerOptions, type GatewayTopupOptions } from './server.js'
@@ -172,7 +172,6 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
       throw new Error('No active API keys. Create one with `antseed gateway key create --label <name>`.')
     }
     controlSecret = loadOrCreateControlSecret(options.dataDir)
-    await requireKeyScopeSupport({ port: buyerPort, controlSecret })
   } catch (error) {
     store.close()
     throw error
@@ -320,6 +319,9 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   const clearBuyerPortRecord = recordGatewayBuyerPort(options.dataDir, buyerPort)
   spendFeed.start()
   alerts.start()
+  // Beside the start, not before it: a buyer that is too old only has its chat requests refused.
+  const buyerCheck = new AbortController()
+  void warnWithoutKeyScope({ port: buyerPort, controlSecret, signal: buyerCheck.signal, onLog: log })
   // Network top-ups nobody asks about again are still settled, and booked, once the chain decides them.
   const resolveTopups = (): void => {
     void networkSettlement.resolvePending().catch((error: unknown) => log(`gateway top-up resolver: ${errorMessage(error)}`))
@@ -336,6 +338,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     store,
     console: consoleHandler,
     stop: async () => {
+      buyerCheck.abort()
       clearInterval(topupResolver)
       policyProbe.stop()
       clearBuyerPortRecord()

@@ -10,7 +10,6 @@ import { AuthDb } from '../../../gateway/auth/db.js'
 import { loadConfig } from '../../../config/loader.js'
 import { portInUse } from '../../../gateway/bundle.js'
 import { loadOrCreateControlSecret, runningGatewayBuyerPort } from '../../../gateway/buyer-control.js'
-import { requireKeyScopeSupport } from '../../../gateway/buyer-capability-probe.js'
 import { probeBuyerPolicySupport } from '../../../gateway/buyer-policy-probe.js'
 import { GatewayBuyer, superviseAttachedBuyer } from '../../../gateway/buyer-process.js'
 import { defaultBuyerClient, type BuyerClient } from '../../../gateway/console-api/handlers/network-buyer.js'
@@ -297,9 +296,7 @@ const BUYER_START_WAIT_MS = 60_000
 /**
  * Starts a buyer for the gateway on `buyerPort` and stops it when the
  * gateway stops (`gateway start`, `tunnel start`), unless one is already running there (started by hand, a
- * service or the desktop app), which the gateway then uses. Throws when the
- * buyer can't keep the gateway's API keys apart; one that was already running
- * is left as it is, since the gateway can't tell what runs it.
+ * service or the desktop app), which the gateway then uses.
  */
 export async function startGatewayBuyer(
   buyerPort: number,
@@ -317,9 +314,7 @@ export async function startGatewayBuyer(
     buyer.start()
     return buyer
   }
-  const secret = loadOrCreateControlSecret(globalOptions.dataDir)
   if (await portInUse(buyerPort)) {
-    await requireKeyScopeSupport({ port: buyerPort, controlSecret: secret })
     log(`using the buyer already running on port ${buyerPort}`)
     // Shutdown runs last-registered first, and the gateway registers after this
     // returns, so it stops before any buyer started here.
@@ -338,16 +333,10 @@ export async function startGatewayBuyer(
   setupShutdownHandler(() => buyer.stop())
   // Serve once the buyer answers the gateway, so the first requests do not
   // fail; a slow start (a long peer lookup) only delays the gateway so long.
-  const probe = { buyerPort, secret }
+  const probe = { buyerPort, secret: loadOrCreateControlSecret(globalOptions.dataDir) }
   const deadline = Date.now() + BUYER_START_WAIT_MS
   while (Date.now() < deadline && await probeBuyerPolicySupport(probe) === 'unknown') {
     await new Promise((resolve) => setTimeout(resolve, 500))
-  }
-  try {
-    await requireKeyScopeSupport({ port: buyerPort, controlSecret: secret })
-  } catch (error) {
-    await buyer.stop()
-    throw error
   }
   return buyer
 }

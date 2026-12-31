@@ -1,5 +1,6 @@
 import * as http from 'node:http'
 import type { Socket } from 'node:net'
+import { setTimeout as delay } from 'node:timers/promises'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, GATEWAY_KEY_SCOPE_CAPABILITY } from '../proxy/spend-attribution.js'
 import { GATEWAY_CONTROL_HEADER } from '../routing-policy/policy.js'
 
@@ -46,6 +47,9 @@ export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOption
   return { agent, capabilities }
 }
 
+/** What a buyer announces and the connection it did so on; null when it answers anything else. */
+type ProbeAnswer = { socket: Socket; capabilities: string[] } | null | 'unreachable'
+
 /** What the buyer announces, also when its connection is closed by now. The caller destroys the `agent` it does not use. */
 async function askCapabilities({ port, controlSecret, signal, timeoutMs = PROBE_DEADLINE_MS }: BuyerCapabilityProbeOptions): Promise<BoundBuyer & { socket: Socket } | null | 'unreachable'> {
   if (signal?.aborted) return 'unreachable'
@@ -65,11 +69,11 @@ async function askCapabilities({ port, controlSecret, signal, timeoutMs = PROBE_
     return baseCreate(connOptions, callback)
   }) as typeof agent.createConnection
   try {
-    const answer = await new Promise<{ socket: Socket; capabilities: string[] } | null | 'unreachable'>((resolve) => {
+    const answer = await new Promise<ProbeAnswer>((resolve) => {
       let settled = false
       let probe: http.ClientRequest | null = null
       let probeResRef: http.IncomingMessage | null = null
-      const settle = (value: { socket: Socket; capabilities: string[] } | null | 'unreachable'): void => {
+      const settle = (value: ProbeAnswer): void => {
         if (settled) return
         settled = true
         clearTimeout(deadline)
@@ -137,24 +141,27 @@ async function askCapabilities({ port, controlSecret, signal, timeoutMs = PROBE_
 }
 
 /**
- * For the start of a gateway: throws when the buyer that runs on `port` does
- * not keep the gateway's API keys apart, so every chat request would be
- * refused. A buyer that never answers is no reason: it may start later, and
- * each request asks it again. One that has answered without confirming has to
- * confirm in time.
+ * For the start of a gateway: logs once when the buyer that runs on `port` does
+ * not keep the gateway's API keys apart. The gateway runs all the same, for its
+ * console and health checks, and asks the buyer again for each chat request,
+ * which it refuses until the buyer confirms. A buyer that never answers is not
+ * logged: it may start later. One that has answered without confirming has a
+ * few seconds to confirm.
  */
-export async function requireKeyScopeSupport({ port, controlSecret }: { port: number; controlSecret: string }): Promise<void> {
+export async function warnWithoutKeyScope({ port, controlSecret, signal, onLog }: { port: number; controlSecret: string; signal: AbortSignal; onLog: (message: string) => void }): Promise<void> {
   const deadline = Date.now() + CONFIRM_WAIT_MS
   let answered = false
   for (let left = CONFIRM_WAIT_MS; left > 0; left = deadline - Date.now()) {
-    const buyer = await askCapabilities({ port, controlSecret, timeoutMs: Math.min(left, PROBE_DEADLINE_MS) })
+    const buyer = await askCapabilities({ port, controlSecret, signal, timeoutMs: Math.min(left, PROBE_DEADLINE_MS) })
     if (buyer !== 'unreachable') {
       buyer?.agent.destroy()
       if (buyer?.capabilities.includes(GATEWAY_KEY_SCOPE_CAPABILITY)) return
       answered = true
     } else if (!answered) return
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(CONFIRM_RETRY_MS, deadline - Date.now()))))
+    await delay(Math.max(0, Math.min(CONFIRM_RETRY_MS, deadline - Date.now())), undefined, { signal }).catch(() => {})
+    if (signal.aborted) return
   }
-  throw new Error(`The buyer on port ${port} can't serve this gateway: it did not confirm that it keeps the chats and stored responses of the gateway's API keys apart (${GATEWAY_KEY_SCOPE_CAPABILITY}). `
-    + 'It is older than the gateway, or has another control secret. First upgrade the buyer and restart it with the same --data-dir as the gateway, then start the gateway.')
+  onLog(`WARNING: the buyer on port ${port} did not confirm that it keeps the chats and stored responses of this gateway's API keys apart (${GATEWAY_KEY_SCOPE_CAPABILITY}). `
+    + 'It is older than the gateway, or has another control secret. Every chat completions, messages and responses request gets 503 chat_isolation_unavailable '
+    + 'until you upgrade the buyer and restart it with the same --data-dir as the gateway.')
 }
