@@ -19,8 +19,8 @@ import {
   withoutAgentTools,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createSseEventBuffer, isEventStream, parseSSEResponse, readEvent, type ReadText, type SseEventBuffer } from './sse-parser.js';
-import { AgentCallFilter } from './agent-calls.js';
+import { createSseEventBuffer, isEventStream, parseSSEResponse, type ReadText, type SseEventBuffer } from './sse-parser.js';
+import { AgentCallFilter, filterStream } from './agent-calls.js';
 import { AnswerEnd, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
@@ -70,10 +70,10 @@ interface ModelCall {
   response: SerializedHttpResponse;
   requestBody: Uint8Array;
   end: AnswerEnd;
-  /** Takes the calls of the agent's tools out of its stream. The last call has none. */
-  calls?: AgentCallFilter;
-  /** What the buyer may see of its stream from the first of those calls on, not sent yet. */
-  rest: ReadText[];
+  /** Takes the calls of the agent's tools out of its stream. */
+  calls: AgentCallFilter;
+  /** What the buyer may see of its stream from the first of those calls on, not sent yet. The last call has none: it sends all as it comes. */
+  rest?: ReadText[];
   isRetry: boolean;
 }
 
@@ -297,20 +297,18 @@ export async function runAgentLoopStream(
     end.event(visible(text));
   };
   /** A stream that a provider only returned, without its calls of the agent's tools. */
-  const filtered = (response: SerializedHttpResponse, calls: AgentCallFilter): SerializedHttpResponse => {
-    const buffer = createSseEventBuffer();
-    const events = [...buffer.push(response.body), ...buffer.flush()].flatMap((event) => calls.push(event));
-    events.push(...calls.flush());
+  const filtered = (response: SerializedHttpResponse): SerializedHttpResponse => {
+    const { events, calls } = filterStream(response.body, format);
     return calls.hasAgentCall ? { ...response, body: encoder.encode(events.map(({ text }) => visible(text)).join('')) } : response;
   };
   /** End the loop with a call's response. One without events, after the stream began, is delivered as events. The buyer gets what its stream still hides, without the calls of the agent's tools. */
   const finish = ({ response, end, calls, rest, isRetry }: ModelCall): SerializedHttpResponse => {
-    if (calls?.hasAgentCall) {
+    if (rest && calls.hasAgentCall) {
       for (const event of rest) send(event, end);
       end.marker({ requestId: req.requestId, data: new Uint8Array(0), done: true });
     }
     if (!streamHeaders || end.isUsed || (usage.calls === 0 && !isRetry)) {
-      const shown = calls && !end.isUsed && isEventStream(response.body) ? filtered(response, calls) : response;
+      const shown = !end.isUsed && isEventStream(response.body) ? filtered(response) : response;
       // The buyer checks the seller's signature against the headers its stream began with.
       const result = usage.finish(streamHeaders ? { ...shown, headers: streamHeaders } : shown, end, response);
       if (end.jsonStart) {
@@ -330,14 +328,13 @@ export async function runAgentLoopStream(
     const requestOf = (stream: boolean): SerializedHttpRequest => ({ ...req, body: encoder.encode(JSON.stringify({ ...body, stream })) });
     const begin = (): Pick<ModelCall, 'end' | 'calls' | 'rest'> & { sink: EventSink } => {
       const end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
-      const calls = isLast ? undefined : new AgentCallFilter(format);
-      const rest: ReadText[] = [];
+      const calls = new AgentCallFilter(format);
+      const rest: ReadText[] | undefined = isLast ? undefined : [];
       const forward = (event: ReadText): void => {
-        if (calls?.hasAgentCall) rest.push(event);
+        if (rest && calls.hasAgentCall) rest.push(event);
         else send(event, end);
       };
-      const event = (text: string): void => (calls ? calls.push(text) : [{ text, read: readEvent(text) }]).forEach(forward);
-      return { end, calls, rest, sink: { event, flush: () => calls?.flush().forEach(forward), isHidden: () => calls?.hasAgentCall ?? false } };
+      return { end, calls, rest, sink: { event: (text) => calls.push(text).forEach(forward), flush: () => calls.flush().forEach(forward), isHidden: () => rest !== undefined && calls.hasAgentCall } };
     };
     const streamed = requestOf(true);
     const { sink, ...call } = begin();
@@ -379,7 +376,8 @@ export async function runAgentLoopStream(
     }
 
     const action = inspectResponse(responseBody, format);
-    if (action.type === 'done') {
+    // What the loop parsed is the first choice of chat, with one call for each index. The filter sees every call.
+    if (action.type === 'done' || filterStream(call.response.body, format).calls.callsBuyerTool) {
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls to run)`);
       return finish(call);
     }

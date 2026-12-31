@@ -1,4 +1,4 @@
-import { eventText, isFailureType, isFragment, isItem, readEvent, resultOf, withPayload, type Item, type ReadText, type SseEvent } from './sse-parser.js';
+import { createSseEventBuffer, eventText, isFailureType, isFragment, isItem, readEvent, resultOf, withPayload, type Item, type ReadText, type SseEvent } from './sse-parser.js';
 import { chatCallName, hasCallName, isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 
 /** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. */
@@ -29,7 +29,7 @@ class AnswerParts {
     return this._parts.has(key);
   }
 
-  /** Whether one of `keys` is that of a call of the agent's. */
+  /** Whether one of `keys` stands for a call of the agent's. */
   isAgents(keys: string[]): boolean {
     return keys.some((key) => this._parts.get(key)?.isAgents === true);
   }
@@ -241,15 +241,27 @@ export class AgentCallFilter {
     }
     if (this._format === 'openai-responses') {
       const result = resultOf(payload);
-      const stripped = stripInternalToolCalls(result, this._format);
-      // The whole output can leave out a name that an event before it gave.
-      const output = Array.isArray(stripped.output) ? (stripped.output as unknown[]) : [];
-      const left = output.filter((item) => !(isItem(item) && item.type === 'function_call' && !hasCallName(item.name) && answer.isAgents(idsOf(item.id, item.call_id))));
-      const shown = left.length < output.length ? { ...stripped, output: left } : stripped;
+      // The whole output can leave out a name that an event before it gave, and the ids too: then the place tells the call.
+      const isUnnamed = (item: unknown, at: number): item is Item => {
+        if (!isItem(item) || item.type !== 'function_call' || hasCallName(item.name)) return false;
+        const ids = idsOf(item.id, item.call_id);
+        return answer.isAgents(ids.length > 0 ? ids : placeKey(at));
+      };
+      const output = Array.isArray(result.output) ? (result.output as unknown[]) : [];
+      const named = output.some(isUnnamed) ? { ...result, output: output.map((item, at) => (isUnnamed(item, at) ? { ...item, name: TOOL_PREFIX } : item)) } : result;
+      const shown = stripInternalToolCalls(named, this._format);
       if (shown === result) return payload;
       return result === payload ? shown : { ...payload, response: shown };
     }
     const endsForAgent = answer.hasAgentCall && !answer.callsBuyerTool && isItem(payload.delta) && payload.delta.stop_reason === 'tool_use';
     return endsForAgent ? { ...payload, delta: { ...(payload.delta as Item), stop_reason: 'end_turn' } } : payload;
   }
+}
+
+/** A whole stream without the calls of the agent's tools, and the filter that read it. */
+export function filterStream(body: Uint8Array, format: RequestFormat): { events: ReadText[]; calls: AgentCallFilter } {
+  const calls = new AgentCallFilter(format);
+  const buffer = createSseEventBuffer();
+  const events = [...buffer.push(body), ...buffer.flush()].flatMap((event) => calls.push(event));
+  return { events: [...events, ...calls.flush()], calls };
 }

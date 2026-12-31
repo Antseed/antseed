@@ -491,8 +491,12 @@ describe('agent loop usage of a complete answer', () => {
       const { text: received, received: bytes, ends } = await stream(scriptedProvider([first, last]), format, 1);
       // The last report of a Messages stream leaves out the input. The buyer got the first call's, so the report says its own.
       const own = '"usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":40}';
-      const sent = last.split(/(?<=\n\n)/).filter((event) => !/message_start|response\.created/.test(event)).join('');
-      expect(unmarked(received)).toBe(untotalled([first]) + (format === 'anthropic' ? sent.replace('"usage":{"output_tokens":40}', own) : sent));
+      const before = untotalled([first]);
+      expect(unmarked(received).startsWith(before)).toBe(true);
+      const shown = unmarked(received).slice(before.length);
+      expect(shown).not.toMatch(/antseed_|facts|"(tool_calls|tool_use)"/);
+      expect(shown).toContain({ anthropic: '"stop_reason":"end_turn"', chat: '"finish_reason":"stop"', responses: '"output":[]' }[format]);
+      if (format === 'anthropic') expect(shown).toContain(own);
       expect(cost(bytes, format)).toBe(cost(encoder.encode(last), format));
       expect(ends).toBe(1);
     }

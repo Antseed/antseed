@@ -12,7 +12,7 @@
 | Rule | Enforced by |
 | --- | --- |
 | The agent's prompt comes first. The buyer's system prompt follows, wrapped as client context. | `src/system-prompt.test.ts` |
-| A response mixing internal and buyer tool calls ends the loop and the internal call is not run, because a re-prompt would leave the buyer's call without a result. | `src/provider.test.ts`, `src/tools.test.ts` |
+| A response mixing internal and buyer tool calls ends the loop and the internal call is not run, because a re-prompt would leave the buyer's call without a result. In chat that is a call in any choice: the loop parses only the first one, so it asks `AgentCallFilter` before it runs a tool. | `src/provider.test.ts`, `src/tools.test.ts`, `src/usage-regressions.test.ts` |
 | Discovery metadata is forwarded one field at a time, so a new `Provider` field needs its own line in `provider.ts`. | `src/provider.test.ts` |
 | Sellers run `runAgentLoopStream`, not the buffered loop: the node passes stream callbacks on every request, and each round sets `stream: true`. | review only |
 | Any path other than chat completions or responses is handled as Anthropic format. | review only |
@@ -29,7 +29,7 @@
 ## Traps
 
 - Discovery fields were dropped twice (`serviceCapabilities`, `serviceUnitBillingModels`), so agent sellers announced no capabilities or unit billing. Forward every new `Provider` field.
-- After the last tool round, also with `maxIterations: 0`, both loops make one more call. Nothing runs a tool after it, so `withoutAgentTools` takes the `antseed_*` tools out, or forbids tools if the buyer sent none. Its events are not checked for calls of the agent's tools, but go through the usage accounting (`AnswerEnd`) like those of every other call: counts bounded, the total in the last report.
+- After the last tool round, also with `maxIterations: 0`, both loops make one more call. Nothing runs a tool after it, so `withoutAgentTools` takes the `antseed_*` tools out, or forbids tools if the buyer sent none. An upstream can call them all the same, so its events go through `AgentCallFilter` and the usage accounting (`AnswerEnd`) like those of every other call: calls of the agent's tools hidden, counts bounded, the total in the last report. No tool round can follow it, so what comes after such a call is sent at once.
 - A buyer pays for four times the output limit of its request. A tool round starts only if there is room for it and for an answer after it, both of full length (`hasRoomForRound`), so an agent whose calls write much gets fewer rounds than `maxIterations`. Never lower the output limit of a call instead: any call can turn out to be the answer.
 - If `handleRequestStream` throws before the buyer has a part of the answer, the loop retries through `inner.handleRequest` and ends like any other answer: as events if the stream began, with the opening event if the buyer has the headers only, else as the retry returned it. After a part of the answer it sends a failure event and does not retry; the call after the last tool round throws there.
 - No answer of an agent reports more input or output than a buyer counts for one request (`boundedUsage` in `packages/buyer-core/src/estimated-usage.ts`, called in `src/usage.ts`), not even in an early event such as `message_start`: buyer and seller bill by the largest report of a stream. Raising that bound raises what agents claim, and buyers already released would refuse it: raise it only for buyers that say they accept more.

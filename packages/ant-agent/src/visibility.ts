@@ -1,6 +1,6 @@
 import { ChatReasoningReader } from '@antseed/api-adapter';
-import { AgentCallFilter } from './agent-calls.js';
-import { createSseEventBuffer, isItem, parseObject, resultOf, type Item } from './sse-parser.js';
+import { filterStream } from './agent-calls.js';
+import { isItem, parseObject, resultOf, type Item } from './sse-parser.js';
 import { chatCallName, isBuyerCallName, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 /** Where a part of an answer, or a piece of one that is streamed, has what a buyer can read. The reasoning of chat is read apart: it can be sealed. */
@@ -68,11 +68,9 @@ export function isAnswer(text: string, format: RequestFormat): boolean {
     payloads = [stripInternalToolCalls(json, format)];
     if (payloads[0] === json) return true;
   } else {
-    const filter = new AgentCallFilter(format);
-    const events = createSseEventBuffer();
-    const shown = [...events.push(new TextEncoder().encode(text)), ...events.flush()].flatMap((event) => filter.push(event));
-    payloads = [...shown, ...filter.flush()].flatMap(({ read }) => read.payloads);
-    if (!filter.callsAgentTool || filter.callsBuyerTool) return true;
+    const { events, calls } = filterStream(new TextEncoder().encode(text), format);
+    if (!calls.callsAgentTool || calls.callsBuyerTool) return true;
+    payloads = events.flatMap(({ read }) => read.payloads);
   }
   const parts = format === 'openai' ? chatParts(payloads) : payloads.flatMap((payload) => (format === 'openai-responses' ? responsesParts(payload) : [payload.content, payload.content_block, payload.delta]));
   return parts.some(isShown);

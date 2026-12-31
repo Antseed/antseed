@@ -880,15 +880,15 @@ describe('ant-agent usage and framing regressions', () => {
   const eventsIn = (text: string) => [...text.matchAll(/^data: (\{.*)$/gm)].map(([, json]) => JSON.parse(json!) as { type: string; index?: number; delta?: Record<string, unknown>; content_block?: Record<string, unknown> });
   const whole = { name: 'antseed_lookup', json: '{"word":"answer"}' };
 
-  /** What the agent answers when its last call streams `last`, after `rounds` tool rounds, by a provider that sends its events and by one that only returns them. */
-  async function lastAnswers(path: string, round: string, last: string) {
+  /** What the agent answers when its last call streams `last`, after `rounds` tool rounds, by a provider that sends its events and by one that only returns them. `isForced` if no round may follow it. */
+  async function lastAnswers(path: string, round: string, last: string, isForced = false) {
     return Promise.all([0, 1].flatMap((rounds) => [scripted, returning].map(async (provide) => {
       const bodies = [...(rounds ? [round] : []), last];
       const { inner, requests } = recording(provide === scripted ? scripted(bodies.map((body) => ({ body }))) : returning(bodies));
       const req = makeReq(path);
       const chunks: Uint8Array[] = [];
       let ends = 0;
-      const returned = await new AntAgentProvider(inner, withLookup).handleRequestStream!(req, { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); if (chunk.done) ends += 1; } });
+      const returned = await new AntAgentProvider(inner, withLookup, isForced ? { maxIterations: rounds } : {}).handleRequestStream!(req, { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); if (chunk.done) ends += 1; } });
       const text = decoder.decode(returned.body);
       if (provide === scripted) expect(decoder.decode(Buffer.concat(chunks))).toBe(text);
       expect(ends).toBe(provide === scripted ? 1 : 0);
@@ -1310,19 +1310,73 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
-  it('a chat call of the agent\'s tool that is named after its opening runs', async () => {
-    for (const parts of [
-      [{ index: 0, id: 'call_1' }, { index: 0, function: { name: 'antseed_lookup', arguments: '{"word":' } }, { index: 0, function: { arguments: '"answer"}' } }],
-      [{ index: 0, function: { name: 'antseed_lookup' } }, { index: 0, id: 'call_1', function: { arguments: '{"word":"answer"}' } }],
-      [{ index: 0, id: 'call_1', function: { name: 'antseed_lookup', arguments: '{"word":' } }, { index: 0, id: 'call_1', function: { arguments: '"answer"}' } }],
+  /** A chat stream of tool call `parts` that ends to call them: a chunk for each, with the parts of the first choice, the second and so on. */
+  const callParts = (parts: Record<string, unknown>[][]) => sse([
+    ...parts.map((choices): [null, unknown] => [null, { id: 'c1', choices: choices.map((part, index) => ({ index, delta: { tool_calls: [part] }, finish_reason: null })) }]),
+    [null, { id: 'c1', choices: Array.from({ length: Math.max(...parts.map(({ length }) => length)) }, (_, index) => ({ index, delta: {}, finish_reason: 'tool_calls' })) }],
+    [null, chatEvent(null, { usage: { prompt_tokens: 1500, completion_tokens: 20 } })], [null, '[DONE]'],
+  ]);
+  const callPart = (index: number, id: string, name: string, args: string) => ({ index, id, type: 'function', function: { name, arguments: args } });
+
+  it.each<[string, Record<string, unknown>[][]]>([
+    ['in another choice', [[callPart(0, 'a', 'antseed_lookup', '{}'), callPart(0, 'b', 'buyer_weather', '{}')]]],
+    ['in another choice, next to one of the agent\'s in parts', [[callPart(0, 'a', 'antseed_lookup', '{"word":'), callPart(0, 'b', 'buyer_weather', '{}')], [{ index: 0, id: 'a', function: { arguments: '"answer"}' } }]]],
+    ['before one of the agent\'s with the same index', [[callPart(0, 'b', 'buyer_weather', '{}')], [callPart(0, 'a', 'antseed_lookup', '{}')]]],
+    ['before one of the agent\'s with the same index, in parts', [[callPart(0, 'b', 'buyer_weather', '{}')], [callPart(0, 'a', 'antseed_lookup', '{"word":')], [{ index: 0, id: 'a', function: { arguments: '"answer"}' } }]]],
+    ['after one of the agent\'s with the same index and id', [[callPart(0, 'a', 'antseed_lookup', '')], [callPart(0, 'a', 'buyer_weather', '{"word":"Paris"}')]]],
+    ['before one of the agent\'s with the same index and id', [[callPart(0, 'a', 'buyer_weather', '')], [callPart(0, 'a', 'antseed_lookup', '{"word":"Paris"}')]]],
+    ['that opens with a blank name', [[callPart(0, 'a', 'antseed_lookup', '{}')], [callPart(1, 'b', ' ', '')], [callPart(1, 'b', 'buyer_weather', '{}')]]],
+  ])('a chat stream with a call of the buyer\'s tool %s runs no tool of the agent\'s', async (_name, parts) => {
+    lookup.mockClear();
+    for (const { rounds, text, price } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts(parts))) {
+      expect(text).toContain('buyer_weather');
+      expect(text).toContain('"finish_reason":"tool_calls"');
+      expect(text).not.toContain('antseed_');
+      expect(price).toBe(4800 + rounds * 3300);
+    }
+    // Only the calls of the two rounds before ran.
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it('a JSON chat answer with a call of the buyer\'s tool in another choice runs no tool of the agent\'s', async () => {
+    const choice = (index: number, name: string) => ({ index, message: { role: 'assistant', content: null, tool_calls: [{ id: `call_${index}`, type: 'function', function: { name, arguments: '{}' } }] }, finish_reason: 'tool_calls' });
+    const last = { body: JSON.stringify({ id: 'c1', choices: [choice(0, 'antseed_lookup'), choice(1, 'buyer_weather')], usage: { prompt_tokens: 1500, completion_tokens: 20 } }), stream: false };
+    const req = makeReq(PATHS.chat);
+    const callbacks = { onResponseStart: () => {}, onResponseChunk: () => {} };
+    lookup.mockClear();
+    for (const { body } of [
+      await new AntAgentProvider(scripted([last]), withLookup).handleRequest(req),
+      await new AntAgentProvider(scripted([last]), withLookup).handleRequestStream!(req, callbacks),
     ]) {
+      expect(decoder.decode(body)).toContain('buyer_weather');
+      expect(decoder.decode(body)).not.toContain('antseed_');
+      expect(cost(req.body, body)).toBe(4800);
+    }
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('a chat call of the agent\'s tool that opens with a blank name runs once its id comes again with the name', async () => {
+    for (const provide of [(bodies: string[]) => scripted(bodies.map((body) => ({ body }))), returning]) {
       lookup.mockClear();
-      const { inner, requests } = recording(scripted([{ body: chatOf(parts.map((part) => ({ tool_calls: [part] })), { isAlone: true, reason: 'tool_calls' }) }, { body: chatAnswer }]));
-      const { body } = await new AntAgentProvider(inner, withLookup).handleRequestStream!(makeReq(PATHS.chat), { onResponseStart: () => {}, onResponseChunk: () => {} });
-      expect(lookup.mock.calls).toEqual([[{ word: 'answer' }]]);
-      expect((requests[1]!.messages as unknown[]).slice(-2)).toMatchObject([{ tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'antseed_lookup', arguments: '{"word":"answer"}' } }] }, { role: 'tool', tool_call_id: 'call_1' }]);
+      const provider = new AntAgentProvider(provide([callParts([[callPart(0, 'a', ' ', '')], [callPart(0, 'a', 'antseed_lookup', '{}')]]), chatAnswer]), withLookup);
+      const { body } = await provider.handleRequestStream!(makeReq(PATHS.chat), { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(lookup.mock.calls).toEqual([[{}]]);
       expect(decoder.decode(body)).toContain('It is 42.');
     }
+  });
+
+  it.each<[string, Record<string, unknown>[]]>([
+    ['is named after its id', [{ index: 0, id: 'call_1' }, { index: 0, function: { name: 'antseed_lookup', arguments: '{"word":"answer"}' } }]],
+    ['is named before its id', [{ index: 0, function: { name: 'antseed_lookup' } }, { index: 0, id: 'call_1', function: { arguments: '{"word":"answer"}' } }]],
+    ['has its id in every part', [callPart(0, 'call_1', 'antseed_lookup', '{"word":'), { index: 0, id: 'call_1', function: { arguments: '"answer"}' } }]],
+  ])('a chat call of the agent\'s tool that %s ends the loop, is hidden and costs only its own model call', async (_name, parts) => {
+    lookup.mockClear();
+    for (const { text, price } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts(parts.map((part) => [part])))) {
+      expect(text).not.toMatch(/antseed_|"answer|"finish_reason":"tool_calls"/);
+      expect(text).toContain('"finish_reason":"stop"');
+      expect(price).toBe(4800);
+    }
+    expect(lookup).toHaveBeenCalledTimes(2);
   });
 
   // What the model wrote for the agent's tool. No part of it may reach the buyer.
@@ -1372,15 +1426,56 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
-  it('the end of a Responses stream does not list a call of the agent\'s tool that only an event before it named', async () => {
+  it.each<[string, ('id' | 'call_id')[]]>([['both its ids', []], ['only its call id', ['id']], ['only its item id', ['call_id']], ['no id', ['id', 'call_id']]])('the end of a Responses stream does not list a call of the agent\'s tool that only an event before it named, with %s', async (_name, without) => {
+    const listed = (item: Record<string, unknown>) => Object.fromEntries(Object.entries(item).filter(([field]) => !(without as string[]).includes(field)));
     const { name: _buyers, ...unnamedBuyers } = buyerItem;
     const named = (at: number, { id, name, arguments: args }: typeof agentItem) => ['response.function_call_arguments.done', { type: 'response.function_call_arguments.done', item_id: id, output_index: at, name, arguments: args }] as [string, unknown];
-    const last = sse([itemEvent('added', 0, { ...unnamed, arguments: '' }), named(0, agentItem), itemEvent('added', 1, { ...unnamedBuyers, arguments: '' }), named(1, buyerItem), responsesEnd([unnamed, unnamedBuyers])]);
-    for (const { rounds, text, price } of await lastAnswers(PATHS.responses, responsesOf(lookupCall), last)) {
-      expect(text).not.toMatch(new RegExp(`${SECRET}|antseed_|call_1"|fc_1"`));
-      expect(eventsIn(text).at(-1)).toMatchObject({ response: { output: [unnamedBuyers] } });
-      expect(price).toBe((rounds + 1) * 3300);
+    const opened = (at: number, item: Record<string, unknown>) => itemEvent('added', at, { ...item, arguments: '' });
+    for (const last of [
+      sse([opened(0, unnamed), named(0, agentItem), opened(1, unnamedBuyers), named(1, buyerItem), responsesEnd([listed(unnamed), listed(unnamedBuyers)])]),
+      sse([opened(0, unnamedBuyers), named(0, buyerItem), opened(1, unnamed), named(1, agentItem), responsesEnd([listed(unnamedBuyers), listed(unnamed)])]),
+    ]) {
+      for (const isForced of [false, true]) {
+        for (const { rounds, text, price } of await lastAnswers(PATHS.responses, responsesOf(lookupCall), last, isForced)) {
+          expect(text).not.toMatch(new RegExp(`${SECRET}|antseed_|call_1"|fc_1"`));
+          expect(eventsIn(text).at(-1)).toMatchObject({ response: { output: [listed(unnamedBuyers)] } });
+          expect((eventsIn(text).at(-1) as unknown as { response: { output: unknown[] } }).response.output).toHaveLength(1);
+          expect(price).toBe((rounds + 1) * 3300);
+        }
+      }
     }
+  });
+
+  it.each<[string, 'chat' | 'responses' | 'messages', string, number]>([
+    ['Responses, a call that is named with its arguments', 'responses', namedLate('antseed_lookup')[0], 4800],
+    ['Responses, a call', 'responses', responsesOf(agentItem), 3300],
+    ['chat, a call in the older field', 'chat', chatOf([{ function_call: { name: 'antseed_lookup', arguments: `{"word":"${SECRET}"}` } }], { isAlone: true, reason: 'function_call' }), 4800],
+    ['chat, a call', 'chat', callParts([[callPart(0, 'a', 'antseed_lookup', `{"word":"${SECRET}"}`)]]), 4800],
+    ['Messages, a call', 'messages', messagesStream([{ ...whole, json: `{"word":"${SECRET}"}` }], 'tool_use'), 4800],
+  ])('the stream after the last tool round hides a call of the agent\'s tool that the upstream makes all the same, and runs nothing: %s', async (_name, format, last, price) => {
+    lookup.mockClear();
+    for (const answer of await lastAnswers(PATHS[format], streamedRounds[format](), last, true)) {
+      expect(answer.text).not.toMatch(new RegExp(`${SECRET}|antseed_|"(tool_calls|function_call|tool_use)"`));
+      expect(answer.price).toBe(price);
+    }
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it('the stream after the last tool round sends the rest of an answer as it comes, also after a call of the agent\'s tool', async () => {
+    const texts: string[] = [];
+    const start: SerializedHttpResponse = { requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
+    const parts = [sse([chatOpen(0, 'antseed_lookup', SECRET)]), sse([said]), sse(chatEnd('tool_calls'))];
+    const inner: Provider = { ...scripted([]), handleRequestStream: async (req, callbacks) => {
+      callbacks.onResponseStart(start);
+      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(parts[0]! + parts[1]!), done: false });
+      expect(texts.join('')).toContain('It is');
+      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(parts[2]), done: true });
+      return { ...start, body: encoder.encode(parts.join('')) };
+    } };
+    const { body } = await new AntAgentProvider(inner, withLookup, { maxIterations: 0 }).handleRequestStream!(makeReq(PATHS.chat), { onResponseStart: () => {}, onResponseChunk: ({ data }) => { texts.push(decoder.decode(data)); } });
+    expect(texts.join('')).toBe(decoder.decode(body));
+    expect(texts.join('')).not.toMatch(new RegExp(`${SECRET}|antseed_`));
+    expect(texts.join('')).toContain('"finish_reason":"stop"');
   });
 
   it('text and an upstream\'s error next to a call of the agent\'s tool still reach the buyer', async () => {

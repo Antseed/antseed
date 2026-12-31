@@ -137,8 +137,9 @@ export function inspectResponse(
   responseBody: Record<string, unknown>,
   format: RequestFormat,
 ): LoopAction {
-  // Also a call of the buyer's that is cut off: the buyer has to see it.
-  const hasBuyerCalls = listToolCalls(responseBody, format).some((call) => !isInternal(call));
+  // Also a call of the buyer's that is cut off, or in another choice of chat: the buyer has to see it.
+  const answers = format === 'openai' && Array.isArray(responseBody.choices) ? responseBody.choices.map((choice) => ({ choices: [choice] })) : [responseBody];
+  const hasBuyerCalls = answers.some((answer) => listToolCalls(answer, format).some((call) => !isInternal(call)));
   const internalCalls = hasBuyerCalls ? [] : runnableCalls(responseBody, format).map(({ id, name, arguments: args }) => ({ id, name, arguments: args }));
   return internalCalls.length > 0 ? { type: 'continue', internalCalls } : { type: 'done' };
 }

@@ -226,29 +226,30 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
       id?: string;
       type?: string;
       function?: { name?: string; arguments?: string };
-      custom?: { name?: string };
     }[] | undefined;
 
     if (deltaCalls) {
       for (const tc of deltaCalls) {
-        const known = toolCalls[tc.index];
-        // Its id, name and arguments can come in any part of a call. Another id under the same index is another call.
-        const call = known && (!tc.id || !known.id || tc.id === known.id) ? known : { id: '', type: 'function', function: { name: '', arguments: '' } };
-        call.id ||= tc.id ?? '';
-        call.type = tc.type ?? call.type;
-        call.function.name ||= tc.function?.name ?? tc.custom?.name ?? '';
-        call.function.arguments += tc.function?.arguments ?? '';
-        toolCalls[tc.index] = call;
+        if (tc.id) {
+          toolCalls[tc.index] = {
+            id: tc.id,
+            type: tc.type ?? 'function',
+            function: {
+              name: tc.function?.name ?? '',
+              arguments: tc.function?.arguments ?? '',
+            },
+          };
+        } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
+          toolCalls[tc.index]!.function.arguments += tc.function.arguments;
+        }
       }
     }
   }
 
   const message: Record<string, unknown> = { role: 'assistant' };
-  // A call without an id can't be answered.
-  const calls = toolCalls.filter((call) => call.id !== '');
-  if (calls.length > 0) {
+  if (toolCalls.length > 0) {
     message.content = content || null;
-    message.tool_calls = calls;
+    message.tool_calls = toolCalls;
   } else {
     message.content = content;
   }
