@@ -3,7 +3,7 @@ import pkg from '../../../../package.json' with { type: 'json' }
 import { requireCurrentVerifier } from '../../../verifier/release-check.js'
 import { verifierRuleOverrides } from '../../../verifier/verifier-compat.js'
 import type { Command } from 'commander'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { canonicalHashBytes32, queryProfileHash, type KbfReferenceV1 } from '@antseed/fingerprints'
 import { VERIFIER_VERDICT, modelHash, serviceHash } from '@antseed/node/payments'
@@ -20,7 +20,6 @@ import {
   modelAuditSellersDirectory,
   modelReferencesDirectory,
   readVerifierRunManifest,
-  readVerifierStatus,
   writeEpochAuditSummary,
   writeModelAuditReports,
   writeModelAuditSummary,
@@ -1410,18 +1409,10 @@ export async function runVerifierRound(
         const giveUpEpochState: EpochState | null = needEpochRetryMaterial
           ? await loadEpochState(evidenceDir, epoch, testTiming)
           : null
-        const previousStatus = needEpochRetryMaterial ? await readVerifierStatus(evidenceDir) : null
-        const interruptedRunId = previousStatus?.epoch === epoch
-          && !(giveUpEpochState?.manifests ?? []).some((manifest) => manifest.runId === previousStatus.runId)
-          && !(await readVerifierRunManifest(evidenceDir, previousStatus.runId).then(() => true, () => false))
-          ? previousStatus.runId
-          : null
         const epochDiscoveredResumeCandidates = giveUpEpochState
           ? new Map<string, ResumeCandidate>([
             ...(await loadEpochRetryCandidates(giveUpEpochState, models, { includeGivenUp: true })),
-            ...(interruptedRunId
-              ? await loadCheckpointResumeCandidates(evidenceDir, interruptedRunId, epoch, models)
-              : new Map<string, ResumeCandidate>()),
+            ...(await loadInterruptedResumeCandidates(evidenceDir, epoch, models, giveUpEpochState)),
           ])
           : new Map<string, ResumeCandidate>()
         const keyedEpochResumeCandidates = new Map([...epochDiscoveredResumeCandidates.values()].map((candidate) => [
@@ -3573,6 +3564,48 @@ export function printEpochTable(epoch: string, state: EpochState, models: readon
     console.log(`  ${row.model.padEnd(22)}${pad(row.same, 6)}${pad(row.diff, 6)}${pad(row.undetermined, 7)}`
       + `${pad(row.closeCalls, 9)}${pad(row.failed, 8)}${pad(row.skipped, 9)}${pad(row.left, 6)}`)
   }
+}
+
+/**
+ * What this epoch's stopped runs asked and never wrote into their manifest, by `materialKey`. A manifest lists only
+ * the models a run finished, so a stopped run's other models are read from their checkpoints, whether or not the run
+ * has a manifest. A seller audited again since then keeps the later result. Of several stopped audits of one seller
+ * the most complete is resumed, the earlier one on a tie: a restart never asks a seller again for another verdict.
+ */
+export async function loadInterruptedResumeCandidates(
+  evidenceDir: string,
+  epoch: string,
+  models: string[],
+  state: Pick<EpochState, 'manifests' | 'cells'>,
+): Promise<Map<string, ResumeCandidate>> {
+  const kept = new Map<string, { candidate: ResumeCandidate; answered: number; updatedAt: string }>()
+  for (const model of models) {
+    const finished = new Set(state.manifests
+      .filter((manifest) => manifest.models.some((entry) => entry.model.toLowerCase() === model.toLowerCase()))
+      .map((manifest) => manifest.runId))
+    const auditsDirectory = dirname(modelAuditsDirectory(evidenceDir, epoch, model, 'run'))
+    const runIds = await readdir(auditsDirectory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return []
+      throw error
+    })
+    for (const runId of runIds) {
+      if (finished.has(runId)) continue
+      const updatedAtByPath = new Map((await readModelAuditCheckpoints(join(auditsDirectory, runId)))
+        .map(({ path, checkpoint }) => [path, checkpoint.updatedAt] as const))
+      for (const candidate of (await loadCheckpointResumeCandidates(evidenceDir, runId, epoch, [model])).values()) {
+        const updatedAt = updatedAtByPath.get(candidate.evidencePath) ?? ''
+        const later = state.cells.get(epochCellKey(model, candidate.peerId))
+        if (!candidate.confirming && later && (later.lastAttemptAt ?? 0) * 1_000 >= Date.parse(updatedAt)) continue
+        const key = materialKey(model, candidate.peerId, candidate.service, candidate.confirming)
+        const answered = candidate.exchanges.filter((exchange) => exchange.status !== 'failed').length
+          + Object.keys(candidate.records ?? {}).length
+        const other = kept.get(key)
+        if (other && (other.answered > answered || (other.answered === answered && other.updatedAt <= updatedAt))) continue
+        kept.set(key, { candidate, answered, updatedAt })
+      }
+    }
+  }
+  return new Map([...kept].map(([key, { candidate }]) => [key, candidate]))
 }
 
 export async function loadCheckpointResumeCandidates(
