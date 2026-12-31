@@ -1208,8 +1208,11 @@ The buyer accepts only if all of these hold:
   executed); each entry's hash matches its digest and path. PCR 12 is not
   empty. The log may run past the quote: nothing signs those later entries, so
   they are not counted as verified, and can only cause a refusal.
-- Every entry is an allowed (path, digest) pair of the reference, except reads
-  (never executions) of paths matching its data patterns (`*`, `?`). Nothing
+- Every entry is an allowed (path, digest, executed) triple of the reference,
+  where `executed` is `true` for PCR 12 and `false` for PCR 10. A file listed
+  only as read is refused when executed, and one listed only as executed is
+  refused when read; a file used both ways is listed twice. The exception is
+  reads (never executions) of paths matching its data patterns (`*`, `?`). Nothing
   under `/run/sealed-code/`, where the sealed service's code is unpacked, is
   excused by a pattern.
 - No entry is a measurement violation.

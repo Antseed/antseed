@@ -52,8 +52,11 @@ const INITRD_PCR = 9;
 export interface PlatformReference {
   /** PCR number (decimal string) → lowercase hex, for every PCR in PLATFORM_BOOT_PCRS. */
   bootPcrs: Record<string, string>;
-  /** Allowed (path, digest) log entries; the digest as the log writes it, e.g. `sha256:ab…`. */
-  files: ReadonlyArray<readonly [path: string, digest: string]>;
+  /**
+   * Allowed (path, digest, executed) log entries; the digest as the log writes it, e.g. `sha256:ab…`.
+   * `executed` is true for an entry of PCR 12 and false for one of PCR 10, and one never allows the other.
+   */
+  files: ReadonlyArray<readonly [path: string, digest: string, executed: boolean]>;
   /** Path patterns (`*` matches any run of characters, `/` included; `?` one) whose reads are excused. Never executions, nor anything under SEALED_CODE_PATH. */
   dataPaths: readonly string[];
 }
@@ -371,7 +374,7 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
   const lines = log.split('\n', MAX_PLATFORM_LOG_ENTRIES + 2);
   if (lines.at(-1) === '') lines.pop();
   if (lines.length > MAX_PLATFORM_LOG_ENTRIES) throw new Error('the program log has too many entries');
-  const allowed = new Set(reference.files.map(([path, digest]) => `${digest} ${path}`));
+  const allowed = new Set(reference.files.map(([path, digest, executed]) => `${executed} ${digest} ${path}`));
   const matches = patternMatcher();
   const running = new Map<number, Buffer>([[READ_PCR, Buffer.alloc(32)], [EXECUTED_PCR, Buffer.alloc(32)]]);
   const seen = new Map<number, number>();
@@ -400,7 +403,7 @@ function checkLog(log: string, pcrs: Record<string, string>, reference: Platform
     seen.set(index, count);
     if (next.toString('hex') === pcrs[pcr]) covered.set(index, count);
 
-    if (allowed.has(`${algorithm}:${fileDigest} ${path}`)) continue;
+    if (allowed.has(`${index === EXECUTED_PCR} ${algorithm}:${fileDigest} ${path}`)) continue;
     if (index === READ_PCR && !path.startsWith(SEALED_CODE_PATH) && reference.dataPaths.some((pattern) => matches(pattern, path))) continue;
     unknownCount += 1;
     if (unknownSample.length < 6) unknownSample.push(path);
