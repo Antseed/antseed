@@ -6,7 +6,7 @@ const DAY = 24 * HOUR
 const START = Date.UTC(2030, 0, 1) / 1000
 
 interface FakeQuote { fmspc: string; machine: string; ca: string; encryptedPpid?: boolean }
-interface FakeCollateral { tcb_info: string; qe_identity: string; pck_certificate_chain: string }
+interface FakeCollateral { tcb_info: string; qe_identity: string; pck_crl: number[]; root_ca_crl: number[]; pck_certificate_chain: string }
 
 /** The stub PCCS: how often it was asked, and what it answers with. */
 const pccs = vi.hoisted(() => ({
@@ -14,10 +14,12 @@ const pccs = vi.hoisted(() => ({
   down: false,
   /** Intel's verdict on every machine of a platform. */
   status: '',
-  /** Machines whose certificate is revoked. */
+  /** Machines and authorities whose certificate both CRLs revoke. */
   revoked: [] as string[],
   /** Seconds from now to the next update of each document. */
-  nextUpdate: { tcb: 0, qe: 0 },
+  nextUpdate: { tcb: 0, qe: 0, pckCrl: 0, rootCrl: 0 },
+  /** Replaces documents of the answer. */
+  documents: {} as Partial<FakeCollateral>,
   /** An answer already prepared waits for this before it arrives. */
   hold: undefined as Promise<void> | undefined,
 }))
@@ -25,8 +27,41 @@ const pccs = vi.hoisted(() => ({
 const now = () => Math.floor(Date.now() / 1000)
 const later = (secs: number) => vi.setSystemTime(Date.now() + secs * 1000)
 
+const der = (tag: number, ...parts: Uint8Array[]) => {
+  const content = Buffer.concat(parts)
+  const size = content.length
+  return Buffer.concat([Buffer.from(size < 0x80 ? [tag, size] : [tag, 0x82, size >> 8, size & 0xff]), content])
+}
+/** An X.509 time: as RFC 5280 wants it, a UTCTime until 2049 and a GeneralizedTime from 2050 on. */
+const derTime = (secs: number) => {
+  const digits = new Date(secs * 1000).toISOString().replace(/[-:T]|\.000/g, '')
+  return digits < '2050' ? der(0x17, Buffer.from(digits.slice(2))) : der(0x18, Buffer.from(digits))
+}
+/** The library returns a CRL as an array of its DER bytes. This one has the layout of Intel's, without a real signature. */
+const crl = (nextUpdate: Uint8Array, revoked: string[] = [], version = [der(0x02, Buffer.from([1]))]) => {
+  const algorithm = der(0x30, der(0x06, Buffer.from('2a8648ce3d040302', 'hex')))
+  const entries = revoked.map((name) => der(0x30, der(0x02, Buffer.from(`revoked:${name}`)), derTime(START)))
+  const extensions = der(0xa0, der(0x30, Buffer.alloc(200)))
+  const signed = der(0x30, ...version, algorithm, der(0x30), derTime(START), nextUpdate, ...(entries.length ? [der(0x30, ...entries)] : []), extensions)
+  return [...der(0x30, signed, algorithm, der(0x03, Buffer.alloc(65)))]
+}
+
+const chainOf = ({ machine, fmspc, ca }: FakeQuote) => [machine, fmspc, ca].join('/')
+/** Collateral for a quote's platform, as Intel's documents say now. */
+const collateralFor = (quote: FakeQuote, { status, revoked, nextUpdate, documents }: Omit<typeof pccs, 'hold' | 'fetches' | 'down'>): FakeCollateral => {
+  const iso = (secs: number) => new Date((now() + secs) * 1000).toISOString()
+  return {
+    tcb_info: JSON.stringify({ fmspc: quote.fmspc, status, nextUpdate: iso(nextUpdate.tcb) }),
+    qe_identity: JSON.stringify({ nextUpdate: iso(nextUpdate.qe) }),
+    pck_crl: crl(derTime(now() + nextUpdate.pckCrl), revoked),
+    root_ca_crl: crl(derTime(now() + nextUpdate.rootCrl), revoked),
+    pck_certificate_chain: chainOf(quote),
+    ...documents,
+  }
+}
+
+// As in 0.5.4, verify looks for certificates in the CRLs but ignores their dates.
 vi.mock('@phala/dcap-qvl', () => {
-  const chainOf = ({ machine, fmspc, ca }: FakeQuote) => [machine, fmspc, ca].join('/')
   const parse = (bytes: Uint8Array) => {
     const quote = JSON.parse(Buffer.from(bytes).toString()) as FakeQuote
     const rawCertChain = () => {
@@ -39,22 +74,18 @@ vi.mock('@phala/dcap-qvl', () => {
     pccs.fetches += 1
     if (pccs.down) throw new Error('Failed to fetch TCB info: 503')
     const quote = parse(bytes)
-    const nextUpdate = (secs: number) => new Date((now() + secs) * 1000).toISOString()
-    const answer = {
-      tcb_info: JSON.stringify({ fmspc: quote.fmspc, status: pccs.status, revoked: pccs.revoked, nextUpdate: nextUpdate(pccs.nextUpdate.tcb) }),
-      qe_identity: JSON.stringify({ nextUpdate: nextUpdate(pccs.nextUpdate.qe) }),
-      pck_certificate_chain: chainOf(quote),
-    }
+    const answer = collateralFor(quote, pccs)
     await pccs.hold
     return answer
   }
   const verify = (bytes: Uint8Array, collateral: FakeCollateral) => {
     const quote = parse(bytes)
-    const { fmspc, status, revoked } = JSON.parse(collateral.tcb_info) as { fmspc: string; status: string; revoked: string[] }
+    const { fmspc, status } = JSON.parse(collateral.tcb_info) as { fmspc: string; status: string }
     if (fmspc !== quote.fmspc) throw new Error('Fmspc mismatch')
     // The real library checks this machine's signature with the collateral's chain.
     if (collateral.pck_certificate_chain !== chainOf(quote)) throw new Error('Signature is invalid for qe_report in quote')
-    if (revoked.includes(quote.machine)) throw new Error('Certificate is revoked')
+    const crls = [collateral.pck_crl, collateral.root_ca_crl].map((bytes) => Buffer.from(bytes ?? []))
+    if ([quote.machine, quote.ca].some((name) => crls.some((bytes) => bytes.includes(`revoked:${name}`)))) throw new Error('Certificate is revoked')
     return { status, report: { asTd10: () => null } }
   }
   return {
@@ -81,7 +112,7 @@ const check = (over: Partial<FakeQuote> = {}) => verifyQuote(quote(over), undefi
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: START * 1000 })
-  Object.assign(pccs, { fetches: 0, down: false, status: 'UpToDate', revoked: [], nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY }, hold: undefined })
+  Object.assign(pccs, { fetches: 0, down: false, status: 'UpToDate', revoked: [], nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, pckCrl: 30 * DAY, rootCrl: 30 * DAY }, documents: {}, hold: undefined })
   // A fresh module, and so an empty cache, per test.
   vi.resetModules()
   ;({ defaultVerifyQuote: verifyQuote } = await import('./caps/tee-tdx.js'))
@@ -126,6 +157,52 @@ describe('TDX collateral cache', () => {
     expect(pccs.fetches).toBe(2)
   })
 
+  it.each<[string, 'pckCrl' | 'rootCrl', string, number]>([
+    ['PCK CRL', 'pckCrl', 'machine-a', START],
+    ['root CA CRL', 'rootCrl', 'platform', START],
+    ['PCK CRL (due in 2050)', 'pckCrl', 'machine-a', Date.UTC(2050, 0, 1) / 1000 - HOUR],
+    ['root CA CRL (due in 2050)', 'rootCrl', 'platform', Date.UTC(2050, 0, 1) / 1000 - HOUR],
+  ])('sees a new revocation once the %s is due for an update', async (_crl, name, revoked, start) => {
+    vi.setSystemTime(start * 1000)
+    pccs.nextUpdate[name] = HOUR
+    await check()
+    pccs.revoked = [revoked]
+    later(HOUR - 1)
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    expect(pccs.fetches).toBe(1)
+    later(1)
+    await expect(check()).rejects.toThrow('Certificate is revoked')
+    expect(pccs.fetches).toBe(2)
+  })
+
+  const due = derTime(START + 30 * DAY)
+  it.each<[string, Partial<Record<keyof FakeCollateral, unknown>>]>([
+    ['a PCK CRL without one', { pck_crl: crl(Buffer.alloc(0)) }],
+    ['a root CA CRL without one', { root_ca_crl: crl(Buffer.alloc(0)) }],
+    ['a PCK CRL without one, but with revoked certificates', { pck_crl: crl(Buffer.alloc(0), ['machine-c']) }],
+    ['a CRL with a malformed one', { pck_crl: crl(der(0x17, Buffer.from('next month'))) }],
+    ['a CRL with one in another form', { pck_crl: crl(der(0x18, Buffer.from('2030-02-01'))) }],
+    ['a CRL with one of another type', { pck_crl: crl(der(0x0c, due.subarray(2))) }],
+    ['a CRL that ends early', { root_ca_crl: crl(due).slice(0, 40) }],
+    ['a CRL that is no DER sequence', { root_ca_crl: [0x31, ...crl(due).slice(1)] }],
+    ['an empty CRL', { pck_crl: [] }],
+    ['no root CA CRL', { root_ca_crl: undefined }],
+    ['a TCB info without one', { tcb_info: JSON.stringify({ fmspc: '00', status: 'UpToDate' }) }],
+    ['a QE identity with a malformed one', { qe_identity: JSON.stringify({ nextUpdate: 'next month' }) }],
+  ])('verifies but does not cache when a next update cannot be read: %s', async (_case, documents) => {
+    pccs.documents = { root_ca_crl: crl(due), ...documents } as typeof pccs.documents
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    expect(pccs.fetches).toBe(2)
+  })
+
+  it('reads a CRL without a version', async () => {
+    pccs.documents = { pck_crl: crl(due, [], []) }
+    await check()
+    await check()
+    expect(pccs.fetches).toBe(1)
+  })
+
   it('lets fresh collateral decide when the cached one rejects the quote', async () => {
     pccs.revoked = ['machine-b']
     await check()
@@ -164,11 +241,7 @@ describe('TDX collateral cache', () => {
   })
 
   it('neither uses the cache for a quote with collateral from the seller, nor caches that collateral', async () => {
-    const fromSeller = (status: string) => ({
-      tcb_info: JSON.stringify({ fmspc: '00', status, revoked: [], nextUpdate: new Date((START + 30 * DAY) * 1000).toISOString() }),
-      qe_identity: JSON.stringify({ nextUpdate: new Date((START + 30 * DAY) * 1000).toISOString() }),
-      pck_certificate_chain: 'machine-a/00/platform',
-    })
+    const fromSeller = (status: string) => collateralFor({ fmspc: '00', machine: 'machine-a', ca: 'platform' }, { ...pccs, status })
     await expect(verifyQuote(quote(), fromSeller('UpToDate'), now())).resolves.toMatchObject({ status: 'UpToDate' })
     expect(pccs.fetches).toBe(0)
     await check()
