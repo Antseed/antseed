@@ -113,7 +113,9 @@ async function expectClosedAt(stack: BuyerSellerStack, owed: bigint): Promise<vo
 describe('a stream that fails after it opened with a 200 and reported usage', () => {
   it('owes nothing when a later agent tool round gets a 429, and the channel still closes', async () => {
     const { stack, bodies } = await serve(agent([upstream(200, [...OPENING, ...TOOL_CALL]), upstream(429, [RATE_LIMITED])]));
-    expect(bodies[0]).toContain('"input_tokens":20000');
+    // An agent shows no count before its last call has ended.
+    expect(bodies[0]).toContain('"input_tokens":0');
+    expect(bodies[0]).not.toContain('"input_tokens":20000');
     expect(bodies[0]).toContain('rate_limit_error');
     expect(stack.sellerBilled()).toBe(0n);
     await expectClosedAt(stack, 0n);

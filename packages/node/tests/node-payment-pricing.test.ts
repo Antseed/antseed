@@ -552,8 +552,8 @@ describe('the price a stream shows after an early estimate', () => {
     const shown = [...text.matchAll(/"estimated_cost":([\d.e-]+)/g)].map((match) => Number(match[1]));
     expect(recordSpend.mock.calls.map(([channel, amount]) => [channel, amount])).toEqual([['session-1', BigInt(billed)]]);
     expect(shown.at(-1)).toBe(billed / 1e6);
-    // While only the estimate was there, the price is the estimate's.
-    expect(shown[0]).toBe((30_000 * 3 + 15) / 1e6);
+    // While only the estimate was there, the price is the estimate's. An agent shows no count before its last call has ended.
+    expect(shown[0]).toBe(bodies.length === 1 ? (30_000 * 3 + 15) / 1e6 : 0);
   });
 });
 
