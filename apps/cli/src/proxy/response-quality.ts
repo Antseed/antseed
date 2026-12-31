@@ -217,22 +217,42 @@ class ChatChoices {
   }
 }
 
-/** Whether an event carries nothing of the answer yet: it opens the stream, or a text in it. */
-function opensStream(event: Json): boolean {
+/** A text or a refusal with nothing in it. A block of thinking or a tool call is some of the answer, even when empty. */
+function isEmptyText(block: Json | null): boolean {
+  const type = block?.['type']
+  if (type === 'refusal') return !block?.['refusal']
+  return (type === 'text' || type === 'text_delta' || type === 'output_text') && !block?.['text']
+}
+
+/** Events that open a stream, or close a part of one, and never carry any of the answer themselves. */
+const FRAMING_EVENTS = new Set(['message_start', 'ping', 'content_block_stop', 'message_delta', 'response.created', 'response.queued', 'response.in_progress'])
+
+/** Whether an event carries nothing of the answer: it frames the stream, or a text in it that is empty. */
+function carriesNoAnswer(event: Json): boolean {
   if (Array.isArray(event['choices'])) {
     return event['choices'].every((choice) => {
       const delta = asObject(asObject(choice)?.['delta'])
       return delta !== null && Object.entries(delta).every(([key, value]) => key === 'role' || !value || (Array.isArray(value) && value.length === 0))
     })
   }
-  const type = event['type']
-  if (type === 'content_block_start' || type === 'response.output_item.added' || type === 'response.content_part.added') {
-    // Text about to start. A block of thinking or a tool call is already some of the answer.
-    const block = asObject(event['content_block']) ?? asObject(event['item']) ?? asObject(event['part'])
-    if (block?.['type'] === 'message') return !hasItems(block['content'])
-    return (block?.['type'] === 'text' || block?.['type'] === 'output_text') && !block['text']
+  switch (event['type']) {
+    case 'content_block_start': return isEmptyText(asObject(event['content_block']))
+    case 'content_block_delta': return isEmptyText(asObject(event['delta']))
+    case 'response.content_part.added':
+    case 'response.content_part.done': return isEmptyText(asObject(event['part']))
+    case 'response.output_text.delta':
+    case 'response.refusal.delta': return !event['delta']
+    case 'response.output_text.done': return !event['text']
+    case 'response.refusal.done': return !event['refusal']
+    case 'response.output_item.added':
+    case 'response.output_item.done': {
+      const item = asObject(event['item'])
+      if (item?.['type'] !== 'message') return isEmptyText(item)
+      const content = item['content']
+      return !content || (Array.isArray(content) && content.every((part) => isEmptyText(asObject(part))))
+    }
+    default: return typeof event['type'] === 'string' && FRAMING_EVENTS.has(event['type'])
   }
-  return type === 'message_start' || type === 'ping' || type === 'response.created' || type === 'response.queued' || type === 'response.in_progress'
 }
 
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
@@ -467,9 +487,14 @@ export class SseStreamTracker {
     this.sse = isSseContentType(contentType)
   }
 
-  /** Whether the answer has begun, with no error before it: something arrived that does more than open the stream or end it. */
+  /** Whether the answer has begun, with no error before it: something arrived that does more than frame the stream. */
   get answerBegan(): boolean {
     return !this.sse || this.sawAnswerEvent || (!this.hasError && this.lines !== null && !this.lines.error && this.lines.content.answered)
+  }
+
+  /** Whether an error was read. While its event is still arriving it can turn out to be part of a larger one. */
+  get failed(): boolean {
+    return this.hasError || this.lines?.error === true
   }
 
   feed(chunk: Uint8Array): void {
@@ -730,7 +755,7 @@ export class SseStreamTracker {
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
     this.sawEvent = true
-    if (!this.hasError && !opensStream(event) && !endsStream(event)) this.sawAnswerEvent = true
+    if (!this.hasError && !carriesNoAnswer(event) && !endsStream(event)) this.sawAnswerEvent = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)
     if (endsStream(event)) this.ended = true

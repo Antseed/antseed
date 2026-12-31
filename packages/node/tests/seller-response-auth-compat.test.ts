@@ -223,6 +223,23 @@ describe('receipt of a stream the provider cut short', () => {
     expect(insertResponseAuth.mock.calls[0]![0]).toMatchObject({ verified: true, verificationError: null });
   });
 
+  it.each(['opening frame', 'chunk'])('verifies for a stream passed on as it is whose provider reuses the buffer of its %s', async (reused) => {
+    const buffer = Buffer.from('one');
+    const { text, insertResponseAuth } = await streamOverConnection({
+      ...makeProvider(),
+      handleRequestStream: async ({ requestId }: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+        const opening = reused === 'opening frame';
+        callbacks.onResponseStart({ requestId, statusCode: 200, headers: { ...STREAM_HEADERS, 'content-type': 'text/plain' }, body: opening ? buffer : new Uint8Array(0) });
+        if (!opening) await callbacks.onResponseChunk({ requestId, data: buffer, done: false });
+        buffer.fill('x');
+        throw new Error('upstream reset');
+      },
+    });
+    expect(text.startsWith('one')).toBe(true);
+    await vi.waitFor(() => expect(insertResponseAuth).toHaveBeenCalledOnce());
+    expect(insertResponseAuth.mock.calls[0]![0]).toMatchObject({ verified: true, verificationError: null });
+  });
+
   it('leaves out the receipt of a stream longer than the seller keeps, instead of signing a part of it', async () => {
     const { text, insertResponseAuth } = await streamOverConnection(cutProvider(Array.from({ length: 5 }, () => `: ${'x'.repeat(4 * 1024 * 1024)}\n\n`)));
     expect(text).toContain('event: error');

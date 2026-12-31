@@ -7793,6 +7793,10 @@ test('the client never sees a native stream of a seller tried early that fails b
   const opening = chat({ role: 'assistant', content: '', refusal: null, tool_calls: [] })
   const usual = sse(opening, chat({ content: 'usual' }, 'stop'), '[DONE]')
   const messageStart = { type: 'message_start', message: { role: 'assistant', content: [], usage: { input_tokens: 9, output_tokens: 1 } } }
+  const textStart = { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }
+  const anthropicError = `event: error\n${sse({ type: 'error', error: { type: 'overloaded_error', message: 'early failed' } })}`
+  const created = { type: 'response.created', response: { id: 'r', output: [] } }
+  const responseFailed = { type: 'response.failed', response: { id: 'r', status: 'failed', error: { code: 'server_error', message: 'early failed' }, output: [] } }
   type Protocol = 'openai-chat-completions' | 'anthropic-messages' | 'openai-responses'
   // `passes`: the client gets this stream as it came, from the seller tried early.
   const cases: Array<{ name: string; protocol?: Protocol; chunks: string[]; opened?: string; passes: boolean }> = [
@@ -7808,6 +7812,42 @@ test('the client never sees a native stream of a seller tried early that fails b
     { name: 'an Anthropic answer without content', protocol: 'anthropic-messages', chunks: [sse(messageStart, { type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' })], passes: false },
     { name: 'text after an error', chunks: [sse(failed), sse(chat({ content: 'par' }))], passes: false },
     { name: 'text after an error, with no blank line between them', chunks: [`${sse(failed).trim()}\n${sse(chat({ content: 'par' })).trim()}\n`, '\n'], passes: false },
+    { name: 'an Anthropic error after an empty text delta', protocol: 'anthropic-messages', chunks: [sse(messageStart, textStart), sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '' } }), anthropicError], passes: false },
+    { name: 'an Anthropic error after an empty text block', protocol: 'anthropic-messages', chunks: [sse(messageStart, textStart), sse({ type: 'content_block_stop', index: 0 }), sse({ type: 'message_delta', delta: { stop_reason: null }, usage: { output_tokens: 1 } }), anthropicError], passes: false },
+    { name: 'a Responses error after an empty text delta', protocol: 'openai-responses', chunks: [sse(created), sse({ type: 'response.output_text.delta', delta: '' }), sse(responseFailed)], passes: false },
+    { name: 'a Responses error after an empty refusal', protocol: 'openai-responses', chunks: [sse(created), sse({ type: 'response.refusal.delta', delta: '' }), sse({ type: 'response.refusal.done', refusal: '' }, { type: 'response.content_part.done', part: { type: 'refusal', refusal: '' } }), sse(responseFailed)], passes: false },
+    { name: 'an empty Responses answer with its items', protocol: 'openai-responses', chunks: [
+      sse(created, { type: 'response.output_item.added', item: { type: 'message', content: [] } }),
+      sse({ type: 'response.output_text.done', text: '' }), sse({ type: 'response.content_part.done', part: { type: 'output_text', text: '' } }),
+      sse({ type: 'response.output_item.done', item: { type: 'message', content: [{ type: 'output_text', text: '' }] } }),
+      sse({ type: 'response.completed', response: { id: 'r', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: '' }] }] } }),
+    ], passes: false },
+    { name: 'an error after empty chat deltas', chunks: [sse(chat({ content: '' })), sse(chat({})), sse(failed)], passes: false },
+    { name: 'an error event over 4 MiB', chunks: [`event: error\ndata: ${'x'.repeat(4 * 1024 * 1024 + 1)}\n\n`], passes: false },
+    { name: 'an error event over 4 MiB in parts', chunks: ['event: error\ndata: ', ...Array.from({ length: 5 }, () => 'x'.repeat(1024 * 1024)), '\n\n', sse(chat({ content: 'par' }))], passes: false },
+    { name: 'an error and then more than is held back', chunks: [sse(failed), `: ${'x'.repeat(1024 * 1024)}\n\n`, sse(chat({ content: 'par' }))], passes: false },
+    { name: 'an error in one of several lines and then more than is held back', chunks: [`${sse(failed).trim()}\ndata: {}\n`, `: ${'x'.repeat(1024 * 1024)}\n`, '\n', sse(chat({ content: 'par' }))], passes: false },
+    { name: 'an answer of which one line reads as an error', chunks: ['data: {"choices":[{"index":0,"delta":{"content":"early","x":[\ndata: {"error":{"message":"quoted"}}\n', 'data: ]},"finish_reason":"stop"}]}\n\n', sse('[DONE]')], passes: true },
+    { name: 'the same, longer than is held back: never a part of it', chunks: ['data: {"choices":[{"index":0,"delta":{"content":"early","x":[\ndata: {"error":{"message":"quoted"}}\n', `: ${'x'.repeat(1024 * 1024)}\n`, 'data: ]},"finish_reason":"stop"}]}\n\n', sse('[DONE]')], passes: false },
+    { name: 'an Anthropic error after some text', protocol: 'anthropic-messages', chunks: [sse(messageStart, textStart), sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'par' } }), anthropicError], passes: true },
+    { name: 'an Anthropic error after some thinking', protocol: 'anthropic-messages', chunks: [sse(messageStart), sse({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hm' } }), anthropicError], passes: true },
+    { name: 'an Anthropic error after a tool call began', protocol: 'anthropic-messages', chunks: [sse(messageStart), sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't', name: 'f', input: {} } }), anthropicError], passes: true },
+    { name: 'an Anthropic error after some of a tool call', protocol: 'anthropic-messages', chunks: [sse(messageStart), sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '' } }), anthropicError], passes: true },
+    { name: 'a chat error after a tool call began', chunks: [sse(chat({ tool_calls: [{ index: 0, id: 'c', type: 'function', function: { name: 'f', arguments: '' } }] })), sse(failed)], passes: true },
+    ...[
+      { type: 'response.output_text.delta', delta: 'par' },
+      { type: 'response.output_text.done', text: 'par' },
+      { type: 'response.refusal.delta', delta: 'no' },
+      { type: 'response.refusal.done', refusal: 'no' },
+      { type: 'response.content_part.done', part: { type: 'output_text', text: 'par' } },
+      { type: 'response.content_part.done', part: { type: 'refusal', refusal: 'no' } },
+      { type: 'response.output_item.done', item: { type: 'message', content: [{ type: 'output_text', text: '' }, { type: 'output_text', text: 'par' }] } },
+      { type: 'response.output_item.added', item: { type: 'reasoning', summary: [] } },
+      { type: 'response.output_item.added', item: { type: 'function_call', name: 'f', arguments: '' } },
+      { type: 'response.reasoning_summary_text.delta', delta: 'hm' },
+      { type: 'response.function_call_arguments.delta', delta: '' },
+      { type: 'vendor.custom' },
+    ].map((event) => ({ name: `a Responses error after ${JSON.stringify(event)}`, protocol: 'openai-responses' as const, chunks: [sse(created), sse(event), sse(responseFailed)], passes: true })),
     { name: 'an error after a block of thinking began', protocol: 'anthropic-messages', chunks: [sse({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }), sse(failed)], passes: true },
     { name: 'an answer all in a last event without a blank line', protocol: 'openai-responses', chunks: [sse({ type: 'response.completed', response: wholeResponses }).trim()], passes: true },
     { name: 'an error after some text', chunks: [sse(opening), sse(chat({ content: 'par' })), sse(failed)], passes: true },
@@ -7869,6 +7909,7 @@ test('a seller tried early that breaks its stream is blamed for it, also when th
     ['an error', failed, 'openai-responses', true],
     ['a cut', cut, 'openai-responses', true],
     ['a native error', nativeFailed, 'openai-chat-completions', true],
+    ['a native error longer than is held back', `${nativeFailed}: ${'x'.repeat(1024 * 1024)}\n\n`, 'openai-chat-completions', true],
     ['an empty answer, which may be the request\'s doing', empty, 'openai-responses', false],
   ]
   for (const [name, stream, protocol, blamed] of cases) {

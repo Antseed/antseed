@@ -1323,7 +1323,8 @@ export class SellerRequestHandler {
         if (!sentBody || !data?.length) return;
         sentBytes += data.length;
         if (sentBytes > MAX_CUT_STREAM_RECEIPT_BYTES) sentBody = null;
-        else sentBody.push(data);
+        // A copy: the provider may reuse its buffer once this returns.
+        else sentBody.push(Uint8Array.from(data));
       };
       /** The answer to sign when it is not `responseForAuth`: a stream cut short, or null when that is too long to sign. */
       let cutStream: SerializedHttpResponse | null | undefined;

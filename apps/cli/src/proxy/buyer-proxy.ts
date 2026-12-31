@@ -7024,6 +7024,7 @@ export class BuyerProxy {
     // The start of a native stream of a seller tried early, until its answer begins: one that fails before is never seen.
     let held: Uint8Array[] = []
     let heldBytes = 0
+    let heldDropped = false
     const releaseHeld = (): void => {
       const bytes = held
       held = []
@@ -7032,9 +7033,15 @@ export class BuyerProxy {
     /** Passes on what a native stream sent, already read by `tracker`. */
     const passOn = (bytes: Uint8Array, tracker: SseStreamTracker): void => {
       if (!probe || !pendingStreamHead) return writeToClient(bytes)
+      if (heldDropped) return
       held.push(bytes)
       heldBytes += bytes.length
-      if (tracker.answerBegan || heldBytes > MAX_HELD_STREAM_BYTES) releaseHeld()
+      if (tracker.answerBegan) return releaseHeld()
+      if (heldBytes <= MAX_HELD_STREAM_BYTES) return
+      if (!tracker.failed) return releaseHeld()
+      // An error came before any answer: none of this stream is for the client, whatever still follows.
+      heldDropped = true
+      held = []
     }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
