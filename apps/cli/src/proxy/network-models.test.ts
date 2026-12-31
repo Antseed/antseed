@@ -857,6 +857,55 @@ test('a stronger TEE offer is scored against the other offers of its tier, as in
   assert.equal(list().teeOffer!.effectiveReputationScore, alone.effectiveReputationScore)
 })
 
+test('a seller\'s stronger TEE offer of another type than the merged model is not named, whichever seller comes first', async (t) => {
+  const seller = (id: string, protocol: 'openai-chat-completions' | 'openai-images' | 'openai-audio-speech') => makePeer({
+    peerId: id.repeat(40), providers: ['a-relay', 'enclave'], capabilities: ['verifier.antseed-verifier'],
+    providerPricing: { 'a-relay': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }, enclave: { defaults: { inputUsdPerMillion: 4, outputUsdPerMillion: 4 } } },
+    providerServiceApiProtocols: Object.fromEntries(['a-relay', 'enclave'].map((provider) => [provider, { services: { 'open-model': [protocol] } }])),
+  })
+  const text = seller('a', 'openai-chat-completions')
+  for (const protocol of ['openai-images', 'openai-audio-speech'] as const) {
+    for (const peers of [[text, seller('b', protocol)], [seller('b', protocol), text]]) await t.test(`${protocol}, ${peers[0] === text ? 'text' : 'the other'} first`, () => {
+      const models = buildNetworkModels(peers, NOW_MS, {
+        teeScope: () => 'seller-node',
+        teeClassification: (_peer, offer) => ({ tier: offer.provider === 'enclave' ? 'private' : 'none', upstreamHosts: [], disclosures: [] }) as unknown as TeeClassification,
+      })
+      assert.deepEqual(models.map((model) => model.type), ['text'])
+      const nested = Object.fromEntries(models[0]!.peers.map((offer) => [offer.peerId[0], offer.teeOffer?.provider]))
+      assert.deepEqual(nested, { a: 'enclave', b: undefined })
+    })
+  }
+})
+
+test('a stronger TEE offer is scored against offers of its tier that are not themselves listed', async (t) => {
+  const tiers = { relay: 'none', lab: 'sealed', enclave: 'private' } as const
+  type Provider = keyof typeof tiers
+  /** `caching` names the providers of the second seller that quote a cached input price. */
+  const read = (caching: Provider[]) => {
+    const seller = (id: string, providers: Provider[], quotes: Provider[]) => makePeer({
+      peerId: id.repeat(40), providers, capabilities: ['verifier.antseed-verifier'], onChainReputationScore: 80,
+      providerPricing: Object.fromEntries(providers.map((provider) => {
+        const usd = Object.keys(tiers).indexOf(provider) + 1
+        return [provider, { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd, ...(quotes.includes(provider) ? { cachedInputUsdPerMillion: 0.1 } : {}) } }]
+      })),
+      providerServiceApiProtocols: Object.fromEntries(providers.map((provider) => [provider, { services: { 'open-model': ['openai-chat-completions' as const] } }])),
+    })
+    const list = (options: Parameters<typeof buildNetworkModels>[2] = {}) => buildNetworkModels([seller('a', ['relay', 'lab'], []), seller('b', ['relay', 'lab', 'enclave'], caching)], NOW_MS, {
+      teeScope: () => 'seller-node',
+      teeClassification: (_peer, offer) => ({ tier: tiers[offer.provider as Provider], upstreamHosts: [], disclosures: [] }) as unknown as TeeClassification,
+      ...options,
+    })[0]!.peers.find((offer) => offer.peerId.startsWith('a'))!
+    const nested = list().teeOffer!
+    const alone = list({ offerFilter: (offer) => offer.provider !== 'relay' })
+    assert.deepEqual([nested.provider, alone.provider], ['lab', 'lab'])
+    assert.equal(nested.effectiveReputationScore, alone.effectiveReputationScore)
+    return nested.effectiveReputationScore!
+  }
+  const scores: number[] = []
+  for (const provider of ['lab', 'enclave'] as const) await t.test(`cached input quoted by ${provider}`, () => { scores.push(read([provider])) })
+  assert.ok(scores[0]! < scores[1]!)
+})
+
 test('keeps only the lowest-priced duplicate image offer from one peer', () => {
   const peer = makePeer({
     peerId: '9'.repeat(40),

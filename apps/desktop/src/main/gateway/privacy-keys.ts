@@ -1,6 +1,7 @@
 import { apiKeyHint } from '@antseed/node/gateway-process';
 import type { GatewayPrivacyMode } from '../../shared/gateway-types.js';
 import { PRIVACY_NAMES, privacyCovers, privacyFromPolicy, strictestPrivacy } from '../../shared/privacy-mode.js';
+import { validKeyId } from './rotate-keys.js';
 
 /**
  * The key's owner layer with its TEE level set to `mode`, the rest as the user
@@ -39,12 +40,13 @@ export type SavedKey = { scope: string; id: string | null; label: string };
 
 /**
  * The id of the one active key in `key list --json` whose hint this secret has; a short one's hint is
- * too little to go by, and so is a list with a row that can't be read, which may be a second match.
+ * too little to go by, and so is a list with a row that can't be read, which may be a second match, or with an id twice.
  */
 export function keyIdForSecret(listing: unknown, secret: string): string | null {
   if (!Array.isArray(listing) || secret.length <= 16) return null;
   const rows = (listing as unknown[]).map(policyRecord);
-  if (!rows.every((key) => typeof key?.['id'] === 'string' && typeof key['hint'] === 'string' && (key['status'] === 'active' || key['status'] === 'revoked'))) return null;
+  if (!rows.every((key) => validKeyId(key?.['id']) && typeof key!['hint'] === 'string' && key!['hint'].trim() && (key!['status'] === 'active' || key!['status'] === 'revoked'))) return null;
+  if (new Set(rows.map((key) => key!['id'])).size < rows.length) return null;
   const hint = apiKeyHint(secret);
   const matches = rows.filter((key) => key!['hint'] === hint && key!['status'] === 'active');
   return matches.length === 1 ? matches[0]!['id'] as string : null;
@@ -64,7 +66,7 @@ export async function savedKeyIds(
   const ids: string[] = [];
   const unknown: string[] = [];
   for (const key of keys) {
-    const id = key.id ?? await lookUp(key).catch(() => null);
+    const id = validKeyId(key.id) ?? validKeyId(await lookUp(key).catch(() => null));
     if (id) ids.push(id);
     else unknown.push(key.label);
   }

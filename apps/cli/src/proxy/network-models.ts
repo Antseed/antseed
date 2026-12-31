@@ -401,6 +401,10 @@ export function buildNetworkModels(
     }
   }
   const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers))
+  const teeOf = new Map<NetworkServiceOffer, ReturnType<typeof teeFields>>()
+  const tierOf = (offer: NetworkServiceOffer): TeeTier => teeOf.get(offer)?.teeTier ?? 'none'
+  /** Each model's sellers: the offer listed, as chosen among all of the seller's. */
+  const sellersOf = new Map<NetworkModelEntry, Array<{ listed: NetworkModelPeerOffer; offer: NetworkServiceOffer; offers: NetworkServiceOffer[] }>>()
   for (const duplicateOffers of offersByPeerModel.values()) {
     const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
     if (!offer) continue
@@ -431,6 +435,7 @@ export function buildNetworkModels(
         peers: [],
       }
       byModelKey.set(key, entry)
+      sellersOf.set(entry, [])
     }
     for (const duplicate of duplicateOffers) {
       entry.aliases.push(normalizedModelAlias(duplicate.serviceId), key)
@@ -440,12 +445,10 @@ export function buildNetworkModels(
     if (offer.type === 'text') entry.type = 'text'
     else if (offer.type === 'image' && entry.type === 'decision') entry.type = 'image'
     const peer = peerById.get(offer.peerId)
-    const teeOf = new Map(duplicateOffers.map((duplicate) => [duplicate, teeFields(duplicate, peer, options)]))
-    const teeOffer = strongerTeeOffer(offer, duplicateOffers, (duplicate) => teeOf.get(duplicate)?.teeTier ?? 'none', options.teeOfferRoutable)
-    entry.peers.push({
-      ...peerOffer(offer, peer, teeOf.get(offer)!),
-      ...(teeOffer ? { teeOffer: peerOffer(teeOffer, peer, teeOf.get(teeOffer)!) } : {}),
-    })
+    for (const duplicate of duplicateOffers) teeOf.set(duplicate, teeFields(duplicate, peer, options))
+    const listed = peerOffer(offer, peer, teeOf.get(offer)!)
+    entry.peers.push(listed)
+    sellersOf.get(entry)!.push({ listed, offer, offers: duplicateOffers })
   }
 
   // The list prices tokens, so only text models compare with it. The type is
@@ -458,10 +461,24 @@ export function buildNetworkModels(
   const entries = [...byModelKey.values()]
   for (const entry of entries) {
     entry.aliases = [...new Set(entry.aliases.filter(Boolean))].sort((a, b) => a.localeCompare(b))
+    const sellers = sellersOf.get(entry)!
+    const ofType = (offer: NetworkServiceOffer): boolean => (offer.type ?? 'text') === (entry.type ?? 'text')
+    // Only now is the model's type known: a request for it can't be sent to a seller's offer of another.
+    for (const { listed, offer, offers } of sellers.filter((seller) => ofType(seller.offer))) {
+      const teeOffer = strongerTeeOffer(offer, offers, tierOf, options.teeOfferRoutable)
+      if (teeOffer) listed.teeOffer = peerOffer(teeOffer, peerById.get(offer.peerId), teeOf.get(teeOffer)!)
+    }
     const listedCaching = entry.peers.some((peer) => peer.cachedInputUsdPerMillion !== undefined)
-    // A `teeOffer` competes with what the other sellers offer at its tier, as in a list for that tier.
-    const cachingAt = (tier: TeeTier): boolean => entry.peers.some((peer) => [peer, peer.teeOffer]
-      .find((offer) => offer && teeTierSatisfies(offer.teeTier ?? 'none', tier))?.cachedInputUsdPerMillion !== undefined)
+    // A `teeOffer` competes with each seller's cheapest offer at its tier, as in a list for that tier.
+    const cachingByTier = new Map<TeeTier, boolean>()
+    const cachingAt = (tier: TeeTier): boolean => {
+      const known = cachingByTier.get(tier)
+      if (known !== undefined) return known
+      const caching = sellers.some(({ offers }) => selectLowestPricedCanonicalOffers(offers.filter((offer) => ofType(offer)
+        && teeTierSatisfies(tierOf(offer), tier) && (options.teeOfferRoutable?.(offer, tier) ?? true)))[0]?.cachedInputUsdPerMillion !== undefined)
+      cachingByTier.set(tier, caching)
+      return caching
+    }
     for (const [peer, modelHasCachedInputPricing] of entry.peers.flatMap((listed): Array<[NetworkModelPeerOffer, boolean]> => [
       [listed, listedCaching], ...(listed.teeOffer ? [[listed.teeOffer, cachingAt(listed.teeOffer.teeTier ?? 'none')] as [NetworkModelPeerOffer, boolean]] : []),
     ])) {

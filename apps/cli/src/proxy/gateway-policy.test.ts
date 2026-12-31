@@ -2860,8 +2860,9 @@ test('the catalog lists a seller\'s free offer as routing uses it, its Private o
 })
 
 test('a free service is listed under a price limit, whichever order the seller names it and its dear coding-only sibling in', async (t) => {
-  for (const order of [['openai', 'relayer'], ['relayer', 'openai']]) {
-    const { peer, outcome } = freeAndPrivateSeller(50, 'opus-4.8', 'opus-4.8-coding-only')
+  // The second free name isn't restricted, though its canonical key is the restricted one's own name.
+  for (const [free, dear] of [['opus-4.8', 'opus-4.8-coding-only'], ['example-coding-only-latest', 'examplecodingonly']] as const) for (const order of [['openai', 'relayer'], ['relayer', 'openai']]) {
+    const { peer, outcome } = freeAndPrivateSeller(50, free, dear)
     const ordered = <T>(byProvider: Record<string, T>): Record<string, T> => Object.fromEntries(order.map((provider) => [provider, byProvider[provider]!]))
     peer.providers = order
     peer.providerPricing = ordered(peer.providerPricing!)
@@ -2869,9 +2870,9 @@ test('a free service is listed under a price limit, whichever order the seller n
     const h = await startHarness(t, [peer], { verifier: { require: false } })
     ;(h.proxy as any)._node.router = await cappedRouter()
     attest(h, { [peer.peerId]: outcome })
-    assert.equal((await chat(h, withPolicy({}), 'opus-4.8')).status, 200)
+    assert.equal((await chat(h, withPolicy({}), free)).status, 200)
     const { data } = await (await fetch(`${h.url}/v1/models`, { headers: withPolicy({}) })).json() as { data: Array<{ peers: Array<Record<string, unknown>> }> }
-    assert.deepEqual(data.map((model) => model.peers.map((offer) => [offer['serviceId'], offer['inputUsdPerMillion']])), [[['opus-4.8', 0]]], `${order[0]} first`)
+    assert.deepEqual(data.map((model) => model.peers.map((offer) => [offer['serviceId'], offer['inputUsdPerMillion']])), [[[free, 0]]], `${free}, ${order[0]} first`)
   }
 })
 

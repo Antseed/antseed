@@ -4,6 +4,11 @@ type RotatableKey = { id: string | null };
 
 type SavedKeyEntry = { id: string | null; label: string; secretEnc: string };
 
+/** A key id as the gateway gives it, or null: an empty or padded one names no key. */
+export function validKeyId(id: unknown): string | null {
+  return typeof id === 'string' && /^\S+$/.test(id) ? id : null;
+}
+
 /**
  * A saved local key, or null when none is saved. One whose secret can't be
  * decrypted is an error, not a missing key: a new key in its place would lose
@@ -15,12 +20,12 @@ export function readStoredKey(entry: SavedKeyEntry | undefined, decrypt: (enc: s
   if (!secret) {
     throw new Error(`The saved "${entry.label}" key can't be read on this computer. Use Replace keys in Settings: it gets a new secret and keeps its limits and policy.`);
   }
-  return { id: entry.id, label: entry.label, secret };
+  return { id: validKeyId(entry.id), label: entry.label, secret };
 }
 
-/** The gateway no longer knows the key (its database was reset, say), so nothing can use it. */
-export function isKeyGone(err: unknown): boolean {
-  return /unknown key/i.test(err instanceof Error ? err.message : String(err));
+/** The gateway answered that it doesn't know this very key (its database was reset, say), so nothing can use it. */
+export function isKeyGone(err: unknown, id: string): boolean {
+  return (err instanceof Error ? err.message : String(err)).includes(`Unknown key "${id}"`);
 }
 
 /**
@@ -48,9 +53,10 @@ export async function rotateKeys(
   for (const scope of scopes) {
     const existing = ops.get(scope);
     try {
-      const id = existing ? existing.id ?? await ops.identify(scope) : null;
+      const id = existing ? validKeyId(existing.id) ?? await ops.identify(scope) : null;
+      if (id !== null && !validKeyId(id)) throw new Error('The gateway gave an invalid key id');
       // Only an operation on this very id can say that the gateway knows it no more.
-      const secret = id ? await ops.rotate(id).catch((err: unknown) => { if (isKeyGone(err)) return null; throw err; }) : null;
+      const secret = id ? await ops.rotate(id).catch((err: unknown) => { if (isKeyGone(err, id)) return null; throw err; }) : null;
       if (id && secret) ops.save(scope, secret, id);
       else ops.forget(scope);
     } catch (err) {
@@ -77,15 +83,21 @@ export function unusedAppKeyScopes(
   return scopes.filter((scope) => scope !== sharedScope);
 }
 
-/** A gateway record of a key the app holds. */
-export type KeyRecord = { status?: unknown; expiresAt?: unknown };
+/** A gateway record of a key the app holds; `expiresAt` in ms. */
+export type KeyRecord = { status: 'active' | 'revoked'; expiresAt: number | null };
 
-export function keyIsUsable(record: KeyRecord, now = Date.now()): boolean {
-  if (record.status !== 'active') return false;
-  // `key show --json` gives an ISO date. One that can't be read counts as expired.
-  if (record.expiresAt === null || record.expiresAt === undefined) return true;
-  const expiresAt = typeof record.expiresAt === 'string' ? Date.parse(record.expiresAt) : Number(record.expiresAt);
-  return Number.isFinite(expiresAt) && expiresAt > now;
+/** What `key show --json` says of key `id` (an ISO date for its expiry). An answer that can't be read is an error: it doesn't say the key stopped working. */
+export function parseKeyRecord(answer: unknown, id: string): KeyRecord {
+  const { id: shown, status, expiresAt = null } = (answer ?? {}) as Record<string, unknown>;
+  const expires = expiresAt === null ? null : typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN;
+  if (shown !== id || (status !== 'active' && status !== 'revoked') || Number.isNaN(expires)) {
+    throw new Error(`The gateway's record of key "${id}" can't be read`);
+  }
+  return { status, expiresAt: expires };
+}
+
+export function keyIsUsable({ status, expiresAt }: KeyRecord, now = Date.now()): boolean {
+  return status === 'active' && (expiresAt === null || expiresAt > now);
 }
 
 /**
@@ -102,7 +114,7 @@ export async function assertKeyMayBeRecreated(
   try {
     await readRecord(key.id);
   } catch (err) {
-    if (isKeyGone(err)) return;
+    if (isKeyGone(err, key.id)) return;
     throw err;
   }
   throw new Error(`The "${key.label}" key was revoked, expired or replaced in the Gateway Console. Restore it there, or choose Replace keys in Settings.`);

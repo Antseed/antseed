@@ -157,6 +157,67 @@ describe('ModelDetails', () => {
     page.route = ''
   })
 
+  it('prices only the offers the routing policy lets answer, and lets no other be pinned', () => {
+    const free = offer('aa', 'example-model', { provider: 'relayer', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true })
+    const dear = offer('aa', 'example-model', { inputUsdPerMillion: 7, outputUsdPerMillion: 2, teeTier: 'private', teeUpstreams: ['tee.example'] })
+    const show = (policy: object, pinnedPeer?: string) => {
+      const html = render([free, dear], ['aa'], pinnedPeer, { free: true, privateTeeSellers: 1, inputUsdPerMillion: { min: 0, max: 7 }, outputUsdPerMillion: { min: 0, max: 2 } }, policy)
+      const [head, rest] = html.split('data-peer="aa"') as [string, string]
+      const button = /<button[^>]*aria-label="Pin(?:ned)? example-model"[^>]*>/.exec(rest)?.[0] ?? ''
+      return { head, button, call: /data-call="[^"]*" data-level="[^"]*"/.exec(rest)![0], routes: (rest.match(/<option/g) ?? []).length }
+    }
+    page.route = ''
+    const open = show({})
+    expect(open.button).not.toContain('disabled')
+    click('Pin example-model')
+    expect(show({}).call).toBe('data-call="aa@example-model" data-level="none"')
+    // The pin was made before the policy asked for Private: it no longer holds.
+    for (const pinnedPeer of [undefined, 'aa']) {
+      const { head, call } = show({ requireTee: true, teeLevel: 'private' }, pinnedPeer)
+      expect(head).not.toContain('Free')
+      for (const part of ['$7.00', '$2.00', 'Private (TEE)</span>', PROOF]) expect(head).toContain(part)
+      expect(call).toBe(`data-call="${pinnedPeer ? 'aa@' : ''}example-model" data-level="private"`)
+    }
+    const held = show({ requireTee: true, teeLevel: 'private' })
+    expect(held.button).toContain('disabled')
+    expect(held.button).toContain('aria-pressed="false"')
+    expect(held.button).toContain('Below the level your routing policy asks for: Private (TEE)')
+    expect([open.routes, held.routes]).toEqual([3, 2])
+    page.route = ''
+  })
+
+  it('shows a charge for cached input at the top, beside plain zeroes', () => {
+    const cached = offer('aa', 'example-model', { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 1 })
+    const other = offer('bb', 'example-model', { inputUsdPerMillion: 3, outputUsdPerMillion: 4 })
+    const free = offer('cc', 'example-model', { inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true })
+    const head = (offers: NetworkModelOffer[], extra: Partial<NetworkModel> = {}) => render(offers, offers.map(({ peerId }) => peerId), undefined, extra).split('data-peer')[0]!
+    const zero = { min: 0, max: 0 }
+    page.route = ''
+    expect(head([cached, other])).not.toContain('Cached input')
+    page.route = 'aa:openai:example-model'
+    for (const html of [head([cached, other]), (page.route = '', head([cached], { inputUsdPerMillion: zero, outputUsdPerMillion: zero }))]) {
+      expect(html).not.toContain('Free')
+      expect(html.match(/\$0(?![.\d–])/g)).toHaveLength(2)
+      expect(html).toContain('Cached input $/M')
+      expect(html).toContain('$1.00')
+    }
+    // Beside a free seller the charge is a range, and the model is still free from that one.
+    const both = head([cached, free], { free: true, inputUsdPerMillion: zero, outputUsdPerMillion: zero })
+    expect(both).toContain('Free</span>')
+    expect(both).toContain('$0–$1.00')
+    expect(head([free], { free: true, inputUsdPerMillion: zero, outputUsdPerMillion: zero })).not.toContain('Cached input')
+  })
+
+  it('lists a seller once without a preview too, with one Pin in the chat and one per offer on the Models page', () => {
+    const list = (pinnedPeer?: string) => render([sealed, secret, single], [], pinnedPeer, { sellers: 2 } as Partial<NetworkModel>).split('Providers offering this model')[1]!.split('</ul>')[0]!
+    const chat = list('aa')
+    expect(chat.match(/aria-pressed="true"/g)).toHaveLength(1)
+    expect(chat.match(/aria-pressed=/g)).toHaveLength(2)
+    expect(chat.match(/role="group"/g)).toHaveLength(2)
+    page.route = ''
+    expect(list().match(/aria-pressed=/g)).toHaveLength(3)
+  })
+
   it('says of a chat pinned to a TEE seller that only the policy can require its level', () => {
     expect(render([single], ['bb'], 'bb')).toContain('not a guarantee: your routing policy does not ask for Sealed (TEE)')
     expect(render([single], ['bb'], 'bb', {}, { requireTee: true })).not.toContain('not a guarantee')

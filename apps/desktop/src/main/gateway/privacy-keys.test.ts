@@ -138,7 +138,10 @@ test('a saved key without an id is found by its secret, or keeps Sealed and Priv
   ];
   assert.deepEqual(await savedKeyIds(keys, 'private', async (key) => (key.scope === 'codex' ? 'key_2' : null)), ['key_1', 'key_2']);
 
-  for (const lookUp of [async () => null, async () => { throw new Error('gateway down'); }]) {
+  // An empty or padded id is none: it is looked up, and one the lookup gives counts for nothing.
+  for (const id of ['', '  ']) assert.deepEqual(await savedKeyIds([{ ...keys[1]!, id }], 'private', async () => 'key_2'), ['key_2']);
+
+  for (const lookUp of [async () => null, async () => '  ', async () => { throw new Error('gateway down'); }]) {
     for (const mode of ['sealed', 'private'] as const) {
       const written: string[] = [];
       await assert.rejects(applyPrivacyToKeys({ from: 'anonymous', to: mode }, 'key_1', () => savedKeyIds(keys, mode, lookUp),
@@ -157,9 +160,13 @@ test('a secret names a key only when exactly one active key has its hint', () =>
   assert.equal(keyIdForSecret([{ ...key, status: 'revoked' }], secret), null);
   assert.equal(keyIdForSecret([key, { ...key, id: 'key_3' }], secret), null);
   // A row that can't be read may be a second match.
-  for (const row of [{ ...key, id: 'key_3', status: undefined }, { ...key, id: 7 }, { id: 'key_3', status: 'active' }, null]) {
+  for (const row of [{ ...key, id: 'key_3', status: undefined }, { ...key, id: 7 }, { id: 'key_3', status: 'active' }, null,
+    { ...key, id: '' }, { ...key, id: '  ' }, { ...key, id: ' key_3' }, { ...key, id: 'key_3', hint: '' }, { ...key, id: 'key_3', hint: '  ' },
+    // Two rows of one id: the list is broken, whichever of them fits.
+    { ...key, status: 'revoked' }, { ...key, hint: 'antseed_zzzz…zzzz' }]) {
     assert.equal(keyIdForSecret([key, row], secret), null);
   }
+  assert.equal(keyIdForSecret([{ ...key, id: '  ' }], secret), null);
   assert.equal(keyIdForSecret({ error: 'no' }, secret), null);
   assert.equal(keyIdForSecret([{ ...key, hint: 'short…' }], 'short'), null);
 });

@@ -39,6 +39,8 @@ const cap = (policy: Policy | null) => policy?.maxInputUsdPerMillion ?? Infinity
 /** What `key list` answers, and the keys given a new secret or revoked. */
 let listing: Array<{ id: string; label: string; hint: string; status?: string }> | Error = [];
 let changed: string[] = [];
+/** What a `key show` or `key revoke` of one key answers instead, or fails with. */
+const answers = new Map<string, unknown>();
 
 /** The gateway's `key policy` commands: an owner layer that asks for less than the admins' is refused unless accepted. */
 async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
@@ -47,7 +49,9 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
     if (listing instanceof Error) throw listing;
     return { stdout: JSON.stringify(listing) };
   }
-  if (command === 'show') return { stdout: JSON.stringify({ status: 'active' }) };
+  const answer = answers.get(`${command} ${action}`);
+  if (answer instanceof Error) throw answer;
+  if (command === 'show') return { stdout: JSON.stringify(answer ?? { id: action, status: 'active', expiresAt: null }) };
   if (command === 'rotate' || command === 'revoke') {
     changed.push(`${command} ${action}`);
     return { stdout: command === 'rotate' ? JSON.stringify({ id: action, apiKey: `new-secret-${action}` }) : '' };
@@ -79,6 +83,13 @@ const SEALED = { requireTee: true, teeLevel: 'sealed' };
 const PRIVATE = { requireTee: true, teeLevel: 'private' };
 
 beforeEach(() => { updateGatewaySettings({ privacy: 'anonymous' }); });
+/** The keys and mode a restarted app reads from its settings file. */
+let reopened = 0;
+const savedNow = async () => {
+  reopened += 1;
+  const fresh = await import(`./settings.js?reopened=${reopened}`) as typeof import('./settings.js');
+  return { app: fresh.listLocalKeys().find(({ scope }) => scope === 'app'), privacy: fresh.getGatewaySettings().privacy };
+};
 after(() => { rmSync(home, { recursive: true, force: true }); });
 
 test('a switch to Sealed goes through beside an app its admins hold at Private, which stays Private', async () => {
@@ -152,13 +163,6 @@ test('Replace keys never lets go of an app key it can\'t identify while that key
 test('an app key with no id and a secret this computer can\'t read is kept, whatever the gateway lists', async () => {
   const label = 'Desktop · App';
   const row = { id: 'app_1', label, hint: 'antseed_abcd…wxyz', status: 'active' };
-  let reopened = 0;
-  /** The keys and mode a restarted app reads from its settings file. */
-  const savedNow = async () => {
-    reopened += 1;
-    const fresh = await import(`./settings.js?reopened=${reopened}`) as typeof import('./settings.js');
-    return { app: fresh.listLocalKeys().find(({ scope }) => scope === 'app'), privacy: fresh.getGatewaySettings().privacy };
-  };
   dead.clear();
   // The console renamed it, a row says no status, the list can't be read or is empty: none of it says the key was revoked.
   for (const answer of [[{ ...row, label: 'Renamed in the console' }], [{ ...row, status: undefined }], new Error('unknown key column'), []]) {
@@ -179,4 +183,95 @@ test('an app key with no id and a secret this computer can\'t read is kept, what
     updateGatewaySettings({ keyMode: 'per-app' });
     assert.deepEqual(changed, ['rotate desktop']);
   }
+});
+
+const APP_SECRET = 'antseed_an-app-key-with-a-secret-of-its-own';
+const APP_LABEL = 'Desktop · App';
+const appRow = (extra = {}) => ({ id: 'app_1', label: 'Renamed in the console', hint: apiKeyHint(APP_SECRET), status: 'active', ...extra });
+/** An app with a working key of its own, saved under this id. */
+const connectApp = (id: string | null) => {
+  updateGatewaySettings({ keyMode: 'per-app', privacy: 'anonymous' });
+  setLocalKey('app', { id, label: APP_LABEL, secret: APP_SECRET });
+  keys = { desktop: { admin: {}, owner: null }, app_1: { admin: {}, owner: null } };
+  changed = [];
+  answers.clear();
+  dead.clear();
+};
+
+test('an app key saved with an empty or padded id is found by its secret, never dropped', async (t) => {
+  for (const id of ['', '  ']) await t.test(`id "${id}"`, async () => {
+    listing = [appRow()];
+    connectApp(id);
+    await service.rotateLocalKeys();
+    assert.deepEqual(changed, ['rotate desktop', 'rotate app_1']);
+    assert.deepEqual((await savedNow()).app, { scope: 'app', id: 'app_1', label: APP_LABEL });
+
+    connectApp(id);
+    await service.setGatewayPrivacy('private');
+    assert.deepEqual(keys['app_1']!.owner, PRIVATE);
+
+    connectApp(id);
+    updateGatewaySettings({ keyMode: 'shared' });
+    await service.revokeUnusedAppKeys();
+    assert.deepEqual(changed, ['revoke app_1']);
+    assert.equal((await savedNow()).app, undefined);
+  });
+});
+
+test('an app key is kept when the key list has a row with no real id or hint, or one id twice', async (t) => {
+  const other = { id: 'other', label: 'Other', hint: 'antseed_zzzz…zzzz', status: 'active' };
+  for (const [name, list] of Object.entries({
+    'its id is blank': [appRow({ id: '  ' })], 'its id is empty': [appRow({ id: '' })],
+    'another hint is empty': [appRow(), { ...other, hint: '' }], 'another id is blank': [appRow(), { ...other, id: '  ' }], 'another has its id': [appRow(), { ...other, id: 'app_1' }],
+  })) await t.test(name, async () => {
+    listing = list;
+    connectApp(null);
+    for (const id of ['', '  ']) for (const command of ['show', 'rotate', 'revoke']) answers.set(`${command} ${id}`, new Error(`Unknown key "${id}".`));
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed and still works/);
+    for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app/);
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed and still works/);
+    assert.deepEqual(await savedNow(), { app: { scope: 'app', id: null, label: APP_LABEL }, privacy: 'anonymous' });
+    assert.deepEqual(changed, ['rotate desktop']);
+  });
+});
+
+test('an app key is let go only once the gateway confirms that it is revoked or unknown', async (t) => {
+  listing = [appRow()];
+  const revoked = { id: 'app_1', status: 'revoked', expiresAt: null };
+  const expired = { id: 'app_1', status: 'active', expiresAt: '2020-01-01T00:00:00.000Z' };
+  const locked = new Error('Command failed (code=1): database is locked');
+  const column = new Error('Command failed (code=1): Unknown key column');
+  const saved = { scope: 'app', id: 'app_1', label: APP_LABEL };
+  // An answer that can't be read, a failed revoke, and an error with some of the words for a missing key.
+  for (const [name, [show, revoke]] of Object.entries<[unknown, Error?]>({
+    'an empty record': [{}], 'no status': [{ id: 'app_1' }], 'an unknown status': [{ ...revoked, status: 'paused' }],
+    'the record of another key': [{ ...revoked, id: 'other' }], 'an expiry that is no date': [{ ...expired, expiresAt: 'soon' }],
+    'revoked, but revoking fails': [revoked, locked], 'expired, but revoking fails': [expired, locked], 'expired, and revoking fails on a column': [expired, column],
+    'reading fails on a column': [column], 'another key is unknown': [new Error('Unknown key "app_10".')],
+  })) await t.test(`kept: ${name}`, async () => {
+    connectApp('app_1');
+    answers.set('show app_1', show);
+    if (revoke) answers.set('revoke app_1', revoke);
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed and still works/);
+    assert.deepEqual((await savedNow()).app, saved);
+    assert.deepEqual(changed, ['rotate desktop']);
+  });
+  for (const failure of [locked, column]) await t.test(`kept on a switch to one shared key: ${failure.message}`, async () => {
+    connectApp('app_1');
+    answers.set('revoke app_1', failure);
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed and still works/);
+    assert.deepEqual((await savedNow()).app, saved);
+  });
+  // Confirmed: revoked or expired and now revoked, or not known at all.
+  const missing = new Error('Command failed (code=1): Unknown key "app_1". Run `antseed gateway key list` to see key ids.');
+  for (const [show, revoke] of [[revoked], [expired], [missing], [revoked, missing]]) {
+    connectApp('app_1');
+    answers.set('show app_1', show);
+    if (revoke) answers.set('revoke app_1', revoke);
+    await service.rotateLocalKeys();
+    assert.equal((await savedNow()).app, undefined);
+  }
+  answers.clear();
 });

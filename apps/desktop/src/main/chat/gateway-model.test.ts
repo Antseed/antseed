@@ -333,6 +333,24 @@ test('a stronger TEE offer in a seller\'s place is shown with what it can do its
   assert.deepEqual(read('private'), ['Model M', 'openai-responses', false, false, false, undefined, undefined, undefined]);
 });
 
+test('once a seller below the TEE level drops out, a model is shown with what the sellers left can do', () => {
+  const chat = { protocol: 'openai-chat-completions' };
+  const entry = {
+    id: 'm', name: 'Model M', type: 'text', context_length: 4096, max_output_tokens: 1024, supported_protocols: ['openai-chat-completions'],
+    architecture: { input_modalities: ['text', 'image'] }, capabilities: { tool_use: true, reasoning: true },
+    peers: [
+      teePeer('aa', 'none', 0, { ...chat, capabilities: { inputs: ['image'], toolUse: true, reasoning: true, contextWindow: 4096, maxOutputTokens: 1024 } }),
+      teePeer('bb', 'private', 3, { ...chat, capabilities: { inputs: ['text'], toolUse: false, reasoning: false, contextWindow: 65536, maxOutputTokens: 8192 } }),
+    ],
+  };
+  const read = (teeLevel: 'none' | 'sealed' | 'private') => {
+    const model = toChatModel(entry, { teeLevel });
+    return [model.label, model.sellers, model.supportsImages, model.toolUse, model.reasoning, model.contextWindow, model.maxOutputTokens];
+  };
+  assert.deepEqual(read('none'), ['Model M', 2, true, true, true, 4096, 1024]);
+  for (const level of ['sealed', 'private'] as const) assert.deepEqual(read(level), ['Model M', 1, false, false, false, 65536, 8192]);
+});
+
 test('every seller free to anyone at the TEE level in effect is listed as free', () => {
   const entry = {
     id: 'm',

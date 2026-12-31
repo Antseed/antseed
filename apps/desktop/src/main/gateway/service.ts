@@ -14,7 +14,7 @@ import { applyPrivacyToKeys, keyPrivacy, keyIdForSecret, ownerPolicyFor, publish
 import type { TeeRequestLevel } from './request-headers.js';
 import { PRIVACY_NAMES, privacyCovers } from '../../shared/privacy-mode.js';
 import { publishKeyWithPolicy } from './key-with-policy.js';
-import { assertKeyMayBeRecreated, keyIsUsable, rotateKeys, unusedAppKeyScopes, type KeyRecord } from './rotate-keys.js';
+import { assertKeyMayBeRecreated, keyIsUsable, parseKeyRecord, rotateKeys, unusedAppKeyScopes, validKeyId, type KeyRecord } from './rotate-keys.js';
 import { createForeignBuyerGuard, foreignBuyerMessage, portInUse, restartForNewIdentity } from './restart-for-identity.js';
 import { createSerialQueue } from '../serial-queue.js';
 import { privacyInTurn, type PrivacyRead } from './privacy-switch.js';
@@ -333,7 +333,7 @@ async function runGatewayJson<T>(args: string[]): Promise<T> {
 async function runGatewayKeyCommand(args: string[]): Promise<{ id: string | null; secret: string }> {
   const parsed = await runGatewayJson<{ id?: unknown; apiKey?: unknown }>(args);
   if (typeof parsed.apiKey !== 'string' || !parsed.apiKey) throw new Error('The gateway did not return an API key');
-  return { id: typeof parsed.id === 'string' ? parsed.id : null, secret: parsed.apiKey };
+  return { id: validKeyId(parsed.id), secret: parsed.apiKey };
 }
 
 async function createLocalKey(label: string): Promise<StoredGatewayKey> {
@@ -341,6 +341,7 @@ async function createLocalKey(label: string): Promise<StoredGatewayKey> {
   return { id, label, secret };
 }
 
+/** For a new key that was never used: a failure is only logged. */
 async function revokeLocalKey(id: string): Promise<void> {
   await runGatewayCli(['key', 'revoke', id]).catch((err: unknown) => {
     deps().appendLog('gateway', 'system', `Could not revoke key ${id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -348,7 +349,7 @@ async function revokeLocalKey(id: string): Promise<void> {
 }
 
 async function readKeyRecord(id: string): Promise<KeyRecord> {
-  return runGatewayJson<KeyRecord>(['key', 'show', id]);
+  return parseKeyRecord(await runGatewayJson(['key', 'show', id]), id);
 }
 
 /** True when the gateway rejects this key (revoked, expired, replaced, or the gateway's database was reset). */
@@ -461,7 +462,8 @@ export async function rotateLocalKeys(): Promise<void> {
     rotate: async (id) => {
       // The user asked for a working key, so here a revoked or expired one gives way to a new one.
       if (!keyIsUsable(await readKeyRecord(id))) {
-        await revokeLocalKey(id);
+        // An expired one could be given more time: it is let go only once it is revoked.
+        await runGatewayCli(['key', 'revoke', id]);
         return null;
       }
       return (await runGatewayKeyCommand(['key', 'rotate', id])).secret;

@@ -15,7 +15,7 @@ import { PanelRow, PanelSection } from './SidePanel'
 import { FreeTierInfo } from './FreeTierInfo'
 import { ModelCheckInfo } from './ModelCheckInfo'
 import { ANTSEED_TEE_LEVEL_HEADER, effectiveTeeLevel, maxTeeRequirement } from '@antseed/node/tee-status'
-import { meetsTeeLevel, modelTee, teeBadgeView } from '../lib/tee'
+import { bestTee, meetsTeeLevel, teeBadgeView } from '../lib/tee'
 import { TeeBadge, TeeCard } from './TeeBadge'
 import { Badge, CopyButton, DetailList, Mono, PageLink, SelectField } from './ui'
 import { VerificationLinks } from './VerificationLinks'
@@ -38,6 +38,11 @@ function serviceLabel(offer: NetworkModelOffer, siblings: readonly NetworkModelO
   return level ? `${offer.serviceId} · ${level}` : offer.serviceId
 }
 
+function priceRange(prices: ReadonlyArray<number | null>): { min: number; max: number } | null {
+  const known = prices.filter((price): price is number => price !== null)
+  return known.length > 0 ? { min: Math.min(...known), max: Math.max(...known) } : null
+}
+
 /** `''` routes automatically; otherwise the pinned offer's key, or in the chat, which pins a seller, its peer id. */
 type Route = string
 
@@ -54,33 +59,39 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
 }) {
   const [localRoute, setLocalRoute] = useState<Route>('')
   const routeOf = (offer: NetworkModelOffer): Route => (pin ? offer.peerId.toLowerCase() : offerKey(offer))
+  const policyLevel = effectiveTeeLevel(preview?.policy)
+  const allowed = (offer: NetworkModelOffer) => meetsTeeLevel(offer.teeTier, policyLevel)
+  // The offers a call can reach: one below the policy's level never answers, so it sets no price and can't be pinned.
+  const policyOffers = model.offers.filter(allowed)
   const chosen = pin ? pin.peerId?.toLowerCase() ?? '' : localRoute
-  const pinned = chosen ? model.offers.find((offer) => routeOf(offer) === chosen) ?? null : null
+  const pinned = chosen ? (pin ? model.offers : policyOffers).find((offer) => routeOf(offer) === chosen) ?? null : null
   // A chat's pin names no service, so a seller with several for the model leaves this null.
-  const pinnedOffer = pin ? onlyOfferOf(model.offers, pinned?.peerId) : pinned
+  const pinnedOffer = pin ? onlyOfferOf(policyOffers, pinned?.peerId) : pinned
   const route = pinned ? chosen : ''
   const setRoute = (next: Route) => (pin ? pin.onChange(next || null) : setLocalRoute(next))
   // The seller a request goes to: the pinned one, else the first in routing order.
   const autoPeer = preview?.candidates.find((candidate) => candidate.eligible && candidate.rank === 1)?.peerId
   // A chat pinned to a seller that dropped the model isn't served by Auto's pick.
   const onPin = Boolean(pinned || pin?.peerId)
-  const servingOffer = onPin ? pinnedOffer : onlyOfferOf(model.offers, autoPeer)
+  const servingOffer = onPin ? pinnedOffer : onlyOfferOf(policyOffers, autoPeer)
   // On Auto the best tier any seller earns; pinned, only what that one offer earned, and nothing while it is unclear which one serves.
-  const best = modelTee(model)
-  const routeTee = onPin ? pinnedOffer : { teeTier: best.tier, teeUpstreams: best.upstreams }
+  const best = bestTee(policyOffers)
+  const routeTee = onPin ? pinnedOffer : best
   // Pinning a seller names no provider of it, and another may serve the same service at a lower level: the
   // call asks for the level the pinned offer is shown with, and for the policy's own if that is higher.
-  const policyLevel = effectiveTeeLevel(preview?.policy)
   const callLevel = maxTeeRequirement(pinnedOffer?.teeTier ?? 'none', policyLevel)
   // The chat sends no level itself, and Auto picks under the policy alone: there only the policy holds a seller to one.
   const optional = routeTee && !meetsTeeLevel(pin ? policyLevel : callLevel, routeTee.teeTier ?? 'none') ? teeBadgeView(routeTee) : null
   // Free and the prices are the pinned offer's own too; a seller with several offers says which is free in its row.
-  const routeFree = onPin ? Boolean(pinnedOffer && openlyFree(pinnedOffer)) : model.free
-  const freeBelowTier = !onPin && model.free && best.tier !== 'none' && !model.offers.some((offer) => openlyFree(offer) && meetsTeeLevel(offer.teeTier, best.tier))
-  const priceRow = (field: 'inputUsdPerMillion' | 'outputUsdPerMillion'): string => {
-    const own = pinnedOffer?.[field] ?? null
-    return formatPriceRange(pinnedOffer ? own === null ? null : { min: own, max: own } : model[field])
-  }
+  const routeFree = onPin ? Boolean(pinnedOffer && openlyFree(pinnedOffer)) : policyOffers.some(openlyFree)
+  const freeBelowTier = !onPin && routeFree && best.teeTier !== 'none' && !policyOffers.some((offer) => openlyFree(offer) && meetsTeeLevel(offer.teeTier, best.teeTier))
+  const pricedOffers = pinnedOffer ? [pinnedOffer] : policyOffers
+  const inputRange = priceRange(pricedOffers.map((offer) => offer.inputUsdPerMillion))
+  const outputRange = priceRange(pricedOffers.map((offer) => offer.outputUsdPerMillion))
+  // Where cached input is the only charge it is shown too, and the zeroes beside it don't read "Free".
+  const cachedRange = (inputRange?.max ?? 0) === 0 && (outputRange?.max ?? 0) === 0 ? priceRange(pricedOffers.map((offer) => offer.cachedInputUsdPerMillion ?? 0)) : null
+  const cachedOnly = (cachedRange?.max ?? 0) > 0
+  const priceRow = (range: { min: number; max: number } | null): string => (range?.max === 0 && (cachedOnly || !routeFree) ? '$0' : formatPriceRange(range))
   const callModel = pinned ? pinnedModelId(pinned.peerId, pinnedOffer?.serviceId ?? model.id) : model.id
   // A chat pins a seller, not a service: one entry each.
   const listedRoutes = new Set<Route>()
@@ -89,7 +100,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
     if (listedRoutes.has(offerRoute)) return false
     listedRoutes.add(offerRoute)
     return true
-  }) : model.offers
+  }) : policyOffers
   const format = modelCallFormat(model.type, pinnedOffer)
   const perImage = model.offers.some((offer) => offer.usdPerImage !== null)
   const sellerOffers = offersBySeller(model.offers)
@@ -118,11 +129,12 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
       </>
     const actions = (entry: NetworkModelOffer) => {
         const on = route === routeOf(entry)
+        const barred = !pin && !allowed(entry)
         return <span className="gc-inline">
           <CopyButton iconOnly value={pinnedModelId(entry.peerId, pin && several ? model.id : entry.serviceId)} label={`Copy ${offerName(entry)}'s model id (peer@model)`} />
-          <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on}
+          <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on} disabled={barred}
             aria-label={several && !pin ? `${on ? 'Pinned' : 'Pin'} ${serviceLabel(entry, offers)}` : undefined}
-            title={pin ? 'Send this chat to this provider' : 'Use this provider in the API call below'}
+            title={barred ? `Below the level your routing policy asks for: ${teeBadgeView({ teeTier: policyLevel, teeUpstreams: [] })?.label}` : pin ? 'Send this chat to this provider' : 'Use this provider in the API call below'}
             onClick={() => setRoute(on ? '' : routeOf(entry))}>{on ? 'Pinned' : 'Pin'}</Button>
         </span>
     }
@@ -156,8 +168,9 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
           ['Tags', model.tags.length ? <span className="gc-badges">{model.tags.map((tag) => <Badge key={tag}>{tag}</Badge>)}</span> : '—'],
           ['Aliases', model.aliases.length ? <Mono>{model.aliases.join(', ')}</Mono> : '—'],
           ...(perImage ? [] : [
-            ['Input $/M', priceRow('inputUsdPerMillion')] as [string, string],
-            ['Output $/M', priceRow('outputUsdPerMillion')] as [string, string],
+            ['Input $/M', priceRow(inputRange)] as [string, string],
+            ['Output $/M', priceRow(outputRange)] as [string, string],
+            ...(cachedOnly ? [['Cached input $/M', formatPriceRange(cachedRange)] as [string, string]] : []),
           ]),
         ]} />
         {servingOffer && <TeeCard tee={servingOffer} seller={servingOffer.peerId} name={offerName(servingOffer)} expected={!pinned} />}
@@ -171,11 +184,12 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
             {preview && !preview.modelAllowed && <p className="gc-fineprint">Your routing policy does not allow this model: requests for it are refused.</p>}
             {model.offers.length === 0 ? <p className="gc-fineprint">No provider offers this model right now.</p> : (
               <ul className="gc-panel-rows" aria-label="Providers offering this model">
-                {model.offers.map((offer) => {
-                  const extras = offerExtras([offer])
-                  return <PanelRow key={offerKey(offer)} selected={extras.selected}
-                    title={<PageLink to={panelPath('providers', offer.peerId)}>{offerName(offer)}</PageLink>}
-                    meta={<>{extras.meta}<ServiceHealthInfo health={offer.health} /></>} badges={extras.badges} actions={extras.actions} />
+                {[...sellerOffers].map(([peerId, offers]) => {
+                  const first = offers[0]!
+                  const extras = offerExtras(offers)
+                  return <PanelRow key={peerId} selected={extras.selected}
+                    title={<PageLink to={panelPath('providers', first.peerId)}>{offerName(first)}</PageLink>}
+                    meta={<>{extras.meta}<ServiceHealthInfo health={first.health} /></>} badges={extras.badges} actions={extras.actions} />
                 })}
               </ul>
             )}

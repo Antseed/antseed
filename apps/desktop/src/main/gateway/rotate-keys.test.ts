@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assertKeyMayBeRecreated, keyIsUsable, readStoredKey, rotateKeys, unusedAppKeyScopes } from './rotate-keys.js';
+import { assertKeyMayBeRecreated, keyIsUsable, parseKeyRecord, readStoredKey, rotateKeys, unusedAppKeyScopes } from './rotate-keys.js';
 
 function store(keys: Record<string, { id: string | null; secret: string }>) {
   return {
@@ -48,6 +48,32 @@ test('a key is kept when the search for its id fails, even with the words for a 
   assert.deepEqual(s.keys, { codex: { id: null, secret: 'old-c' } });
 });
 
+test('a key is kept when the id found for it is not one, or an error is about another key or none', async () => {
+  for (const found of ['', '  ', ' key_1']) {
+    const s = store({ codex: { id: null, secret: 'old-c' } });
+    s.ops.identify = async () => found;
+    s.ops.rotate = async (id) => { throw new Error(`Unknown key "${id}".`); };
+    await assert.rejects(rotateKeys(['codex'], s.ops), /codex key could not be changed and still works/);
+    assert.deepEqual(s.keys, { codex: { id: null, secret: 'old-c' } });
+  }
+  for (const message of ['Unknown key column', 'Unknown key "codex_10".', 'Unknown key']) {
+    const s = store({ codex: { id: 'codex_1', secret: 'old-c' } });
+    s.ops.rotate = async () => { throw new Error(message); };
+    await assert.rejects(rotateKeys(['codex'], s.ops), /codex key could not be changed and still works/);
+    assert.deepEqual(s.keys, { codex: { id: 'codex_1', secret: 'old-c' } });
+    await assert.rejects(assertKeyMayBeRecreated({ id: 'codex_1', label: 'Codex' }, async () => { throw new Error(message); }), new RegExp(message));
+  }
+});
+
+test('a key saved with an empty or padded id is looked for like one without', async () => {
+  for (const id of ['', '  ', ' z ']) {
+    const s = store({ zed: { id, secret: 'old-z' } });
+    s.ops.identify = async () => 'z';
+    await rotateKeys(['zed'], s.ops);
+    assert.deepEqual(s.keys, { zed: { id: 'z', secret: 'new-z' } });
+  }
+});
+
 test('a key that cannot come back, is saved without an id and no longer accepted, or is unknown to the gateway is forgotten', async () => {
   const s = store({ revoked: { id: 'r', secret: 'x' }, bare: { id: null, secret: 'y' }, gone: { id: 'g', secret: 'z' } });
   s.ops.rotate = async (id) => {
@@ -63,19 +89,24 @@ test('keyIsUsable: active and not expired', () => {
   assert.equal(keyIsUsable({ status: 'active', expiresAt: 2_000 }, 1_000), true);
   assert.equal(keyIsUsable({ status: 'active', expiresAt: 1_000 }, 1_000), false);
   assert.equal(keyIsUsable({ status: 'revoked', expiresAt: null }), false);
-  // The shape `key show --json` really prints.
-  assert.equal(keyIsUsable({ status: 'active', expiresAt: '2020-01-01T00:00:00.000Z' }), false);
-  assert.equal(keyIsUsable({ status: 'active', expiresAt: '2999-01-01T00:00:00.000Z' }), true);
-  assert.equal(keyIsUsable({ status: 'active', expiresAt: 'garbage' }), false);
+});
+
+test('a key\'s record is read as `key show --json` prints it, and one that can\'t be read is an error', () => {
+  assert.deepEqual(parseKeyRecord({ id: 'a', status: 'active', expiresAt: null, label: 'A' }, 'a'), { status: 'active', expiresAt: null });
+  assert.deepEqual(parseKeyRecord({ id: 'a', status: 'active', expiresAt: '2020-01-01T00:00:00.000Z' }, 'a'), { status: 'active', expiresAt: Date.UTC(2020, 0, 1) });
+  assert.deepEqual(parseKeyRecord({ id: 'a', status: 'revoked' }, 'a'), { status: 'revoked', expiresAt: null });
+  for (const answer of [null, [], 'active', {}, { id: 'a' }, { id: 'a', status: 'paused' }, { id: 'b', status: 'revoked' }, { status: 'revoked' }, { id: 'a', status: 'active', expiresAt: 'garbage' }]) {
+    assert.throws(() => parseKeyRecord(answer, 'a'), /record of key "a" can't be read/, JSON.stringify(answer));
+  }
 });
 
 test('a rejected key the gateway has a record of is not quietly recreated', async () => {
   await assert.rejects(
-    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => ({ status: 'revoked' })),
+    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => ({ status: 'revoked', expiresAt: null })),
     /"Desktop" key was revoked, expired or replaced/,
   );
   await assert.rejects(
-    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => ({ status: 'active' })),
+    assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null })),
     /Replace keys in Settings/,
   );
 });
@@ -84,7 +115,7 @@ test('a rejected key the gateway forgot may be recreated', async () => {
   await assertKeyMayBeRecreated({ id: 'a', label: 'Desktop' }, async () => {
     throw new Error('Command failed (exit 1): Unknown key "a".');
   });
-  await assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active' }));
+  await assertKeyMayBeRecreated({ id: null, label: 'Desktop' }, async () => ({ status: 'active', expiresAt: null }));
 });
 
 test('failing to read the record stops rather than creating a key', async () => {
@@ -106,5 +137,6 @@ test('a saved key that cannot be decrypted is an error, not a missing key to rep
   const entry = { id: 'key_1', label: 'Antseed Desktop', secretEnc: 'enc' };
   assert.equal(readStoredKey(undefined, () => 'secret'), null);
   assert.deepEqual(readStoredKey(entry, () => 'secret'), { id: 'key_1', label: 'Antseed Desktop', secret: 'secret' });
+  assert.equal(readStoredKey({ ...entry, id: '  ' }, () => 'secret')!.id, null);
   assert.throws(() => readStoredKey(entry, () => null), /can't be read.*Replace keys/);
 });

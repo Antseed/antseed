@@ -12,7 +12,7 @@ import path from 'node:path';
 import { resolveConnectDataDir } from '../runtime/process-manager.js';
 import { attachedGateway } from '../runtime/attach-only.js';
 import { normalizeGatewayUrl } from './remote-url.js';
-import { readStoredKey } from './rotate-keys.js';
+import { readStoredKey, validKeyId } from './rotate-keys.js';
 import { PRIVACY_SETTINGS_VERSION, savedPrivacyMode } from '../../shared/privacy-mode.js';
 import type { GatewayKeyMode, GatewayMode, GatewayPrivacyMode, GatewaySettings, GatewaySettingsPatch } from '../../shared/gateway-types.js';
 
@@ -165,11 +165,11 @@ export function getLocalKey(scope: string): StoredGatewayKey | null {
 /** A saved key's id and label, readable even when its secret is not. */
 export function getLocalKeyEntry(scope: string): { id: string | null; label: string } | null {
   const entry = load().localKeys[scope];
-  return entry ? { id: entry.id, label: entry.label } : null;
+  return entry ? { id: validKeyId(entry.id), label: entry.label } : null;
 }
 
 export function listLocalKeys(): Array<{ scope: string; id: string | null; label: string }> {
-  return Object.entries(load().localKeys).map(([scope, entry]) => ({ scope, id: entry.id, label: entry.label }));
+  return Object.entries(load().localKeys).map(([scope, entry]) => ({ scope, id: validKeyId(entry.id), label: entry.label }));
 }
 
 export function setLocalKey(scope: string, key: StoredGatewayKey): void {
@@ -190,7 +190,8 @@ export function retireLocalKey(scope: string): void {
   if (!entry) return;
   const localKeys = { ...current.localKeys };
   delete localKeys[scope];
-  const retiredKeyIds = entry.id && !current.retiredKeyIds.includes(entry.id) ? [...current.retiredKeyIds, entry.id] : current.retiredKeyIds;
+  const id = validKeyId(entry.id);
+  const retiredKeyIds = id && !current.retiredKeyIds.includes(id) ? [...current.retiredKeyIds, id] : current.retiredKeyIds;
   save({ ...current, localKeys, retiredKeyIds });
 }
 

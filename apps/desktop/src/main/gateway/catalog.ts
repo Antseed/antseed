@@ -341,9 +341,9 @@ export function toChatModel(gatewayEntry: GatewayModelEntry, options: CatalogOpt
   const listed = records(gatewayEntry['peers']);
   const level = options.teeLevel ?? 'none';
   const peers = level === 'none' ? listed : listed.flatMap((peer) => sellerOffers(peer).filter((offer) => teeTierSatisfies(offerTeeTier(offer) ?? 'none', level)).slice(0, 1));
-  // The gateway sums up what the listed offers can do. Where a stronger one takes a seller's place, only the offers themselves say.
+  // The gateway sums up what the listed offers can do. Where a stronger one takes a seller's place, or a seller drops out, only the offers themselves say.
   const { id, name: listedName, type: listedType, reference_price } = gatewayEntry;
-  const entry: GatewayModelEntry = peers.every((peer) => listed.includes(peer)) ? gatewayEntry : { id, name: listedName, type: listedType, reference_price, peers };
+  const entry: GatewayModelEntry = peers.length === listed.length && peers.every((peer) => listed.includes(peer)) ? gatewayEntry : { id, name: listedName, type: listedType, reference_price, peers };
   const protocols = entryProtocols(entry, peers);
   const type = entryType(entry, protocols);
   const name = typeof entry['name'] === 'string' && entry['name'].trim() ? entry['name'].trim() : entry.id;
