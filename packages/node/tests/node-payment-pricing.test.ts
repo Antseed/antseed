@@ -1540,6 +1540,42 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(handler.matchProvider(request)).toBe(recorded);
   });
 
+  it('refuses a request for a withdrawn provider before any payment step, and lists only what it serves', async () => {
+    const [dear, cheap] = [makeProvider(50, 50, { name: 'beta', services: ['m'] }), makeProvider(1, 1, { name: 'alpha', services: ['m', 'n'] })];
+    const other = makeProvider(9, 9, { name: 'gamma', services: ['m'] });
+    for (const upstream of [dear, cheap, other]) upstream.handleRequest = vi.fn(upstream.handleRequest);
+    const handler = makeSellerRequestHandler({ providers: [dear, cheap, other], sellerPaymentManager: makeSpmMock({ hasSession: () => false }), sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const frames: Uint8Array[] = [];
+    const payment = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), payment);
+    const send = async (requestId: string, method = 'POST', path = '/v1/chat/completions') => {
+      const body = method === 'POST' ? Buffer.from('{"model":"m","messages":[]}') : new Uint8Array();
+      await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId, method, path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'alpha' }, body }) });
+      return responseFor(frames, requestId);
+    };
+    (cheap as { name: string }).name = 'beta';
+    const refused = await send('withdrawn');
+    expect([refused?.statusCode, JSON.parse(Buffer.from(refused!.body).toString()).error.code]).toEqual([400, 'model_not_found']);
+    expect(payment.sendPaymentRequired).not.toHaveBeenCalled();
+    for (const { handleRequest } of [dear, cheap, other]) expect(handleRequest).not.toHaveBeenCalled();
+    const models = await send('models', 'GET', '/v1/models');
+    expect(JSON.parse(Buffer.from(models!.body).toString()).data.map(({ id }: { id: string }) => id)).toEqual(['m']);
+    (cheap as { name: string }).name = 'alpha';
+    await send('restored');
+    expect(payment.sendPaymentRequired).toHaveBeenCalledOnce();
+  });
+
+  it('still hands out a paid video job after its provider is withdrawn, but takes no new one', () => {
+    const video = (name: string, usd: number) => makeProvider(usd, usd, { name, services: ['video-model'], serviceApiProtocols: { 'video-model': ['venice-video'] } });
+    const [accepted, other] = [video('alpha', 1), video('beta', 2)];
+    const handler = makeSellerRequestHandler({ providers: [accepted, other], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => false });
+    const ask = (path: string, body: string) => handler.matchProvider({ requestId: 'v', method: 'POST', path, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'alpha', 'x-antseed-service': 'video-model' }, body: Buffer.from(body) });
+    const both = () => [ask('/api/v1/video/queue', '{"model":"video-model","duration":"8s"}'), ask('/api/v1/video/retrieve', '{"model":"video-model","queue_id":"job"}')];
+    expect(both()).toEqual([accepted, accepted]);
+    (other as { name: string }).name = 'alpha';
+    expect(both()).toEqual([undefined, accepted]);
+  });
+
   /**
    * A load change also refreshes the announced metadata, after a short debounce: run that timer
    * here, on a fake clock, so it never fires after the test has ended.

@@ -89,14 +89,16 @@ export function routingOffers<T extends { provider: string; services: readonly s
     const named = isRoutableProviderName(provider.provider)
       && !entries.some((other) => other.provider !== provider.provider && String(other.provider).toLowerCase() === provider.provider.toLowerCase());
     return (listed ? services : Object.keys(serviceApiProtocols ?? {})).flatMap((serviceId): RoutingOffer<T>[] => {
-      const protocol = routingProtocolOf(serviceApiProtocolsOf(serviceApiProtocols, serviceId));
+      const protocol = serviceApiProtocolsOf(serviceApiProtocols, serviceId)?.find(isRoutingProtocol);
       return protocol ? [{ provider, serviceId, protocol, addressable: listed && named && isRoutableName(serviceId) }] : [];
     });
   });
+  const counts = new Map<RoutingProtocol, number>();
+  for (const { protocol } of offers) counts.set(protocol, (counts.get(protocol) ?? 0) + 1);
   return offers.map((offer) => ({
     ...offer,
     addressable: offer.addressable
-      && (!ROUTING_WIRES[offer.protocol].oneServicePerSeller || offers.filter((other) => other.protocol === offer.protocol).length === 1),
+      && (!ROUTING_WIRES[offer.protocol].oneServicePerSeller || counts.get(offer.protocol) === 1),
   }));
 }
 

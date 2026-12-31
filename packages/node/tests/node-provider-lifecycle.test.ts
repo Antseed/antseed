@@ -375,6 +375,79 @@ describe('seller providers', () => {
       expect(await listed('beta')).toEqual(all);
     });
 
+    describe.each([false, true])('refuse requests by an earlier listing for a provider it now leaves out, with provider IDs: %s', (useIds) => {
+      const upstream = (name: string, usd: number, services = ['model-a']) =>
+        provider(name, { services, pricing: { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } }) as { name: string } & Provider;
+      /** A seller, the names buyers read in its first listing, and what serves a request naming one of them. */
+      const run = async (...providers: Provider[]) => {
+        const node = await startSeller(providers, useIds);
+        const names = await published(node);
+        const { _sellerHandler } = node as unknown as { _sellerHandler: SellerRequestHandler };
+        const ask = (named?: string, model = 'model-a') => _sellerHandler.matchProvider({
+          requestId: 'r', method: 'POST', path: '/v1/chat/completions',
+          headers: { 'content-type': 'application/json', ...(named ? { 'x-antseed-provider': named } : {}) },
+          body: new TextEncoder().encode(JSON.stringify({ model })),
+        });
+        return { node, names, ask };
+      };
+
+      it('when it takes the name of a dearer one', async () => {
+        const [dear, cheap] = [upstream('beta', 50), upstream('alpha', 1)];
+        const { node, names: [beta, alpha], ask } = await run(dear, cheap);
+        expect([ask(alpha), ask(beta)]).toEqual([cheap, dear]);
+        cheap.name = 'beta';
+        // At once and after the refresh.
+        expect([ask(alpha), ask(beta), ask()]).toEqual([undefined, undefined, undefined]);
+        await node.refreshSellerMetadata();
+        expect([ask(alpha), ask(beta), ask()]).toEqual([undefined, undefined, undefined]);
+        cheap.name = 'alpha';
+        expect([ask(alpha), ask(beta)]).toEqual([cheap, dear]);
+      });
+
+      it('when a third one serves the model too, at a price of its own', async () => {
+        const [third, first, second] = [upstream('gamma', 9), upstream('alpha', 1), upstream('beta', 50)];
+        const { names: [gamma, alpha, beta], ask } = await run(third, first, second);
+        second.name = 'alpha';
+        expect([ask(alpha), ask(beta), ask(gamma), ask()]).toEqual([undefined, undefined, third, third]);
+        // Two of one name that come to differ in price.
+        second.name = 'beta';
+        first.name = 'BAD,name';
+        expect([ask(alpha), ask(beta), ask(gamma)]).toEqual([undefined, second, third]);
+      });
+
+      it('when it is renamed twice, or leaves another one of its name behind', async () => {
+        const [third, renamed, other] = [upstream('gamma', 9), upstream('alpha', 1), upstream('alpha', 1, ['model-b'])];
+        const { node, names: [, alpha], ask } = await run(third, renamed, other);
+        renamed.name = 'delta';
+        await node.refreshSellerMetadata();
+        const delta = (node as unknown as { _announcer: PeerAnnouncer })._announcer.getLatestMetadata()!.providers[1]!.provider;
+        renamed.name = 'epsilon';
+        expect([ask(alpha), ask(delta), ask(alpha, 'model-b')]).toEqual([undefined, undefined, other]);
+        // It stops offering a model that another one offers now.
+        other.services.splice(0, 1, 'model-c');
+        third.services.push('model-b');
+        expect([ask(alpha, 'model-b'), ask(alpha, 'model-c')]).toEqual([undefined, other]);
+      });
+
+      it('but not those naming a provider that never offered the model, which another serves at its own price', async () => {
+        const [first, other] = [upstream('alpha', 1), upstream('beta', 5, ['model-b'])];
+        const { names: [, beta], ask } = await run(first, other);
+        expect([ask(beta), ask('plugin-name')]).toEqual([first, first]);
+      });
+    });
+
+    it('refuses a service whose name the listing leaves out', async () => {
+      const services = ['good-model'];
+      const node = await startSeller([provider('openai', { services })]);
+      services.push('mod\u00e8le');
+      const { _sellerHandler } = node as unknown as { _sellerHandler: SellerRequestHandler };
+      const ask = (model: string) => _sellerHandler.matchProvider({
+        requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model })),
+      })?.name;
+      expect([ask('good-model'), ask('mod\u00e8le')]).toEqual(['openai', undefined]);
+    });
+
     it('leaves out a provider whose name turns bad while it runs, also behind a provider ID', async () => {
       const renamed = provider('openai') as { name: string } & Provider;
       const node = await startSeller([renamed, provider('good')], true);

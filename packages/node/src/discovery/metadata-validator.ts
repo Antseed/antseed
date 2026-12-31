@@ -106,9 +106,12 @@ export function announcedNameProblem(kind: "Provider" | "Service", name: string)
 
 /** Why each of a seller's provider names may not be announced, in their order: buyers match them in any letter case, so of two spellings neither can be. */
 export function providerNameProblems(names: readonly string[]): string[][] {
-  return names.map((name) => {
+  const keys = names.map((name) => name.trim().toLowerCase());
+  const spellings = new Map<string, Set<string>>();
+  for (const [i, key] of keys.entries()) spellings.set(key, (spellings.get(key) ?? new Set()).add(names[i]!));
+  return names.map((name, i) => {
     const problem = announcedNameProblem("Provider", name);
-    const same = [...new Set(names.filter((other) => other.trim().toLowerCase() === name.trim().toLowerCase()))];
+    const same = [...spellings.get(keys[i]!)!];
     return [
       ...(problem ? [problem] : []),
       ...(same.length > 1 ? [`Provider names ${same.map((spelling) => JSON.stringify(spelling)).join(", ")} differ only in letter case or whitespace; use one exact spelling`] : []),

@@ -31,10 +31,11 @@ function assignRequest(provider?: string): SerializedHttpRequest {
 const identity = { privateKey: new Uint8Array(32).fill(7) };
 
 describe('provider control routes', () => {
+  const poolB = controlProvider('pool-b');
   const handler = new SellerRequestHandler({
     identity,
     announceProviderIds: true,
-    providers: [controlProvider('pool-a'), controlProvider('pool-b')],
+    providers: [controlProvider('pool-a'), poolB],
     sellerPaymentManager: null,
     sessionTracker: null,
     channelsClient: null,
@@ -53,6 +54,13 @@ describe('provider control routes', () => {
 
   it('go to the provider named by the ID the seller announces for it', async () => {
     expect(await pool(assignRequest(announcedProviderId(identity.privateKey, 'pool-b')))).toBe('pool-b');
+  });
+
+  it('refuse a provider the listing leaves out', async () => {
+    (poolB as { name: string }).name = 'pool,b';
+    expect((await control(assignRequest('pool,b'))).statusCode).toBe(404);
+    (poolB as { name: string }).name = 'pool-b';
+    expect(await pool(assignRequest('pool-b'))).toBe('pool-b');
   });
 
   it('go to the first provider offering the service when none is named', async () => {

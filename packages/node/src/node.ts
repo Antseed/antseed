@@ -139,7 +139,7 @@ import { encodeFreeTierDelegationsHeader, type FreeTierDelegation } from "./paym
 import { Contract as EthersContract, type AbstractProvider } from "ethers";
 import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
-import { SellerRequestHandler, SellerRoutingOffers, assertSameNameUpstreamsAgree, assertSingleRoutingService, providerProblems } from "./seller-request-handler.js";
+import { SellerOffers, SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
 import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
 import {
@@ -2498,12 +2498,12 @@ export class AntseedNode extends EventEmitter {
     const providers = [...this._providers];
     this._offeredProviders = providers;
     assertSingleRoutingService(providers);
-    const routingOffers = new SellerRoutingOffers(providers, this._config.announceProviderIds === true);
+    const offers = new SellerOffers(providers, this._config.announceProviderIds === true);
     assertSameNameUpstreamsAgree(providers);
     const announcedName = (providerName: string): string =>
       announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
     const announcedProviders = (
-      problems = providerProblems(providers, this._config.announceProviderIds === true),
+      problems = offers.problems(),
     ): AnnouncerConfig["providers"] => providers.map((p, i) => {
       // With provider IDs, buyers get the protocols they used to infer from the provider's name.
       const serviceApiProtocols = this._config.announceProviderIds
@@ -2521,7 +2521,7 @@ export class AntseedNode extends EventEmitter {
         // Read live: the model health checker updates it between refreshes.
         serviceHealth: () => announcedServiceHealth(p),
         servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
-        offersRouting: (service, protocol) => routingOffers.offers(p, service, protocol),
+        offersRouting: (service, protocol) => offers.offersRouting(p, service, protocol),
         maxConcurrency: p.maxConcurrency,
         // A colony pool offers only the services its connected workers serve: with none it
         // leaves the snapshot, since its configured protocols alone would still read as offers.
@@ -2729,7 +2729,7 @@ export class AntseedNode extends EventEmitter {
     this._sellerHandler = new SellerRequestHandler({
       identity,
       providers,
-      routingOffers,
+      offers,
       provers: this._provers,
       sellerPaymentManager: this._sellerPaymentManager,
       sellerFreeUsageManager: this._sellerFreeUsageManager,

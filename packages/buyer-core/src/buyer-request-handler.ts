@@ -1205,13 +1205,15 @@ export class BuyerRequestHandler {
   }
 }
 
+type RequestedRoutingOffer = { provider: string; service: string } | null | undefined;
+
 /**
  * What a request on a routing protocol whose paths name no service buys: the seller's one service of
  * that protocol, or null when there is no such service. Read from the listing the seller signed: the
  * maps merged from it, or saved without it, can hide a second service at another price. Undefined for
  * any other request.
  */
-function routingOfferFor(peer: BuyerPeerView, request: SerializedHttpRequest): { provider: string; service: string } | null | undefined {
+function routingOfferFor(peer: BuyerPeerView, request: SerializedHttpRequest): RequestedRoutingOffer {
   const protocol = routingProtocolForPath(request.path);
   if (!protocol || !routingWireProtocol(protocol).oneServicePerSeller) return undefined;
   const offer = routingOffers(peer.metadata?.providers).find((entry) => entry.protocol === protocol && entry.addressable);
@@ -1220,10 +1222,9 @@ function routingOfferFor(peer: BuyerPeerView, request: SerializedHttpRequest): {
 
 /**
  * The requested service: on a routing protocol whose paths name no service, the peer's single
- * service of that protocol; else `service`/`model` from a JSON or multipart body.
+ * service of that protocol (`routingOfferFor`); else `service`/`model` from a JSON or multipart body.
  */
-function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
-  const routingOffer = routingOfferFor(peer, request);
+function extractRequestedService(request: SerializedHttpRequest, routingOffer: RequestedRoutingOffer): string | undefined {
   if (routingOffer !== undefined) return routingOffer?.service;
   if (nativeVideoRoute(request)) return requestService(request);
   const parsed = extractRequestBodyFields(request.headers, request.body);
@@ -1238,7 +1239,16 @@ export function selectBillingRoute(
   request: SerializedHttpRequest,
   service: string,
 ): SelectedBillingRoute | null {
-  const provider = selectProviderForService(peer, service, extractRequestedProvider(request), request);
+  return billingRouteFor(peer, request, service, routingOfferFor(peer, request));
+}
+
+function billingRouteFor(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+  service: string,
+  routingOffer: RequestedRoutingOffer,
+): SelectedBillingRoute | null {
+  const provider = selectProviderForService(peer, service, extractRequestedProvider(request), request, routingOffer);
   if (!provider) return null;
   const serviceApiProtocol = selectProtocolForService(peer, provider, service, request);
   const pricing = resolveRoutePricing(peer, provider, service, serviceApiProtocol);
@@ -1272,12 +1282,12 @@ function selectProviderForService(
   service: string,
   requestedProvider: string | null,
   request: SerializedHttpRequest,
+  routingOffer: RequestedRoutingOffer,
 ): string | null {
   const providers = peer.providers ?? [];
   const named = requestedProvider
     ? providers.find((candidate) => candidate.toLowerCase() === requestedProvider)
     : undefined;
-  const routingOffer = routingOfferFor(peer, request);
   if (routingOffer !== undefined) {
     const offering = routingOffer && providers.includes(routingOffer.provider) && providerOffersService(peer, routingOffer.provider, service);
     return offering && (named === undefined || named === routingOffer.provider) ? routingOffer.provider : null;
@@ -1674,10 +1684,11 @@ function resolveRequestBilling(
   videoRoute: ReturnType<typeof nativeVideoRoute>;
   freeByPrice: boolean;
 } {
-  const requestedService = controlPlane ? undefined : extractRequestedService(peer, request);
+  const routingOffer = controlPlane ? undefined : routingOfferFor(peer, request);
+  const requestedService = controlPlane ? undefined : extractRequestedService(request, routingOffer);
   // Untrimmed, a padded pool-only model would fall back to another provider and be sent in the clear.
   const routedService = requestedService?.trim() || requestedService;
-  const billingRoute = routedService ? selectBillingRoute(peer, request, routedService) : null;
+  const billingRoute = routedService ? billingRouteFor(peer, request, routedService, routingOffer) : null;
   const videoRoute = nativeVideoRoute(request);
   const freeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
   return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
