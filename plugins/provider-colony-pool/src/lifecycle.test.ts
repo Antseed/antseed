@@ -73,7 +73,7 @@ async function startFakePool(opts: { prices?: Record<string, ServicePrice> } = {
   const frames: Array<Record<string, unknown>> = [];
   let socket: WebSocket | null = null;
   // Like the pool once the buyer's connection takes the whole answer, unless a test holds it back.
-  const pool = { deliver: true };
+  const pool = { deliver: true, welcome: true, sendWelcome: () => {} };
   server.on('connection', (ws) => {
     socket = ws;
     ws.on('message', (data) => {
@@ -87,7 +87,8 @@ async function startFakePool(opts: { prices?: Record<string, ServicePrice> } = {
         // worker to learn prices for something it has not yet offered needs `opts.prices` for.
         const defaultPrice = { inputUsdPerMillion: 1, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.5 };
         const prices = opts.prices ?? Object.fromEntries((frame['services'] as string[]).map((service) => [service, defaultPrice]));
-        ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices }));
+        pool.sendWelcome = () => ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices }));
+        if (pool.welcome) pool.sendWelcome();
       }
     });
     ws.send(JSON.stringify({ t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: 'fake', nonce: 'ab'.repeat(32), seller: SELLER }));
@@ -112,7 +113,7 @@ describe('worker lifecycle', () => {
   let key: WorkerEncryptionKey;
   const buyer = Wallet.createRandom();
 
-  function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number; serveFree?: boolean; servePaid?: boolean; services?: Record<string, string> } = {}): PoolWorker {
+  function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number; serveFree?: boolean; servePaid?: boolean; services?: Record<string, string>; log?: (line: string) => void } = {}): PoolWorker {
     key = generateWorkerEncryptionKey();
     worker = new PoolWorker({
       poolUrl: fakePool.url,
@@ -779,6 +780,25 @@ describe('worker lifecycle', () => {
     expect(upstream.bodies).toHaveLength(3);
   });
 
+  it('counts nothing against a channel for paid answers cut off by the schedule\'s drain', async () => {
+    let cutOff = true;
+    upstream = await startUpstream((_body, res) => {
+      if (!cutOff) return answer(res);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'most of an answer' } }] })}\n\n`);
+    });
+    start({ maxConcurrency: 2, channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    for (const id of ['d1', 'd2']) await request(id, { stream: true });
+    await waitFor(() => ['d1', 'd2'].every((id) => fakePool.frames.some((f) => f['t'] === 'response-chunk' && f['id'] === id)));
+    worker!.drainActiveWork();
+    await waitFor(() => ['d1', 'd2'].every((id) => fakePool.errorFor(id) !== undefined));
+    cutOff = false;
+    await request('d3');
+    await waitFor(() => fakePool.ended('d3') || fakePool.errorFor('d3') !== undefined);
+    expect(fakePool.errorFor('d3')).toBeUndefined();
+  });
+
   it('releases a request cancelled before any of its answer was sent', async () => {
     upstream = await startUpstream(() => { /* never answers */ });
     start({ channelVerifier: trustedChannelVerifier(async () => ({ buyer: buyer.address, seller: SELLER, status: 1, deposit: 1_000_000n, closeRequestedAt: 0n })) });
@@ -1361,6 +1381,33 @@ describe('worker lifecycle', () => {
     await Promise.all([request('s1'), request('s2')]);
     await waitFor(() => ['s1', 's2'].every((id) => fakePool.ended(id)));
     expect(reads).toBe(1);
+  });
+
+  it.each([
+    ['ram-only', { servePaid: false }, false, 'offering free qwen3-30b-a3b,'],
+    ['paused', {}, true, 'offering qwen3-30b-a3b once unpaused,'],
+  ])('says what a %s worker will offer on joining, not that it serves nothing', async (_kind, opts, paused, said) => {
+    await fakePool.close();
+    fakePool = await startFakePool({ prices: { [SERVICE]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 } } });
+    upstream = await startUpstream((_body, res) => answer(res));
+    const lines: string[] = [];
+    const joining = start({ ...opts, log: (line) => lines.push(line) });
+    if (paused) joining.setPaused(true);
+    await waitFor(() => lines.some((line) => line.includes('joined pool')));
+    expect(lines.find((line) => line.includes('joined pool'))).toContain(said);
+  });
+
+  it('says what a worker unpaused before its welcome offers, not that it serves nothing', async () => {
+    fakePool.pool.welcome = false;
+    upstream = await startUpstream((_body, res) => answer(res));
+    const lines: string[] = [];
+    const joining = start({ log: (line) => lines.push(line) });
+    joining.setPaused(true);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    joining.setPaused(false);
+    fakePool.pool.sendWelcome();
+    await waitFor(() => lines.some((line) => line.includes('joined pool')));
+    expect(lines.find((line) => line.includes('joined pool'))).toContain(`offering ${SERVICE},`);
   });
 
   it('a ram-only worker offers only its free services, even to a pool that does not understand servePaid and would route paid work anyway', async () => {
