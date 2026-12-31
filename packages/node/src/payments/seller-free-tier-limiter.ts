@@ -110,11 +110,6 @@ export interface FreeTierScreenInput {
   paid?: boolean;
   /** Estimated input tokens; called only when a check needs it. */
   inputTokens: () => number;
-  /**
-   * Estimated size of the conversation, encoded images included: whether it can be a moved one.
-   * Called only when a check needs it. Defaults to `inputTokens`.
-   */
-  conversationTokens?: () => number;
   /** The parsed request body; called only when a check needs it. */
   body: () => unknown;
   nowMs?: number;
@@ -497,9 +492,9 @@ export class SellerFreeTierLimiter {
     const policy = this._policyFor(input.service, input.paid === true);
     if (!policy || (policy.newBuyerMaxInputTokens === null && policy.movedConversations === null)) return SERVE;
     if (input.standing && freeTierStakeTierForPower(policy.stakeTiers, input.standing.power)) return SERVE;
+    const inputTokens = input.inputTokens();
     const nowMs = input.nowMs ?? Date.now();
     const buyerAddress = peerIdToAddress(input.buyerPeerId).toLowerCase();
-    const inputTokens = policy.newBuyerMaxInputTokens === null ? 0 : input.inputTokens();
     if (policy.newBuyerMaxInputTokens !== null && inputTokens > policy.newBuyerMaxInputTokens) {
       const windowStart = nowMs - policy.windowMs;
       const used = this._storage
@@ -517,7 +512,7 @@ export class SellerFreeTierLimiter {
       }
     }
     // Too small to carry a moved conversation's worth of history: nothing to parse.
-    if (policy.movedConversations === null || (input.conversationTokens?.() ?? input.inputTokens()) < MOVED_MIN_TOKENS) return SERVE;
+    if (policy.movedConversations === null || inputTokens < MOVED_MIN_TOKENS) return SERVE;
     const fingerprint = fingerprintConversation(input.body());
     if (!fingerprint) return SERVE;
     const served = () => this._conversations.record(buyerAddress, fingerprint, nowMs);

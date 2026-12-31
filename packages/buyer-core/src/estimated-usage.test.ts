@@ -25,23 +25,10 @@ describe('estimatePromptTokensForChecks', () => {
       { role: 'tool', tool_call_id: 't', content: [{ type: 'text', text: 'Screenshot:' }, image] },
     ] });
     const withoutData = request({ model: 'm', messages: [
-      { role: 'user', content: [{ type: 'text', text: 'Compare these.' }, { type: 'image_url', image_url: {} }] },
-      { role: 'tool', tool_call_id: 't', content: [{ type: 'text', text: 'Screenshot:' }, { type: 'image_url', image_url: {} }] },
+      { role: 'user', content: [{ type: 'text', text: 'Compare these.' }, { type: 'image_url' }] },
+      { role: 'tool', tool_call_id: 't', content: [{ type: 'text', text: 'Screenshot:' }, { type: 'image_url' }] },
     ] });
     expect(estimate(withImages)).toBe(estimateTokensFromBytesFast(withoutData.body) + 2 * 1_290);
-  });
-
-  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
-    ['a Chat image', { type: 'image_url', image_url: { url: IMAGE_DATA, detail: 'high' }, text: 'Read this.' }, { type: 'image_url', image_url: { detail: 'high' }, text: 'Read this.' }],
-    ['a Chat image given as a string', { type: 'image_url', image_url: IMAGE_DATA, source: 'Read this.' }, { type: 'image_url', source: 'Read this.' }],
-    ['a Responses image', { type: 'input_image', image_url: IMAGE_DATA, text: 'Read this.' }, { type: 'input_image', text: 'Read this.' }],
-    ['a Responses image file', { type: 'input_image', file_id: 'f', image_url: ['Read this.'] }, { type: 'input_image', file_id: 'f', image_url: ['Read this.'] }],
-    ['an Anthropic image', { type: 'image', source: { type: 'base64', data: IMAGE_DATA, url: 'Read this.' }, image_url: 'Read this.' }, { type: 'image', source: { type: 'base64', url: 'Read this.' }, image_url: 'Read this.' }],
-    ['an Anthropic image URL', { type: 'image', source: { type: 'url', url: IMAGE_DATA, data: 'Read this.' } }, { type: 'image', source: { type: 'url', data: 'Read this.' } }],
-    ['an Anthropic image file', { type: 'image', source: { type: 'file', file_id: 'f', data: 'Read this.' } }, { type: 'image', source: { type: 'file', file_id: 'f', data: 'Read this.' } }],
-  ])('counts whatever %s holds beside its image', (_shape, part, counted) => {
-    const chat = (content: unknown) => request({ model: 'm', messages: [{ role: 'user', content: [content] }] });
-    expect(estimate(chat(part))).toBe(estimateTokensFromBytesFast(chat(counted).body) + 1_290);
   });
 
   it('counts an image-shaped object outside a content part as text', () => {

@@ -70,9 +70,11 @@ const SAMPLE_COUNT = 8;
 const SAMPLE_BYTES = 8 * 1024;
 
 /**
- * Estimate token count of a possibly large body with bounded CPU: a body over 64 KiB is estimated from
- * evenly spaced 8 KiB samples scaled to the full size. They can miss most of an uneven body, so the
- * checks on a request use `estimateTokensFromBytesFast`.
+ * Estimate token count of a possibly large body with bounded CPU. Bodies over 64 KiB are estimated
+ * from evenly spaced 8 KiB samples scaled to the full size: tokenx walks every character, and a seller
+ * running it over multi-MB request bodies on the event loop spent about half its CPU there and stopped
+ * accepting connections. The samples can miss most of an uneven body, so a check on a request uses
+ * `estimateTokensFromBytesFast`.
  */
 export function estimateTokensFromBytesSampled(bytes: Uint8Array): number {
   if (bytes.length <= FULL_ESTIMATE_MAX_BYTES) return estimateTokensFromBytes(bytes);

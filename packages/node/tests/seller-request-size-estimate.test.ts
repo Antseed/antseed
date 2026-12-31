@@ -12,7 +12,6 @@ import { VerificationMux } from '../src/verification/index.js';
 
 const encoder = new TextEncoder();
 const BUYER = '22'.repeat(20);
-const OTHER_BUYER = '33'.repeat(20);
 const CHANNEL = '0x' + 'ab'.repeat(32);
 /** $1 per million tokens: N tokens price to exactly N base units. */
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
@@ -97,18 +96,12 @@ function paymentManager(reserveMax: bigint) {
   };
 }
 
-interface ServeOptions { buyer?: string; limiter?: SellerBuyerLimiter; freeTier?: SellerFreeTierLimiter; price?: typeof PRICE; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }
-
 /** Serves one request and returns the status the buyer is answered. */
-const serve = async (body: Uint8Array, options: ServeOptions) => (await serveAndCharge(body, options)).statusCode;
-
-/** Serves one request and returns the status the buyer is answered and what it is charged. */
-async function serveAndCharge(body: Uint8Array, options: ServeOptions) {
-  const payments = paymentManager(options.reserveMax ?? 1_000_000_000n);
+async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; freeTier?: SellerFreeTierLimiter; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }) {
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
-    providers: [provider(options.price ?? (options.freeTier ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } : PRICE))],
-    sellerPaymentManager: payments as any,
+    providers: [provider(options.freeTier ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } : PRICE)],
+    sellerPaymentManager: paymentManager(options.reserveMax ?? 1_000_000_000n) as any,
     sessionTracker: null,
     channelsClient: {} as any,
     announcer: null,
@@ -118,14 +111,14 @@ async function serveAndCharge(body: Uint8Array, options: ServeOptions) {
     ...(options.reserveEstimateOverdraftUsdc !== undefined ? { reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc } : {}),
   });
   const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
-  const { mux } = handler.handleConnection(conn as any, options.buyer ?? BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
+  const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
   await mux.handleFrame({
     type: MessageType.HttpRequest,
     messageId: 1,
     payload: encodeHttpRequest({ requestId: 'req-1', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body }),
   });
   const frame = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).find((message) => message.type === MessageType.HttpResponse)!;
-  return { statusCode: decodeHttpResponse(frame.payload).statusCode, charged: payments.getCumulativeSpend() };
+  return decodeHttpResponse(frame.payload).statusCode;
 }
 
 /** A limiter that has already counted one small request from the buyer. */
@@ -169,21 +162,6 @@ const IMAGE_SHAPED_TEXT: Array<[string, Uint8Array]> = [
   ] }))],
 ];
 
-/** Text in an image's own part, beside or around the image: translated for another API, it can reach the model as text. */
-const PNG = 'data:image/png;base64,iVBORw0KGgo=';
-const PNG_SOURCE = { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' };
-const TEXT_IN_IMAGE_PARTS: Array<[string, Record<string, unknown>]> = [
-  ['the text of an OpenAI Chat image', { type: 'image_url', image_url: { url: PNG }, text: LONG_TEXT_VALUE }],
-  ['the text of a Responses image', { type: 'input_image', image_url: PNG, text: LONG_TEXT_VALUE }],
-  ['the text of an Anthropic image', { type: 'image', source: PNG_SOURCE, text: LONG_TEXT_VALUE }],
-  ['another field of an OpenAI Chat image', { type: 'image_url', image_url: { url: PNG }, note: LONG_TEXT_VALUE }],
-  ['the source of an OpenAI Chat image', { type: 'image_url', image_url: { url: PNG }, source: LONG_TEXT_VALUE }],
-  ['the image URL of an Anthropic image', { type: 'image', source: PNG_SOURCE, image_url: LONG_TEXT_VALUE }],
-  ['a field beside an OpenAI Chat image URL', { type: 'image_url', image_url: { url: PNG, note: LONG_TEXT_VALUE } }],
-  ['a field beside Anthropic image data', { type: 'image', source: { ...PNG_SOURCE, note: LONG_TEXT_VALUE } }],
-  ['a list in place of a Responses image URL', { type: 'input_image', file_id: 'file-1', image_url: [LONG_TEXT_VALUE] }],
-];
-
 /** Attachments whose tokens grow with their length: they keep counting by their bytes. */
 const LONG_ATTACHMENT_PARTS: Array<[string, Record<string, unknown>]> = [
   ['an OpenAI Chat file', { type: 'file', file: { file_data: `data:application/pdf;base64,${SCREENSHOT}`, filename: 'report.pdf' } }],
@@ -217,10 +195,6 @@ describe('seller pre-request size estimate', () => {
     it.each(IMAGE_SHAPED_TEXT)('counts image-shaped text in %s in full', async (_shape, body) => {
       expect(await serve(body, { limiter: limiter() })).toBe(429);
     });
-
-    it.each(TEXT_IN_IMAGE_PARTS)('counts %s in full', async (_place, part) => {
-      expect(await serve(withScreenshot(part), { limiter: limiter() })).toBe(429);
-    });
   });
 
   describe('locked reserve', () => {
@@ -249,10 +223,6 @@ describe('seller pre-request size estimate', () => {
     it.each(IMAGE_SHAPED_TEXT)('refuses image-shaped text in %s the reserve cannot cover', async (_shape, body) => {
       expect(await serve(body, reserve)).toBe(402);
     });
-
-    it.each(TEXT_IN_IMAGE_PARTS)('counts %s in full', async (_place, part) => {
-      expect(await serve(withScreenshot(part), reserve)).toBe(402);
-    });
   });
 
   describe("a new buyer's free requests", () => {
@@ -262,88 +232,8 @@ describe('seller pre-request size estimate', () => {
       expect(await serve(chat('Hi.'), { freeTier: freeTier() })).toBe(200);
     });
 
-    it.each(SCREENSHOT_PARTS)('serves a short chat with %s, counting the image as an attachment', async (_shape, part) => {
-      expect(await serve(withScreenshot(part), { freeTier: freeTier() })).toBe(200);
-    });
-
-    it.each(LONG_ATTACHMENT_PARTS)('still counts %s by its size', async (_shape, part) => {
-      expect(await serve(withScreenshot(part), { freeTier: freeTier() })).toBe(403);
-    });
-
     it.each([['prose', LONG_TEXT] as [string, Uint8Array], ...UNEVEN_PROMPTS])('counts a long prompt of %s in full', async (_kind, body) => {
       expect(await serve(body, { freeTier: freeTier() })).toBe(403);
-    });
-
-    it.each(TEXT_IN_IMAGE_PARTS)('counts %s in full', async (_place, part) => {
-      expect(await serve(withScreenshot(part), { freeTier: freeTier() })).toBe(403);
-    });
-  });
-
-  describe("a new buyer's free allowance on a priced service", () => {
-    const allowance = () => ({
-      price: PRICE,
-      freeTier: new SellerFreeTierLimiter({ services: { 'test-model': { maxRequestsPerAddress: 10, newBuyerMaxInputTokens: LIMIT_TOKENS } } }),
-    });
-
-    it.each(SCREENSHOT_PARTS)('covers a short chat with %s', async (_shape, part) => {
-      expect(await serveAndCharge(withScreenshot(part), allowance())).toEqual({ statusCode: 200, charged: 0n });
-    });
-
-    it.each(TEXT_IN_IMAGE_PARTS)('does not cover %s over its input limit', async (_place, part) => {
-      expect(await serveAndCharge(withScreenshot(part), allowance())).toEqual({ statusCode: 200, charged: 1_304n });
-    });
-  });
-
-  describe('a conversation another buyer sent in several smaller requests', () => {
-    const turn = (content: string, i: number) => ({ role: i % 2 ? 'assistant' : 'user', content });
-    const opening = ['Hi.', 'Hello.', 'Tell me about spring.'].map(turn);
-    const turns = Array.from({ length: 16 }, (_, i) => turn('春'.repeat(8_100) + i, i + 1));
-    const request = (messages: unknown[]) => encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: [...opening, ...messages] }));
-    /** About 97 KB and 32,500 tokens each. */
-    const parts = [0, 4, 8, 12].map((i) => request(turns.slice(i, i + 4)));
-    const combined = request(turns);
-    const program = { maxRequestsPerAddress: 10, movedConversations: 'refuse' } as const;
-
-    it('is refused on a free service, and its first sender still served', async () => {
-      const freeTier = new SellerFreeTierLimiter(program);
-      for (const part of parts) expect(await serve(part, { freeTier })).toBe(200);
-      expect(await serve(combined, { freeTier, buyer: OTHER_BUYER })).toBe(403);
-      expect(await serve(combined, { freeTier })).toBe(200);
-    });
-
-    it('is charged on a priced service with a free allowance, and its first sender still covered', async () => {
-      const options = { price: PRICE, freeTier: new SellerFreeTierLimiter({ services: { 'test-model': program } }) };
-      for (const part of parts) expect(await serveAndCharge(part, options)).toEqual({ statusCode: 200, charged: 0n });
-      expect(await serveAndCharge(combined, { ...options, buyer: OTHER_BUYER })).toEqual({ statusCode: 200, charged: 1_304n });
-      expect(await serveAndCharge(combined, options)).toEqual({ statusCode: 200, charged: 0n });
-    });
-  });
-
-  describe('a conversation with images moved from another buyer', () => {
-    /** Nine turns with an image each: about 42,000 tokens of tracked messages by their size, 12,000 as attachments. */
-    const history = encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: Array.from({ length: 9 }, (_, i) => ({
-      role: 'user',
-      content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${SCREENSHOT.slice(i * 28_000, (i + 1) * 28_000)}` } }],
-    })) }));
-    const program = { maxRequestsPerAddress: 10, movedConversations: 'refuse' } as const;
-
-    it('is refused on a free service', async () => {
-      const freeTier = new SellerFreeTierLimiter(program);
-      expect(await serve(history, { freeTier })).toBe(200);
-      expect(await serve(history, { freeTier })).toBe(200);
-      expect(await serve(history, { freeTier, buyer: OTHER_BUYER })).toBe(403);
-    });
-
-    it('is charged on a priced service with a free allowance', async () => {
-      const options = { price: PRICE, freeTier: new SellerFreeTierLimiter({ services: { 'test-model': program } }) };
-      expect(await serveAndCharge(history, options)).toEqual({ statusCode: 200, charged: 0n });
-      expect(await serveAndCharge(history, { ...options, buyer: OTHER_BUYER })).toEqual({ statusCode: 200, charged: 1_304n });
-    });
-
-    it("counts its images as attachments for a new buyer's input limit", async () => {
-      const freeTier = new SellerFreeTierLimiter({ ...program, newBuyerMaxInputTokens: 20_000 });
-      expect(await serve(history, { freeTier })).toBe(200);
-      expect(await serve(history, { freeTier, buyer: OTHER_BUYER })).toBe(403);
     });
   });
 });

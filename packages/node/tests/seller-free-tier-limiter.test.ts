@@ -255,27 +255,6 @@ describe('SellerFreeTierLimiter', () => {
       expect(body).not.toHaveBeenCalled();
     });
 
-    it('looks for a moved conversation by the size of the conversation when told it, not by the estimated input tokens', () => {
-      const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
-      const inputTokens = vi.fn(() => 1_000);
-      const body = vi.fn(() => history);
-      const screen = (buyer: string, size: number) => limiter.screen({ ...screenInput(buyer, 1_000), inputTokens, conversationTokens: () => size, body });
-      screen(BUYER, 31_999).served();
-      expect(body).not.toHaveBeenCalled();
-      screen(BUYER, 32_000).served();
-      expect(screen(OTHER_BUYER, 32_000).refusal).toMatchObject({ reason: 'moved_conversation' });
-      expect(inputTokens).not.toHaveBeenCalled();
-    });
-
-    it('goes by the estimated input tokens when not told the size of the conversation', () => {
-      const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
-      const body = vi.fn(() => history);
-      limiter.screen({ ...screenInput(BUYER, 31_999), body }).served();
-      expect(body).not.toHaveBeenCalled();
-      limiter.screen({ ...screenInput(BUYER, 32_000), body }).served();
-      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 32_000), body }).refusal).toMatchObject({ reason: 'moved_conversation' });
-    });
-
     it('describes the screening settings', () => {
       const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, stakeTiers: [], newBuyerMaxInputTokens: 32_000, movedConversations: 'refuse' });
       expect(limiter.describe()).toContain(
