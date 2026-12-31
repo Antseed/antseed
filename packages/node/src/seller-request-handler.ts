@@ -1318,6 +1318,7 @@ export class SellerRequestHandler {
       const chat = detectRequestServiceApiProtocol(request) === 'openai-chat-completions';
       const streamOutcome = new StreamOutcome(chat ? 'all' : undefined);
       let chatFailed = false;
+      let bufferedOutput = false;
       let responseForAuth: SerializedHttpResponse | null = null;
       let streamAuthStatusCode = 0;
       let streamAuthHeaders: Record<string, string> | null = null;
@@ -1451,9 +1452,13 @@ export class SellerRequestHandler {
           if (streamedResponseStarted) streamOutcome.finish();
           // A failed chat reply must not cancel a concurrent probe. Send no error text.
           const isSuccessfulChat = chat && statusCode >= 200 && statusCode < 300;
-          chatFailed = isSuccessfulChat && (streamedResponseStarted
-            ? streamOutcome.failed
-            : StreamOutcome.bufferedChatFailure(upstreamBody, 'all') !== null);
+          if (isSuccessfulChat && !streamedResponseStarted) {
+            const outcome = StreamOutcome.bufferedChatOutcome(upstreamBody, 'all');
+            chatFailed = outcome.failure !== null;
+            bufferedOutput = outcome.hasOutput;
+          } else {
+            chatFailed = isSuccessfulChat && streamOutcome.failed;
+          }
           if (chatFailed) {
             this._deps.emit('provider:failure', { provider, service: requestedModel, billable });
           } else {
@@ -1617,11 +1622,13 @@ export class SellerRequestHandler {
         const finishedAt = Date.now();
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
-        if (!videoRoute && requestedModel !== 'unknown') {
-          if (!providerAnswered) streamOutcome.finish(finishedAt);
+        const trackPerformance = !videoRoute && requestedModel !== 'unknown';
+        if (trackPerformance && !providerAnswered) streamOutcome.finish(finishedAt);
+        const responseFailed = failureMessage !== null || chatFailed || streamOutcome.failed;
+        if (trackPerformance) {
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
-            ok: failureMessage === null && !chatFailed && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
+            ok: !responseFailed && !isUpstreamFailureStatus(statusCode),
             ...(firstTokenAt !== null ? { firstTokenMs: firstTokenAt - startTime, streamMs: finishedAt - firstTokenAt } : {}),
             outputTokens: responseUsage.outputTokens,
           }, finishedAt);
@@ -1706,8 +1713,7 @@ export class SellerRequestHandler {
             // A buffered reply or stream can report an error under HTTP 200.
             // Keep counting partial output or reported token usage as served.
             failed: statusCode >= 400 || (
-              (failureMessage !== null || chatFailed || streamOutcome.failed)
-              && streamOutcome.firstTokenAt === null
+              responseFailed && !bufferedOutput && streamOutcome.firstTokenAt === null
               && responseUsage.inputTokens === 0 && responseUsage.outputTokens === 0
             ),
           });

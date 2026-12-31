@@ -91,9 +91,17 @@ describe('seller self health error', () => {
     }
     const events: string[] = [];
     provider.handleHealthProbe = async ({ requestId }) => {
-      await serve([provider], (event) => {
-        if (event === 'provider:response') checker.reportUpstreamResponse(provider, 200, '', true, 'test-model');
-        if (event === 'provider:failure') checker.reportUpstreamFailure(provider, 'test-model');
+      await serve([provider], (event, payload) => {
+        if (event === 'provider:response') {
+          const { provider, statusCode, body, billable, service } = payload as {
+            provider: Provider; statusCode: number; body: string; billable: boolean; service: string;
+          };
+          checker.reportUpstreamResponse(provider, statusCode, body, billable, service);
+        }
+        if (event === 'provider:failure') {
+          const { provider, service, billable } = payload as { provider: Provider; service: string; billable: boolean };
+          checker.reportUpstreamFailure(provider, service, billable);
+        }
         events.push(event);
         return true;
       });

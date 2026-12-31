@@ -254,6 +254,8 @@ describe('ModelHealthChecker', () => {
   });
 
   it.each([
+    ['data: {"choices":[{"finish_reason":"error"}]}\n\ndata: {"error":{"code":"insufficient_quota"}}', 'out_of_credit', '\n\n'],
+    ['data: {"choices":[{"finish_reason":"error"}]}\ndata: {"error":{"code":"insufficient_quota"}}', 'out_of_credit', '\n'],
     ['data: {"error":{"type":"insufficient_quota"}}', 'out_of_credit', '\n\n'],
     ['event: error\ndata: {}\nevent: done', 'upstream_error', '\n'],
     ['event: error\ndata: {"message":"insufficient_quota"}\nevent: done', 'out_of_credit', '\n'],

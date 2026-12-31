@@ -36,17 +36,33 @@ export class StreamOutcome {
   private _lineFailure: ChatFailure | null = null;
   private _lineFirstTokenAt: number | null = null;
 
-  constructor(private readonly _chatChoices?: 'first' | 'all') {}
+  constructor(private readonly _chatChoices?: 'first' | 'all', private readonly _needDetails = false) {}
+
+  // Live traffic only needs a failure flag. A buffered probe may get quota details later.
+  private _failureComplete(failure: ChatFailure | null): boolean {
+    return failure !== null && (!this._needDetails || Boolean(failure.code || failure.type || failure.message));
+  }
+
+  private get _done(): boolean {
+    return this.firstTokenAt !== null && this._failureComplete(this.failure);
+  }
 
   /** A provider may stream even a one-token probe. Use the live parser for buffered streams too. */
   static bufferedChatFailure(body: Uint8Array, choices: 'first' | 'all'): ChatFailure | null {
+    return this.bufferedChatOutcome(body, choices).failure;
+  }
+
+  static bufferedChatOutcome(body: Uint8Array, choices: 'first' | 'all'): { failure: ChatFailure | null; hasOutput: boolean } {
     const text = new TextDecoder().decode(body);
     const parsed = text.trimStart().startsWith('{') ? parseJsonObject(text) : null;
-    if (parsed) return chatResponseFailure(parsed, null, choices);
-    const stream = new StreamOutcome(choices);
+    if (parsed) {
+      const failure = chatResponseFailure(parsed, null, choices);
+      return { failure, hasOutput: carriesGeneratedOutput(parsed, 'message') };
+    }
+    const stream = new StreamOutcome(choices, true);
     stream._feedText(text, Date.now());
     stream.finish();
-    return stream.failure;
+    return { failure: stream.failure, hasOutput: stream.firstTokenAt !== null };
   }
 
   private _failureOf(event: Record<string, unknown>): ChatFailure | null {
@@ -55,14 +71,14 @@ export class StreamOutcome {
   }
 
   observe(data: Uint8Array, now = Date.now()): void {
-    if (data.length === 0 || (this.failed && this.firstTokenAt !== null)) return;
+    if (data.length === 0 || this._done) return;
     const decoded = this._decoder.decode(data, { stream: true });
     if (decoded.length > 0) this._feedText(decoded, now);
   }
 
   /** Flushes any trailing partial line or event at end of stream. */
   finish(now = Date.now()): void {
-    if (this.failed && this.firstTokenAt !== null) return;
+    if (this._done) return;
     const rest = this._decoder.decode();
     if (rest.length > 0) this._feedText(rest, now);
     if (this._partialOverflowed || this._partial.length > 0) {
@@ -73,7 +89,7 @@ export class StreamOutcome {
 
   private _feedText(decoded: string, now: number): void {
     this._lineScanner.push(decoded, (start, end, endsLine) => {
-      if (this.failed && this.firstTokenAt !== null) return;
+      if (this._done) return;
       if (start < end) this._appendPartial(decoded, start, end, !endsLine);
       if (endsLine) this._flushPartial(now, true);
     });
@@ -124,7 +140,7 @@ export class StreamOutcome {
   }
 
   private _line(line: string, now: number, completedLine: boolean): void {
-    if (this.failed && this.firstTokenAt !== null) return;
+    if (this._done) return;
     if (line === '') {
       this._dispatch();
       return;
@@ -174,7 +190,7 @@ export class StreamOutcome {
     // When line 1 overflowed, still verify whether later completed lines are valid JSON
     // so a pretty-printed closing line (`]}`) rules out line-delimited fallback.
     const trackStructure = trackNonJson && this._firstLineStatus === 'overflowed' && !this._hasNonJsonLine;
-    if (!forceParse && !trackStructure && this._lineFailure && hasFirstToken) return false;
+    if (!forceParse && !trackStructure && hasFirstToken && this._failureComplete(this._lineFailure)) return false;
     const event = this._parseEvent(trimmed, hasFirstToken && !forceParse && !trackStructure);
     if (!event) {
       if (trackNonJson) this._hasNonJsonLine = true;
@@ -182,7 +198,7 @@ export class StreamOutcome {
     }
     this._parsedAnyLine = true;
     const failure = this._failureOf(event);
-    if (failure) this._lineFailure ??= failure;
+    if (failure && !this._failureComplete(this._lineFailure)) this._lineFailure = failure;
     // One chat choice can deliver output while another fails in the same event.
     if (!hasFirstToken && carriesGeneratedOutput(event)) {
       this._lineFirstTokenAt = now;
@@ -203,10 +219,10 @@ export class StreamOutcome {
       const event = this._dataOverflowed ? null : this._parseEvent(this._data, this.firstTokenAt !== null);
       if (event) {
         const failure = this._failureOf(event);
-        if (failure) this.failure ??= failure;
+        if (failure && !this._failureComplete(this.failure)) this.failure = failure;
         if (!namedError && this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
       } else if (this._linesStandAlone()) {
-        this.failure ??= this._lineFailure;
+        if (this._lineFailure && !this._failureComplete(this.failure)) this.failure = this._lineFailure;
         if (!namedError && this.firstTokenAt === null && this._lineFirstTokenAt !== null) this.firstTokenAt = this._lineFirstTokenAt;
       }
     }
@@ -243,12 +259,12 @@ function nonEmpty(value: unknown): boolean {
   return typeof value === 'string' ? value.length > 0 : Array.isArray(value) && value.length > 0;
 }
 
-function carriesGeneratedOutput(event: Record<string, unknown>): boolean {
-  // OpenAI chat completions: content, reasoning or a tool call in a choice's delta.
+function carriesGeneratedOutput(event: Record<string, unknown>, field: 'message' | 'delta' = 'delta'): boolean {
+  // OpenAI chat completions: content, reasoning or a tool call in a completed message or streamed delta.
   if (Array.isArray(event.choices)) {
     return event.choices.some((choice) => {
-      const delta = isRecord(choice) && isRecord(choice.delta) ? choice.delta : null;
-      return delta !== null && (nonEmpty(delta.content) || nonEmpty(delta.reasoning_content) || nonEmpty(delta.reasoning) || nonEmpty(delta.tool_calls));
+      const output = isRecord(choice) ? choice[field] : null;
+      return isRecord(output) && (nonEmpty(output.content) || nonEmpty(output.reasoning_content) || nonEmpty(output.reasoning) || nonEmpty(output.tool_calls));
     });
   }
   if (typeof event.type !== 'string') return false;

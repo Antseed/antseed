@@ -186,6 +186,18 @@ describe('StreamOutcome', () => {
     }
   });
 
+  it('keeps buffered stream output separate from failure details', () => {
+    const token = 'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n';
+    const failure = 'data: {"choices":[{"finish_reason":"error"}]}\n\n';
+    const details = 'data: {"error":{"code":"insufficient_quota"}}\n\n';
+    expect(StreamOutcome.bufferedChatOutcome(sse(token + failure + details), 'all')).toMatchObject({
+      hasOutput: true, failure: { code: 'insufficient_quota' },
+    });
+    expect(StreamOutcome.bufferedChatOutcome(sse(failure + details), 'all')).toMatchObject({
+      hasOutput: false, failure: { code: 'insufficient_quota' },
+    });
+  });
+
   it('marks a 200 stream failed when it reports an error, from the upstream or the relay', () => {
     for (const text of [
       'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n',
