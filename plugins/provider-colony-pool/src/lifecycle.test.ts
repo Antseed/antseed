@@ -9,7 +9,7 @@ import { signTestWorkerPayment } from '@antseed/node/worker-e2e/testing';
 import { generateWorkerEncryptionKey, INTERRUPTED_WINDOW_MS, requestBindingHash, sealRequest, workerKeyHex, type WorkerEncryptionKey, type WorkerLedgerSnapshot, type WorkerLedgerStore, type WorkerPayment } from '@antseed/node/worker-e2e';
 import { WorkerLedger } from './ledger.js';
 import { ColonyPool } from './pool.js';
-import { COLONY_POOL_PROTOCOL_VERSION, encodeBody } from './protocol.js';
+import { COLONY_POOL_PROTOCOL_VERSION, encodeBody, type ServicePrice } from './protocol.js';
 import { ColonyPoolProvider } from './provider.js';
 import { closedChannelNote, PoolWorker, trustedChannelVerifier, upstreamChatUrl, type ChannelVerifier, type PoolCode } from './worker.js';
 
@@ -67,7 +67,7 @@ function answer(res: ServerResponse): void {
 }
 
 /** A pool stand-in: drives one worker frame by frame. */
-async function startFakePool() {
+async function startFakePool(opts: { prices?: Record<string, ServicePrice> } = {}) {
   const server = new WebSocketServer({ port: 0 });
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
   const frames: Array<Record<string, unknown>> = [];
@@ -81,7 +81,13 @@ async function startFakePool() {
       frames.push(frame);
       if (frame['t'] === 'response-end' && pool.deliver) ws.send(JSON.stringify({ t: 'delivered', id: frame['id'] }));
       if (frame['t'] === 'hello') {
-        ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices: Object.fromEntries((frame['services'] as string[]).map((service) => [service, { inputUsdPerMillion: 1, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.5 }])) }));
+        // Priced for whatever this hello happened to offer, unless `opts.prices` names its own
+        // fixed catalog: the real pool's own welcome prices its whole catalog regardless of what
+        // was offered (`prices: this.opts.prices ?? {}`, pool.ts), which a test that needs a
+        // worker to learn prices for something it has not yet offered needs `opts.prices` for.
+        const defaultPrice = { inputUsdPerMillion: 1, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.5 };
+        const prices = opts.prices ?? Object.fromEntries((frame['services'] as string[]).map((service) => [service, defaultPrice]));
+        ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices }));
       }
     });
     ws.send(JSON.stringify({ t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: 'fake', nonce: 'ab'.repeat(32), seller: SELLER }));
@@ -106,7 +112,7 @@ describe('worker lifecycle', () => {
   let key: WorkerEncryptionKey;
   const buyer = Wallet.createRandom();
 
-  function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number; serveFree?: boolean } = {}): PoolWorker {
+  function start(opts: { channelVerifier?: ChannelVerifier; channelsDomain?: { chainId: number; channelsAddress: string }; maxConcurrency?: number; upstreamIdleMs?: number; upstreamTimeoutMs?: number; channelWaitMs?: number; poolSilenceMs?: number; now?: () => number; serveFree?: boolean; servePaid?: boolean; services?: Record<string, string> } = {}): PoolWorker {
     key = generateWorkerEncryptionKey();
     worker = new PoolWorker({
       poolUrl: fakePool.url,
@@ -1355,6 +1361,29 @@ describe('worker lifecycle', () => {
     await Promise.all([request('s1'), request('s2')]);
     await waitFor(() => ['s1', 's2'].every((id) => fakePool.ended(id)));
     expect(reads).toBe(1);
+  });
+
+  it('a ram-only worker offers only its free services, even to a pool that does not understand servePaid and would route paid work anyway', async () => {
+    // startFakePool's `welcome` accepts whatever the hello offers, regardless of servePaid, same
+    // as an old pool that predates the field would: never filtering paid services out server-side.
+    // A worker fixed only by the real pool.ts's own filtering would still be caught out here, so
+    // this proves the worker's self-filtering, independent of any cooperation from the pool.
+    const freeService = 'free-model';
+    const paidService = 'other-model';
+    upstream = await startUpstream((_body, res) => answer(res)); // never actually reached; start() needs a baseUrl
+    await fakePool.close();
+    fakePool = await startFakePool({ prices: {
+      [freeService]: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+      [paidService]: { inputUsdPerMillion: 1, outputUsdPerMillion: 4 },
+    } });
+    start({ servePaid: false, services: { [freeService]: 'local', [paidService]: 'local' } });
+    const hello = await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello')).then(() => fakePool.frames.find((f) => f['t'] === 'hello')!);
+    // Pricing is still unknown at hello time: nothing is offered yet, not even the free service.
+    expect(hello['services']).toEqual([]);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'services' && (f['services'] as string[]).length > 0));
+    const offered = fakePool.frames.filter((f) => f['t'] === 'services').flatMap((f) => f['services'] as string[]);
+    expect(offered).toContain(freeService); // offered once its price is known to be zero
+    expect(offered).not.toContain(paidService); // never offered: self-filtered before the pool ever sees it
   });
 });
 

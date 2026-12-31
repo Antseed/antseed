@@ -921,7 +921,7 @@ type BuyerDispatchContext = {
   effectivePinnedPeer: string | null
   effectiveRoutedModel: string | null
   chatPinnedModel: string | null
-  preferredConversationPeerId: string | null
+  storedAutoRoute: { peerId: string; service: string } | null
   routingConversationKey: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
@@ -5090,8 +5090,6 @@ export class BuyerProxy {
     const chatPinnedModel = storedConversation?.peerSource === 'user'
       ? storedConversation.pinnedModel
       : storedAutoRoute?.service ?? storedConversation?.pinnedModel ?? null
-    const preferredPeerHeader = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
-    const preferredConversationPeerId = preferredPeerHeader ?? storedAutoRoute?.peerId ?? null
     const requestTrace = traceFor(res)
     if (requestTrace) {
       // The key that groups a conversation's requests (it never leaves the
@@ -5173,7 +5171,7 @@ export class BuyerProxy {
       request: serializedReq, requiredParameters, requestPolicy, gatewayRouted: fromGateway, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
-      preferredConversationPeerId,
+      storedAutoRoute,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       spendAttributionTag,
@@ -5535,7 +5533,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, gatewayRouted, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey } = context
+      storedAutoRoute, routingConversationKey } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5666,10 +5664,19 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      // Automatic conversation affinity only follows the same model (prompt
+      // cache does not carry across models); a per-request prefer header still
+      // applies directly unless stripped by a model router recommendation.
+      const preferredPeerId = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
+        ?? (storedAutoRoute
+          && canonicalModelKey(requestedService).length > 0
+          && isRequestedServiceMatch(storedAutoRoute.service, requestedService)
+          ? storedAutoRoute.peerId
+          : null)
       // The seller that holds a conversation's prompt cache is the one it was
       // last served by or, when the buyer has no record of that (it restarted),
-      // the first one on a later turn.
-      const unrecordedLaterTurn = !preferredConversationPeerId
+      // the first one on a later turn. After a model switch no seller holds it.
+      const unrecordedLaterTurn = !preferredPeerId && !storedAutoRoute
         && (affinityKey !== null || context.conversationIdentity !== null)
         && hasEarlierTurns(context.conversationBody)
       const shape = requestShape(serializedReq)
@@ -5683,7 +5690,7 @@ export class BuyerProxy {
         explicitProvider,
         requiredParameters: routeRequiredParameters,
         requestPolicy,
-        preferredPeerId: preferredConversationPeerId,
+        preferredPeerId,
         unrecordedLaterTurn,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
@@ -5878,7 +5885,7 @@ export class BuyerProxy {
       // The seller that holds this conversation's prompt cache. A short pause
       // there costs less than the whole prompt uncached elsewhere.
       const holdsConversation = ({ selected, index }: QueuedSeller<(typeof candidates)[number]>): boolean =>
-        preferredConversationPeerId ? selected.peerId.toLowerCase() === preferredConversationPeerId : index === 0 && unrecordedLaterTurn
+        preferredPeerId ? selected.peerId.toLowerCase() === preferredPeerId : index === 0 && unrecordedLaterTurn
       /** Whether a 429 of this seller sends the request to a new one at once, instead of being retried in place. */
       const failsOverAtOnce = (seller: QueuedSeller<(typeof candidates)[number]>): boolean => !holdsConversation(seller) && untriedFirst()
       const dispatchedTo = new Set<string>()
