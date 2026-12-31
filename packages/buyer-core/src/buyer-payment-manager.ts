@@ -2144,7 +2144,7 @@ export class BuyerPaymentManager {
    *   override for the service that triggered the 402.
    * @param replaces The seller's live channel, still open, that the new one replaces. It stays active in the store, linked
    *   from the new one, until the chain shows it closed: the seller may never take the replacement. Rejects with
-   *   `ReplacementOutdatedError`, and nothing changed, when more was signed on it than `replaces` says.
+   *   `ReplacementOutdatedError`, that channel still the live one, when more was signed on it than `replaces` says.
    */
   async authorizeSpending(
     sellerPeerId: string,

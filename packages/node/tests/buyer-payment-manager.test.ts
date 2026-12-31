@@ -2401,26 +2401,6 @@ describe('BuyerPaymentManager', () => {
       mux,
       10_000n,
       10_000_000n,
-      undefined,
-      undefined,
-      undefined,
-      {
-        defaults: { version: 1, components: [] },
-        providers: {
-          openai: {
-            services: {
-              'gpt-image-2': {
-                'openai-images': {
-                  version: 1,
-                  components: [
-                    { unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } },
-                  ],
-                },
-              },
-            },
-          },
-        },
-      },
     );
     manager.trackRequestBilling('req-image-no-usage', {
       context: {
@@ -2463,26 +2443,6 @@ describe('BuyerPaymentManager', () => {
       mux,
       10_000n,
       10_000_000n,
-      undefined,
-      undefined,
-      undefined,
-      {
-        defaults: { version: 1, components: [] },
-        providers: {
-          openai: {
-            services: {
-              'gpt-image-2': {
-                'openai-images': {
-                  version: 1,
-                  components: [
-                    { unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } },
-                  ],
-                },
-              },
-            },
-          },
-        },
-      },
     );
     manager.trackRequestBilling('req-image-tier-mismatch', {
       context: {
