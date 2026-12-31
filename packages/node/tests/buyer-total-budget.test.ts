@@ -102,8 +102,8 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
   }
 
   /** The seller's catch-up prompt: the buyer signs up to `amount`, within its limits. */
-  const prompt = (seller: string, channelId: string, amount: bigint): Promise<void> => manager.handleNeedAuth(seller, {
-    channelId, requiredCumulativeAmount: amount.toString(), currentAcceptedCumulative: '0', deposit: STEP.toString(),
+  const prompt = (seller: string, channelId: string, amount: bigint, deposit = STEP): Promise<void> => manager.handleNeedAuth(seller, {
+    channelId, requiredCumulativeAmount: amount.toString(), currentAcceptedCumulative: '0', deposit: deposit.toString(),
   }, mux);
 
   /** A promise and the function that resolves it. */
@@ -256,6 +256,109 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       expect(sent.map((auth) => auth.reserveBatch?.maxAmount)).toEqual([price.toString()]);
       expect(total('reserveMaxAmount')).toBe(price);
     });
+
+    /** Runs `meanwhile` once in the other process, between what `each` read of a channel and its next write of it. */
+    const beforeNextWrite = (each: ChannelStore, meanwhile: () => Promise<unknown>): void => {
+      const commit = each.commitAuthorization.bind(each);
+      vi.spyOn(each, 'commitAuthorization').mockImplementationOnce((async (...args: Parameters<typeof commit>) => {
+        await meanwhile();
+        commit(...args);
+      }) as never);
+    };
+
+    describe('and hold channels from before the cap', () => {
+      let a: string;
+      let b: string;
+      /** All that belongs to the spend signed on A. */
+      const spendOnA = (): object => {
+        const row = store.getChannel(a)!;
+        return {
+          totals: store.getServiceTotals(a).map(({ updatedAt: _, ...total }) => total),
+          ...Object.fromEntries((['authMax', 'latestBuyerSig', 'latestSpendingAuthSig', 'latestMetadata', 'requestCount', 'tokensDelivered', 'previousConsumption', 'workerCreditDue'] as const).map((key) => [key, row[key]])),
+        };
+      };
+      /** The other buyer signs 350,000 for one request on A. */
+      const spendOnAElsewhere = async (): Promise<object> => {
+        buyers[1]!.recordDeliveredResponse(SELLER_A, 'served', { costUsdc: 350_000n, service: 'chat-model', usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 20 } } as never);
+        const { payload } = await buyers[1]!.signPerRequestAuth(SELLER_A, { requestId: 'served', service: 'chat-model', inputBytes: new Uint8Array(), outputBytes: new Uint8Array() } as never);
+        sent.push(payload);
+        expect(store.getChannel(a)?.authMax).toBe('350000');
+        return spendOnA();
+      };
+      const expectNoMoreThanLeftForB = async (): Promise<void> => {
+        startBuyer({ maxReserveAmountUsdc: 400_000n });
+        await prompt(SELLER_B, b, 350_000n, 400_000n);
+        expect(sent.map((auth) => auth.cumulativeAmount)).toEqual(['350000', '150000']);
+      };
+
+      beforeEach(async () => {
+        startBuyer({ maxTotalBudgetUsdc: undefined, maxReserveAmountUsdc: 400_000n });
+        a = await open(SELLER_A, 400_000n);
+        b = await open(SELLER_B, 400_000n);
+        start({ maxReserveAmountUsdc: 400_000n });
+        sent = [];
+      });
+
+      it('keeps a spend the other signed while one stores what the chain reserved', async () => {
+        let signed = {};
+        beforeNextWrite(store, async () => { signed = await spendOnAElsewhere(); });
+        await buyers[0]!.reconcileReserveAmount(SELLER_A, 600_000n);
+        expect(spendOnA()).toEqual(signed);
+        expect(store.getServiceTotals(a).length).toBeGreaterThan(0);
+        expect(store.getChannel(a)).toMatchObject({ confirmedReserveAmount: '600000', highestReserveAmount: '600000' });
+        await expectNoMoreThanLeftForB();
+      });
+
+      it('keeps a spend the other signed, or a retirement, while one counts the tokens of a response', async () => {
+        const stale = store.getChannel(a)!;
+        const signed = await spendOnAElsewhere();
+        vi.spyOn(store, 'getActiveChannelByPeerAndBuyer').mockReturnValueOnce(stale);
+        buyers[0]!.recordAndPersistTokens(SELLER_A, 5, 5);
+        expect(spendOnA()).toEqual(signed);
+
+        otherStore.updateChannelStatus(a, CHANNEL_STATUS.SETTLED, '350000');
+        vi.spyOn(store, 'getActiveChannelByPeerAndBuyer').mockReturnValueOnce(stale);
+        buyers[0]!.recordAndPersistTokens(SELLER_A, 5, 5);
+        expect(store.getChannel(a)).toMatchObject({ status: CHANNEL_STATUS.SETTLED, settledAmount: '350000' });
+        await expectNoMoreThanLeftForB();
+      });
+    });
+
+    it('sends no replay of an opening that the other retired while it was signed', async () => {
+      const start = Date.now();
+      vi.useFakeTimers({ toFake: ['Date'], now: start });
+      const first = buyers[0]!;
+      const channelId = await first.authorizeSpending(SELLER_A, mux, 10_000n, STEP);
+      const replaying = newBuyer(otherStore);
+      vi.setSystemTime(start + 5_000_000);
+      chain.set(channelId, NO_CHANNEL);
+      beforeNextWrite(otherStore, async () => {
+        first.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
+        expect(await first.reserveBudgetLeft()).toBe(CAP);
+      });
+      await expectRefused(() => replaying.resendPendingReserveAuth(SELLER_A, mux), 'buyer-session-state');
+      expect(store.getChannel(channelId)?.status).toBe(CHANNEL_STATUS.GHOST);
+      // Nothing of it can land, so the whole cap is left to both.
+      expect([await first.reserveBudgetLeft(), await replaying.reserveBudgetLeft()]).toEqual([CAP, CAP]);
+    });
+  });
+
+  it('counts a retired channel again when its deadline or its confirmation changed after it was read as missing', async () => {
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'], now: start });
+    const channelId = await manager.authorizeSpending(SELLER_A, mux, 10_000n, STEP);
+    vi.setSystemTime(start + 5_000_000);
+    chain.set(channelId, NO_CHANNEL);
+    manager.retireSession(SELLER_A, CHANNEL_STATUS.GHOST);
+    const retired = store.getChannel(channelId)!;
+    expect(await manager.reserveBudgetLeft()).toBe(CAP);
+
+    store.upsertChannel({ ...retired, latestReserveDeadline: Math.floor(Date.now() / 1000) + 900 });
+    expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+    store.upsertChannel({ ...retired, reserveAuthPending: false, confirmedReserveAmount: STEP.toString() });
+    expect(await manager.reserveBudgetLeft()).toBe(CAP - STEP);
+    store.upsertChannel(retired);
+    expect(await manager.reserveBudgetLeft()).toBe(CAP);
   });
 
   it('records a reserve the chain shows above the cap, and signs nothing more', async () => {
@@ -871,6 +974,21 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       sent = [];
       chain = new Map();
       beforeRead = async () => { await new Promise<void>((resolve) => { setImmediate(resolve); }); };
+      // Often something else happens between what a buyer read of a channel and its write.
+      for (const each of [store, otherStore]) {
+        const commit = each.commitAuthorization.bind(each);
+        each.commitAuthorization = (async (...args: Parameters<typeof commit>) => {
+          if (random() < 0.5) await beforeRead('');
+          commit(...args);
+        }) as never;
+      }
+      // Half the seeds start with channels from before the cap, which reserve more than it together: only the spends are bounded then.
+      const old = seed % 2 === 0 ? 500_000n : 0n;
+      if (old) {
+        startBuyer({ ...config, maxTotalBudgetUsdc: undefined, maxReserveAmountUsdc: old });
+        for (const seller of sellers) await open(seller, old);
+      }
+      const most = { reserve: old ? 3n * old : config.maxTotalBudgetUsdc, spend: config.maxTotalBudgetUsdc };
       // Two buyers of the wallet, as in two processes: either may take any step.
       const buyers = [newBuyer(store, config), newBuyer(otherStore, config)];
 
@@ -899,7 +1017,7 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
           case 'topUp': return manager.topUpReserve(seller, mux);
           case 'replayOpening': return manager.resendReserveAuth(seller, mux);
           case 'replayPending': return manager.resendPendingReserveAuth(seller, mux);
-          case 'prompt': return prompt(seller, channelId, amount(STEP));
+          case 'prompt': return prompt(seller, channelId, amount(old || STEP), old || STEP);
           case 'land': return manager.reconcileReserveAmount(seller, BigInt(manager.getActiveSession(seller)?.reserveMaxAmount ?? '0'));
           case 'retire':
             if (chain.get(channelId)?.status !== CLOSED) chain.set(channelId, random() < 0.5 ? { status: OPEN } : NO_CHANNEL);
@@ -914,8 +1032,8 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       for (let turn = 0; turn < 30; turn++) {
         // Up to three at once, refusals included: only what was sent matters.
         await Promise.allSettled(Array.from({ length: 1 + Math.floor(random() * 3) }, step));
-        expect(held('reserve'), `reserves, seed ${seed}, turn ${turn}`).toBeLessThanOrEqual(config.maxTotalBudgetUsdc);
-        expect(held('spend'), `spends, seed ${seed}, turn ${turn}`).toBeLessThanOrEqual(config.maxTotalBudgetUsdc);
+        expect(held('reserve'), `reserves, seed ${seed}, turn ${turn}`).toBeLessThanOrEqual(most.reserve);
+        expect(held('spend'), `spends, seed ${seed}, turn ${turn}`).toBeLessThanOrEqual(most.spend);
         if (random() < 0.2) buyers[0] = newBuyer(store, config);
         if (random() < 0.2) buyers[1] = newBuyer(otherStore, config);
         // Often within a signature's lifetime, sometimes past it and the hour the buyer waits.

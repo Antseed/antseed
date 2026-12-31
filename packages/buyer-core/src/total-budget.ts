@@ -15,14 +15,26 @@ export type ReleaseClaim = () => void;
 
 /**
  * `channel` as it is to be stored over `stored`, so that a stale copy or a
- * replay hides no reserve signed before: with the highest reserve and
- * the last deadline either of them knows of. The other reserve fields are what
- * can be replayed, and a replay of the opening lowers them on purpose.
+ * replay hides nothing signed before, and revives no retired channel: with the
+ * highest reserve and the last deadline either of them knows of, and with the
+ * stored spend when that is higher. The other reserve fields are what can be
+ * replayed, and a replay of the opening lowers them on purpose.
  */
-function withHighestReserve(channel: StoredChannel, stored: StoredChannel | null): StoredChannel {
+function mergeOver(stored: StoredChannel | null, channel: StoredChannel): StoredChannel {
   const highest = maxOf([channel, stored].flatMap((row) => (row ? reservesOf(row) : [])));
   return {
     ...channel,
+    ...(stored && BigInt(stored.authMax || '0') > BigInt(channel.authMax || '0') ? {
+      authMax: stored.authMax,
+      latestBuyerSig: stored.latestBuyerSig,
+      latestSpendingAuthSig: stored.latestSpendingAuthSig,
+      latestMetadata: stored.latestMetadata,
+      workerCreditDue: stored.workerCreditDue,
+      tokensDelivered: stored.tokensDelivered,
+      previousConsumption: stored.previousConsumption,
+      requestCount: stored.requestCount,
+    } : {}),
+    ...(stored && stored.status !== CHANNEL_STATUS.ACTIVE ? { status: stored.status, settledAt: stored.settledAt, settledAmount: stored.settledAmount } : {}),
     deadline: Math.max(channel.deadline, stored?.deadline ?? 0),
     ...(highest > 0n ? { highestReserveAmount: highest.toString() } : {}),
   };
@@ -40,8 +52,8 @@ function withHighestReserve(channel: StoredChannel, stored: StoredChannel | null
  * word that it closed it.
  */
 export class TotalBudget {
-  /** channelId -> what a retired channel that can never move money again cost. Nothing more is sent for a retired channel. */
-  private readonly _final = new Map<string, bigint>();
+  /** channelId -> the last finalized reading of a retired channel. Whether it is final depends on the row too: see `_finalCost`. */
+  private readonly _readings = new Map<string, ChainReading>();
   /** What is being signed and not stored yet. */
   private readonly _claims = new Set<{ readonly limit: Limit; readonly channelId: string; readonly amount: bigint }>();
   private _reader: BudgetChannelReader | null = null;
@@ -62,17 +74,13 @@ export class TotalBudget {
    * own time. One that cannot be read keeps counting with its whole reserve.
    */
   async refresh(): Promise<void> {
-    const unread = this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && !this._final.has(row.sessionId));
+    const unread = this._channels().filter((row) => row.status !== CHANNEL_STATUS.ACTIVE && this._finalCost(row) === undefined);
     if (!this._reader || unread.length === 0) return;
     try {
       const block = await this._reader.getFinalizedBlock();
       for (const row of unread) {
-        const reading: ChainReading = {
-          state: classifyOnChainChannel(await this._reader.getSession(row.sessionId, block.number)),
-          readAtSec: block.timeSec,
-        };
-        const closure = closureFromChain(row, reading);
-        if (closure) this._final.set(row.sessionId, closure.status === CHANNEL_STATUS.GHOST ? 0n : closure.settledAmount);
+        const state = classifyOnChainChannel(await this._reader.getSession(row.sessionId, block.number));
+        this._readings.set(row.sessionId, { state, readAtSec: block.timeSec });
       }
     } catch (err) {
       debugWarn(`[TotalBudget] Could not read how channels ended: ${err instanceof Error ? err.message : err}`);
@@ -114,16 +122,28 @@ export class TotalBudget {
    * `channel` as it is to be stored, once what it holds is signed and before
    * that is sent. Claims are known to this buyer only: another one with this
    * wallet on the same store may have stored a channel since. Throws when an
-   * amount signed for the first time no longer fits. What the chain says was
-   * reserved is stored whatever it is.
+   * amount signed for the first time no longer fits, or when the channel was
+   * retired meanwhile. What the chain says was reserved is stored whatever it is.
    */
   admit(channel: StoredChannel): StoredChannel {
-    const stored = this._channels().find((row) => row.sessionId === channel.sessionId) ?? null;
+    const stored = this._stored(channel.sessionId);
+    if (stored && stored.status !== CHANNEL_STATUS.ACTIVE) {
+      throw buyerFault(`Channel ${channel.sessionId.slice(0, 18)}... was retired while a payment on it was being signed`, 'buyer-session-state');
+    }
     const signed = { reserve: BigInt(channel.reserveMaxAmount ?? '0'), spend: BigInt(channel.authMax || '0') };
     for (const limit of ['reserve', 'spend'] as const) {
       if (!stored || signed[limit] > this._costOf(stored, limit)) this._assertFits(limit, channel.sessionId, signed[limit]);
     }
-    return withHighestReserve(channel, stored);
+    return mergeOver(stored, channel);
+  }
+
+  /** `channel` as it is to be stored when nothing new is signed in it. Never refused. */
+  merge(channel: StoredChannel): StoredChannel {
+    return mergeOver(this._stored(channel.sessionId), channel);
+  }
+
+  private _stored(channelId: string): StoredChannel | null {
+    return this._channels().find((row) => row.sessionId === channelId) ?? null;
   }
 
   private _assertFits(limit: Limit, channelId: string, amount: bigint): void {
@@ -136,12 +156,20 @@ export class TotalBudget {
   }
 
   private _costOf(row: StoredChannel, limit: Limit): bigint {
-    const final = row.status === CHANNEL_STATUS.ACTIVE ? undefined : this._final.get(row.sessionId);
+    const final = this._finalCost(row);
     if (final !== undefined) return final;
     const spent = BigInt(row.authMax || '0');
     if (limit === 'spend') return spent;
     // No channel reserves zero: a row without an amount does not say what was reserved.
     return maxOf([spent, maxOf(reservesOf(row)) || this._defaultReserve]);
+  }
+
+  /** What a retired channel that can never move money again cost. A missing channel is judged by the deadline its row has now. */
+  private _finalCost(row: StoredChannel): bigint | undefined {
+    const reading = row.status === CHANNEL_STATUS.ACTIVE ? undefined : this._readings.get(row.sessionId);
+    const closure = reading && closureFromChain(row, reading);
+    if (!closure) return undefined;
+    return closure.status === CHANNEL_STATUS.GHOST ? 0n : closure.settledAmount;
   }
 }
 

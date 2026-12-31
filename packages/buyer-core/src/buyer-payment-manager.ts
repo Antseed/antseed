@@ -1587,6 +1587,12 @@ export class BuyerPaymentManager {
     this._channelStore.replaceMetadataServiceTotals(sessionId, this._sanitizeMetadata(metadata).services);
   }
 
+  /** Store a channel in which nothing new is signed. */
+  private _upsertChannel(channel: StoredChannel): void {
+    const budget = this._budget;
+    this._channelStore.upsertChannel(channel, budget ? (row) => budget.merge(row) : undefined);
+  }
+
   private async _commitAuthorization(
     channel: StoredChannel,
     metadata: SpendingAuthMetadata,
@@ -3521,7 +3527,7 @@ export class BuyerPaymentManager {
     if (!state.confirmed) {
       const channel = this._channelStore.getChannel(channelId);
       if (channel) {
-        this._channelStore.upsertChannel({
+        this._upsertChannel({
           ...channel,
           reserveAuthPending: false,
           confirmedReserveAmount: channel.reserveMaxAmount ?? state.price.toString(),
@@ -3661,7 +3667,7 @@ export class BuyerPaymentManager {
     };
     this._responseTokenTotals.set(sellerPeerId, totals);
 
-    this._channelStore.upsertChannel({
+    this._upsertChannel({
       ...session,
       tokensDelivered: String(totals.input),
       previousConsumption: String(totals.output),
@@ -3857,7 +3863,7 @@ export class BuyerPaymentManager {
     try {
       const channel = this._channelStore.getChannel(channelId);
       if (!channel) return true;
-      this._channelStore.upsertChannel({
+      this._upsertChannel({
         ...channel,
         oneOffVideoJob: job ? JSON.stringify(job, (_key, value) => typeof value === 'bigint' ? { $bigint: value.toString() } : value) : null,
         updatedAt: Date.now(),

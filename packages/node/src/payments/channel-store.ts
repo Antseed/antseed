@@ -170,8 +170,10 @@ export class ChannelStore {
     this._replaceServiceTotalsTxn = this._db.transaction(replaceServiceTotals);
     this._commitAuthorizationTxn = this._db.transaction(
       (channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel) => {
-        this.upsertChannel(admit ? admit(channel) : channel);
-        replaceServiceTotals(channel.sessionId, totals);
+        const row = admit ? admit(channel) : channel;
+        this._writeChannel(row);
+        // Totals belong to the spend they were signed with: `admit` may have kept a higher one.
+        if (row.authMax === channel.authMax) replaceServiceTotals(channel.sessionId, totals);
       },
     );
     this._endChannelWithNoticeTxn = this._db.transaction(
@@ -357,7 +359,13 @@ export class ChannelStore {
 
   // ── Channel CRUD ──────────────────────────────────────────────
 
-  upsertChannel(channel: StoredChannel): void {
+  /** With `merge`, what it returns is stored. It reads this store, in the transaction that writes. */
+  upsertChannel(channel: StoredChannel, merge?: (channel: StoredChannel) => StoredChannel): void {
+    if (merge) this._db.transaction(() => { this._writeChannel(merge(channel)); }).immediate();
+    else this._writeChannel(channel);
+  }
+
+  private _writeChannel(channel: StoredChannel): void {
     this._stmts.upsert.run({
       sessionId: channel.sessionId,
       peerId: channel.peerId,

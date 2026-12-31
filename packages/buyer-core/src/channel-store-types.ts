@@ -116,7 +116,8 @@ export interface StoredChannelServiceTotal {
  * backing store.
  */
 export interface BuyerChannelStore {
-  upsertChannel(channel: StoredChannel): void;
+  /** `merge`, given under a total budget, returns the channel to store instead. It runs as `admit` of `commitAuthorization` does. */
+  upsertChannel(channel: StoredChannel, merge?: (channel: StoredChannel) => StoredChannel): void;
   getChannel(sessionId: string): StoredChannel | null;
   getActiveChannelByPeerAndBuyer(
     peerId: string,
@@ -154,7 +155,8 @@ export interface BuyerChannelStore {
    *
    * `admit`, given under a total budget, returns the channel to store instead,
    * or throws. It reads this store, so it runs inside the transaction that
-   * writes, with no other writer of the same data in between.
+   * writes, with no other writer of the same data in between. When it returns
+   * another `authMax`, the stored service totals belong to that and stay.
    */
   commitAuthorization?(
     channel: StoredChannel,
