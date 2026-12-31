@@ -256,7 +256,7 @@ function ModelMark({ model, size }: { model: ChatModel; size: number }) {
 
 // As the gateway console words it (TeeBadge): Full when the attestation reaches
 // the model provider, Partial when only the seller node is attested.
-const FULL_TEE = "Full TEE: the seller and its model provider both run in verified TEEs. Antseed trusts this provider to protect your prompt; the exact software it runs isn't checked.";
+const FULL_TEE = 'Full TEE: the seller node and its model provider both run in verified TEEs.';
 const PARTIAL_TEE = 'Partial TEE: only the seller node runs in a verified TEE. Its model provider is not TEE-attested and may see requests.';
 
 /** The model's TEE tag: Full TEE when some seller is sealed end to end, Partial TEE when only seller nodes are. */
