@@ -126,19 +126,19 @@ describe('recognized-usage deployment configuration', () => {
   });
 
   const MODULE_FIELDS = {
-    billingAuditsAddress: '0x0000000000000000000000000000000000000a06',
+    integrityAuditsAddress: '0x0000000000000000000000000000000000000a06',
   };
 
   it('adds an optional V2 module that is set to the four core addresses', () => {
     const core = Object.keys(verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS }))!);
     expect(core).toEqual(['auditorRegistry', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2']);
     const withBilling = verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, ...MODULE_FIELDS }))!;
-    expect(withBilling.billingAudits).toBe(MODULE_FIELDS.billingAuditsAddress);
-    expect(Object.keys(withBilling)).toEqual([...core, 'billingAudits']);
+    expect(withBilling.integrityAudits).toBe(MODULE_FIELDS.integrityAuditsAddress);
+    expect(Object.keys(withBilling)).toEqual([...core, 'integrityAudits']);
   });
 
   it('refuses a V2 module without the core', () => {
-    const config = resolveChainConfig({ chainId: 'base-local', billingAuditsAddress: MODULE_FIELDS.billingAuditsAddress });
+    const config = resolveChainConfig({ chainId: 'base-local', integrityAuditsAddress: MODULE_FIELDS.integrityAuditsAddress });
     expect(() => verificationV2Addresses(config)).toThrow(/partly configured; missing auditorRegistryAddress/);
   });
 
@@ -147,11 +147,11 @@ describe('recognized-usage deployment configuration', () => {
     CHAIN_CONFIGS['base-local'] = { ...local, ...V2_FIELDS, ...MODULE_FIELDS, verificationV2DeployBlock: 7 };
     try {
       const other = '0x0000000000000000000000000000000000000b06';
-      expect(resolveChainConfig({ chainId: 'base-local', billingAuditsAddress: other })).toMatchObject({
-        ...V2_FIELDS, billingAuditsAddress: other, verificationV2DeployBlock: 7,
+      expect(resolveChainConfig({ chainId: 'base-local', integrityAuditsAddress: other })).toMatchObject({
+        ...V2_FIELDS, integrityAuditsAddress: other, verificationV2DeployBlock: 7,
       });
       const moved = resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS });
-      expect(moved.billingAuditsAddress).toBeUndefined();
+      expect(moved.integrityAuditsAddress).toBeUndefined();
     } finally {
       CHAIN_CONFIGS['base-local'] = local;
     }

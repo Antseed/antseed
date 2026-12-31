@@ -17,7 +17,7 @@ interface IAntseedAuditorRegistry {
 
     function ROLE_KBF() external view returns (uint32);
     function ROLE_TEE_ATTESTATION() external view returns (uint32);
-    function ROLE_BILLING() external view returns (uint32);
+    function ROLE_INTEGRITY() external view returns (uint32);
 
     function currentEpoch() external view returns (uint256);
     /// @notice Moves whenever an auditor loses a role, so audits can drop reports waiting on it; it never moves

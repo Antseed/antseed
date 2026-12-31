@@ -643,7 +643,7 @@ optional module:
 | `AntseedVerificationRegistry` | `verificationRegistryAddress` | The verification methods in use, and the seller and buyer points multipliers they add up to. |
 | `AntseedVerificationRewards` | `verificationRewardsAddress` | Audit credits and the auditors' share of emissions. |
 | `AntseedKbfAuditsV2` | `kbfAuditsV2Address` | The KBF audits and each seller service's verdict. Auditors submit here. |
-| `AntseedBillingAudits` (optional) | `billingAuditsAddress` | The billing audits: `CLEAN`, `FAULT` or `UNDETERMINED` per seller service. Submitting here takes the billing role. |
+| `AntseedIntegrityAudits` (optional) | `integrityAuditsAddress` | The billing audits: `CLEAN`, `FAULT` or `UNDETERMINED` per seller service. Submitting here takes the integrity role. |
 
 The first four addresses are one deployment: set all of them or none. Without the
 optional one, billing findings stay in the published evidence. `verificationV2DeployBlock`
@@ -746,7 +746,7 @@ combined with `<model>`, `--all`, or `--resume-run`.
 ## Billing Checks
 
 Every first audit of a seller also checks how it bills. Each check's flag goes to
-`AntseedBillingAudits` under its own check bit:
+`AntseedIntegrityAudits` under its own check bit:
 
 | Bit | Check | Raised by | Points cut |
 | --- | --- | --- | --- |
@@ -755,6 +755,7 @@ Every first audit of a seller also checks how it bills. Each check's flag goes t
 | 2 | Impossible cache use | the billing check | 50% |
 | 3 | Charged above the signed usage | nothing yet, kept in the evidence only | observed only |
 | 4 | Tokenizer mismatch | the tokenizer pre-check | 50% |
+| 5 to 7 | Reasoning signature the maker (Anthropic, OpenAI, Google) does not recognise | nothing yet | off |
 
 The **input overhead check** sends one long fresh text right after the tokenizer
 pre-check and compares the total input tokens the seller signs with the model's own
@@ -775,7 +776,7 @@ billing flag never makes a model `DIFF`.
 
 Approved auditors submit the current epoch with one transaction per model, and a second
 one for its billing results where the deployment has the billing audits and the auditor
-holds the billing role:
+holds the integrity role:
 
 ```bash
 antseed verifier submit --dry-run
@@ -808,7 +809,7 @@ counts as 0. When the npm registry can't be reached, `run` warns and a real
 
 Each model's submission covers every seller result for that model: `SAME`,
 `DIFF`, and `UNDETERMINED`. Only runs audited on the current on-chain epoch can
-be submitted. The KBF and the billing contracts reject any other epoch, so submit
+be submitted. The KBF and the integrity contracts reject any other epoch, so submit
 before the epoch ends. Results the contract would reject (your own agent, unknown agents,
 evidence that no longer matches its hash) are listed as excluded and do not
 block the model. Only what changes the auditor's on-chain position is sent.

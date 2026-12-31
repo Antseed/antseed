@@ -259,7 +259,7 @@ export function requireCryptoConfig(
     verificationRegistryAddress: resolved.verificationRegistryAddress,
     verificationRewardsAddress: resolved.verificationRewardsAddress,
     kbfAuditsV2Address: resolved.kbfAuditsV2Address,
-    billingAuditsAddress: resolved.billingAuditsAddress,
+    integrityAuditsAddress: resolved.integrityAuditsAddress,
     teeAttestationAuditsAddress: resolved.teeAttestationAuditsAddress,
     verificationV2DeployBlock: resolved.verificationV2DeployBlock,
     identityRegistryAddress: crypto.identityRegistryAddress || resolved.identityRegistryAddress,

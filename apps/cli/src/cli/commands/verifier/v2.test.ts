@@ -159,7 +159,7 @@ test('v2-status shows the billing audits only where they are configured', async 
   const suiteWith = (modules: boolean) => ({
     addresses: {
       auditorRegistry: address('01'), verificationRegistry: address('02'), verificationRewards: address('03'), kbfAuditsV2: kbf,
-      ...(modules ? { billingAudits: billing } : {}),
+      ...(modules ? { integrityAudits: billing } : {}),
     },
     auditorRegistry: {
       roles: async () => AUDITOR_ROLE.KBF, payoutOfAt: async () => auditor, auditorCount: async () => 3, auditorsAt: async () => [auditor],
@@ -177,7 +177,7 @@ test('v2-status shows the billing audits only where they are configured', async 
       maxAuditorShareBpsAt: async () => 2_000, maxCreditsPerAuditorPerEpoch: async () => 100,
     },
     kbf: { requiredReports: async () => 1, diffReplacementReports: async () => 2, validityEpochs: async () => 2 },
-    billing: !modules ? null : {
+    integrity: !modules ? null : {
       requiredCleanReports: async () => 1, requiredUndeterminedReports: async () => 1,
       faultReplacementReports: async () => 2, validityEpochs: async () => 2,
       checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps, bit) => ({ enabled: bit !== 4, penaltyBps: bit === 4 ? 0 : penaltyBps, requiredReports: bit === 4 ? 0 : 2 })),
@@ -189,8 +189,8 @@ test('v2-status shows the billing audits only where they are configured', async 
   const lines = await verificationStatus(suiteWith(true), auditor)
   const text = lines.join('\n')
   assert.ok(text.startsWith(core), 'the core lines stay as they are')
-  assert.match(text, new RegExp(`Billing audits ${billing}: this auditor does not hold the billing role; billing stopped`))
-  assert.match(text, /billing slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
+  assert.match(text, new RegExp(`Integrity audits ${billing}: this auditor does not hold the integrity role; integrity stopped`))
+  assert.match(text, /integrity slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
   assert.match(text, /reports needed CLEAN 1, UNDETERMINED 1, to replace a FAULT 2, for a FAULT per check as listed; a verdict holds 2 epoch\(s\)/)
   const bits = lines.filter((line) => /^ {2}bit \d/.test(line) && /OVERBILL|CACHE|OVERCHARGE|TOKENIZER/.test(line))
   assert.deepEqual(bits.map((line) => /^ {2}bit (\d) (\w+): (.+?) \((?!s\))/.exec(line)?.slice(1)), [

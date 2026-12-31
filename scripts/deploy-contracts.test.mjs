@@ -2884,7 +2884,7 @@ const M007_ADDRESSES = Object.fromEntries(M007_DEPLOYMENTS.map(([, field], index
 const M007_REWARDS_OFF = '18446744073709551615';
 /** What `moduleSlotPlusOne` answers for each module once it is wired. */
 const M007_SLOTS_PLUS_ONE = {
-  [M007_ADDRESSES.kbfAuditsV2Address]: '1', [M007_ADDRESSES.teeAttestationAuditsAddress]: '2', [M007_ADDRESSES.billingAuditsAddress]: '3',
+  [M007_ADDRESSES.kbfAuditsV2Address]: '1', [M007_ADDRESSES.teeAttestationAuditsAddress]: '2', [M007_ADDRESSES.integrityAuditsAddress]: '3',
 };
 
 function m007Checkpoint(overrides = {}) {
@@ -2952,8 +2952,8 @@ test('M007 activation records the six contracts and renders them into chain conf
   otherOwner.contracts.auditorRegistry.owner = ADDRESS.channels;
   assert.ok(m007.recordErrors(otherOwner).includes('M007 auditorRegistry owner mismatch'));
   const otherBilling = structuredClone(record);
-  otherBilling.contracts.billingAudits.constructorArguments[1] = ADDRESS.ants;
-  assert.ok(m007.recordErrors(otherBilling).includes('M007 billingAudits constructor mismatch'));
+  otherBilling.contracts.integrityAudits.constructorArguments[1] = ADDRESS.ants;
+  assert.ok(m007.recordErrors(otherBilling).includes('M007 integrityAudits constructor mismatch'));
   assert.ok(m007.recordErrors({ ...record, contracts: {} }).length);
 });
 
@@ -3054,7 +3054,7 @@ async function m007ObserveFixture(t) {
 
   const M007_ARTIFACTS = [
     'AntseedAuditorRegistry', 'AntseedVerificationRegistry', 'AntseedVerificationRewards', 'AntseedKbfAuditsV2',
-    'AntseedTeeAttestationAudits', 'AntseedBillingAudits',
+    'AntseedTeeAttestationAudits', 'AntseedIntegrityAudits',
   ];
   const artifactsRoot = path.join(CONTRACTS_ROOT, 'out');
   const artifactFiles = new Map(M007_ARTIFACTS.map((name) => [
@@ -3213,7 +3213,7 @@ test('M007 stays active once recorded, whatever its owner hands over or swaps, a
     `${kbf} emissionsGate()(address)`, `${kbf} rewards()(address)`,
     `${kbf} identityRegistry()(address)`,
     `${M007_ADDRESSES.teeAttestationAuditsAddress} emissionsGate()(address)`, `${M007_ADDRESSES.teeAttestationAuditsAddress} identityRegistry()(address)`,
-    `${M007_ADDRESSES.billingAuditsAddress} rewards()(address)`, `${M007_ADDRESSES.billingAuditsAddress} identityRegistry()(address)`,
+    `${M007_ADDRESSES.integrityAuditsAddress} rewards()(address)`, `${M007_ADDRESSES.integrityAuditsAddress} identityRegistry()(address)`,
   ]) {
     state.replies = { [read]: ADDRESS.ants };
     await assert.rejects(m007.observe(context), /wiring or ownership mismatch/, read);

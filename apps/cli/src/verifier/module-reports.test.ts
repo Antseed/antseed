@@ -16,7 +16,7 @@ const SERVICE = serviceHash('model-a')
 test('extractRevocationPoints detects a partial role removal on the first log of a partial scan when seeded with initialNonce', () => {
   const partialRevocation = {
     auditor: AUDITOR_B,
-    roleMask: AUDITOR_ROLE.BILLING, // nonzero remaining role (removed ROLE_KBF only)
+    roleMask: AUDITOR_ROLE.INTEGRITY, // nonzero remaining role (removed ROLE_KBF only)
     revocationNonce: 3n,
     blockNumber: 120,
     logIndex: 4,
@@ -71,7 +71,7 @@ test('readModuleReports seeds partial role scans from revocationNonceAtBlock and
     queryAuditorRolesSet: async () => (opts.includePartialRoleRevocation
       ? [{
           auditor: AUDITOR_B,
-          roleMask: AUDITOR_ROLE.BILLING, // partial removal (still holds BILLING)
+          roleMask: AUDITOR_ROLE.INTEGRITY, // partial removal (still holds BILLING)
           revocationNonce: 2n,
           blockNumber: 115,
           logIndex: 3,

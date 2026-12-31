@@ -1,8 +1,8 @@
 import { dirname, resolve } from 'node:path'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
 import {
-  BILLING_VERDICT, VERIFIER_VERDICT,
-  type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerifierVerdict,
+  INTEGRITY_VERDICT, VERIFIER_VERDICT,
+  type ServiceAuditedEvent, type ServiceIntegrityAuditedEvent, type VerifierVerdict,
 } from '@antseed/node/payments'
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from '../same-check.js'
 import { scopeConfirmation, type AuditCheckId } from '../audit-checks.js'
@@ -34,7 +34,7 @@ export function asServiceAudited(event: ServiceAuditedEvent): ReportEvent {
 }
 
 /** A billing service event as the event cache keeps it: every bit it flags, whatever the owner has them do now. */
-export function asServiceBillingAudited(event: ServiceBillingAuditedEvent): ReportEvent {
+export function asServiceIntegrityAudited(event: ServiceIntegrityAuditedEvent): ReportEvent {
   const { round, faultFlags, ...rest } = event
   return { ...rest, round: Number(round), checkFlags: faultFlags }
 }
@@ -46,7 +46,7 @@ export function asServiceBillingAudited(event: ServiceBillingAuditedEvent): Repo
  */
 export function billingReportEvent(event: ReportEvent, observeMask: number, requiredByCheck: readonly number[]): ReportEvent {
   const flags = event.checkFlags ?? 0
-  return { ...event, checkFlags: event.verdict === BILLING_VERDICT.FAULT ? flags & ~observeMask : 0, observedFlags: flags & observeMask, requiredByCheck }
+  return { ...event, checkFlags: event.verdict === INTEGRITY_VERDICT.FAULT ? flags & ~observeMask : 0, observedFlags: flags & observeMask, requiredByCheck }
 }
 
 /**

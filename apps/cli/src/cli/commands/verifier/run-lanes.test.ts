@@ -245,13 +245,13 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       provider: { getBlock: async () => null },
       addresses: {
         kbfAuditsV2: '0x2222222222222222222222222222222222222222',
-        ...(scenario.billingWaits || scenario.billingDetached || scenario.billedBefore ? { billingAudits: '0x3333333333333333333333333333333333333333' } : {}),
+        ...(scenario.billingWaits || scenario.billingDetached || scenario.billedBefore ? { integrityAudits: '0x3333333333333333333333333333333333333333' } : {}),
       },
       assertWiring: async () => {
         if (scenario.kbfDetached) throw new Error('kbfAuditsV2 is in no verification registry slot')
       },
       assertRewardsWiring: async () => {},
-      billingAttached: async () => !scenario.billingDetached,
+      integrityAttached: async () => !scenario.billingDetached,
       firstBlockAtOrAfter: async () => 1n,
       registry: {
         latestBlockNumber: async () => 20n,
@@ -265,14 +265,14 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
         },
         payoutOfAt: async (auditor: string) => scenario.payouts.get(auditor) ?? auditor,
       },
-      billing: !scenario.billingWaits && !scenario.billingDetached && !scenario.billedBefore ? null : {
+      integrity: !scenario.billingWaits && !scenario.billingDetached && !scenario.billedBefore ? null : {
         checkConfigs: async () => [],
         deploymentBlock: 0,
         observeChecks: async () => 0,
         latestBlockNumber: async () => 1n,
         reportRound: async () => 0n,
-        queryServiceBillingAudits: async () => [],
-        queryBillingModelAudits: async () => [],
+        queryServiceIntegrityAudits: async () => [],
+        queryIntegrityModelAudits: async () => [],
       },
       agentOwners: async (ids: readonly bigint[]) => ids.map((id) => scenario.agentOwners.get(Number(id)) ?? UNKNOWN_AGENT),
       kbf: {
@@ -1522,7 +1522,7 @@ test('a seller waiting on a KBF V2 and a billing confirmation is audited once fo
   assert.deepEqual([scenario.confirmed[0]!.service, [...scenario.confirmed[0]!.checks].sort(), scenario.confirmed[0]!.reportedAt], ['model-a', ['input-overhead', 'kbf'], billingAt])
 }))
 
-test('a billing contract the owner took out asks for no confirmation, and an auditor of its role alone pays nobody', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+test('an integrity contract the owner took out asks for no confirmation, and an auditor of its role alone pays nobody', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   const peer = 'aa'.repeat(20)
   const [kbfAt, billingAt] = [nowSeconds - 10_800, nowSeconds - 7_200]
   scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo])]
@@ -1534,7 +1534,7 @@ test('a billing contract the owner took out asks for no confirmation, and an aud
   scenario.firstResult = passedConfirmation
   await scenario.run({ peer, confirm: true })
   assert.deepEqual(scenario.confirmed, [{ service: 'model-a', checks: ['kbf'], reportedAt: kbfAt }], 'KBF V2 goes on with its own report')
-  // The billing role (4) alone: while the contract is out, the assigned run stops before anything is built or paid.
+  // The integrity role (4) alone: while the contract is out, the assigned run stops before anything is built or paid.
   scenario.log.length = 0
   scenario.assigned = true
   scenario.roles = [4]

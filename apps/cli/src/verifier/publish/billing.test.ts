@@ -3,8 +3,8 @@ import test from 'node:test'
 import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, billingFlag, modelHash,
-  type BillingCheckConfig, type BillingServiceResult, type VerificationV2Suite,
+  AUDITOR_ROLE, INTEGRITY_CHECK, INTEGRITY_VERDICT, integrityFlag, modelHash,
+  type IntegrityCheckConfig, type IntegrityServiceResult, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import type { AuditCheckId, CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit, type ResultReadings } from '../model-audit.js'
@@ -20,14 +20,14 @@ const SIBLING = getAddress('0x' + '4'.repeat(40))
 const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
 const MODEL = 'example-model'
 const SERVICE_HASH = '0x' + 'ab'.repeat(32)
-const INPUT = billingFlag(BILLING_CHECK.INPUT_OVERBILL)
-const OBSERVE: BillingCheckConfig = { enabled: true, penaltyBps: 0, requiredReports: 2 }
-const cut = (penaltyBps: number, requiredReports = 2): BillingCheckConfig => ({ enabled: true, penaltyBps, requiredReports })
+const INPUT = integrityFlag(INTEGRITY_CHECK.INPUT_OVERBILL)
+const OBSERVE: IntegrityCheckConfig = { enabled: true, penaltyBps: 0, requiredReports: 2 }
+const cut = (penaltyBps: number, requiredReports = 2): IntegrityCheckConfig => ({ enabled: true, penaltyBps, requiredReports })
 /** By bit: input 10%, output 50%, cache 50%, claim observe-only, and tokenizer 50% with one report. */
 const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000, 1)]
 
 interface FakeInput {
-  checks?: BillingCheckConfig[]
+  checks?: IntegrityCheckConfig[]
   /** The report `reportedBy` (default: the payout address) has on chain this round. */
   reported?: { verdict: number; flags: number }
   reportedBy?: string
@@ -53,14 +53,14 @@ function fakeSuite(input: FakeInput = {}) {
       payoutOfAt: async (address: string, epoch: bigint) => (address === SELF || (address === SIBLING && epoch === 12n) ? payout : address),
     },
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => input.owner ?? SELLER_OWNER),
-    billing: {
+    integrity: {
       checkConfigs: async () => input.checks ?? DEFAULT,
       reportRound: async () => 0n,
       reportKey: async () => '0x' + '00'.repeat(32),
-      serviceStatus: async () => ({ verdict: BILLING_VERDICT.NONE, faultFlags: 0, validUntilEpoch: 0n, ...(input.recordedFault ? { verdict: BILLING_VERDICT.FAULT, ...input.recordedFault } : {}) }),
-      reportOf: async (_key: string, reporter: string) => ({ verdict: reportFor(reporter)?.verdict ?? BILLING_VERDICT.NONE, faultFlags: reportFor(reporter)?.flags ?? 0 }),
+      serviceStatus: async () => ({ verdict: INTEGRITY_VERDICT.NONE, faultFlags: 0, validUntilEpoch: 0n, ...(input.recordedFault ? { verdict: INTEGRITY_VERDICT.FAULT, ...input.recordedFault } : {}) }),
+      reportOf: async (_key: string, reporter: string) => ({ verdict: reportFor(reporter)?.verdict ?? INTEGRITY_VERDICT.NONE, faultFlags: reportFor(reporter)?.flags ?? 0 }),
       simulateSubmit: async (_from: string, submit: unknown) => { submitted.push(submit) },
-      submitBillingAudits: async () => ({ hash: '0x' + '0'.repeat(64), blockNumber: 1 }),
+      submitIntegrityAudits: async () => ({ hash: '0x' + '0'.repeat(64), blockNumber: 1 }),
       errorName: () => null,
     },
   } as unknown as VerificationV2Suite
@@ -104,13 +104,13 @@ function auditOf(rows: Row[]): PreparedModelAudit {
 const prepare = (rows: Row[], fake: FakeInput = {}, more: Partial<Parameters<typeof prepareBilling>[0]> = {}) => (
   prepareBilling({ suite: fakeSuite(fake).suite, self: SELF, audit: auditOf(rows), ...more })
 )
-const sent = (results: readonly BillingServiceResult[]) => results.map((row) => [row.agentId, row.verdict, row.faultFlags])
+const sent = (results: readonly IntegrityServiceResult[]) => results.map((row) => [row.agentId, row.verdict, row.faultFlags])
 const codes = (prepared: Awaited<ReturnType<typeof prepare>>) => prepared.dropped.map((row) => [row.agentId, row.code])
 
 test('each seller gets its billing verdict, with the check bits of a FAULT', async () => {
   const prepared = await prepare([clean('7'), fault('8'), unsure('9')])
-  assert.deepEqual(sent(prepared.results), [[7n, BILLING_VERDICT.CLEAN, 0], [8n, BILLING_VERDICT.FAULT, INPUT], [9n, BILLING_VERDICT.UNDETERMINED, 0]])
-  assert.deepEqual(prepared.audit!.results.map((row) => row.verdict), [BILLING_VERDICT.CLEAN, BILLING_VERDICT.FAULT, BILLING_VERDICT.UNDETERMINED])
+  assert.deepEqual(sent(prepared.results), [[7n, INTEGRITY_VERDICT.CLEAN, 0], [8n, INTEGRITY_VERDICT.FAULT, INPUT], [9n, INTEGRITY_VERDICT.UNDETERMINED, 0]])
+  assert.deepEqual(prepared.audit!.results.map((row) => row.verdict), [INTEGRITY_VERDICT.CLEAN, INTEGRITY_VERDICT.FAULT, INTEGRITY_VERDICT.UNDETERMINED])
   assert.deepEqual(prepared.dropped, [])
   assert.match(prepared.reasons[resultTimeKey(8n, SERVICE_HASH)]!, /INPUT_OVERBILL/)
 })
@@ -122,19 +122,19 @@ test('a seller no billing test ran on gets no row, so nothing replaces its live 
   assert.deepEqual(codes(prepared), [[7n, 'no-billing-test'], [8n, 'no-billing-test']])
 })
 
-test('nothing is prepared without the contract, the billing role in the current epoch, or once the epoch moved on', async () => {
-  const off = await prepareBilling({ suite: { ...fakeSuite().suite, billing: null } as unknown as VerificationV2Suite, self: SELF, audit: auditOf([clean('7')]) })
+test('nothing is prepared without the contract, the integrity role in the current epoch, or once the epoch moved on', async () => {
+  const off = await prepareBilling({ suite: { ...fakeSuite().suite, integrity: null } as unknown as VerificationV2Suite, self: SELF, audit: auditOf([clean('7')]) })
   assert.match(off.reason!, /not configured/)
   const { suite, asked } = fakeSuite({ canAct: false })
-  assert.match((await prepareBilling({ suite, self: SELF, audit: auditOf([clean('7')]) })).reason!, /has no billing role in epoch 12/)
-  assert.deepEqual(asked, [[SELF, 12n, AUDITOR_ROLE.BILLING]])
+  assert.match((await prepareBilling({ suite, self: SELF, audit: auditOf([clean('7')]) })).reason!, /has no integrity role in epoch 12/)
+  assert.deepEqual(asked, [[SELF, 12n, AUDITOR_ROLE.INTEGRITY]])
   const closed = await prepare([clean('7')], { epoch: 13n })
   assert.deepEqual([closed.audit, closed.closed], [null, true])
   assert.match(closed.reason!, /take only the current epoch \(13\); this audit is of epoch 12/)
 })
 
 test('the payout address is the voter: a sibling key\'s report is already on chain, one under the key itself is nobody\'s', async () => {
-  const reported = { verdict: BILLING_VERDICT.FAULT, flags: INPUT }
+  const reported = { verdict: INTEGRITY_VERDICT.FAULT, flags: INPUT }
   const sibling = await prepare([fault('7')], { payout: PAYOUT, reported })
   assert.deepEqual([sibling.audit, codes(sibling)], [null, [[7n, 'already-on-chain']]])
   assert.equal((await prepare([fault('7')], { payout: PAYOUT, reportedBy: SELF, reported })).results.length, 1)
@@ -143,8 +143,8 @@ test('the payout address is the voter: a sibling key\'s report is already on cha
 })
 
 test('the same verdict with other check bits goes out again', async () => {
-  const other = { verdict: BILLING_VERDICT.FAULT, flags: billingFlag(BILLING_CHECK.TOKENIZER) }
-  assert.deepEqual(sent((await prepare([fault('7')], { reported: other })).results), [[7n, BILLING_VERDICT.FAULT, INPUT]])
+  const other = { verdict: INTEGRITY_VERDICT.FAULT, flags: integrityFlag(INTEGRITY_CHECK.TOKENIZER) }
+  assert.deepEqual(sent((await prepare([fault('7')], { reported: other })).results), [[7n, INTEGRITY_VERDICT.FAULT, INPUT]])
 })
 
 test('two keys with one payout: a seller owned by the key, its payout address or the other key is left out', async () => {
@@ -193,7 +193,7 @@ test('without a publication only the FAULTs are held, after the guards have judg
   assert.deepEqual(held.dropped.map((row) => [row.agentId, row.code, row.held]), [[8n, 'unpublished-fault', true]])
   assert.deepEqual(held.audit!.evidence.results.map((row) => row.agentId), ['7', '9'])
   // A FAULT already on chain, or that this auditor may not send anyway, is not one a publication would let out.
-  const reported = await prepare([fault('8')], { reported: { verdict: BILLING_VERDICT.FAULT, flags: INPUT } }, { allowFault: false })
+  const reported = await prepare([fault('8')], { reported: { verdict: INTEGRITY_VERDICT.FAULT, flags: INPUT } }, { allowFault: false })
   assert.deepEqual(reported.dropped.map((row) => [row.code, row.held]), [['already-on-chain', undefined]])
   const third = await prepare([fault('8')], {}, { allowFault: false, thirdOpinion: async () => ['judged by two others'] })
   assert.deepEqual(codes(third), [[8n, 'third-opinion']])
@@ -209,13 +209,13 @@ test('confirming a tokenizer FAULT, another billing flag neither stands for it n
   // It passed on the repeat: the waiting report is cleared. It decided nothing: an UNDETERMINED answers it, never a FAULT
   // of the billing test that nobody else reported.
   const cleared = await prepare([{ agentId: '7', readings: readings('pass'), confirming, extra }], {}, { sameCheck })
-  assert.deepEqual([sent(cleared.results), cleared.dropped], [[[7n, BILLING_VERDICT.CLEAN, 0]], []])
+  assert.deepEqual([sent(cleared.results), cleared.dropped], [[[7n, INTEGRITY_VERDICT.CLEAN, 0]], []])
   assert.equal(cleared.audit!.evidence.results[0]!.confirmation?.passedCheck, 'tokens')
   const open = await prepare([{ agentId: '7', readings: readings('inconclusive'), confirming, extra }], {}, { sameCheck })
-  assert.deepEqual([sent(open.results), open.dropped], [[[7n, BILLING_VERDICT.UNDETERMINED, 0]], []])
+  assert.deepEqual([sent(open.results), open.dropped], [[[7n, INTEGRITY_VERDICT.UNDETERMINED, 0]], []])
   // Made to confirm a KBF V2 report only, the same audit is a first look: its FAULT is the billing test's.
   const look = await prepare([{ agentId: '7', readings: readings('pass'), confirming: { checks: ['kbf'], reportedAt: REPORTED_AT }, extra }])
-  assert.deepEqual(sent(look.results), [[7n, BILLING_VERDICT.FAULT, INPUT]])
+  assert.deepEqual(sent(look.results), [[7n, INTEGRITY_VERDICT.FAULT, INPUT]])
 })
 
 test('a tokenizer FAULT is marked as needing no second auditor', async () => {
@@ -226,7 +226,7 @@ test('a tokenizer FAULT is marked as needing no second auditor', async () => {
 
 test('a repeat of the billing test answers a waiting FAULT only on the bit it names', async () => {
   const REPORTED_AT = 1_000
-  const OUTPUT = billingFlag(BILLING_CHECK.OUTPUT_OVERBILL)
+  const OUTPUT = integrityFlag(INTEGRITY_CHECK.OUTPUT_OVERBILL)
   const confirming = { checks: ['billing' as const], reportedAt: REPORTED_AT }
   const extra = { auditedAt: REPORTED_AT + 7_200 }
   const guard = (checkFlags: number): ModuleGuards['sameCheck'] => async (_model, rows) => rows.map((row) => decide(row, [{
@@ -236,32 +236,32 @@ test('a repeat of the billing test answers a waiting FAULT only on the bit it na
     [{ agentId: '7', readings: [billed('billing', outcome), ...beside], billing, confirming, extra }], {}, { sameCheck: guard(waiting) },
   )
   const inflatedOutput = { diffFindings: ['OUTPUT_INFLATED'], findings: ['OUTPUT_INFLATED'] }
-  assert.deepEqual(sent((await repeat('flag', inflatedOutput, OUTPUT)).results), [[7n, BILLING_VERDICT.FAULT, OUTPUT]])
+  assert.deepEqual(sent((await repeat('flag', inflatedOutput, OUTPUT)).results), [[7n, INTEGRITY_VERDICT.FAULT, OUTPUT]])
   // Input overbilling waits: an output fault is another fault, which the contract counts by itself.
   assert.deepEqual(codes(await repeat('flag', inflatedOutput, INPUT)), [[7n, 'other-test-only']])
   // A pass whose output could not be judged clears an input fault, never an output fault.
   const hidden = { diffFindings: [], findings: [], outputUnjudged: true as const }
-  assert.deepEqual(sent((await repeat('pass', hidden, INPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+  assert.deepEqual(sent((await repeat('pass', hidden, INPUT)).results), [[7n, INTEGRITY_VERDICT.CLEAN, 0]])
   assert.deepEqual(codes(await repeat('pass', hidden, OUTPUT)), [[7n, 'repeated-test-open']])
-  assert.deepEqual(sent((await repeat('pass', { diffFindings: [], findings: [] }, OUTPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+  assert.deepEqual(sent((await repeat('pass', { diffFindings: [], findings: [] }, OUTPUT)).results), [[7n, INTEGRITY_VERDICT.CLEAN, 0]])
   // An input fault stays when every reply was free, unless the paid input overhead check passed.
   const free = { diffFindings: [], findings: ['INFLATED_INPUT'], inputUnjudged: true as const }
   assert.deepEqual(codes(await repeat('pass', free, INPUT, [])), [[7n, 'repeated-test-open']])
-  assert.deepEqual(sent((await repeat('pass', free, INPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+  assert.deepEqual(sent((await repeat('pass', free, INPUT)).results), [[7n, INTEGRITY_VERDICT.CLEAN, 0]])
   assert.deepEqual(codes(await repeat('pass', free, INPUT, [{ ...billed('input-overhead', 'pass'), unpaid: true }])), [[7n, 'repeated-test-open']])
   // Nor a cache fault, when the calls that could show one were answered only on a retry.
-  const CACHE = billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
+  const CACHE = integrityFlag(INTEGRITY_CHECK.IMPOSSIBLE_CACHE)
   assert.deepEqual(codes(await repeat('pass', { diffFindings: [], findings: [], cacheUnjudged: true }, CACHE)), [[7n, 'repeated-test-open']])
-  assert.deepEqual(sent((await repeat('pass', { diffFindings: [], findings: [] }, CACHE)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+  assert.deepEqual(sent((await repeat('pass', { diffFindings: [], findings: [] }, CACHE)).results), [[7n, INTEGRITY_VERDICT.CLEAN, 0]])
 })
 
 test('a CLEAN never counts against a live FAULT on a check this audit could not judge', async () => {
-  const [OUTPUT, CACHE, TOKENIZER] = [BILLING_CHECK.OUTPUT_OVERBILL, BILLING_CHECK.IMPOSSIBLE_CACHE, BILLING_CHECK.TOKENIZER].map((bit) => billingFlag(bit)) as [number, number, number]
+  const [OUTPUT, CACHE, TOKENIZER] = [INTEGRITY_CHECK.OUTPUT_OVERBILL, INTEGRITY_CHECK.IMPOSSIBLE_CACHE, INTEGRITY_CHECK.TOKENIZER].map((bit) => integrityFlag(bit)) as [number, number, number]
   const live = (faultFlags: number): FakeInput => ({ recordedFault: { faultFlags, validUntilEpoch: 13n } })
   const hidden = clean('7', { billing: { diffFindings: [], findings: [], outputUnjudged: true } })
   const retried = clean('7', { billing: { diffFindings: [], findings: [], cacheUnjudged: true } })
   const left = async (row: Row, fake: FakeInput) => { const prepared = await prepare([row], fake); return [sent(prepared.results), codes(prepared)] }
-  const SENT = [[[7n, BILLING_VERDICT.CLEAN, 0]], []]
+  const SENT = [[[7n, INTEGRITY_VERDICT.CLEAN, 0]], []]
   const LEFT_OUT = [[], [[7n, 'live-fault-unjudged']]]
   assert.deepEqual(await left(hidden, live(OUTPUT)), LEFT_OUT)
   assert.deepEqual(await left(hidden, live(INPUT | OUTPUT)), LEFT_OUT, 'clearing takes every check of the fault')
@@ -303,19 +303,21 @@ test('the last read before a send stops it once the epoch, the role or the rows 
   })
   assert.equal(await again({}), null)
   assert.match((await again({ epoch: 13n }))!, /the epoch moved on to 13/)
-  assert.match((await again({ canAct: false }))!, /lost its billing role/)
-  assert.notEqual(await again({ reported: { verdict: BILLING_VERDICT.FAULT, flags: INPUT } }), null, 'a sibling key reported it meanwhile')
+  assert.match((await again({ canAct: false }))!, /lost its integrity role/)
+  assert.notEqual(await again({ reported: { verdict: INTEGRITY_VERDICT.FAULT, flags: INPUT } }), null, 'a sibling key reported it meanwhile')
   assert.notEqual(await again({ checks: [OBSERVE, ...DEFAULT.slice(1)] }), null, 'the check lost its penalty')
   assert.notEqual(await again({}, false), null, 'its FAULT is not published')
-  const tokenizerFault = { faultFlags: billingFlag(BILLING_CHECK.TOKENIZER), validUntilEpoch: 13n }
+  const tokenizerFault = { faultFlags: integrityFlag(INTEGRITY_CHECK.TOKENIZER), validUntilEpoch: 13n }
   assert.match((await again({ recordedFault: tokenizerFault }))!, /could not judge what the live FAULT is about/, 'a FAULT was recorded meanwhile')
 })
 
-test('v2-status names what raises each check bit, 0 to 4', async () => {
+test('v2-status names what raises each check bit, 0 to 7', async () => {
   const lines = await describeChecks(fakeSuite({ checks: [{ enabled: false, penaltyBps: 0, requiredReports: 0 }, ...DEFAULT.slice(1)] }).suite)
   assert.deepEqual(lines.map((line) => line.split(':')[0]), [
     'bit 0 INPUT_OVERBILL', 'bit 1 OUTPUT_OVERBILL', 'bit 2 IMPOSSIBLE_CACHE', 'bit 3 CLAIM_OVERCHARGE', 'bit 4 TOKENIZER',
+    'bit 5 SIGNATURE_ANTHROPIC', 'bit 6 SIGNATURE_OPENAI', 'bit 7 SIGNATURE_GOOGLE',
   ])
   assert.match(lines[0]!, /disabled/)
+  assert.match(lines[5]!, /disabled \(not raised/)
   assert.match(lines[3]!, /observe/)
 })
