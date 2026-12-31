@@ -6802,8 +6802,8 @@ for (const [verdict, signals, expected] of [
     discovered(announcedSeller(2_000, {}, { publicAddress: 'new.seller.example:6882' }))
     assert.ok(trust()! > 50)
 
-    // Discovery then finds a slightly older announcement, with a newer chain read.
-    discovered(await nodeRead(announcedSeller(1_000, {}, { publicAddress: 'old.seller.example:6882' }), signals, now - 1_000))
+    // A slightly older announcement, seen before, then comes with a newer chain read.
+    discovered(await nodeRead(announcedSeller(1_000, {}, { publicAddress: 'old.seller.example:6882', lastSeen: now - 1 }), signals, now - 1_000))
     assert.equal(trust(), expected)
     assert.deepEqual([seller().publicAddress, seller().metadata?.timestamp], ['new.seller.example:6882', 2_000])
 
@@ -8470,7 +8470,7 @@ test('an announcement time in the future does not block the announcements that f
   // Within the clock difference discovery accepts, the later announcement still wins.
   const ahead = discoveringProxy()
   ahead.discovered(announcedSeller(now + 60_000, {}, { publicAddress: 'new.seller.example:6882' }))
-  ahead.discovered(announcedSeller(now, {}, { publicAddress: 'old.seller.example:6882' }))
+  ahead.discovered(announcedSeller(now, {}, { publicAddress: 'old.seller.example:6882', lastSeen: now - 1 }))
   assert.equal(ahead.seller().publicAddress, 'new.seller.example:6882')
 })
 
