@@ -13,7 +13,6 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { PREFER_PEER_HEADER } from './auto-seller.js';
-import { GENERATED_IMAGE_REPLY } from './message-projection.js';
 import { splitPinnedModel } from '../../shared/pinned-model.js';
 
 /** pi-ai provider id for gateway models; never sent on the wire. */
@@ -129,15 +128,6 @@ export const repliesSinceSummary = ({ sessionManager }: AgentSession): Assistant
 const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
   .filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
 
-const isImageReply = ({ content: [block, ...more] }: AssistantMessage) => block?.type === 'text' && more.length === 0 && GENERATED_IMAGE_REPLY.test(block.text.trim());
-
-/** The last finished text reply, with a token count or not. `sinceSummary`: its seller got the whole chat up to there, as an older one did not. */
-export const lastTextReply = (session: AgentSession): { reply?: AssistantMessage; sinceSummary: boolean } => {
-  const last = (replies: AssistantMessage[]) => replies.filter((reply) => !['error', 'aborted'].includes(reply.stopReason) && !isImageReply(reply)).at(-1);
-  const reply = last(repliesSinceSummary(session));
-  return { reply: reply ?? last(session.messages.filter((message) => message.role === 'assistant')), sinceSummary: reply !== undefined };
-};
-
 /** This model's refusal of the chat as too long, if it has not answered since. */
 function refusedAsTooLong(session: AgentSession): AssistantMessage | undefined {
   const last = repliesSinceSummary(session).filter((reply) => reply.provider === session.model?.provider && reply.model === session.model.id
@@ -171,15 +161,15 @@ export function needsSummary(session: AgentSession, settings: Parameters<typeof 
 const SUMMARY_TOKENS = 1_000;
 
 /**
- * How much of the chat the next summary, written by `writer`, leaves as it is (pi's `keepRecentTokens`), so that `question`
+ * How much of the chat the next summary leaves as it is (pi's `keepRecentTokens`), so that `question`
  * fits after it, or without one, that the turn just refused fits. pi's own target keeps the whole message that crosses it:
  * a very long one stays, and each new summary is paid for without making the chat fit.
  *
- * `nothing`: no summary helps, as it would replace less than it takes, or `writer` can't read enough at once.
+ * `nothing`: no summary helps, as it would replace less than it takes, or the model can't read enough at once.
  * `too long`: the same, and the model already refused this chat. Not before: in Auto the window is the lowest any seller
  * announces, or a default, and a refusal costs nothing.
  */
-export function planSummary(session: AgentSession, writer: { contextWindow: number }, question?: UserMessage): number | 'too long' | 'nothing' {
+export function planSummary(session: AgentSession, question?: UserMessage): number | 'too long' | 'nothing' {
   const model = session.model!;
   const entries = session.sessionManager.getBranch();
   const summarizedAt = lastSummaryIndex(entries);
@@ -225,7 +215,7 @@ export function planSummary(session: AgentSession, writer: { contextWindow: numb
     const next = entries.findIndex((entry, index) => index > kept && entry.type === 'message' && entry.message.role === 'user');
     const less = from[next < 0 ? kept + 1 : next]!;
     const later = firstKept(less);
-    if (later <= first || (asked >= 0 && later > asked) || summaryTokens + text[start]! - text[later]! > writer.contextWindow) break;
+    if (later <= first || (asked >= 0 && later > asked) || summaryTokens + text[start]! - text[later]! > model.contextWindow) break;
     keep = less;
     first = later;
   }

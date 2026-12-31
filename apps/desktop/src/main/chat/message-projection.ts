@@ -106,11 +106,8 @@ export function parseAttachmentAttributes(raw: string): Record<string, string> {
   return attrs;
 }
 
-/** The whole text of a generated image's reply. */
-export const GENERATED_IMAGE_REPLY = /^<generated-image\b([^>]*)>$/i;
-
 export function convertPersistedAttachmentPromptToBlocks(text: string): string | ContentBlock[] {
-  const generatedImageMatch = GENERATED_IMAGE_REPLY.exec(text.trim());
+  const generatedImageMatch = /^<generated-image\b([^>]*)>$/i.exec(text.trim());
   if (generatedImageMatch) {
     const attrs = parseAttachmentAttributes(generatedImageMatch[1] ?? '');
     const generatedMime = attrs.mime ?? '';

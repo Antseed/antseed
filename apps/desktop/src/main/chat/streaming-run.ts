@@ -13,7 +13,7 @@ import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import type { AgentSessionEvent, ExtensionAPI, ToolDefinition } from '@mariozechner/pi-coding-agent';
+import type { AgentSessionEvent, ExtensionAPI } from '@mariozechner/pi-coding-agent';
 import {
   AuthStorage,
   createAgentSession,
@@ -69,7 +69,6 @@ import {
   GATEWAY_PROVIDER_ID,
   chatTokenLimits,
   justRefusedAsTooLong,
-  lastTextReply,
   makeGatewayModel,
   needsSummary,
   planSummary,
@@ -77,7 +76,7 @@ import {
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { joinPinnedModel, modelAcceptsImages, modelReasons, normalizeSellerId, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
@@ -124,9 +123,6 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
 import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
-
-/** What a stopped run's tools answer instead of running. */
-const STOPPED = 'Stopped by the user.';
 
 /** What the engine knows about a gateway model, for one send. */
 export type ResolvedChatModel = {
@@ -312,7 +308,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const modelLabel = chatModel?.label ?? serviceId;
 
     // Permissions belong to the model, whichever seller serves it.
-    const { peerId: pinnedPeerId, modelId: permissionModel } = splitPinnedModel(serviceId);
+    const permissionModel = splitPinnedModel(serviceId).modelId;
     const persistedPermissionMode = await getModelPermissionMode(permissionModel);
     const permissionMode: ChatPermissionMode = effectivePermissionMode(persistedPermissionMode, requestedPermissionMode);
 
@@ -363,12 +359,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
       });
-      pi.on('tool_call', async (event, { signal: stopped }) => {
+      pi.on('tool_call', async (event) => {
         // Before approval: the user is never asked about a call whose arguments are cut off.
         const cut = cutReplies.toolCall();
         if (cut) return cut;
-        // A stopped run still goes through the other tools of its reply: none runs, and nobody is asked about them.
-        if (stopped?.aborted) return { block: true, reason: STOPPED };
         if (!requiresToolApproval(permissionMode, event.toolName)) {
           return undefined;
         }
@@ -380,8 +374,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           return undefined;
         }
 
-        // Again: a Stop during that lookup found no approval to cancel.
-        if (stopped?.aborted) return { block: true, reason: STOPPED };
         const decision = effectiveToolApprovalDecision(await requestToolApproval({
           id: randomUUID(),
           conversationId,
@@ -426,8 +418,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     revokeShellGateway = shellGateway.revoke;
     // Revoked however the run ends, a failure while setting up the session included.
     revokers.push(shellGateway.revoke);
-    // From here on the chat's file is written: a deleted chat would come back.
-    if (signal.aborted) return stoppedBeforeSend(conversationId, options);
     const { session } = await createAgentSession({
       cwd: chatWorkspaceDir,
       agentDir: CHAT_AGENT_DIR,
@@ -446,22 +436,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         createShowMediaTool(conversationId, chatWorkspaceDir),
         createChatImagePathTool(conversationId),
         createChatVideoPathTool(conversationId),
-      ].map((tool): ToolDefinition => ({
-        ...tool,
-        // Let through, then stopped while another tool of the same reply waited for its approval. pi's own tools check this too.
-        execute: async (id, params, stopped, ...rest) => {
-          if (stopped?.aborted) throw new Error(STOPPED);
-          return tool.execute(id, params, stopped, ...rest);
-        },
-      })),
+      ],
       resourceLoader,
     });
-
-    // Again: the chat's model is saved next.
-    if (signal.aborted) {
-      session.dispose();
-      return stoppedBeforeSend(conversationId, options);
-    }
 
     // Activate all tools. Pi defaults to only [read, bash, edit, write] —
     // without this, other tools are missing from the API tool list, causing
@@ -493,7 +470,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
     const sentUnder = protect ? 'private' : modeAtSend;
     const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...(sentUnder ? { privacy: sentUnder } : {}) });
-    const replyModel = permissionModel;
+    const replyModel = splitPinnedModel(serviceId).modelId;
     const toolArgsById = new Map<string, Record<string, unknown>>();
 
     let turnIndex = 0;
@@ -523,7 +500,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         return null;
       }
     })();
-    const preferredPeerAtSend = pinnedPeerId ?? null;
+    const preferredPeerAtSend = splitPinnedModel(serviceId).peerId ?? null;
     // Counts only, never the peers themselves.
     const sellersKnown = offers.length;
     const freeSellersKnown = offers.filter((offer) => offerPricingKind(offer) === 'free').length;
@@ -888,51 +865,21 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
           if (next) sessionManager.appendMessage(next());
         };
-        // Who writes the summary: the model chosen now, or the one that gave the last reply if its window is larger.
-        const summaryModel = async () => {
-          const last = lastTextReply(session);
-          const reply = last.reply as (AssistantMessage & { meta?: AiMessageMeta }) | undefined;
-          if (!reply || reply.model === serviceId) return gatewayModel;
-          const seller = splitPinnedModel(reply.model).peerId ?? (reply.meta?.peerId && normalizeSellerId(reply.meta.peerId));
-          // With a pinned seller, another one gets only what it already has: the chat up to its own reply,
-          // and no interrupted reply, which a summary includes and a message leaves out.
-          const interrupted = session.messages.some((message) => message.role === 'assistant' && ['error', 'aborted'].includes(message.stopReason) && message.content.length > 0);
-          if (pinnedPeerId && seller !== pinnedPeerId && !(seller && last.sinceSummary && session.messages.at(-1) === reply && !interrupted)) return gatewayModel;
-          const modelId = pinnedPeerId ? joinPinnedModel(reply.model, seller) : reply.model;
-          const { model, preferredPeerId: preferred } = await resolveModel(endpoint, modelId, reply.meta?.peerId ?? null);
-          if (!model?.protocol) return gatewayModel;
-          const previous = makeGatewayModel({ modelId, endpoint, protocol: model.protocol, supportsImages: false, reasoning: modelReasons(model, modelId), conversationId, preferredPeerId: preferred, ...chatTokenLimits(model, modelId) });
-          if (previous.contextWindow <= gatewayModel.contextWindow) return gatewayModel;
-          registerGatewayProvider(modelRegistry, previous.api);
-          return previous;
-        };
-        const summarizeOn = async (model: typeof gatewayModel) => {
-          const attempt = new AbortController();
-          // On the agent only: the session's own `setModel` would save it as the chat's model.
-          session.agent.setModel(endedBy(model, attempt.signal));
-          try {
-            if (!signal.aborted) await session.compact();
-          } finally {
-            attempt.abort();
-          }
-        };
+        const attempt = new AbortController();
         signal.addEventListener('abort', stop, { once: true });
         try {
-          const model = await summaryModel().catch(() => gatewayModel);
-          if (!signal.aborted) plan = planSummary(session, model, next?.());
+          plan = planSummary(session, next?.());
           if (typeof plan === 'number') {
             settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan } });
-            await summarizeOn(model).catch(async (error) => {
-              if (signal.aborted || model === gatewayModel) throw error;
-              // It is listed, but could not summarize. What a summary replaces may fit the chosen model when the whole chat does not.
-              appendSystemLog(`Could not summarize the chat on its previous model, trying the chosen one: ${asErrorMessage(error)}`);
-              await summarizeOn(gatewayModel);
-            });
+            // On the agent only: the session's own `setModel` would save it as the chat's model.
+            session.agent.setModel(endedBy(gatewayModel, attempt.signal));
+            await session.compact();
           }
         } catch (error) {
           summaryFailed = true;
           if (!signal.aborted) appendSystemLog(`Could not summarize the chat${next ? ', sending all of it' : ''}: ${asErrorMessage(error)}`);
         } finally {
+          attempt.abort();
           session.agent.setModel(gatewayModel);
           settingsManager.applyOverrides({ compaction: { keepRecentTokens: compaction.keepRecentTokens } });
           signal.removeEventListener('abort', stop);
@@ -1035,8 +982,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             protocol,
             userMessage: firstUserMessageText,
           });
-          // A newer message took over the chat: a title saved now would hide it.
-          if (title && activeRunsByConversation.get(conversationId) === run) {
+          if (title) {
             session.setSessionName(title);
             emitRunEvent('chat:conversation-title-updated', { conversationId, title });
           }
