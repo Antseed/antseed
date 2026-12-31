@@ -48,6 +48,51 @@ test('a stream of events that never carry an answer is no answer; one with an un
   assert.equal(state(sse({ choices: [{ delta: {}, finish_reason: 'length' }] })), 'answered', 'cut at the output cap')
 })
 
+test('after a ping, complete data this cannot read is an answer; framing in lines, comments and an event cut short are not', () => {
+  const state = (body: string, size = body.length) => {
+    const tracker = new SseStreamTracker(SSE_TYPE)
+    for (let i = 0; i < body.length; i += size) tracker.feed(Buffer.from(body.slice(i, i + size)))
+    return tracker.finish().streamState
+  }
+  const line = (event: unknown) => `data: ${JSON.stringify(event)}\n`
+  const chunk = (delta: object, finish_reason: string | null = null) => line({ choices: [{ index: 0, delta, finish_reason }] })
+  const [ping, role, big] = [line({ type: 'ping' }), chunk({ role: 'assistant', content: '' }), 'x'.repeat(4 * 1024 * 1024 + 1)]
+  const answers = {
+    text: 'event: token\ndata: hello\n\n',
+    'a string': 'data: "hello"\n\n',
+    'an array': 'data: ["hello"]\n\n',
+    'lines of text': 'data: hello\ndata: world\n\n',
+    'a ping line and text': `${ping}data: hello\n\n`,
+    'chat lines': `${chunk({ content: 'hello' })}${chunk({}, 'stop')}\n`,
+    'chat lines cut at the output cap': `${role}${chunk({}, 'length')}\n`,
+    'an unknown object among lines': `${ping}${line({ type: 'vendor.custom' })}\n`,
+    'a line too large to read': `${ping}data: ${big}\n\n`,
+  }
+  const nothing = {
+    'ping lines': `${ping}${ping}\n`,
+    'empty chat lines': `${role}${role}\n`,
+    'a ping with text for data': 'event: ping\ndata: now\n\n',
+    'no data': 'event: token\ndata:\n\n',
+    'empty lines': 'data:\ndata: \n\n',
+    'a comment': ': hello\n\n',
+    'text cut short': 'event: token\ndata: hello\n',
+    'lines of text cut short': 'data: hello\ndata: world\n',
+    'chat lines cut short': `${chunk({ content: 'hello' })}${chunk({}, 'stop')}`,
+  }
+  for (const first of [`${ping}\n`, 'event: ping\ndata: {}\n\n']) {
+    for (const [name, body] of Object.entries(answers)) {
+      for (const size of body.length > 1024 ? [undefined] : [undefined, 1]) {
+        assert.equal(state(first + body, size), 'answered', name)
+        assert.equal(state(`${first}${body}data: [DONE]\n\n`, size), 'answered', `${name}, with an end`)
+      }
+    }
+    for (const [name, body] of Object.entries(nothing)) {
+      assert.equal(state(first + body), 'unfinished', name)
+      if (!name.endsWith('cut short')) assert.equal(state(`${first}${body}data: [DONE]\n\n`), 'empty', `${name}, with an end`)
+    }
+  }
+})
+
 test('OpenAI Responses', () => {
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', output: [{ type: 'reasoning' }] })), true)
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }] })), false)

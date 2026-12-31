@@ -438,6 +438,8 @@ type LineReading = {
   error: boolean
   /** One of them was too large to buffer: unread content counts as present. */
   unread: boolean
+  /** One of them does more than frame the stream, or is no JSON object at all. */
+  beyondFraming: boolean
   content: AnswerContent
   finishReason: FinishReason | null
 }
@@ -463,7 +465,7 @@ export class SseStreamTracker {
   private summary: SseStreamSummary | null = null
   private sawEvent = false
   private sawAnswerEvent = false
-  /** A complete event did more than frame the stream: with none, nothing in it is of a format this does not know. */
+  /** A complete event did more than frame the stream, or is one this can't read: with none, nothing in it is of a format this does not know. */
   private beyondFraming = false
   private anthropicStream = false
   private ended = false
@@ -598,6 +600,7 @@ export class SseStreamTracker {
           sawDone: false,
           error: false,
           unread: false,
+          beyondFraming: false,
           content: new AnswerContent(),
           finishReason: null,
         }
@@ -671,6 +674,10 @@ export class SseStreamTracker {
     }
     if (this.linesStandAlone(pending, name)) {
       const lines = this.lines
+      if (closed && !FRAMING_EVENTS.has(name)) {
+        // How a chat stream ended is in the line itself, even when it carries none of the answer.
+        this.beyondFraming ||= lines ? lines.beyondFraming || lines.unread || lines.finishReason !== null : this.data.text.trim() !== ''
+      }
       if (!lines) return
       if (lines.error) this.hasError = true
       if (closed && lines.sawDone) this.ended = true
@@ -742,6 +749,7 @@ export class SseStreamTracker {
     }
     // Not a whole JSON object on its own: part of one event spread over lines.
     const event = text.startsWith('{') ? parseJsonObject(text) : null
+    if (!event || !carriesNoAnswer(event)) lines.beyondFraming = true
     if (!event) {
       if (trackNonJson) lines.hasNonJsonLine = true
       return false

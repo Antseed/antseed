@@ -7913,6 +7913,66 @@ test('the client never sees a native stream of a seller tried early that fails b
   assert.deepEqual(wrong, [])
 })
 
+test('a ping before output of an unknown format changes nothing: a stream of pings alone is no answer, any other is', async () => {
+  const typed = 'data: {"type":"ping"}\n\n'
+  const named = 'event: ping\ndata: {}\n\n'
+  const end = 'data: [DONE]\n\n'
+  const lines = 'data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\ndata: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n'
+  // `failures`: what an ordinary request adds to the seller's record.
+  const cases: Array<{ chunks: string[]; answers: boolean; failures: number; protocols?: ServiceApiProtocol[] }> = [
+    ...[typed, named].flatMap((ping) => [
+      ...['event: token\ndata: hello\n\n', 'event: token\ndata: "hello"\n\n', 'event: token\ndata: ["hello"]\n\n'].flatMap((token) => [
+        { chunks: [ping, token], answers: true, failures: 0 },
+        { chunks: [ping, token, end], answers: true, failures: 0 },
+      ]),
+      { chunks: [ping], answers: false, failures: 1 },
+      { chunks: [ping, end], answers: false, failures: 0 },
+      { chunks: [ping, 'event: token\ndata: hel'], answers: false, failures: 1 },
+    ]),
+    { chunks: [`${typed}${lines}\n`], answers: true, failures: 0, protocols: ['openai-chat-completions'] },
+    { chunks: [`${typed}${lines}`, '\n'], answers: true, failures: 0, protocols: ['openai-chat-completions'] },
+  ]
+  const requests: Array<[ServiceApiProtocol, string, object]> = [
+    ['openai-chat-completions', '/v1/chat/completions', { messages: [] }],
+    ['anthropic-messages', '/v1/messages', { messages: [{ role: 'user', content: 'Hi' }], max_tokens: 10 }],
+    ['openai-responses', '/v1/responses', { input: 'Hi' }],
+  ]
+  const wrong: string[] = []
+  for (const [protocol, path, body] of requests) {
+    for (const { chunks, answers, failures, protocols } of cases) {
+      if (protocols && !protocols.includes(protocol)) continue
+      for (const early of [true, false]) {
+        const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
+        if (early) {
+          await goDown()
+          clock.advance(10_000)
+        }
+        for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [protocol] } } }
+        ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+          attempts.push(peer.peerId)
+          const sent = peer.peerId === cheap.peerId ? chunks : [typed, 'data: usual\n\n']
+          const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+          callbacks.onResponseStart?.(start, { streaming: true })
+          for (const data of sent) callbacks.onResponseChunk?.({ requestId, data: Buffer.from(data), done: false })
+          callbacks.onResponseChunk?.({ requestId, data: Buffer.alloc(0), done: true })
+          return { ...start, body: Buffer.from(sent.join('')) }
+        }
+        attempts.length = 0
+        const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { model: 'gpt-5', stream: true, ...body } }))
+        const own = answers || !early
+        const got: unknown[] = [res.statusCode, res.body, attempts.map((peerId) => (peerId === cheap.peerId ? 'first' : 'usual')).join()]
+        const expected: unknown[] = [200, own ? chunks.join('') : `${typed}data: usual\n\n`, own ? 'first' : 'first,usual']
+        if (!early) {
+          got.push(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0)
+          expected.push(failures)
+        }
+        if (JSON.stringify(got) !== JSON.stringify(expected)) wrong.push(`${protocol}, ${early ? 'early' : 'ordinary'}, ${JSON.stringify(chunks)}: ${JSON.stringify(got)}`)
+      }
+    }
+  }
+  assert.deepEqual(wrong, [])
+})
+
 test('a seller tried early that breaks its stream is blamed for it, also when the usual one fails too', async () => {
   const failed = `data: ${JSON.stringify({ type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] } })}\n\n`
   const cut = 'data: {"type":"response.in_progress","response":{}}\n\n'
