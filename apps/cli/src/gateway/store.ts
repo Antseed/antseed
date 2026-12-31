@@ -842,15 +842,18 @@ export class GatewayStore {
 
   /** The ID of an answer from the last day that waits for its payer to pay for it. */
   findUnpaidAnswer(payer: string, requestHash: string, termsHash: string): number | null {
-    const id = this._stmt('SELECT id FROM sold_answers WHERE payer = ? AND request_hash = ? AND terms_hash = ? AND created_at >= ? AND payment_id IS NULL LIMIT 1')
-      .pluck().get(payer, requestHash, termsHash, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
+    // Through the index of unpaid answers: SQLite would otherwise read those of all payers.
+    const id = this._stmt(`
+      SELECT id FROM sold_answers INDEXED BY sold_answers_unpaid
+      WHERE payer = ? AND request_hash = ? AND terms_hash = ? AND created_at >= ? AND payment_id IS NULL AND transaction_id IS NULL LIMIT 1
+    `).pluck().get(payer, requestHash, termsHash, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
     return id ?? null
   }
 
   /** How many answers of the last day a payer has not paid for, as far as the gateway knows. */
   countUnpaidAnswers(payer: string, termsHash: string): number {
     return this._count(`
-      SELECT COUNT(*) AS count FROM sold_answers
+      SELECT COUNT(*) AS count FROM sold_answers INDEXED BY sold_answers_unpaid
       WHERE payer = ? AND terms_hash = ? AND created_at >= ? AND transaction_id IS NULL AND (payment_id IS NULL OR sent_at >= ?)
     `, payer, termsHash, this._now() - SOLD_REQUEST_TTL_MS, this._now() - PAYMENT_OPEN_MS)
   }

@@ -579,7 +579,7 @@ export const MIGRATIONS: readonly string[] = [
     times_sent INTEGER NOT NULL DEFAULT 0,
     transaction_id TEXT UNIQUE
   );
-  CREATE INDEX sold_answers_payer ON sold_answers(payer);
+  CREATE INDEX sold_answers_unpaid ON sold_answers(payer) WHERE transaction_id IS NULL;
   CREATE INDEX sold_answers_age ON sold_answers(COALESCE(sent_at, created_at), LENGTH(answer));
   `,
 ]
