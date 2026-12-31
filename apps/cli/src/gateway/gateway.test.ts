@@ -1123,12 +1123,13 @@ test('gateway never forwards client credential headers to the buyer (#1104)', as
         'api-key': 'azure-real',
         'proxy-authorization': 'Basic cHJveHk6c2VjcmV0',
         cookie: 'session=real',
+        'payment-signature': 'signed-x402-payment',
         'anthropic-version': '2023-06-01',
       },
     })
     assert.equal(res.status, 200)
     const forwarded = buyer.captured[0]!.headers
-    for (const name of ['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'x-goog-api-key', 'api-key']) {
+    for (const name of ['authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'x-goog-api-key', 'api-key', 'payment-signature']) {
       assert.equal(forwarded[name], undefined, `${name} must not reach the buyer`)
     }
     assert.equal(forwarded['anthropic-version'], '2023-06-01')

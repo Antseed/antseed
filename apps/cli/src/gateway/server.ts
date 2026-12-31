@@ -1686,6 +1686,8 @@ const STRIPPED_HEADERS = new Set([
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
+  // Whoever has a signed payment can have it settled.
+  PAYMENT_SIGNATURE_HEADER,
   // Proxy-internal hooks for the local verifier; a key holder must not choose them.
   'x-antseed-request-id',
   'x-antseed-capture-response-auth-preimages',
