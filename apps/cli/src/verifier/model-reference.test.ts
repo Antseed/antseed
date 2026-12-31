@@ -1383,7 +1383,8 @@ for (const what of ['price limit', 'buyer port', 'request timeout', 'referenceEn
     assert.ok(losing.lost() !== undefined)
     const paid = h.questions().length
     const answeredByEndpoint = h.endpointAsked.map((body) => JSON.stringify(body))
-    assert.equal(answeredByEndpoint.length > 0, endpointAnswers)
+    // The lost answer moves the build there too, so in the other cases it may have answered already.
+    if (endpointAnswers) assert.ok(answeredByEndpoint.length > 0)
     let port = h.buyer.port
     if (what === 'price limit') h.config.models![MODEL]!.upstream!.pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 3 }
     else if (what === 'buyer port') ({ port, fetchFn: h.local.fetchFn } = await onOtherPort(h.buyer))

@@ -932,7 +932,8 @@ test('a calibration whose seller check never ends in time stops with its checkpo
     model: 'model-a', references, passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn, requestLimiter: slots(1),
     checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests, maxRequests: 100,
   })
-  await assert.rejects(calibrate(fetch, 1), /request budget exhausted for this run/)
+  // With time enough: only the run after it is to be late.
+  await assert.rejects(calibrate(fetch, 1, [bank]), /request budget exhausted for this run/)
   const before = await saved()
   assert.equal(Object.keys(before.responses).length, 1)
   // The attestation is due again, and its check hangs.
