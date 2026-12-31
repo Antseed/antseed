@@ -1,5 +1,5 @@
 import { isModelItem, type DerivedSession } from './conversation-identity.js'
-import { Answer } from './model-answer.js'
+import { Answer, MAX_ANSWERS } from './model-answer.js'
 import { isSameRoute, type SellerRoute } from './seller-route.js'
 
 /**
@@ -12,8 +12,6 @@ import { isSameRoute, type SellerRoute } from './seller-route.js'
 
 /** Derived sessions remembered, as many as the chats the buyer keeps. */
 const MAX_SESSIONS = 10_000
-/** Answers remembered per derived session: conversations can share one opening. */
-const MAX_ANSWERS_PER_SESSION = 8
 
 type Answered = {
   /** The request's last `history` entry. */
@@ -59,7 +57,7 @@ export class DerivedAffinity {
       const earlier = known.find((entry) => entry.request === request && entry.answer === answer)
       return !earlier || (earlier.route && isSameRoute(earlier.route, route)) ? route : null
     }
-    setNewest(this.sessions, id, [...others, ...answers.map((answer) => ({ request, first, answer, route: routeOf(answer) }))].slice(-MAX_ANSWERS_PER_SESSION), MAX_SESSIONS)
+    setNewest(this.sessions, id, [...others, ...answers.map((answer) => ({ request, first, answer, route: routeOf(answer) }))].slice(-MAX_ANSWERS), MAX_SESSIONS)
   }
 
   /**
@@ -84,10 +82,7 @@ export class DerivedAffinity {
     while (index >= 0 && !answers.some(({ request, first }) => request === history[index] || first === history[index])) index -= 1
     if (index < 0) return undefined
     const replayed = new Answer()
-    for (const item of items.slice(index + 1)) {
-      if (!isModelItem(item)) break
-      replayed.add(item)
-    }
+    for (let at = index + 1; at < items.length && isModelItem(items[at]); at += 1) replayed.add(items[at])
     const digest = replayed.digest()
     return digest === null ? undefined : answers.find(({ request, answer }) => request === history[index] && answer === digest)
   }

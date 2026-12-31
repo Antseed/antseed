@@ -2249,6 +2249,45 @@ test('a history whose own tools and search results have a field called container
   }
 })
 
+test('a stream that comes whole names a stored response only when it ended well', async (t) => {
+  const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }]
+  const response = { id: 'resp_1', object: 'response', status: 'completed', store: true, output }
+  const started = { type: 'response.created', response: { ...response, status: 'in_progress', output: [] } }
+  const text = { type: 'response.output_text.delta', delta: 'Done.' }
+  const completed = { type: 'response.completed', response }
+  const failure = { type: 'error', error: { type: 'server_error', message: 'upstream failed' } }
+  const events = (...list: object[]) => ({ type: 'text/event-stream', body: list.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') })
+  const cases: Array<[name: string, reply: { type: string; body: string }, stored: boolean]> = [
+    ['completed', events(started, text, completed), true],
+    ['incomplete', events(started, text, { type: 'response.incomplete', response: { ...response, status: 'incomplete' } }), true],
+    ['an error after some text', events(started, text, failure), false],
+    ['no last event', events(started, text), false],
+    ['an error after its last event', events(started, text, completed, failure), false],
+    ['one JSON object', { type: 'application/json', body: JSON.stringify(response) }, true],
+  ]
+  for (const [name, reply, stored] of cases) {
+    for (const stream of [false, true]) {
+      for (const pin of [{ 'x-antseed-pin-peer': 'a'.repeat(40) }, {}] as Array<Record<string, string>>) {
+        const h = await startHarness(t, [sellerOf('a', { openai: { 'gpt-5': { usd: 1 } } })], { routingPreferences: prefs60 })
+        const answer = h.node.sendRequest
+        h.node.sendRequest = async (...args) => ({ ...await answer(...args), headers: { 'content-type': reply.type }, body: Buffer.from(reply.body) })
+        // Asked for as a stream too, a seller may send its reply in one piece.
+        h.node.sendRequestStream = (peer, request) => h.node.sendRequest(peer, request)
+        const send = (body: Record<string, unknown>) => fetch(`${h.url}/v1/responses`, {
+          method: 'POST', headers: { 'content-type': 'application/json', ...ofKey('key-1'), ...pin }, body: JSON.stringify({ model: 'gpt-5', ...body }),
+        })
+        const label = `${name}, stream ${stream}, ${JSON.stringify(pin)}`
+        const first = await send({ input: 'Remember this.', stream })
+        assert.deepEqual([first.status, await first.text()], [200, reply.body], label)
+        const next = await send({ input: 'Go on.', previous_response_id: 'resp_1' })
+        const nextBody = await next.text()
+        assert.deepEqual([next.status, h.dispatched.length], stored ? [200, 2] : [400, 1], `${label}: ${nextBody}`)
+        if (!stored) assert.match(nextBody, /"previous_response_not_found"/, label)
+      }
+    }
+  }
+})
+
 test('a stored response with nothing in it goes on for the key that got it, and still counts as no answer', async (t) => {
   const response = { id: 'resp_1', object: 'response', status: 'completed', store: true, output: [] }
   for (const stream of [false, true]) {

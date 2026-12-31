@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { classifySellerStream, isEmptyAnswer, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
+import { classifySellerStream, readAnswerBody, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
 import { repeatSseFrameBeyondInspectionLimit } from './proxy-test-support.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
 const sse = (...events: unknown[]): Uint8Array => Buffer.from(events.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join(''))
 const JSON_TYPE = 'application/json'
 const SSE_TYPE = 'text/event-stream'
+const isEmptyAnswer = (contentType: string, body: Uint8Array) => readAnswerBody(contentType, body).isEmpty
 const streamAnswerState = (contentType: string, body: Uint8Array) => summarizeStreamBody(contentType, body).streamState
 const hasStreamError = (contentType: string, body: Uint8Array) => summarizeStreamBody(contentType, body).hasError
 

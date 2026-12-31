@@ -169,14 +169,16 @@ import {
   hasEarlierTurns,
   trackedSessionKey,
   isCompletionRequestPath,
+  isSessionHeader,
   isTitleGenerationRequest,
   parseRequestBodyObject,
+  UPSTREAM_SESSION_HEADER,
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
 import { DerivedAffinity } from './derived-affinity.js'
 import { ReplyReader } from './reply-reader.js'
-import { storedContinuation, storedReference, type StoredContinuation } from './stored-reference.js'
+import { storedContinuation, storedReference, type StoredContinuation, type StoredReferenceField } from './stored-reference.js'
 import { sessionDigest, STORED_RESPONSES_DB_FILE, StoredResponses, type StoredOwner } from './stored-responses.js'
 import { isOnRoute, type SellerRoute } from './seller-route.js'
 import { GATEWAY_KEY_SCOPE_HEADER, readKeyScope } from '../routing-policy/key-scope.js'
@@ -201,7 +203,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
+import { classifySellerStream, isSellerVerificationFailure, isSseContentType, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -596,7 +598,7 @@ function conversationKeySource(
 ): ConversationKeySource {
   if (!identity.namedByClient) return 'prompt_prefix'
   const sessionHeader = Object.entries(headers).some(([name, value]) => typeof value === 'string' && value.trim() === identity.sessionKey
-    && /^(?:x-.+-session-id|thread-id|session-id|x-session-id|x-session-affinity)$/i.test(name))
+    && isSessionHeader(name) && name.toLowerCase() !== UPSTREAM_SESSION_HEADER)
   const cacheKey = body?.['prompt_cache_key']
   return !sessionHeader && typeof cacheKey === 'string' && cacheKey.trim() === identity.sessionKey ? 'prompt_cache_key' : 'tool_session'
 }
@@ -735,6 +737,11 @@ function withRoutedModel(request: SerializedHttpRequest, serviceId: string): Ser
   return rewritten.overridden
     ? { ...request, body: rewritten.body, headers: rewritten.headers }
     : request
+}
+
+/** `request` as it goes to `provider`, for `serviceId` when there is one. */
+function withRoute(request: SerializedHttpRequest, provider: string, serviceId: string | null): SerializedHttpRequest {
+  return withProviderHeader(serviceId ? withRoutedModel(request, serviceId) : request, provider)
 }
 
 function peerAllowedByPolicy(
@@ -1120,6 +1127,16 @@ function pickStoredOwner(owners: readonly StoredOwner[], peerId: string | null, 
   } }
 }
 
+/** What a client is told about a stored thing that its gateway API key can't use. */
+const UNOWNED_REFERENCES: Readonly<Record<StoredReferenceField, readonly [code: string, message: string]>> = {
+  body: ['invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.'],
+  conversation: ['unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.'],
+  input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item, file or container (an item_reference, an image_generation_call without its result, a file_id or a container_id). Send every item of "input" whole instead, a file as its data or URL, and a code_interpreter_call as text.'],
+  tools: ['unsupported_parameter', 'An API key of this gateway can\'t use a file, vector store, container or skill stored at a provider in "tools". Send a file in "input" as its data or URL instead, and let a tool make its own container.'],
+  prompt: ['unsupported_parameter', 'An API key of this gateway can\'t use a stored prompt. Send its text in "instructions" or "input" instead.'],
+  previous_response_id: ['previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.'],
+}
+
 /**
  * Why a Responses request with a gateway API key can't go out; null when it
  * can. The keys of a gateway share the sellers' upstream accounts, which would
@@ -1132,14 +1149,7 @@ function pickStoredOwner(owners: readonly StoredOwner[], peerId: string | null, 
 function unownedReference(body: Record<string, unknown> | null, owner: StoredOwner | null): (() => DispatchFailure) | null {
   const field = storedReference(body)
   if (!field || (field === 'previous_response_id' && owner)) return null
-  const [code, message] = ({
-    body: ['invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.'],
-    conversation: ['unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.'],
-    input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item, file or container (an item_reference, an image_generation_call without its result, a file_id or a container_id). Send every item of "input" whole instead, a file as its data or URL, and a code_interpreter_call as text.'],
-    tools: ['unsupported_parameter', 'An API key of this gateway can\'t use a file, vector store, container or skill stored at a provider in "tools". Send a file in "input" as its data or URL instead, and let a tool make its own container.'],
-    prompt: ['unsupported_parameter', 'An API key of this gateway can\'t use a stored prompt. Send its text in "instructions" or "input" instead.'],
-    previous_response_id: ['previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.'],
-  } satisfies Record<typeof field, [code: string, message: string]>)[field]
+  const [code, message] = UNOWNED_REFERENCES[field]
   return () => {
     log(`Request rejected: ${message}`)
     return responsesRefusal(code, message, field === 'body' ? null : field)
@@ -6519,8 +6529,7 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(policy, facts, requestedService)
       if (freeOnly && plan) {
-        const policyRequest = withProviderHeader(serviceId ? withRoutedModel(serializedReq, serviceId) : serializedReq, plan.provider)
-        const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, policyRequest, plan.selection?.requiresTransform === true)
+        const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, withRoute(serializedReq, plan.provider, serviceId), plan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
       addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
@@ -6536,7 +6545,7 @@ export class BuyerProxy {
     const mayServe = (plan: PeerProtocolRoutePlan): boolean =>
       findMissingRouteParameters(selectedPeer, plan, plan.serviceId, requiredParameters).length === 0
       && !(requestPolicy && pinnedExclusionReasons(plan, requestPolicy).length > 0)
-      && peerAllowedByPolicy(policyRouter, withProviderHeader(plan.serviceId ? withRoutedModel(serializedReq, plan.serviceId) : serializedReq, plan.provider), selectedPeer)
+      && peerAllowedByPolicy(policyRouter, withRoute(serializedReq, plan.provider, plan.serviceId), selectedPeer)
     // What the seller is asked with once the provider that answered before refuses.
     let usualPlan: PeerProtocolRoutePlan | undefined
     if (derivedRoute && !explicitProvider && requestedService) {
@@ -6982,9 +6991,12 @@ export class BuyerProxy {
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
       // The body is parsed once, also for what of it a later request may continue.
-      const readsEmpty = !isVideo && response.statusCode < 300 && (adaptedNoAnswer === undefined || reply !== null)
-        && isEmptyAnswer(response.headers['content-type'], response.body, reply)
-      const recognizedEmptyAnswer = !isVideo && (adaptedNoAnswer ?? readsEmpty)
+      const reading = !isVideo && response.statusCode < 300 && (adaptedNoAnswer === undefined || reply !== null)
+        ? readAnswerBody(response.headers['content-type'], response.body, reply)
+        : null
+      // A stream that came whole stored its response only if it ended well, as one that is passed on.
+      if (reply && reading && isSseContentType(response.headers['content-type']) && (reading.hasError || !reply.ended)) reply.streamFailed = true
+      const recognizedEmptyAnswer = !isVideo && (adaptedNoAnswer ?? reading?.isEmpty === true)
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer

@@ -169,8 +169,7 @@ function systemProxySource(headers: Record<string, string>): string {
   return slugifyTool(getHeader(headers, SYSTEM_PROXY_SOURCE_HEADER))
 }
 
-function detectTool(headers: Record<string, string>): string {
-  const originator = slugifyTool(getHeader(headers, 'originator'))
+function detectTool(headers: Record<string, string>, originator: string): string {
   if (originator) return originator
   const userAgent = getHeader(headers, 'user-agent').trim()
   const product = userAgent.split(/[/\s]/, 1)[0] ?? ''
@@ -232,7 +231,8 @@ function syntheticSessionKeyFromBody(body: Record<string, unknown> | null): stri
 function resolveClientTool(headers: Record<string, string>): { tool: string; namesClient: boolean; sessionKey: string | undefined } {
   const named = toolSessionHeader(headers)
   const source = systemProxySource(headers)
-  const detectedTool = named?.tool || detectTool(headers)
+  const originator = slugifyTool(getHeader(headers, 'originator'))
+  const detectedTool = named?.tool || detectTool(headers, originator)
   // Older tunnel gateways stamped every request as `public-tunnel`. Cursor's
   // User-Agent is the only client identity it sends, so let that refine the
   // generic tunnel source while preserving named System Proxy profiles.
@@ -242,7 +242,7 @@ function resolveClientTool(headers: Record<string, string>): { tool: string; nam
     tool: isCursor && !namedSource ? 'cursor' : source || detectedTool,
     // That source says a gateway forwarded the call, not which client made it: a
     // plain SDK call through a gateway is no chat, as when it comes directly.
-    namesClient: namedSource || isCursor || slugifyTool(getHeader(headers, 'originator')).length > 0,
+    namesClient: namedSource || isCursor || originator.length > 0,
     sessionKey: named?.sessionKey,
   }
 }

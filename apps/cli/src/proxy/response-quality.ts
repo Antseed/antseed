@@ -289,7 +289,7 @@ function finishReasonOfEvent(event: Json): FinishReason | null {
   return null
 }
 
-function isSseContentType(contentType: string | undefined): boolean {
+export function isSseContentType(contentType: string | undefined): boolean {
   return (contentType ?? '').toLowerCase().includes('text/event-stream')
 }
 
@@ -820,10 +820,10 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
   return tracker.finish()
 }
 
-/** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, and why it ended. */
-type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'hasAnswer' | 'finishReason'>
+/** Whether an answer is empty (`SseStreamSummary.isEmpty`), whether it positively answered, why it ended, and whether it is a stream that reports an error. */
+type AnswerReading = Pick<SseStreamSummary, 'hasError' | 'isEmpty' | 'hasAnswer' | 'finishReason'>
 
-const UNREAD: AnswerReading = { isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
+const UNREAD: AnswerReading = { hasError: false, isEmpty: false, hasAnswer: false, finishReason: 'unknown' }
 
 /** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
 function readJsonBody(body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
@@ -834,21 +834,17 @@ function readJsonBody(body: Uint8Array, listener?: AnswerListener | null): Answe
   if (tooLong || !parsed) return UNREAD
   const content = new AnswerContent()
   content.feed(parsed)
-  return { isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
-}
-
-/** One whole body: a stream is read as one whatever its length, any other body as JSON. */
-export function readAnswerBody(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
-  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body, listener) : readJsonBody(body, listener)
+  return { hasError: false, isEmpty: content.empty, hasAnswer: content.answered, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
 }
 
 /**
- * True when a 2xx inference response carried no text, no refusal and no tool call. A
- * response cut off at the output cap is not judged: the request's own
- * max_tokens may have caused it.
+ * One whole body: a stream is read as one whatever its length, any other body
+ * as JSON. A 2xx inference response is empty when it carried no text, no
+ * refusal and no tool call. One cut off at the output cap is not judged: the
+ * request's own max_tokens may have caused it.
  */
-export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null): boolean {
-  return readAnswerBody(contentType, body, listener).isEmpty
+export function readAnswerBody(contentType: string | undefined, body: Uint8Array, listener?: AnswerListener | null): AnswerReading {
+  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body, listener) : readJsonBody(body, listener)
 }
 
 /**

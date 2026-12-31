@@ -4,6 +4,8 @@ import { asObject, MAX_INSPECTED_ANSWER_BYTES } from './response-quality.js'
 
 type Json = Record<string, unknown>
 
+/** Answers remembered per derived session, since conversations can share one opening, and so also the choices read of one reply. */
+export const MAX_ANSWERS = 8
 /** What a tool call or an item counts besides its text, so many empty ones reach the limit too. */
 const ITEM_BYTES = 128
 

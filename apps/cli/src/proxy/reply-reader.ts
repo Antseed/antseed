@@ -1,10 +1,7 @@
-import { Answer, asList, asText, ReadLimit } from './model-answer.js'
+import { Answer, asList, asText, MAX_ANSWERS, ReadLimit } from './model-answer.js'
 import { asObject, type AnswerListener } from './response-quality.js'
 
 type Json = Record<string, unknown>
-
-/** Choices read of one reply, as many as `DerivedAffinity` remembers answers of a session. */
-const MAX_ANSWERS_PER_REPLY = 8
 
 /** A Responses event about a part of the answer (`response.output_item.done`). The others carry the response itself, which says whether it is stored. */
 const PART_EVENT = /^response\.\w+\.\w/
@@ -22,7 +19,7 @@ export class ReplyReader implements AnswerListener {
   ended = false
   /** The response already remembered for this reply. */
   recordedId: string | null = null
-  /** The stream has reported a failure, before or after the response ended. */
+  /** The stream has reported a failure, before or after the response ended, or is over without the response having ended. */
   streamFailed = false
   /** Reading it failed, so nothing it said is used. */
   private failed = false
@@ -68,7 +65,10 @@ export class ReplyReader implements AnswerListener {
   private inspectReply(reply: Json): void {
     if (Array.isArray(reply['output'])) this.readResponse(reply, true)
     else if (Array.isArray(reply['choices'])) {
-      for (const [position, choice] of reply['choices'].map(asObject).entries()) this.choice(choice?.['index'] ?? position)?.add({ ...asObject(choice?.['message']), role: 'assistant' })
+      for (const [position, entry] of reply['choices'].entries()) {
+        const choice = asObject(entry)
+        this.choice(choice?.['index'] ?? position)?.add({ ...asObject(choice?.['message']), role: 'assistant' })
+      }
     } else this.choice(0)?.add({ role: 'assistant', content: reply['content'] })
   }
 
@@ -107,12 +107,16 @@ export class ReplyReader implements AnswerListener {
         if (answer?.hasCall(event['index'])) answer.addCall(event['index'], { input: delta['partial_json'] })
       } else answer?.addText(delta?.['text'])
     } else {
-      for (const choice of asList(event['choices']).map(asObject)) {
+      for (const entry of asList(event['choices'])) {
+        const choice = asObject(entry)
         const answer = this.choice(choice?.['index'] ?? 0)
         const delta = asObject(choice?.['delta'])
         answer?.addText(delta?.['content'])
         answer?.addText(delta?.['refusal'])
-        for (const call of asList(delta?.['tool_calls']).map(asObject)) answer?.addChatCall(call?.['index'] ?? call?.['id'], call)
+        for (const part of asList(delta?.['tool_calls'])) {
+          const call = asObject(part)
+          answer?.addChatCall(call?.['index'] ?? call?.['id'], call)
+        }
       }
     }
   }
@@ -120,7 +124,7 @@ export class ReplyReader implements AnswerListener {
   /** The answer of one choice; none past the most that are read, or for an index that is none. */
   private choice(index: unknown): Answer | undefined {
     if (!this.withAnswers || typeof index !== 'number' || !Number.isInteger(index) || index < 0) return undefined
-    if (!this.answers.has(index) && this.answers.size < MAX_ANSWERS_PER_REPLY) this.answers.set(index, new Answer(this.limit))
+    if (!this.answers.has(index) && this.answers.size < MAX_ANSWERS) this.answers.set(index, new Answer(this.limit))
     return this.answers.get(index)
   }
 

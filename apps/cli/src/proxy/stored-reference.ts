@@ -106,6 +106,9 @@ function namesResource(value: unknown, depth: number, isTool: boolean): boolean 
   })
 }
 
+/** Where a Responses request may name something stored; `body` when it can't be read. */
+export type StoredReferenceField = 'body' | 'conversation' | 'input' | 'tools' | 'prompt' | 'previous_response_id'
+
 /**
  * The field by which a Responses request may use what an upstream stored, or
  * null. Wider than `storedContinuation`, for a gateway whose keys share one
@@ -113,7 +116,7 @@ function namesResource(value: unknown, depth: number, isTool: boolean): boolean 
  * can't be read, which could name anything. `previous_response_id` only when
  * it is the only one: a key may use that one, for a response of its own.
  */
-export function storedReference(body: Record<string, unknown> | null): 'body' | 'conversation' | 'input' | 'tools' | 'prompt' | 'previous_response_id' | null {
+export function storedReference(body: Record<string, unknown> | null): StoredReferenceField | null {
   if (!body) return 'body'
   if (body['conversation']) return 'conversation'
   const input = body['input'] ?? ''
