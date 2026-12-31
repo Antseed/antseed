@@ -343,6 +343,37 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     }
   });
 
+  it.each([
+    { error: 'upstream/timeout', message: '\u200b' },
+    { error: 'upstream/timeout', message: '\ufe0f' },
+    { error: 'upstream/timeout', message: ['\u0000'] },
+    { error: ['upstream/timeout\t!'], message: '\u200b' },
+    { error: [{ message: '\u0000', error: 'HTTP/503\u000b!' }] },
+    { error: [{ message: '\u0000', error: 'HTTP/503\u034f' }] },
+    { error: { message: '\u200b' }, message: 'upstream/timeout' },
+    ...['\u000b', '\f', '\t', '\r\n', '\u00a0', '\ufeff'].map((blank) => ({ error: [`upstream/${blank}timeout`], message: ['invalid_prompt'] })),
+    ...['\ufe0f', '\u0301', ' ⚠️', '…'].map((mark) => ({ error: [`upstream/timeout${mark}`] })),
+    { error: ['server\ufefferror'] },
+  ])('takes a code with blanks or marks in it, or after a message that shows nothing, for no explanation: %j', (body) => {
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
+    adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame(body)), done: false });
+    expect(adapter.failedUnexplained()).toBe(true);
+  });
+
+  it.each([
+    [{ error: 'the input is too long', message: '\u200b' }, 'the input is too long'],
+    [{ error: ['拒绝', 'upstream/\ttimeout'], message: ['\u0000'] }, '拒绝'],
+    [{ error: { message: '\u200b' }, message: 'invalid input' }, 'invalid input'],
+    [{ error: ['Refused: invalid\u00a0input.', 'HTTP/503\ufe0f'] }, 'Refused: invalid\u00a0input.'],
+    [{ error: 'refused' }, 'refused'],
+    [{ error: 'refused', message: null }, 'refused'],
+  ])('keeps the words of a vendor in %j', (body, message) => {
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
+    const text = decoder.decode(adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame(body)), done: false })[0]!.data);
+    expect(text).toContain(`"message":"${message}"`);
+    expect(adapter.failedUnexplained()).toBe(false);
+  });
+
   it('takes a text that shows nothing for none', () => {
     for (const error of [['\u0000'], { message: '\u0000' }, '\u0000\u200b ']) {
       const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;

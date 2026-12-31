@@ -11355,6 +11355,20 @@ test('a [DONE] after more than 4 MiB of spaces in a native completion sent with 
     assert.deepEqual(run.routerResults, [ended === 'whole'], label)
     if (ended === 'whole') assert.equal(run.outcome.body === done + frames, true, label)
   }
+  // The same after a blank that is not ASCII, and other text after one passes.
+  const spaces = parts(`data: ${' '.repeat(TOO_LARGE)}`)
+  const answer = [CHAT_HALF, CHAT_STOP, DONE]
+  for (const blank of ['\u00a0', '\ufeff', '\u3000']) {
+    const failed = await streamOverHttp({ ...options, then: [...spaces, ...`${blank}[DONE]\n\n`, ...answer] })
+    assert.equal(failed.ended, 'broken off', JSON.stringify(blank))
+    assert.equal(failed.outcome.body.includes('[DONE]'), false)
+    assert.equal(failed.telemetry, 'failed')
+    assert.deepEqual(failed.routerResults, [false])
+    const whole = await streamOverHttp({ ...options, then: [...spaces, ...`${blank}tomorrow\n\n`, ...answer] })
+    assert.equal(whole.ended, 'whole', JSON.stringify(blank))
+    assert.equal(whole.outcome.body === [...spaces, `${blank}tomorrow\n\n`, ...answer].join(''), true)
+    assert.deepEqual(whole.routerResults, [true])
+  }
 })
 
 test('a native completion that is no event stream keeps every byte, also where a line looks like a field', async (t) => {

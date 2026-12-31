@@ -428,8 +428,17 @@ describe('Desktop chat: how a streamed answer ended', () => {
       { error: { error: 'upstream/timeout' } },
       { error: [{ message: 'invalid_prompt', error: 'HTTP/503\u0000' }] },
       { error: ['upstream/timeout\u0000'], message: ['invalid_prompt'] },
+      { error: 'upstream/timeout', message: '\u200b' },
+      { error: 'upstream/timeout', message: '\ufe0f' },
+      { error: 'upstream/timeout', message: ['\u0000'] },
+      { error: ['upstream/timeout\t!'], message: '\u200b' },
+      { error: [{ message: '\u0000', error: 'HTTP/503\u000b!' }] },
+      { error: [{ message: '\u0000', error: 'HTTP/503\u034f' }] },
+      { error: ['upstream/timeout\ufe0f'] },
+      ...['\u000b', '\f', '\t', '\r\n', '\u00a0'].map((blank) => ({ error: [`upstream/${blank}timeout`], message: ['invalid_prompt'] })),
     ]) {
-      it(`${client}, translated from openai-chat-completions: half, then only a code in ${JSON.stringify(failure)}: one request, and an error`, async () => {
+      const shown = JSON.stringify(failure).replace(/[^ -~]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+      it(`${client}, translated from openai-chat-completions: half, then only a code in ${shown}: one request, and an error`, async () => {
         const { text } = ANSWERS['openai-chat-completions'];
         const usage = 'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n';
         const { reply, later } = await chat(client, `${text}${usage}data: ${JSON.stringify(failure)}\n\n`, undefined, { seller: 'openai-chat-completions' });

@@ -59,7 +59,8 @@ export class SseStart {
     if (this.event === null && this.line !== null && (this.skipping ? this.line < this.length : !this.mayStartEvent(this.line))) this.line = null
     const before = this.take(this.event ?? this.line ?? this.length)
     if (this.length <= MAX_KEPT_BYTES) return { before, events: null }
-    const data = this.parse(0, this.length)?.data.trimStart() ?? ''
+    // The last character may not be whole yet.
+    const data = this.parse(0, this.length, true)?.data.trimStart() ?? ''
     // At a `[DONE]` apps stop reading, however long it is.
     if (data.startsWith(DONE)) return { before, events: this.take(this.length) }
     const line = this.line ?? this.length
@@ -69,20 +70,21 @@ export class SseStart {
       this.skipping = this.skippedEvent = true
       if (line === end) this.line = line
     } else if (/^(?:\u00ef\u00bb\u00bf)?data:/.test(this.kept.toString('latin1', line, line + LONGEST_START))) {
-      // What may be the start of a `[DONE]` waits.
       this.blankLine = true
-      end -= data.length
+      end = this.readBlankLine(this.kept.indexOf(0x3a, line) + 1)
     } else if (end - line <= MAX_KEPT_BYTES) {
       this.line = end = line
     }
     return { before: Buffer.concat([before, this.take(end)]), events: null }
   }
 
-  /** Reads on in a line of only blanks, up to what may be the start of a `[DONE]`, and says how much of it can pass. */
-  private readBlankLine(): number {
-    let at = 0
-    while (at < this.length && [0x20, 0x09, 0x0b, 0x0c].includes(this.kept[at]!)) at += 1
-    const next = this.kept.toString('latin1', at, Math.min(this.length, at + DONE.length))
+  /** Reads on in a line of only blanks, up to what may be the start of a `[DONE]` or of a blank, and says how much of it can pass. */
+  private readBlankLine(from = 0): number {
+    // Any blank that `trimStart` removes. A character that is not whole yet is left out.
+    const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(this.kept.subarray(from, this.length), { stream: true })
+    const blanks = /^[^\S\r\n]*/.exec(text)![0]
+    const at = from + Buffer.byteLength(blanks)
+    const next = text.slice(blanks.length, blanks.length + DONE.length)
     if (DONE.startsWith(next) && next !== DONE) return at
     this.blankLine = false
     this.read = at
@@ -135,9 +137,9 @@ export class SseStart {
     return event !== null && isCompletionEvent(event)
   }
 
-  private parse(start: number, end: number): ParsedSseEvent | null {
+  private parse(start: number, end: number, stream = false): ParsedSseEvent | null {
     // It leaves out a byte order mark. Lines may end in a bare CR.
-    return parseSseBlock(new TextDecoder().decode(this.kept.subarray(start, end)).replace(/\r\n?/g, '\n'))
+    return parseSseBlock(new TextDecoder().decode(this.kept.subarray(start, end), { stream }).replace(/\r\n?/g, '\n'))
   }
 
   private found(): { before: Uint8Array; events: Uint8Array } {

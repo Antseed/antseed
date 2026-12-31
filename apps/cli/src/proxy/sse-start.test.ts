@@ -144,13 +144,13 @@ test('a line of blanks too long to keep passes on as it comes, and a [DONE] in i
   /** All that passes of `blanks` in 64 KiB chunks and then `rest` in chunks of `size`, and what is found. */
   const run = (blanks: string, rest: string, size: number, stopsAtDone = true) => {
     const start = new SseStart(stopsAtDone)
-    const chunks = [...Array.from({ length: Math.ceil(blanks.length / 65_536) }, (_, index) => blanks.slice(index * 65_536, (index + 1) * 65_536)),
-      ...Array.from({ length: Math.ceil(rest.length / size) }, (_, index) => rest.slice(index * size, (index + 1) * size))]
+    const split = (bytes: Buffer, length: number) => Array.from({ length: Math.ceil(bytes.length / length) }, (_, index) => bytes.subarray(index * length, (index + 1) * length))
+    const chunks = [...split(Buffer.from(blanks), 65_536), ...split(Buffer.from(rest), size)]
     const passed: Uint8Array[] = []
     for (const [index, chunk] of chunks.entries()) {
-      const { before, events } = start.push(Buffer.from(chunk))
+      const { before, events } = start.push(chunk)
       passed.push(before)
-      if (events) return { before: Buffer.concat(passed).toString(), events: Buffer.from(events).toString() + chunks.slice(index + 1).join(''), start }
+      if (events) return { before: Buffer.concat(passed).toString(), events: Buffer.concat([events, ...chunks.slice(index + 1)]).toString(), start }
     }
     const last = start.flush()
     return { before: Buffer.concat([...passed, last.before]).toString(), events: last.events && Buffer.from(last.events).toString(), start }
@@ -175,6 +175,23 @@ test('a line of blanks too long to keep passes on as it comes, and a [DONE] in i
       assert.equal(cut.events, null)
     }
   }
+  // Any blank counts that `trimStart` removes, also one that comes in two chunks, or at the limit.
+  for (const blank of ['\u00a0', '\ufeff', '\u3000', '\u2028', ' \u1680\t']) {
+    for (const [count, size] of [[4 * MIB - 8, 1], [4 * MIB - 7, 1], [4 * MIB - 6, 1], [5 * MIB, 2]] as const) {
+      const blanks = `data: ${' '.repeat(count)}`
+      const label = `${JSON.stringify(blank)}, ${count}, ${size}`
+      const found = run(blanks, `${blank}[DONE]\n\n${CHAT}\n\n`, size)
+      assert.equal(found.before + found.events === `${blanks}${blank}[DONE]\n\n${CHAT}\n\n`, true, label)
+      assert.equal(found.before.includes('['), false, label)
+      const other = run(blanks, `${blank}tomorrow\n\n${CHAT}\n\n`, size)
+      assert.equal(other.before === `${blanks}${blank}tomorrow\n\n`, true, label)
+      assert.equal(other.events, `${CHAT}\n\n`, label)
+    }
+  }
+  const wide = `data:${'\u3000'.repeat(2 * MIB)}`
+  const marked = run(wide, '[DONE]\n\n', 1)
+  assert.equal(marked.before === wide, true)
+  assert.equal(marked.events, '[DONE]\n\n')
   // The end of the line of blanks, and a `[DONE]` on the next one.
   const next = run(`data: ${' '.repeat(5 * MIB)}`, `\r\ndata: [DONE]\r\n\r\n`, 1)
   assert.equal(next.events, 'data: [DONE]\r\n\r\n')

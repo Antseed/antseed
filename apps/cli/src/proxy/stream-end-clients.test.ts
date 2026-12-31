@@ -55,24 +55,25 @@ const SELLERS = {
 /** An app that stops reading at its protocol's last event, or at an error, and never looks at trailers. */
 function readToTheEnd(send: (onResponse: (res: http.IncomingMessage) => void) => http.ClientRequest, last: RegExp, body: string): Promise<{ finished: boolean; text: string }> {
   return new Promise((resolve, reject) => {
-    let text = ''
+    const received: string[] = []
+    // What a line of an end or an error may have before what is new.
+    let tail = ''
     const request = send((res) => {
       const stop = (finished: boolean) => {
-        resolve({ finished, text })
+        resolve({ finished, text: received.join('') })
         request.destroy()
       }
       res.setEncoding('utf8')
       res.on('data', (data: string) => {
-        // Only what is new, and what a line of an end or an error may have before it.
-        const tail = text.slice(-4_096) + data
-        text += data
+        received.push(data)
+        tail = tail.slice(-4_096) + data
         if (/^data: \{(?:"type":"error"|"type":"response\.failed"|"error")/m.test(tail)) stop(false)
         else if (last.test(tail)) stop(true)
       })
       res.once('error', () => stop(false))
       res.once('end', () => stop(false))
     })
-    request.once('error', () => resolve({ finished: false, text }))
+    request.once('error', () => resolve({ finished: false, text: received.join('') }))
     request.setTimeout(5_000, () => reject(new Error('no end in time')))
     request.end(body)
   })

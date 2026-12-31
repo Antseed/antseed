@@ -986,26 +986,29 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
 /** The message of an error that says nothing itself. */
 export const UPSTREAM_ERROR = 'Upstream error';
 
-/** A code or status and no words, such as `server_error` or `HTTP/503`. A text in another script says something. */
-const BARE_CODE = /^[\x21-\x7e]+$/;
+/** Words, as in a sentence: two with nothing but blanks between them, or one in another script. `server_error` or `HTTP/503 !` has none. */
+const WORDS = /[\p{L}\p{N}]\s+[\p{L}\p{N}]|(?![\x00-\x7f])\p{L}/u;
 
-/** A text without characters that show nothing, such as NUL or a zero-width space. */
-const visible = (text: string): string => text.replace(/(?!\s)[\p{Cc}\p{Cf}]/gu, '').trim();
+/** A text without the characters that show nothing, such as NUL, a zero-width space or a variation selector. */
+const visible = (text: string): string => text.replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]|(?!\s)\p{Cc}/gu, '').trim();
 
-const explains = (text: string): boolean => visible(text) !== '' && !BARE_CODE.test(visible(text));
+const explains = (text: string): boolean => WORDS.test(visible(text));
+
+const isText = (value: unknown): value is string => typeof value === 'string' && visible(value) !== '';
 
 /**
- * What an error body in any of the standards says; null when it says nothing. A text where the standards put one, the
- * `message` of its `error`, its own `message` or its `error`, is what the vendor says, whatever it is. Else it is what
- * explains the error in its `message`, or in its `error`, without the codes beside it. `explained` is false when there
- * are only codes.
+ * What an error body in any of the standards says; null when it says nothing. The first place there is where the
+ * standards put a text, the `message` of its `error`, its own `message` or its `error`, says it, whatever the text is.
+ * When that place says nothing, it is what explains the error in a later one, in its `message` or in its `error`,
+ * without the codes beside it. `explained` is false when there are only codes.
  */
 export function readErrorText(parsed: Record<string, unknown>): { text: string | null; explained: boolean } {
   const { error, message } = parsed;
   const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
+  if (isText(direct)) return { text: direct, explained: true };
+  if (isText(message) && ((direct ?? null) === null || explains(message))) return { text: message, explained: true };
+  if (isText(error) && (message ?? null) === null) return { text: error, explained: true };
   const inMessage = textsOf(message);
-  const standard = [direct, message, inMessage.length === 0 ? error : null].find((text) => typeof text === 'string' && visible(text) !== '');
-  if (typeof standard === 'string') return { text: standard, explained: true };
   const inError = textsOf(error);
   for (const texts of [inMessage.filter(explains), inError.filter(explains)]) {
     if (texts.length > 0) return { text: texts.join('; '), explained: true };
@@ -1015,7 +1018,7 @@ export function readErrorText(parsed: Record<string, unknown>): { text: string |
 
 /** The texts in a list, and in the `message` of an object, or in the `error` it wraps when that explains nothing, up to three levels down. */
 function textsOf(value: unknown, levels = 3): string[] {
-  if (typeof value === 'string') return visible(value) !== '' ? [value] : [];
+  if (isText(value)) return [value];
   if (value === null || typeof value !== 'object' || levels === 0) return [];
   if (Array.isArray(value)) return value.flatMap((item) => textsOf(item, levels - 1));
   const { message, error } = value as Record<string, unknown>;
