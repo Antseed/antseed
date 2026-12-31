@@ -2510,8 +2510,9 @@ export class AntseedNode extends EventEmitter {
         ? withDefaultServiceApiProtocols(p)
         : p.serviceApiProtocols;
       const isColonyPool = p.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
+      const { name } = p;
       return {
-        provider: announcedName(p.name),
+        provider: announcedName(name),
         services: p.services,
         problems: problems[i]!,
         ...(p.serviceCategories ? { serviceCategories: { ...p.serviceCategories } } : {}),
@@ -2522,6 +2523,7 @@ export class AntseedNode extends EventEmitter {
         serviceHealth: () => announcedServiceHealth(p),
         servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
         offersRouting: (service, protocol) => offers.offersRouting(p, service, protocol),
+        onListed: (services) => offers.recordOffered(name, services),
         maxConcurrency: p.maxConcurrency,
         // A colony pool offers only the services its connected workers serve: with none it
         // leaves the snapshot, since its configured protocols alone would still read as offers.

@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AntseedNode } from '../src/node.js';
 import type { PeerAnnouncer } from '../src/discovery/announcer.js';
 import { DHTNode } from '../src/discovery/dht-node.js';
+import { DEFAULT_LOOKUP_CONFIG, PeerLookup } from '../src/discovery/peer-lookup.js';
 import { ServicePerformanceTracker } from '../src/health/service-performance.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
+import { requestSentBilling } from '../src/index.js';
 import type { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { peerServiceUsesWorkerE2E, WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/buyer-core/worker-e2e';
 
@@ -383,12 +385,23 @@ describe('seller providers', () => {
         const node = await startSeller(providers, useIds);
         const names = await published(node);
         const { _sellerHandler } = node as unknown as { _sellerHandler: SellerRequestHandler };
-        const ask = (named?: string, model = 'model-a') => _sellerHandler.matchProvider({
+        const request = (named?: string, model = 'model-a') => ({
           requestId: 'r', method: 'POST', path: '/v1/chat/completions',
           headers: { 'content-type': 'application/json', ...(named ? { 'x-antseed-provider': named } : {}) },
           body: new TextEncoder().encode(JSON.stringify({ model })),
         });
-        return { node, names, ask };
+        const ask = (named?: string, model?: string) => _sellerHandler.matchProvider(request(named, model));
+        /** What a buyer that finds this listing would pay for the request, and to which provider. */
+        const billed = async (named?: string) => {
+          const listing = (node as unknown as { _announcer: PeerAnnouncer })._announcer.getLatestMetadata()!;
+          const dht = { lookup: async () => [{ host: '127.0.0.1', port: 6882 }] } as unknown as DHTNode;
+          const buyer = Object.assign(new AntseedNode({ role: 'buyer' }), {
+            _peerLookup: new PeerLookup({ ...DEFAULT_LOOKUP_CONFIG, dht, metadataResolver: { resolve: async () => listing } }),
+            _startBackgroundPeerDiscoverySweep: () => {},
+          });
+          return requestSentBilling((await buyer.findPeer(listing.peerId))!, request(named));
+        };
+        return { node, names, billed, ask };
       };
 
       it('when it takes the name of a dearer one', async () => {
@@ -441,6 +454,63 @@ describe('seller providers', () => {
         const { names: [, beta], ask } = await run(first, other);
         expect([ask(beta), ask('plugin-name')]).toEqual([first, first]);
       });
+
+      it.each<[string, (named: Provider) => { maps: object; clear: () => void }]>([
+        ['protocols', (named) => {
+          named.serviceApiProtocols = { 'model-a': ['openai-chat-completions'] };
+          return { maps: { serviceApiProtocols: { 'model-a': expect.anything() } }, clear: () => { delete named.serviceApiProtocols; } };
+        }],
+        ['categories', (named) => {
+          named.serviceCategories = { 'model-a': ['chat'] };
+          return { maps: { serviceCategories: { 'model-a': expect.anything() } }, clear: () => { delete named.serviceCategories; } };
+        }],
+        ['unit prices', (named) => {
+          named.serviceUnitBillingModels = { 'model-a': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.01 }] } } };
+          return { maps: { serviceUnitBillingModels: { 'model-a': expect.anything() } }, clear: () => { delete named.serviceUnitBillingModels; } };
+        }],
+      ])('when it only described the model by its %s, without a service list', async (_map, describeModel) => {
+        const [wildcard, same, dear] = [upstream('alpha', 1, []), upstream('alpha', 1, ['model-q']), upstream('beta', 50, ['model-a', 'model-z'])];
+        const { maps, clear } = describeModel(wildcard);
+        const { node, names: [alpha], billed, ask } = await run(wildcard, same, dear);
+        expect((node as unknown as { _announcer: PeerAnnouncer })._announcer.getLatestMetadata()!.providers[0]).toMatchObject({ services: [], ...maps });
+        expect(await billed(alpha)).toMatchObject({ providers: [alpha], tokenPricing: { inputUsdPerMillion: 1 } });
+        // Never served by it, so its price is no reason to send the request to the dearer one.
+        expect(ask(alpha)).toBeUndefined();
+        clear();
+        wildcard.services.push('model-b');
+        for (const name of ['alpha', 'bad,name']) {
+          wildcard.name = name;
+          expect(ask(alpha)).toBeUndefined();
+          await node.refreshSellerMetadata();
+          expect([ask(alpha), ask(alpha, 'model-q'), ask(alpha, 'model-z'), ask()]).toEqual([undefined, same, dear, dear]);
+        }
+      });
+
+      it('but not when it only priced the model, without a service list, since buyers then pay the price of the one that serves it', async () => {
+        const [wildcard, dear] = [upstream('alpha', 1, []), upstream('beta', 50)];
+        wildcard.pricing.services = { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } };
+        const { node, names: [alpha], billed, ask } = await run(wildcard, dear);
+        expect((await billed(alpha))!.tokenPricing.inputUsdPerMillion).toBe(50);
+        expect(ask(alpha)).toBe(dear);
+        delete wildcard.pricing.services;
+        await node.refreshSellerMetadata();
+        expect(ask(alpha)).toBe(dear);
+      });
+
+      it('but only for models it listed or served, not one it had for a moment', async () => {
+        const [first, other] = [upstream('alpha', 1, ['model-q']), upstream('beta', 5)];
+        const { node, names: [alpha], ask } = await run(first, other);
+        first.services.push('model-a');
+        expect(ask(alpha, 'model-q')).toBe(first);
+        first.services.pop();
+        expect(ask(alpha)).toBe(other);
+        await node.refreshSellerMetadata();
+        expect(ask(alpha)).toBe(other);
+        first.services.push('model-a');
+        expect(ask(alpha)).toBe(first);
+        first.services.pop();
+        expect(ask(alpha)).toBeUndefined();
+      });
     });
 
     it('refuses a service whose name the listing leaves out', async () => {
@@ -453,6 +523,38 @@ describe('seller providers', () => {
         body: new TextEncoder().encode(JSON.stringify({ model })),
       })?.name;
       expect([ask('good-model'), ask('mod\u00e8le')]).toEqual(['openai', undefined]);
+    });
+
+    it.each([false, true])('lists and controls for free only the services its listing holds, with provider IDs: %s', async (useIds) => {
+      const services = ['good-model'];
+      const handleControlRequest = vi.fn(async () => ({ requestId: 'r', statusCode: 200, headers: {}, body: new Uint8Array() }));
+      const router = provider('router', { services: ['route'], serviceApiProtocols: { route: ['irp-suggest'] }, handleControlRequest });
+      const node = await startSeller([provider('openai', { services, handleControlRequest }), router], useIds);
+      type Answer = { statusCode: number; body: Uint8Array };
+      const { _announcer, _sellerHandler } = node as unknown as {
+        _announcer: PeerAnnouncer;
+        _sellerHandler: { _handleModelsRequest(request: object): Answer; _handleProviderControl(request: object, buyer: string, address: null): Promise<Answer> };
+      };
+      const get = (path: string) => _sellerHandler._handleModelsRequest({ requestId: 'r', method: 'GET', path, headers: {}, body: new Uint8Array() });
+      const offered = async () => {
+        await node.refreshSellerMetadata();
+        const listed = _announcer.getLatestMetadata()!.providers.flatMap((p) => p.services);
+        const models = JSON.parse(new TextDecoder().decode(get('/v1/models').body)).data.map(({ id }: { id: string }) => id);
+        const answers = [];
+        for (const service of ['good-model', 'mod\u00e8le', 'route']) {
+          const control = await _sellerHandler._handleProviderControl({
+            requestId: 'r', method: 'POST', path: '/_antseed/provider/colony-pool/assign', headers: { 'content-type': 'application/json' },
+            body: new TextEncoder().encode(JSON.stringify({ model: service })),
+          }, 'b'.repeat(40), null);
+          answers.push([get(`/v1/models/${encodeURIComponent(service)}`).statusCode, control.statusCode]);
+        }
+        return { listed, models, answers };
+      };
+      services.push('mod\u00e8le');
+      expect(await offered()).toEqual({ listed: ['good-model', 'route'], models: ['good-model', 'route'], answers: [[200, 200], [404, 404], [200, 200]] });
+      router.pricing.services = { route: { inputUsdPerMillion: 9, outputUsdPerMillion: 9 } };
+      expect(await offered()).toEqual({ listed: ['good-model'], models: ['good-model'], answers: [[200, 200], [404, 404], [404, 404]] });
+      expect(handleControlRequest).toHaveBeenCalledTimes(3);
     });
 
     it('leaves out a provider whose name turns bad while it runs, also behind a provider ID', async () => {

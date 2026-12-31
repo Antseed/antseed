@@ -3,7 +3,7 @@ import { PEER_MAPS, routableProviders, SERVICE_MAPS, withListedProviderNames, ty
 import { isKnownServiceApiProtocol } from "../types/service-api.js";
 import type { AnnouncerConfig } from "./announcer.js";
 import { serviceMap } from "./metadata/wire.js";
-import type { ProviderAnnouncement } from "./peer-metadata.js";
+import type { ProviderAnnouncement, ProviderServiceMatrices } from "./peer-metadata.js";
 import type { PeerInfo } from "../types/peer.js";
 
 const UNPRICED: ProviderPricingMatrixEntry = { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } };
@@ -57,6 +57,12 @@ export function describeProvider(
     maxConcurrency: provider.maxConcurrency,
     currentLoad,
   };
+}
+
+/** The services buyers bill at this provider when a request names it, by the maps they merge its listing into (`providerOffersService` in buyer-core). */
+export function billableServices(matrices: ProviderServiceMatrices, provider: string): string[] {
+  return [matrices.providerPricing, matrices.providerServiceCategories, matrices.providerServiceApiProtocols, matrices.providerServiceUnitBillingModels]
+    .flatMap((matrix) => Object.keys(matrix[provider]?.services ?? {}));
 }
 
 /** What a saved peer keeps for one provider in one service map. */

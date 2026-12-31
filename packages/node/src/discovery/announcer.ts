@@ -6,10 +6,10 @@ import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { routingOffers, type RoutingProtocol } from "@antseed/protocol/routing";
-import { METADATA_VERSION } from "./peer-metadata.js";
+import { mergeProviderAnnouncements, METADATA_VERSION } from "./peer-metadata.js";
 import { announcedNameErrors, announcedNameProblem, providerNameProblems, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
 import { keepServices } from "@antseed/protocol/listing";
-import { describeProvider } from "./provider-announcement.js";
+import { billableServices, describeProvider } from "./provider-announcement.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -68,6 +68,8 @@ export interface AnnouncerConfig {
     problems?: readonly string[];
     /** Whether the seller answers requests for this routing service now. Absent: as its listing says. */
     offersRouting?: (service: string, protocol: RoutingProtocol) => boolean;
+    /** Told the services buyers bill at this provider by name, each time a listing that holds it is served. */
+    onListed?: (services: string[]) => void;
     /** Per-instance pricing. Takes precedence over the shared pricing Map. */
     pricing?: ProviderPricingMatrixEntry;
   }>;
@@ -133,6 +135,13 @@ export function withOptionalPeerCapabilities(capabilities: string[], relaysSweep
   return capabilities;
 }
 
+/** One snapshot of the listing: its order, a signed document per metadata version, and what it holds of each provider. */
+interface SignedSnapshot {
+  seq: number;
+  signed: Map<number, PeerMetadata>;
+  listed: Array<{ source: AnnouncerConfig["providers"][number]; announcement: ProviderAnnouncement }>;
+}
+
 export class PeerAnnouncer {
   private readonly config: AnnouncerConfig;
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
@@ -173,11 +182,13 @@ export class PeerAnnouncer {
   }
 
   /** Serve `signed` unless a newer snapshot is already served: an older build never replaces it. */
-  private _storeSigned({ seq, signed }: { seq: number; signed: Map<number, PeerMetadata> }): void {
+  private _storeSigned({ seq, signed, listed }: SignedSnapshot): void {
     if (seq < this._storedSeq) return;
     this._storedSeq = seq;
     this._signedByVersion = signed;
     this._latestMetadata = signed.get(Math.max(...signed.keys())) ?? null;
+    const matrices = mergeProviderAnnouncements(listed.map(({ announcement }) => announcement));
+    for (const { source, announcement } of listed) source.onListed?.(billableServices(matrices, announcement.provider));
   }
 
   startPeriodicAnnounce(): void {
@@ -339,7 +350,7 @@ export class PeerAnnouncer {
    * the snapshot after them, with nothing awaited in between: providers that
    * change while the reads are pending (a pool's first worker joins) are in it.
    */
-  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<{ seq: number; signed: Map<number, PeerMetadata> }> {
+  private async _buildSignedMetadata(includeOnChainReputation = true): Promise<SignedSnapshot> {
     const reputation = includeOnChainReputation ? await this._onChainReputation() : null;
     const seq = ++this._snapshotSeq;
     // What a provider offers can change while it runs: a bad name costs that service its place, not every provider the refresh.
@@ -361,11 +372,15 @@ export class PeerAnnouncer {
       for (const problem of problems) dropped.add(problem);
       return problems.length === 0;
     });
-    const providers: ProviderAnnouncement[] = named.flatMap(({ announcement }) => keepServices(announcement, (service) => {
-      const problem = announcedNameProblem("Service", service);
-      if (problem) dropped.add(`${announcement.provider}: ${problem}`);
-      return !problem && !refused.some((offer) => offer.provider.announcement === announcement && offer.serviceId === service);
-    }) ?? []);
+    const listed: SignedSnapshot["listed"] = named.flatMap(({ source, announcement }) => {
+      const kept = keepServices(announcement, (service) => {
+        const problem = announcedNameProblem("Service", service);
+        if (problem) dropped.add(`${announcement.provider}: ${problem}`);
+        return !problem && !refused.some((offer) => offer.provider.announcement === announcement && offer.serviceId === service);
+      });
+      return kept ? [{ source, announcement: kept }] : [];
+    });
+    const providers = listed.map(({ announcement }) => announcement);
 
     const droppedNames = [...dropped].join("; ");
     const changed = droppedNames !== this._droppedNames;
@@ -428,7 +443,7 @@ export class PeerAnnouncer {
     }
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
     if (failures.length > 0) debugWarn(`[Announcer] Metadata version not served: ${failures.join("; ")}`);
-    return { seq, signed };
+    return { seq, signed, listed };
   }
 
   private _signAndValidateMetadata(metadata: PeerMetadata): PeerMetadata {

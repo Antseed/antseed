@@ -129,31 +129,38 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
  * by a listing it may have read earlier, so a provider the listing leaves out gets no requests either.
  */
 export class SellerOffers {
-  /** The services offered under each provider name (lowercase) since the start: what an earlier listing can hold. */
+  /** The services listed or served under each provider name (lowercase) since the start: what a buyer can hold a price for. */
   readonly offered = new Map<string, Set<string>>();
   private readonly _started: Map<RoutingProtocol, ReturnType<SellerOffers['_read']>>;
 
   constructor(private readonly _providers: readonly Provider[], private readonly _useIds = false) {
-    this.problems();
     this._started = new Map(ROUTING_PROTOCOLS.map((protocol) => [protocol, this._read(protocol)]));
   }
 
   /** Why each provider may not be announced now, in their order (see `providerProblems`). */
   problems(): string[][] {
-    const problems = providerProblems(this._providers, this._useIds);
-    for (const [i, { name, services }] of this._providers.entries()) {
-      if (problems[i]!.length > 0) continue;
-      const offered = this.offered.get(name.toLowerCase()) ?? new Set();
-      for (const service of services) offered.add(service);
-      this.offered.set(name.toLowerCase(), offered);
-    }
-    return problems;
+    return providerProblems(this._providers, this._useIds);
+  }
+
+  /** Remember services that buyers got a listing of, or an answer from, under this provider name. */
+  recordOffered(name: string, services: Iterable<string>): void {
+    const offered = this.offered.get(name.toLowerCase()) ?? new Set();
+    for (const service of services) offered.add(service);
+    this.offered.set(name.toLowerCase(), offered);
   }
 
   /** The providers that may be announced now. */
   providers(): Provider[] {
     const problems = this.problems();
     return this._providers.filter((_, i) => problems[i]!.length === 0);
+  }
+
+  /** The services in a provider's list that may be announced now: the announcer leaves out the same ones. */
+  services(provider: Provider): string[] {
+    const refused = ROUTING_PROTOCOLS.flatMap((protocol) => sellerRoutingOffers(this._providers, protocol)
+      .filter((offer) => offer.provider === provider && !(offer.addressable && this.offersRouting(provider, offer.service, protocol)))
+      .map(({ service }) => service));
+    return provider.services.filter((service) => !announcedNameProblem('Service', service) && !refused.includes(service));
   }
 
   /**
@@ -182,6 +189,11 @@ export class SellerOffers {
     const price = canonicalJson([provider.pricing.services?.[service] ?? provider.pricing.defaults, provider.serviceUnitBillingModels?.[service] ?? null]);
     return { provider, service, price };
   }
+}
+
+/** The key of a video job: its ID is unique within its protocol, as in the ownership store. */
+function videoJobKey(protocol: string, resourceId: string): string {
+  return `${protocol}\u0000${resourceId}`;
 }
 
 /** The key under which the same-name check groups one provider's service: the name, case-insensitive, and the service. */
@@ -484,6 +496,8 @@ export class SellerRequestHandler {
     'provider:compaction-withheld': new Set(),
   };
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The provider that accepted each video job since the start, by protocol and job ID: the job is in its account, whatever it is named now. */
+  private readonly _videoJobProviders = new Map<string, Provider>();
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
 
@@ -510,7 +524,7 @@ export class SellerRequestHandler {
     // The provider the buyer routes the service to, when it names one (as for any request).
     const requestedProvider = this._extractRequestedProvider(request);
     const provider = service
-      ? this._offers.providers().find((p) => p.handleControlRequest && p.services.includes(service)
+      ? this._offers.providers().find((p) => p.handleControlRequest && this._offers.services(p).includes(service)
         && (!requestedProvider || this._matchesRequestedProvider(p, requestedProvider)))
       : undefined;
     if (!provider?.handleControlRequest) return problem(404, `No provider offers control routes for ${service ?? 'this request'}.`, 'control_route_not_found');
@@ -1527,7 +1541,7 @@ export class SellerRequestHandler {
           }
           // A video is charged when the buyer downloads it, not on acceptance.
           if (videoRoute?.action === 'create') {
-            response = this._acceptVideoCreate(videoRoute, request, response, buyerPeerId, requestedModel, requestBilling, unitBillingModel, oneOffChannelId);
+            response = this._acceptVideoCreate(videoRoute, provider, request, response, buyerPeerId, requestedModel, requestBilling, unitBillingModel, oneOffChannelId);
           }
           statusCode = response.statusCode;
           // The upstream's answer for its account and model health (an out-of-credit error is seen here first).
@@ -1935,6 +1949,7 @@ export class SellerRequestHandler {
    */
   private _acceptVideoCreate(
     route: NativeVideoRoute,
+    provider: Provider,
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     buyerPeerId: string,
@@ -1968,6 +1983,9 @@ export class SellerRequestHandler {
     }
     try {
       this._deps.resourceOwnershipStore?.recordAcceptedCreate(route.protocol, resourceId, buyerPeerId.toLowerCase(), charge);
+      // The store keeps the first owner of a job ID, so this keeps its first provider.
+      const job = videoJobKey(route.protocol, resourceId);
+      if (!this._videoJobProviders.has(job)) this._videoJobProviders.set(job, provider);
       if (charge) this._deps.sellerPaymentManager?.markOneOffCreateAccepted(charge.channelId);
       else this._closeOneOffBestEffort(channelId, 'free video');
       return response;
@@ -2154,7 +2172,7 @@ export class SellerRequestHandler {
   }
 
   private _handleModelsRequest(request: SerializedHttpRequest): SerializedHttpResponse {
-    const allServices = this._offers.providers().flatMap((p) => p.services);
+    const allServices = this._offers.providers().flatMap((p) => this._offers.services(p));
     const now = Math.floor(Date.now() / 1000);
 
     // GET /v1/models/:id — single model lookup
@@ -2209,8 +2227,12 @@ export class SellerRequestHandler {
     const requestedProvider = this._extractRequestedProvider(request);
     const videoRoute = nativeVideoRoute(request);
     if (announcedNameProblem('Service', requestedService)) return undefined;
-    // A retrieve collects a job that is already paid for, so it reaches its upstream whatever the listing holds now.
-    const providers = videoRoute?.action === 'retrieve' ? this._deps.providers : this._offers.providers();
+    // A retrieve collects a job that is already paid for, so it reaches its upstream whatever the listing holds
+    // now. Only a job accepted before a restart is looked up by the provider's name.
+    const retrieve = videoRoute?.action === 'retrieve' ? videoRoute : null;
+    const accepted = retrieve?.resourceId ? this._videoJobProviders.get(videoJobKey(retrieve.protocol, retrieve.resourceId)) : undefined;
+    if (accepted) return accepted;
+    const providers = retrieve ? this._deps.providers : this._offers.providers();
     const matchesService = (provider: Provider): boolean =>
       provider.services.includes(requestedService) && (!videoRoute || Boolean(provider.serviceApiProtocols?.[requestedService]?.includes(videoRoute.protocol)));
 
@@ -2230,13 +2252,14 @@ export class SellerRequestHandler {
     if (!provider && !(requestedProvider && (videoRoute || this._isWithdrawn(providers, requestedProvider, requestedService)))) {
       provider = pick(serving);
     }
+    if (provider) this._offers.recordOffered(provider.name, [requestedService]);
     return provider;
   }
 
   /**
    * Whether an earlier listing can hold a provider of this name that offers no more: none of `providers`
-   * has the name now, or the name offered this service. The buyer priced the request by that listing, so
-   * another provider, with a price of its own, may not take it.
+   * has the name now, or the name offered this service, be it only in its prices or descriptions. The buyer
+   * priced the request by that listing, so another provider, with a price of its own, may not take it.
    */
   private _isWithdrawn(providers: readonly Provider[], requestedProvider: string, service: string): boolean {
     const earlier = [...this._offers.offered].filter(([name]) => this._matchesRequestedProvider({ name }, requestedProvider));
