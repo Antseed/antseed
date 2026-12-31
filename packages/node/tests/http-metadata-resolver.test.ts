@@ -2,6 +2,11 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { HttpMetadataResolver, MAX_METADATA_HTTP_RESPONSE_SIZE } from '../src/discovery/http-metadata-resolver.js';
 import { METADATA_VERSION, METADATA_VERSION_HEADER, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
+// These tests answer the request through the global fetch; metadata-request.test.ts makes real ones.
+vi.mock('../src/discovery/unpooled-http.js', () => ({
+  fetchUnpooled: (url: string, init: RequestInit) => fetch(url, init),
+}));
+
 function buildMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
   return {
     peerId: 'a'.repeat(40) as any,
@@ -57,8 +62,6 @@ describe('HttpMetadataResolver', () => {
     expect(fetchMock).toHaveBeenCalledWith(
       'http://1.1.1.1:6882/metadata',
       expect.objectContaining({
-        method: 'GET',
-        redirect: 'manual',
         headers: { [METADATA_VERSION_HEADER]: String(METADATA_VERSION) },
         signal: expect.any(AbortSignal),
       }),
@@ -185,7 +188,7 @@ describe('HttpMetadataResolver', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
       'http://203.0.113.20:6882/metadata',
-      expect.objectContaining({ redirect: 'manual' }),
+      expect.any(Object),
     );
   });
 
@@ -257,7 +260,7 @@ describe('HttpMetadataResolver', () => {
     expect(lookupFn).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledWith(
       'http://127.0.0.1:6882/metadata',
-      expect.objectContaining({ redirect: 'manual' }),
+      expect.any(Object),
     );
   });
 
@@ -276,7 +279,7 @@ describe('HttpMetadataResolver', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
       'http://[2001:4860:4860::8888]:6882/metadata',
-      expect.objectContaining({ redirect: 'manual' }),
+      expect.any(Object),
     );
   });
 
@@ -308,7 +311,7 @@ describe('HttpMetadataResolver', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenLastCalledWith(
       'http://198.51.100.20:6882/metadata',
-      expect.objectContaining({ redirect: 'manual' }),
+      expect.any(Object),
     );
     expect(lookupFn).toHaveBeenCalledTimes(3);
 
@@ -317,7 +320,7 @@ describe('HttpMetadataResolver', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenLastCalledWith(
       'http://[2001:4860:4860::8888]:6882/metadata',
-      expect.objectContaining({ redirect: 'manual' }),
+      expect.any(Object),
     );
     expect(lookupFn).toHaveBeenCalledTimes(4);
   });
