@@ -29,7 +29,9 @@ export function toUsage(value: unknown): Usage {
     ?? usage.promptTokens
     ?? usage.prompt_tokens
     ?? usage.input_token_count
-    ?? usage.prompt_token_count,
+    ?? usage.prompt_token_count
+    // pi's own.
+    ?? usage.input,
   );
   const output = normalizeTokenCount(
     usage.outputTokens
@@ -37,7 +39,8 @@ export function toUsage(value: unknown): Usage {
     ?? usage.completionTokens
     ?? usage.completion_tokens
     ?? usage.output_token_count
-    ?? usage.completion_token_count,
+    ?? usage.completion_token_count
+    ?? usage.output,
   );
   const cacheRead = normalizeTokenCount(usage.cacheRead ?? usage.cache_read_input_tokens);
   const cacheWrite = normalizeTokenCount(usage.cacheWrite ?? usage.cache_creation_input_tokens);

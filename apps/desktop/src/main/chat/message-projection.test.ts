@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { Message } from '@mariozechner/pi-ai';
-import { convertPersistedAttachmentPromptToBlocks, convertPiMessagesToUi } from './message-projection.js';
+import { convertPersistedAttachmentPromptToBlocks, convertPiMessagesToUi, toUsage } from './message-projection.js';
 
 test('uploaded image id tags are hidden from projected user text', () => {
   assert.equal(convertPersistedAttachmentPromptToBlocks('<uploaded-image id="att-2" name="a.png" mime="image/png">'), '');
@@ -33,4 +33,11 @@ test('a failed try is hidden only when a later one in the same turn answered', (
   assert.deepEqual(shown(question('A'), reply('one', 'error'), reply('two', 'aborted')), ['A', 'one', 'two']);
   assert.deepEqual(shown(question('A'), reply('one', 'aborted'), reply('two', 'stop')), ['A', 'one', 'two']);
   assert.deepEqual(shown(question('A'), reply('one', 'error'), question('B'), reply('two', 'stop')), ['A', 'one', 'B', 'two']);
+});
+
+test('token counts are read under the names pi gives them, and under those of the APIs', () => {
+  for (const usage of [{ input: 700, output: 30 }, { inputTokens: 700, outputTokens: 30 }, { prompt_tokens: 700, completion_tokens: 30 }]) {
+    const { input, output, totalTokens } = toUsage(usage);
+    assert.deepEqual({ input, output, totalTokens }, { input: 700, output: 30, totalTokens: 730 });
+  }
 });

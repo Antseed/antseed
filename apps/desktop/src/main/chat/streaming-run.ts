@@ -867,10 +867,17 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       const summarize = async (next?: typeof question): Promise<SummaryOutcome> => {
         let outcome: SummaryOutcome = 'failed';
         let nextModel = gatewayModel;
+        let unsaved: Error | undefined;
         const stop = () => {
           session.abortCompaction();
           // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
-          if (next) sessionManager.appendMessage(next());
+          try {
+            if (next) sessionManager.appendMessage(next());
+          } catch (error) {
+            // Thrown below, once the summary has ended: nothing would catch it here.
+            unsaved = new Error(`Could not save the stopped message: ${asErrorMessage(error)}`);
+            appendSystemLog(unsaved.message);
+          }
         };
         const attempt = new AbortController();
         signal.addEventListener('abort', stop, { once: true });
@@ -893,6 +900,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           settingsManager.applyOverrides({ compaction: { keepRecentTokens: compaction.keepRecentTokens } });
           signal.removeEventListener('abort', stop);
         }
+        if (unsaved) throw unsaved;
         if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
         return outcome;
       };

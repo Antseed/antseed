@@ -126,7 +126,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       await sleep(replyMs);
       if (bodies.length === overloaded) return res.writeHead(503, { 'content-type': 'application/json', 'x-should-retry': 'false' }).end('{"error":{"message":"overloaded"}}');
       if (brokenOff?.(bodies.length)) {
-        const broken = (choice: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, ...choice }] })}\n\n`;
+        const broken = (choice: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, ...choice }], usage: { prompt_tokens: 700, completion_tokens: 30, total_tokens: 730 } })}\n\n`;
         return res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`${broken({ delta: { role: 'assistant', content: `partial ${question} WRONG` } })}${broken({ delta: {}, finish_reason: 'network_error' })}data: [DONE]\n\n`);
       }
       if ((long && used > limit) || limit === 0) {
@@ -209,6 +209,11 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     stop: () => engine.abort(id),
     /** The chat, read again as after a restart. */
     messages: async () => (await new PiConversationStore().get(id))!.messages,
+    /** The tokens it used, in the chat and in the list of chats. */
+    usage: async () => {
+      const store = new PiConversationStore();
+      return [(await store.get(id))!.usage, (await store.list()).find((chat) => chat.id === id)!.totalTokens] as const;
+    },
     /** The same, only the words of its new messages. */
     reopened: async () => (await new PiConversationStore().get(id))!.messages
       .map((message) => (typeof message.content === 'string' ? message.content : message.content.map((block) => ('text' in block ? block.text ?? '' : '')).join('')))
@@ -357,20 +362,18 @@ test('the words of a try that broke off go once the next one answers, and what t
   }
 });
 
-test('the tokens of a hidden try still count for the chat, also in the list of chats', async () => {
-  const manager = SessionManager.create(mkdtempSync(path.join(home, 'work-')), CHAT_SESSIONS_DIR);
-  manager.appendMessage({ role: 'user', content: 'question A', timestamp: 1 });
-  for (const [text, stopReason, inputTokens, outputTokens] of [['partial', 'error', 700, 30], ['reply', 'stop', 800, 50]] as const) {
-    manager.appendMessage(Object.assign({
-      role: 'assistant' as const, content: [{ type: 'text' as const, text }], api: 'openai-completions' as const, provider: 'antseed-gateway', model: 'm', stopReason, timestamp: 2,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    }, { meta: { inputTokens, outputTokens } }));
-  }
-  const store = new PiConversationStore();
-  const chat = (await store.get(manager.getSessionId()))!;
-  assert.deepEqual(chat.messages.map(({ content }) => (typeof content === 'string' ? content : content.map((block) => ('text' in block ? block.text : '')).join(''))), ['question A', 'reply']);
-  assert.deepEqual(chat.usage, { inputTokens: 1_500, outputTokens: 80 });
-  assert.equal((await store.list()).find(({ id }) => id === chat.id)!.totalTokens, 1_580);
+test('the tokens of a hidden try still count for the chat, also in the list of chats', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const chat = await longChat(t, { old: 1, brokenOff: (n) => n === 1 });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
+  // The failed try is saved with pi's own counts only.
+  const failed = chat.saved().split('\n').find((line) => line.includes('WRONG'))!;
+  assert.match(failed, /"input":700,"output":30/);
+  assert.doesNotMatch(failed, /inputTokens/);
+  // The old reply, that try, and the answer.
+  const [inputTokens, outputTokens] = [1_000 + 700 + 21_000, 10 + 30 + 50];
+  assert.deepEqual(await chat.usage(), [{ inputTokens, outputTokens }, inputTokens + outputTokens]);
 });
 
 test('the words of a try that broke off stay when no later one answers, as do those of a stopped reply', async (t) => {
@@ -441,6 +444,18 @@ test('a summary longer than expected leaves less room for the reply, and the mes
   assert.equal(ok, true, error);
   assert.deepEqual(before.requests, ['summary', 'summary', 'question A']);
   for (const limit of [chat.replyLimits.at(-1)!, before.replyLimits[0]!]) assert.ok(limit > 1_024 && limit < 10_000, String(limit));
+});
+
+test('a seller that counts a little more than expected still answers when a full reply only just seems to fit', async (t) => {
+  const chat = await longChat(t, { windows: { m: 64_000 }, strict: true, old: 3, counted: 40_000, density: 3.85 });
+  const { ok, error } = await chat.send('question A '.padEnd(172_000, 'a'));
+  assert.equal(ok, true, error);
+  assert.deepEqual([...new Set(chat.requests)], ['summary', 'question A']);
+  assert.equal(chat.requests.filter((request) => request === 'question A').length, 1);
+  // What the app expected leaves room for a full reply of 16,384 tokens, but not once it counts 5% more.
+  const limit = chat.replyLimits[0]!;
+  const expected = (64_000 - limit) / 1.05;
+  assert.ok(limit < 16_384 && expected + 16_384 <= 64_000, `${limit}, ${expected}`);
 });
 
 test('a summary that leaves next to no room still asks for a short reply', async (t) => {
@@ -516,6 +531,21 @@ test('Stop during the summary sends nothing and keeps the question in the chat',
   assert.equal((await chat.send('question C')).ok, true);
   assert.deepEqual(chat.requests, ['question A', 'summary', 'summary', 'question C']);
   assert.ok(chat.bodies.at(-1)!.includes('question B'));
+});
+
+test('Stop during the summary ends with the error when the question cannot be saved', async (t) => {
+  const chat = await longChat(t, { counted: 190_000, summaryMs: [400] });
+  const sent = chat.send('question A');
+  await until(() => chat.requests.includes('summary'));
+  t.mock.method(SessionManager.prototype, 'appendMessage', () => { throw new Error('no space left on the disk'); });
+  await ended(chat.stop());
+  const { ok, error, stopReason } = await ended(sent);
+  assert.equal(ok, false);
+  assert.match(error!, /Could not save the stopped message: no space left on the disk/);
+  assert.notEqual(stopReason?.kind, 'aborted');
+  assert.equal(chat.shown.filter((event) => event.startsWith('chat:ai-stream-error')).length, 1);
+  await sleep(500);
+  assert.deepEqual(chat.requests, ['summary']);
 });
 
 test('a question stopped in Private during the summary keeps the chat out of Anonymous, one stopped in Anonymous does not', async (t) => {

@@ -70,7 +70,7 @@ const USEFUL_REPLY_TOKENS = 4_000;
 /** The shortest reply asked for, also when a summary turned out so long that this may not fit. */
 const MIN_REPLY_TOKENS = 1_024;
 
-/** How much more than estimated a seller may count, when only a shorter reply still fits. */
+/** How much more than estimated a seller may count. */
 const COUNT_MARGIN = 1.05;
 
 /** The system prompt and the tools, which every message carries. */
@@ -85,7 +85,6 @@ export function replyLimit(session: AgentSession, question?: UserMessage): numbe
   const model = session.model!;
   const sent = [...session.messages.filter((message) => message.role !== 'assistant' || answered(message)), ...(question ? [question] : [])];
   const prompt = sent.reduce((sum, message) => sum + messageTokens(model, message), fixedTokens(session));
-  if (prompt <= model.contextWindow - model.maxTokens) return model.maxTokens;
   return Math.min(model.maxTokens, Math.max(model.contextWindow - Math.ceil(prompt * COUNT_MARGIN), MIN_REPLY_TOKENS));
 }
 
