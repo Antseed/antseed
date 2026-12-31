@@ -35,7 +35,16 @@ export function resolveBuyerChannelById(
   channelIdOrPrefix: string,
 ): StoredChannel {
   const query = normalizeChannelId(channelIdOrPrefix);
-  const matches = channels.filter((channel) => normalizeChannelId(channel.sessionId).startsWith(query));
+  // Older releases could store one channel in two rows, by two spellings of its id: the active, then newer one stands for it.
+  const byId = new Map<string, StoredChannel>();
+  for (const channel of channels) {
+    const id = normalizeChannelId(channel.sessionId);
+    if (!id.startsWith(query)) continue;
+    const other = byId.get(id);
+    const active = Number(channel.status === CHANNEL_STATUS.ACTIVE) - Number(other?.status === CHANNEL_STATUS.ACTIVE);
+    if (!other || active > 0 || (active === 0 && channel.updatedAt > other.updatedAt)) byId.set(id, channel);
+  }
+  const matches = [...byId.values()];
 
   if (matches.length === 0) {
     throw new Error(`No local buyer channel found for ${channelIdOrPrefix}. Run \`antseed buyer channels\` to list channels.`);
@@ -89,7 +98,7 @@ const REJECT_HINTS: Record<string, string> = {
 
 async function daemonRequestClose(
   port: number,
-  peerId: string,
+  { peerId, sessionId: channelId }: StoredChannel,
   includeAuth: boolean,
 ): Promise<CloseChannelResultPayload> {
   let res: Response;
@@ -97,7 +106,8 @@ async function daemonRequestClose(
     res = await fetch(`http://127.0.0.1:${port}/_antseed/channels/close`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ peerId, includeAuth }),
+      // The daemon asks for the close of its live channel with the seller, and refuses when that is not this one.
+      body: JSON.stringify({ peerId, channelId, includeAuth }),
       signal: AbortSignal.timeout(90_000),
     });
   } catch {
@@ -162,7 +172,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
       const spinner = ora(`Asking seller ${shortId(localChannel.peerId, 12)} to close ${shortId(localChannel.sessionId, 18)}...`).start();
       let result: CloseChannelResultPayload;
       try {
-        result = await daemonRequestClose(config.buyer.proxyPort, localChannel.peerId, options.auth);
+        result = await daemonRequestClose(config.buyer.proxyPort, localChannel, options.auth);
       } catch (err) {
         // An unreachable seller lands here, and that is the likeliest reason to
         // be running this command at all — so give the same actionable fallback

@@ -6,6 +6,7 @@ import type {
   StoredChannel,
 } from '@antseed/buyer-core/channel-store-types';
 import { CHANNEL_KIND, CHANNEL_STATUS } from '@antseed/buyer-core/channel-store-types';
+import { mayReplaceStored, storedOnOtherDeployment } from '@antseed/buyer-core/channels-deployment';
 import type { SpendingAuthMetadata, SpendingAuthServiceMetadata } from '@antseed/protocol/signatures';
 
 export class MemoryChannelStore implements BuyerChannelStore {
@@ -13,6 +14,7 @@ export class MemoryChannelStore implements BuyerChannelStore {
   protected serviceTotals = new Map<string, SpendingAuthServiceMetadata[]>();
 
   upsertChannel(channel: StoredChannel): void {
+    if (!mayReplaceStored(this.channels.get(channel.sessionId), channel)) throw storedOnOtherDeployment(channel.sessionId);
     this.channels.set(channel.sessionId, cloneChannel(channel));
   }
 
@@ -88,6 +90,11 @@ export class MemoryChannelStore implements BuyerChannelStore {
       settledAt: status === CHANNEL_STATUS.SETTLED ? Date.now() : channel.settledAt,
       updatedAt: Date.now(),
     });
+  }
+
+  getChannelIgnoringCase(sessionId: string): StoredChannel | null {
+    return this.getChannel(sessionId)
+      ?? this.latestMatching((channel) => channel.sessionId.toLowerCase() === sessionId.toLowerCase());
   }
 
   replaceMetadataServiceTotals(
@@ -233,14 +240,25 @@ export class IndexedDbChannelStore extends MemoryChannelStore {
     super.upsertChannel(channelCopy);
     super.replaceMetadataServiceTotals(channelCopy.sessionId, serviceCopies);
 
+    let other: StoredChannel | undefined;
     this.enqueue(async () => {
       const tx = this.db.transaction([CHANNELS_STORE, SERVICE_TOTALS_STORE], 'readwrite');
       const done = transactionDone(tx);
-      tx.objectStore(CHANNELS_STORE).put(channelCopy);
-      await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies);
+      // Another tab may have stored the channel for another deployment since this one read the database.
+      const stored = await requestResult<StoredChannel | undefined>(tx.objectStore(CHANNELS_STORE).get(channelCopy.sessionId));
+      if (mayReplaceStored(stored, channelCopy)) {
+        tx.objectStore(CHANNELS_STORE).put(channelCopy);
+        await replaceServiceRecordsInTransaction(tx, channelCopy.sessionId, serviceCopies);
+      } else {
+        other = stored;
+      }
       await done;
     });
     await this.flush();
+    if (other) {
+      this.channels.set(other.sessionId, other);
+      throw storedOnOtherDeployment(other.sessionId);
+    }
   }
 
   override async flush(): Promise<void> {

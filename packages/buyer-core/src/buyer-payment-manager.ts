@@ -1,4 +1,4 @@
-import { hexlify, keccak256, randomBytes, verifyTypedData } from 'ethers';
+import { hexlify, isHexString, keccak256, randomBytes, verifyTypedData } from 'ethers';
 import { type AbstractSigner } from 'ethers';
 import type { BuyerIdentity } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -30,7 +30,7 @@ import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { runQueued } from './run-queued.js';
-import { activeChannelOnDeployment, mayBeOnDeployment, type ChannelsDeployment } from './channels-deployment.js';
+import { activeChannelOnDeployment, isOnDeployment, mayBeOnDeployment, type ChannelsDeployment } from './channels-deployment.js';
 import { NO_CLAIM, TotalBudget, withHighestReserve, withReserveOf, type BudgetChannelReader, type BudgetClaim } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
@@ -121,10 +121,10 @@ export interface BuyerPaymentConfig {
   /**
    * Cap on what all of this wallet's channels in the store may cost in total
    * (base units), whatever the seller, also after a channel is replaced or the
-   * buyer restarts. A channel counts with its whole reserve until the chain
-   * shows it closed, then with what it settled. A ReserveAuth or SpendingAuth
-   * past the cap is not signed, nor is a ReserveAuth while the deposits cannot
-   * be read. Channels known to be on another Channels contract or chain do not
+   * buyer restarts. A channel counts with its whole reserve until a finalized
+   * block shows it closed, then with what it settled. A ReserveAuth or
+   * SpendingAuth past the cap is not signed, nor is a ReserveAuth while the
+   * deposits cannot be read. Channels known to be on another Channels contract or chain do not
    * count (see `mayBeOnDeployment`). Default: no cap.
    */
   maxTotalBudgetUsdc?: bigint;
@@ -539,14 +539,44 @@ export class BuyerPaymentManager {
       this._budget = new TotalBudget(
         config.maxTotalBudgetUsdc,
         () => channelStore.getBuyerPaymentChannels!(identity.wallet.address).filter((row) => mayBeOnDeployment(row, this.deployment)),
-        (channelId) => channelStore.getChannel(channelId),
         config.maxReserveAmountUsdc,
       );
     }
     this._channelsDomain = makeChannelsDomain(config.chainId, config.channelsContractAddress);
 
+    this._adoptLegacyChannels();
     // Hydrate cumulative maps from persisted active sessions
     this._hydrateFromStore();
+  }
+
+  /**
+   * Record this deployment on the active channels an older release stored
+   * without one, where what they store shows it. The others may be on another
+   * deployment: they keep counting, but their spend is not signed for here.
+   */
+  private _adoptLegacyChannels(): void {
+    for (const kind of [CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF]) {
+      for (const row of this._channelStore.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, this._identity.wallet.address, kind)) {
+        if (!isOnDeployment(row, this.deployment) && this.isOwnChannel(row)) this._channelStore.upsertChannel({ ...row, ...this.deployment });
+      }
+    }
+  }
+
+  /**
+   * Whether a stored channel is on this deployment: recorded as such or, when
+   * none is recorded, with its latest ReserveAuth or SpendingAuth signed by this
+   * wallet for this contract and chain. A chain read would not do: the same id
+   * can be open on two deployments.
+   */
+  isOwnChannel(row: StoredChannel): boolean {
+    if (isOnDeployment(row, this.deployment)) return true;
+    if (!mayBeOnDeployment(row, this.deployment)) return false;
+    const { sessionId, authMax, latestMetadata, latestSpendingAuthSig, latestReserveAuthSig, latestReserveDeadline } = row;
+    return (latestReserveAuthSig != null && latestReserveDeadline != null
+        && this.isOwnReserveAuth(sessionId, row.reserveMaxAmount ?? authMax, latestReserveDeadline, latestReserveAuthSig))
+      || (latestSpendingAuthSig != null && isHexString(latestMetadata) && this.isOwnSpendingAuth(sessionId, {
+        cumulativeAmount: authMax, metadata: latestMetadata, metadataHash: keccak256(latestMetadata), spendingAuthSig: latestSpendingAuthSig,
+      }));
   }
 
   /** Hydrate cumulative tracking maps from persisted active buyer sessions on this deployment. */
@@ -554,7 +584,7 @@ export class BuyerPaymentManager {
     const activeChannels = this._channelStore.getActiveChannelsByBuyer(
       CHANNEL_ROLE.BUYER,
       this._identity.wallet.address,
-    ).filter((channel) => mayBeOnDeployment(channel, this.deployment));
+    ).filter((channel) => isOnDeployment(channel, this.deployment));
     const latestByPeer = new Map<string, StoredChannel>();
     for (const channel of activeChannels) {
       const existing = latestByPeer.get(channel.peerId);
@@ -576,7 +606,7 @@ export class BuyerPaymentManager {
       this._identity.wallet.address,
       CHANNEL_KIND.ONE_OFF,
     )) {
-      if (!channel.oneOffRequestId || !mayBeOnDeployment(channel, this.deployment)) continue;
+      if (!channel.oneOffRequestId || !isOnDeployment(channel, this.deployment)) continue;
       const confirmed = channel.reserveAuthPending !== true;
       const cumulative = BigInt(channel.authMax || '0');
       this._oneOffChannels.set(channel.sessionId, {
@@ -1050,9 +1080,9 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * The channel with this seller that is signed for. Never one on another
-   * deployment: signing for it here would open a second channel under its id,
-   * and storing that would lose what the first one holds.
+   * The channel with this seller that is signed for. Never one that is, or may
+   * be, on another deployment: signing for it here would open a second channel
+   * under its id, and storing that would lose what the first one holds.
    */
   getActiveSession(sellerPeerId: string): StoredChannel | null {
     return activeChannelOnDeployment(this._channelStore, sellerPeerId, this._identity.wallet.address, this.deployment);

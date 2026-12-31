@@ -63,20 +63,7 @@ export function hasUnknownReserve(row: StoredChannel): boolean {
 }
 
 /** The chain reads a total budget needs to see how a channel ended. */
-export type BudgetChannelReader = Pick<ChannelsClient, 'getSession' | 'getSessionWithBlockTime'>;
-
-/**
- * Read `row`'s channel for `closureFromChain`. That the chain does not know it
- * counts only as of a block past its last deadline, by that block's own time:
- * the contract checks no other clock, and this machine's may run ahead.
- */
-async function readForClosure(reader: BudgetChannelReader, row: StoredChannel): Promise<ChainReading> {
-  const latest: ChainReading = { state: classifyOnChainChannel(await reader.getSession(row.sessionId)), readAtSec: 0 };
-  // Known to the chain, or not to be given up at any time.
-  if (latest.state.exists || !closureFromChain(row, { ...latest, readAtSec: Infinity })) return latest;
-  const { channel, blockTimeSec } = await reader.getSessionWithBlockTime(row.sessionId);
-  return { state: classifyOnChainChannel(channel), readAtSec: blockTimeSec };
-}
+export type BudgetChannelReader = Pick<ChannelsClient, 'getSession' | 'getFinalizedBlock'>;
 
 /** One channel's claims: those still open, and the highest amount and number of those committed. */
 type ChannelClaims = { readonly open: Set<{ readonly amount: bigint }>; committed: bigint; commits: number };
@@ -88,9 +75,13 @@ type ChannelClaims = { readonly open: Set<{ readonly amount: bigint }>; committe
  * restarts.
  *
  * A channel counts with its whole signed reserve until the chain shows it
- * closed, and with what it settled from then on. The stored status alone frees
- * nothing: a channel is also retired locally while still open on-chain, or on
- * the seller's word that it closed it.
+ * closed in a finalized block, and with what it settled from then on. A newer
+ * block can still be reorganized away. The stored status alone frees nothing: a
+ * channel is also retired locally while still open on-chain, or on the seller's
+ * word that it closed it.
+ *
+ * Channels are told apart by their id in lower case: older releases could store
+ * one channel in two rows, by two spellings of its id.
  */
 export class TotalBudget {
   /** channelId -> what a channel that can never move money again cost. */
@@ -101,7 +92,6 @@ export class TotalBudget {
   constructor(
     private readonly _cap: bigint,
     private readonly _channels: () => StoredChannel[],
-    private readonly _channel: (channelId: string) => StoredChannel | null,
     /** What a row stored without its reserve counts with. */
     private readonly _defaultReserve: bigint,
   ) {}
@@ -110,26 +100,38 @@ export class TotalBudget {
     this._reader = reader;
   }
 
-  /** Read how retired channels ended. One that cannot be read keeps counting with its whole reserve. */
+  /**
+   * Read how retired channels ended, all as of the finalized block and by its
+   * own time. One that cannot be read keeps counting with its whole reserve.
+   */
   async refresh(): Promise<void> {
     if (!this._reader) return;
-    for (const channel of this._channels()) {
-      const { sessionId, status } = channel;
-      if (status === CHANNEL_STATUS.ACTIVE || this._final.has(sessionId)) continue;
-      const commits = this._claims.reserve.get(sessionId)?.commits ?? 0;
-      try {
-        const reading = await readForClosure(this._reader, channel);
-        // Signed for again, now or during the read: what was read does not end it.
-        const row = this._channel(sessionId);
-        const claims = this._claims.reserve.get(sessionId);
-        if (!row || row.status === CHANNEL_STATUS.ACTIVE || claims?.open.size || (claims?.commits ?? 0) !== commits) continue;
-        const closure = closureFromChain(row, reading);
-        if (!closure || (reading.state.exists && reading.state.channel.buyer.toLowerCase() !== row.buyerEvmAddr.toLowerCase())) continue;
-        this._final.set(sessionId, closure.status === CHANNEL_STATUS.GHOST ? 0n : closure.settledAmount);
-      } catch (err) {
-        debugWarn(`[TotalBudget] Could not read channel ${sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
-        return;
+    const read = new Map<string, { reading: ChainReading; commits: number }>();
+    try {
+      let block: Awaited<ReturnType<BudgetChannelReader['getFinalizedBlock']>> | undefined;
+      for (const [channelId, rows] of this._rows()) {
+        if (isActive(rows) || this._final.has(channelId)) continue;
+        const commits = this._claims.reserve.get(channelId)?.commits ?? 0;
+        block ??= await this._reader.getFinalizedBlock();
+        const state = classifyOnChainChannel(await this._reader.getSession(channelId, block.number));
+        read.set(channelId, { reading: { state, readAtSec: block.timeSec }, commits });
       }
+    } catch (err) {
+      debugWarn(`[TotalBudget] Could not read how channels ended: ${err instanceof Error ? err.message : err}`);
+    }
+    if (read.size === 0) return;
+    const stored = this._rows();
+    for (const [channelId, { reading, commits }] of read) {
+      // Signed for again, now or during the read: what was read does not end it.
+      const rows = stored.get(channelId) ?? [];
+      const claims = this._claims.reserve.get(channelId);
+      if (isActive(rows) || claims?.open.size || (claims?.commits ?? 0) !== commits) continue;
+      const { state } = reading;
+      if (state.exists && rows.some((row) => row.buyerEvmAddr.toLowerCase() !== state.channel.buyer.toLowerCase())) continue;
+      const closures = rows.map((row) => closureFromChain(row, reading));
+      const closure = closures[0];
+      if (!closure || closures.includes(null)) continue;
+      this._final.set(channelId, closure.status === CHANNEL_STATUS.GHOST ? 0n : closure.settledAmount);
     }
   }
 
@@ -149,8 +151,9 @@ export class TotalBudget {
    * signatures made in parallel count each other. Throws when it does not fit.
    * An amount already stored as signed spend may always be signed again.
    */
-  claim(limit: Limit, channelId: string, amount: bigint): BudgetClaim {
-    if (limit === 'spend' && amount <= BigInt(this._channel(channelId)?.authMax || '0')) return NO_CLAIM;
+  claim(limit: Limit, id: string, amount: bigint): BudgetClaim {
+    const channelId = id.toLowerCase();
+    if (limit === 'spend' && this._rows().get(channelId)?.some((row) => amount <= BigInt(row.authMax || '0'))) return NO_CLAIM;
     const room = this.room(limit, channelId);
     if (amount > room) {
       throw buyerFault(
@@ -174,21 +177,31 @@ export class TotalBudget {
     };
   }
 
+  /** The stored rows of each channel, by its id in lower case. */
+  private _rows(): Map<string, StoredChannel[]> {
+    const rows = new Map<string, StoredChannel[]>();
+    for (const row of this._channels()) {
+      const channelId = row.sessionId.toLowerCase();
+      rows.set(channelId, [...rows.get(channelId) ?? [], row]);
+    }
+    return rows;
+  }
+
   private _countedExcept(limit: Limit, exceptChannelId: string | undefined): bigint {
-    const rows = new Map(this._channels().map((row) => [row.sessionId, row]));
+    const rows = this._rows();
     let total = 0n;
     for (const channelId of new Set([...rows.keys(), ...this._claims[limit].keys()])) {
-      if (channelId !== exceptChannelId) total += this._counted(limit, channelId, rows.get(channelId) ?? null);
+      if (channelId !== exceptChannelId?.toLowerCase()) total += this._counted(limit, channelId, rows.get(channelId) ?? []);
     }
     return total;
   }
 
-  private _counted(limit: Limit, channelId: string, row: StoredChannel | null): bigint {
+  private _counted(limit: Limit, channelId: string, rows: StoredChannel[]): bigint {
     const final = this._final.get(channelId);
-    if (final !== undefined && row?.status !== CHANNEL_STATUS.ACTIVE && !this._claims.reserve.get(channelId)?.open.size) return final;
+    if (final !== undefined && !isActive(rows) && !this._claims.reserve.get(channelId)?.open.size) return final;
     const claims = this._claims[limit].get(channelId);
     const amounts = [claims?.committed ?? 0n, ...[...claims?.open ?? []].map((claim) => claim.amount)];
-    if (row) {
+    for (const row of rows) {
       amounts.push(BigInt(row.authMax || '0'));
       if (limit === 'reserve') {
         amounts.push(hasUnknownReserve(row) ? this._defaultReserve : 0n);
@@ -198,3 +211,5 @@ export class TotalBudget {
     return amounts.reduce((most, amount) => (amount > most ? amount : most));
   }
 }
+
+const isActive = (rows: readonly StoredChannel[]): boolean => rows.some((row) => row.status === CHANNEL_STATUS.ACTIVE);

@@ -118,8 +118,15 @@ export interface StoredChannelServiceTotal {
  * backing store.
  */
 export interface BuyerChannelStore {
+  /**
+   * Store the channel. This and `commitAuthorization` throw, with nothing
+   * stored, when its row is recorded on another deployment (`mayReplaceStored`).
+   * The check and the write are one step for every writer of the same store.
+   */
   upsertChannel(channel: StoredChannel): void;
   getChannel(sessionId: string): StoredChannel | null;
+  /** The channel with this id, however its hex digits are cased. The exact spelling wins when it is stored. */
+  getChannelIgnoringCase?(sessionId: string): StoredChannel | null;
   getActiveChannelByPeerAndBuyer(
     peerId: string,
     role: ChannelRole,

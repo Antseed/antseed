@@ -223,11 +223,11 @@ export class ChannelsClient extends BaseEvmClient {
     };
   }
 
-  /** The channel as of one block, the latest, with that block's own time: the clock the contract checks deadlines against. */
-  async getSessionWithBlockTime(channelId: string): Promise<{ channel: ChannelInfo; blockTimeSec: number }> {
-    const block = await this._provider.getBlock('latest');
-    if (!block) throw new Error('The latest block could not be read');
-    return { channel: await this.getSession(channelId, block.number), blockTimeSec: block.timestamp };
+  /** The newest block that cannot be reorganized away, with its own time: the clock the contract checks deadlines against. */
+  async getFinalizedBlock(): Promise<{ number: number; timeSec: number }> {
+    const block = await this._provider.getBlock('finalized');
+    if (!block) throw new Error('The finalized block could not be read');
+    return { number: block.number, timeSec: block.timestamp };
   }
 
   async domainSeparator(): Promise<string> {

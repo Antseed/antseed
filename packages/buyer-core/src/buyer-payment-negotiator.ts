@@ -34,7 +34,6 @@ import {
 } from './channel-store-types.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
 import { closedOnChain, reconcileStoredChannels, type ChannelReconcileResult } from './channel-reconcile.js';
-import { mayBeOnDeployment } from './channels-deployment.js';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
@@ -1610,14 +1609,9 @@ export class BuyerPaymentNegotiator {
     debugLog(`[BuyerNegotiator] External SpendingAuth: channel=${payload.channelId.slice(0, 18)}... amount=${payload.cumulativeAmount}`);
 
     const sellerEvmAddrExternal = await this._resolveSellerAddr(peer);
-    const known = this._channelStore?.getChannel(payload.channelId);
-    if (known && !mayBeOnDeployment(known, this._bpm.deployment)) {
-      // Stored under the same id, it would replace what the other channel holds.
-      throw buyerFault(
-        'Invalid x-antseed-spending-auth header: its channel is stored as one of another Channels contract or chain',
-        'invalid-spending-auth-header',
-      );
-    }
+    // One spelling per channel: the stored one, else lower case, as for every channel opened here.
+    payload.channelId = this._storedChannel(payload.channelId)?.sessionId ?? payload.channelId.toLowerCase();
+    this._ownStoredChannel(payload.channelId);
     const signed = this._signedBatch(payload);
 
     if (this._bpm.hasTotalBudget) {
@@ -1657,6 +1651,28 @@ export class BuyerPaymentNegotiator {
       sellerEvmAddr: sellerEvmAddrExternal,
       amount: payload.cumulativeAmount,
     });
+  }
+
+  /** The stored channel with this id, however the id is cased. */
+  private _storedChannel(channelId: string): StoredChannel | null {
+    const store = this._channelStore;
+    return store?.getChannelIgnoringCase?.(channelId) ?? store?.getChannel(channelId) ?? store?.getChannel(channelId.toLowerCase()) ?? null;
+  }
+
+  /**
+   * The stored channel an external header is for, or null for a new one. Refuses
+   * one that is not known to be on this deployment: what it stores would be
+   * replaced, or its spend signed for here.
+   */
+  private _ownStoredChannel(channelId: string): StoredChannel | null {
+    const stored = this._channelStore?.getChannel(channelId) ?? null;
+    if (stored && !this._bpm.isOwnChannel(stored)) {
+      throw buyerFault(
+        'Invalid x-antseed-spending-auth header: its channel is stored as one of another Channels contract or chain, or without either and with no signature for this one',
+        'invalid-spending-auth-header',
+      );
+    }
+    return stored;
   }
 
   /**
@@ -1739,7 +1755,8 @@ export class BuyerPaymentNegotiator {
   ): Promise<void> {
     // Store session so handleAuthAck can find it
     if (this._channelStore) {
-      const existing = this._channelStore.getChannel(payload.channelId);
+      // Read again: another process may have stored the channel during the reads above.
+      const existing = this._ownStoredChannel(payload.channelId);
       // A header signed as this buyer's ReserveAuth over its deadline sets the
       // deadline, as the seller checks it. Any other header keeps the one stored
       // for the channel. For a channel not stored yet a guess comes before what
@@ -1792,10 +1809,7 @@ export class BuyerPaymentNegotiator {
               confirmedReserveAmount: '0',
             }
           : {}),
-        // Not recorded for a channel stored before it was: that one may be on another deployment.
-        ...(existing
-          ? { channelsAddress: existing.channelsAddress, channelsChainId: existing.channelsChainId }
-          : this._bpm.deployment),
+        ...this._bpm.deployment,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };

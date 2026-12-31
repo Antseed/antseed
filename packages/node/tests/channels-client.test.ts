@@ -25,24 +25,23 @@ function ethCallRpcError(error: { code: number; message: string; data?: string }
   return err;
 }
 
-describe('ChannelsClient getSessionWithBlockTime', () => {
-  const NO_CHANNEL = '0x' + '00'.repeat(32 * 9);
-
-  it('reads the channel at the very block whose time it returns', async () => {
+describe('ChannelsClient getFinalizedBlock', () => {
+  it('names the finalized block with its time, and a channel is read as of it', async () => {
     const client = makeClient();
-    vi.spyOn(client.provider, 'getBlock').mockResolvedValue({ number: 1234, timestamp: 1_700_000_000 } as never);
-    const call = vi.spyOn(client.provider, 'call').mockImplementation(async (tx) => (tx.blockTag === undefined ? '0x' : NO_CHANNEL));
+    const getBlock = vi.spyOn(client.provider, 'getBlock').mockResolvedValue({ number: 1234, timestamp: 1_700_000_000 } as never);
+    const call = vi.spyOn(client.provider, 'call').mockImplementation(async (tx) => (tx.blockTag === undefined ? '0x' : '0x' + '00'.repeat(32 * 9)));
 
-    await expect(client.getSessionWithBlockTime('0x' + 'ab'.repeat(32)))
-      .resolves.toMatchObject({ channel: { deposit: 0n, status: 0 }, blockTimeSec: 1_700_000_000 });
+    const block = await client.getFinalizedBlock();
+    expect(getBlock).toHaveBeenCalledWith('finalized');
+    expect(block).toEqual({ number: 1234, timeSec: 1_700_000_000 });
+    await expect(client.getSession('0x' + 'ab'.repeat(32), block.number)).resolves.toMatchObject({ deposit: 0n, status: 0 });
     expect(call.mock.calls.at(-1)![0].blockTag).toBe(1234);
   });
 
-  it('fails when the latest block cannot be read', async () => {
+  it('fails when the finalized block cannot be read', async () => {
     const client = makeClient();
-    vi.spyOn(client.provider, 'call').mockResolvedValue(NO_CHANNEL);
     vi.spyOn(client.provider, 'getBlock').mockResolvedValue(null);
-    await expect(client.getSessionWithBlockTime('0x' + 'ab'.repeat(32))).rejects.toThrow(/latest block/);
+    await expect(client.getFinalizedBlock()).rejects.toThrow(/finalized block/);
   });
 });
 

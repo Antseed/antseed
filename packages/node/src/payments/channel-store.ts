@@ -17,6 +17,7 @@ export {
   type StoredChannelServiceTotal,
   type BuyerChannelStore,
 } from '@antseed/buyer-core/channel-store-types';
+import { storedOnOtherDeployment } from '@antseed/buyer-core/channels-deployment';
 import {
   CHANNEL_STATUS,
   CHANNEL_KIND,
@@ -213,6 +214,10 @@ export class ChannelStore {
           latest_metadata = @latestMetadata,
           payment_recovery = @paymentRecovery,
           updated_at = @updatedAt
+        -- mayReplaceStored of @antseed/buyer-core, in the statement that writes
+        WHERE json_extract(payment_recovery, '$.channelsChainId') IS NULL
+          OR (json_extract(payment_recovery, '$.channelsChainId') = json_extract(@paymentRecovery, '$.channelsChainId')
+            AND lower(json_extract(payment_recovery, '$.channelsAddress')) = lower(json_extract(@paymentRecovery, '$.channelsAddress')))
       `),
       getById: this._db.prepare(
         'SELECT * FROM payment_channels WHERE session_id = ?',
@@ -357,8 +362,9 @@ export class ChannelStore {
 
   // ── Channel CRUD ──────────────────────────────────────────────
 
+  /** Throws, with nothing written, when the stored row is recorded on another deployment. */
   upsertChannel(channel: StoredChannel): void {
-    this._stmts.upsert.run({
+    const { changes } = this._stmts.upsert.run({
       sessionId: channel.sessionId,
       peerId: channel.peerId,
       role: channel.role,
@@ -397,6 +403,7 @@ export class ChannelStore {
       createdAt: channel.createdAt,
       updatedAt: channel.updatedAt,
     });
+    if (changes === 0) throw storedOnOtherDeployment(channel.sessionId);
   }
 
   getChannel(sessionId: string): StoredChannel | null {

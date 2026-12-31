@@ -84,6 +84,30 @@ describe('ChannelStore', () => {
     expect(store.getChannelIgnoringCase(upper)?.sessionId).toBe(upper);
   });
 
+  it('never writes a channel over the row of one on another deployment, also from another process', () => {
+    const theirs = makeChannel({ role: CHANNEL_ROLE.BUYER, channelsAddress: '0x' + 'c1'.repeat(20), channelsChainId: 8453 });
+    const other = new ChannelStore(tempDir);
+    try {
+      other.commitAuthorization(theirs, []);
+      const before = store.getChannel(theirs.sessionId);
+      for (const deployment of [
+        { channelsAddress: '0x' + 'c2'.repeat(20) },
+        { channelsChainId: 84532 },
+        { channelsAddress: undefined, channelsChainId: undefined },
+      ]) {
+        const ours = { ...theirs, ...deployment, authMax: '999' };
+        expect(() => store.upsertChannel(ours)).toThrow(/another Channels contract or chain/);
+        expect(() => store.commitAuthorization(ours, [])).toThrow(/another Channels contract or chain/);
+        expect(store.getChannel(theirs.sessionId)).toEqual(before);
+      }
+      // The same one in another case, and a row that records none, are written.
+      store.upsertChannel({ ...theirs, channelsAddress: '0x' + 'C1'.repeat(20), authMax: '999' });
+      expect(store.getChannel(theirs.sessionId)?.authMax).toBe('999');
+    } finally {
+      other.close();
+    }
+  });
+
   it('test_updateStatus: update to settled, verify', () => {
     const channel = makeChannel();
     store.upsertChannel(channel);

@@ -7,7 +7,7 @@ import {
 } from './channel-store-types.js';
 import type { ChannelsClient } from './channels-client.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
-import { activeChannelOnDeployment, mayBeOnDeployment, type ChannelsDeployment } from './channels-deployment.js';
+import { currentChannelOnDeployment, mayBeOnDeployment, type ChannelsDeployment } from './channels-deployment.js';
 import { debugWarn } from './debug.js';
 
 /**
@@ -143,7 +143,7 @@ function applyReadings(o: ReconcileStoredChannelsOptions, readings: Map<string, 
   }
   for (const [peerId, rows] of paidByPeer) {
     const currentId = (o.deployment
-      ? activeChannelOnDeployment(o.store, peerId, o.buyerEvmAddr, o.deployment)
+      ? currentChannelOnDeployment(rows, o.deployment)
       : o.store.getActiveChannelByPeerAndBuyer(peerId, CHANNEL_ROLE.BUYER, o.buyerEvmAddr))?.sessionId;
     let current: StoredChannel | null = null;
     let olderSurvives = false;

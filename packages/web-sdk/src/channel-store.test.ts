@@ -25,6 +25,26 @@ afterEach(async () => {
 });
 
 describe('IndexedDbChannelStore', () => {
+  it('refuses to commit over a channel another tab stored for another deployment, and goes on working', async () => {
+    const databaseName = `antseed-test-${crypto.randomUUID()}`;
+    databases.push(databaseName);
+    const theirs = { ...sampleChannel(), channelsAddress: `0x${'c1'.repeat(20)}`, channelsChainId: 8453 };
+    const ours = { ...theirs, channelsChainId: 84532, authMax: '999' };
+    const [first, second] = [await IndexedDbChannelStore.open({ databaseName, indexedDB }), await IndexedDbChannelStore.open({ databaseName, indexedDB })];
+    await first.commitAuthorization(theirs);
+    await expect(second.commitAuthorization(ours)).rejects.toMatchObject({ code: 'buyer-session-state' });
+    expect(second.getChannel(theirs.sessionId)).toMatchObject({ channelsChainId: 8453, authMax: '123' });
+    expect(() => second.upsertChannel(ours)).toThrow(/another Channels contract or chain/);
+    await second.commitAuthorization({ ...ours, sessionId: `0x${'aB'.repeat(32)}` });
+    expect(second.getChannelIgnoringCase(`0x${'ab'.repeat(32)}`)?.authMax).toBe('999');
+    await first.close();
+    await second.close();
+
+    const restored = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    expect(restored.getChannel(theirs.sessionId)).toMatchObject({ channelsChainId: 8453, authMax: '123' });
+    await restored.close();
+  });
+
   it('atomically restores authorization and reserve recovery state', async () => {
     const databaseName = `antseed-test-${crypto.randomUUID()}`;
     databases.push(databaseName);

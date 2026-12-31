@@ -3,8 +3,9 @@ import chalk from 'chalk';
 import Table from 'cli-table3';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { mayBeOnDeployment } from '@antseed/node';
 import { getGlobalOptions } from '../types.js';
-import { createDepositsClient, loadCryptoContext, formatUsdc, openChannelStore, reconcileLocalBuyerChannels } from '../../payment-utils.js';
+import { channelsDeployment, createDepositsClient, loadCryptoContext, formatUsdc, openChannelStore, reconcileLocalBuyerChannels } from '../../payment-utils.js';
 import { loadConfig } from '../../../config/loader.js';
 import { getNodeStatus } from '../../../status/node-status.js';
 
@@ -53,7 +54,9 @@ export function registerBuyerStatusCommand(buyerCmd: Command): void {
           const store = openChannelStore(globalOpts.dataDir);
           try {
             await reconcileLocalBuyerChannels(store, config, globalOpts.dataDir);
-            activeChannels = store.getActiveChannelsByBuyer('buyer', identity.address).length;
+            const deployment = channelsDeployment(config);
+            activeChannels = store.getActiveChannelsByBuyer('buyer', identity.address)
+              .filter((channel) => mayBeOnDeployment(channel, deployment)).length;
           } finally {
             store.close();
           }

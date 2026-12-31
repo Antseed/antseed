@@ -13,6 +13,7 @@ import {
   resolveContractStack,
   resolveLegacyContractAddresses,
   type ChainConfig,
+  type ChannelsDeployment,
   type ContractStackResolution,
   type LivePaymentSessions,
 } from '@antseed/node';
@@ -519,6 +520,12 @@ const RUNNING_BUYER_SESSIONS: LivePaymentSessions = {
   oneOffEnded: () => {},
 };
 
+/** The Channels contract and chain this config pays on, as stored with each buyer channel. */
+export function channelsDeployment(config: AntseedConfig): ChannelsDeployment {
+  const { channelsContractAddress, evmChainId } = requireCryptoConfig(config);
+  return { channelsAddress: channelsContractAddress, channelsChainId: evmChainId };
+}
+
 /**
  * Retire this data dir's buyer channel rows that the chain shows can never
  * move money again, for every buyer wallet in the store, so a count read next
@@ -538,8 +545,7 @@ export async function reconcileLocalBuyerChannels(store: ChannelStore, config: A
   let problem: string | undefined;
   try {
     const channels = createChannelsClient(config);
-    const { channelsContractAddress, evmChainId } = requireCryptoConfig(config);
-    const deployment = { channelsAddress: channelsContractAddress, channelsChainId: evmChainId };
+    const deployment = channelsDeployment(config);
     for (const buyerEvmAddr of buyers) {
       const { readError } = await reconcileStoredChannels({ store, channels, buyerEvmAddr, deployment, sessions });
       if (readError !== undefined) {
