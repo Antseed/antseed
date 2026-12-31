@@ -6,7 +6,7 @@ import { gatewayConsole, normalizePublicUrl } from '../../../gateway/console.js'
 import { detectExposure, detectHostFacts, unencryptedWalletWarning } from '../../../gateway/exposure.js'
 import { startGatewayRuntime, type GatewayRuntime } from '../../../gateway/runtime.js'
 import { createGatewayUpdates } from '../../../gateway/updates.js'
-import { buysAnswers } from '../../../gateway/x402-requests.js'
+import { buysAnswers, type X402RequestsConfig } from '../../../gateway/x402-requests.js'
 import { requestShutdown, setupShutdownHandler } from '../../shutdown.js'
 import { stopWhenParentExits, stopWhenStdinCloses } from '../../../gateway/stop-on-stdin-close.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
@@ -38,6 +38,13 @@ export function printConsoleInfo(runtime: GatewayRuntime, consoleUrl: string, lo
   if (!runtime.store.isSetupComplete()) {
     log(chalk.dim('The console has no owner yet. Get a one-time setup link with `antseed gateway console-link`.'))
   }
+}
+
+/** What is sold without an API key; shared by `gateway start` and `tunnel start`. */
+export function printX402Requests({ store }: GatewayRuntime, { keyId, prices, facilitator }: X402RequestsConfig): void {
+  console.log(buysAnswers(store, keyId)
+    ? chalk.dim(`x402 requests: ${Object.keys(prices).join(', ') || 'nothing'} sold without an API key, settled by ${facilitator}`)
+    : chalk.yellow(`x402 requests are refused: "${keyId}" is not the ID of an active key with a spend limit`))
 }
 
 export function registerGatewayCommands(program: Command): void {
@@ -118,11 +125,7 @@ export function registerGatewayCommands(program: Command): void {
       console.log(chalk.dim(`${runtime.store.countActiveKeys()} active key(s). Manage them in the console or with \`antseed gateway key …\`.`))
       printConsoleInfo(runtime, `${publicUrl ?? `http://localhost:${runtime.port}`}/console`)
       if (topup) console.log(chalk.dim(`x402 top-ups: POST /v1/key/topup, settled by ${topup.facilitatorUrl ?? 'the Antseed network'}`))
-      if (x402Requests) {
-        console.log(buysAnswers(runtime.store.getKey(x402Requests.keyId))
-          ? chalk.dim(`x402 requests: ${Object.keys(x402Requests.prices).join(', ')} sold without an API key, settled by ${x402Requests.facilitator}`)
-          : chalk.yellow(`x402 requests are refused: "${x402Requests.keyId}" is not the ID of an active key with a spend limit`))
-      }
+      if (x402Requests) printX402Requests(runtime, x402Requests)
       const exposure = detectExposure({ publicUrl, listenHost: options.host, host: detectHostFacts() })
       if (exposure.mode === 'local') {
         console.log(chalk.dim('Only this computer can reach this gateway. To serve a team, move it to a server: antseed gateway export --out antseed-gateway.bundle'))

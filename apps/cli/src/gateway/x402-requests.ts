@@ -4,13 +4,14 @@ import { canonicalHash, sha256Hex } from '@antseed/fingerprints'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
 import { z } from 'zod'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
+import { effectiveKeyLimits } from './accounting.js'
 import { errorMessage } from './errors.js'
 import { hasSpendLimits } from './limits.js'
 import { parseUsdToUsdc } from './money.js'
 import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import type { GatewayServerOptions } from './server.js'
-import type { ApiKeyRecord, GatewayStore, SoldRequestRecord } from './store.js'
+import type { GatewayStore, SoldRequestRecord } from './store.js'
 import { sendPaymentRequired } from './x402-http.js'
 import { DEFAULT_MAX_TIMEOUT_SECONDS, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, X402Facilitator, decodeHeaderJson, encodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
@@ -67,9 +68,12 @@ export function readX402Requests(file: string): X402RequestsConfig {
   }
 }
 
-/** Whether answers can be bought with a key. One client can be many payers, so only its spend limit bounds what unpaid answers cost. */
-export function buysAnswers(key: ApiKeyRecord | null): boolean {
-  return key?.status === 'active' && (key.expiresAt ?? Infinity) > Date.now() && hasSpendLimits(key.limits)
+/** Whether the key of the sales can buy answers. One client can be many payers, so only its spend limit bounds what unpaid answers cost. */
+export function buysAnswers(store: GatewayStore, keyId: string): boolean {
+  const key = store.getKey(keyId)
+  if (key?.status !== 'active' || (key.expiresAt ?? Infinity) <= Date.now()) return false
+  if (key.ownerMemberId && store.getMember(key.ownerMemberId)?.status === 'disabled') return false
+  return hasSpendLimits(effectiveKeyLimits(key))
 }
 
 /** A list, checked up to its first wrong entry: anyone can send one with thousands of them. */
@@ -190,7 +194,7 @@ export class X402Requests {
   }
 
   private _checkKey(): void {
-    if (!buysAnswers(this._store.getKey(this._config.keyId))) throw new Error('the key that requests are sold with is not active, or has no spend limit')
+    if (!buysAnswers(this._store, this._config.keyId)) throw new Error('the key that requests are sold with is not active, or has no spend limit')
   }
 
   /** The price of a request, or why it is not sold. */

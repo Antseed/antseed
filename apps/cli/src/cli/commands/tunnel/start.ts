@@ -12,7 +12,7 @@ import { errorMessage } from '../../../gateway/errors.js'
 import { startGatewayRuntime, type GatewayRuntime } from '../../../gateway/runtime.js'
 import { createGatewayUpdates } from '../../../gateway/updates.js'
 import { DEFAULT_GATEWAY_PORT, startGatewayBuyer, topupConfig, x402RequestsConfig } from '../gateway/shared.js'
-import { printConsoleInfo } from '../gateway/index.js'
+import { printConsoleInfo, printX402Requests } from '../gateway/index.js'
 import { CONSOLE_LOCATION_SETTING, gatewayConsole, normalizePublicUrl } from '../../../gateway/console.js'
 import { ensureCloudflared } from '../../../tunnel/cloudflared.js'
 import { tunnelDir, tunnelPidFile, tunnelStateFile } from './paths.js'
@@ -256,6 +256,7 @@ export function registerTunnelStartCommand(cmd: Command): void {
         gateway.store.setSetting(CONSOLE_LOCATION_SETTING, { publicUrl: consoleOrigin, port: gateway.port })
       }
       printConsoleInfo(gateway, `${consoleOrigin}/console`)
+      if (x402Requests) printX402Requests(gateway, x402Requests)
       updates.watch()
 
       setupShutdownHandler(async () => {

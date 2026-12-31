@@ -311,18 +311,25 @@ test('nobody pays for a request that gets no answer, and only the operator learn
   answers.verify = verify
   // What applies to the key of the sales applies to a sold request.
   assert.equal((await ask('bob-1')).status, 200)
+  // A limit of its owner will do.
+  store.updateKey(key.id, { limits: NO_LIMITS, ownerLimits: LIMITS })
+  assert.equal((await ask(null)).status, 402)
+  store.updateKey(key.id, { limits: LIMITS, ownerLimits: NO_LIMITS })
+  const owner = store.createOwner({ label: 'Owner', email: null })
+  store.setMemberStatus(owner.id, 'disabled')
   const unusable = /the key that requests are sold with is not active, or has no spend limit$/
   for (const [change, reason] of [
     [{ limits: { ...NO_LIMITS, daily: 1 } }, /daily spend limit/],
     [{ limits: NO_LIMITS }, unusable],
     [{ routingPolicy: { allowedModels: ['glm-5'] } }, /not allowed/],
     [{ expiresAt: Date.now() - 1 }, unusable],
+    [{ ownerMemberId: owner.id }, unusable],
   ] as Array<[Parameters<GatewayStore['updateKey']>[1], RegExp]>) {
     store.updateKey(key.id, change)
     await refused(reason)
     // Without a usable key, the client is not asked to sign a payment either.
     assert.equal((await ask(null)).status, reason === unusable ? 503 : 402)
-    store.updateKey(key.id, { limits: LIMITS, routingPolicy: null, expiresAt: null })
+    store.updateKey(key.id, { limits: LIMITS, routingPolicy: null, expiresAt: null, ownerMemberId: null })
   }
   spendFeed.state = 'unauthorized'
   await refused(/control secret/)
