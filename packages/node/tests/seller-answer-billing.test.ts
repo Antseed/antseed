@@ -3,6 +3,7 @@ import { estimateTokensFromBytes, estimateTokensFromBytesSampled, estimateTokens
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import { servePaid, type PaidRequest } from './helpers/paid-seller.js';
+import { checkImageAnswer } from '@antseed/buyer-core/image-answer';
 
 const encoder = new TextEncoder();
 /** $1 per million tokens: N tokens price to exactly N base units. */
@@ -401,5 +402,45 @@ describe('seller request paths', () => {
     expect(response.statusCode).toBe(404);
     expect(code).toBe('endpoint_not_served');
     expect(provider.handleRequest).not.toHaveBeenCalled();
+  });
+});
+
+describe('seller billing of images priced per image', () => {
+  const png = (width: number, height: number): string => {
+    const file = Buffer.alloc(33);
+    Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(file);
+    file.writeUInt32BE(width, 16);
+    file.writeUInt32BE(height, 20);
+    return file.toString('base64');
+  };
+  const right = png(1536, 1024);
+  const wrong = png(1280, 720);
+
+  it.each([
+    ['of the size asked for', [right], 200, 100_000n],
+    ['some of another size', [right, wrong], 200, 100_000n],
+    ['all of another size', [wrong], 502, 0n],
+  ])('reads an answer once, with images %s', async (_name, images, status, cost) => {
+    const answer = { data: images.map((b64_json) => ({ b64_json })) };
+    const provider: Provider = {
+      ...plainProvider(200, answer),
+      serviceApiProtocols: { 'test-model': ['openai-images'] },
+      serviceUnitBillingModels: { 'test-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.1 }] } } },
+    };
+    const parse = vi.spyOn(JSON, 'parse');
+    const parses = (): number => parse.mock.calls.filter(([text]) => String(text).includes(images[0]!)).length;
+    try {
+      checkImageAnswer(encoder.encode(JSON.stringify(answer)), '1536x1024');
+      const parsesOfOneRead = parses();
+      expect(parsesOfOneRead).toBeGreaterThan(0);
+      parse.mockClear();
+      const { response, spent } = await serve(provider, {
+        path: '/v1/images/generations', body: encoder.encode(JSON.stringify({ model: 'test-model', prompt: 'x', size: '1536x1024', n: images.length })),
+      });
+      expect([response.statusCode, spent]).toEqual([status, cost]);
+      expect(parses()).toBe(parsesOfOneRead);
+    } finally {
+      parse.mockRestore();
+    }
   });
 });

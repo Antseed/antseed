@@ -1020,6 +1020,24 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         expect(manager.getCumulativeAmount(SELLER)).toBe(2_000n);
       });
 
+      it('that signs more is taken beside an answer the seller billed nothing for, unless another is still to be counted', async () => {
+        const { channelId, apply } = await withSigned1000();
+        receiveOwed();
+        await manager.handleNeedAuth(SELLER, {
+          channelId, requestId: 'owed', requiredCumulativeAmount: '1000', currentAcceptedCumulative: '1000', deposit: RESERVE.toString(),
+          lastRequestCost: '0', inputTokens: '0', outputTokens: '0',
+        }, pmux);
+        manager.recordDeliveredResponse(SELLER, 'other', { costUsdc: 1n });
+        await expect(apply(channelId, newer)).rejects.toMatchObject(refused);
+        // The seller bills nothing for that one either.
+        await manager.handleNeedAuth(SELLER, {
+          channelId, requestId: 'other', requiredCumulativeAmount: '1000', currentAcceptedCumulative: '1000', deposit: RESERVE.toString(), lastRequestCost: '0',
+        }, pmux);
+        await apply(channelId, newer);
+        await apply(channelId, newer);
+        expect(manager.getCumulativeAmount(SELLER)).toBe(2_000n);
+      });
+
       /** The channel's SpendingAuth stands as it was signed, through a reserve sent again and a restart. */
       const expectProofKept = async (channelId: string, proof: { cumulativeAmount: string; metadata: string; signature: string }) => {
         const expected = { channelId, ...proof };

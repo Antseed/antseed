@@ -1249,10 +1249,17 @@ export class BuyerRequestHandler {
     capturePreimages: boolean,
   ): void {
     // A request that moves on to another seller keeps its ID, and one receipt is kept per ID: the one of the
-    // latest answer, even when an earlier seller's receipt arrives after it, or the latest answer has none.
+    // latest answer, even when an earlier seller's receipt is stored already or arrives after it, or the latest
+    // answer has none.
     const earlier = this._awaitedReceipts.get(request.requestId);
     if (earlier) earlier.superseded = true;
     this._awaitedReceipts.delete(request.requestId);
+    const storage = this._deps.verificationStorage;
+    try {
+      storage?.deleteResponseAuth?.(request.requestId);
+    } catch (err) {
+      debugWarn(`[BuyerRequest] Failed to drop the earlier ResponseAuth of ${request.requestId.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
+    }
     if (!shouldExpectResponseAuth(peer, response, requestedService)) {
       return;
     }
@@ -1260,7 +1267,6 @@ export class BuyerRequestHandler {
     // (e.g. x-antseed-seller-peer), which would otherwise change what the
     // late-arriving ResponseAuth is verified against.
     response = { ...response, headers: { ...response.headers } };
-    const storage = this._deps.verificationStorage;
     const advertisedService = requestedService ?? 'unknown';
     const expectedChannelId = this._deps.negotiator?.bpm?.getResponseAuthChannelId(peer.peerId, request.requestId)
       ?? this._deps.negotiator?.bpm?.getActiveSession(peer.peerId)?.sessionId

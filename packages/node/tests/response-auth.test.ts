@@ -161,6 +161,13 @@ describe('ResponseAuth', () => {
         ._db.prepare('UPDATE response_auths SET version = ? WHERE request_id = ?')
         .run(7, payload.requestId);
       expect(storage.getResponseAuth(payload.requestId)!.version).toBe(7);
+
+      const other = `${payload.requestId}-other`;
+      storage.insertResponseAuth({ ...payload, requestId: other, receivedAt: 300, verified: true, verificationError: null });
+      storage.deleteResponseAuth(payload.requestId);
+      storage.deleteResponseAuth('never-stored');
+      expect(storage.getResponseAuth(payload.requestId)).toBeNull();
+      expect(storage.getResponseAuth(other)).not.toBeNull();
     } finally {
       storage.close();
       rmSync(tempDir, { recursive: true, force: true });

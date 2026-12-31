@@ -2432,10 +2432,12 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
   });
 
   it.each([
-    ['comes later', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1]],
-    ['comes later and the other seller sends none', []],
-  ])('keeps the receipt of the answer it delivered when the refused seller\'s receipt %s', async (_name, secondCapabilities) => {
-    const inserted: Array<ResponseAuthContext | undefined> = [];
+    ['comes later', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1], false],
+    ['comes later and the other seller sends none', [], false],
+    ['is stored already', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1], true],
+    ['is stored already and the other seller sends none', [], true],
+  ])('keeps the receipt of the answer it delivered when the refused seller\'s receipt %s', async (_name, secondCapabilities, storedAlready) => {
+    const stored = new Map<string, string | undefined>();
     const right = response(200, { data: [{ b64_json: png(1536, 1024) }] });
     const first = { ...imagePeer, capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1] } as BuyerPeerView;
     const second = { ...imagePeer, peerId: toPeerId('7'.repeat(40)), capabilities: secondCapabilities } as BuyerPeerView;
@@ -2445,7 +2447,10 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     const handler = new BuyerRequestHandler({}, {
       localPeerId: toPeerId('4'.repeat(40)),
       negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), bpm: makeBpm() } as never,
-      verificationStorage: { insertResponseAuth: (_record: StoredResponseAuth, context?: ResponseAuthContext) => { inserted.push(context); } },
+      verificationStorage: {
+        insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => { stored.set(record.requestId, context?.sellerPeerId); },
+        deleteResponseAuth: (requestId: string) => { stored.delete(requestId); },
+      },
       verificationSampler: null,
       getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() }) as never,
       getMux: () => ({
@@ -2461,12 +2466,26 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     });
 
     expect((await handler.sendRequest(first, imageRequest('1536x1024'))).statusCode).toBe(502);
+    if (storedAlready) {
+      receipts[0]!(receiptOf(first));
+      await vi.waitFor(() => expect([...stored.values()]).toEqual([first.peerId]));
+    }
     expect((await handler.sendRequest(second, imageRequest('1536x1024'))).statusCode).toBe(200);
+    // Until the delivered answer's own receipt comes, there is none.
+    expect([...stored.values()]).toEqual([]);
     expect(receipts).toHaveLength(1 + delivered.length);
     receipts[1]?.(receiptOf(second));
-    await vi.waitFor(() => expect(inserted).toHaveLength(delivered.length));
+    await vi.waitFor(() => expect([...stored.values()]).toEqual(delivered));
     receipts[0]!(receiptOf(first));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(inserted.map((context) => context?.sellerPeerId)).toEqual(delivered);
+    expect([...stored.values()]).toEqual(delivered);
+  });
+
+  it('delivers an answer whose earlier receipt cannot be dropped', async () => {
+    const { handler } = makeHandler([smaller]);
+    (handler as unknown as { _deps: { verificationStorage: unknown } })._deps.verificationStorage = {
+      insertResponseAuth: vi.fn(), deleteResponseAuth: () => { throw new Error('database is locked'); },
+    };
+    expect((await handler.sendRequest(imagePeer, imageRequest('1280x720'))).statusCode).toBe(200);
   });
 });

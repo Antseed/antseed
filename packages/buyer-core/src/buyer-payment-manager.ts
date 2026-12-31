@@ -369,11 +369,10 @@ function encodeWorkerCredit({ due, verifiedCost }: WorkerCreditState, cumulative
  * Nothing is stored when it is not ahead and nothing else is to remember. A dispute once stored stays.
  */
 function withVerifiedCost(channel: StoredChannel, disputed: boolean, verifiedCost: bigint): StoredChannel {
-  const stored = channel.workerCreditDue;
-  const credit = stored && decodeWorkerCredit(stored) ? JSON.parse(stored) as { due: unknown[] } : null;
-  const refused = disputed || hasStoredRefusal(stored) ? { refused: true } : {};
+  const stored = parseWorkerCredit(channel.workerCreditDue);
+  const refused = disputed || stored?.refused === true ? { refused: true } : {};
   // Worker credit still owed is stored with the verified cost it was counted against: keep that.
-  if (credit && credit.due.length > 0) return { ...channel, workerCreditDue: JSON.stringify({ ...credit, ...refused }) };
+  if (stored && workerCreditOf(stored) && stored.due.length > 0) return { ...channel, workerCreditDue: JSON.stringify({ ...stored, ...refused }) };
   if (!refused.refused && verifiedCost === BigInt(channel.authMax)) return { ...channel, workerCreditDue: null };
   return {
     ...channel,
@@ -381,20 +380,30 @@ function withVerifiedCost(channel: StoredChannel, disputed: boolean, verifiedCos
   };
 }
 
-function hasStoredRefusal(stored: string | null | undefined): boolean {
-  if (!stored) return false;
+/** StoredChannel.workerCreditDue as it was written: other than an object only when something else wrote it. */
+type StoredWorkerCredit = { verifiedCost: string; cumulative: string; due: Array<[string, string, string]>; refused?: unknown };
+
+function parseWorkerCredit(stored: string | null | undefined): StoredWorkerCredit | null {
+  if (!stored) return null;
   try {
-    return (JSON.parse(stored) as { refused?: unknown } | null)?.refused === true;
+    return JSON.parse(stored) as StoredWorkerCredit | null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function hasStoredRefusal(stored: string | null | undefined): boolean {
+  return parseWorkerCredit(stored)?.refused === true;
 }
 
 /** The worker credit stored with a channel's SpendingAuth, with the amount it signed; null when there is none or it does not parse. */
 function decodeWorkerCredit(stored: string | null | undefined): (WorkerCreditState & { cumulative: bigint }) | null {
-  if (!stored) return null;
+  return workerCreditOf(parseWorkerCredit(stored));
+}
+
+function workerCreditOf(parsed: StoredWorkerCredit | null): (WorkerCreditState & { cumulative: bigint }) | null {
+  if (!parsed) return null;
   try {
-    const parsed = JSON.parse(stored) as { verifiedCost: string; cumulative: string; due: Array<[string, string, string]> };
     const due: WorkerCreditDue = new Map();
     for (const [requestId, worker, owed] of parsed.due) {
       if (typeof requestId === 'string' && typeof worker === 'string' && BigInt(owed) > 0n) due.set(requestId, { worker, owed: BigInt(owed) });
@@ -804,13 +813,13 @@ export class BuyerPaymentManager {
 
   /**
    * Whether an answer received on the seller's channel can still add cost, usage or worker credit to what is signed there.
-   * Each adds one request at least, a free one without tokens too. One refused whole adds nothing, nor does an attempt cut
-   * off with nothing known of it.
+   * Each adds one request at least, a free one without tokens too. One refused whole adds nothing, nor does one its seller
+   * billed nothing for, or an attempt cut off with nothing known of it.
    */
   private _hasUnsignedAnswers(sellerPeerId: string): boolean {
     if (this._workerCreditDue.get(sellerPeerId)?.size) return true;
-    return [...this._requestLedgers.get(sellerPeerId)?.values() ?? []].some(({ costUsdc, costCounted, cutOff, refused, usage }) =>
-      refused !== 'all' && (!cutOff || costUsdc > 0n || costCounted === true || usage !== undefined));
+    return [...this._requestLedgers.get(sellerPeerId)?.values() ?? []].some(({ costUsdc, costCounted, cutOff, refused, sellerBilledNothing, usage }) =>
+      refused !== 'all' && !sellerBilledNothing && (!cutOff || costUsdc > 0n || costCounted === true || usage !== undefined));
   }
 
   /**

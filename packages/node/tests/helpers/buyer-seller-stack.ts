@@ -92,6 +92,7 @@ export interface BuyerSellerStack {
   /** The seller's payment manager. */
   seller: SellerPaymentManager;
   buyerPeerId: string;
+  sellerPeerId: string;
   /** The buyer asks the seller to close the live channel, signing first for what it still owes. */
   close(options?: { timeoutMs?: number }): Promise<CloseChannelResultPayload>;
   cleanup(): void;
@@ -250,6 +251,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     buyer,
     seller,
     buyerPeerId: buyerIdentity.peerId,
+    sellerPeerId: sellerIdentity.peerId,
     close: (closeOptions) => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide, closeOptions),
     totalSigned: () => [...signedByChannel().values()].reduce((a, b) => a + b, 0n),
     cleanup: () => {

@@ -3247,6 +3247,7 @@ export class AntseedNode extends EventEmitter {
       }
       this._verificationStorage?.insertResponseAuth(record);
     },
+    deleteResponseAuth: (requestId) => this._verificationStorage?.deleteResponseAuth(requestId),
   };
 
   private _initializeVerificationStorage(dataDir: string): void {

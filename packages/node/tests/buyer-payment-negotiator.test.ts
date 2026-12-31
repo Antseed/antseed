@@ -871,36 +871,98 @@ describe('BuyerPaymentNegotiator', () => {
       expect(result.action).toBe('retry');
     });
 
-    it('retires session as ghost and negotiates fresh reserve when extendCurrentSpendingAuth makes no progress', async () => {
-      await simulateSuccessfulNegotiation(negotiator, bpm, peer, conn);
-      (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockClear();
-
-      const activeSession = { ...makeActiveSession(peer.peerId), authMax: '500' };
-      (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(activeSession);
-      // Collapsed overdraft: extend is a no-op, so cumulative is identical before and after.
-      (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(500n);
-      (bpm.extendCurrentSpendingAuth as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
-      // After retire, the active session should disappear so handle402 falls through
-      // to open a fresh reserve instead of returning a negotiation failure.
-      (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(null);
-      });
-      (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-        (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
-      });
-      bufferPaymentRequired(negotiator, peer.peerId, conn);
-
-      const result = await negotiator.handle402(make402Response({
+    describe('when extendCurrentSpendingAuth makes no progress', () => {
+      const catchUp = {
         error: 'payment_required',
         minBudgetPerRequest: paymentRequiredPayload.minBudgetPerRequest,
         suggestedAmount: paymentRequiredPayload.suggestedAmount,
         requiredCumulativeAmount: '600',
-      }), peer, conn, makeRequest());
+      };
+      let close: ReturnType<typeof vi.spyOn>;
+      const noSession = () => (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(null);
+      const deposits = (available: bigint) => (depositsClient.getBuyerBalance as ReturnType<typeof vi.fn>)
+        .mockResolvedValue({ available, reserved: 1_000_000n, lastActivityAt: 0n });
+      const ask = () => negotiator.handle402(make402Response(catchUp), peer, conn, makeRequest());
 
-      expect(bpm.extendCurrentSpendingAuth).toHaveBeenCalled();
-      expect(bpm.retireSession).toHaveBeenCalledWith(peer.peerId, CHANNEL_STATUS.GHOST);
-      expect(bpm.authorizeSpending).toHaveBeenCalled();
-      expect(result.action).toBe('retry');
+      beforeEach(async () => {
+        await simulateSuccessfulNegotiation(negotiator, bpm, peer, conn);
+        (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockClear();
+        // Collapsed overdraft: extend is a no-op, so cumulative is identical before and after.
+        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue({ ...makeActiveSession(peer.peerId), authMax: '500' });
+        (bpm.getCumulativeAmount as ReturnType<typeof vi.fn>).mockReturnValue(500n);
+        (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(noSession);
+        (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+          (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        });
+        close = vi.spyOn(negotiator, 'requestChannelClose');
+        deposits(1_000_000n);
+        bufferPaymentRequired(negotiator, peer.peerId, conn);
+      });
+
+      const declines = (code: string) => close.mockResolvedValue({ channelId: makeActiveSession(peer.peerId).sessionId, status: 'rejected', code } as never);
+
+      it('opens a replacement once the seller has closed the channel', async () => {
+        close.mockImplementation((async () => {
+          noSession();
+          return { channelId: makeActiveSession(peer.peerId).sessionId, status: 'closed', finalAmount: '500' };
+        }) as never);
+        const result = await ask();
+        expect(bpm.extendCurrentSpendingAuth).toHaveBeenCalled();
+        expect(close).toHaveBeenCalledWith(peer.peerId, conn, { maxCumulative: 1_000_000n });
+        expect(bpm.retireSession).not.toHaveBeenCalled();
+        expect(bpm.authorizeSpending).toHaveBeenCalledTimes(1);
+        expect(result.action).toBe('retry');
+      });
+
+      it.each(['declines to close it, being owed more than was signed', 'takes no close requests'])('gives the channel up for a replacement when the seller %s', async (how) => {
+        if (how.startsWith('declines')) declines('pending_auth');
+        else peer.capabilities = ['some.other.v1'];
+        deposits(0n);
+        // It releases less than the replacement needs: 1,000,000 less the 500 signed.
+        const short = await negotiator.handle402(make402Response({ ...catchUp, suggestedAmount: '999501' }), peer, conn, makeRequest());
+        expect((short as { response: SerializedHttpResponse }).response.statusCode).toBe(402);
+        expect(bpm.retireSession).not.toHaveBeenCalled();
+        expect(bpm.authorizeSpending).not.toHaveBeenCalled();
+
+        const result = await negotiator.handle402(make402Response({ ...catchUp, suggestedAmount: '999500' }), peer, conn, makeRequest());
+        expect(close).toHaveBeenCalledTimes(how.startsWith('declines') ? 2 : 0);
+        expect(bpm.retireSession).toHaveBeenCalledWith(peer.peerId, CHANNEL_STATUS.GHOST);
+        expect(bpm.authorizeSpending).toHaveBeenCalledTimes(1);
+        expect(result.action).toBe('retry');
+      });
+
+      it.each(['busy', 'close_failed', 'no answer'])('keeps the channel when the close does not go through: %s', async (code) => {
+        if (code === 'no answer') close.mockRejectedValue(new Error('did not answer'));
+        else declines(code);
+        const result = await ask();
+        expect((result as { response: SerializedHttpResponse }).response.statusCode).toBe(503);
+        expect(bpm.retireSession).not.toHaveBeenCalled();
+        expect(bpm.authorizeSpending).not.toHaveBeenCalled();
+      });
+
+      it('sends the replacement again when the seller did not take it, though the old channel still holds the deposits', async () => {
+        declines('pending_auth');
+        deposits(0n);
+        const replacement = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'ef'.repeat(32), authMax: '0' };
+        (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+          (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(replacement);
+        });
+        (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(false);
+        (bpm.isLockRejected as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        await expect(ask()).rejects.toThrow(/Lock rejected/);
+
+        const open = await channelsClient.getSession(makeActiveSession(peer.peerId).sessionId);
+        (channelsClient.getSession as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => (id === replacement.sessionId ? { ...open, buyer: '0x' + '00'.repeat(20), seller: '0x' + '00'.repeat(20), deposit: 0n, status: 0 } : open));
+        (bpm.canReplayReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        (bpm.isLockRejected as ReturnType<typeof vi.fn>).mockReturnValue(false);
+        (bpm.resendReserveAuth as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+          (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        });
+        (bpm.retireSession as ReturnType<typeof vi.fn>).mockClear();
+        expect((await ask()).action).toBe('retry');
+        expect(bpm.resendReserveAuth).toHaveBeenCalledTimes(1);
+        expect(bpm.retireSession).not.toHaveBeenCalled();
+      });
     });
 
     it('retires a missing on-chain session before negotiating a new reserve', async () => {

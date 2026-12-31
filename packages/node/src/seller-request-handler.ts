@@ -73,7 +73,7 @@ import {
 import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '@antseed/protocol/peer-metadata';
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
-import { answerImageSizeMismatch, describeImageSizeMismatch, imageSizeMismatchResponse } from '@antseed/buyer-core/image-answer';
+import { checkSizedImageAnswer, describeImageSizeMismatch, imageSizeMismatchResponse } from '@antseed/buyer-core/image-answer';
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
@@ -1465,13 +1465,15 @@ export class SellerRequestHandler {
             maskedAs ??= 'self-health';
           }
           // Read after the health events above: the upstream works, it just does not make this size.
-          const sizeMismatch = answerImageSizeMismatch(request, response);
+          let checkedImages = checkSizedImageAnswer(request, response);
+          const sizeMismatch = checkedImages?.sizeMismatch;
           if (sizeMismatch?.everyImage) {
             refusedImages = describeImageSizeMismatch(sizeMismatch);
             debugWarn(`[SellerHandler] Images of the wrong size: provider="${provider.name}" model="${requestedModel}" ${refusedImages}`);
             // A stream has reached the buyer already: it is only not charged.
             if (!streamedResponseStarted) {
               response = imageSizeMismatchResponse(request.requestId, sizeMismatch);
+              checkedImages = null;
               statusCode = response.statusCode;
             }
           }
@@ -1496,7 +1498,7 @@ export class SellerRequestHandler {
             billingUsageReport = null;
             unitCostUsdc = 0n;
           } else if (requestBilling && unitBillingModel) {
-            const unitBilling = computeFinalUnitBilling(unitBillingModel, requestBilling.context, response, requestBilling.requestFacts);
+            const unitBilling = computeFinalUnitBilling(unitBillingModel, requestBilling.context, response, requestBilling.requestFacts, checkedImages);
             responseUsage = unitBilling.tokenUsage;
             billingUsageReport = unitBilling.billingUsage;
             unitCostUsdc = unitBilling.costUsdc;
