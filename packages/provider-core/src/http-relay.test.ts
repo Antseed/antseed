@@ -1,9 +1,10 @@
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
-import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
+import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import {
-  RATE_LIMIT_HANDLED_BY_BUYER as NODE_RATE_LIMIT_HANDLED_BY_BUYER,
+  RATE_LIMIT_HANDLED_BY_BUYER,
+  RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST as NODE_RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST,
   RATE_LIMIT_HANDLED_BY_HEADER as NODE_RATE_LIMIT_HANDLED_BY_HEADER,
   RATE_LIMIT_RETRIES_SKIPPED_HEADER as NODE_RATE_LIMIT_RETRIES_SKIPPED_HEADER,
   type SerializedHttpRequest,
@@ -659,12 +660,12 @@ describe('HttpRelay', () => {
   });
 
   it('names the rate-limit headers as the buyer does', () => {
-    expect([RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_RETRIES_SKIPPED_HEADER])
-      .toEqual([NODE_RATE_LIMIT_HANDLED_BY_HEADER, NODE_RATE_LIMIT_HANDLED_BY_BUYER, NODE_RATE_LIMIT_RETRIES_SKIPPED_HEADER]);
+    expect([RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST, RATE_LIMIT_RETRIES_SKIPPED_HEADER])
+      .toEqual([NODE_RATE_LIMIT_HANDLED_BY_HEADER, NODE_RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST, NODE_RATE_LIMIT_RETRIES_SKIPPED_HEADER]);
   });
 
   describe('a 429 left to the buyer', () => {
-    const toBuyer = { 'content-type': 'application/json', [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER };
+    const toBuyer = { 'content-type': 'application/json', [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST };
     const limited = () => new Response('{"error":"primary limited"}', { status: 429, headers: { 'retry-after': '7' } });
     const answerOf = async (config: Partial<RelayConfig>, headers: Record<string, string>, upstream: Array<Response | Error>) => {
       for (const next of upstream) {
@@ -734,6 +735,22 @@ describe('HttpRelay', () => {
       expect(await answerOf(withBackup, toBuyer, [dropped, down(), down()])).toMatchObject({ status: 503, skipped: undefined });
     });
 
+    it.each([
+      ['its body stalls', () => new ReadableStream<Uint8Array>({})],
+      ['its body is over 64 KiB', () => new Blob(['x'.repeat(64 * 1024 + 1)]).stream()],
+    ])('gives way at once to the backup upstream\'s failure when %s', async (_name, body) => {
+      const down = () => new Response('{}', { status: 503 });
+      const answer = answerOf(withBackup, toBuyer, [new Response(body(), { status: 429 }), down(), down()]);
+      const waiting = new Promise((resolve) => { setTimeout(resolve, 2_000, 'still waiting'); });
+      expect(await Promise.race([answer, waiting])).toMatchObject({ status: 503, skipped: undefined });
+    });
+
+    it('is sent whole when its body was an event stream', async () => {
+      const events = new Response('event: error\ndata: {}\n\n', { status: 429, headers: { 'content-type': 'text/event-stream', 'retry-after': '7' } });
+      expect(await answerOf(withBackup, toBuyer, [events, new Error('refused'), new Error('refused')]))
+        .toEqual({ status: 429, skipped: '1', retryAfter: '7', body: 'event: error\ndata: {}\n\n' });
+    });
+
     it('gives way to the backup upstream\'s complete 429 when its own body stalls', async () => {
       const timeoutMs = 300;
       const servers: Array<ReturnType<typeof createServer>> = [];
@@ -776,9 +793,10 @@ describe('HttpRelay', () => {
 
   it.each([
     ['is retried for a buyer that says nothing', {}, 429, 200, 2],
-    ['goes back at once to a buyer that retries it itself', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }, 429, 429, 1],
-    ['goes back at once whatever the case of the header', { 'X-Antseed-Rate-Limit-Handled-By': RATE_LIMIT_HANDLED_BY_BUYER }, 429, 429, 1],
-    ['of another kind (503) is retried for that buyer too', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }, 503, 200, 2],
+    ['is retried under an older node, which leaves the buyer\'s own value', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER }, 429, 200, 2],
+    ['goes back at once to a buyer that retries it itself', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST }, 429, 429, 1],
+    ['goes back at once whatever the case of the header', { 'X-Antseed-Rate-Limit-Handled-By': RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST }, 429, 429, 1],
+    ['of another kind (503) is retried for that buyer too', { [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST }, 503, 200, 2],
   ])('an upstream refusal listed for retries %s', async (_name, headers, firstStatus, expectedStatus, fetches) => {
     fetchMock
       .mockResolvedValueOnce(new Response('{}', { status: firstStatus }))

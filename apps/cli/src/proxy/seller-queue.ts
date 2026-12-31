@@ -5,7 +5,7 @@ export interface QueuedSeller<T> {
   index: number
   /** Tries it already had for this request. */
   tries: number
-  /** `Date.now()` before which it is not asked again. */
+  /** `performance.now()` before which it is not asked again, so a wall-clock step moves no retry. */
   notBefore: number
   /** Waits behind every other retry. */
   lastResort?: true
@@ -72,7 +72,7 @@ export class SellerQueue<T> {
    * `untriedFirst`. `onPassedOver` gets the untried sellers dropped on the way
    * because they can no longer serve.
    */
-  take(untriedFirst: boolean, onPassedOver: (selected: T) => void): QueuedSeller<T> | undefined {
+  take({ untriedFirst, onPassedOver }: { untriedFirst: boolean; onPassedOver: (selected: T) => void }): QueuedSeller<T> | undefined {
     for (let next = this.untried[0]; next && !this.canServe(next); next = this.untried[0]) {
       this.untried.shift()
       onPassedOver(next.selected)

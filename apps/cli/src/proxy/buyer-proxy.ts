@@ -2245,8 +2245,11 @@ export class BuyerProxy {
     explicitProvider: string | null
     requiredParameters: readonly string[]
     requestPolicy: RoutingPolicy | null
+    /** Ranked first when it can serve. A client may prefer a seller that never served this conversation. */
     preferredPeerId: string | null
-    /** A later turn of a conversation with no recorded seller: the one ranked first is taken to hold its prompt cache. */
+    /** The seller an earlier turn of the conversation went to, which holds its prompt cache. */
+    conversationPeerId?: string | null
+    /** A later turn of a conversation with no recorded seller: without a `conversationPeerId`, the one ranked first is taken to hold its prompt cache. */
     unrecordedLaterTurn?: boolean
     /** Route preview: no random spreading or probing, so it shows the expected order. */
     deterministic?: boolean
@@ -2405,7 +2408,7 @@ export class BuyerProxy {
     // their own, so they show the order without these marks.
     const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
     const mayHoldConversation = (candidate: (typeof ranked)[number]): boolean =>
-      input.preferredPeerId ? candidate.peerId.toLowerCase() === input.preferredPeerId : input.unrecordedLaterTurn === true
+      input.conversationPeerId ? candidate.peerId.toLowerCase() === input.conversationPeerId : input.unrecordedLaterTurn === true
     const isRateLimited = (candidate: (typeof ranked)[number]): boolean => {
       if (input.deterministic) return false
       const mark = this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId), now)
@@ -5674,18 +5677,21 @@ export class BuyerProxy {
       // Automatic conversation affinity only follows the same model (prompt
       // cache does not carry across models); a per-request prefer header still
       // applies directly unless stripped by a model router recommendation.
-      const preferredPeerId = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
-        ?? (storedAutoRoute
-          && canonicalModelKey(requestedService).length > 0
-          && isRequestedServiceMatch(storedAutoRoute.service, requestedService)
-          ? storedAutoRoute.peerId
-          : null)
+      const storedPeerId = storedAutoRoute
+        && canonicalModelKey(requestedService).length > 0
+        && isRequestedServiceMatch(storedAutoRoute.service, requestedService)
+        ? storedAutoRoute.peerId
+        : null
+      const headerPeerId = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
+      const preferredPeerId = headerPeerId ?? storedPeerId
       // The seller that holds a conversation's prompt cache is the one it was
       // last served by or, when the buyer has no record of that (it restarted),
-      // the first one on a later turn. After a model switch no seller holds it.
-      const unrecordedLaterTurn = !preferredPeerId && !storedAutoRoute
+      // on a later turn the one its client prefers, else the first one. After a
+      // model switch no seller holds it, nor on a first turn, whatever its client prefers.
+      const unrecordedLaterTurn = !storedAutoRoute
         && (affinityKey !== null || context.conversationIdentity !== null)
         && hasEarlierTurns(context.conversationBody)
+      const conversationPeerId = storedPeerId ?? (unrecordedLaterTurn ? headerPeerId : null)
       const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
@@ -5698,6 +5704,7 @@ export class BuyerProxy {
         requiredParameters: routeRequiredParameters,
         requestPolicy,
         preferredPeerId,
+        conversationPeerId,
         unrecordedLaterTurn,
         affinityKey,
         ...(deterministic ? { deterministic } : {}),
@@ -5890,13 +5897,16 @@ export class BuyerProxy {
       }
       // A last resort waits for the sellers not asked yet, also a failing one,
       // but is the comparison itself once that is used.
-      const takeNext = () => queue.take(untriedFirst() || (!comparisonUsed && queue.nextRetry()?.lastResort === true), ({ peerId }) => {
-        if (trace && unfunded && peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
+      const takeNext = () => queue.take({
+        untriedFirst: untriedFirst() || (!comparisonUsed && queue.nextRetry()?.lastResort === true),
+        onPassedOver: ({ peerId }) => {
+          if (trace && unfunded && peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
+        },
       })
       // The seller that holds this conversation's prompt cache. A short pause
       // there costs less than the whole prompt uncached elsewhere.
       const holdsConversation = ({ selected, index }: QueuedSeller<(typeof candidates)[number]>): boolean =>
-        preferredPeerId ? selected.peerId.toLowerCase() === preferredPeerId : index === 0 && unrecordedLaterTurn
+        conversationPeerId ? selected.peerId.toLowerCase() === conversationPeerId : index === 0 && unrecordedLaterTurn
       /** Whether a 429 of this seller sends the request to a new one at once, instead of being retried in place. */
       const failsOverAtOnce = (seller: QueuedSeller<(typeof candidates)[number]>): boolean => !holdsConversation(seller) && untriedFirst()
       const dispatchedTo = new Set<string>()
@@ -5927,7 +5937,7 @@ export class BuyerProxy {
           }
         }
 
-        const pauseMs = Math.min(queued.notBefore - Date.now(), MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS)
+        const pauseMs = Math.min(queued.notBefore - performance.now(), MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS)
         if (pauseMs > 0 && !await waitForRetry(pauseMs, signal)) return { done: true, outcome: 'cancelled' }
 
         // Why this seller serves the request, for the gateway's request log. A
@@ -6107,7 +6117,7 @@ export class BuyerProxy {
             const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
             log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; trying another model peer now and this one again in ${delayMs}ms at the earliest.`)
             // With tries left, its 429 does not count against its health.
-            queue.retryLater(queued, peerAttempt + 1, Date.now() + delayMs)
+            queue.retryLater(queued, peerAttempt + 1, performance.now() + delayMs)
             failedSellers.delete(selected.peer.peerId)
             break
           }

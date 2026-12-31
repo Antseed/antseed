@@ -64,11 +64,16 @@ export interface ResponseCharge {
   costUsdc: bigint;
   /** What an older seller may charge instead, when it reads the same usage higher. */
   olderSellerCostUsdc?: bigint;
+  /**
+   * The most either kind of seller may claim by the usage as reported, not bounded. Above the recorded
+   * costs it is not verified, but the buyer still signs for it within its overdraft window.
+   */
+  claimableCostUsdc: bigint;
 }
 
 /**
- * What the seller may charge for an answer sent at `pricing`. The payment records are made from it,
- * and `mayChargeForResponse` answers from it, so routing never takes an answer for unpaid that is charged.
+ * What the seller may charge for an answer sent at `pricing`. The payment records are made from its
+ * costs, and `mayChargeForResponse` answers from the most it may claim.
  */
 export function responseCharge(
   response: SerializedHttpResponse,
@@ -92,10 +97,19 @@ export function responseCharge(
   // A seller on an older release adds `prompt_tokens_details.cached_tokens` beside `input_tokens`
   // on top of the input. Its charge for such an answer is judged by its own reading, the higher
   // one, so mixed versions keep working; a current seller bills the lower one.
-  const olderCost = !unitBilling && requestBody
-    ? priced(bounded(usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage))
-    : 0n;
-  return { reportedUsage, usage, tokenCostUsdc, costUsdc, ...(olderCost > costUsdc ? { olderSellerCostUsdc: olderCost } : {}) };
+  const olderUsage = !unitBilling && requestBody
+    ? usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage
+    : reportedUsage;
+  const olderCost = priced(bounded(olderUsage));
+  const [claimed, olderClaimed] = [priced(reportedUsage), priced(olderUsage)];
+  return {
+    reportedUsage,
+    usage,
+    tokenCostUsdc,
+    costUsdc,
+    ...(olderCost > costUsdc ? { olderSellerCostUsdc: olderCost } : {}),
+    claimableCostUsdc: (claimed > olderClaimed ? claimed : olderClaimed) + (unitBilling?.costUsdc ?? 0n),
+  };
 }
 
 export interface BuyerNegotiatorConfig {

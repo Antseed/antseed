@@ -65,6 +65,9 @@ import { VerificationMux } from './verification/verification-mux.js';
 import { createResponseAuthPayload, createStreamingResponseHash, hashRequest } from './verification/response-auth.js';
 import {
   ANTSEED_STREAMING_RESPONSE_HEADER,
+  RATE_LIMIT_HANDLED_BY_BUYER,
+  RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST,
+  RATE_LIMIT_HANDLED_BY_HEADER,
   RATE_LIMIT_RETRIES_SKIPPED_HEADER,
   VIDEO_DOWNLOAD_HARD_MAX_BYTES,
   VIDEO_DOWNLOAD_STREAM_HEADER,
@@ -1300,6 +1303,10 @@ export class SellerRequestHandler {
       // Needed now that video jobs belong to one buyer: a provider that checks job
       // ownership by this header must not see a buyer-sent copy with different casing.
       setTrustedHeader(request.headers, 'x-antseed-buyer-peer-id', buyerPeerId);
+      // This host tells the buyer when its provider left out retries of a 429 (below), so the provider may.
+      if (headerOf(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER) {
+        setTrustedHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST);
+      }
 
       const requestedModel = this._extractRequestedService(request) ?? 'unknown';
       debugLog(`[SellerHandler] Routing to provider "${provider.name}" model="${requestedModel}"`);

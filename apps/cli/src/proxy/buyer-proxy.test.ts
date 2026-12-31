@@ -39,6 +39,7 @@ import {
   type SellerSuccessSample,
   type ServiceApiProtocol,
   FlaggedPeers,
+  RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST,
   RATE_LIMIT_HANDLED_BY_HEADER,
   RATE_LIMIT_RETRIES_SKIPPED_HEADER,
   buildSelfHealthErrorResponse,
@@ -10203,13 +10204,18 @@ for (const [name, refusal, status] of [
   })
 }
 
+/** The request as the seller's node hands it to its provider; an older node leaves the buyer's value of the header. */
+const fromSellerNode = (request: SerializedHttpRequest): SerializedHttpRequest => (request.headers[RATE_LIMIT_HANDLED_BY_HEADER]
+  ? { ...request, headers: { ...request.headers, [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST } }
+  : request)
+
 /** A seller's answer through the real relay (mock `fetch` for its upstream), with the retries of `provider-openai-responses`: that plugin's base delay is 1,000 ms. */
-const answerThroughRelay = (request: SerializedHttpRequest, retryBaseDelayMs: number) => new Promise<SerializedHttpResponse>((resolve, reject) => {
+const answerThroughRelay = (request: SerializedHttpRequest, retryBaseDelayMs: number, olderNode = false) => new Promise<SerializedHttpResponse>((resolve, reject) => {
   const relay = new HttpRelay({
     baseUrl: 'https://upstream.example', authHeaderName: 'authorization', authHeaderValue: 'Bearer test', maxConcurrency: 1, allowedServices: ['gpt-5'],
     retryOn5xx: 3, retryBaseDelayMs, retryStatusCodes: [429],
   }, { onResponse: resolve })
-  relay.handleRequest(request).catch(reject)
+  relay.handleRequest(olderNode ? request : fromSellerNode(request)).catch(reject)
 })
 
 for (const [name, pinned, expected] of [
@@ -10553,6 +10559,33 @@ for (const [name, headers] of [['recorded for it', { 'x-antseed-prefer-peer': 'c
     }
   })
 }
+
+test('a seller the client prefers on a conversation\'s first turn holds no prompt cache: its limit sends the turn to a healthy one', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let busy = true
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    return busy && peer.peerId === cheap.peerId ? tooManyRequests(request.requestId, '5', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
+  }
+  const firstTurn = async (chat: string, preferred: PeerInfo) => {
+    attempts.length = 0
+    assert.equal((await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': chat, 'x-antseed-prefer-peer': preferred.peerId },
+      body: { model: 'gpt-5', messages: turnsOf(chat, 1) },
+    }))).statusCode, 200)
+    return [...attempts]
+  }
+  // Limited by this turn itself, then by an earlier request; the preference still picks a seller that is free.
+  const asked = { unmarked: await firstTurn('one', cheap), marked: await firstTurn('two', cheap), healthy: await firstTurn('three', extra) }
+  clock.advance(5_000)
+  busy = false
+  assert.deepEqual({ ...asked, later: await firstTurn('four', extra) }, {
+    unmarked: ['cheap', 'extra'], marked: ['extra'], healthy: ['extra'], later: ['extra'],
+  })
+})
 
 test('the last seller not asked to retry later keeps the full timeout when only such a seller follows it', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
@@ -11913,6 +11946,7 @@ for (const [name, { defaults, service, usage, provider }, attempts] of [
   ['a mixed-case provider with free defaults prices the service', { provider: 'OpenAI', defaults: 0, service: { inputUsdPerMillion: 1, outputUsdPerMillion: 2.4 }, usage: paidEmptyAnswer.usage }, ['busy', 'empty']],
   ['a mixed-case provider with paid defaults offers the service free', { provider: 'OpenAI', defaults: 1, service: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, usage: paidEmptyAnswer.usage }, ['busy', 'empty', 'busy']],
   ['an older seller reads all-cached input as fresh', { provider: 'openai', defaults: 1, service: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }, usage: allCachedUsage }, ['busy', 'empty']],
+  ['fresh input is hidden by the bound on free cached input', { provider: 'openai', defaults: 1, service: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }, usage: { prompt_tokens: 3_000_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 2_600_000 } } }, ['busy', 'empty']],
   ['every reading of all-cached input is free', { provider: 'openai', defaults: 1, service: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }, usage: { prompt_tokens: 1_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 1_000 } } }, ['busy', 'empty', 'busy']],
 ] as const) {
   test(`a rate-limited seller is asked again only after an empty 200 the payment code charges nothing for: ${name}`, async () => {
@@ -11979,6 +12013,61 @@ for (const [name, confirms, expected] of [
   })
 }
 
+test('a seller on an older node, which would drop word of skipped retries, makes them for a long 429', async (t) => {
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+  let upstreamCalls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    upstreamCalls += 1
+    return upstreamCalls === 1
+      ? new Response('{"error":{"code":"rate_limited"}}', { status: 429, headers: { 'retry-after': '30' } })
+      : new Response(JSON.stringify(answer('recovered')), { status: 200, headers: { 'content-type': 'application/json' } })
+  })
+  const asked: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+    const { [RATE_LIMIT_RETRIES_SKIPPED_HEADER]: _dropped, ...headers } = (await answerThroughRelay(request, 1, true)).headers
+    return upstreamCalls === 1 ? { ...tooManyRequests(request.requestId, '30', 'upstream_rate_limited'), headers } : jsonResponse(request.requestId, 200, answer('recovered'))
+  }
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.deepEqual({ status: res.statusCode, asked, upstreamCalls }, { status: 200, asked: ['cheap'], upstreamCalls: 2 })
+})
+
+for (const [name, stepMs, answerMs, expected] of [
+  ['forward does not end its pause early', 60_000, 0, { early: false, late: false }],
+  ['backward does not make it wait once its pause is over', -60_000, 400, { early: false, late: false }],
+] as const) {
+  test(`a wall-clock step ${name}: a rate-limited seller waiting for its retry`, async (t) => {
+    const { cheap, extra } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const wallClock = Date.now
+    const limitedAt: number[] = []
+    const failedAt: number[] = []
+    const askedAgainAt: number[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      if (peer.peerId === extra.peerId) {
+        await new Promise((resolve) => setTimeout(resolve, answerMs))
+        t.mock.method(Date, 'now', () => wallClock() + stepMs)
+        failedAt.push(performance.now())
+        return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+      }
+      if (limitedAt.length > 0) {
+        askedAgainAt.push(performance.now())
+        return jsonResponse(request.requestId, 200, answer())
+      }
+      limitedAt.push(performance.now())
+      return jsonResponse(request.requestId, 429, { error: { code: 'rate_limited' } })
+    }
+    assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+    // Without a retry-after its first pause is 250 ms.
+    assert.deepEqual({
+      early: askedAgainAt[0]! - limitedAt[0]! < 200,
+      late: askedAgainAt[0]! - Math.max(failedAt[0]!, limitedAt[0]! + 250) > 1_000,
+    }, expected)
+  })
+}
+
 test('a seller whose backup upstream also fails is asked again for the 429 it did not retry', async (t) => {
   const { cheap, extra } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
@@ -12001,7 +12090,7 @@ test('a seller whose backup upstream also fails is asked again for the 429 it di
     asked.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
     if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
     const answered = new Promise<SerializedHttpResponse>((resolve) => { deliver = resolve })
-    await relay.handleRequest(request)
+    await relay.handleRequest(fromSellerNode(request))
     return answered
   }
   const res = await invokeProxy(proxy, modelRequest())

@@ -10,13 +10,13 @@ import { serviceAliasKey } from './service-alias.js';
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
 /**
- * Sent by a buyer that acts on a 429 itself: the relay then does not retry an
- * upstream that answers 429, but still tries its `fallbackUpstreams`. Mirrors `RATE_LIMIT_HANDLED_BY_HEADER` and its value in
- * `@antseed/node` (`@antseed/protocol`), so this package still loads under an
- * older node.
+ * Set for a buyer that acts on a 429 itself, by a node that tells it when retries were left out
+ * (an older node leaves the buyer's own value): the relay then does not retry an upstream that
+ * answers 429, but still tries its `fallbackUpstreams`. Mirrors `RATE_LIMIT_HANDLED_BY_HEADER` and
+ * that value in `@antseed/node` (`@antseed/protocol`), so this package still loads under an older node.
  */
 export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
-export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';
+export const RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST = 'buyer+host';
 /** On the 429 of a relay that left out its own retries for such a buyer. Mirrors the constant in `@antseed/node` too. */
 export const RATE_LIMIT_RETRIES_SKIPPED_HEADER = 'x-antseed-rate-limit-retries-skipped';
 
@@ -80,7 +80,7 @@ export interface RelayConfig {
   retryOn5xx?: number;
   /** Base delay in ms for 5xx retries. Default: 1000. */
   retryBaseDelayMs?: number;
-  /** Additional status codes eligible for retry. A 429 is not retried on the same upstream for a buyer that sends `RATE_LIMIT_HANDLED_BY_HEADER`. */
+  /** Additional status codes eligible for retry. A 429 is not retried on the same upstream when the node sets `RATE_LIMIT_HANDLED_BY_HEADER`. */
   retryStatusCodes?: number[];
   /**
    * Rewrite request paths before forwarding upstream.
@@ -130,6 +130,8 @@ export const FAILOVER_STATUS_CODES: ReadonlySet<number> = new Set([401, 402, 403
 /** How long a failed upstream is skipped for a service when it sent no Retry-After. */
 export const DEFAULT_UPSTREAM_COOLDOWN_MS = 30_000;
 const MAX_UPSTREAM_COOLDOWN_MS = 5 * 60_000;
+/** The most of a 429's body kept while other upstreams are tried. */
+const MAX_HELD_BODY_BYTES = 64 * 1024;
 
 interface ResolvedUpstream {
   baseUrl: string;
@@ -377,17 +379,15 @@ export class HttpRelay {
     // Increment active count
     this._activeCount++;
 
-    // A 429 whose retries were left to the buyer, its body unread: the answer when no other upstream serves.
+    // A 429 whose retries were left to the buyer: the answer when no other upstream serves. Its body is
+    // read while they are tried and never waited for: until it is whole, the last upstream's failure goes out.
     let skipped429: UpstreamAttempt | undefined;
+    const holdSkipped429 = (held: UpstreamAttempt): void => {
+      skipped429 = held;
+      readUpstreamBody(held, MAX_HELD_BODY_BYTES).then((body) => { held.body = body; }, () => { held.dispose(); });
+    };
     const deliverSkipped429 = async (): Promise<boolean> => {
-      if (!skipped429) return false;
-      try {
-        skipped429.refreshTimeout();
-        if (!isStreamingAttempt(skipped429)) skipped429.body = await readUpstreamBody(skipped429);
-      } catch {
-        // Its connection is gone: the last upstream's own failure goes out.
-        return false;
-      }
+      if (!skipped429?.body) return false;
       await this._deliver(request, skipped429);
       return true;
     };
@@ -413,18 +413,12 @@ export class HttpRelay {
             this._coolDown(index, service, attempt.response.headers.get('retry-after'));
             this._logFailover(service, upstream, candidates[position + 1]!.upstream, `HTTP ${attempt.response.status}`);
             if (attempt.skipped429Retries && !skipped429) {
-              attempt.pauseTimeout();
-              skipped429 = attempt;
+              holdSkipped429(attempt);
               attempt = undefined;
             }
             continue;
           }
-          if (skipped429 && !attempt.skipped429Retries && FAILOVER_STATUS_CODES.has(attempt.response.status)) {
-            // This answer waits unread meanwhile: a kept one that stalls must not time it out too.
-            attempt.pauseTimeout();
-            if (await deliverSkipped429()) return;
-            attempt.refreshTimeout();
-          }
+          if (!attempt.skipped429Retries && FAILOVER_STATUS_CODES.has(attempt.response.status) && await deliverSkipped429()) return;
           if (!isStreamingAttempt(attempt)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.
@@ -695,7 +689,7 @@ export class HttpRelay {
     const maxRetries = this._config.retryOn5xx ?? 0;
     const baseDelay = this._config.retryBaseDelayMs ?? 1000;
     const retryableStatusCodes = new Set(this._config.retryStatusCodes ?? []);
-    const skips429Retries = getHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER
+    const skips429Retries = getHeader(request.headers, RATE_LIMIT_HANDLED_BY_HEADER) === RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST
       && retryableStatusCodes.delete(429);
 
     const runFetch = this._limiter
@@ -776,7 +770,7 @@ export class HttpRelay {
 
   private async _deliver(request: SerializedHttpRequest, attempt: UpstreamAttempt): Promise<void> {
     const { response: fetchResponse, url } = attempt;
-    const isSSE = isStreamingAttempt(attempt);
+    const isSSE = attempt.body === undefined && isStreamingAttempt(attempt);
 
     // Build response headers, stripping hop-by-hop and encoding headers.
     // Node.js fetch auto-decompresses gzip/br responses, so we must strip
@@ -872,7 +866,7 @@ interface UpstreamAttempt {
   skipped429Retries?: boolean;
 }
 
-async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {
+async function readUpstreamBody(attempt: UpstreamAttempt, maxBytes = Infinity): Promise<Uint8Array> {
   if (!attempt.response.body) return new Uint8Array(0);
   const reader = attempt.response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -884,6 +878,7 @@ async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {
       attempt.refreshTimeout();
       chunks.push(value);
       size += value.byteLength;
+      if (size > maxBytes) throw new Error(`Upstream body is over ${maxBytes} bytes`);
     }
   } finally {
     reader.releaseLock();

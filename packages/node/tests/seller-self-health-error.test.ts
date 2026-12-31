@@ -7,7 +7,7 @@ import { ModelHealthChecker } from '../src/health/model-health-checker.js';
 import { describeUpstreamError } from '../src/health/self-health-error.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
-import { RATE_LIMIT_RETRIES_SKIPPED_HEADER } from '../src/types/http.js';
+import { RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER } from '../src/types/http.js';
 import { VerificationMux } from '../src/verification/index.js';
 
 function makeProvider(name: string, statusCode: number): Provider {
@@ -146,6 +146,16 @@ describe('seller self health error', () => {
     };
     const { statusCode, headers } = await serve([provider]);
     expect({ statusCode, skipped: headers[RATE_LIMIT_RETRIES_SKIPPED_HEADER], retryAfter: headers['retry-after'] }).toEqual(expected);
+  });
+
+  it.each([
+    ['only for a buyer that handles a 429 itself', { 'X-Antseed-Rate-Limit-Handled-By': RATE_LIMIT_HANDLED_BY_BUYER }, [RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST]],
+    ['and not for one that does not', {}, []],
+  ])('tells the provider that it may leave the retries of an upstream 429 out, %s', async (_name, headers, expected) => {
+    const provider = makeProvider('p', 200);
+    await serve([provider], undefined, headers);
+    const seen = vi.mocked(provider.handleRequest).mock.calls[0]![0].headers;
+    expect(Object.entries(seen).filter(([name]) => name.toLowerCase() === RATE_LIMIT_HANDLED_BY_HEADER).map(([, value]) => value)).toEqual(expected);
   });
 
   it('passes upstream errors through unchanged while the model is healthy', async () => {

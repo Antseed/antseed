@@ -21,6 +21,12 @@ export const ANTSEED_REQUIRE_TEE_HEADER = 'x-antseed-require-tee';
 export const RATE_LIMIT_HANDLED_BY_HEADER = 'x-antseed-rate-limit-handled-by';
 export const RATE_LIMIT_HANDLED_BY_BUYER = 'buyer';
 /**
+ * What the seller's node makes of that value for its provider: the word that it
+ * passes `RATE_LIMIT_RETRIES_SKIPPED_HEADER` on to the buyer. A provider leaves
+ * its retries out only for this value, so under an older node it makes them.
+ */
+export const RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST = 'buyer+host';
+/**
  * Response header, `1`, of a seller that got `RATE_LIMIT_HANDLED_BY_HEADER` and
  * left out retries of an upstream 429 it would have made without it. It is also
  * on a 503 that stands for such a 429 (a service the seller's own health check

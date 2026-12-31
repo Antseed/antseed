@@ -21,7 +21,7 @@ vi.mock('node:fs', async (original) => {
   };
 });
 
-import { RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER } from '@antseed/provider-core';
+import { RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER } from '@antseed/provider-core';
 import plugin, {
   decodeJwtPayload,
   getJwtExpiration,
@@ -1063,7 +1063,7 @@ describe('provider-openai-responses plugin', () => {
       path: '/v1/responses',
       headers: {
         'content-type': 'application/json',
-        [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER,
+        [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST,
       },
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-5-codex',
@@ -1074,6 +1074,26 @@ describe('provider-openai-responses plugin', () => {
 
     expect(response.statusCode).toBe(429);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
+  it('keeps the status and headers of an upstream 429 sent as an event stream to a non-stream caller', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const events = 'event: error\ndata: {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}\n\n';
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response(events, { status: 429, headers: { 'content-type': 'text/event-stream', 'retry-after': '12' } }),
+    ) as unknown as typeof fetch;
+    const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5-codex' });
+
+    const { statusCode, headers, body } = await provider.handleRequest({
+      requestId: 'req-1', method: 'POST', path: '/v1/responses',
+      headers: { 'content-type': 'application/json', [RATE_LIMIT_HANDLED_BY_HEADER]: RATE_LIMIT_HANDLED_BY_BUYER_AND_HOST },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5-codex', input: 'hello', stream: false })),
+    });
+
+    expect({ statusCode, type: headers['content-type'], retryAfter: headers['retry-after'], skipped: headers[RATE_LIMIT_RETRIES_SKIPPED_HEADER] })
+      .toEqual({ statusCode: 429, type: 'application/json', retryAfter: '12', skipped: '1' });
+    expect(JSON.parse(new TextDecoder().decode(body)).error.message).toBe('slow down');
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 

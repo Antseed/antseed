@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { Wallet } from 'ethers';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
+import { mayChargeForResponse } from '@antseed/buyer-core';
 import { computeCostUsdc } from '../src/payments/pricing.js';
 import { extractUsage, extractUsageBeforeDetailsSubset } from '@antseed/api-adapter';
 import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
@@ -533,6 +534,34 @@ describe('review probes: buyer NeedAuth accounting', () => {
       });
     }
     expect(signed()).toBe(spent);
+  });
+
+  it('an answer whose fresh input the bound hides behind free cached input still advances the signed amount, so it may be charged', async () => {
+    const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const usage = { prompt_tokens: 3_000_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 2_600_000 } };
+    const request = {
+      requestId: 'hidden', method: 'POST', path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] })),
+    };
+    const response = {
+      requestId: 'hidden', statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: '' } }], usage })),
+    };
+    const peer = {
+      peerId: toPeerId(sellerPeerId), providers: ['openai'],
+      providerPricing: { openai: { defaults: pricing, services: { 'test-model': pricing } } },
+      providerServiceApiProtocols: { openai: { services: { 'test-model': ['openai-chat-completions' as const] } } },
+    };
+    send('hidden');
+    negotiator.estimateCostFromResponse(peer as never, response, undefined, 'hidden', request.body, 60_000, pricing);
+    manager.endPaidRequest(sellerPeerId, 'hidden');
+    expect(verified()).toBe(0n);
+    const before = signed();
+    await sellerSends({ ...claim('hidden', 400_000n, 400_000n), inputTokens: '3000000', freshInputTokens: '400000', cachedInputTokens: '2600000' });
+    expect(signed()).toBeGreaterThan(before);
+    expect(mayChargeForResponse(peer, request, response)).toBe(true);
   });
 
   it('a current seller that bills such an answer nothing settles it at no cost', async () => {

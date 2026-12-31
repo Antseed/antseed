@@ -501,7 +501,8 @@ function collapseResponsesSseResponse(
 
   return {
     ...response,
-    statusCode: result.statusCode ?? response.statusCode,
+    // An upstream that already answered with an error keeps its status (a 429 the buyer acts on, say).
+    statusCode: response.statusCode >= 400 ? response.statusCode : result.statusCode ?? response.statusCode,
     headers: {
       ...response.headers,
       'content-type': 'application/json',

@@ -1907,6 +1907,7 @@ describe('mayChargeForResponse', () => {
     ['no usage, billed by estimate', peerPricing('openai', paid, paid), empty(), true],
     ['cached input only an older seller bills as fresh', peerPricing('openai', paid, cachedFree), empty({ input_tokens: 1_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 1_000 } }), true],
     ['cached input free in either reading', peerPricing('openai', paid, cachedFree), empty({ ...usage, prompt_tokens_details: { cached_tokens: 1_000 } }), false],
+    ['fresh input the bound hides behind free cached input', peerPricing('openai', paid, cachedFree), empty({ prompt_tokens: 3_000_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 2_600_000 } }), true],
     ['no body', peerPricing('openai', paid, paid), { ...empty(), body: new Uint8Array(0) }, false],
     ['a free allowance', peerPricing('openai', paid, paid), { ...empty(usage), headers: { 'X-Antseed-Free-Tier': 'covered' } }, false],
     ['an error', peerPricing('openai', paid, paid), response(500, { usage }), false],
