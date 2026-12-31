@@ -171,8 +171,11 @@ const RELEASES_PER_PAGE = 30
 const MAX_RELEASE_PAGES = 5
 /** A replica that didn't answer, or another one that did, is asked again after this. */
 const RETRY_AFTER_MS = 60_000
-async function fetchText(url: string, fetchImpl: typeof fetch): Promise<string> {
-  const res = await fetchImpl(url, { redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
+/** Times the boot log and deployment file are fetched: during a rollout they can come from two releases. */
+const MAX_REPORT_FETCHES = 3
+
+async function fetchText(url: string, fetchImpl: typeof fetch, headers: Record<string, string> = {}): Promise<string> {
+  const res = await fetchImpl(url, { redirect: 'error', headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) })
   return bodyText(res, MAX_FILE_BYTES)
 }
 
@@ -212,29 +215,43 @@ function asInstance(eventLog: readonly DstackEvent[], instanceId: string): Dstac
     : e))
 }
 
-/** Collect the proof for the app behind `rtmr3`, and check it as the buyer will. */
-async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: ProviderReport, fetchImpl: typeof fetch, now: number): Promise<ProviderCodeEvidence> {
-  let log = report.eventLog
-  let appCompose = report.appCompose
-  if (rule.kind === 'published-release') {
-    const [answer, file] = await Promise.all([fetchText(rule.eventLogUrl, fetchImpl), fetchText(rule.appComposeUrl, fetchImpl)])
-    const parsed: unknown = JSON.parse(answer)
-    log = isObj(parsed) ? parsed['event_log'] : undefined
-    appCompose = file
-  }
+/** The boot log and deployment file of the boot behind `rtmr3`. Throws when the report is of another one. */
+function matchReport({ eventLog: log, appCompose, instanceId }: ProviderReport, rtmr3: Uint8Array): { eventLog: DstackEvent[]; appCompose: string; composeHash: string } {
   if (log === undefined || appCompose === undefined) throw new Error('the provider\'s report has no boot log or deployment file')
   let eventLog = rtmr3Events(log)
   let app = measuredAppFromEventLog(eventLog, rtmr3)
-  if ('error' in app && report.instanceId) {
+  if ('error' in app && instanceId) {
     // Another replica may have answered. Its log of the same release differs only in the instance id.
-    eventLog = asInstance(eventLog, report.instanceId)
+    eventLog = asInstance(eventLog, instanceId)
     app = measuredAppFromEventLog(eventLog, rtmr3)
   }
   if ('error' in app) throw new Error(app.error)
+  if (sha256(appCompose) !== app.composeHash) throw new Error('the deployment file is not the one the provider booted')
+  return { eventLog, appCompose, composeHash: app.composeHash }
+}
 
+/** Fetch the boot log and deployment file until both are of the boot behind `rtmr3`, a few times at most. */
+async function fetchReport(rule: PublishedReleaseRule, rtmr3: Uint8Array, instanceId: string | undefined, fetchImpl: typeof fetch): Promise<ReturnType<typeof matchReport>> {
+  for (let attempt = 1; ; attempt++) {
+    // A new connection each time, so that another replica can answer.
+    const [answer, appCompose] = await Promise.all([rule.eventLogUrl, rule.appComposeUrl].map((url) => fetchText(url, fetchImpl, { connection: 'close' }))) as [string, string]
+    const parsed: unknown = JSON.parse(answer)
+    try {
+      return matchReport({ eventLog: isObj(parsed) ? parsed['event_log'] : undefined, appCompose, instanceId }, rtmr3)
+    } catch (err) {
+      if (attempt === MAX_REPORT_FETCHES) throw err
+    }
+  }
+}
+
+/** Collect the proof for the app behind `rtmr3`, and check it as the buyer will. */
+async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: ProviderReport, fetchImpl: typeof fetch, now: number): Promise<ProviderCodeEvidence> {
+  const { eventLog, appCompose, composeHash } = rule.kind === 'published-release'
+    ? await fetchReport(rule, rtmr3, report.instanceId, fetchImpl)
+    : matchReport(report, rtmr3)
   const { composeFile } = readAppCompose(appCompose)
   const fileHash = sha256(composeFile)
-  const digest = rule.kind === 'signed-release' ? app.composeHash : promptImage(composeFile, rule)
+  const digest = rule.kind === 'signed-release' ? composeHash : promptImage(composeFile, rule)
   const [record, release] = await Promise.all([
     remember(`record ${rule.repository} ${digest}`, () => signedRecord(rule, digest, fetchImpl), now),
     rule.kind === 'published-release'

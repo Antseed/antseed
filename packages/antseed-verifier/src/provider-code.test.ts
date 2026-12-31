@@ -232,6 +232,24 @@ describe('withProviderCode (seller)', () => {
     expect(await checkProviderCode(published, out, signer.rtmr3)).toHaveProperty('runs')
   })
 
+  it('asks again, a few times at most, when the deployment file is of another release than the quote', async () => {
+    const boot = publicBoot(zeroG)
+    const other = zeroGApp(`# other release\n${ZERO_G_COMPOSE}`)
+    const prove = async (files: string[], now: number) => {
+      let calls = 0
+      const log = vi.fn()
+      const fetchImpl = web(boot, { 'app-compose': () => answer(files[Math.min(calls++, files.length - 1)]) })
+      return { out: decodeTeeTdxEvidence(await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, log, { fetchImpl, now })), calls, log }
+    }
+    const never = await prove([other], 0)
+    expect(never.out.code).toBeUndefined()
+    expect(never.calls).toBe(3)
+    expect(never.log).toHaveBeenCalledWith(expect.stringMatching(/not the one the provider booted/))
+    const second = await prove([other, boot.appCompose], 61_000)
+    expect(await checkProviderCode(published, second.out, boot.rtmr3)).toHaveProperty('runs')
+    expect(second.calls).toBe(2)
+  })
+
   it('finds a release that is not on the first page', async () => {
     const composeFile = `# older\n${ZERO_G_COMPOSE}`
     const boot = { ...publicBoot(zeroG), ...bootOf(zeroGApp(composeFile)) }

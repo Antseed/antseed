@@ -74,6 +74,15 @@ describe('the seller image digest', () => {
 })
 
 describe('lookupCache', () => {
+  it('shares one retry among callers that find the same expired failure', async () => {
+    const remember = lookupCache(2)
+    let lookups = 0
+    const lookup = async () => { if (++lookups === 1) throw new Error('down'); return 'found' }
+    await expect(remember('a', lookup, 0, 1_000)).rejects.toThrow('down')
+    expect(await Promise.all([1, 2, 3].map(() => remember('a', lookup, 2_000, 1_000)))).toEqual(['found', 'found', 'found'])
+    expect(lookups).toBe(2)
+  })
+
   it('drops the least recently used key, and does not touch the seller image records', async () => {
     const digest = `sha256:${'7'.repeat(64)}`
     let calls = 0

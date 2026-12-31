@@ -7,6 +7,7 @@ import type { ClaimResult } from './antseed-node-types.js'
 import { checkProviderCode, type PublishedReleaseRule } from './provider-code.js'
 import { publicBoot } from './provider-code.fixture.js'
 import prover from './prover.js'
+import { verifyReportData } from './report-data.js'
 import { MAX_ATTEST_RESPONSE_BYTES, decodeAttestResponse, encodeAttestRequest } from './shared.js'
 
 vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
@@ -104,6 +105,20 @@ describe('prover: proof of the provider\'s code', () => {
     const { evidence, bound } = await attest()
     expect(await checkProviderCode(rule, evidence, signer.rtmr3)).toHaveProperty('runs')
     expect(bound.ok).toBe(true)
+  })
+
+  it('has no genuine Phala quote to prove without the aci adapter', async () => {
+    const boot = serve(async (record) => new Response(JSON.stringify({ attestations: [{ bundle: record }] })))
+    const quoted = ({ quote }: { quote: Uint8Array }) => Buffer.from(quote).includes(Buffer.from(boot.rtmr3))
+    expect(quoted((await attest()).evidence)).toBe(true)
+    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_ADAPTER', '')
+    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL', `${phala!.origins[0]}/v1/aci/attestation?nonce={nonce}`)
+    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_TEE_FIELD', 'attestation.evidence.quote')
+    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_BINDING_SCHEME', 'aci-keyset-v1')
+    vi.stubEnv('ANTSEED_VERIFIER_PROVIDER_BINDING_PUBKEY_FIELD', 'workload_keyset_digest')
+    const { evidence } = await attest()
+    expect(quoted(evidence)).toBe(false)
+    expect(verifyReportData('aci-keyset-v1', new Uint8Array(64), nonce, evidence.binding!.ingredients)).toMatch(/requires keysetDigest/)
   })
 
   it('leaves it out when the response would be too large for the buyer', async () => {

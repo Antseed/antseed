@@ -5,6 +5,7 @@ import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bo
 import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence, tdxConfigKey } from './caps/tee-tdx.js'
 import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
 import { claimsConfigKey } from './caps/provider-claims.js'
+import { instanceHeader } from './approved-providers.js'
 import { withProviderCode, type ProviderReport } from './provider-code.js'
 import { loadAdapter } from './adapters/index.js'
 import {
@@ -142,6 +143,8 @@ function baseConfig(): Record<string, string> {
   if (provUrl) {
     cfg[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'source')] = 'http'
     cfg[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'url')] = provUrl
+    const header = instanceHeader(provUrl)
+    if (header) cfg[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'instanceHeader')] = header
     cfg[tdxConfigKey(PROVIDER_TEE_CAP_ID, 'field')] = process.env[PROVIDER_TEE_FIELD]?.trim() || 'quote'
     // Optional: declare the provider's frozen report_data scheme so the buyer verifies the
     // provider quote is bound to this round and instance (e.g. Chutes' nonce-pubkey-sha256-v1).

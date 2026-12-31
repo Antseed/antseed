@@ -237,6 +237,9 @@ export function lookupCache(max: number) {
       cache.delete(key)
       cache.set(key, hit)
       if (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false))) return hit.value as Promise<T>
+      // Another caller may have started the retry while this one waited.
+      const newer = cache.get(key)
+      if (newer && newer !== hit) return newer.value as Promise<T>
     }
     const value = lookup()
     value.catch(() => undefined)

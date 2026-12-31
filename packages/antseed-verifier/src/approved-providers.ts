@@ -28,6 +28,9 @@ export const APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
     mrtd: DSTACK_MRTD,
     rtmr1: '21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a',
     rtmr2: 'd234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6',
+    // Its report holds a hex quote bound to a keyset digest. Only the `aci` adapter reads those, and it
+    // passes on the boot log and deployment file from the same report. Through the evidence URL setting
+    // this provider's quote is not genuine to a buyer in the first place, so there is no code to prove.
     code: {
       kind: 'signed-release',
       repository: 'Dstack-TEE/private-ai-gateway',
@@ -59,8 +62,9 @@ export const APPROVED_PROVIDERS: readonly ApprovedProvider[] = [
   },
 ]
 
-/** The instance id an approved provider's response names in its headers, if it does. */
-export function providerInstance(origin: string, headers: Headers): string | undefined {
+/** The response header in which the approved provider behind `url` names the instance that answered, if it has one. */
+export function instanceHeader(url: string): string | undefined {
+  const origin = URL.canParse(url) ? new URL(url).origin : ''
   const rule = APPROVED_PROVIDERS.find((p) => p.origins.includes(origin))?.code
-  return rule?.kind === 'published-release' ? headers.get(rule.instanceHeader) ?? undefined : undefined
+  return rule?.kind === 'published-release' ? rule.instanceHeader : undefined
 }
