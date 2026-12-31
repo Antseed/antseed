@@ -136,6 +136,32 @@ test('the longest answered request counts, and a request that was itself answere
   assert.equal(new DerivedAffinity().routeFor(turnOf(asked)), null)
 })
 
+test('an answer that several sellers gave to one request goes back to none of them', () => {
+  const hi = { messages: [user('Hi')] }
+  const next = { messages: [user('Hi'), assistant('Hello!'), user('Go on')] }
+  const say = (text: string) => replyOf({ choices: [{ message: assistant(text) }] }).answerDigests()
+  const routedTo = (...routes: SellerRoute[]) => {
+    const affinity = new DerivedAffinity()
+    for (const route of routes) affinity.record(turnOf(hi), say('Hello!'), route)
+    return { affinity, peerId: affinity.routeFor(turnOf(next))?.peerId ?? null }
+  }
+  const [first, second] = [routeTo('first'), routeTo('second')]
+  assert.equal(routedTo(first, second).peerId, null)
+  assert.equal(routedTo(first, second, second).peerId, null, 'it stays unknown whose it is')
+  assert.equal(routedTo(first, { ...first, provider: 'other' }).peerId, null)
+  assert.equal(routedTo(first, { ...first, serviceId: 'other-model' }).peerId, null)
+  assert.equal(routedTo(first, { ...first, peerId: 'First' }).peerId, 'First', 'one seller, however its id is written')
+
+  const { affinity } = routedTo(first, second)
+  // More answers to the same opening push out neither seller alone.
+  for (let n = 0; n < 7; n += 1) affinity.record(turnOf(hi), say(`Hello ${n}`), second)
+  assert.equal(affinity.routeFor(turnOf(next)), null)
+  assert.equal(affinity.routeFor(turnOf({ messages: [user('Hi'), assistant('Hello 0'), user('Go on')] }))?.peerId, 'second')
+  // The next answer tells the conversations apart again.
+  affinity.record(turnOf(next), say('Done'), first)
+  assert.equal(affinity.routeFor(turnOf({ messages: [...next.messages, assistant('Done'), user('Thanks')] }))?.peerId, 'first')
+})
+
 test('one opening keeps 8 answers, and a turn takes the place of the one it continues', () => {
   const affinity = new DerivedAffinity()
   const say = (text: string) => replyOf({ choices: [{ message: assistant(text) }] })

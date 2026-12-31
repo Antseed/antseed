@@ -1130,8 +1130,9 @@ function pickStoredOwner(owners: readonly StoredOwner[], peerId: string | null, 
  * can. The keys of a gateway share the sellers' upstream accounts, which would
  * use anything stored there, whoever names it. So a key continues only a
  * response this buyer knows it got (`owner`). It never names a stored
- * conversation, which the gateway has no call to make, nor a stored item or
- * file, which the buyer doesn't keep a record of.
+ * conversation or prompt, or something a tool uses, which the gateway has no
+ * call to make, nor a stored item or file, which the buyer doesn't keep a
+ * record of.
  */
 function unownedReference(body: Record<string, unknown> | null, owner: StoredOwner | null): (() => DispatchFailure) | null {
   const field = storedReference(body)
@@ -1140,6 +1141,8 @@ function unownedReference(body: Record<string, unknown> | null, owner: StoredOwn
     body: ['invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.'],
     conversation: ['unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.'],
     input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item or file (an item_reference, an image_generation_call without its result, or a file_id). Send every item of "input" whole instead, and a file as its data or URL.'],
+    tools: ['unsupported_parameter', 'An API key of this gateway can\'t use a file, vector store, container or skill stored at a provider in "tools". Send a file in "input" as its data or URL instead, and let a tool make its own container.'],
+    prompt: ['unsupported_parameter', 'An API key of this gateway can\'t use a stored prompt. Send its text in "instructions" or "input" instead.'],
     previous_response_id: ['previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.'],
   }[field]
   return () => {
@@ -2776,7 +2779,8 @@ export class BuyerProxy {
   ): boolean {
     const isLimited = ({ provider, serviceId }: PeerProtocolRoutePlan): boolean =>
       this._isRateLimited(request.headers[BUYER_IDENTITY_HEADER], peer.peerId, provider, serviceId, this._now())
-    if (isLimited(usual) !== isLimited(remembered)) return isLimited(remembered)
+    const rememberedIsLimited = isLimited(remembered)
+    if (isLimited(usual) !== rememberedIsLimited) return rememberedIsLimited
     const priceOf = ({ provider, serviceId }: PeerProtocolRoutePlan): number => {
       const offer = serviceId ? findExactAdvertisedServiceOffer(peer, provider, serviceId, true) : null
       return (offer && modelRouteTotalPrice(offer)) ?? Infinity

@@ -10,6 +10,7 @@ import { createGunzip, createGzip } from 'node:zlib'
 import Database from 'better-sqlite3'
 import { DEFAULT_BUYER_IDENTITY, deriveScryptKey } from '@antseed/node'
 import { buyerIdentityAddress, listBuyerIdentities, loadDefaultBuyerIdentity, storedDefaultIdentityAddress } from '../buyer-identities/store.js'
+import { STORED_RESPONSES_DB_FILE } from '../proxy/stored-responses.js'
 import { sameAddress, type BuyerAddressBook } from './services/wallet-address.js'
 import { CONSOLE_LOCATION_SETTING, readConsoleLocation, type ConsoleLocation } from './console-location.js'
 import { clearRecoveryTokens } from './console-recovery.js'
@@ -264,6 +265,9 @@ export async function exportGatewayBundle(options: ExportOptions): Promise<Expor
       if (identity.keyFrom) warnings.push(`Wallet "${identity.name}" reads its key from ${identity.keyFrom}; that key is not in the bundle. Provide the same ${identity.keyFrom.split(':')[0]} on the server.`)
     }
     if (existsSync(configPath)) entries.push({ path: CONFIG, file: configPath })
+    if (existsSync(join(dataDir, STORED_RESPONSES_DB_FILE))) {
+      warnings.push('Stored responses are not in the bundle: a client that continues one by previous_response_id gets 400 previous_response_not_found on the server. Let such conversations finish before you move, or have the client send the whole conversation then.')
+    }
 
     const location = readConsoleLocationFrom(snapshotDb)
     const manifest: BundleManifest = {

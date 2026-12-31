@@ -1,7 +1,7 @@
 import { isModelItem, type DerivedSession } from './conversation-identity.js'
 import { Answer, asList, asText, ReadLimit } from './model-answer.js'
 import { asObject, type AnswerListener } from './response-quality.js'
-import type { SellerRoute } from './seller-route.js'
+import { isSameRoute, type SellerRoute } from './seller-route.js'
 
 /**
  * Which seller gave an answer. A request of a client that names no session (a
@@ -31,7 +31,8 @@ type Answered = {
    */
   first: string
   answer: string
-  route: SellerRoute
+  /** Null when several routes gave this answer to this request: nothing tells whose conversation a later turn continues. */
+  route: SellerRoute | null
 }
 
 export class DerivedAffinity {
@@ -40,7 +41,7 @@ export class DerivedAffinity {
   /** What `continued` found when a turn was routed, for when its reply is recorded. */
   private readonly continuedBy = new WeakMap<DerivedSession, { answered: Answered | undefined }>()
 
-  /** Where the answer this turn sends back was given; null when it continues none this buyer knows. Only a preference: any seller can take the turn. */
+  /** Where the answer this turn sends back was given; null when it continues none this buyer knows, or one that several routes may have given. Only a preference: any seller can take the turn. */
   routeFor(session: DerivedSession): SellerRoute | null {
     return this.continued(session)?.route ?? null
   }
@@ -59,7 +60,11 @@ export class DerivedAffinity {
     const continued = this.continued(session)
     const others = known.filter((entry) => (entry !== continued || entry.request === history[0])
       && !(entry.request === request && answers.includes(entry.answer)))
-    setNewest(this.sessions, id, [...others, ...answers.map((answer) => ({ request, first, answer, route }))].slice(-MAX_ANSWERS_PER_SESSION), MAX_SESSIONS)
+    const routeOf = (answer: string): SellerRoute | null => {
+      const earlier = known.find((entry) => entry.request === request && entry.answer === answer)
+      return !earlier || (earlier.route && isSameRoute(earlier.route, route)) ? route : null
+    }
+    setNewest(this.sessions, id, [...others, ...answers.map((answer) => ({ request, first, answer, route: routeOf(answer) }))].slice(-MAX_ANSWERS_PER_SESSION), MAX_SESSIONS)
   }
 
   /**

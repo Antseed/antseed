@@ -426,6 +426,36 @@ test('an input names something stored when a file id is anywhere in an item, how
   ]) assert.equal(named(item), null, JSON.stringify(item))
 })
 
+test('a request names something stored when a tool the upstream runs, or its prompt, does; a client\'s own tools never do', () => {
+  const byTool = (tool: unknown): string | null => storedReference({ input: 'Hi', tools: [{ type: 'web_search' }, tool] })
+  const byFoundTool = (tool: unknown): string | null => storedReference({ input: [{ type: 'tool_search_output', call_id: 'call_1', tools: [tool] }] })
+  const deep = Array.from({ length: 200 }).reduce<unknown>((inner) => ({ inner }), 'text')
+  for (const tool of [
+    { type: 'file_search', vector_store_ids: ['vs_1'] },
+    { type: 'code_interpreter', container: 'cntr_1' }, { type: 'code_interpreter', container: { type: 'auto', file_ids: ['file-1'] } },
+    { type: 'image_generation', input_image_mask: { file_id: 'file-1' } },
+    { type: 'shell', environment: { type: 'container_reference', container_id: 'cntr_1' } }, { type: 'shell', environment: { type: 'container_auto', file_ids: ['file-1'] } },
+    { type: 'shell', environment: { type: 'container_auto', skills: [{ type: 'skill_reference', skill_id: 'skill_1' }] } },
+    { type: 'some_new_tool', source: [{ file_id: 'file-1' }] }, { vector_store_ids: ['vs_1'] },
+    { type: 'namespace', name: 'crm', tools: [{ type: 'file_search', vector_store_ids: ['vs_1'] }] }, { type: 'web_search', filters: deep },
+  ]) assert.deepEqual([byTool(tool), byFoundTool(tool)], ['tools', 'input'], JSON.stringify(tool).slice(0, 200))
+
+  const parameters = { type: 'object', properties: { file_id: { type: 'string' }, container: { type: 'string', default: 'x' }, vector_store_ids: { type: 'array' } }, required: ['file_id'] }
+  for (const tool of [
+    { type: 'function', name: 'read', parameters }, { type: 'custom', name: 'patch', format: { type: 'text' } }, { type: 'namespace', name: 'crm', tools: [{ type: 'function', name: 'read', parameters }] },
+    { type: 'mcp', server_label: 'files', server_url: 'https://example.com/mcp', headers: { container_id: 'mine' } }, { type: 'web_search', filters: { allowed_domains: ['example.com'] } },
+    { type: 'code_interpreter', container: { type: 'auto', memory_limit: '4g' } }, { type: 'code_interpreter', container: { type: 'auto', file_ids: [] } },
+    { type: 'image_generation', input_image_mask: { image_url: 'data:image/png;base64,AA==', file_id: null } },
+    { type: 'shell', environment: { type: 'local', skills: [{ name: 'a', description: 'b', path: '/c' }] } }, { type: 'shell', environment: { type: 'container_auto' } },
+  ]) assert.deepEqual([byTool(tool), byTool({ ...tool, description: 'a file_id' })], [null, null], JSON.stringify(tool))
+  assert.equal(byFoundTool({ type: 'function', name: 'read', parameters }), null)
+
+  assert.equal(storedReference({ input: 'Hi', prompt: { id: 'pmpt_1' } }), 'prompt')
+  for (const prompt of [undefined, null, '', {}]) assert.equal(storedReference({ input: 'Hi', prompt, tools: null }), null)
+  // Beside a response of the key's own too.
+  assert.equal(storedReference({ input: 'Hi', previous_response_id: 'resp_1', tools: [{ type: 'file_search', vector_store_ids: ['vs_1'] }] }), 'tools')
+})
+
 test('a request with no identity gets a session id derived from its opening, bound to the buyer', () => {
   const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null, keyScope: null }
   const id = (body: Record<string, unknown>, s = scope) => deriveSession(body, s)?.id ?? null

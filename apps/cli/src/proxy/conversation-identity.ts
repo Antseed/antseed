@@ -367,7 +367,8 @@ export function storedContinuation(body: Record<string, unknown> | null): Stored
 /**
  * Whether an item of a Responses `input` names something stored instead of being
  * sent whole: an `item_reference`, whose type may be left out, a generated
- * image without its data, or an item with a stored file in it. The only other
+ * image without its data, an item with a stored file in it, or a list of tools
+ * found by a search with one that uses something stored. The only other
  * item that may leave out its type is a message, which has a role and content.
  * What is no item at all counts too: nothing tells what an upstream makes of it.
  */
@@ -378,7 +379,7 @@ function isStoredItem(item: unknown): boolean {
   const namesItem = type
     ? type === 'item_reference' || (type === 'image_generation_call' && (typeof result !== 'string' || !result))
     : id != null && (typeof role !== 'string' || !role || content == null)
-  return namesItem || namesFile(item)
+  return namesItem || namesFile(item) || (type === 'tool_search_output' && namesResource((item as Record<string, unknown>)['tools'], 0, true))
 }
 
 /** Deeper than any input item goes. */
@@ -423,6 +424,29 @@ function namesFile(value: unknown, depth = 0, fileId: FileIdMeaning = 'file'): b
   })
 }
 
+/** Tools that bring all they use: the client runs them, or a server the request names. Their fields are the client's own. */
+const SELF_CONTAINED_TOOLS = new Set<unknown>(['function', 'custom', 'mcp'])
+/** Fields of the tools an upstream runs itself that name what its account stored. */
+const RESOURCE_FIELDS = new Set(['file_id', 'file_ids', 'vector_store_ids', 'container_id', 'skill_id'])
+
+/**
+ * Whether one of a request's `tools` uses what an upstream stored: a file, a
+ * vector store, a container or a skill, at any depth. A `container` is an id
+ * when it is text, and else says how to make one. What is nested too deep to
+ * read counts too.
+ */
+function namesResource(value: unknown, depth: number, isTool: boolean): boolean {
+  if (!value || typeof value !== 'object') return false
+  if (depth > MAX_ITEM_DEPTH) return true
+  if (Array.isArray(value)) return value.some((entry) => namesResource(entry, depth + 1, isTool))
+  if (isTool && SELF_CONTAINED_TOOLS.has((value as Record<string, unknown>)['type'])) return false
+  return Object.entries(value).some(([name, field]: [string, unknown]) => {
+    const isId = RESOURCE_FIELDS.has(name) || (name === 'container' && typeof field === 'string')
+    if (isId) return Array.isArray(field) ? field.length > 0 : Boolean(field)
+    return namesResource(field, depth + 1, name === 'tools')
+  })
+}
+
 /**
  * The field by which a Responses request may use what an upstream stored, or
  * null. Wider than `storedContinuation`, for a gateway whose keys share one
@@ -430,11 +454,13 @@ function namesFile(value: unknown, depth = 0, fileId: FileIdMeaning = 'file'): b
  * can't be read, which could name anything. `previous_response_id` only when
  * it is the only one: a key may use that one, for a response of its own.
  */
-export function storedReference(body: Record<string, unknown> | null): 'body' | 'conversation' | 'input' | 'previous_response_id' | null {
+export function storedReference(body: Record<string, unknown> | null): 'body' | 'conversation' | 'input' | 'tools' | 'prompt' | 'previous_response_id' | null {
   if (!body) return 'body'
   if (body['conversation']) return 'conversation'
   const input = body['input'] ?? ''
   if (Array.isArray(input) ? input.some(isStoredItem) : typeof input !== 'string') return 'input'
+  if (namesResource(body['tools'], 0, true)) return 'tools'
+  if ((body['prompt'] as { id?: unknown } | null | undefined)?.id) return 'prompt'
   return body['previous_response_id'] ? 'previous_response_id' : null
 }
 

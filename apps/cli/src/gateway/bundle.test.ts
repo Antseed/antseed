@@ -12,6 +12,7 @@ import { allowedBundlePath, BUNDLE_MAGIC, BundleError, exportGatewayBundle, impo
 import { CONSOLE_LOCATION_SETTING, readConsoleLocation } from './console-location.js'
 import { createRecoveryLink } from './console-recovery.js'
 import { GatewayStore } from './store.js'
+import { STORED_RESPONSES_DB_FILE, StoredResponses } from '../proxy/stored-responses.js'
 
 const FAST_KDF = { N: 2 ** 14, r: 8, p: 1 }
 const PASSWORD = 'correct horse battery'
@@ -85,6 +86,7 @@ test('export → import round trip restores keys, members, wallets and channels;
       'config/config.json', 'data/buyer-identities/ws-alpha/identity.key', 'data/gateway/gateway.db', 'data/identity.key', 'data/payments/sessions.db',
     ])
     assert.equal(exported.summary.activeKeys, 1)
+    assert.deepEqual(exported.warnings, [])
     assert.ok(readdirSync(f.root).every((name) => !name.includes('.export-') && !name.includes('.partial-')), 'no staging left behind')
     await assert.rejects(exportFixture(f), /already exists/)
     await exportFixture(f, { force: true })
@@ -286,6 +288,19 @@ test('the database snapshot is consistent while a gateway keeps writing', async 
     }
   } finally {
     await worker.terminate()
+    f.cleanup()
+  }
+})
+
+test('export warns that stored responses stay behind, and leaves them out', async () => {
+  const f = fixture()
+  try {
+    new StoredResponses(join(f.source.dataDir, STORED_RESPONSES_DB_FILE)).close()
+    const { warnings, files } = await exportFixture(f)
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /not in the bundle.*previous_response_id.*400 previous_response_not_found.*whole conversation/)
+    assert.ok(files.every((file) => !file.includes('stored-responses')))
+  } finally {
     f.cleanup()
   }
 })

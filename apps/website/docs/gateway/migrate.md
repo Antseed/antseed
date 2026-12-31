@@ -7,7 +7,7 @@ sidebar_label: Move to a server
 
 # Move a local gateway to a server
 
-A gateway started with `antseed gateway start` on your computer only works while that computer is on, and other machines can't reach it. Moving it to a server keeps everything: API keys (they keep working), members, workspaces, routing policies, presets, usage history, wallets and open payment channels. Your apps only need the new base URL.
+A gateway started with `antseed gateway start` on your computer only works while that computer is on, and other machines can't reach it. Moving it to a server keeps everything: API keys (they keep working), members, workspaces, routing policies, presets, usage history, wallets and open payment channels. Your apps only need the new base URL, but Responses API conversations continued by `previous_response_id` [start over](#stored-responses).
 
 The console shows organization owners and admins a banner while the gateway has no public address ("This gateway runs on this computer…"). Its **Move to a server (recommended)** button opens a page with these same steps and copyable commands. The console only shows commands: the bundle with the wallet keys is made and restored by the CLI and never passes through the browser.
 
@@ -81,6 +81,15 @@ It takes the same `--password-file` and `--force` (move an existing data dir and
 - **Wallets whose key comes from `--key-from env:…` or `file:…`.** Their keys are not in the bundle, and export warns about each one. Provide the same variable or file on the server.
 - **A default wallet encrypted by the desktop app** (`identity.enc`, protected by the OS keychain). The CLI can't read it, so export stops. Export the private key from the desktop app, save it as `identity.key` in the data dir, and export again.
 - **Wallet keys encrypted with `ANTSEED_PASSPHRASE`** are copied as they are, still encrypted. The server needs the same passphrase.
+
+### Stored responses
+
+The bundle does not carry the buyer's record of which provider stored a response (`stored-responses.db`), and export warns about it. A client that continues a conversation with a `previous_response_id` from before the move gets `400 previous_response_not_found` on the server.
+
+- **Before you move**, let such conversations finish.
+- **Or have the client handle the error**: send the whole conversation in `input` without `previous_response_id`, then chain from the new response.
+
+Clients that send the whole conversation with each request are not affected.
 
 ## Sign in after the move
 

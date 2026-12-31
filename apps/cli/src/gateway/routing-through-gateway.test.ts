@@ -498,6 +498,35 @@ test('a key uses only a response it got itself, and nobody is asked for anything
   }
 })
 
+test('what a tool or a prompt has stored at a seller\'s upstream is never asked for with a key, and a client\'s own tool is', async (t) => {
+  const ctx = await setup(t, { native: true })
+  const keys = ['one', 'two'].map((label) => ctx.store.createKey({ label, limits: NO_LIMITS, expiresAt: null, routingPolicy: null }).secret)
+  const refused: Array<[param: string, fields: Record<string, unknown>]> = [
+    ['tools', { tools: [{ type: 'file_search', vector_store_ids: ['vs_1'] }] }],
+    ['tools', { tools: [{ type: 'code_interpreter', container: 'cntr_1' }] }],
+    ['tools', { tools: [{ type: 'code_interpreter', container: { type: 'auto', file_ids: ['file-1'] } }] }],
+    ['tools', { tools: [{ type: 'image_generation', input_image_mask: { file_id: 'file-1' } }] }],
+    ['prompt', { prompt: { id: 'pmpt_1' } }],
+  ]
+  const routes: Array<[model: string, headers: Record<string, string>]> = [['gpt-5', {}], ['gpt-5', { 'x-antseed-pin-peer': first.peerId }], [ROUTER_MODEL, {}]]
+  for (const [param, fields] of refused) {
+    for (const secret of keys) {
+      for (const [model, headers] of routes) {
+        const res = await ctx.call(secret, '/v1/responses', { model, input: 'Sum it up.', ...fields }, headers)
+        assert.deepEqual([res.status, res.json?.error?.code, res.json?.error?.param, ctx.sent.length], [400, 'unsupported_parameter', param, 0], `${JSON.stringify(fields)}, ${model} ${JSON.stringify(headers)}`)
+      }
+    }
+  }
+  const tools = [{ type: 'function', name: 'read', parameters: { type: 'object', properties: { file_id: { type: 'string' } }, required: ['file_id'] } }]
+  for (const secret of keys) assert.equal((await ctx.call(secret, '/v1/responses', { model: 'gpt-5', input: 'Sum it up.', tools })).status, 200)
+  assert.deepEqual(ctx.sent.map(({ body }) => body?.['tools']), [tools, tools])
+  // A direct call has no key to keep apart.
+  const direct = await fetch(`http://127.0.0.1:${ctx.buyerPort}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5', input: 'Sum it up.', ...refused[0]![1] }),
+  })
+  assert.deepEqual([direct.status, ctx.sent.length], [200, 3])
+})
+
 test('a file stored at a seller\'s upstream is never asked for with a key, whether a message or a tool output names it', async (t) => {
   const ctx = await setup(t, { native: true })
   const { secret } = ctx.store.createKey({ label: 'one', limits: NO_LIMITS, expiresAt: null, routingPolicy: null })
