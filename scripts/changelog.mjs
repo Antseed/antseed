@@ -337,14 +337,17 @@ export async function planPackages(changelog, publishable, isOnNpm = onNpm) {
 
 const run = (command, args) => execFileSync(command, args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 
-/** `(#number, @author)` of the merged pull request that added a file; a bot is not named. Null when it can't be read. */
+/**
+ * `(#number, @author)` of the merged pull request that added a file; a bot is not named. Empty when no merged pull
+ * request added it, and null when `git` or `gh` can't be asked.
+ */
 export function pullTag(name, exec = run) {
   try {
-    const commit = exec('git', ['log', '--diff-filter=A', '-1', '--format=%H', '--', name]);
-    if (!commit) return null;
+    const commit = exec('git', ['--literal-pathspecs', 'log', '--diff-filter=A', '-1', '--format=%H', '--', name]);
+    if (!commit) return '';
     const pull = exec('gh', ['api', `repos/${REPO}/commits/${commit}/pulls`, '-q',
       'map(select(.merged_at != null and .base.ref == "main")) | first | select(. != null) | "\\(.number) \\(.user.type) \\(.user.login)"']);
-    if (!pull) return null;
+    if (!pull) return '';
     const [number, type, login] = pull.split(' ');
     return type === 'Bot' ? `(#${number})` : `(#${number}, @${login})`;
   } catch {
@@ -371,15 +374,17 @@ async function cut({ desktop, date = localDate() }) {
     release = await planPackages(changelog, publishablePackages());
   }
 
-  const tags = new Map(files.map(({ name }) => [name, pullTag(name)]).filter(([, tag]) => tag));
+  const tags = new Map(files.map(({ name }) => [name, pullTag(name)]));
   const result = cutChangelog(changelog, files, release, date, tags);
   writeFileSync(join(root, 'CHANGELOG.md'), result.changelog);
   for (const { name, text } of result.files) {
     if (text === null) rmSync(join(root, name));
     else writeFileSync(join(root, name), text);
   }
-  const untagged = files.filter(({ name }) => !tags.has(name));
-  if (untagged.length > 0) console.log(`No pull request found, so no tag: ${untagged.map(({ name }) => name).join(', ')}`);
+  for (const [reason, value] of [['No merged pull request added', ''], ['Could not ask git or gh about', null]]) {
+    const untagged = [...tags].filter(([, tag]) => tag === value).map(([name]) => name);
+    if (untagged.length > 0) console.log(`${reason}, so no tag: ${untagged.join(', ')}`);
+  }
   console.log(`Cut ${desktop ? `desktop ${release.desktop}` : release.packages.map(({ name, version }) => `${name}@${version}`).join(', ')}.`);
   if (result.waiting.length > 0) {
     console.log('Left for a later release:');

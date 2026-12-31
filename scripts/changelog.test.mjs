@@ -307,7 +307,7 @@ test('a tag names the merged pull request and its author, no bot, and nothing wh
   const answers = (pull) => (command) => (command === 'git' ? 'abc123' : pull);
   assert.equal(pullTag('changelog.d/a.md', answers('12 User someone')), '(#12, @someone)');
   assert.equal(pullTag('changelog.d/a.md', answers('13 Bot renovate[bot]')), '(#13)');
-  assert.equal(pullTag('changelog.d/a.md', answers('')), null);
-  assert.equal(pullTag('changelog.d/a.md', () => ''), null);
+  assert.equal(pullTag('changelog.d/a.md', answers('')), '');
+  assert.equal(pullTag('changelog.d/a.md', () => ''), '');
   assert.equal(pullTag('changelog.d/a.md', () => { throw new Error('offline'); }), null);
 });
