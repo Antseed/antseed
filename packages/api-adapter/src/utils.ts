@@ -702,7 +702,7 @@ export function chatReasoningText(message: Record<string, unknown>): string {
 
 /** Whether a Chat Completions message or stream delta carries reasoning apart from its content, readable or encrypted. */
 export function carriesChatReasoning(message: Record<string, unknown>): boolean {
-  return message.reasoning_encrypted === true || chatReasoningField(message).length > 0;
+  return message.reasoning_encrypted === true || hasReasoningText(chatReasoningField(message));
 }
 
 function chatReasoningField(message: Record<string, unknown>): string {
@@ -1061,11 +1061,13 @@ const TAG_IN_SENTENCE = /^(?:[ \t]+\S|[:;,.!?…–—：；，。、！？\p{Pe
  * text and stays, as does one that a sentence goes on after (`</think> closes a block.`, `</think>: the end`): a
  * leaked tag has the answer or a line break right behind it. `push` takes the content alone and holds a tag back
  * until more of it comes. `flush`, when none will, gives up what is held: a tag nothing followed is the answer
- * itself, unless the answer has more than its content (`hasMore`: a tool call or a refusal).
+ * itself, unless the answer has more than its content (`hasMore`: a tool call or a refusal). `held` tells a
+ * whole tag from a part of one.
  */
 export function createLeakedThinkCloserFilter(): {
   push(delta: string, reasoned: boolean): string;
   flush(hasMore: boolean): string;
+  held(): 'tag' | 'part' | null;
 } {
   let held = '';
   let settled = false;
@@ -1094,6 +1096,7 @@ export function createLeakedThinkCloserFilter(): {
       settled = true;
       return hasMore && closerOf(text) ? '' : text;
     },
+    held: () => (held.length === 0 ? null : closerOf(held) ? 'tag' : 'part'),
   };
 }
 
@@ -1194,8 +1197,8 @@ export function createChatStreamParser(
           finishReason = firstChoice.finish_reason;
         }
 
-        if (delta && carriesChatReasoning(delta)) {
-          reasoned = true;
+        if (delta) {
+          reasoned ||= carriesChatReasoning(delta);
           onReasoningDelta(delta, chatReasoningField(delta));
         }
 
