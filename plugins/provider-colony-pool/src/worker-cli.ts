@@ -9,6 +9,7 @@ import { generateWorkerEncryptionKey, type WorkerEncryptionKey } from '@antseed/
 import { parseWorkerModels, PoolWorker, queryWorkerStats, type LocalChat } from './worker.js';
 import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
+import { sealedService } from './sealed-service.js';
 import { ALWAYS_WINDOW, ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
 import { applyRamOnly, resolveRamOnly } from './engine/ram-ledger.js';
 import { externalReadinessProbe } from './engine/readiness-probe.js';
@@ -28,7 +29,14 @@ Options:
                         pinned revision; reported to the pool, which may require it
   --base-url <url>      Local model server (default http://127.0.0.1:8080); one on
                         another machine needs https, since it gets decrypted prompts.
-                        Ignored with --tensorfold-binary
+                        Ignored with --tensorfold-binary and --sealed-service
+  --sealed-service <host:port>
+                        Relay to a sealed inference service (Antseed/spark-seal)
+                        that holds the decryption key: this worker certifies its
+                        key and passes requests and answers on without being
+                        able to read them. Free requests only. Buyers do not yet
+                        check the service's TPM evidence through the pool, so the
+                        pool alone proves nothing about it
   --tensorfold-binary <path>
                         Run this TensorFold binary (a file path, not looked up on
                         PATH) as the local engine instead of --base-url, reached
@@ -143,6 +151,7 @@ async function main(): Promise<void> {
       services: { type: 'string' },
       models: { type: 'string' },
       'base-url': { type: 'string', default: 'http://127.0.0.1:8080' },
+      'sealed-service': { type: 'string' },
       concurrency: { type: 'string', default: '1' },
       'key-file': { type: 'string', default: join(homedir(), '.antseed-worker', 'key') },
       'rpc-url': { type: 'string' },
@@ -201,6 +210,11 @@ async function main(): Promise<void> {
   const log = (line: string): void => console.log(line);
 
   if (values['ram-only'] && values['allow-paid-channels']) throw new Error('--ram-only and --allow-paid-channels conflict: pick one');
+  const sealed = values['sealed-service'] === undefined ? undefined : sealedService(values['sealed-service']);
+  if (sealed) {
+    const conflicting = (['tensorfold-binary', 'readiness-url', 'allow-paid-channels'] as const).filter((name) => values[name]);
+    if (conflicting.length > 0) throw new Error(`--sealed-service cannot be used with --${conflicting.join(' or --')}`);
+  }
   let tensorFoldOptions: Pick<TensorFoldEngineOptions, 'binaryPath' | 'expectedSha256' | 'model' | 'extraArgs'> | undefined;
   if (values['tensorfold-binary'] !== undefined) {
     if (!values['tensorfold-sha256']) throw new Error('--tensorfold-binary needs --tensorfold-sha256');
@@ -250,25 +264,29 @@ async function main(): Promise<void> {
         if (capabilities.ready) log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
         return capabilities.ready;
       };
+    } else if (sealed) {
+      // Also before the first join: the worker starts paused until the service serves.
+      isReady = async () => (await sealed.key().catch(() => ({ serving: false }))).serving;
     } else if (values['readiness-url'] !== undefined) {
       isReady = externalReadinessProbe(values['readiness-url']);
     }
 
-    const ramOnly = resolveRamOnly({
+    const ramOnly = sealed !== undefined || resolveRamOnly({
       usingTensorFoldEngine: engine !== undefined,
       ramOnlyFlag: values['ram-only']!,
       allowPaidChannelsFlag: values['allow-paid-channels']!,
     });
-    if (ramOnly) log('--ram-only: refusing paid, channel-bound buyer requests; pass --allow-paid-channels to accept them');
+    if (sealed) log('--sealed-service: free requests only; refusing paid, channel-bound buyer requests');
+    else if (ramOnly) log('--ram-only: refusing paid, channel-bound buyer requests; pass --allow-paid-channels to accept them');
 
     const poolWorker = new PoolWorker(applyRamOnly({
       poolUrl: values.pool,
-      ...(chat ? { chat } : { baseUrl: values['base-url']! }),
+      ...(chat ? { chat } : sealed ? {} : { baseUrl: values['base-url']! }),
       refreshSchedule: () => scheduler?.evaluateNow(),
       services,
       ...(Object.keys(models).length > 0 ? { models } : {}),
       privateKey: loadOrCreateKey(values['key-file']!),
-      encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
+      ...(sealed ? { sealedService: sealed } : { encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`) }),
       channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
       channelsDomain: workerChannelsDomain(values['chain-id']!, values['channels-address']),
       poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url'], values['channels-address']),

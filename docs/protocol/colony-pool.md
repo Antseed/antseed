@@ -1177,6 +1177,30 @@ key.
 `verifyPlatformEvidence`). It is a library only: the pool protocol does not
 carry this evidence yet, and no routing depends on it.
 
+### Relaying to a sealed service
+
+`antseed-pool-worker --sealed-service <host:port>` puts the worker in front of
+a sealed service ([spark-seal](https://github.com/Antseed/spark-seal),
+`two-spark/`) that holds the service key, in place of a local model:
+
+- the worker reads the service key on each connection and certifies it, with
+  its own identity, as its encryption key;
+- it passes an admitted request's envelope on unopened, and relays the sealed
+  answer. It reads only the clear fields. It can open neither;
+- it serves free requests and pool checks only, and refuses paid ones: it
+  cannot tell what an answer it cannot open is owed. It does not attest;
+- when the service has a new key (it rebooted), the worker fails that request
+  and rejoins with the new one.
+
+The identity key, pool connection and payments stay with the worker, outside
+the measured machine. The service cannot check a buyer's signature, so it
+answers whoever can reach it; only the request's sender can open the answer.
+
+**This alone does not make a pool private.** Buyers encrypt to whatever key the
+worker certified, and whoever runs the worker can certify a key of their own.
+Until buyers check the evidence, only a buyer who checks the machine directly,
+and finds that the certified key is its service key, is protected.
+
 The **service key** is a P-256 key (65-byte uncompressed point), as the
 [request envelope](#request-envelope) uses. Once per boot, before serving, the
 worker extends PCR 15 (SHA-256 bank) with `sha256(point)`, so

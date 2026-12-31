@@ -1,0 +1,100 @@
+import { connect } from 'node:net';
+import { decodeBody, encodeBody } from './protocol.js';
+
+/**
+ * A sealed inference service (github.com/Antseed/spark-seal): it holds the only
+ * decryption key, opens buyers' requests and seals the answers itself, so a
+ * worker in front of it relays ciphertext. It speaks JSON lines over TCP, one
+ * request a connection.
+ */
+export interface SealedService {
+  /** Its public encryption key (uncompressed P-256, lowercase hex), new each boot, and whether it can serve. */
+  key(): Promise<{ key: string; serving: boolean }>;
+  /**
+   * Runs one sealed request: `accepted` once it could open it, then `start` and
+   * the sealed answer. Ends only after a whole answer; anything else throws.
+   */
+  serve(request: SealedServiceRequest, signal: AbortSignal): AsyncIterable<SealedServiceEvent>;
+}
+
+export interface SealedServiceRequest {
+  /** The worker the request is sealed to, as the answer names it. */
+  worker: string;
+  /** The service key the worker certified: a service that has another since (a reboot) refuses. */
+  key: string;
+  /** A pool's own check, which the service keeps tiny. */
+  check: boolean;
+  /** The sealed request body. */
+  body: Uint8Array;
+}
+
+export type SealedServiceEvent =
+  | { type: 'accepted' }
+  | { type: 'start'; status: number; contentType: string }
+  | { type: 'data'; data: Uint8Array };
+
+/** The service no longer has the key the worker certified: rejoin the pool with the new one. */
+export class SealedKeyChangedError extends Error {
+  constructor() {
+    super('The sealed service has a new key');
+  }
+}
+
+/** Above the largest line it sends: a whole buffered answer, base64. */
+const MAX_LINE_CHARS = 16 * 1024 * 1024;
+const KEY_TIMEOUT_MS = 10_000;
+const PUBLIC_KEY = /^04[0-9a-f]{128}$/;
+
+/** The service at `address` (`host:port`). Nothing on the wire is secret: requests and answers are sealed. */
+export function sealedService(address: string): SealedService {
+  const url = new URL(`tcp://${address}`);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const port = Number(url.port);
+  if (!host || !port || url.pathname || url.username) throw new Error(`The sealed service address must be host:port, not ${address}`);
+
+  async function* lines(request: Record<string, unknown>, signal: AbortSignal): AsyncGenerator<Record<string, unknown>> {
+    const socket = connect({ host, port, signal });
+    socket.setEncoding('utf8');
+    socket.write(`${JSON.stringify(request)}\n`);
+    try {
+      let buffered = '';
+      for await (const chunk of socket) {
+        buffered += chunk as string;
+        let end: number;
+        while ((end = buffered.indexOf('\n')) >= 0) {
+          const reply = JSON.parse(buffered.slice(0, end)) as Record<string, unknown>;
+          buffered = buffered.slice(end + 1);
+          if (reply['error'] === 'key_changed') throw new SealedKeyChangedError();
+          if (typeof reply['error'] === 'string') throw new Error(`The sealed service refused the request (${reply['error']})`);
+          yield reply;
+        }
+        if (buffered.length > MAX_LINE_CHARS) throw new Error('The sealed service sent an oversized line');
+      }
+    } finally {
+      // Also when the caller stops early: the service then stops the engine.
+      socket.destroy();
+    }
+  }
+
+  return {
+    async key() {
+      for await (const reply of lines({ op: 'key' }, AbortSignal.timeout(KEY_TIMEOUT_MS))) {
+        const { serviceKey, serving } = reply;
+        if (typeof serviceKey !== 'string' || !PUBLIC_KEY.test(serviceKey)) break;
+        return { key: serviceKey, serving: serving === true };
+      }
+      throw new Error('The sealed service sent no key');
+    },
+    async *serve({ worker, key, check, body }, signal) {
+      for await (const reply of lines({ op: 'e2e', worker, key, check, body: encodeBody(body) }, signal)) {
+        const { accepted, status, contentType, data, end } = reply;
+        if (accepted === true) yield { type: 'accepted' };
+        else if (typeof status === 'number' && typeof contentType === 'string') yield { type: 'start', status, contentType };
+        else if (typeof data === 'string') yield { type: 'data', data: decodeBody(data) };
+        else if (end === true) return;
+        else throw new Error('The sealed service sent an unknown reply');
+      }
+      throw new Error('The sealed service cut the answer off');
+    },
+  };
+}

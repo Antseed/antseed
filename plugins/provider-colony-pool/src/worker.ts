@@ -37,6 +37,7 @@ import {
   type WorkerStats,
 } from './protocol.js';
 import { parseModelPins } from './model-pins.js';
+import { SealedKeyChangedError, type SealedService } from './sealed-service.js';
 
 const MAX_BACKOFF_MS = 60_000;
 const CERTIFICATE_LIFETIME_S = 24 * 60 * 60;
@@ -265,8 +266,16 @@ export interface PoolWorkerOptions {
   services: Record<string, string>;
   /** Worker identity and payout address. */
   privateKey: string;
-  /** Key buyers encrypt requests to. */
-  encryptionKey: WorkerEncryptionKey;
+  /** Key buyers encrypt requests to; not with `sealedService`. */
+  encryptionKey?: WorkerEncryptionKey;
+  /**
+   * A sealed inference service that holds the decryption key and serves the
+   * requests in place of a local model, instead of `encryptionKey` and
+   * `baseUrl`: the worker certifies the service's key and relays ciphertext it
+   * cannot read. Free requests only (`servePaid` is false): the worker could
+   * not tell what an answer it can't open is owed.
+   */
+  sealedService?: SealedService;
   /**
    * Service → the model it runs, `repo@revision` with a pinned revision, reported to the pool (a pool
    * that pins a service's model refuses it from a worker reporting another).
@@ -411,6 +420,8 @@ export class PoolWorker {
   private readonly opts: PoolWorkerOptions;
   private readonly wallet: Wallet;
   private ws: WebSocket | null = null;
+  /** The sealed service's key as certified on the current connection (hex). */
+  private sealedKey = '';
   private readonly active = new Map<string, AbortController>();
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -457,8 +468,12 @@ export class PoolWorker {
   private readonly poolUrl: string;
 
   constructor(opts: PoolWorkerOptions) {
-    this.opts = opts;
-    this.chat = opts.chat ?? httpChat(upstreamChatUrl(opts.baseUrl ?? ''));
+    if (!opts.encryptionKey === !opts.sealedService) throw new Error('A worker takes an encryption key or a sealed service, not both or neither');
+    // An attestation says who holds the encryption key, which this machine does not.
+    if (opts.sealedService && opts.attester) throw new Error('A worker in front of a sealed service cannot attest its key');
+    this.opts = opts.sealedService ? { ...opts, servePaid: false } : opts;
+    // Never called with a sealed service, which runs the model itself.
+    this.chat = opts.chat ?? (opts.sealedService ? () => Promise.reject(new Error('No local model')) : httpChat(upstreamChatUrl(opts.baseUrl ?? '')));
     this.poolUrl = poolSocketUrl(opts.poolUrl);
     this.wallet = new Wallet(opts.privateKey);
     this.payments = new WorkerPaymentLedger(opts.ledgerStore, opts.now);
@@ -594,7 +609,17 @@ export class PoolWorker {
       case 'challenge': {
         this.seller = frame.seller;
         void this.checkPoolCode(frame.seller);
-        const key = workerKeyHex(this.opts.encryptionKey.publicKey);
+        const ws = this.ws;
+        let key: string;
+        try {
+          key = await this.encryptionKeyHex();
+        } catch (err) {
+          // Retried by the reconnect, with its backoff.
+          this.log(`could not get the sealed service's key: ${err instanceof Error ? err.message : String(err)}`);
+          ws?.terminate();
+          return;
+        }
+        if (ws !== this.ws) return;
         const expires = Math.floor(Date.now() / 1000) + CERTIFICATE_LIFETIME_S;
         const attester = this.opts.attester;
         const [signature, certificate, attestation] = await Promise.all([
@@ -643,7 +668,7 @@ export class PoolWorker {
         return;
       case 'attest':
         if (this.opts.attester) {
-          const attestation = await this.opts.attester.attest(frame.nonce, this.wallet.address, workerKeyHex(this.opts.encryptionKey.publicKey));
+          const attestation = await this.opts.attester.attest(frame.nonce, this.wallet.address, await this.encryptionKeyHex());
           this.send({ t: 'attestation', attestation });
         }
         return;
@@ -661,6 +686,14 @@ export class PoolWorker {
     const later = this.eligibleServices();
     if (welcome.rejected.length > 0 || later.length === 0 || !(ramOnly || this.helloPaused)) return 'serving nothing';
     return `offering ${ramOnly ? 'free ' : ''}${later.join(', ')}${this.paused ? ' once unpaused' : ''}`;
+  }
+
+  /** The key to certify: this worker's own, or the sealed service's, read anew for each connection. */
+  private async encryptionKeyHex(): Promise<string> {
+    const service = this.opts.sealedService;
+    if (!service) return workerKeyHex(this.opts.encryptionKey!.publicKey);
+    this.sealedKey = (await service.key()).key;
+    return this.sealedKey;
   }
 
   private modelsField(): { models?: Record<string, string> } {
@@ -1017,7 +1050,8 @@ export class PoolWorker {
       if (free && this.opts.freePerHour !== undefined && !takeHourlySlot(this.freeTimes, this.opts.freePerHour)) {
         throw new Error('Free request limit for this hour reached');
       }
-      answered = await this.serveOpened(frame, inspected, buyer, free !== null, signal, send, progress);
+      if (this.opts.sealedService) await this.relaySealed(frame, sealedBody, inspected, buyer, signal, send);
+      else answered = await this.serveOpened(frame, inspected, buyer, free !== null, signal, send, progress);
     } finally {
       if (owed) {
         const { channel } = owed;
@@ -1135,6 +1169,68 @@ export class PoolWorker {
   }
 
   /**
+   * Hand an admitted request to the sealed service and send on its sealed
+   * answer. `bound` is the free request's buyer binding, or null for a pool
+   * check. Nothing is owed for either, and neither is read here.
+   */
+  private async relaySealed(
+    frame: RequestFrame,
+    sealedBody: Uint8Array,
+    inspected: InspectedRequest,
+    bound: InspectedRequest['binding'],
+    signal: AbortSignal,
+    send: (out: WorkerFrame) => boolean,
+  ): Promise<void> {
+    if (!this.opts.services[inspected.model] || this.isPaused()) throw new Error(`Not serving ${inspected.model}`);
+    if (!bound && !this.allowCheck()) throw new Error('Check rate limit exceeded');
+    // The service gets the deadlines a local model gets: one to start answering, then one per chunk.
+    const upstreamAbort = new AbortController();
+    const onAbort = (): void => upstreamAbort.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) upstreamAbort.abort();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (ms: number): void => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { timedOut = true; upstreamAbort.abort(); }, ms);
+    };
+    const { id } = frame;
+    let started = false;
+    try {
+      arm(this.opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
+      this.log(bound ? `relaying ${inspected.model} free for buyer ${bound.buyer} to the sealed service` : `relaying a pool check for ${inspected.model} to the sealed service`);
+      const request = { worker: inspected.worker, key: this.sealedKey, check: !bound, body: sealedBody };
+      for await (const event of this.opts.sealedService!.serve(request, upstreamAbort.signal)) {
+        if (event.type === 'accepted') {
+          send({ t: 'accepted', id });
+        } else if (event.type === 'start') {
+          started = true;
+          send({ t: 'response-start', id, status: event.status, headers: { 'content-type': event.contentType } });
+          arm(this.opts.upstreamIdleMs ?? DEFAULT_UPSTREAM_IDLE_MS);
+        } else {
+          if (!started) throw new Error('The sealed service answered without a status');
+          arm(this.opts.upstreamIdleMs ?? DEFAULT_UPSTREAM_IDLE_MS);
+          for (let at = 0; at < event.data.length; at += MAX_CHUNK_BYTES) {
+            send({ t: 'response-chunk', id, data: encodeBody(event.data.subarray(at, at + MAX_CHUNK_BYTES)) });
+          }
+        }
+      }
+      if (!started) throw new Error('The sealed service sent no answer');
+      send({ t: 'response-end', id });
+    } catch (err) {
+      if (err instanceof SealedKeyChangedError) {
+        this.log('the sealed service has a new key (it rebooted); rejoining the pool with it');
+        this.ws?.close(1000, 'new encryption key');
+      }
+      if (timedOut && !signal.aborted) throw new Error('The sealed service timed out');
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /**
    * Decrypt an admitted request and serve it; returns the answer's usage once
    * it was sent whole, null when it owes nothing. `progress` records how far
    * the answer got, for an answer cut off before it was sent whole.
@@ -1151,7 +1247,7 @@ export class PoolWorker {
     let opened: OpenedRequest;
     let body: Record<string, unknown>;
     try {
-      opened = decryptRequest(inspected, this.opts.encryptionKey, WORKER_CHAT_ROUTE);
+      opened = decryptRequest(inspected, this.opts.encryptionKey!, WORKER_CHAT_ROUTE);
       body = JSON.parse(new TextDecoder().decode(opened.body)) as Record<string, unknown>;
     } catch {
       throw new Error('Request could not be decrypted for this worker');
