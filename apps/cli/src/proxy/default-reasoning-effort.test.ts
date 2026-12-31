@@ -171,12 +171,15 @@ test('a model listed in models ignores the default', () => {
   assert.equal(vendorKey.added, 'low')
 })
 
-test('the request header replaces the setting for one request', () => {
+test('the request header only turns the setting off for one request', () => {
   assertUntouched(input({ header: 'off' }))
-  assert.equal(applyDefaultReasoningEffort(input({ header: 'high', model: 'model-c' })).added, 'high')
-  assert.equal(applyDefaultReasoningEffort(input({ header: 'high', config: null })).added, 'high')
-  // A header the buyer cannot read never falls back to the setting. Sent twice, it arrives joined.
-  for (const header of ['not a level', 'high, off', '']) assertUntouched(input({ header }), JSON.stringify(header))
+  assertUntouched(input({ header: ' off ' }))
+  // Any other value is ignored: it neither picks a level nor turns the setting off.
+  for (const header of ['high', 'not a level', '']) {
+    assert.equal(applyDefaultReasoningEffort(input({ header })).added, 'medium', JSON.stringify(header))
+    assertUntouched(input({ header, model: 'model-c' }), JSON.stringify(header))
+    assertUntouched(input({ header, config: null }), JSON.stringify(header))
+  }
 })
 
 test('off means off in any letter case, in the setting and in the header', () => {
@@ -188,11 +191,10 @@ test('off means off in any letter case, in the setting and in the header', () =>
   }
 })
 
-test('a level that is not visible ASCII is never added, from the setting or the header', () => {
+test('a level that is not visible ASCII is never added', () => {
   for (const level of ['\u81ea\u52d5', 'caf\u00e9', 'very high']) {
     const capabilities = { reasoningEfforts: [level] }
     assertUntouched(input({ config: { default: level, models: {} }, capabilities }), `default ${level}`)
-    assertUntouched(input({ config: null, header: level, capabilities }), `header ${level}`)
   }
 })
 

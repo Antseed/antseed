@@ -121,8 +121,6 @@ antseed config buyer set reasoningEffort.models '{"glm-5.3":"high"}'
 - The level is decided again for each seller a request is sent to, so a failover seller gets its own answer.
 - Requests to and from Anthropic Messages are not changed.
 
-The response header `x-antseed-default-reasoning-effort` names the level the buyer added; see [the API reference](/docs/api#response-headers).
-
 Changes apply at once; the buyer does not need a restart.
 
 ## Data directory

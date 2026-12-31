@@ -1,6 +1,6 @@
 import type { BuyerReasoningEffortConfig } from './config/types.js'
 
-/** Request: the level for this one request, or "off". Response: the level the buyer added. */
+/** Request header: "off" adds no default effort to this one request. Any other value is ignored. */
 export const DEFAULT_REASONING_EFFORT_HEADER = 'x-antseed-default-reasoning-effort'
 /** The buyer's own word for "add nothing", in any letter case. Not a level. */
 export const REASONING_EFFORT_OFF = 'off'

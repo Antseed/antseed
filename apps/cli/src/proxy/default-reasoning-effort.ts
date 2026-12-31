@@ -43,17 +43,15 @@ export function reasoningEffortLevels(config: BuyerReasoningEffortConfig): Reaso
 
 /**
  * The level the buyer wants for `model`, or null for none.
- * Order: the request header when one is sent, else `config.models` by canonical model key,
- * else `config.default`. "off", an invalid label or a null config give null. So does a header
- * that is not a valid setting: a request that tried to choose never gets the configured level.
+ * Order: `config.models` by canonical model key, else `config.default`. "off", an invalid label,
+ * a null config or a request header of "off" give null.
  */
 function wantedReasoningEffort(
   config: ReasoningEffortLevels | null,
   model: string | null,
   header: string | undefined,
 ): string | null {
-  if (header !== undefined) return levelOrNull(header.trim())
-  if (!config) return null
+  if (!config || (header !== undefined && isReasoningEffortOff(header.trim()))) return null
   // A model's own null ("off") does not fall back to the default.
   const own = model && config.models.size > 0 ? config.models.get(canonicalModelKey(model)) : undefined
   return own === undefined ? config.default : own

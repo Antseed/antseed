@@ -59,13 +59,6 @@ export function parseRequiredParametersHeader(value: string | undefined): string
   return parameters
 }
 
-/** What `peer` announces per service under `provider`, whatever the provider name's letter case. */
-function findProviderServices(peer: PeerInfo, provider: string): Record<string, ServiceCapabilities> | undefined {
-  const wanted = provider.toLowerCase()
-  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {}).find((key) => key.toLowerCase() === wanted)
-  return providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
-}
-
 /** Required parameters are strict: missing capability metadata is unsupported. */
 export function findMissingRequiredParameters(
   peer: PeerInfo,
@@ -78,7 +71,9 @@ export function findMissingRequiredParameters(
   const service = requestedService?.trim()
   if (!service) return [...requiredParameters]
 
-  const services = findProviderServices(peer, provider)
+  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
+    .find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
   const lowered = service.toLowerCase()
   const serviceKey = services
     ? Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
@@ -102,7 +97,9 @@ export function findServiceCapabilities(
 ): ServiceCapabilities | undefined {
   const requested = service?.trim()
   if (!requested) return undefined
-  const services = findProviderServices(peer, provider)
+  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
+    .find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
   if (!services) return undefined
   const serviceKey = Object.keys(services).find((key) => key.trim() === requested)
   return serviceKey ? services[serviceKey] : undefined
@@ -668,7 +665,9 @@ export function findUnannouncedRequestParameters(
   const normalizedService = requestedService?.trim().toLowerCase()
   if (!requestProtocol || !normalizedService) return []
 
-  const services = findProviderServices(peer, provider)
+  const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
+    .find((key) => key.toLowerCase() === provider.toLowerCase())
+  const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
   if (!services) return []
   const serviceKey = Object.keys(services).find((key) => key.toLowerCase() === normalizedService)
   const announced = serviceKey ? services[serviceKey]?.supportedParameters : undefined

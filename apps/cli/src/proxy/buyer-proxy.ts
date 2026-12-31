@@ -945,8 +945,6 @@ type PeerDispatchResult =
      * buyer already retried it on that seller (`isChannelReserveInFlight`): never retried there again.
      */
     reserveInFlight?: boolean
-    /** The reasoning effort the buyer added to the request this seller refused; unset for the buyer's own failures. */
-    addedEffort?: string
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -973,10 +971,8 @@ function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): voi
   traceFor(res)?.noteFailure(result)
   // The official SDKs repeat a 5xx, 408, 409 or 429 by themselves, and each repeat could be charged for again.
   if (result.mayBeCharged) res.setHeader('x-should-retry', 'false')
-  // A refusal can carry the seller's own headers: never let it name a router or an added effort.
-  const headers = withoutRouterHeaders(result.responseHeaders)
-  if (result.addedEffort) headers[DEFAULT_REASONING_EFFORT_HEADER] = result.addedEffort
-  res.writeHead(result.statusCode, headers)
+  // A refusal can carry the seller's own headers: never let it name a router.
+  res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
   res.end(result.responseBody)
 }
 
@@ -6500,8 +6496,6 @@ export class BuyerProxy {
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
-      // Only a seller's answer names the added effort, not the buyer's own refusal.
-      const addedEffort = responseFault === 'buyer' ? null : defaultEffort.added
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
@@ -6526,7 +6520,6 @@ export class BuyerProxy {
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
-          ...(addedEffort ? { addedEffort } : {}),
         }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
@@ -6541,7 +6534,6 @@ export class BuyerProxy {
         if (trace) trace.firstByteAtMs = null
         return failedReply
       }
-      if (addedEffort) responseHeaders[DEFAULT_REASONING_EFFORT_HEADER] = addedEffort
       if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -6782,7 +6774,6 @@ export class BuyerProxy {
               requestForPeer,
               at - startTime,
             )
-            if (defaultEffort.added && responseFaultAttribution(startResponse) !== 'buyer') streamingHeaders[DEFAULT_REASONING_EFFORT_HEADER] = defaultEffort.added
             // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.

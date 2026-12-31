@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, request as httpRequest, type Server } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10969,7 +10969,6 @@ function answerProxyRequests(
   proxy: BuyerProxy,
   statusFor: (peer: PeerInfo, request: SerializedHttpRequest) => number,
   sent: Array<{ peer: PeerInfo; request: SerializedHttpRequest }>,
-  headers: Record<string, string> = {},
 ): void {
   const answer = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     sent.push({ peer, request })
@@ -10977,7 +10976,7 @@ function answerProxyRequests(
     return {
       requestId: request.requestId,
       statusCode,
-      headers: { 'content-type': 'application/json', ...headers },
+      headers: { 'content-type': 'application/json' },
       body: Buffer.from(statusCode >= 400 ? '{"error":{"message":"bad request"}}' : '{"choices":[]}'),
     }
   }
@@ -10997,7 +10996,6 @@ test('a seller without the level in its list gets the request byte for byte', as
     const response = await invokeProxy(proxy, makeProxyRequest({ rawBody: raw }))
     assert.equal(response.statusCode, 200, response.body)
     assert.equal(Buffer.compare(Buffer.from(sent!.body), Buffer.from(raw)), 0, JSON.stringify(capabilities))
-    assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
   }
 })
 
@@ -11011,7 +11009,6 @@ test("a client's own effort reaches the seller unchanged with a default configur
   const response = await invokeProxy(proxy, makeProxyRequest({ rawBody: raw }))
   assert.equal(response.statusCode, 200, response.body)
   assert.equal(Buffer.compare(Buffer.from(sent!.body), Buffer.from(raw)), 0)
-  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
 })
 
 test('a 64-bit seed reaches a native seller unchanged beside an added effort', async () => {
@@ -11053,7 +11050,7 @@ test('the default effort survives translation from responses to chat', async () 
   assert.equal(response.statusCode, 200, response.body)
   assert.equal(sent!.path, '/v1/chat/completions')
   assert.equal(sentJson(sent!)['reasoning_effort'], 'medium')
-  assert.equal(response.headers['x-antseed-default-reasoning-effort'], 'medium')
+  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined, 'the answer does not name it')
 })
 
 test('the default effort is decided again for the failover seller', async () => {
@@ -11069,7 +11066,6 @@ test('the default effort is decided again for the failover seller', async () => 
   assert.deepEqual(sent.map(({ peer }) => peer.peerId), [first.peerId, second.peerId])
   assert.equal(sentJson(sent[0]!.request)['reasoning_effort'], 'medium')
   assert.deepEqual(sentJson(sent[1]!.request), original)
-  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
 })
 
 test('the effort comes from the entry named exactly like the routed service', () => {
@@ -11086,7 +11082,7 @@ test('the effort comes from the entry named exactly like the routed service', ()
   assert.equal(findServiceCapabilities(peer, 'openai', 'model-a'), undefined, 'another spelling of the model is another entry')
 })
 
-test("a streamed answer names the added effort and drops the seller's own header", async () => {
+test('a streamed request gets the default effort', async () => {
   const peer = makeEffortPeer('a', LISTS_EFFORTS)
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
   setReasoningEffort(proxy, 'medium')
@@ -11095,15 +11091,14 @@ test("a streamed answer names the added effort and drops the seller's own header
     onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void;
   }) => {
     sent = request
-    const start = { requestId: request.requestId, statusCode: 200,
-      headers: { 'content-type': 'text/event-stream', 'x-antseed-default-reasoning-effort': 'max' }, body: Buffer.from('data: [DONE]\n\n') }
+    const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from('data: [DONE]\n\n') }
     callbacks.onResponseStart(start, { streaming: true })
     return start
   }
   const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [], stream: true } }))
   assert.equal(response.statusCode, 200, response.body)
   assert.equal(sentJson(sent!)['reasoning_effort'], 'medium')
-  assert.equal(response.headers['x-antseed-default-reasoning-effort'], 'medium')
+  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined, 'the answer does not name it')
 })
 
 /** A streaming seller: an empty head with `headers`, then each chunk; an Error in `chunks` breaks it there. */
@@ -11121,109 +11116,6 @@ function streamFromSeller(proxy: BuyerProxy, headers: Record<string, string>, ch
     return { ...start, body: Buffer.from(chunks.join('')) }
   }
 }
-
-test('a seller cannot set the default effort header, buffered or streamed', async () => {
-  for (const level of ['off', 'medium']) {
-    for (const stream of [false, true]) {
-      const peer = makeEffortPeer('a', LISTS_EFFORTS)
-      const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-      setReasoningEffort(proxy, level)
-      const forged = { 'x-antseed-default-reasoning-effort': 'max' }
-      if (stream) streamFromSeller(proxy, forged, ['data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'])
-      else answerProxyRequests(proxy, () => 200, [], forged)
-      const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [], stream } }))
-      assert.equal(response.statusCode, 200, response.body)
-      // The streamed head is staged until the first bytes; the buyer's own level is on it.
-      assert.equal(response.headers['x-antseed-default-reasoning-effort'], level === 'off' ? undefined : level, `${level} stream=${stream}`)
-    }
-  }
-})
-
-test('a request no seller answered names no default effort', async () => {
-  const added = () => {
-    const peer = makeEffortPeer('a', LISTS_EFFORTS)
-    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-    setReasoningEffort(proxy, 'medium')
-    return { peer, proxy }
-  }
-  const ask = async (proxy: BuyerProxy, peer: PeerInfo, stream = false) => invokeProxy(proxy, makeProxyRequest({
-    headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'model-a', messages: [], stream },
-  }))
-
-  // The connection fails after the level was added.
-  const connect = added()
-  let asked: SerializedHttpRequest | undefined
-  ;(connect.proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => { asked = request; throw new Error('connect failed') }
-  const failed = await ask(connect.proxy, connect.peer)
-  assert.equal(sentJson(asked!)['reasoning_effort'], 'medium')
-  assert.equal(failed.statusCode, 502, failed.body)
-  assert.equal(failed.headers['x-antseed-default-reasoning-effort'], undefined)
-
-  // The buyer's own refusal, returned as a response (no credits).
-  const refused = added()
-  answerProxyRequests(refused.proxy, () => 402, [], { 'x-antseed-fault-attribution': 'buyer' })
-  const refusal = await ask(refused.proxy, refused.peer)
-  assert.equal(refusal.statusCode, 402, refusal.body)
-  assert.equal(refusal.headers['x-antseed-default-reasoning-effort'], undefined)
-
-  // A stream that breaks while its head is still staged.
-  const broken = added()
-  streamFromSeller(broken.proxy, {}, [new Error('stream broke')])
-  const interrupted = await ask(broken.proxy, broken.peer, true)
-  assert.equal(interrupted.statusCode, 502, interrupted.body)
-  assert.equal(interrupted.headers['x-antseed-default-reasoning-effort'], undefined)
-})
-
-test("a streamed buyer refusal names no default effort", async () => {
-  const peer = makeEffortPeer('a', LISTS_EFFORTS)
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
-  streamFromSeller(proxy, { 'x-antseed-fault-attribution': 'buyer' }, ['data: {"error":{"message":"refused"}}\n\n'])
-  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [], stream: true } }))
-  assert.match(response.body, /refused/)
-  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
-})
-
-test("a seller's final refusal names the added effort, buffered or streamed", async () => {
-  for (const [level, expected] of [['medium', 'medium'], ['off', undefined]] as const) {
-    for (const stream of [false, true]) {
-      const peer = makeEffortPeer('a', LISTS_EFFORTS)
-      const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-      setReasoningEffort(proxy, level)
-      answerProxyRequests(proxy, () => 429, [], { 'x-antseed-default-reasoning-effort': 'max' })
-      const response = await invokeProxy(proxy, makeProxyRequest({
-        headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'model-a', messages: [], stream },
-      }))
-      assert.equal(response.statusCode, 429, response.body)
-      assert.equal(response.headers['x-antseed-default-reasoning-effort'], expected, `${level} stream=${stream}`)
-    }
-  }
-})
-
-test('a retryable refusal the buyer made itself names no default effort', async () => {
-  const peer = makeEffortPeer('a', LISTS_EFFORTS)
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
-  answerProxyRequests(proxy, () => 503, [], { 'x-antseed-fault-attribution': 'buyer' })
-  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [] } }))
-  assert.equal(response.statusCode, 503, response.body)
-  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
-})
-
-test('a final refusal names the effort of its own attempt, not of a discarded one', async () => {
-  for (const [firstLists, secondLists, expected] of [[true, false, undefined], [false, true, 'medium']] as const) {
-    const first = makeEffortPeer('a', firstLists ? LISTS_EFFORTS : undefined, 95)
-    const second = makeEffortPeer('b', secondLists ? LISTS_EFFORTS : undefined, 80)
-    const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
-    setReasoningEffort(proxy, 'medium')
-    const sent: Array<{ peer: PeerInfo; request: SerializedHttpRequest }> = []
-    answerProxyRequests(proxy, () => 503, sent)
-    const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [] } }))
-    assert.equal(response.statusCode, 503, response.body)
-    assert.deepEqual(sent.map(({ peer }) => peer.peerId), [first.peerId, second.peerId])
-    assert.equal(response.headers['x-antseed-default-reasoning-effort'], expected)
-  }
-})
 
 test('an added effort does not give a chat client the reasoning of a responses seller', async () => {
   const output = [
@@ -11283,78 +11175,21 @@ test('an added effort leaves the reasoning opt-in of a responses client as it as
   }
 })
 
-test("a later recommendation's local failure does not carry an earlier one's default effort", async () => {
-  const { proxy, peers, calls } = makeRankedRoutingFixture([503])
-  for (const peer of peers) peer.providerServiceCapabilities = { openai: { services: { 'model-a': LISTS_EFFORTS, 'model-b': LISTS_EFFORTS } } }
-  setReasoningEffort(proxy, 'medium')
-  ;(proxy as any)._verifier = { require: true, prefer: ['antseed-verifier'] }
-  ;(proxy as any)._verifyPeer = async (peer: PeerInfo) => ({ ok: peer.peerId === peers[0]!.peerId, verified: peer.peerId === peers[0]!.peerId })
-  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))
-  assert.equal(sentJson(calls.requests[0]!.request)['reasoning_effort'], 'medium')
-  assert.equal(calls.requests.length, 1)
-  assert.equal(response.statusCode, 502, response.body)
-  assert.equal(response.headers['x-antseed-router-rank'], '2')
-  assert.equal(response.headers['x-antseed-default-reasoning-effort'], undefined)
-})
-
-test('the default effort header never reaches a seller', async () => {
-  const peer = makeEffortPeer('a', LISTS_EFFORTS)
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
-  let sent: SerializedHttpRequest | undefined
-  captureProxyRequests(proxy, (request) => { sent = request })
-  const response = await invokeProxy(proxy, makeProxyRequest({
-    headers: { 'x-antseed-default-reasoning-effort': 'off' },
-    body: { model: 'model-a', messages: [] },
-  }))
-  assert.equal(response.statusCode, 200, response.body)
-  assert.equal(sent!.headers['x-antseed-default-reasoning-effort'], undefined)
-  assert.equal('reasoning_effort' in sentJson(sent!), false)
-})
-
-test('a level that is not visible ASCII never reaches a real response header', async () => {
-  // A request header arrives as latin1, so the seller lists exactly what the buyer would read.
-  const fromHeader = Buffer.from('\u81ea\u52d5', 'utf8').toString('latin1')
-  const peer = makeEffortPeer('a', { reasoning: true, reasoningEfforts: ['\u81ea\u52d5', fromHeader, 'max'] })
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, '\u81ea\u52d5')
-  const sent: SerializedHttpRequest[] = []
-  captureProxyRequests(proxy, (request) => { sent.push(request) })
-  // The proxy's own server, so a thrown header error answers 502 as it does in production.
-  const server = (proxy as any)._server as Server
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const post = (headers: Record<string, string> = {}) => new Promise<{ status: number; headers: Record<string, unknown>; body: string }>((resolve, reject) => {
-    const body = JSON.stringify({ model: 'model-a', messages: [] })
-    const req = httpRequest({
-      host: '127.0.0.1',
-      port: (server.address() as AddressInfo).port,
-      method: 'POST',
-      path: '/v1/chat/completions',
-      headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)), ...headers },
-    }, (res) => {
-      let text = ''
-      res.setEncoding('utf8')
-      res.on('data', (chunk: string) => { text += chunk })
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text }))
-    })
-    req.on('error', reject)
-    req.end(body)
-  })
-  try {
-    const fromConfig = await post()
-    assert.equal(fromConfig.status, 200, fromConfig.body)
-    assert.equal(fromConfig.headers['x-antseed-default-reasoning-effort'], undefined)
-    const viaHeader = await post({ 'x-antseed-default-reasoning-effort': fromHeader })
-    assert.equal(viaHeader.status, 200, viaHeader.body)
-    assert.equal(viaHeader.headers['x-antseed-default-reasoning-effort'], undefined)
-    assert.deepEqual(sent.map((request) => 'reasoning_effort' in sentJson(request)), [false, false])
-
-    const ascii = await post({ 'x-antseed-default-reasoning-effort': 'max' })
-    assert.equal(ascii.status, 200, ascii.body)
-    assert.equal(ascii.headers['x-antseed-default-reasoning-effort'], 'max')
-    assert.equal(sentJson(sent[2]!)['reasoning_effort'], 'max')
-  } finally {
-    await new Promise((resolve) => server.close(resolve))
+test('the default effort header turns the default off for one request and never reaches a seller', async () => {
+  // Only "off" means anything: a client that wants a level names it in the body.
+  for (const [header, expected] of [['off', undefined], ['high', 'medium']] as const) {
+    const peer = makeEffortPeer('a', LISTS_EFFORTS)
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    setReasoningEffort(proxy, 'medium')
+    let sent: SerializedHttpRequest | undefined
+    captureProxyRequests(proxy, (request) => { sent = request })
+    const response = await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-antseed-default-reasoning-effort': header },
+      body: { model: 'model-a', messages: [] },
+    }))
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(sent!.headers['x-antseed-default-reasoning-effort'], undefined)
+    assert.equal(sentJson(sent!)['reasoning_effort'], expected, header)
   }
 })
 
