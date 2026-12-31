@@ -465,6 +465,16 @@ export class PoolWorker {
     this.send({ t: 'services', services: paused ? [] : Object.keys(this.opts.services), ...this.modelsField() });
   }
 
+  /**
+   * Abort every request in flight right now, the same way the pool's own
+   * per-request `cancel` already does, without leaving the pool or refusing
+   * new work: for a compute window's drain deadline, where work still
+   * running when a window closes must stop, not merely go unrenewed.
+   */
+  cancelActiveWork(): void {
+    for (const controller of this.active.values()) controller.abort();
+  }
+
   private connect(): void {
     this.reconnectTimer = null;
     if (this.stopped) return;
@@ -889,6 +899,7 @@ export class PoolWorker {
     let owed: { channel: string; price: ServicePrice } | null = null;
     if (bound) {
       if (!this.opts.services[inspected.model] || this.paused) throw new Error(`Not serving ${inspected.model}`);
+      if (this.opts.servePaid === false) throw new Error('This worker does not serve paid requests');
       const verdict = await abortable(this.channelVerdict(bound.channel.toLowerCase(), bound.buyer), signal);
       if (verdict === UNVERIFIABLE) throw new Error('This worker has no channel verifier, so it refuses buyer requests; start it with an RPC endpoint');
       if (verdict === false) throw new Error('Request channel does not belong to a buyer of this pool');

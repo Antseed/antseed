@@ -19,7 +19,10 @@ export interface ComputeWindow {
 }
 
 const DAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
-const MINUTES_PER_DAY = 24 * 60;
+export const MINUTES_PER_DAY = 24 * 60;
+
+/** Every minute of every day: an "always" window, for a caller that wants readiness gating (pause-until-ready, drain-on-exit) without actually restricting when a worker serves. */
+export const ALWAYS_WINDOW: ComputeWindow = { startMinute: 0, endMinute: MINUTES_PER_DAY };
 
 function parseTimeOfDay(text: string): number {
   const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(text);
@@ -77,7 +80,7 @@ export function isWithinWindows(windows: readonly ComputeWindow[], at: Date): bo
 function minutesUntilNextEdge(windows: readonly ComputeWindow[], at: Date): number | null {
   if (windows.length === 0) return null;
   const day = at.getDay();
-  const minute = at.getHours() * 60 + at.getMinutes() + at.getSeconds() / 60;
+  const minute = at.getHours() * 60 + at.getMinutes() + at.getSeconds() / 60 + at.getMilliseconds() / 60_000;
   let best: number | null = null;
   for (let offset = 0; offset <= 7; offset += 1) {
     const d = (day + offset) % 7;
@@ -120,7 +123,7 @@ export class ComputeWindowScheduler {
   private inWindow = false;
   private serving = false;
   private readying = false;
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: ComputeWindowSchedulerOptions) {
@@ -140,12 +143,11 @@ export class ComputeWindowScheduler {
     // between this call and that answer (a cold engine's startup).
     this.pause();
     if (this.inWindow) void this.beginServing();
-    this.timer = setInterval(() => this.evaluateNow(), this.tickMs());
-    this.timer.unref?.();
+    this.armTimer();
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.drainTimer) clearTimeout(this.drainTimer);
     this.drainTimer = null;
@@ -157,14 +159,42 @@ export class ComputeWindowScheduler {
    * a window's start waits for `isReady` in the background (so a window
    * closing again while that wait runs is still noticed right away,
    * instead of queuing behind it), and `isServing` and `setPaused` report
-   * the outcome once it is known.
+   * the outcome once it is known. Always rearms the automatic timer at the
+   * end, targeting the next real boundary from the clock as of this call,
+   * so a manual call (from a test, or this timer firing) never leaves the
+   * automatic check stuck on a stale cadence.
    */
   evaluateNow(): void {
     const within = isWithinWindows(this.opts.windows, this.clock());
-    if (within === this.inWindow) return;
-    this.inWindow = within;
-    if (within) void this.beginServing();
-    else this.endServing();
+    if (within !== this.inWindow) {
+      this.inWindow = within;
+      if (within) void this.beginServing();
+      else this.endServing();
+    }
+    this.armTimer();
+  }
+
+  /**
+   * Schedules exactly one future `evaluateNow()` call, at the next moment
+   * `isWithinWindows` could answer differently, recomputed from the clock
+   * every time (never a fixed repeating interval): a run that computed this
+   * once at `start()` and then polled on that same cadence forever can let
+   * the real boundary pass well before (or get checked well after) it
+   * actually arrives, letting work in past a window's close or holding it
+   * closed well past a window's open, by however far that first computed
+   * cadence happened to be off from the real edge.
+   */
+  private armTimer(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    const minutesToEdge = minutesUntilNextEdge(this.opts.windows, this.clock());
+    if (minutesToEdge === null) return; // no windows at all: the answer can never change
+    // A little past the boundary, never under it: comparisons use '<', so the edge itself is
+    // still the old state, and firing from inside the same event-loop tick as rounding to zero
+    // would otherwise do is avoided.
+    const ms = Math.max(5, Math.round(minutesToEdge * 60_000) + 5);
+    this.timer = setTimeout(() => this.evaluateNow(), ms);
+    this.timer.unref?.();
   }
 
   private pause(): void {
@@ -214,12 +244,6 @@ export class ComputeWindowScheduler {
 
   private clock(): Date {
     return this.opts.now?.() ?? new Date();
-  }
-
-  private tickMs(): number {
-    const next = minutesUntilNextEdge(this.opts.windows, this.clock());
-    // Never further than a minute out, so the schedule is never late by more than that; never under a second.
-    return next === null ? 60_000 : Math.max(1_000, Math.min(60_000, Math.ceil(next * 60_000)));
   }
 
   private log(line: string): void {

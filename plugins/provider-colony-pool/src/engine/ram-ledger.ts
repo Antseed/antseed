@@ -20,46 +20,18 @@ export interface PaymentWiring {
   poolCode?: unknown;
 }
 
-export interface RamLedgerSnapshot {
-  ramOnly: boolean;
-  /** How many times `apply` removed payment wiring an operator passed in while `ramOnly` was still on. */
-  strippedPaidWiringCount: number;
-}
-
 /**
- * Gates whether a worker's options may carry payment wiring. `ramOnly`
- * defaults to true: construct with `false` only once an operator passed
- * `--allow-paid-channels`.
+ * `options` with its payment wiring (`channelVerifier`, `channelsDomain`,
+ * `poolCredit`, `poolCode`) removed when `ramOnly` is true, so every request
+ * without one of those stays free and every request that would need one (a
+ * paid, channel-bound buyer request) is refused by the worker itself, the
+ * same way it already refuses one when started with no RPC endpoint at all.
+ * Returns `options` unchanged when `ramOnly` is false.
  */
-export class RamLedger {
-  private strippedPaidWiringCount = 0;
-
-  constructor(private readonly ramOnly: boolean = true) {}
-
-  get allowsPaidChannels(): boolean {
-    return !this.ramOnly;
-  }
-
-  /**
-   * `options` with its payment wiring (`channelVerifier`, `channelsDomain`,
-   * `poolCredit`, `poolCode`) removed while ram-only, so every request
-   * without one of those stays free and every request that would need one
-   * (a paid, channel-bound buyer request) is refused by the worker itself, the
-   * same way it already refuses one when started with no RPC endpoint at all.
-   * Returns `options` unchanged once the operator opted in.
-   */
-  apply<T extends PaymentWiring>(options: T): T {
-    if (this.allowsPaidChannels) return options;
-    const hadWiring = options.channelVerifier !== undefined || options.channelsDomain !== undefined
-      || options.poolCredit !== undefined || options.poolCode !== undefined;
-    if (hadWiring) this.strippedPaidWiringCount += 1;
-    const { channelVerifier: _channelVerifier, channelsDomain: _channelsDomain, poolCredit: _poolCredit, poolCode: _poolCode, ...rest } = options;
-    return rest as T;
-  }
-
-  snapshot(): RamLedgerSnapshot {
-    return { ramOnly: this.ramOnly, strippedPaidWiringCount: this.strippedPaidWiringCount };
-  }
+export function applyRamOnly<T extends PaymentWiring>(options: T, ramOnly: boolean): T {
+  if (!ramOnly) return options;
+  const { channelVerifier: _channelVerifier, channelsDomain: _channelsDomain, poolCredit: _poolCredit, poolCode: _poolCode, ...rest } = options;
+  return rest as T;
 }
 
 /**

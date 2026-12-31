@@ -9,8 +9,8 @@ import { generateWorkerEncryptionKey, type WorkerEncryptionKey } from '@antseed/
 import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
 import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
-import { ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
-import { RamLedger, resolveRamOnly } from './engine/ram-ledger.js';
+import { ALWAYS_WINDOW, ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
+import { applyRamOnly, resolveRamOnly } from './engine/ram-ledger.js';
 import { TensorFoldEngine } from './engine/tensorfold-driver.js';
 
 const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --services <service[=localModel],...> [options]
@@ -33,7 +33,11 @@ Options:
                         --base-url, reached only over an owner-only Unix socket.
                         Needs --tensorfold-sha256 and --tensorfold-model;
                         --services must name exactly one service, served as that
-                        service's local model name
+                        service's local model name. This worker always starts
+                        paused and only takes work once the engine reports ready
+                        (even without --compute-windows); if it exits on its own
+                        later (a crash), this worker withdraws its services and
+                        shuts down rather than keep advertising a dead engine.
   --tensorfold-sha256 <hex>
                         The SHA-256 --tensorfold-binary must match; refused otherwise,
                         never run unverified
@@ -41,7 +45,11 @@ Options:
                         The checkpoint the engine loads (a Hugging Face repo id or
                         local path), as "tensorfold-native serve" takes it
   --tensorfold-socket <path>
-                        Where to bind the engine's Unix socket (default next to --key-file)
+                        Pins the engine's Unix socket to this exact path; refuses to
+                        start if anything is already there, rather than treating a
+                        leftover from a previous, uncleanly-stopped run as its own.
+                        Default: a fresh, randomly-named path next to --key-file,
+                        used once and removed when this worker stops
   --tensorfold-arg <flag>
                         An extra flag passed to "tensorfold-native serve", e.g.
                         --tensorfold-arg=--context=8192; repeatable
@@ -60,10 +68,11 @@ Options:
                         "<days> <HH:MM>-<HH:MM>" entries, days a comma list of day names
                         (mon..sun), ranges (mon-fri) or "daily", e.g.
                         "mon-fri 09:00-18:00;sat,sun 10:00-14:00". Outside a window the
-                        worker stays joined but takes no new work; a window ending gives
-                        work in flight 2 minutes before new work stays refused, and a
-                        window starting waits for the engine to report ready before
-                        taking new work. Serves continuously without this flag
+                        worker stays joined but takes no new work; a window ending aborts
+                        work still in flight after 2 minutes (new work stays refused from
+                        the moment it ends), and a window starting waits for the engine to
+                        report ready before taking new work. Serves continuously without
+                        this flag
   --key-file <path>     Worker key; created on first run (default ~/.antseed-worker/key).
                         The encryption key is kept next to it as <path>.p256, and
                         what each channel paid this worker as <path>.payments.json.
@@ -181,82 +190,103 @@ async function main(): Promise<void> {
   const log = (line: string): void => console.log(line);
 
   if (values['ram-only'] && values['allow-paid-channels']) throw new Error('--ram-only and --allow-paid-channels conflict: pick one');
-
-  let engine: TensorFoldEngine | undefined;
-  let baseUrl = values['base-url']!;
-  let upstreamHeaders: Record<string, string> | undefined;
   if (values['tensorfold-binary'] !== undefined) {
     if (!values['tensorfold-sha256']) throw new Error('--tensorfold-binary needs --tensorfold-sha256');
     if (!values['tensorfold-model']) throw new Error('--tensorfold-binary needs --tensorfold-model');
-    const serviceNames = Object.keys(services);
-    if (serviceNames.length !== 1) throw new Error('--tensorfold-binary serves one checkpoint per process: --services must name exactly one service');
-    const socketPath = values['tensorfold-socket'] ?? `${values['key-file']!}.tensorfold.sock`;
-    engine = await TensorFoldEngine.start({
-      binaryPath: values['tensorfold-binary'],
-      expectedSha256: values['tensorfold-sha256'],
-      model: values['tensorfold-model'],
-      socketPath,
-      extraArgs: ['--name', services[serviceNames[0]!]!, ...values['tensorfold-arg']!],
-      log,
-    });
-    baseUrl = engine.baseUrl;
-    upstreamHeaders = engine.bridgeHeaders;
-    const capabilities = await engine.capabilities().catch(() => ({ ready: false }));
-    log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
+    if (Object.keys(services).length !== 1) throw new Error('--tensorfold-binary serves one checkpoint per process: --services must name exactly one service');
   }
+  // Parsed up front, before anything that needs cleanup on failure starts: a malformed spec must
+  // never leave an already-running engine behind with nothing left to stop it.
+  const explicitWindows = values['compute-windows'] !== undefined ? parseComputeWindows(values['compute-windows']) : undefined;
 
-  const ramOnly = resolveRamOnly({
-    usingTensorFoldEngine: engine !== undefined,
-    ramOnlyFlag: values['ram-only']!,
-    allowPaidChannelsFlag: values['allow-paid-channels']!,
-  });
-  const ramLedger = new RamLedger(ramOnly);
-  if (!ramLedger.allowsPaidChannels) log('--ram-only: refusing paid, channel-bound buyer requests; pass --allow-paid-channels to accept them');
-
-  const worker = new PoolWorker(ramLedger.apply({
-    poolUrl: values.pool,
-    baseUrl,
-    ...(upstreamHeaders ? { upstreamHeaders } : {}),
-    services,
-    ...(Object.keys(models).length > 0 ? { models } : {}),
-    privateKey: loadOrCreateKey(values['key-file']!),
-    encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
-    channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
-    channelsDomain: workerChannelsDomain(values['chain-id']!, values['channels-address']),
-    poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url'], values['channels-address']),
-    poolCode: workerPoolCodeReader(values['chain-id']!, values['rpc-url']),
-    ledgerStore: fileLedgerStore(`${values['key-file']!}.payments.json`),
-    maxConcurrency: concurrency,
-    serveFree: !values['no-serve-free'],
-    servePaid: ramLedger.allowsPaidChannels,
-    ...(freePerHour !== undefined ? { freePerHour } : {}),
-    log,
-  }));
-  console.log(`worker address: ${worker.address} (earnings go here until you link a payout wallet with --link-payout)`);
-
-  // Started before worker.start(), whenever it applies: beginning paused the
-  // instant it is configured, so the very first hello the worker ever sends
-  // already reflects it, rather than announcing full availability for the
-  // moment it takes to connect and let the scheduler catch up.
+  let engine: TensorFoldEngine | undefined;
+  let worker: PoolWorker | undefined;
   let scheduler: ComputeWindowScheduler | undefined;
-  if (values['compute-windows'] !== undefined) {
-    scheduler = new ComputeWindowScheduler({
-      windows: parseComputeWindows(values['compute-windows']),
-      setPaused: (paused) => worker.setPaused(paused),
-      isReady: engine ? async () => (await engine!.capabilities().catch(() => ({ ready: false }))).ready : undefined,
-      log,
-    });
-    scheduler.start();
-  }
+  /** Assigned once setup finishes; referenced (not called) earlier by onUnexpectedExit, which can only fire once the engine is actually running, well after this is set. */
+  let requestShutdown: (() => void) | undefined;
 
-  worker.start();
+  try {
+    let baseUrl = values['base-url']!;
+    let upstreamHeaders: Record<string, string> | undefined;
+    if (values['tensorfold-binary'] !== undefined) {
+      const serviceNames = Object.keys(services);
+      engine = await TensorFoldEngine.start({
+        binaryPath: values['tensorfold-binary'],
+        expectedSha256: values['tensorfold-sha256']!,
+        model: values['tensorfold-model']!,
+        ...(values['tensorfold-socket'] ? { socketPath: values['tensorfold-socket'] } : { socketDir: dirname(values['key-file']!) }),
+        extraArgs: ['--name', services[serviceNames[0]!]!, ...values['tensorfold-arg']!],
+        onUnexpectedExit: (err) => {
+          log(`tensorfold-native exited unexpectedly: ${err.message}; withdrawing services and shutting down`);
+          worker?.setPaused(true);
+          requestShutdown?.();
+        },
+        log,
+      });
+      baseUrl = engine.baseUrl;
+      upstreamHeaders = engine.bridgeHeaders;
+      const capabilities = await engine.capabilities().catch(() => ({ ready: false }));
+      log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
+    }
+
+    const ramOnly = resolveRamOnly({
+      usingTensorFoldEngine: engine !== undefined,
+      ramOnlyFlag: values['ram-only']!,
+      allowPaidChannelsFlag: values['allow-paid-channels']!,
+    });
+    if (ramOnly) log('--ram-only: refusing paid, channel-bound buyer requests; pass --allow-paid-channels to accept them');
+
+    worker = new PoolWorker(applyRamOnly({
+      poolUrl: values.pool,
+      baseUrl,
+      ...(upstreamHeaders ? { upstreamHeaders } : {}),
+      services,
+      ...(Object.keys(models).length > 0 ? { models } : {}),
+      privateKey: loadOrCreateKey(values['key-file']!),
+      encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
+      channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
+      channelsDomain: workerChannelsDomain(values['chain-id']!, values['channels-address']),
+      poolCredit: workerPoolCreditReader(values['chain-id']!, values['rpc-url'], values['channels-address']),
+      poolCode: workerPoolCodeReader(values['chain-id']!, values['rpc-url']),
+      ledgerStore: fileLedgerStore(`${values['key-file']!}.payments.json`),
+      maxConcurrency: concurrency,
+      serveFree: !values['no-serve-free'],
+      servePaid: ramOnly === false,
+      ...(freePerHour !== undefined ? { freePerHour } : {}),
+      log,
+    }, ramOnly));
+    console.log(`worker address: ${worker.address} (earnings go here until you link a payout wallet with --link-payout)`);
+
+    // Started before worker.start(), whenever it applies: beginning paused the instant it is
+    // configured, so the very first hello the worker ever sends already reflects it, rather than
+    // announcing full availability for the moment it takes to connect and let the scheduler catch
+    // up. An engine is readiness-gated this way even without --compute-windows: a window-free
+    // engine that simply has not finished loading yet must still never be handed a request before
+    // it can answer one, the same as inside a configured window's opening readiness wait.
+    if (explicitWindows !== undefined || engine !== undefined) {
+      scheduler = new ComputeWindowScheduler({
+        windows: explicitWindows ?? [ALWAYS_WINDOW],
+        setPaused: (paused) => worker!.setPaused(paused),
+        isReady: engine ? async () => (await engine!.capabilities().catch(() => ({ ready: false }))).ready : undefined,
+        onDrainComplete: () => worker!.cancelActiveWork(),
+        log,
+      });
+      scheduler.start();
+    }
+
+    worker.start();
+  } catch (err) {
+    await engine?.stop().catch(() => {});
+    throw err;
+  }
 
   const shutdown = (): void => {
     scheduler?.stop();
-    worker.stop();
+    worker!.stop();
     if (engine) void engine.stop().finally(() => process.exit(0));
     else process.exit(0);
   };
+  requestShutdown = shutdown;
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }

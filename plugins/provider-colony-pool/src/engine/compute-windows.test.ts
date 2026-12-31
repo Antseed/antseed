@@ -78,7 +78,7 @@ describe('ComputeWindowScheduler', () => {
     // engine must never be handed work in the gap between start() and the first ready answer.
     expect(paused).toEqual([true]);
     expect(scheduler.isServing).toBe(false);
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(0);
     expect(paused).toEqual([true, false]);
     expect(scheduler.isServing).toBe(true);
   });
@@ -113,7 +113,7 @@ describe('ComputeWindowScheduler', () => {
     now = new Date(2024, 0, 1, 12, 0);
     scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true, onDrainComplete: () => { drained += 1; }, now: () => now });
     scheduler.start();
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(0);
     expect(scheduler.isServing).toBe(true);
 
     now = new Date(2024, 0, 1, 18, 0, 1); // just past the window's end
@@ -141,7 +141,7 @@ describe('ComputeWindowScheduler', () => {
 
     now = new Date(2024, 0, 1, 9, 30); // within the first window
     scheduler.evaluateNow();
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(0);
     expect(scheduler.isServing).toBe(true);
 
     now = new Date(2024, 0, 1, 10, 0); // window ends; draining starts
@@ -150,7 +150,7 @@ describe('ComputeWindowScheduler', () => {
 
     now = new Date(2024, 0, 1, 10, 30); // the second window opens before the drain elapses
     scheduler.evaluateNow();
-    await vi.runAllTimersAsync();
+    await vi.advanceTimersByTimeAsync(0);
     expect(scheduler.isServing).toBe(true);
 
     await vi.advanceTimersByTimeAsync(2 * 60_000 + 1_000);
@@ -198,5 +198,57 @@ describe('ComputeWindowScheduler', () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(scheduler.isServing).toBe(false);
     expect(paused.at(-1)).toBe(true);
+  });
+
+  describe('automatic rearming at the real boundary (no manual evaluateNow())', () => {
+    /** Advances vitest's fake clock and the test's own mocked `now()` together, by the same amount. */
+    function advance(ms: number): Promise<void> {
+      now = new Date(now.getTime() + ms);
+      return vi.advanceTimersByTimeAsync(ms);
+    }
+
+    it('starts serving on its own the instant a window opens, without a manual evaluateNow() call', async () => {
+      now = new Date(2024, 0, 1, 8, 59, 59, 800); // 200ms before Monday's 09:00 window opens
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true, now: () => now });
+      scheduler.start();
+      expect(scheduler.isServing).toBe(false);
+      await advance(100); // still 100ms early
+      expect(scheduler.isServing).toBe(false);
+      await advance(150); // crosses 09:00:00.000 on its own, well past the scheduled fire time
+      expect(scheduler.isServing).toBe(true);
+    });
+
+    it('pauses on its own the instant a window closes, without a manual evaluateNow() call', async () => {
+      now = new Date(2024, 0, 1, 17, 59, 59, 800); // 200ms before the 18:00 close
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true, now: () => now });
+      scheduler.start();
+      await vi.advanceTimersByTimeAsync(0); // already inside the window at start(): let the initial beginServing() settle
+      expect(scheduler.isServing).toBe(true);
+      await advance(100);
+      expect(scheduler.isServing).toBe(true);
+      await advance(150); // crosses 18:00:00.000 on its own, well past the scheduled fire time
+      expect(scheduler.isServing).toBe(false);
+    });
+
+    it('keeps rearming across several real boundaries with a fixed one-shot delay computed only once at start, not a resettable interval', async () => {
+      // A bug that computes the repeat cadence once from the gap to the FIRST boundary and then
+      // keeps reusing it would correctly catch this window's close (a few ms away) but then miss
+      // the next day's much-later open by the same small amount every time; rearming from the real
+      // clock at every firing catches both.
+      now = new Date(2024, 0, 1, 17, 59, 59, 950); // 50ms before Monday's window closes
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, isReady: async () => true, now: () => now });
+      scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scheduler.isServing).toBe(true);
+      await advance(100); // crosses Monday's 18:00:00 close
+      expect(scheduler.isServing).toBe(false);
+      // Tuesday's window opens almost 15 hours later: a stale ~50-100ms cadence would need
+      // thousands of ticks to reach it; the rearmed timer schedules straight for it in one hop.
+      const msUntilTuesdayOpen = new Date(2024, 0, 2, 9, 0, 0, 0).getTime() - now.getTime();
+      await advance(msUntilTuesdayOpen - 50);
+      expect(scheduler.isServing).toBe(false);
+      await advance(100);
+      expect(scheduler.isServing).toBe(true);
+    });
   });
 });

@@ -916,11 +916,55 @@ describe('colony pool', () => {
       expect(refused.statusCode).not.toBe(200);
     });
 
+    it('refuses a bound (paid) request locally when servePaid is false, even dispatched directly bypassing pool-side routing', async () => {
+      await setup({ free: true });
+      const worker = startWorker({ servePaid: false, channelVerifier: async () => true });
+      await waitFor(() => provider.services.includes(SERVICE));
+      const { request } = await buyerSeal('paid-refused', false);
+      const failed = await new Promise<Error>((resolve) => {
+        pool.dispatch([worker.address.toLowerCase()], SERVICE, request, { onStart: () => {}, onChunk: () => {}, onEnd: () => {}, onError: resolve });
+      });
+      expect(failed.message).toMatch(/does not serve paid requests/);
+    });
+
     it('treats an older worker with no servePaid field as accepting paid requests, same as it always did', async () => {
       await setup({ free: true });
       startWorker({ services: { 'other-model': LOCAL_MODEL } });
       await waitFor(() => provider.services.includes('other-model'));
       expect(pool.workerSummaries()).toMatchObject([{ services: ['other-model'] }]);
+    });
+
+    it('a hello that omits servePaid entirely (a worker older than the field) is still welcomed for a paid service, the same way one with servePaid:true would be', async () => {
+      // The test above exercises PoolWorker, which always serializes servePaid (computed from
+      // `!== false`, true when absent) — so it never actually sends a hello the field is missing
+      // from. This connects directly and omits it, the way a worker that predates the field would.
+      await setup({ free: true });
+      const signer = Wallet.createRandom();
+      const key = workerKeyHex(generateWorkerEncryptionKey().publicKey);
+      const expires = Math.floor(Date.now() / 1000) + 3600;
+      const ws = new WebSocket(poolUrl);
+      const welcome = await new Promise<{ accepted: string[]; rejected: string[] }>((resolve) => {
+        ws.on('message', async (data) => {
+          const frame = parsePoolFrame(data.toString());
+          if (frame?.t === 'challenge') {
+            ws.send(JSON.stringify({
+              t: 'hello',
+              address: signer.address,
+              signature: await signer.signMessage(workerAuthMessage(frame.pool, frame.nonce)),
+              services: ['other-model'],
+              maxConcurrency: 1,
+              serveFree: true,
+              // servePaid intentionally omitted.
+              encryption: { key, expires, certificate: await signer.signMessage(workerKeyCertificateMessage(SELLER, key, expires)) },
+            }));
+          } else if (frame?.t === 'welcome') {
+            resolve(frame);
+          }
+        });
+      });
+      expect(welcome.accepted).toContain('other-model');
+      expect(welcome.rejected).not.toContain('other-model');
+      ws.close();
     });
 
     it('serves zero-channel requests only for a model the pool prices at zero', async () => {
