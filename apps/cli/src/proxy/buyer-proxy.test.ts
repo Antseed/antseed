@@ -6777,6 +6777,76 @@ test('a seller is dialed where it was seen last, and a late report does not turn
   assert.deepEqual(endpoint(), [second, undefined, now - 25_000])
 })
 
+for (const restarted of [false, true]) {
+  const when = restarted ? 'after a restart' : 'in one run'
+  const [offline, reachable, fallback] = ['198.51.100.10:14532', '198.51.100.20:14532', '192.0.2.1:6882']
+  const sighting = (timestamp: number, lastSeen: number, publicAddress: string, metadata: Partial<NonNullable<PeerInfo['metadata']>> = {}, fields: Partial<PeerInfo> = {}) =>
+    announcedSeller(timestamp, { resolvedAtMs: lastSeen, ...metadata }, { lastSeen, publicAddress, ...fields })
+  const endpointOf = (peer: PeerInfo) => [peer.publicAddress, peer.discoveryAddress, peer.lastSeen]
+  /** `peer` after a restart, seen when it was. */
+  const savedAndLoaded = (peer: PeerInfo) => parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(peer)] })))
+  /** The proxy as it goes on: the same one, or one that loaded what the first saved. */
+  const goOn = (running: ReturnType<typeof discoveringProxy>) => restarted ? discoveringProxy(savedAndLoaded(running.seller())) : running
+
+  test(`several late reports of the newest announcement do not turn a reachable endpoint back, but a new sighting does (${when})`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const running = discoveringProxy()
+    for (const ago of [10_000, 8_000]) running.discovered(sighting(2_000, NOW - ago, offline))
+    const older = () => sighting(1_000, NOW - 3_000, reachable, {}, { discoveryAddress: fallback })
+    running.discovered(older())
+    const { discovered, seller } = goOn(running)
+    for (const report of [sighting(2_000, NOW - 10_000, offline), sighting(2_000, NOW - 8_000, offline), older()]) {
+      discovered(report)
+      assert.deepEqual(endpointOf(seller()), [reachable, fallback, NOW - 3_000])
+    }
+    assert.deepEqual(endpointOf(savedAndLoaded(seller())[0]!), [reachable, fallback, NOW - 3_000])
+    discovered(sighting(2_000, NOW - 1_000, offline))
+    assert.deepEqual(endpointOf(seller()), [offline, undefined, NOW - 1_000])
+  })
+
+  test(`of two announcements signed at the same time the one seen last counts as a whole (${when})`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const offers = (service: string): Partial<PeerInfo> => ({ providerServiceApiProtocols: { openai: { services: { [service]: ['openai-chat-completions'] } } } })
+    const first = () => sighting(2_000, NOW - 8_000, offline, { sellerContract: 'c'.repeat(40), verifications: portfolioClaim }, offers('old-model'))
+    const running = discoveringProxy()
+    running.discovered(first())
+    running.discovered(sighting(2_000, NOW - 3_000, reachable, { sellerContract: 'd'.repeat(40) }, offers('new-model')))
+    const { discovered, seller } = goOn(running)
+    // The late report also brings a verdict, which belongs to an agent id and not to the announcement.
+    discovered({ ...first(), onChainAgentId: 7, ...verdicts(9_000, NOW - 1_000, ['gpt-4o']) })
+    for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
+      assert.deepEqual(endpointOf(peer), [reachable, undefined, NOW - 3_000])
+      assert.deepEqual([peer.metadata?.sellerContract, peer.metadata?.verifications, peer.providerServiceApiProtocols], ['d'.repeat(40), undefined, offers('new-model').providerServiceApiProtocols])
+      assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o'), true)
+    }
+  })
+
+  test(`a sighting from before the clock was set back does not turn back an endpoint reached since (${when})`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW + 301_000 })
+    const early = () => sighting(NOW - 2_000, NOW + 301_000, offline)
+    const running = discoveringProxy()
+    running.discovered(early())
+    t.mock.timers.setTime(NOW)
+    running.discovered(sighting(NOW - 1_000, NOW - 500, reachable, {}, { discoveryAddress: fallback }))
+    running.seller().lastReachedAt = NOW - 100
+    const { discovered, seller } = goOn(running)
+    for (const timestamp of [NOW - 2_000, NOW - 1_000]) {
+      discovered({ ...early(), metadata: { ...early().metadata!, timestamp } })
+      for (const peer of [seller(), savedAndLoaded(seller())[0]!]) assert.deepEqual(endpointOf(peer), [reachable, fallback, NOW - 500])
+    }
+  })
+}
+
+test('a sighting from before the clock was set back is not kept with a time ahead of the clock', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW + 301_000 })
+  const { discovered, seller } = discoveringProxy()
+  const early = announcedSeller(NOW - 2_000, { resolvedAtMs: NOW + 301_000 }, { lastSeen: NOW + 301_000 })
+  discovered(early)
+  t.mock.timers.setTime(NOW)
+  discovered(early)
+  assert.equal(seller().lastSeen, NOW)
+})
+
 /** What a node read at `readAt` reports for `peer`, from the real node code; `null` signals are a confirmed "no agent id". */
 async function nodeRead(peer: PeerInfo, signals: Record<string, unknown> | null, readAt: number): Promise<PeerInfo> {
   const node = new AntseedNode({ role: 'buyer' }) as any

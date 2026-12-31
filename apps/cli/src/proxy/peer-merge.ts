@@ -300,28 +300,34 @@ function mergeAnnouncement(prev: PeerInfo, peer: PeerInfo): PeerInfo {
 }
 
 /**
- * Set where to dial `merged`. A seller can run at several endpoints that serve announcements of different age, and be
- * reachable only at the one with the older: what it signed last counts, but it is dialed where it was seen last.
+ * Whether `peer` reports the announcement time known already from an earlier sighting, before the seller was seen or
+ * reached elsewhere. Two announcements can have one time and differ in all else, so the late one does not count.
+ */
+function isLateSighting(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
+  const seen = countedReadTime(peer.lastSeen, now)
+  const announcementSeen = countedReadTime(prev.metadata?.resolvedAtMs ?? prev.lastSeen, now)
+  return seen < countedReadTime(prev.lastSeen, now) && seen <= Math.max(announcementSeen, countedReadTime(prev.lastReachedAt ?? 0, now))
+}
+
+/**
+ * Set where to dial `merged` and when it was seen. A seller can run at several endpoints that serve announcements of
+ * different age, and be reachable only at the one with the older: what it signed last counts, but it is dialed where it
+ * was seen last.
  */
 function mergeEndpoint(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, outdated: boolean, now: number): void {
-  const announced = peer.metadata
-  if (!announced) return
+  if (!peer.metadata) return
+  const seen = countedReadTime(peer.lastSeen, now)
   const knownSeen = countedReadTime(prev.lastSeen, now)
-  const reached = countedReadTime(prev.lastReachedAt ?? 0, now)
-  if (outdated) {
+  if (!outdated) {
+    merged.lastSeen = Math.max(knownSeen, seen) || peer.lastSeen
+  } else if (peer.publicAddress !== undefined && sellerContractKey(peer.metadata) === sellerContractKey(prev.metadata)
     // An endpoint of another seller contract is not one for the contract paid now.
-    const isCompatible = peer.publicAddress !== undefined && sellerContractKey(announced) === sellerContractKey(prev.metadata)
-    if (!isCompatible || peer.lastSeen <= Math.max(knownSeen, reached)) return
-  } else {
-    // The announcement known already, reported again from before the seller was seen elsewhere: a late report, not a new sighting.
-    const isRepeated = announced.timestamp === prev.metadata?.timestamp && peer.lastSeen < knownSeen
-      && peer.lastSeen <= Math.max(prev.metadata.resolvedAtMs ?? knownSeen, reached)
-    merged.lastSeen = Math.max(knownSeen, peer.lastSeen)
-    if (!isRepeated) return
+    && seen > Math.max(knownSeen, countedReadTime(prev.lastReachedAt ?? 0, now))) {
+    for (const field of ENDPOINT_FIELDS) delete merged[field]
+    Object.assign(merged, pickFields(peer, ENDPOINT_FIELDS), { lastSeen: seen })
   }
-  const seen = outdated ? peer : prev
-  for (const field of ENDPOINT_FIELDS) delete merged[field]
-  Object.assign(merged, pickFields(seen, ENDPOINT_FIELDS), { lastSeen: seen.lastSeen })
+  // Seen before the clock was set back: that time must not hold back later sightings once the clock comes near it.
+  if (isAheadOfClock(merged.lastSeen, now)) merged.lastSeen = now
 }
 
 /**
@@ -335,7 +341,8 @@ export function mergePeer(known: PeerInfo, peer: PeerInfo, now: number): PeerInf
   const announced = peer.metadata
   // A known time further ahead than discovery accepts is a clock error, and must not hold back what the seller says now.
   const knownFrom = prev.metadata?.timestamp ?? 0
-  const outdated = announced !== undefined && announced.timestamp < knownFrom && !isAheadOfClock(knownFrom, now)
+  const outdated = announced !== undefined && !isAheadOfClock(knownFrom, now)
+    && (announced.timestamp < knownFrom || (announced.timestamp === knownFrom && isLateSighting(prev, peer, now)))
   const merged = outdated ? { ...prev } : mergeAnnouncement(prev, peer)
   mergeEndpoint(merged, prev, peer, outdated, now)
 
