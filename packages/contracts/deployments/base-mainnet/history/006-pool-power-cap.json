@@ -1,0 +1,69 @@
+{
+  "release": "006-pool-power-cap",
+  "status": "active",
+  "sourceCommit": "950a80e6cac3f4a0721a173abd4bf04376231380",
+  "contracts": {
+    "poolPowerCapPolicy": {
+      "address": "0x6eb4a2da2eae5bd8e49580346b09f6b1f54ecced",
+      "deploymentBlock": 77493732,
+      "transactionHash": "0x7e66a41d04a65f2136e2aed8883d2cfcd027c7580c053efa3ee99107c4a8e68c",
+      "runtimeCodeHash": "0xadcb6d2bad6da516a50cb9b3adea1a3e1434e2eb2f59b246df40d554a50fc0b2",
+      "version": "1",
+      "external": false,
+      "deployedInRelease": true,
+      "constructorArguments": [
+        "0x8Bf4d39AA13F3CB03F87D9500767fBc4D0940652",
+        "10000",
+        "0x562D4FFe575f1a9C861Bc64115719D1AB2f20E3A"
+      ],
+      "owner": "0x562D4FFe575f1a9C861Bc64115719D1AB2f20E3A"
+    }
+  },
+  "transactions": [
+    {
+      "action": "deploy AntseedPoolPowerCapPolicy",
+      "hash": "0x7e66a41d04a65f2136e2aed8883d2cfcd027c7580c053efa3ee99107c4a8e68c",
+      "blockNumber": 77493732,
+      "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
+      "to": null
+    }
+  ],
+  "verificationConfiguration": {
+    "legacyEmissionsV2": "0xF13bE52c4A3afC6AE29536f073588d01A0564088",
+    "legacyEmissionsRegistry": "0x1fdb8Ac64A882FF87Ae5d69D4D6699828304f7f7",
+    "registryChannels": "0x0000000000000000000000000000000000000000",
+    "escrow": "0x4d0fC3C0BBb5233Af6c4Ce33223e5330c34db9ab",
+    "deposits": "0x0F7a3a8f4Da01637d1202bb5443fcF7F88F99fD2",
+    "sellerRewardsPool": "0xA065C0dE80dbd3d824F7b584E231b76b9fefB261",
+    "sellerUnlockPolicy": "0x0BC8c5751D640d619cDB64DdD3D93Db24A5dA484",
+    "legacyEmissionsV2Owner": "0x0000000000000000000000000000000000000000",
+    "sellerRewardsPoolOwner": "0x0000000000000000000000000000000000000000",
+    "sellerUnlockPolicyOwner": "0x0000000000000000000000000000000000000000",
+    "legacyEmissionsV1": "0x36877fBa8Fa333aa46a1c57b66D132E4995C86b5",
+    "legacyEmissionsV1Owner": "0x0000000000000000000000000000000000000000",
+    "escrowOwner": "0x0000000000000000000000000000000000000000",
+    "stakeBackedUsage": {
+      "usageAccounting": "0xadd2d85316153d7bfaf7921ee9bf1bb6c7a1cbc9",
+      "pointsPolicyRegistry": "0x212d2c1058b84507de248a147aafeb08fb19e3b6",
+      "owner": "0x48F4142F4AbF7b77a03f0cDffcd511eDD9B6d54a",
+      "deploymentNonce": 221,
+      "policyAddress": "0x560f15EC873863923f3e5fa17DC89E5A835B46a9",
+      "pointsPerAnts": 45000,
+      "buyerBpsAboveCap": 1000,
+      "commitmentEpochs": 10
+    },
+    "poolPowerCap": {
+      "usageAccounting": "0xadd2d85316153d7bfaf7921ee9bf1bb6c7a1cbc9",
+      "sellerPools": "0x8bf4d39aa13f3cb03f87d9500767fbc4d0940652",
+      "deployer": "0x48F4142F4AbF7b77a03f0cDffcd511eDD9B6d54a",
+      "owner": "0x562D4FFe575f1a9C861Bc64115719D1AB2f20E3A",
+      "deploymentNonce": 227,
+      "policyAddress": "0x6Eb4a2Da2EaE5bD8E49580346B09F6B1F54eCcEd",
+      "maxPoolShareBps": 10000
+    }
+  },
+  "notes": "M006 deploys the AIP-8 pool power cap policy with its share and owner set in the constructor. It does not set the policy on usage accounting; the accounting owner sets it separately, so no reward weight changes until then, and a share of 10000 counts raw power until the policy owner sets the announced share.",
+  "$schema": "../../schema.json",
+  "network": "base-mainnet",
+  "chainId": 8453
+}
