@@ -1440,7 +1440,9 @@ export class BuyerPaymentNegotiator {
     if (sizeMismatch) {
       debugWarn(`[BuyerNegotiator] Not paying ${peer.peerId.slice(0, 12)}... for ${sizeMismatch.returned.length} image(s): ${describeImageSizeMismatch(sizeMismatch)}`);
     }
-    const reportedUsage = sizeMismatch?.everyImage ? ZERO_TOKEN_USAGE : unitBilling?.tokenUsage
+    // Of a sized image stream that ended inside an event, only what arrived whole counts, also at a price for tokens alone.
+    const partialUsage = checkedImages?.endsInEvent ? checkedImages.tokenUsage : undefined;
+    const reportedUsage = sizeMismatch?.everyImage ? ZERO_TOKEN_USAGE : unitBilling?.tokenUsage ?? partialUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const maxOutputTokens = requestBody ? requestedMaxOutputTokens(requestBody) : 0;
     const usage = requestBody
@@ -1471,7 +1473,7 @@ export class BuyerPaymentNegotiator {
     // on top of the input. Its charge for such an answer is judged by its own reading, the higher
     // one, so mixed versions keep working; a current seller bills the lower one.
     let olderSellerCostUsdc: bigint | undefined;
-    if (pricing && !unitBilling && !sizeMismatch && requestBody) {
+    if (pricing && !unitBilling && !sizeMismatch && !partialUsage && requestBody) {
       const olderUsage = boundedUsage(
         usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage,
         requestBody.length,
@@ -2290,6 +2292,7 @@ export class BuyerPaymentNegotiator {
     deadline: number,
   ): Promise<'paid' | 'pending' | 'unfunded'> {
     let depositCheckAt = 0;
+    let topUpResent = false;
     while (this._isLiveChannel(peerId, channelId)) {
       try {
         const payment = await this._bpm.signUnpaidAnswers(peerId);
@@ -2302,6 +2305,12 @@ export class BuyerPaymentNegotiator {
           if (onChain?.exists && this._isLiveChannel(peerId, channelId)) {
             if (this._retireIfNotOpenOnChain(peerId, onChain)) continue;
             await this._bpm.reconcileReserveAmount(peerId, onChain.channel.deposit);
+            // The top-up may never have reached the seller, which then waits for it as well. One it is locking already is
+            // not locked twice.
+            if (!topUpResent && this._isLiveChannel(peerId, channelId) && this._bpm.hasUnclaimableCost(peerId) && this._bpm.hasPendingReserveAuth(peerId)) {
+              topUpResent = true;
+              await this._bpm.resendPendingReserveAuth(peerId, this.getOrCreatePaymentMux(peerId, conn));
+            }
           }
           depositCheckAt = Date.now() + DEPOSIT_CHECK_MS;
         }

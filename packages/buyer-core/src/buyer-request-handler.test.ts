@@ -2356,6 +2356,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
           ['a preview with usage, then an image cut off', partial + text(cut), 0n],
           ['a wrong image, then one cut off', text(event) + text(cut), 0n],
           ['a right image, then one cut off', right + text(cut), 44_210n],
+          ['a right image, then one with more usage that is not closed', right + right.replace('4160', '9000').slice(0, -1), 44_210n],
           ['a right image', right, 44_210n],
           ['a right image, with CRLF line breaks', right.replaceAll('\n', '\r\n'), 44_210n],
           ['a right image and an end marker', `${right}data: [DONE]`, 44_210n],

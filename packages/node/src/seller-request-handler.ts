@@ -1525,7 +1525,8 @@ export class SellerRequestHandler {
             // An eligible answer delivered without a usage figure is still paid for: it is billed by
             // estimate, the same one the buyer makes from the same bytes. A paid compaction has no
             // estimate, so one without a usage figure is withheld.
-            const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response);
+            // Of a sized image stream that ended inside an event, only what arrived whole counts, as the buyer counts it.
+            const billed = checkedImages?.endsInEvent ? { usage: checkedImages.tokenUsage, estimated: false } : isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response);
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);

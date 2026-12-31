@@ -498,9 +498,8 @@ export class BuyerRequestHandler {
       if (checkedAnswer?.body !== answer.body) checkedAnswer = { body: answer.body, images: checkSizedImageAnswer(requestedSize, answer) };
       return checkedAnswer.images;
     };
-    const imageSizeMismatchOf = (answer: SerializedHttpResponse): ImageSizeMismatch | null => checkedImagesOf(answer)?.sizeMismatch ?? null;
     const withoutWrongImages = (answer: SerializedHttpResponse): SerializedHttpResponse => {
-      const mismatch = imageSizeMismatchOf(answer);
+      const mismatch = checkedImagesOf(answer)?.sizeMismatch;
       return mismatch?.everyImage ? imageSizeMismatchResponse(req.requestId, mismatch) : answer;
     };
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
@@ -617,7 +616,7 @@ export class BuyerRequestHandler {
         const sized = requestedSize !== undefined;
         if (!callerGaveUp && !sized) return;
         const partial = arrived ?? takeStreamed();
-        const mismatch = imageSizeMismatchOf(partial);
+        const mismatch = checkedImagesOf(partial)?.sizeMismatch;
         // What was not read may have held an image of the wrong size: the channel is treated as if it did.
         if (mismatch || (frameDropped && sized)) negotiator.bpm.disputeChannel(peer.peerId);
         if (isCoveredByFreeAllowance(partial)) return;
@@ -1188,7 +1187,7 @@ export class BuyerRequestHandler {
       options?.captureResponseAuthPreimages === true,
     );
     // Read whole, as it was priced: a live stream's answer lacks the opening frame, a worker's wire bytes are sealed.
-    const mismatch = imageSizeMismatchOf(sealed ? finalResponse : wireResponse ?? finalResponse);
+    const mismatch = checkedImagesOf(sealed ? finalResponse : wireResponse ?? finalResponse)?.sizeMismatch;
     const answer = streamedToCaller ? finalResponse : withoutWrongImages(finalResponse);
     if (mismatch && answer === finalResponse) options?.onImageSizeMismatch?.(mismatch);
     return withVideoDelivered(adaptPeerResponse(answer), videoDelivered);

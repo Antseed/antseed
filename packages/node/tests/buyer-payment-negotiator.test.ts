@@ -1,3 +1,4 @@
+import { checkSizedImageAnswer } from '@antseed/buyer-core/image-answer';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { BuyerPaymentNegotiator, type BuyerNegotiatorConfig, type NegotiationEmitter } from '../src/payments/buyer-payment-negotiator.js';
 import type { PeerInfo, PeerId } from '../src/types/peer.js';
@@ -1656,6 +1657,20 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordDeliveredResponse).toHaveBeenCalledOnce();
       expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'unpriced', expect.objectContaining(refused));
       expect((bpm.recordAndPersistTokens as ReturnType<typeof vi.fn>).mock.calls).toEqual([[peer.peerId, ...tokens]]);
+    });
+
+    it.each([['nothing for its only image', 0, 0n], ['only the image before it', 1, 250n]])('owes %s when a stream ends within an event, at a price for tokens alone', (_name, whole, costUsdc) => {
+      const event = (outputTokens: number) => `data: ${JSON.stringify({
+        type: 'image_generation.completed', b64_json: 'aW1hZ2U=',
+        usage: { input_tokens: 50, output_tokens: outputTokens, prompt_tokens_details: { cached_tokens: 40 } },
+      })}\n`;
+      const response = { requestId: 'cut', statusCode: 200, headers: {}, body: enc.encode(`${event(100)}\n`.repeat(whole) + event(9_000)) };
+      negotiator.estimateCostFromResponse(
+        peer, response, 'image', 'cut', enc.encode('{}'), 60_000, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, checkSizedImageAnswer('1536x1024', response),
+      );
+      const [, , record] = (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.at(-1)!;
+      expect(record).toMatchObject({ costUsdc });
+      expect(record.olderSellerCostUsdc).toBeUndefined();
     });
 
     it('refuses the wrong images of an answer the caller cut off', () => {

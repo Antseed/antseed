@@ -57,6 +57,10 @@ function headerDimensions(bytes: Uint8Array): ImageDimensions | null {
 const BASE64_VALUES = new Int8Array(128).fill(-1);
 [...'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'].forEach((char, value) => { BASE64_VALUES[char.charCodeAt(0)] = value; });
 
+function base64Value(code: number): number {
+  return BASE64_VALUES[code] ?? -1;
+}
+
 /** The whitespace every base64 decoder skips: a tab, a line break or a space. */
 function isWhitespace(code: number): boolean {
   return code === 0x20 || code === 0x0a || code === 0x0d || code === 0x09;
@@ -98,12 +102,8 @@ class Base64Bytes {
     while (length < bytes.length && next < text.length) {
       // Four characters at a time, wherever they make three bytes.
       while (bitCount === 0 && next + 4 <= text.length && length + 3 <= bytes.length) {
-        const a = text.charCodeAt(next);
-        const b = text.charCodeAt(next + 1);
-        const c = text.charCodeAt(next + 2);
-        const d = text.charCodeAt(next + 3);
-        if ((a | b | c | d) > 127) break;
-        const group = (BASE64_VALUES[a]! << 18) | (BASE64_VALUES[b]! << 12) | (BASE64_VALUES[c]! << 6) | BASE64_VALUES[d]!;
+        const group = (base64Value(text.charCodeAt(next)) << 18) | (base64Value(text.charCodeAt(next + 1)) << 12)
+          | (base64Value(text.charCodeAt(next + 2)) << 6) | base64Value(text.charCodeAt(next + 3));
         // Negative when any of them is.
         if (group < 0) break;
         bytes[length] = group >>> 16;
@@ -115,7 +115,7 @@ class Base64Bytes {
       if (length === bytes.length || next === text.length) break;
       const code = text.charCodeAt(next);
       next += 1;
-      const value = code < 128 ? BASE64_VALUES[code]! : -1;
+      const value = base64Value(code);
       if (value < 0) {
         if (isWhitespace(code)) {
           while (next < text.length && isWhitespace(text.charCodeAt(next))) next += 1;

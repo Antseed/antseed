@@ -723,6 +723,28 @@ describe('a channel whose seller charges for a refused image', () => {
       expect(stack.chain.size).toBe(2);
     }, 60_000);
 
+    it('is topped up before it is replaced when its top-up never reached the seller', async () => {
+      const { stack, first, running } = await pastTheReserve(2n * DEPOSIT);
+      vi.spyOn(stack.seller, 'closeSessionWhenIdle').mockResolvedValue(undefined as never);
+      let lost = 0n;
+      stack.onSpendingAuth = (payload, send) => {
+        if (payload.channelId === first && payload.reserveSalt) lost = BigInt(payload.reserveMaxAmount!);
+        else send();
+      };
+      for (const answer of running) expect((await answer).statusCode).toBe(200);
+      await stack.settle();
+      expect(lost).toBeGreaterThan(RESERVE);
+      expect(stack.chain.get(first)!.deposit).toBe(RESERVE);
+      expect(stack.buyer.hasPendingReserveAuth(stack.sellerPeerId)).toBe(true);
+
+      stack.onSpendingAuth = null;
+      callsItUsedUp(stack);
+      expect(await next(stack, 'right')).toBe(200);
+      expect(stack.chain.get(first)).toEqual({ deposit: lost, settled: VERIFIED, status: 2 });
+      expect(stack.chain.size).toBe(2);
+      expect(stack.topUp).toHaveBeenCalledTimes(1);
+    }, 60_000);
+
     it('is paid for an answer still to come when the seller calls it used up, with all before it signed', async () => {
       const { stack, finish, running } = await oneRunning(true);
       expect(stack.buyer.hasUnclaimableCost(stack.sellerPeerId)).toBe(false);

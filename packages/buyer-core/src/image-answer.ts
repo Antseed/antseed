@@ -61,8 +61,8 @@ const COMPLETED_IMAGE_EVENTS = new Set(['image_generation.completed', 'image_edi
  * The images and tokens of an answer streamed as server-sent events, in OpenAI's image events:
  * each completed event's `data.type` (never the `event:` line alone) names one final image, which
  * counts only when it carries one. Tokens are read as for any streamed answer (`streamUsage`, the
- * largest report), so a stream of several final images may report fewer tokens than it used. One that
- * ended inside an event before any final image counts none: what they were for did not arrive.
+ * largest report), so a stream of several final images may report fewer tokens than it used. Those of an
+ * event the stream ended inside did not arrive, nor, before any final image, did what the others were for.
  */
 function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
   const events = [...readStreamEvents(new TextDecoder().decode(body))];
@@ -70,12 +70,13 @@ function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
   // its data lines joined into one JSON object. The reader's line-by-line fallback is for tokens.
   const images = events.flatMap((event) => {
     const value = event.closed ? parseJsonObject(event.data) : null;
-    return value && isDeliveredImageOutput(value) && COMPLETED_IMAGE_EVENTS.has(value.type as string) ? [value] : [];
+    return value && isDeliveredImageOutput(value) && typeof value.type === 'string' && COMPLETED_IMAGE_EVENTS.has(value.type) ? [value] : [];
   });
   // No completed image reads as no image count at all, as a non-JSON answer always has.
   // `[DONE]` is the stream's own end marker, with or without a blank line behind it.
   const endsInEvent = events.some(({ closed, data }) => !closed && data !== '[DONE]');
-  return { tokenUsage: streamUsage(endsInEvent && images.length === 0 ? [] : events), ...(images.length > 0 ? { images } : {}), ...(endsInEvent ? { endsInEvent } : {}) };
+  const delivered = endsInEvent && images.length === 0 ? [] : events.filter(({ closed }) => closed);
+  return { tokenUsage: streamUsage(delivered), ...(images.length > 0 ? { images } : {}), ...(endsInEvent ? { endsInEvent } : {}) };
 }
 
 /** Reads an answer to an OpenAI Images request that asked for `size`. */
