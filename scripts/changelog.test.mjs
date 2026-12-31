@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cutChangelog, parseFile, planPackages, readFiles } from './changelog.mjs';
+import { cutChangelog, parseFile, planPackages, pullTag, readFiles } from './changelog.mjs';
 
 const HISTORY = `## 2026-01-01 — CLI 0.1.1
 
@@ -291,4 +291,23 @@ test('an npm release publishes the versions npm does not have, unless an earlier
   assert.deepEqual(await planPackages(text, [cli, node], onNpm('@antseed/cli')), { packages: [node], skipped: [cli] });
   await assert.rejects(planPackages(text, [cli, node], onNpm()), /Finish that publish first:\n- `@antseed\/cli@0\.1\.1`$/);
   await assert.rejects(planPackages(text, [cli], onNpm('@antseed/cli')), /bump the versions first/);
+});
+
+test("a cut tags each file's entries above any nested list, and leaves Unreleased ones alone", () => {
+  const before = changelog('### Fixed\n\n- Node: from Unreleased.\n\n');
+  const entries = [
+    entry('fix-a', '### Fixed\n\n- CLI: one line\n  and its continuation.\n  - Nested.\n'),
+    entry('fix-b', '### Fixed\n\n- Node: no pull request found.\n'),
+  ];
+  const text = cutAllEntries(before, entries, NPM, '2026-01-02', new Map([['changelog.d/fix-a.md', '(#12, @someone)']]));
+  assert.ok(text.includes('- Node: from Unreleased.\n- CLI: one line\n  and its continuation. (#12, @someone)\n  - Nested.\n- Node: no pull request found.\n'));
+});
+
+test('a tag names the merged pull request and its author, no bot, and nothing when it cannot be read', () => {
+  const answers = (pull) => (command) => (command === 'git' ? 'abc123' : pull);
+  assert.equal(pullTag('changelog.d/a.md', answers('12 User someone')), '(#12, @someone)');
+  assert.equal(pullTag('changelog.d/a.md', answers('13 Bot renovate[bot]')), '(#13)');
+  assert.equal(pullTag('changelog.d/a.md', answers('')), '');
+  assert.equal(pullTag('changelog.d/a.md', () => ''), '');
+  assert.equal(pullTag('changelog.d/a.md', () => { throw new Error('offline'); }), null);
 });
