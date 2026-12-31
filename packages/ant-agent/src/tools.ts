@@ -224,12 +224,14 @@ export function appendToolLoop(
   results: ToolResult[],
   format: RequestFormat,
 ): Record<string, unknown> {
+  // Of the model's tool calls only those that ran: an upstream refuses one without a result.
+  const hasRun = (id: unknown): boolean => results.some((result) => result.id === id);
+
   if (format === 'openai-responses') {
     // A text as the input is short for one message of the user.
     const input: unknown[] = typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : Array.isArray(body.input) ? [...body.input] : [];
-    // Append the function_call items that ran: an upstream refuses one without a result
     const output = assistantResponse.output as { type: string; call_id?: string }[] | undefined;
-    input.push(...(output ?? []).filter((item) => item.type === 'function_call' && results.some(({ id }) => id === item.call_id)));
+    input.push(...(output ?? []).filter((item) => item.type === 'function_call' && hasRun(item.call_id)));
     // Append function_call_output items for each result
     for (const result of results) {
       input.push({
@@ -246,7 +248,8 @@ export function appendToolLoop(
   if (format === 'openai') {
     const choices = assistantResponse.choices as { message: Record<string, unknown> }[] | undefined;
     const assistantMsg = choices?.[0]?.message;
-    if (assistantMsg) messages.push(assistantMsg);
+    const calls = assistantMsg?.tool_calls as ({ id?: string } | null)[] | undefined;
+    if (assistantMsg) messages.push({ ...assistantMsg, ...(calls ? { tool_calls: calls.filter((call) => hasRun(call?.id)) } : {}) });
     for (const result of results) {
       messages.push({
         role: 'tool',
@@ -255,9 +258,8 @@ export function appendToolLoop(
       });
     }
   } else {
-    // Without the tool calls that did not run, as above
     const content = assistantResponse.content as { type: string; id?: string }[] | undefined;
-    if (content) messages.push({ role: 'assistant', content: content.filter((block) => block.type !== 'tool_use' || results.some(({ id }) => id === block.id)) });
+    if (content) messages.push({ role: 'assistant', content: content.filter((block) => block.type !== 'tool_use' || hasRun(block.id)) });
     const toolResultBlocks = results.map(r => ({
       type: 'tool_result',
       tool_use_id: r.id,

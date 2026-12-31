@@ -110,19 +110,23 @@ function eventHasInternalToolCall({ payloads, unreadable }: SseEvent, format: Re
   return payloads.some((payload: Item) => {
     if (format === 'openai-responses') return hasInternalCall(payload);
     if (format === 'anthropic') return isInternal(payload.content_block as { name?: unknown } | undefined);
-    const choices = payload.choices as ({ delta?: { tool_calls?: ({ function?: { name?: unknown } } | null)[] } } | null)[] | undefined;
-    const toolCalls = choices?.[0]?.delta?.tool_calls;
-    return Array.isArray(toolCalls) && toolCalls.some(tc => isInternal(tc?.function));
+    return chatCallsIn(payload).some((call) => isItem(call.function) && isInternal(call.function));
   });
 }
 
+/** The parts of tool calls in a chat chunk. Like the loop, it reads the first choice only. */
+function chatCallsIn({ choices }: Item): Item[] {
+  const delta = Array.isArray(choices) && isItem(choices[0]) ? choices[0].delta : undefined;
+  return isItem(delta) && Array.isArray(delta.tool_calls) ? delta.tool_calls.filter(isItem) : [];
+}
+
 /**
- * A Messages or Responses stream without its calls of the agent's tools, for an answer that ends the loop: `before` is
- * what precedes the first of them, `after` the events that follow. What comes after a call that is taken out moves up in
- * the answer. Undefined for a stream without such a call, and for chat.
+ * A stream without its calls of the agent's tools, for an answer that ends the loop: `before` is what precedes the
+ * first of them, `after` the events from there on. What comes after a call that is taken out moves up in the answer.
+ * Undefined for a stream without such a call.
  */
 function withoutAgentCalls(body: Uint8Array, format: RequestFormat): { before: string; after: string[] } | undefined {
-  if (format === 'openai' || !isEventStream(body)) return undefined;
+  if (!isEventStream(body)) return undefined;
   const buffer = createSseEventBuffer();
   const events = [...buffer.push(body), ...buffer.flush()];
   const reads = events.map(readEvent);
@@ -131,19 +135,42 @@ function withoutAgentCalls(body: Uint8Array, format: RequestFormat): { before: s
 
   const position = format === 'anthropic' ? 'index' : 'output_index';
   const removed = new Set<unknown>();
-  const opening = reads.flatMap(({ payloads }) => payloads).find(({ type }) => type === 'message_start')?.message;
-  const callsBuyerTool = reads.some(({ payloads }) => payloads.some(({ content_block: block }) => isItem(block) && block.type === 'tool_use' && !isInternal(block)));
+  /** The place of a part of the answer without the agent's calls before it, or false if it belongs to one of them. */
+  const placeOf = (at: unknown, isAgents: boolean): unknown => {
+    if (isAgents && at !== undefined) removed.add(at);
+    if (isAgents || removed.has(at)) return false;
+    const shift = [...removed].filter((each) => Number(each) < Number(at)).length;
+    return shift > 0 ? Number(at) - shift : at;
+  };
+  const payloadsOfAll = reads.flatMap(({ payloads }) => payloads);
+  const opening = payloadsOfAll.find(({ type }) => type === 'message_start')?.message;
+  const callsBuyerTool = payloadsOfAll.some((payload) => {
+    const { content_block: block } = payload;
+    if (isItem(block) && block.type === 'tool_use' && !isInternal(block)) return true;
+    return chatCallsIn(payload).some((call) => isItem(call.function) && Boolean(call.function.name) && !isInternal(call.function));
+  });
+  /** A chat chunk without the parts of the agent's calls. Undefined if it had nothing else. */
+  const keptChunk = (payload: Item): Item | undefined => {
+    const [choice, ...others] = Array.isArray(payload.choices) ? payload.choices as unknown[] : [];
+    if (!isItem(choice)) return payload;
+    const calls = chatCallsIn(payload);
+    const left = calls.flatMap((call) => {
+      const index = placeOf(call.index, isItem(call.function) && isInternal(call.function));
+      return index === false ? [] : [index === call.index ? call : { ...call, index }];
+    });
+    const endsForAgent = !callsBuyerTool && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call');
+    if (!endsForAgent && left.length === calls.length && left.every((call, index) => call === calls[index])) return payload;
+    const { tool_calls: _calls, ...delta } = isItem(choice.delta) ? choice.delta : {};
+    const finish_reason = endsForAgent ? 'stop' : choice.finish_reason;
+    const isEmpty = left.length === 0 && !finish_reason && others.length === 0 && !isItem(payload.usage) && Object.values(delta).every((value) => value === null || value === '');
+    return isEmpty ? undefined : { ...payload, choices: [{ ...choice, delta: { ...delta, ...(left.length > 0 ? { tool_calls: left } : {}) }, finish_reason }, ...others] };
+  };
   const kept = (payload: Item): Item | undefined => {
+    if (format === 'openai') return keptChunk(payload);
     const at = payload[position];
-    if (isInternal(payload) || [payload.item, payload.content_block].some((part) => isItem(part) && isInternal(part))) {
-      if (at !== undefined) removed.add(at);
-      return undefined;
-    }
-    if (at !== undefined) {
-      if (removed.has(at)) return undefined;
-      const shift = [...removed].filter((each) => Number(each) < Number(at)).length;
-      return shift > 0 ? { ...payload, [position]: Number(at) - shift } : payload;
-    }
+    const place = placeOf(at, isInternal(payload) || [payload.item, payload.content_block].some((part) => isItem(part) && isInternal(part)));
+    if (place === false) return undefined;
+    if (at !== undefined) return place === at ? payload : { ...payload, [position]: place };
     if (format === 'openai-responses') {
       const result = resultOf(payload);
       const stripped = stripInternalToolCalls(result, format);
@@ -160,11 +187,13 @@ function withoutAgentCalls(body: Uint8Array, format: RequestFormat): { before: s
     };
   };
   const after = events.slice(first).flatMap((event, index) => {
-    const { payloads } = reads[first + index]!;
-    if (payloads.length === 0) return eventHasInternalToolCall(reads[first + index]!, format) ? [] : [event];
-    const results = payloads.map(kept);
-    if (results.every((result, each) => result === payloads[each])) return [event];
-    return results.filter(isItem).map((result) => eventText(typeof result.type === 'string' ? result.type : null, result));
+    const read = reads[first + index]!;
+    const hasAgentCall = eventHasInternalToolCall(read, format);
+    const results = read.payloads.map(kept);
+    // A call that can't be read is dropped with its data line.
+    if (results.every((result, each) => result === read.payloads[each]) && !hasAgentCall) return [event];
+    const texts = results.filter(isItem).map((result) => eventText(typeof result.type === 'string' ? result.type : null, result));
+    return read.data.includes('[DONE]') ? [...texts, 'data: [DONE]\n\n'] : texts;
   });
   return { before: events.slice(0, first).join(''), after };
 }

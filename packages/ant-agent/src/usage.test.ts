@@ -411,28 +411,18 @@ describe('agent loop usage of a complete answer', () => {
   const early = sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: USAGE } }]]);
   const hiddenEnd = (output: unknown[], reported: Usage | null) => echoing(sse([['response.incomplete', { type: 'response.incomplete', response: { id: 'resp_1', status: 'incomplete', output, usage: reported } }]]));
 
-  // The buyer may not have received the answer, so it pays what it paid before calls were added up. No price: no usage is left to read.
-  it.each<[name: string, format: Format, first: string, last: string, price: number | null]>([
-    ['chat, both tools in one event, after the usage', 'chat', chatSse(false, CHAT), mixedChat(true, 'before'), CHAT_COST / 2],
-    ['chat, usage in the finish chunk', 'chat', chatSse(false, CHAT), mixedChat(false, 'finish'), null],
-    ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end'), null],
-  ])('an answer that is hidden from the agent\'s tool name on costs what it did before, and ends once (%s)', async (_name, format, first, last, price) => {
-    const { received, text, ends, returned } = await stream(scriptedProvider([first, last], { chunkBytes: 37 }), format);
-    expect(unmarked(text)).toBe(untotalled([first, last]));
-    expect(text).not.toMatch(/antseed_|SECRET/);
-    if (price !== null) expect(cost(received, format)).toBe(price);
-    expect(ends).toBe(1);
-    expect(decoder.decode(returned)).toBe(text);
-  });
-
-  it.each<[format: Format, first: string, last: string, end: string]>([
-    ['anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages, 'message_stop'],
-    ['responses', responsesSse(false, USAGE), echoing(mixedResponses), 'response.completed'],
-  ])('a stream (%s) that calls a buyer tool and then an agent tool reaches the buyer to its end without the second, and costs every call', async (format, first, last, end) => {
+  it.each<[name: string, format: Format, first: string, last: string, end: string]>([
+    ['chat, both tools in one event, after the usage', 'chat', chatSse(false, CHAT), mixedChat(true, 'before'), 'data: [DONE]'],
+    ['chat, usage in the finish chunk', 'chat', chatSse(false, CHAT), mixedChat(false, 'finish'), 'data: [DONE]'],
+    ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end'), 'data: [DONE]'],
+    ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages, 'event: message_stop'],
+    ['responses', 'responses', responsesSse(false, USAGE), echoing(mixedResponses), 'event: response.completed'],
+  ])('a stream (%s) that calls a buyer tool and then an agent tool reaches the buyer to its end without the second, and costs every call', async (_name, format, first, last, end) => {
     const { received, text, ends, returned } = await stream(scriptedProvider([first, last], { chunkBytes: 37 }), format);
     expectPaid(received, format, CHAT_COST, 'buyer_tool');
     expect(text).not.toMatch(/antseed_|SECRET/);
-    expect(text.match(/^event: .*$/gm)!.at(-1)).toBe(`event: ${end}`);
+    expect(text.match(/^(event: .*|data: \[DONE\])$/gm)!.at(-1)).toBe(end);
+    if (format === 'chat') expect(text.match(/"finish_reason":"\w+"/g)!.at(-1)).toBe('"finish_reason":"tool_calls"');
     expect(ends).toBe(1);
     expect(decoder.decode(returned)).toBe(text);
   });
@@ -1180,12 +1170,17 @@ describe('agent loop usage of an irregular loop', () => {
     expect(decoder.decode(Buffer.concat(chunks)).endsWith(STREAMS.chat[2]!)).toBe(true);
   });
 
-  it('a failed answer that mixes a buyer tool with an agent tool is forwarded as before', async () => {
+  it('a failed answer that mixes a buyer tool with an agent tool reaches the buyer with its failure, and costs its own call only, like any stream that fails', async () => {
     const tool = (name: string) => ({ choices: [{ index: 0, delta: { tool_calls: [{ index: name === 'buyer_tool' ? 0 : 1, id: name, type: 'function', function: { name, arguments: '{}' } }] }, finish_reason: null }], usage: null });
     const visible = sse([[null, tool('buyer_tool')]]);
-    const { text, ends } = await stream(scriptedProvider([chatCall, visible + sse([[null, tool('antseed_load_knowledge')], [null, { choices: [], usage: chatUsage }]]) + ERROR]), 'chat');
-    expect(text.endsWith(visible)).toBe(true);
-    expect(ends).toBe(1);
+    const reported = sse([[null, { choices: [], usage: { prompt_tokens: 1700, completion_tokens: 30 } }]]) + ERROR;
+    const prices = await Promise.all([sse([[null, tool('antseed_load_knowledge')]]), ''].map(async (hidden) => {
+      const { received, text, ends } = await stream(scriptedProvider([chatCall, visible + hidden + reported]), 'chat');
+      expect(text.endsWith(visible + reported)).toBe(true);
+      expect(ends).toBe(1);
+      return cost(received, 'chat');
+    }));
+    expect(prices).toEqual([1700 * 3 + 30 * 15, 1700 * 3 + 30 * 15]);
   });
 
   it('a JSON error in place of the answer carries no usage', async () => {
