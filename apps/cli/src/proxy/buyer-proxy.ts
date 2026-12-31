@@ -171,13 +171,12 @@ import {
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
-  storedContinuation,
-  storedReference,
-  type StoredContinuation,
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
-import { DerivedAffinity, ReplyReader } from './derived-affinity.js'
+import { DerivedAffinity } from './derived-affinity.js'
+import { ReplyReader } from './reply-reader.js'
+import { storedContinuation, storedReference, type StoredContinuation } from './stored-reference.js'
 import { sessionDigest, STORED_RESPONSES_DB_FILE, StoredResponses, type StoredOwner } from './stored-responses.js'
 import { isOnRoute, type SellerRoute } from './seller-route.js'
 import { GATEWAY_KEY_SCOPE_HEADER, readKeyScope } from '../routing-policy/key-scope.js'
@@ -1054,17 +1053,15 @@ function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted:
   return 'other'
 }
 
+/** Refuses a Responses request with an error as that API writes it. */
+function responsesRefusal(code: string, message: string, param: string | null): DispatchFailure {
+  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({ error: { type: 'invalid_request_error', code, message, param } }))
+}
+
 /** No seller that may serve `model` speaks the Responses API: a translated request would lose what it continues, and still be paid for. */
 function storedContinuationFailure(field: string, model: string): DispatchFailure {
-  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
-    error: {
-      type: 'invalid_request_error',
-      code: 'unsupported_parameter',
-      message: `No seller available for ${model} can continue a stored response (${field}): that needs the Responses API. `
-        + 'Send the whole conversation in "input" instead, or pick another model.',
-      param: field,
-    },
-  }))
+  return responsesRefusal('unsupported_parameter', `No seller available for ${model} can continue a stored response (${field}): that needs the Responses API. `
+    + 'Send the whole conversation in "input" instead, or pick another model.', field)
 }
 
 /**
@@ -1096,9 +1093,7 @@ function finalFailure(context: BuyerDispatchContext, result: DispatchFailure): D
 }
 
 function previousResponseNotFound(message: string): DispatchFailure {
-  return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
-    error: { type: 'invalid_request_error', code: 'previous_response_not_found', message, param: 'previous_response_id' },
-  }))
+  return responsesRefusal('previous_response_not_found', message, 'previous_response_id')
 }
 
 /**
@@ -1137,19 +1132,17 @@ function pickStoredOwner(owners: readonly StoredOwner[], peerId: string | null, 
 function unownedReference(body: Record<string, unknown> | null, owner: StoredOwner | null): (() => DispatchFailure) | null {
   const field = storedReference(body)
   if (!field || (field === 'previous_response_id' && owner)) return null
-  const [code, message] = {
+  const [code, message] = ({
     body: ['invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.'],
     conversation: ['unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.'],
     input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item, file or container (an item_reference, an image_generation_call without its result, a file_id or a container_id). Send every item of "input" whole instead, a file as its data or URL, and a code_interpreter_call as text.'],
     tools: ['unsupported_parameter', 'An API key of this gateway can\'t use a file, vector store, container or skill stored at a provider in "tools". Send a file in "input" as its data or URL instead, and let a tool make its own container.'],
     prompt: ['unsupported_parameter', 'An API key of this gateway can\'t use a stored prompt. Send its text in "instructions" or "input" instead.'],
     previous_response_id: ['previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.'],
-  }[field]
+  } satisfies Record<typeof field, [code: string, message: string]>)[field]
   return () => {
     log(`Request rejected: ${message}`)
-    return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
-      error: { type: 'invalid_request_error', code, message, param: field === 'body' ? null : field },
-    }))
+    return responsesRefusal(code, message, field === 'body' ? null : field)
   }
 }
 
@@ -6230,9 +6223,14 @@ export class BuyerProxy {
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
         const now = this._now()
-        const otherSellersAfter = candidates.slice(index + 1).filter((candidate) => candidate.peerId !== selected.peerId && !isBarred(candidate))
-        const unmarkedAfter = otherSellersAfter.some((candidate) =>
-          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+        let nextSeller: (typeof candidates)[number] | null = null
+        let unmarkedAfter = false
+        for (let after = index + 1; after < candidates.length && !unmarkedAfter; after += 1) {
+          const candidate = candidates[after]!
+          if (candidate.peerId === selected.peerId || isBarred(candidate)) continue
+          nextSeller ??= candidate
+          unmarkedAfter = !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
+        }
         const failureKey = `${selected.peerId}|${selected.offer.provider}`
         const isReturning = selected === returning?.candidate
         // A second provider of one seller is a purchase of its own there.
@@ -6270,7 +6268,7 @@ export class BuyerProxy {
               gatewayRouted,
               freeOnly,
               routingConversationKey,
-              extraAttempt: !comparisonUsed && otherSellersAfter.length > 0,
+              extraAttempt: !comparisonUsed && nextSeller !== null,
               failedReply,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
@@ -6279,7 +6277,7 @@ export class BuyerProxy {
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
               attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
-                ? this._attemptTimeoutMs(selected === explored ? otherSellersAfter[0]! : selected, shape)
+                ? this._attemptTimeoutMs(selected === explored ? nextSeller! : selected, shape)
                 : null,
               teeBinding,
               reply,
