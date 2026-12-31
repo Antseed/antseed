@@ -296,10 +296,10 @@ export async function runAgentLoopStream(
     }
     end.event(visible(text));
   };
-  /** A stream that a provider only returned, without its calls of the agent's tools. */
+  /** A stream that a provider only returned, as the buyer gets one that is sent. */
   const filtered = (response: SerializedHttpResponse): SerializedHttpResponse => {
     const { events, calls } = filterStream(response.body, format);
-    return calls.hasAgentCall ? { ...response, body: encoder.encode(events.map(({ text }) => visible(text)).join('')) } : response;
+    return calls.changesChat ? { ...response, body: encoder.encode(events.map(({ text }) => visible(text)).join('')) } : response;
   };
   /** End the loop with a call's response. One without events, after the stream began, is delivered as events. The buyer gets what its stream still hides, without the calls of the agent's tools. */
   const finish = ({ response, end, calls, rest, isRetry }: ModelCall): SerializedHttpResponse => {

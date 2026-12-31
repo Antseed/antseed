@@ -189,6 +189,14 @@ const payloadsOf = (text: string): Item[] => eventsOf(text).flatMap(({ payloads 
 /** Whether a body is an event stream, not JSON or plain text. */
 export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) && /^data:/m.test(decoder.decode(body));
 
+interface ChatToolCall { id: string; type: string; function: { name: string; arguments: string } }
+
+/** A part of a tool call in a chat stream. */
+interface ChatCallDelta { index: number; id?: string; type?: string; function?: { name?: string; arguments?: string } }
+
+/** What the parts of a tool call said so far: its first name that is not blank, and whether it has arguments. */
+interface KnownCall { name: string; hasArguments: boolean; hasId: boolean; toolCall?: ChatToolCall }
+
 /**
  * Parse OpenAI SSE format into a non-streaming response object.
  *
@@ -196,63 +204,54 @@ export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) &
  *   data: {"id":"...","choices":[{"delta":{"content":"Hi"}}]}
  *   data: [DONE]
  *
- * Throws if a tool call comes again with another name, or would lose the arguments it has: what the model
- * asked for is not known then, so nothing may run.
+ * Reads one choice, the first that the stream names, and throws if it is not clear what a tool call of it asks for:
+ * nothing may run then. That is a part without an index, a call that comes again with another name or after it has
+ * arguments, and a new id without a name at an index that another call has.
  */
 function parseOpenAISSE(sseText: string): Record<string, unknown> {
   let id = '';
   let model = '';
   let content = '';
   let finishReason = '';
-  const toolCalls: {
-    id: string;
-    type: string;
-    function: { name: string; arguments: string };
-  }[] = [];
-  /** Every call that had an id, also once another one took its index. */
-  const identified = new Map<string, (typeof toolCalls)[number]>();
+  let selected: number | undefined;
+  const toolCalls: ChatToolCall[] = [];
+  const byId = new Map<string, KnownCall>();
+  const lastAt = new Map<number, KnownCall>();
+
+  const readCall = (tc: ChatCallDelta): void => {
+    const { index, id: callId } = tc;
+    const name = tc.function?.name ?? '';
+    const args = tc.function?.arguments ?? '';
+    const isNamed = name.trim() !== '';
+    const last = lastAt.get(index);
+    const key = `${index} ${callId}`;
+    // An id can come after the first part of its call.
+    const known = callId ? byId.get(key) ?? (last?.hasId ? undefined : last) : last;
+    const isOther = isNamed && known !== undefined && known.name !== '' && known.name !== name;
+    if (typeof index !== 'number' || isOther || (callId && known?.hasArguments) || (callId && !known && last && !isNamed)) throw new Error(`Tool call ${index} is ambiguous`);
+    const call = known ?? { name: '', hasArguments: false, hasId: false };
+    if (isNamed) call.name = name;
+    call.hasArguments ||= args !== '';
+    lastAt.set(index, call);
+    if (callId) {
+      call.hasId = true;
+      byId.set(key, call);
+      if (!call.toolCall) toolCalls.push(call.toolCall = { id: callId, type: 'function', function: { name, arguments: args } });
+      Object.assign(call.toolCall, { type: tc.type ?? 'function', function: { name, arguments: args } });
+    } else if (call.toolCall) call.toolCall.function.arguments += args;
+  };
 
   for (const chunk of payloadsOf(sseText)) {
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const choices = chunk.choices as { index?: number; delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
-    const choice = choices?.[0];
-    if (!choice) continue;
-
-    if (choice.finish_reason) finishReason = choice.finish_reason;
-    const delta = choice.delta;
-    if (!delta) continue;
-
-    if (typeof delta.content === 'string') content += delta.content;
-
-    const deltaCalls = delta.tool_calls as {
-      index: number;
-      id?: string;
-      type?: string;
-      function?: { name?: string; arguments?: string };
-    }[] | undefined;
-
-    if (deltaCalls) {
-      for (const tc of deltaCalls) {
-        const key = JSON.stringify([choice.index, tc.index, tc.id]);
-        const known = tc.id ? identified.get(key) : toolCalls[tc.index];
-        const names = [known?.function.name, tc.function?.name].filter((name) => name?.trim());
-        if (new Set(names).size > 1 || (tc.id && known?.function.arguments)) throw new Error(`Tool call ${tc.index} is ambiguous`);
-        if (tc.id) {
-          toolCalls[tc.index] = {
-            id: tc.id,
-            type: tc.type ?? 'function',
-            function: {
-              name: tc.function?.name ?? '',
-              arguments: tc.function?.arguments ?? '',
-            },
-          };
-          identified.set(key, toolCalls[tc.index]!);
-        } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
-          toolCalls[tc.index]!.function.arguments += tc.function.arguments;
-        }
-      }
+    const choices = (Array.isArray(chunk.choices) ? chunk.choices.filter(isItem) : []) as { index?: number; delta?: Record<string, unknown>; finish_reason?: string }[];
+    for (const choice of choices) {
+      selected ??= choice.index ?? 0;
+      if ((choice.index ?? 0) !== selected) continue;
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+      if (typeof choice.delta?.content === 'string') content += choice.delta.content;
+      (choice.delta?.tool_calls as ChatCallDelta[] | undefined)?.forEach(readCall);
     }
   }
 

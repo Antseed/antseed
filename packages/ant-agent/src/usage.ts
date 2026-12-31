@@ -267,10 +267,10 @@ export class LoopUsage {
     const seen = call && readAnswer(withLineFeeds(decoder.decode(original.body)), this._format);
     const isSum = isCounted && call !== undefined && seen?.isAnswer === true;
     if (isSum) this._add(call.tokens);
-    // The text of a hidden call can't be estimated from what the buyer gets, so the answer has to say it.
-    const isEstimate = this._format === 'openai' && seen?.hidesCalls === true && !call?.payloads.some(reportsTokens);
+    // The text of a hidden call can't be estimated from what the buyer gets, so the answer has to say it. So it does if the buyer got a report before, which would count instead.
+    const saysOwn = this._format === 'openai' && (this._needsSum || (seen?.hidesCalls === true && !call?.payloads.some(reportsTokens)));
     // An answer without a sum costs its own call. The last report of a Messages stream has to say so: it can leave out the input, and a round before can have reported more.
-    const tokens = isSum ? this._sum : isEstimate || (this._format === 'anthropic' && !json) ? call?.tokens : undefined;
+    const tokens = isSum ? this._sum : saysOwn || (this._format === 'anthropic' && !json) ? call?.tokens : undefined;
     const payloads = original === response ? call?.payloads : eventsOf(decoder.decode(response.body)).flatMap((event) => event.payloads);
     const report = payloads?.filter(usageHolder).pop() ?? payloads?.at(-1) ?? call?.payloads.at(-1);
     const total = tokens && report && tokens.fresh + tokens.cached + tokens.output > 0 ? this._bounded(tokens) : undefined;

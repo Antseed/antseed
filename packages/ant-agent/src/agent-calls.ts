@@ -1,8 +1,8 @@
-import { createSseEventBuffer, eventText, isFailureType, isFragment, isItem, readEvent, resultOf, withPayload, type Item, type ReadText, type SseEvent } from './sse-parser.js';
+import { createSseEventBuffer, eventText, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withPayload, type Item, type ReadText, type SseEvent } from './sse-parser.js';
 import { chatCallName, hasCallName, isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 
-/** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. `continues` if it turned out to be more of another one. */
-interface Part { isAgents?: boolean; place?: number; continues?: Part }
+/** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. In chat, `written` is what it has of a function's arguments, `before` the call that had its index before it, and `isMore` says that it is more of that one. */
+interface Part { isAgents?: boolean; place?: number; written?: string; before?: Part; isMore?: boolean }
 
 /** How an event refers to a part. `keys` are what it is known by, `ids` what later events may call it by instead. `isBuyers` if it can't be a call of the agent's, also without a name. */
 interface Reference { keys: string[]; ids?: string[]; at?: number; name?: unknown; isCall: boolean; isOpening: boolean; isBuyers?: boolean }
@@ -24,8 +24,14 @@ class AnswerParts {
   private readonly _byId = new Map<string, Set<Part>>();
   /** The chat calls that have an id. */
   private readonly _identified = new Set<Part>();
-  /** Chat calls that opened without a name at an index that another one had. */
-  private readonly _unnamed: { part: Part; at: number; last: Part }[] = [];
+  /** The chat calls at each index, in their order. */
+  private readonly _at = new Map<number, Set<Part>>();
+  /** The chat calls that opened without an index: more of them can come at any. */
+  readonly unindexed = new Set<Part>();
+  /** Whether the buyer gets a chat call without its end, because it could be the agent's. */
+  isCut = false;
+  /** Whether a part has another place in what the buyer gets. */
+  hasMoved = false;
   private readonly _removed = new Set<number>();
   private readonly _taken = new Set<number>();
 
@@ -40,31 +46,51 @@ class AnswerParts {
 
   /**
    * What a chat call with `id` at the index `at` is known by. An index can be used again: each id there is a call of its
-   * own, and a part without an id belongs to the call that came last. An id can also come after the first part of its call.
+   * own, and a part without an id belongs to the call that came last. An id can also come after the first part of its
+   * call, and an index after the id.
    */
   callKeys(at: number, id: string | undefined): string[] {
     const place = `at ${at}`;
     if (id === undefined) return [place];
     const own = `${place} ${id}`;
-    const last = this._parts.get(place);
-    if (last && !this._parts.has(own) && !this._identified.has(last)) this._parts.set(own, last);
+    const first = [this._parts.get(id), this._parts.get(place)].find((part) => part && !this._identified.has(part));
+    if (first && !this._parts.has(own)) this._parts.set(own, first);
     return [own];
   }
 
   /** Make `part` the call that came last at the index `at`. */
   setLast(at: number, part: Part, id: string | undefined): void {
     const last = this._parts.get(`at ${at}`);
-    if (last && last !== part && part.isAgents === undefined) this._unnamed.push({ part, at, last });
+    if (last !== part) part.before ??= last;
     this._parts.set(`at ${at}`, part);
+    this._at.set(at, (this._at.get(at) ?? new Set()).add(part));
     if (id !== undefined) this._identified.add(part);
   }
 
-  /** At the end of the stream: some upstreams give every part of a call a new id. One that never got a name is more of the call before it, unless a call of the agent's had its index too: then it could be that one's. */
+  /**
+   * At the end of the stream: some upstreams give every part of a call a new id. Those that never got a name are more of
+   * the buyer's call before them. If they could be of a call of the agent's, only if they complete that call and the
+   * agent's need no more. Else they stay hidden, and a buyer's call that may lack them reads as cut off.
+   */
   settle(): void {
-    for (const { part, at, last } of this._unnamed) {
-      if (part.isAgents !== undefined || this._removed.has(at)) continue;
-      part.isAgents = last.isAgents;
-      part.continues = last.continues ?? last;
+    const isUnfinished = (parts: Iterable<Part>, isAgents: boolean): boolean => [...parts].some((part) => part.isAgents === isAgents && part.written !== undefined && !parseObject(part.written));
+    const unindexed = [...this.unindexed].filter((part) => part.isAgents && !this._identified.has(part));
+    const isUnindexedOpen = isUnfinished(unindexed, true);
+    for (const [at, parts] of this._at) {
+      const hadAgents = this._removed.has(at) || unindexed.length > 0;
+      const isAgentsOpen = isUnindexedOpen || isUnfinished(parts, true);
+      const isBuyersOpen = isUnfinished(parts, false);
+      const runs: Part[][] = [];
+      for (const part of parts) {
+        if (part.isAgents === undefined && runs.length > 0) runs.at(-1)!.push(part);
+        else runs.push([part]);
+      }
+      for (const [first, ...unnamed] of runs) {
+        if (unnamed.length === 0) continue;
+        const isWhole = !isAgentsOpen && parseObject([first!, ...unnamed].map(({ written = '' }) => written).join('')) !== undefined;
+        if (first!.isAgents === false && (!hadAgents || isWhole)) unnamed.forEach((part) => Object.assign(part, { isAgents: false, isMore: true }));
+        else this.isCut ||= isBuyersOpen;
+      }
     }
   }
 
@@ -93,13 +119,16 @@ class AnswerParts {
   }
 
   /** Where a part stands in what the buyer gets: fixed once its first event is sent. `isDense` counts the parts sent, else a part moves up by the agent's calls before it. */
-  placeOf(of: Part, at: number, isDense: boolean): number {
-    const part = of.continues ?? of;
+  placeOf(part: Part, at: number, isDense: boolean): number {
+    // A new id at an index is a call of its own, unless the buyer's call before it has no end yet and this is no beginning.
+    const { before, isMore, written = '' } = part;
+    if (before?.isAgents === false && (isMore || (before.written !== undefined && !parseObject(before.written) && !written.trimStart().startsWith('{')))) part.place ??= before.place;
     if (part.place === undefined) {
       part.place = isDense ? this._taken.size : at - [...this._removed].filter((each) => each < at).length;
       while (this._taken.has(part.place)) part.place += 1;
       this._taken.add(part.place);
     }
+    this.hasMoved ||= part.place !== at;
     return part.place;
   }
 }
@@ -120,6 +149,11 @@ export class AgentCallFilter {
   /** Whether the stream called one of the agent's tools so far. */
   get hasAgentCall(): boolean {
     return this._hasUnreadableCall || [...this._answers.values()].some((answer) => answer.hasAgentCall);
+  }
+
+  /** Whether the buyer gets another chat stream than the upstream sent. */
+  get changesChat(): boolean {
+    return this.hasAgentCall || (this._format === 'openai' && [...this._answers.values()].some((answer) => answer.hasMoved));
   }
 
   /** Whether the stream names one of the agent's tools in a call, so that the buyer does not get all of it. */
@@ -179,7 +213,9 @@ export class AgentCallFilter {
             // The agent's tools are functions.
             const isBuyers = !isItem(call.function) && (isItem(call.custom) || (typeof call.type === 'string' && call.type !== '' && call.type !== 'function'));
             const part = answer.find({ keys, ids: at === undefined ? [] : ids, at, name: chatCallName(call), isCall: true, isOpening: keys.length > 0, isBuyers });
-            if (at !== undefined) answer.setLast(at, part, ids[0]);
+            if (at === undefined) answer.unindexed.add(part);
+            else answer.setLast(at, part, ids[0]);
+            if (isItem(call.function)) part.written = `${part.written ?? ''}${typeof call.function.arguments === 'string' ? call.function.arguments : ''}`;
             return [call, part];
           }),
           ...(older ? [[older, answer.find({ keys: ['older field'], name: older.name, isCall: true, isOpening: false })] satisfies [Item, Part]] : []),
@@ -252,9 +288,10 @@ export class AgentCallFilter {
       const hidesOlder = isItem(older) && parts.get(older)!.isAgents !== false;
       answer.hasAgentCall ||= hidesOlder;
       const endsForAgent = answer.hasAgentCall && !answer.callsBuyerTool && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call');
-      if (!endsForAgent && !hidesOlder && left.length === calls.length && left.every((call, index) => call === calls[index])) return choice;
+      const reason = endsForAgent ? 'stop' : answer.isCut && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call' || choice.finish_reason === 'stop') ? 'length' : choice.finish_reason;
+      if (reason === choice.finish_reason && !hidesOlder && left.length === calls.length && left.every((call, index) => call === calls[index])) return choice;
       const delta = { ...rest, ...(left.length > 0 ? { tool_calls: left } : {}), ...(older !== undefined && !hidesOlder ? { function_call: older } : {}) };
-      return { ...choice, delta, finish_reason: endsForAgent ? 'stop' : choice.finish_reason };
+      return { ...choice, delta, finish_reason: reason };
     });
     if (choices.every((choice, index) => choice === before[index])) return payload;
     const isEmpty = (choice: unknown): boolean => isItem(choice) && !choice.finish_reason && !choice.error && Object.values(choice.delta ?? {}).every((value) => value === null || value === '');
