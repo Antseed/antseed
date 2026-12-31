@@ -88,6 +88,7 @@ import {
   isRamblingCandidateAnswer,
 } from './candidate-writing.js'
 import { createDomainHomogeneousKbfBatches, kbfAuditBatches } from './kbf-batching.js'
+import { PinnedProviderMismatchError } from './errors.js'
 import { asError, normalized, sleep, untilAborted } from './utils.js'
 import { REFERENCE_BUILDER_VERSION } from './reference-version.js'
 import { auditThinkingFor } from './audit-thinking-table.js'
@@ -2917,10 +2918,7 @@ function assertPinnedProvider(route: ReferenceRequestRoute, provider: string | n
       .some((name) => name !== undefined && providerKey(name) === served)
   })
   if (!matches) {
-    throw new Error(
-      `reference endpoint served ${route.model} from provider ${provider}, `
-      + `outside the pinned providers ${route.providerRouting.order.join(', ')}`,
-    )
+    throw new PinnedProviderMismatchError(route.model, provider, route.providerRouting.order)
   }
 }
 

@@ -240,6 +240,7 @@ export function StakeForm({ config, pools, balance, rewards = null, rewardsError
             </div>
             <div className="stake-apy" aria-live="polite">
               <span className="small">Estimated APR <strong className="mono">{formatYieldPercent(estimate.apr)}</strong>{estimate.epochReward !== null ? <> · ≈ <strong className="mono">{formatAnts(estimate.epochReward, 0)}</strong> ANTS / epoch</> : null}<InfoHelp label="About estimated APR">Uses your initial power, restaking bonus, and the points your stake adds to this pool. Assumes the last complete epoch repeats, without compounding. Rates compress as more stake joins the network. Excludes declining power and activation delays. Returns aren’t guaranteed.</InfoHelp></span>
+              {pool?.countedWeight !== undefined ? <p className="hint">This pool is over the pool power cap. If its reward stays the same, your stake lowers the APR for you and everyone staking here.</p> : null}
               {estimate.apr === null ? <span className="field__hint">{isWallet && !isPositiveDecimal(amount) ? 'Enter an amount to estimate APR.' : 'APR unavailable: missing reward history or staking data.'}</span> : null}
             </div>
           </div>
