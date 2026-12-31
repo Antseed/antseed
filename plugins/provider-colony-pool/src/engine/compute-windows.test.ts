@@ -126,13 +126,32 @@ describe('ComputeWindowScheduler', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(scheduler.isServing).toBe(true);
 
-    now = new Date(2024, 0, 1, 18, 0, 1); // just past the window's end
+    now = new Date(2024, 0, 1, 18, 0); // the window's end
     scheduler.evaluateNow();
     expect(paused.at(-1)).toBe(true); // new work refused immediately, before any drain delay
     expect(drained).toBe(0);
 
     await vi.advanceTimersByTimeAsync(2 * 60_000 - 1);
     expect(drained).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(drained).toBe(1);
+  });
+
+  it.each([
+    [30_000, 90_000],
+    [2 * 60_000, 0],
+    [3 * 60 * 60_000, 0],
+  ])('drains from when the window ended, when that is noticed %i ms late', async (late, left) => {
+    now = new Date(2024, 0, 1, 17, 59);
+    scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('mon-fri 09:00-18:00'), setPaused, onDrainComplete: () => { drained += 1; }, now: () => now });
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(0);
+    now = new Date(new Date(2024, 0, 1, 18, 0).getTime() + late);
+    scheduler.evaluateNow();
+    if (left > 0) {
+      await vi.advanceTimersByTimeAsync(left - 1);
+      expect(drained).toBe(0);
+    }
     await vi.advanceTimersByTimeAsync(1);
     expect(drained).toBe(1);
   });
