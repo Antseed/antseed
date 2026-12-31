@@ -1038,6 +1038,44 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         expect(manager.getCumulativeAmount(SELLER)).toBe(2_000n);
       });
 
+      it.each([['a bill', false], ['a bill, and with a restart', true]])('that counts an answer the seller billed nothing for is the last word on it: %s that comes later counts it no second time', async (_name, restarted) => {
+        const { channelId, apply } = await withSigned1000();
+        receiveOwed();
+        const bill = (required: string, cost: string) => manager.handleNeedAuth(SELLER, {
+          channelId, requestId: 'owed', requiredCumulativeAmount: required, currentAcceptedCumulative: '1000', deposit: RESERVE.toString(),
+          lastRequestCost: cost, inputTokens: cost === '0' ? '0' : '11', outputTokens: cost === '0' ? '0' : '100',
+        }, pmux);
+        await bill('1000', '0');
+        const usage = { cumulativeInputTokens: 11n, cumulativeOutputTokens: 100n, cumulativeRequestCount: 1n, cumulativeOutputImages: 0n };
+        await apply(channelId, {
+          cumulativeAmount: '1533', spendingAuthSig: '0x' + '33'.repeat(65),
+          metadata: encodeMetadata({ ...usage, services: [{ serviceId: getServiceMetadataId('chat'), cumulativeAmount: 1_533n, cumulativeCachedInputTokens: 0n, ...usage }] }),
+        });
+        manager.trackRequestService('owed', 'chat');
+        await bill('1533', '1533');
+        // Also one that puts the charge on top.
+        await bill('3066', '1533');
+        await manager.signPerRequestAuth(SELLER, {
+          requestId: 'owed', service: 'chat', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(), reportedInputTokens: 11n, reportedOutputTokens: 100n,
+        });
+        if (restarted) restart();
+        expect(signedUsage()).toEqual({ total: [11, 100, 1], services: [[11, 100, 1]] });
+        expect(manager.getCumulativeAmount(SELLER)).toBe(1_533n);
+        expect(manager.getResponseTokenTotals(SELLER)).toEqual({ input: 11, output: 100, requests: 1 });
+      });
+
+      it('sent again, which signs no more, leaves an answer the seller billed nothing for open to a bill', async () => {
+        const { channelId, apply } = await withSigned1000();
+        receiveOwed();
+        await manager.handleNeedAuth(SELLER, {
+          channelId, requestId: 'owed', requiredCumulativeAmount: '1000', currentAcceptedCumulative: '1000', deposit: RESERVE.toString(), lastRequestCost: '0',
+        }, pmux);
+        await apply(channelId);
+        await billOwed(channelId, '1533');
+        expect(manager.getCumulativeAmount(SELLER)).toBe(1_533n);
+        expect(signedUsage()).toEqual({ total: [11, 100, 1], services: [[11, 100, 1]] });
+      });
+
       /** The channel's SpendingAuth stands as it was signed, through a reserve sent again and a restart. */
       const expectProofKept = async (channelId: string, proof: { cumulativeAmount: string; metadata: string; signature: string }) => {
         const expected = { channelId, ...proof };

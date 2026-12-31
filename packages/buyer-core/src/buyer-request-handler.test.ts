@@ -2431,54 +2431,121 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     });
   });
 
-  it.each([
-    ['comes later', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1], false],
-    ['comes later and the other seller sends none', [], false],
-    ['is stored already', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1], true],
-    ['is stored already and the other seller sends none', [], true],
-  ])('keeps the receipt of the answer it delivered when the refused seller\'s receipt %s', async (_name, secondCapabilities, storedAlready) => {
-    const stored = new Map<string, string | undefined>();
+  describe('the receipt kept for a request that moves on to another seller', () => {
     const right = response(200, { data: [{ b64_json: png(1536, 1024) }] });
+    const demand = response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '100000' });
     const first = { ...imagePeer, capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1] } as BuyerPeerView;
-    const second = { ...imagePeer, peerId: toPeerId('7'.repeat(40)), capabilities: secondCapabilities } as BuyerPeerView;
-    const delivered = secondCapabilities.length > 0 ? [second.peerId] : [];
-    const receipts: Array<(receipt: unknown) => void> = [];
-    const answers = [smaller, right];
-    const handler = new BuyerRequestHandler({}, {
-      localPeerId: toPeerId('4'.repeat(40)),
-      negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), bpm: makeBpm() } as never,
-      verificationStorage: {
-        insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => { stored.set(record.requestId, context?.sellerPeerId); },
-        deleteResponseAuth: (requestId: string) => { stored.delete(requestId); },
-      },
-      verificationSampler: null,
-      getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() }) as never,
-      getMux: () => ({
-        sendProxyRequest: (_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(answers.shift()!, { streamingStart: false }),
-        cancelProxyRequest: vi.fn(),
-      } as never),
-      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise((resolve) => { receipts.push(resolve); })) } as never),
-      registerPaymentMux: vi.fn(),
-    });
-    const receiptOf = (peer: BuyerPeerView) => ({
-      version: 1, requestId: 'image-request', buyerPeerId: '4'.repeat(40), sellerPeerId: peer.peerId, advertisedService: 'image', provider: 'openai',
-      statusCode: 200, requestHash: 'e'.repeat(64), responseHash: 'f'.repeat(64), responseStartedAt: 1, responseCompletedAt: 2, signature: '00',
+    /** The first seller's image is refused; the second answers with `second`. */
+    const twoSellers = (second: SerializedHttpResponse, secondCapabilities: string[]) => {
+      const other = { ...imagePeer, peerId: toPeerId('7'.repeat(40)), capabilities: secondCapabilities } as BuyerPeerView;
+      const stored = new Map<string, string | undefined>();
+      const receipts: Array<(receipt: unknown) => void> = [];
+      const answers = [smaller, second, right];
+      let failing = 0;
+      const handler = new BuyerRequestHandler({}, {
+        localPeerId: toPeerId('4'.repeat(40)),
+        negotiator: {
+          getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), bpm: makeBpm(),
+          handle402: vi.fn(async (answer: SerializedHttpResponse) => ({ action: 'return', response: answer })),
+        } as never,
+        verificationStorage: {
+          insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => { stored.set(record.requestId, context?.sellerPeerId); },
+          deleteResponseAuth: (requestId: string) => {
+            if (failing > 0) {
+              failing -= 1;
+              throw new Error('database is locked');
+            }
+            stored.delete(requestId);
+          },
+        },
+        verificationSampler: null,
+        getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() }) as never,
+        getMux: () => ({
+          sendProxyRequest: (_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(answers.shift()!, { streamingStart: false }),
+          cancelProxyRequest: vi.fn(),
+        } as never),
+        getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise((resolve) => { receipts.push(resolve); })) } as never),
+        registerPaymentMux: vi.fn(),
+      });
+      const arrives = (index: number, peer: BuyerPeerView): void => receipts[index]?.({
+        version: 1, requestId: 'image-request', buyerPeerId: '4'.repeat(40), sellerPeerId: peer.peerId, advertisedService: 'image', provider: 'openai',
+        statusCode: 200, requestHash: 'e'.repeat(64), responseHash: 'f'.repeat(64), responseStartedAt: 1, responseCompletedAt: 2, signature: '00',
+      });
+      const send = async (peer: BuyerPeerView, requestId = 'image-request'): Promise<number> =>
+        (await handler.sendRequest(peer, { ...imageRequest('1536x1024'), requestId })).statusCode;
+      const kept = () => [...stored.values()];
+      return { other, receipts, arrives, send, kept, failDeletes: (count: number) => { failing = count; } };
+    };
+
+    it.each([
+      ['comes later', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1], false],
+      ['comes later and the other seller sends none', [], false],
+      ['is stored already', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1], true],
+      ['is stored already and the other seller sends none', [], true],
+    ])('is that of the answer it delivered when the refused seller\'s receipt %s', async (_name, secondCapabilities, storedAlready) => {
+      const { other, receipts, arrives, send, kept } = twoSellers(right, secondCapabilities);
+      const delivered = secondCapabilities.length > 0 ? [other.peerId] : [];
+      expect(await send(first)).toBe(502);
+      if (storedAlready) {
+        arrives(0, first);
+        await vi.waitFor(() => expect(kept()).toEqual([first.peerId]));
+      }
+      expect(await send(other)).toBe(200);
+      // Until the delivered answer's own receipt comes, there is none.
+      expect(kept()).toEqual([]);
+      expect(receipts).toHaveLength(1 + delivered.length);
+      arrives(1, other);
+      await vi.waitFor(() => expect(kept()).toEqual(delivered));
+      arrives(0, first);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(kept()).toEqual(delivered);
     });
 
-    expect((await handler.sendRequest(first, imageRequest('1536x1024'))).statusCode).toBe(502);
-    if (storedAlready) {
-      receipts[0]!(receiptOf(first));
-      await vi.waitFor(() => expect([...stored.values()]).toEqual([first.peerId]));
-    }
-    expect((await handler.sendRequest(second, imageRequest('1536x1024'))).statusCode).toBe(200);
-    // Until the delivered answer's own receipt comes, there is none.
-    expect([...stored.values()]).toEqual([]);
-    expect(receipts).toHaveLength(1 + delivered.length);
-    receipts[1]?.(receiptOf(second));
-    await vi.waitFor(() => expect([...stored.values()]).toEqual(delivered));
-    receipts[0]!(receiptOf(first));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect([...stored.values()]).toEqual(delivered);
+    it.each([['before', true], ['after', false]])('is none when the other seller\'s demand for payment ends it, the refused one\'s coming %s that', async (_name, storedAlready) => {
+      const { other, arrives, send, kept } = twoSellers(demand, []);
+      expect(await send(first)).toBe(502);
+      if (storedAlready) {
+        arrives(0, first);
+        await vi.waitFor(() => expect(kept()).toEqual([first.peerId]));
+      }
+      expect(await send(other)).toBe(402);
+      if (!storedAlready) arrives(0, first);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(kept()).toEqual([]);
+    });
+
+    it.each([
+      ['with none from the other', []],
+      ['with one from the other', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1]],
+    ])('is dropped at the next chance when it could not be deleted, %s', async (_name, secondCapabilities) => {
+      const { other, arrives, send, kept, failDeletes } = twoSellers(right, secondCapabilities);
+      expect(await send(first)).toBe(502);
+      arrives(0, first);
+      await vi.waitFor(() => expect(kept()).toEqual([first.peerId]));
+      failDeletes(1);
+      expect(await send(other)).toBe(200);
+      expect(kept()).toEqual([]);
+      arrives(1, other);
+      await vi.waitFor(() => expect(kept()).toEqual(secondCapabilities.length > 0 ? [other.peerId] : []));
+    });
+
+    it('is dropped by a later request when every delete of its own failed, but not once the delivered answer\'s took its place', async () => {
+      for (const secondCapabilities of [[], [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1]]) {
+        const { other, arrives, send, kept, failDeletes } = twoSellers(right, secondCapabilities);
+        const delivered = secondCapabilities.length > 0 ? [other.peerId] : [];
+        expect(await send(first)).toBe(502);
+        arrives(0, first);
+        await vi.waitFor(() => expect(kept()).toEqual([first.peerId]));
+        failDeletes(2);
+        expect(await send(other)).toBe(200);
+        arrives(1, other);
+        failDeletes(0);
+        if (delivered.length > 0) await vi.waitFor(() => expect(kept()).toEqual(delivered));
+        else expect(kept()).toEqual([first.peerId]);
+        expect(await send(first, 'another-request')).toBe(200);
+        expect(kept()).toEqual(delivered);
+      }
+    });
   });
 
   it('delivers an answer whose earlier receipt cannot be dropped', async () => {

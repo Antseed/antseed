@@ -5,7 +5,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupBuyerSellerStack, type BuyerSellerStack } from './helpers/buyer-seller-stack.js';
 import { CHANNEL_STATUS } from '../src/payments/channel-store.js';
-import { DepositsClient } from '../src/payments/evm/deposits-client.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
@@ -116,9 +115,142 @@ describe('a channel whose seller charges for a refused image', () => {
     expect(stack.buyer.getActiveSession(stack.sellerPeerId)).toMatchObject({ sessionId: disputed, status: CHANNEL_STATUS.ACTIVE });
     expect(stack.reserve).toHaveBeenCalledTimes(1);
 
-    vi.mocked(DepositsClient.prototype.getBuyerBalance).mockResolvedValue({ available: COST, reserved: RESERVE, lastActivityAt: 0n });
+    stack.addDeposit(COST);
     expect(await next(stack, 'right')).toBe(200);
     expect(onChain(stack)).toEqual([{ deposit: RESERVE, settled: COST, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }]);
     expect([...stack.signedByChannel().values()]).toEqual([COST, COST]);
+  }, 60_000);
+
+  /** A stack whose first channel the buyer cannot go on with, and the id of that channel. */
+  const disputed = async (outside: bigint, wrong = ['wrong']): Promise<{ stack: BuyerSellerStack; first: string }> => {
+    const stack = setup(wrong, outside);
+    expect(await next(stack, 'wrong')).toBe(502);
+    return { stack, first: [...stack.chain.keys()][0]! };
+  };
+  const statusOf = (stack: BuyerSellerStack, channelId: string) => stack.buyerStore.getChannel(channelId)?.status;
+  const replacedOnChain = [{ deposit: RESERVE, settled: 0n, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }];
+
+  it('records how the seller closed it once its replacement is confirmed', async () => {
+    const { stack, first } = await disputed(0n);
+    expect(await next(stack, 'right')).toBe(200);
+    await vi.waitFor(() => expect(stack.buyerStore.getChannel(first)).toMatchObject({ status: CHANNEL_STATUS.SETTLED, settledAmount: '0' }));
+  }, 60_000);
+
+  it.each(['never reaches the seller', 'cannot be sent', 'cannot be signed', 'cannot be stored'])('is replaced after all when its replacement %s, with and without a restart', async (how) => {
+    for (const restarted of [true, false]) {
+      const { stack, first } = await disputed(0n);
+      const failed = [
+        // The wait for the seller's answer is cut short.
+        vi.spyOn(stack.buyer, 'isLockRejected').mockReturnValue(true),
+      ];
+      if (how === 'cannot be signed') {
+        const sign = stack.buyer.signer.signTypedData.bind(stack.buyer.signer);
+        failed.push(vi.spyOn(stack.buyer.signer, 'signTypedData').mockImplementation(async (domain, types, value) => {
+          if ('ReserveAuth' in types) throw new Error('signer unavailable');
+          return sign(domain, types, value);
+        }) as never);
+      }
+      if (how === 'cannot be stored') {
+        const commit = stack.buyerStore.commitAuthorization.bind(stack.buyerStore);
+        failed.push(vi.spyOn(stack.buyerStore, 'commitAuthorization').mockImplementation((channel, services) => {
+          if (channel.sessionId !== first) throw new Error('disk full');
+          commit(channel, services);
+        }) as never);
+      }
+      stack.onSpendingAuth = (payload, send) => {
+        if (payload.channelId === first) send();
+        else if (how === 'cannot be sent') throw new Error('connection closed');
+      };
+      await expect(stack.send(image('lost'))).rejects.toThrow();
+      expect(onChain(stack)).toEqual([{ deposit: RESERVE, settled: 0n, status: 1 }]);
+      expect(statusOf(stack, first)).toBe(CHANNEL_STATUS.ACTIVE);
+
+      for (const spy of failed) spy.mockRestore();
+      stack.onSpendingAuth = null;
+      if (restarted) {
+        stack.restartBuyer();
+        await stack.reconcile();
+        expect(statusOf(stack, first)).toBe(CHANNEL_STATUS.ACTIVE);
+      }
+      expect(await next(stack, 'right')).toBe(200);
+      expect(await next(stack, 'right too')).toBe(200);
+      expect(onChain(stack)).toEqual(replacedOnChain);
+      await vi.waitFor(() => expect(statusOf(stack, first)).toBe(CHANNEL_STATUS.SETTLED));
+      expect(stack.signedByChannel().get(first)).toBe(0n);
+    }
+  }, 60_000);
+
+  it('goes on with the replacement after a restart when only its acknowledgement was lost', async () => {
+    const { stack, first } = await disputed(0n);
+    vi.spyOn(stack.buyer, 'handleAuthAck').mockResolvedValue(undefined);
+    vi.spyOn(stack.buyer, 'isLockRejected').mockImplementation(() => stack.chain.size === 2);
+    await expect(stack.send(image('lost'))).rejects.toThrow();
+    await vi.waitFor(() => expect(onChain(stack)).toEqual(replacedOnChain));
+
+    stack.restartBuyer();
+    await stack.reconcile();
+    expect(statusOf(stack, first)).toBe(CHANNEL_STATUS.SETTLED);
+    expect(await next(stack, 'right')).toBe(200);
+    expect(await next(stack, 'right too')).toBe(200);
+    expect(onChain(stack)).toEqual(replacedOnChain);
+  }, 60_000);
+
+  it('is the buyer\'s channel again when the deposits no longer cover a replacement that was lost', async () => {
+    const { stack, first } = await disputed(0n);
+    vi.spyOn(stack.buyer, 'isLockRejected').mockReturnValue(true);
+    stack.onSpendingAuth = (payload, send) => { if (payload.channelId === first) send(); };
+    await expect(stack.send(image('lost'))).rejects.toThrow();
+    stack.onSpendingAuth = null;
+    stack.restartBuyer();
+    stack.addDeposit(-1n);
+    expect(await next(stack, 'short')).toBe(402);
+    expect(stack.buyer.getActiveSession(stack.sellerPeerId)).toMatchObject({ sessionId: first, status: CHANNEL_STATUS.ACTIVE });
+    // It still signs nothing beyond what it verified there.
+    expect(stack.buyer.getCumulativeAmount(stack.sellerPeerId)).toBe(0n);
+
+    stack.addDeposit(1n);
+    expect(await next(stack, 'right')).toBe(200);
+    expect(onChain(stack)).toEqual(replacedOnChain);
+    expect(stack.signedByChannel().get(first)).toBe(0n);
+  }, 60_000);
+
+  it.each([
+    ['while it is asked to close', 'none', 0n, 402],
+    ['while it is asked to close', 'enough for it', COST, 200],
+    ['once its release was counted', 'none', 0n, 402],
+    ['once its release was counted', 'enough for it', COST, 200],
+  ])('releases less when an answer on it is paid %s, with %s of the deposits outside it', async (when, _name, outside, status) => {
+    const { stack, first } = await disputed(outside);
+    let paid = false;
+    /** Another image of the right size came meanwhile, and the buyer pays it. */
+    const payMeanwhile = async (): Promise<void> => {
+      if (paid) return;
+      paid = true;
+      stack.seller.recordSpend(first, COST);
+      stack.buyer.recordDeliveredResponse(stack.sellerPeerId, 'meanwhile', { costUsdc: COST });
+      const { payload } = await stack.buyer.signPerRequestAuth(stack.sellerPeerId, {
+        requestId: 'meanwhile', inputBytes: new Uint8Array(), outputBytes: new Uint8Array(), reportedInputTokens: 50n, reportedOutputTokens: 100n,
+      });
+      await stack.seller.handleSpendingAuth(stack.buyerPeerId, payload, { sendAuthAck: () => {}, sendNeedAuth: () => {} } as never);
+    };
+    if (when === 'while it is asked to close') {
+      const close = stack.seller.handleCloseChannelRequest.bind(stack.seller);
+      vi.spyOn(stack.seller, 'handleCloseChannelRequest').mockImplementation(async (...args) => {
+        await payMeanwhile();
+        return close(...args);
+      });
+    } else {
+      const authorize = stack.buyer.authorizeSpending.bind(stack.buyer);
+      vi.spyOn(stack.buyer, 'authorizeSpending').mockImplementation(async (...args) => {
+        await payMeanwhile();
+        return authorize(...args);
+      });
+    }
+    expect(await next(stack, 'right')).toBe(status);
+    expect(paid).toBe(true);
+    // A reserve the deposits cannot cover is never asked for.
+    expect(stack.reserve).toHaveBeenCalledTimes(status === 200 ? 2 : 1);
+    if (status === 200) expect(onChain(stack)).toEqual([{ deposit: RESERVE, settled: COST, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }]);
+    else expect(statusOf(stack, first)).toBe(CHANNEL_STATUS.ACTIVE);
   }, 60_000);
 });

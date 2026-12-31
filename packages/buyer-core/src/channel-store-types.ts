@@ -39,6 +39,7 @@ export interface StoredChannel {
   nonce: number;
   authMax: string;          // bigint stored as string
   deadline: number;
+  /** The channel this one was opened to replace, which holds its reserve until the seller takes this one's; zeros for none. */
   previousSessionId: string;
   previousConsumption: string; // bigint as string
   tokensDelivered: string;    // bigint as string

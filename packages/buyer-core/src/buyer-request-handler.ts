@@ -159,6 +159,8 @@ const RESERVE_IN_FLIGHT_DEFAULT_RETRY_MS = 1_000;
 const RESERVE_IN_FLIGHT_MAX_RETRY_MS = 5_000;
 const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
+/** Failed receipt deletes kept to be tried again. */
+const MAX_RECEIPTS_TO_DROP = 1_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
 
 type ActiveStream =
@@ -223,6 +225,8 @@ export class BuyerRequestHandler {
   private readonly _deps: BuyerRequestHandlerDeps;
   /** requestId -> its latest answer whose receipt has not come yet (see `_recordResponseAuth`). */
   private readonly _awaitedReceipts = new Map<string, { superseded: boolean }>();
+  /** requestIds whose earlier answer's stored receipt is still to be dropped: a delete that failed is tried again. */
+  private readonly _receiptsToDrop = new Set<string>();
 
   constructor(config: BuyerRequestHandlerConfig, deps: BuyerRequestHandlerDeps) {
     this._config = config;
@@ -254,6 +258,9 @@ export class BuyerRequestHandler {
 
     const opName = callbacks ? "sendRequestStream" : "sendRequest";
     debugLog(`[BuyerRequest] ${opName} ${req.method} ${req.path} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
+
+    // From here on this seller answers the request, however that ends.
+    if (!options?.controlPlane) this._supersedeReceipt(req.requestId);
 
     const conn = await this._deps.getConnection(peer);
     debugLog(`[BuyerRequest] Connection to ${peer.peerId.slice(0, 12)}... state=${conn.state}`);
@@ -1240,6 +1247,30 @@ export class BuyerRequestHandler {
       });
   }
 
+  /**
+   * A request that moves on to another seller keeps its ID, and one receipt is kept per ID: the one of the latest answer,
+   * even when an earlier seller's receipt is stored already or arrives after it, or the latest answer has none.
+   */
+  private _supersedeReceipt(requestId: string): void {
+    const earlier = this._awaitedReceipts.get(requestId);
+    if (earlier) earlier.superseded = true;
+    this._awaitedReceipts.delete(requestId);
+    const storage = this._deps.verificationStorage;
+    if (!storage?.deleteResponseAuth) return;
+    this._receiptsToDrop.add(requestId);
+    // This request's first. A failure stops here: a locked database can hold up each delete.
+    for (const id of new Set([requestId, ...this._receiptsToDrop])) {
+      try {
+        storage.deleteResponseAuth(id);
+        this._receiptsToDrop.delete(id);
+      } catch (err) {
+        debugWarn(`[BuyerRequest] Failed to drop the earlier ResponseAuth of ${id.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
+        if (this._receiptsToDrop.size > MAX_RECEIPTS_TO_DROP) this._receiptsToDrop.delete(id);
+        return;
+      }
+    }
+  }
+
   private _recordResponseAuth(
     peer: BuyerPeerView,
     request: SerializedHttpRequest,
@@ -1248,18 +1279,7 @@ export class BuyerRequestHandler {
     verificationMux: VerificationMux,
     capturePreimages: boolean,
   ): void {
-    // A request that moves on to another seller keeps its ID, and one receipt is kept per ID: the one of the
-    // latest answer, even when an earlier seller's receipt is stored already or arrives after it, or the latest
-    // answer has none.
-    const earlier = this._awaitedReceipts.get(request.requestId);
-    if (earlier) earlier.superseded = true;
-    this._awaitedReceipts.delete(request.requestId);
-    const storage = this._deps.verificationStorage;
-    try {
-      storage?.deleteResponseAuth?.(request.requestId);
-    } catch (err) {
-      debugWarn(`[BuyerRequest] Failed to drop the earlier ResponseAuth of ${request.requestId.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
-    }
+    this._supersedeReceipt(request.requestId);
     if (!shouldExpectResponseAuth(peer, response, requestedService)) {
       return;
     }
@@ -1295,16 +1315,20 @@ export class BuyerRequestHandler {
           );
         }
 
-        if (!attempt.superseded) storage?.insertResponseAuth({
-          ...payload,
-          receivedAt: Date.now(),
-          verified: verification.valid,
-          verificationError: verification.reason ?? null,
-          requestPreimage: capturePreimages ? encodeHttpRequest(request) : null,
-          responsePreimage: capturePreimages
-            ? encodeHttpResponse(stripStreamingHeader(response))
-            : null,
-        }, { sellerPeerId: peer.peerId, requestedService: advertisedService });
+        if (!attempt.superseded) {
+          this._deps.verificationStorage?.insertResponseAuth({
+            ...payload,
+            receivedAt: Date.now(),
+            verified: verification.valid,
+            verificationError: verification.reason ?? null,
+            requestPreimage: capturePreimages ? encodeHttpRequest(request) : null,
+            responsePreimage: capturePreimages
+              ? encodeHttpResponse(stripStreamingHeader(response))
+              : null,
+          }, { sellerPeerId: peer.peerId, requestedService: advertisedService });
+          // It took the place of the one to drop.
+          this._receiptsToDrop.delete(request.requestId);
+        }
 
         void this._deps.verificationSampler?.maybeStoreResponseAuthSample({
           request,

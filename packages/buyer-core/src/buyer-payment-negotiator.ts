@@ -21,7 +21,7 @@ import {
   type OneOffChannelPlan,
 } from '@antseed/protocol/messages';
 import { decodeOneOffChannelPlan } from '@antseed/protocol/payment-codec';
-import type { BuyerPaymentManager } from './buyer-payment-manager.js';
+import { ReplacementOutdatedError, type BuyerPaymentManager, type ReplacedChannel } from './buyer-payment-manager.js';
 import type { BuyerFreeUsageManager } from './buyer-free-usage-manager.js';
 import type { DepositsClient } from './deposits-client.js';
 import type { ChannelsClient } from './channels-client.js';
@@ -220,11 +220,6 @@ export class BuyerPaymentNegotiator {
   /** peerId -> catch-up target already answered by resending the current SpendingAuth. */
   /** Per seller: the cumulative target the buyer last resent its authorization for, and when. */
   private readonly _resentForTarget = new Map<string, { target: bigint; at: number }>();
-  /**
-   * Per seller: an open channel the seller will not close on request, and what was signed on it. The seller closes it
-   * itself when it takes the ReserveAuth of a replacement. Kept until a replacement is acknowledged.
-   */
-  private readonly _replaceable = new Map<string, { channelId: string; signed: bigint }>();
   /** Pending PaymentRequired payloads from sellers, keyed by peerId. */
   private readonly _pendingPaymentRequired = new Map<string, {
     resolve: (payload: PaymentRequiredPayload) => void;
@@ -651,7 +646,7 @@ export class BuyerPaymentNegotiator {
     }
 
     const recovered = await this._withPaymentWork(peer.peerId, () => this._recoverExistingSession(peer, conn, this._bpm.getActiveSession(peer.peerId)));
-    if (!recovered && this._bpm.hasPendingReserveAuth(peer.peerId)) {
+    if (recovered !== true && this._bpm.hasPendingReserveAuth(peer.peerId)) {
       throw buyerFault(
         `Unable to reconcile pending reserve for ${peer.peerId.slice(0, 12)}...`,
         'buyer-session-state',
@@ -1102,10 +1097,12 @@ export class BuyerPaymentNegotiator {
       );
       // 'ghost' rather than 'settled' — buyer hasn't observed the on-chain
       // settle land. Matches the other buyer-side give-up-locally callsites.
+      const replaced = session && this._bpm.getReplacedChannel(session);
       this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
       this._forgetSellerSession(peer.peerId);
+      if (replaced && this._isLiveChannel(peer.peerId, replaced.sessionId)) replacing = replaced.sessionId;
     } else if (hasActiveSession) {
-      let recovered: boolean;
+      let recovered: boolean | { replaceable: string };
       try {
         recovered = await this._recoverExistingSession(
           peer,
@@ -1128,7 +1125,7 @@ export class BuyerPaymentNegotiator {
         }
         recovered = false;
       }
-      if (recovered) {
+      if (recovered === true) {
         return { action: 'retry' };
       }
 
@@ -1142,7 +1139,7 @@ export class BuyerPaymentNegotiator {
       }
 
       const live = this._bpm.getActiveSession(peer.peerId);
-      if (live && live.sessionId === this._replaceable.get(peer.peerId)?.channelId) {
+      if (live && recovered && live.sessionId === recovered.replaceable) {
         replacing = live.sessionId;
       } else if (live) {
         // Usually transient (the seller was busy, or a chain read failed): a
@@ -1166,62 +1163,62 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    // Check on-chain balance before sending ReserveAuth. The seller locks the full
-    // reserve ceiling on-chain, so a positive-but-too-small available balance would
-    // otherwise make reserve()/topUp() revert with InsufficientBalance and trigger a
-    // noisy 402/auth-rejection retry loop. Skipped while the chain RPC is known
-    // to be unreachable: the check is best-effort, and negotiation itself only
-    // signs off-chain — a seller that can reach the chain still settles fine.
-    if (this._isChainReachable && !this._isChainReachable()) {
-      debugWarn(
-        `[BuyerNegotiator] Chain RPC unreachable — skipping balance precheck for ${peer.peerId.slice(0, 12)}...`,
-      );
-    } else {
-      try {
-        const buyerAddr = this._identity.wallet.address;
-        const balance = await this._depositsClient.getBuyerBalance(buyerAddr);
-        // The seller closes the channel being replaced before it reserves for the new one.
-        const available = balance.available + await this._releasedByReplacement(peer.peerId);
-        if (available <= 0n) {
-          return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
-        }
-        if (requestedReserveAmount != null && available < requestedReserveAmount) {
-          return returnPaymentRequired(
-            'insufficient_deposits',
-            `buyer available deposits ${available} are below requested reserve ${requestedReserveAmount}`,
-          );
-        }
-      } catch (err) {
-        debugWarn(`[BuyerNegotiator] Failed to check buyer balance: ${err instanceof Error ? err.message : err}`);
-        this._onChainReadFailure?.();
+    for (;;) {
+      const replaced = replacing ? this._bpm.getActiveSession(peer.peerId) : null;
+      if (replaced && replaced.sessionId !== replacing) {
+        // A parallel request replaced it.
+        await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
+        return { action: 'retry' };
       }
-    }
+      // What the seller releases is counted with what is signed now: an answer can be paid while it is asked to close.
+      const replaces = replaced ? { channelId: replaced.sessionId, signed: this._bpm.getHighestSignedAmount(replaced) } : undefined;
 
-    // Only now that a replacement goes out is the channel given up: its seller closes it to take the new reserve.
-    if (replacing && this._isLiveChannel(peer.peerId, replacing)) {
-      this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-      this._forgetSellerSession(peer.peerId);
-    } else if (replacing && this._bpm.getActiveSession(peer.peerId)) {
-      // A parallel request replaced it during the reads above.
-      await this._negotiationLocks.get(peer.peerId)?.catch(() => undefined);
-      return { action: 'retry' };
-    }
+      // Check on-chain balance before sending ReserveAuth. The seller locks the full
+      // reserve ceiling on-chain, so a positive-but-too-small available balance would
+      // otherwise make reserve()/topUp() revert with InsufficientBalance and trigger a
+      // noisy 402/auth-rejection retry loop. Skipped while the chain RPC is known
+      // to be unreachable: the check is best-effort, and negotiation itself only
+      // signs off-chain — a seller that can reach the chain still settles fine.
+      if (this._isChainReachable && !this._isChainReachable()) {
+        debugWarn(
+          `[BuyerNegotiator] Chain RPC unreachable — skipping balance precheck for ${peer.peerId.slice(0, 12)}...`,
+        );
+      } else {
+        try {
+          const available = await this._fundsForReserve(this._depositsClient, replaces);
+          if (available <= 0n) {
+            return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
+          }
+          if (requestedReserveAmount != null && available < requestedReserveAmount) {
+            return returnPaymentRequired(
+              'insufficient_deposits',
+              `buyer available deposits ${available} are below requested reserve ${requestedReserveAmount}`,
+            );
+          }
+        } catch (err) {
+          debugWarn(`[BuyerNegotiator] Failed to check buyer balance: ${err instanceof Error ? err.message : err}`);
+          this._onChainReadFailure?.();
+        }
+      }
 
-    // Re-buffer the PaymentRequired so _doNegotiatePayment can consume it
-    if (buffered) {
-      this._bufferedPaymentRequired.set(peer.peerId, buffered);
-    } else if (bodyRequirements) {
-      this._bufferedPaymentRequired.set(peer.peerId, bodyRequirements);
-    }
+      // Re-buffer the PaymentRequired so _doNegotiatePayment can consume it
+      if (buffered) {
+        this._bufferedPaymentRequired.set(peer.peerId, buffered);
+      } else if (bodyRequirements) {
+        this._bufferedPaymentRequired.set(peer.peerId, bodyRequirements);
+      }
 
-    debugLog(`[BuyerNegotiator] Got 402 from ${peer.peerId.slice(0, 12)}... — auto-negotiating payment`);
-    try {
-      await this._negotiatePayment(peer, conn);
-      debugLog(`[BuyerNegotiator] Payment negotiated with ${peer.peerId.slice(0, 12)}...`);
-      return { action: 'retry' };
-    } catch (err) {
-      this._lockedPeers.delete(peer.peerId);
-      throw err;
+      debugLog(`[BuyerNegotiator] Got 402 from ${peer.peerId.slice(0, 12)}... — auto-negotiating payment`);
+      try {
+        await this._negotiatePayment(peer, conn, replaces);
+        debugLog(`[BuyerNegotiator] Payment negotiated with ${peer.peerId.slice(0, 12)}...`);
+        return { action: 'retry' };
+      } catch (err) {
+        this._lockedPeers.delete(peer.peerId);
+        // Each round has more signed on the channel, or another one live.
+        if (replacing && err instanceof ReplacementOutdatedError) continue;
+        throw err;
+      }
     }
   }
 
@@ -1754,7 +1751,7 @@ export class BuyerPaymentNegotiator {
     return { defaults, services };
   }
 
-  private async _negotiatePayment(peer: BuyerPeerView, conn: BuyerConnection): Promise<void> {
+  private async _negotiatePayment(peer: BuyerPeerView, conn: BuyerConnection, replaces?: ReplacedChannel): Promise<void> {
     // Per-peer mutex: if another request is already negotiating, wait for it
     const existing = this._negotiationLocks.get(peer.peerId);
     if (existing) {
@@ -1762,7 +1759,7 @@ export class BuyerPaymentNegotiator {
       return;
     }
 
-    const negotiation = this._doNegotiatePayment(peer, conn);
+    const negotiation = this._doNegotiatePayment(peer, conn, replaces);
     this._negotiationLocks.set(peer.peerId, negotiation);
     try {
       await negotiation;
@@ -1771,7 +1768,9 @@ export class BuyerPaymentNegotiator {
     }
   }
 
-  private async _doNegotiatePayment(peer: BuyerPeerView, conn: BuyerConnection): Promise<void> {
+  /** `replaces`: the seller's live channel, still open, that the seller closes to take the new one's reserve. */
+  private async _doNegotiatePayment(peer: BuyerPeerView, conn: BuyerConnection, replaces?: ReplacedChannel): Promise<void> {
+    if (replaces) this._lockedPeers.delete(peer.peerId);
     if (this._lockedPeers.has(peer.peerId)) return;
 
     const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
@@ -1851,21 +1850,26 @@ export class BuyerPaymentNegotiator {
     const pricingMap = this._buildPricingMap(peer);
 
     try {
-      await this._bpm.authorizeSpending(
-        peer.peerId,
-        pmux,
-        minBudgetPerRequest,
-        amount,
-        pricing,
-        pricingMap,
-        peer.metadata,
-      );
+      try {
+        await this._bpm.authorizeSpending(
+          peer.peerId,
+          pmux,
+          minBudgetPerRequest,
+          amount,
+          pricing,
+          pricingMap,
+          peer.metadata,
+          ...(replaces ? [replaces] : []),
+        );
+      } finally {
+        if (replaces && !this._isLiveChannel(peer.peerId, replaces.channelId)) this._forgetSellerSession(peer.peerId);
+      }
       debugLog(`[BuyerNegotiator] SpendingAuth sent to seller ${peer.peerId.slice(0, 12)}..., waiting for AuthAck...`);
 
       await this._waitForLockConfirmation(peer.peerId, { requestedReserve: amount, minBudgetPerRequest });
       debugLog(`[BuyerNegotiator] AuthAck received from seller ${peer.peerId.slice(0, 12)}...`);
       this._lockedPeers.add(peer.peerId);
-      this._replaceable.delete(peer.peerId);
+      this._endReplacedChannel(peer.peerId);
 
       this._emit.emit('payment:signed', {
         peerId: peer.peerId,
@@ -1955,7 +1959,10 @@ export class BuyerPaymentNegotiator {
     });
   }
 
-  /** Recover `session`, the seller's live channel when this is called. */
+  /**
+   * Recover `session`, the seller's live channel when this is called. `replaceable` names an open channel that cannot go
+   * on, which the seller closes only when it takes the reserve of a replacement: it is given up once one goes out.
+   */
   private async _recoverExistingSession(
     peer: BuyerPeerView,
     conn: BuyerConnection,
@@ -1964,7 +1971,7 @@ export class BuyerPaymentNegotiator {
     targetCumulative: bigint | null = null,
     requireFreshAck = false,
     requestId?: string,
-  ): Promise<boolean> {
+  ): Promise<boolean | { replaceable: string }> {
     if (!session) {
       return false;
     }
@@ -1974,8 +1981,6 @@ export class BuyerPaymentNegotiator {
       return false;
     }
 
-    // What an earlier attempt found of this channel is found again below.
-    if (this._replaceable.get(peer.peerId)?.channelId === session.sessionId) this._replaceable.delete(peer.peerId);
     const onChain = await this._getOnChainSessionState(session.sessionId);
     if (onChain === null) {
       return false;
@@ -1988,15 +1993,16 @@ export class BuyerPaymentNegotiator {
         // deposits. Without enough there it reverts, no AuthAck comes, and the
         // request would wait out the lock timeout instead of answering 402.
         // The channel never locked anything on-chain, so it can simply go.
+        const replaced = this._bpm.getReplacedChannel(session);
         const cannotCover = await this._depositsCannotCover(
           this._bpm.replayReserveAmount(peer.peerId),
-          await this._releasedByReplacement(peer.peerId),
+          replaced ? { channelId: replaced.sessionId, signed: this._bpm.getHighestSignedAmount(replaced) } : undefined,
         );
         // A parallel request may have replaced the channel during the read.
         this._assertLiveChannel(peer.peerId, session.sessionId);
         if (cannotCover) {
           this._bpm.retireSession(peer.peerId, CHANNEL_STATUS.GHOST);
-          return false;
+          return replaced ? { replaceable: replaced.sessionId } : false;
         }
         const pmux = this.getOrCreatePaymentMux(peer.peerId, conn);
         await this._bpm.resendReserveAuth(peer.peerId, pmux);
@@ -2004,6 +2010,7 @@ export class BuyerPaymentNegotiator {
           minBudgetPerRequest: minBudgetPerRequest ?? undefined,
         });
         this._lockedPeers.add(peer.peerId);
+        this._endReplacedChannel(peer.peerId);
         return true;
       }
 
@@ -2116,10 +2123,7 @@ export class BuyerPaymentNegotiator {
         if (this._bpm.getActiveSession(peer.peerId)) this._assertLiveChannel(peer.peerId, session.sessionId);
         // A seller that is owed more than was signed declines every close it is asked for. It does close the channel,
         // at what was signed, before it takes a replacement: only one channel per buyer and seller can be open.
-        if (answer === 'pending_auth' || answer === 'unsupported') {
-          this._replaceable.set(peer.peerId, { channelId: session.sessionId, signed: cumulativeAfter });
-        }
-        return false;
+        return answer === 'pending_auth' || answer === 'unsupported' ? { replaceable: session.sessionId } : false;
       }
     } else if (!recoveredBeforeTopUp) {
       await this._bpm.resendCurrentSpendingAuth(peer.peerId, pmux);
@@ -2128,6 +2132,7 @@ export class BuyerPaymentNegotiator {
       minBudgetPerRequest: minBudgetPerRequest ?? undefined,
     });
     this._lockedPeers.add(peer.peerId);
+    this._endReplacedChannel(peer.peerId);
     return true;
   }
 
@@ -2156,25 +2161,44 @@ export class BuyerPaymentNegotiator {
     }
   }
 
-  /** What the deposits get back once the seller closes the channel its replacement ends (see `_replaceable`); 0 when it is not open. */
-  private async _releasedByReplacement(peerId: string): Promise<bigint> {
-    const replaced = this._replaceable.get(peerId);
-    if (!replaced) return 0n;
-    const onChain = await this._getOnChainSessionState(replaced.channelId);
-    if (!onChain?.exists || onChain.status !== CHANNEL_STATUS.ACTIVE || onChain.channel.deposit <= replaced.signed) return 0n;
-    return onChain.channel.deposit - replaced.signed;
+  /**
+   * The seller closed the channel its confirmed one replaces, to take the new reserve: record how it ended. While the
+   * chain cannot be read, or still shows it open, it stays active, and the reconcile pass ends it.
+   */
+  private _endReplacedChannel(peerId: string): void {
+    const session = this._bpm.getActiveSession(peerId);
+    const replaced = session && this._bpm.getReplacedChannel(session);
+    if (!replaced) return;
+    void this._getOnChainSessionState(replaced.sessionId).then((onChain) => {
+      const closure = onChain && closedOnChain(onChain);
+      if (closure) this._channelStore?.updateChannelStatus(replaced.sessionId, closure.status, closure.settledAmount.toString());
+    }).catch((err) => debugWarn(`[BuyerNegotiator] Could not record the end of ${replaced.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`));
   }
 
   /**
-   * Whether the buyer's available deposits, with what its seller releases first, are known to be below `amount`.
+   * What a new reserve can lock: the available deposits, and what the seller releases when it closes the channel the new
+   * one replaces. That channel is read after the balance: still open then, it was open before, so the balance holds none
+   * of its release. One that is closed by then may have been released since, so the balance is read again.
+   */
+  private async _fundsForReserve(depositsClient: DepositsClient, replaces?: ReplacedChannel): Promise<bigint> {
+    const read = async (): Promise<bigint> => (await depositsClient.getBuyerBalance(this._identity.wallet.address)).available;
+    const available = await read();
+    if (!replaces) return available;
+    const onChain = await this._getOnChainSessionState(replaces.channelId);
+    if (onChain === null) return available;
+    if (onChain.status !== CHANNEL_STATUS.ACTIVE) return read();
+    return onChain.channel.deposit > replaces.signed ? available + onChain.channel.deposit - replaces.signed : available;
+  }
+
+  /**
+   * Whether what a reserve can lock (see `_fundsForReserve`) is known to be below `amount`.
    * Best-effort like the pre-negotiation balance check: an unreachable chain
    * or a failed read answers false, leaving the seller to decide.
    */
-  private async _depositsCannotCover(amount: bigint, released: bigint): Promise<boolean> {
+  private async _depositsCannotCover(amount: bigint, replaces?: ReplacedChannel): Promise<boolean> {
     if (!this._depositsClient || (this._isChainReachable && !this._isChainReachable())) return false;
     try {
-      const balance = await this._depositsClient.getBuyerBalance(this._identity.wallet.address);
-      const available = balance.available + released;
+      const available = await this._fundsForReserve(this._depositsClient, replaces);
       return available <= 0n || available < amount;
     } catch (err) {
       debugWarn(`[BuyerNegotiator] Failed to check buyer balance before replaying a reserve: ${err instanceof Error ? err.message : err}`);

@@ -46,6 +46,7 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     clearLockConfirmation: vi.fn(),
     getActiveSession: vi.fn().mockReturnValue(null),
     retireSession: vi.fn(),
+    getReplacedChannel: vi.fn().mockReturnValue(null),
     canReplayReserveAuth: vi.fn().mockReturnValue(false),
     hasPendingReserveAuth: vi.fn().mockReturnValue(false),
     isOpeningReservePending: vi.fn().mockReturnValue(false),
@@ -926,8 +927,10 @@ describe('BuyerPaymentNegotiator', () => {
 
         const result = await negotiator.handle402(make402Response({ ...catchUp, suggestedAmount: '999500' }), peer, conn, makeRequest());
         expect(close).toHaveBeenCalledTimes(how.startsWith('declines') ? 2 : 0);
-        expect(bpm.retireSession).toHaveBeenCalledWith(peer.peerId, CHANNEL_STATUS.GHOST);
+        // It is left to the chain to say when it ended: the seller may never take the replacement.
+        expect(bpm.retireSession).not.toHaveBeenCalled();
         expect(bpm.authorizeSpending).toHaveBeenCalledTimes(1);
+        expect((bpm.authorizeSpending as ReturnType<typeof vi.fn>).mock.calls[0]!.at(-1)).toEqual({ channelId: makeActiveSession(peer.peerId).sessionId, signed: 500n });
         expect(result.action).toBe('retry');
       });
 
@@ -940,28 +943,53 @@ describe('BuyerPaymentNegotiator', () => {
         expect(bpm.authorizeSpending).not.toHaveBeenCalled();
       });
 
-      it('sends the replacement again when the seller did not take it, though the old channel still holds the deposits', async () => {
+      it.each<[string, { closes: 'never' | 'before the balance is read' | 'after it'; elsewhere: bigint }, boolean]>([
+        ['still holds the deposits', { closes: 'never', elsewhere: 0n }, true],
+        ['released them just before', { closes: 'before the balance is read', elsewhere: 0n }, true],
+        ['releases them meanwhile', { closes: 'after it', elsewhere: 0n }, true],
+        ['released them just before, and another reserve took some', { closes: 'before the balance is read', elsewhere: 100_000n }, false],
+        ['releases them meanwhile, and another reserve takes some', { closes: 'after it', elsewhere: 100_000n }, false],
+      ])('sends a replacement the seller did not take again only when it can be funded: the old channel %s', async (_name, { closes, elsewhere }, sent) => {
+        const old = { ...makeActiveSession(peer.peerId), authMax: '500' };
+        const replacement = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'ef'.repeat(32), previousSessionId: old.sessionId, authMax: '0' };
+        const mock = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
+        mock(bpm.getReplacedChannel).mockImplementation((channel: StoredChannel) => (channel.sessionId === replacement.sessionId ? old : null));
+        bpm.getHighestSignedAmount = vi.fn((channel: StoredChannel) => BigInt(channel.authMax));
         declines('pending_auth');
         deposits(0n);
-        const replacement = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'ef'.repeat(32), authMax: '0' };
-        (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-          (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(replacement);
-        });
-        (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(false);
-        (bpm.isLockRejected as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        await expect(ask()).rejects.toThrow(/Lock rejected/);
+        mock(bpm.authorizeSpending).mockImplementation(async () => { mock(bpm.getActiveSession).mockReturnValue(replacement); });
+        mock(bpm.isLockConfirmed).mockReturnValue(false);
+        mock(bpm.isLockRejected).mockReturnValue(true);
+        const ask999500 = () => negotiator.handle402(make402Response({ ...catchUp, suggestedAmount: '999500' }), peer, conn, makeRequest());
+        await expect(ask999500()).rejects.toThrow(/Lock rejected/);
 
-        const open = await channelsClient.getSession(makeActiveSession(peer.peerId).sessionId);
-        (channelsClient.getSession as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => (id === replacement.sessionId ? { ...open, buyer: '0x' + '00'.repeat(20), seller: '0x' + '00'.repeat(20), deposit: 0n, status: 0 } : open));
-        (bpm.canReplayReserveAuth as ReturnType<typeof vi.fn>).mockReturnValue(true);
-        (bpm.isLockRejected as ReturnType<typeof vi.fn>).mockReturnValue(false);
-        (bpm.resendReserveAuth as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-          (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        mock(bpm.authorizeSpending).mockClear();
+        mock(bpm.isLockRejected).mockReturnValue(false);
+        mock(bpm.getCumulativeAmount).mockReturnValue(0n);
+        mock(bpm.retireSession).mockImplementation(() => { mock(bpm.getActiveSession).mockReturnValue(old); });
+        mock(bpm.canReplayReserveAuth).mockReturnValue(true);
+        mock(bpm.replayReserveAmount).mockReturnValue(999_500n);
+        mock(bpm.resendReserveAuth).mockImplementation(async () => { mock(bpm.isLockConfirmed).mockReturnValue(true); });
+        const open = await channelsClient.getSession(old.sessionId);
+        let closed = false;
+        const closeOld = (now: string) => { if (closes === now) closed = true; };
+        mock(channelsClient.getSession).mockImplementation(async (id: string) => {
+          const nobody = '0x' + '00'.repeat(20);
+          if (id === replacement.sessionId) return { ...open, buyer: nobody, seller: nobody, deposit: 0n, status: 0 };
+          return closed ? { ...open, settled: 500n, status: 2 } : open;
         });
-        (bpm.retireSession as ReturnType<typeof vi.fn>).mockClear();
-        expect((await ask()).action).toBe('retry');
-        expect(bpm.resendReserveAuth).toHaveBeenCalledTimes(1);
-        expect(bpm.retireSession).not.toHaveBeenCalled();
+        mock(depositsClient.getBuyerBalance).mockImplementation(async () => {
+          closeOld('before the balance is read');
+          const available = closed ? 999_500n - elsewhere : 0n;
+          closeOld('after it');
+          return { available, reserved: 1_000_000n, lastActivityAt: 0n };
+        });
+
+        const result = await ask999500();
+        expect(bpm.resendReserveAuth).toHaveBeenCalledTimes(sent ? 1 : 0);
+        expect(bpm.authorizeSpending).not.toHaveBeenCalled();
+        if (sent) expect(result.action).toBe('retry');
+        else expect((result as { response: SerializedHttpResponse }).response.statusCode).toBe(402);
       });
     });
 

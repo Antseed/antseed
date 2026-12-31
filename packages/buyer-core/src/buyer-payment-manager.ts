@@ -47,7 +47,7 @@ import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBil
 import type { BillingRequestFacts } from './unit-billing.js';
 import { evaluateUnitBilling, unitUsageFromReport, unitUsageToBillingReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
-import { buyerFault, faultCodeOf } from './errors.js';
+import { AntseedRequestError, buyerFault, faultCodeOf } from './errors.js';
 import type { WorkerPaymentProof, WorkerUsage } from './worker-e2e.js';
 import { WorkerDeliveryTracker, type WorkerDelivery } from './worker-delivery-tracker.js';
 
@@ -265,6 +265,15 @@ export interface DeliveredResponse {
   sentPricing?: ServicePricing | null;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
 }
+
+/** An open channel a new one is opened to replace, with what was signed on it when its release was counted. */
+export interface ReplacedChannel {
+  channelId: string;
+  signed: bigint;
+}
+
+/** The channel to replace is not the live one any more, or has more signed: what it releases has to be counted again. */
+export class ReplacementOutdatedError extends AntseedRequestError {}
 
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
 export interface PerRequestAuthResult {
@@ -756,8 +765,9 @@ export class BuyerPaymentManager {
   /**
    * Store an authorization signed outside this manager, then adopt it. No other authorization for the seller is signed
    * meanwhile. Rejects with nothing stored when it is stale (see `_isStaleExternal`), or signs more on a channel with
-   * answers still to be counted, which would be counted twice if it holds them. Rejects with nothing adopted when
-   * another channel took its place while it was stored. `activeBefore`: the seller's active channel when it came in.
+   * answers still to be counted, which would be counted twice if it holds them. One that signs more is the last word on
+   * answers the seller billed nothing for: a bill that comes later counts none of them again. Rejects with nothing adopted
+   * when another channel took its place while it was stored. `activeBefore`: the seller's active channel when it came in.
    */
   async commitExternalAuthorization(
     external: StoredChannel,
@@ -769,8 +779,9 @@ export class BuyerPaymentManager {
       const sessionId = this.storedChannelId(peerId, external.sessionId);
       const stored = this._channelStore.getChannel(sessionId);
       if (this._isStaleExternal({ ...external, sessionId }, stored, activeBefore)) throw writeDropped(peerId);
-      if (stored && this._hasUnsignedAnswers(peerId)
-        && (BigInt(external.authMax) > BigInt(stored.authMax) || countsMoreThan(external.latestMetadata, stored.latestMetadata))) {
+      const signsMore = stored !== null
+        && (BigInt(external.authMax) > BigInt(stored.authMax) || countsMoreThan(external.latestMetadata, stored.latestMetadata));
+      if (signsMore && this._hasUnsignedAnswers(peerId)) {
         throw buyerFault(
           `[BuyerPayment] Refusing a newer external authorization for seller ${peerId.slice(0, 12)}...: answers received on its channel are still `
           + 'to be counted, and it does not tell whether it counts them',
@@ -789,6 +800,9 @@ export class BuyerPaymentManager {
       const replaced = now !== undefined && now !== before && now !== channel.sessionId;
       if (replaced || !this._isLive(channel)) throw writeDropped(peerId);
       this._adopt(channel, external.reserveSalt == null);
+      if (!signsMore) return;
+      const ledger = this._requestLedgers.get(peerId);
+      for (const [requestId, record] of ledger ?? []) if (record.sellerBilledNothing) ledger!.delete(requestId);
     });
   }
 
@@ -813,8 +827,9 @@ export class BuyerPaymentManager {
 
   /**
    * Whether an answer received on the seller's channel can still add cost, usage or worker credit to what is signed there.
-   * Each adds one request at least, a free one without tokens too. One refused whole adds nothing, nor does one its seller
-   * billed nothing for, or an attempt cut off with nothing known of it.
+   * Each adds one request at least, a free one without tokens too. One refused whole adds nothing, nor does an attempt cut
+   * off with nothing known of it. One its seller billed nothing for adds nothing unless a bill still comes: an external
+   * authorization that signs more ends that (see `commitExternalAuthorization`).
    */
   private _hasUnsignedAnswers(sellerPeerId: string): boolean {
     if (this._workerCreditDue.get(sellerPeerId)?.size) return true;
@@ -1419,6 +1434,13 @@ export class BuyerPaymentManager {
     return committed > inMemory ? committed : inMemory;
   }
 
+  /** The channel `channel` was opened to replace, while its row says it can still hold its reserve. */
+  getReplacedChannel(channel: StoredChannel): StoredChannel | null {
+    const replaced = this._channelStore.getChannel(channel.previousSessionId);
+    return replaced?.status === CHANNEL_STATUS.ACTIVE ? replaced : null;
+  }
+
+  /** End the seller's live channel. One it was to replace, still open, is the live one again. */
   retireSession(
     sellerPeerId: string,
     status: typeof CHANNEL_STATUS.SETTLED | typeof CHANNEL_STATUS.TIMEOUT | typeof CHANNEL_STATUS.GHOST,
@@ -1433,6 +1455,8 @@ export class BuyerPaymentManager {
       );
     }
     this.cleanupSession(sellerPeerId);
+    const replaced = session && this.getReplacedChannel(session);
+    if (replaced && this._isLive(replaced)) this._hydrateChannel(replaced, false);
   }
 
   canReplayReserveAuth(sellerPeerId: string): boolean {
@@ -2118,6 +2142,9 @@ export class BuyerPaymentManager {
    * @param pricingMap Full pricing map (defaults + per-service) from peer metadata. If provided,
    *   merges with existing session pricing. The `pricing` arg is used as the service-specific
    *   override for the service that triggered the 402.
+   * @param replaces The seller's live channel, still open, that the new one replaces. It stays active in the store, linked
+   *   from the new one, until the chain shows it closed: the seller may never take the replacement. Rejects with
+   *   `ReplacementOutdatedError`, and nothing changed, when more was signed on it than `replaces` says.
    */
   async authorizeSpending(
     sellerPeerId: string,
@@ -2127,6 +2154,24 @@ export class BuyerPaymentManager {
     pricingArg?: ServicePricing,
     pricingMap?: { defaults: ServicePricing; services: Record<string, ServicePricing> },
     metadataArg?: PeerMetadata,
+    replaces?: ReplacedChannel,
+  ): Promise<string> {
+    const authorize = (): Promise<string> => this._authorizeSpending(
+      sellerPeerId, paymentMux, minBudgetPerRequest, reserveAmountOrPricing, pricingArg, pricingMap, metadataArg, replaces,
+    );
+    // Under the seller lock, nothing more is signed on the channel being replaced once its release is counted.
+    return replaces ? this._withSellerLock(sellerPeerId, authorize) : authorize();
+  }
+
+  private async _authorizeSpending(
+    sellerPeerId: string,
+    paymentMux: PaymentMux,
+    minBudgetPerRequest: bigint,
+    reserveAmountOrPricing: bigint | ServicePricing | undefined,
+    pricingArg: ServicePricing | undefined,
+    pricingMap: { defaults: ServicePricing; services: Record<string, ServicePricing> } | undefined,
+    metadataArg: PeerMetadata | undefined,
+    replaces: ReplacedChannel | undefined,
   ): Promise<string> {
     const terms = await this._newChannelTerms(sellerPeerId, metadataArg);
     const reserveAmount = typeof reserveAmountOrPricing === 'bigint'
@@ -2171,6 +2216,20 @@ export class BuyerPaymentManager {
     const reserveAuthSig = await this._signReserveAuth(channelId, maxAmount, deadline);
     const initialMetadata = this._sanitizeMetadata({ ...ZERO_METADATA });
 
+    const replaced = replaces ? this.getActiveSession(sellerPeerId) : null;
+    if (replaces) {
+      if (replaced?.sessionId !== replaces.channelId || this.getHighestSignedAmount(replaced) > replaces.signed) {
+        throw new ReplacementOutdatedError(
+          `[BuyerPayment] Channel ${replaces.channelId.slice(0, 18)}... of seller ${sellerPeerId.slice(0, 12)}... changed before it was replaced`,
+          'buyer-session-state',
+          'buyer',
+        );
+      }
+      const newPricing = this._sessionPricing.get(sellerPeerId);
+      this.cleanupSession(sellerPeerId);
+      if (newPricing) this._sessionPricing.set(sellerPeerId, newPricing);
+    }
+
     this._stateChannel.set(sellerPeerId, channelId);
     this._cumulativeAmount.set(sellerPeerId, 0n);
     this._metadata.set(sellerPeerId, initialMetadata);
@@ -2188,7 +2247,22 @@ export class BuyerPaymentManager {
       confirmedAmount: 0n,
     });
 
-    await this._commitAuthorization(this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata), initialMetadata);
+    const channel = this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata);
+    if (replaced) {
+      channel.previousSessionId = replaced.sessionId;
+      // The latest active channel is the live one, whatever the clock did since.
+      channel.createdAt = Math.max(channel.createdAt, replaced.createdAt + 1);
+    }
+    try {
+      await this._commitAuthorization(channel, initialMetadata);
+    } catch (err) {
+      // Not stored: the channel it was to replace is still the live one.
+      if (replaced && this._isLive(replaced)) {
+        this.cleanupSession(sellerPeerId);
+        this._hydrateChannel(replaced, false);
+      }
+      throw err;
+    }
     this._sendOpeningReserveAuth(paymentMux, terms, maxAmount, reserveAuthSig, initialMetadata);
     this._currentReserveCeiling.set(sellerPeerId, maxAmount);
 

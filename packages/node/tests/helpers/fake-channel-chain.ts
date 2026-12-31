@@ -23,6 +23,8 @@ export function fakeChannelChain(client: ChannelsClient, options: {
   buyerAddress: string;
   sellerAddress: string;
   firstSignCap: bigint;
+  /** What the buyer's deposits can still lock: reserve() reverts above it. Default: no limit. */
+  availableUsdc?: () => bigint;
   /** Runs before each topUp() lands: throw to revert it, or wait to hold it. */
   beforeTopUp?: () => Promise<void>;
 }): FakeChannelChain {
@@ -38,6 +40,7 @@ export function fakeChannelChain(client: ChannelsClient, options: {
     if (maxAmount > options.firstSignCap) throw new Error('execution reverted: FirstSignCapExceeded');
     const channelId = computeChannelId(buyerAddr, options.sellerAddress, salt);
     if (chain.has(channelId)) throw new Error('execution reverted: ChannelExists');
+    if (options.availableUsdc && maxAmount > options.availableUsdc()) throw new Error('execution reverted: InsufficientBalance');
     chain.set(channelId, { deposit: maxAmount, settled: 0n, status: 1 });
     return '0xreserve';
   });
@@ -64,9 +67,11 @@ export function fakeChannelChain(client: ChannelsClient, options: {
     return '0xsettle';
   });
   vi.spyOn(client, 'getSession').mockImplementation(async (channelId) => {
-    const channel = chain.get(channelId) ?? { deposit: 0n, settled: 0n, status: 0 };
+    const known = chain.get(channelId);
+    const channel = known ?? { deposit: 0n, settled: 0n, status: 0 };
+    const nobody = '0x' + '00'.repeat(20);
     return {
-      buyer: options.buyerAddress, seller: options.sellerAddress,
+      buyer: known ? options.buyerAddress : nobody, seller: known ? options.sellerAddress : nobody,
       deposit: channel.deposit, settled: channel.settled, metadataHash: '0x' + '00'.repeat(32),
       deadline: 0n, settledAt: 0n, closeRequestedAt: 0n, status: channel.status,
     };
