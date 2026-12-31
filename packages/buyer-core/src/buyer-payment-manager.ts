@@ -1631,10 +1631,23 @@ export class BuyerPaymentManager {
    * `resendStoredSpendingAuth` once the signing steps under way for the seller are done, so that it is the latest one:
    * one that is being stored for the channel is lost to the seller when the channel is given up first. Nothing is sent
    * once `channel` is not the seller's live one any more: whoever ended it settled what goes to the seller for it.
+   *
+   * With `maxAmount`, the deposit locked now, a latest one above it is no use to the seller yet: one for just that deposit
+   * is sent instead. It is signed as for a close capped there, so what is stored stays the latest.
    */
-  resendSpendingAuthOnceStored(channel: StoredChannel, paymentMux: PaymentMux): Promise<void> {
+  resendSpendingAuthOnceStored(channel: StoredChannel, paymentMux: PaymentMux, maxAmount?: bigint): Promise<void> {
     return this._withSellerLock(channel.peerId, async () => {
-      if (this._isLive(channel)) this.resendStoredSpendingAuth(channel, paymentMux);
+      if (!this._isLive(channel)) return;
+      if (maxAmount === undefined || this.getHighestSignedAmount(channel) <= maxAmount) {
+        this.resendStoredSpendingAuth(channel, paymentMux);
+        return;
+      }
+      const accepted = this._sellerAccepted.get(channel.peerId);
+      if (accepted?.channelId === channel.sessionId && maxAmount < accepted.amount) return;
+      const { cumulativeAmount, metadataHash, metadata, spendingAuthSig } =
+        await this._buildCloseChannelRequest(channel.peerId, { maxCumulative: maxAmount, channelId: channel.sessionId });
+      if (!cumulativeAmount || !metadataHash || !metadata || !spendingAuthSig) return;
+      paymentMux.sendSpendingAuth({ channelId: channel.sessionId, cumulativeAmount, metadataHash, metadata, spendingAuthSig });
     });
   }
 

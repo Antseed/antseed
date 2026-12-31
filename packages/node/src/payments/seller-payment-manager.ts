@@ -3792,13 +3792,16 @@ export class SellerPaymentManager {
    *
    * The auth awaited can be what a top-up waited for: the buyer signs only up to
    * the deposit until that lands. Spend above the deposit waits for a top-up
-   * that runs, and then for its auth, each for a limited time. One that fails
-   * for good blocks the channel first, which ends the wait. A close after a
-   * restart's ask does not wait so: it stops for that top-up instead.
+   * that runs, and then for its auth, each for a limited time. With all of the
+   * deposit signed and none running, the top-up itself may have been lost: the
+   * buyer has a moment to send it again. One that fails for good blocks the
+   * channel first, which ends the wait. A close after a restart's ask does not
+   * wait so: it stops for that top-up instead.
    */
   private async _drainForClose(buyerPeerId: string, channelId: string, onChainSettled = 0n): Promise<void> {
     const drainDeadline = Date.now() + IDLE_CLOSE_DRAIN_MS;
     let topUpDeadline: number | undefined;
+    let resendDeadline: number | undefined;
     let awaited = 0n;
     for (;;) {
       while (this.hasInFlightRequests(buyerPeerId) && Date.now() < drainDeadline) {
@@ -3810,13 +3813,15 @@ export class SellerPaymentManager {
       const spent = this._spent.get(channelId) ?? 0n;
       const ceiling = this._reserveMax.get(channelId) ?? 0n;
       const claimable = ceiling > 0n && spent > ceiling ? ceiling : spent;
+      const accepted = this._acceptedCumulative.get(channelId) ?? 0n;
       const afterRestart = this._restartCloses.has(channelId);
-      if ((this._acceptedCumulative.get(channelId) ?? 0n) < claimable && claimable > onChainSettled
+      if (accepted < claimable && claimable > onChainSettled
         && (awaited === 0n || (claimable > awaited && !afterRestart))) {
         awaited = claimable;
         await this.awaitAcceptedAtLeast(channelId, claimable, CLOSE_CATCH_UP_WAIT_MS);
-      } else if (spent > claimable && !afterRestart && this.isTopUpRunning(channelId) && !this._blockedChannels.has(channelId)
-        && Date.now() < (topUpDeadline ??= Date.now() + OVER_CEILING_AUTH_WAIT_MS)) {
+      } else if (spent > claimable && !afterRestart && !this._blockedChannels.has(channelId) && (this.isTopUpRunning(channelId)
+        ? Date.now() < (topUpDeadline ??= Date.now() + OVER_CEILING_AUTH_WAIT_MS)
+        : accepted >= claimable && Date.now() < (resendDeadline ??= Date.now() + CLOSE_CATCH_UP_WAIT_MS))) {
         await new Promise((resolve) => setTimeout(resolve, PENDING_TOP_UP_POLL_MS));
       } else if (!this.hasInFlightRequests(buyerPeerId) || Date.now() >= drainDeadline) {
         // A channel that a top-up extended took no request meanwhile.

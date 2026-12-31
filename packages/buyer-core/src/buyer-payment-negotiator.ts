@@ -2283,6 +2283,7 @@ export class BuyerPaymentNegotiator {
   ): Promise<'paid' | 'pending' | 'unfunded'> {
     let depositCheckAt = 0;
     let topUpResent = false;
+    let shortfall = false;
     while (this._isLiveChannel(peerId, channelId)) {
       try {
         const payment = await this._bpm.signUnpaidAnswers(peerId);
@@ -2291,7 +2292,10 @@ export class BuyerPaymentNegotiator {
         if (this._bpm.hasUnclaimableCost(peerId) && Date.now() >= depositCheckAt) {
           // What is signed past the deposit can be claimed once its top-up is locked. A seller that closed the channel
           // meanwhile can be paid nothing more on it. The balance is read before the channel: a top-up not locked by the
-          // later read was not taken out of that balance.
+          // later read was not taken out of that balance. The two can come from different RPC nodes, one behind the other:
+          // deposits that do not cover the top-up count as short once a second pair of reads shows it too.
+          const wasShort = shortfall;
+          shortfall = false;
           const available = await this._readFundsForReserve();
           const onChain = await this._getOnChainSessionState(channelId);
           if (onChain?.exists && this._isLiveChannel(peerId, channelId)) {
@@ -2300,16 +2304,16 @@ export class BuyerPaymentNegotiator {
             const session = this._bpm.getActiveSession(peerId);
             if (session?.sessionId === channelId && this._bpm.hasUnclaimableCost(peerId) && this._bpm.hasPendingReserveAuth(peerId)) {
               const { deposit } = onChain.channel;
-              const uncovered = available !== null && available < this._bpm.getReserveCeiling(peerId) - deposit;
+              shortfall = available !== null && available < this._bpm.getReserveCeiling(peerId) - deposit;
               // The top-up may never have reached the seller, nor the payment it needs to lock that. One it is locking
               // already is not locked twice.
               if (!topUpResent) {
                 topUpResent = true;
                 const pmux = this.getOrCreatePaymentMux(peerId, conn);
-                if (this._bpm.getHighestSignedAmount(session) <= deposit) await this._bpm.resendSpendingAuthOnceStored(session, pmux);
+                await this._bpm.resendSpendingAuthOnceStored(session, pmux, deposit);
                 if (this._isLiveChannel(peerId, channelId)) await this._bpm.resendPendingReserveAuth(peerId, pmux);
               }
-              if (uncovered) return 'unfunded';
+              if (shortfall && wasShort) return 'unfunded';
             }
           }
           depositCheckAt = Date.now() + DEPOSIT_CHECK_MS;
@@ -2321,7 +2325,7 @@ export class BuyerPaymentNegotiator {
         // Such as a store that is locked for a moment: no reason to tell the caller to add deposits.
         debugWarn(`[BuyerNegotiator] Could not pay what is owed to ${peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
       }
-      if (Date.now() >= deadline) return 'pending';
+      if (Date.now() >= deadline && !shortfall) return 'pending';
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     return 'paid';
