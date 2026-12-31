@@ -1,7 +1,7 @@
 import { extractReportedUsage, extractUsage, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol, type TokenUsage } from '@antseed/api-adapter';
 import { boundedUsage, outputBudget, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { answerEvents, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isFragment, isItem, parseObject, parseSSEResponse, readEvent, resultOf, withLineFeeds, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
-import { callsOnlyAgentTools, isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
+import { callsOnlyAgentTools, chatCallName, isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 /** Tokens the way a request is priced: fresh input, cached input and output, counted apart. `written` is the part of `fresh` written to a cache, `reasoning` the part of `output` spent on it: NaN if a call did not say. */
 interface Tokens { fresh: number; written: number; cached: number; output: number; reasoning: number }
@@ -149,8 +149,36 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   return ended && payloads.length > 0 && events.at(-1)!.data.length === 0 ? payloads : undefined;
 }
 
-/** Whether a call's answer ends the loop: it doesn't only call the agent's tools. One that can't be read does not. */
-export function isAnswer(body: Uint8Array, format: RequestFormat): boolean {
+/** Where a part of an answer, or a piece of one that is streamed, has what a buyer can read. */
+const READABLE = ['text', 'content', 'thinking', 'reasoning', 'reasoning_content', 'reasoning_details', 'summary', 'refusal', 'transcript', 'audio', 'images', 'tool_calls'];
+
+/** Types that say nothing to a buyer without a readable field: arguments of a call, reasoning that is not shown, and parts that are only opened. */
+const SAYS_NOTHING = /^(input_json_delta|signature_delta|redacted_thinking|reasoning\.encrypted|text|output_text|thinking|reasoning|message)$/;
+
+/** Whether the buyer gets anything from a part of an answer: text that is not blank, a call of its own tool, or data such as an image or a result. */
+function isShown(part: unknown): boolean {
+  if (typeof part === 'string') return part.trim() !== '';
+  if (Array.isArray(part)) return part.some(isShown);
+  if (!isItem(part)) return false;
+  const name = chatCallName(part) ?? part.name;
+  const type = typeof part.type === 'string' ? part.type : '';
+  if (isItem(part.function) || /^(function|custom|tool_use|function_call)$/.test(type)) {
+    return typeof name === 'string' && name !== '' && !isInternal({ name });
+  }
+  const readable = READABLE.filter((field) => field in part);
+  return readable.length > 0 ? readable.some((field) => isShown(part[field])) : type !== '' && !SAYS_NOTHING.test(type);
+}
+
+/** The parts of an answer in a payload: a stream's event, or the whole answer in JSON. */
+function partsIn(payload: Json, format: RequestFormat): unknown[] {
+  if (format === 'openai') return (Array.isArray(payload.choices) ? payload.choices.filter(isItem) : []).flatMap(({ message, delta }) => [message, delta]);
+  if (format === 'anthropic') return [payload.content, payload.content_block, payload.delta];
+  return [resultOf(payload).output, payload.item, payload.part, payload.type === 'response.function_call_arguments.delta' ? undefined : payload.delta];
+}
+
+/** Whether a call's answer ends the loop with something for the buyer: it doesn't only call the agent's tools, which the buyer never sees. One that can't be read does not. */
+function isAnswer(payloads: Json[], body: Uint8Array, format: RequestFormat): boolean {
+  if (payloads.some((payload) => partsIn(payload, format).some(isShown))) return true;
   try {
     return !callsOnlyAgentTools(parseSSEResponse(body, format), format);
   } catch {
@@ -186,7 +214,7 @@ function usageOf(tokens: Tokens, format: RequestFormat, reported?: unknown): Jso
  * the calls that completed, each read with the function buyer and seller bill by. That function also counts a chat call
  * that reported nothing: by an upstream's own estimate, or by one made of a request and the call's text. A tool round is
  * estimated from the request the upstream got, the answer from the buyer's, like that of a seller without an agent.
- * If the answer did not complete, or if the loop hides it, there is no sum and its bytes stay as the upstream sent them.
+ * If the answer did not complete, or if the loop hides all of it, there is no sum and its bytes stay as the upstream sent them.
  * No report is more than the buyer counts for one request, not even one that is sent before the sum: the buyer takes the
  * largest, and what it does not count would leave the seller unpaid and the next requests refused. For the same reason
  * a report that is sent while its call goes on is marked as an estimate: the call can still fail.
@@ -278,14 +306,14 @@ export class LoopUsage {
     return end;
   }
 
-  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, which loses its calls of the agent's tools. There is no sum if the answer only calls those, or if it is the only call and every report of its stream was sent as it came. A stream returns what was forwarded, or itself with the sum if the provider did not send it. `original` is what the upstream answered, if `response` is made from it: that is what counts, also the part that the buyer does not see. */
+  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, which loses its calls of the agent's tools. There is no sum if the buyer gets nothing of the answer because it only calls those, or if it is the only call and every report of its stream was sent as it came. A stream returns what was forwarded, or itself with the sum if the provider did not send it. `original` is what the upstream answered, if `response` is made from it: that is what counts, also the part that the buyer does not see. */
   finish(response: SerializedHttpResponse, sentEnd?: AnswerEnd, original = response): SerializedHttpResponse {
     const end = !sentEnd?.isUsed && response.statusCode < 400 && isEventStream(response.body) ? this._returnedStream(response) : sentEnd;
     const answer = parseObject(response.body);
     const json = answer && stripInternalToolCalls(answer, this._format);
     // Also after rounds that all failed: the buyer may have seen what they reported.
     const call = this._needsSum || this.calls > 0 ? this._read(original, this._buyerRequestBody) : undefined;
-    const isSum = call !== undefined && isAnswer(original.body, this._format);
+    const isSum = call !== undefined && isAnswer(call.payloads, original.body, this._format);
     if (isSum) this._add(call.tokens);
     // An answer without a sum costs its own call. The last report of a Messages stream has to say so: it can leave out the input, and a round before can have reported more.
     const tokens = isSum ? this._sum : this._format === 'anthropic' && !json ? call?.tokens : undefined;

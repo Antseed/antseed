@@ -461,7 +461,7 @@ describe('agent loop usage of a complete answer', () => {
     ['chat', (name, id) => ({ id, type: 'function', function: { name, arguments: '{}' } }), (tool_calls) => ({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls }, finish_reason: 'tool_calls' }], usage: CHAT })],
     ['responses', (name, id) => ({ type: 'function_call', call_id: id, name, arguments: '{}' }), (output) => ({ object: 'response', status: 'completed', output, usage: USAGE })],
     ['anthropic', (name, id) => ({ type: 'tool_use', id, name, input: {} }), (content) => ({ type: 'message', role: 'assistant', content, stop_reason: 'tool_use', usage: USAGE })],
-  ])('a JSON answer (%s) that mixes a buyer tool with an agent tool costs every call; one that still calls the agent\'s tool costs its own', async (format, call, answer) => {
+  ])('a JSON answer (%s) that mixes a buyer tool with an agent tool costs every call; one that only calls the agent\'s tool costs its own', async (format, call, answer) => {
     const [round, mixed] = [['antseed_load_knowledge'], ['buyer_tool', 'antseed_load_knowledge']].map((names) => JSON.stringify(answer(names.map((name, i) => call(name, `call_${i}`)))));
     for (const maxIterations of [5, 1]) {
       const { body } = await new AntAgentProvider(scriptedProvider([round!, mixed!]), agent, { maxIterations }).handleRequest(makeReq(format));
@@ -473,15 +473,21 @@ describe('agent loop usage of a complete answer', () => {
     expect(withText).toContain('Let me check.');
     for (const last of [round!, withText, round!.replace('"{}"', '"{"')]) {
       const { body } = await new AntAgentProvider(scriptedProvider([round!, last]), agent, { maxIterations: 1 }).handleRequest(makeReq(format));
-      for (const each of [body, (await stream(scriptedProvider([round!, last]), format, 1)).returned]) expect(cost(each, format)).toBe(CHAT_COST / 2);
+      // The buyer gets its text, if it has any: then it is an answer like others.
+      for (const each of [body, (await stream(scriptedProvider([round!, last]), format, 1)).returned]) expect(cost(each, format)).toBe(last === withText ? CHAT_COST : CHAT_COST / 2);
     }
   });
 
-  it.each(['anthropic', 'chat', 'responses'] as const)('a stream (%s) whose last call still calls the agent\'s tool costs its own call', async (format) => {
+  it.each(['anthropic', 'chat', 'responses'] as const)('a stream (%s) whose last call only calls the agent\'s tool costs its own call, and one with text next to it costs every call', async (format) => {
     const [first, second, answer] = STREAMS[format] as [string, string, string];
     const [start, ...tool] = (format === 'chat' ? second : second.replace(/("(?:output_)?index"):0/g, '$1:1')).split(/(?<=\n\n)/);
     const text = answer.split(/(?<=\n\n)/).slice(1, { anthropic: 4, chat: 2, responses: 3 }[format]);
-    for (const last of [second, [start, ...text, ...tool].join(''), second.replaceAll('{\\"name\\":\\"facts\\"}', '{\\"name\\":')]) {
+    const withText = [start, ...text, ...tool].join('');
+    const total = await stream(scriptedProvider([first, withText]), format, 1);
+    expect(total.text).toContain(ANSWER);
+    expect(cost(total.received, format)).toBe(cost(encoder.encode(first), format) + cost(encoder.encode(withText), format));
+    expect(total.ends).toBe(1);
+    for (const last of [second, second.replaceAll('{\\"name\\":\\"facts\\"}', '{\\"name\\":')]) {
       const { text: received, received: bytes, ends } = await stream(scriptedProvider([first, last]), format, 1);
       // The last report of a Messages stream leaves out the input. The buyer got the first call's, so the report says its own.
       const own = '"usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":40}';
@@ -713,12 +719,17 @@ describe('agent loop usage of a complete answer', () => {
   });
 
   it.each([
-    ['chat', chatJson({ content: 'Let me check.', tool_calls: chatTools.slice(1) }, 'tool_calls')], ['responses', responsesAnswer(mixedItems.slice(1))], ['anthropic', messagesJson(messagesTools.slice(1), 'tool_use')],
-  ] as const)('a JSON answer (%s) after a streamed round that still calls only the agent\'s tool ends the stream and costs its own call', async (format, answer) => {
-    const { received, text, ends } = await stream(scriptedProvider([FIRST[format], JSON.stringify(answer)]), format, 1);
-    expect(ends).toBe(1);
-    expect(text).not.toContain('antseed_');
-    expect(cost(received, format)).toBe(CHAT_COST / 2);
+    ['chat', chatJson({ tool_calls: chatTools.slice(1) }, 'tool_calls'), chatJson({ content: ANSWER, tool_calls: chatTools.slice(1) }, 'tool_calls')],
+    ['responses', responsesAnswer(mixedItems.slice(1)), responsesAnswer([textItem, ...mixedItems.slice(1)])],
+    ['anthropic', messagesJson(messagesTools.slice(1), 'tool_use'), messagesJson([{ type: 'text', text: ANSWER }, ...messagesTools.slice(1)], 'tool_use')],
+  ] as const)('a JSON answer (%s) after a streamed round that still calls only the agent\'s tool ends the stream and costs its own call, and one with text next to it costs every call', async (format, onlyCall, withText) => {
+    for (const [answer, price] of [[onlyCall, CHAT_COST / 2], [withText, CHAT_COST]] as const) {
+      const { received, text, ends } = await stream(scriptedProvider([FIRST[format], JSON.stringify(answer)]), format, 1);
+      expect(ends).toBe(1);
+      expect(text).not.toContain('antseed_');
+      expect(text.includes(ANSWER)).toBe(answer === withText);
+      expect(cost(received, format)).toBe(price);
+    }
   });
 
   it('a JSON answer becomes the events its format streams', async () => {

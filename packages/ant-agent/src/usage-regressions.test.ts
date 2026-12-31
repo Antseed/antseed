@@ -820,8 +820,8 @@ describe('ant-agent usage and framing regressions', () => {
           expect(seen).not.toContain('antseed_');
           expect(seen.match(/^event: response\.(completed|incomplete)$/gm)).toEqual([`event: response.${status}`]);
           const last = JSON.parse(seen.trimEnd().split('\n').at(-1)!.slice('data: '.length)) as { response: unknown };
-          expect(last.response).toMatchObject({ status, output: [text], usage: RESPONSES_USAGE });
-          expect(cost(req.body, returned.body)).toBe(3300);
+          expect(last.response).toMatchObject({ status, output: [text], usage: { input_tokens: 1000 * (rounds + 1), output_tokens: 20 * (rounds + 1) } });
+          expect(cost(req.body, returned.body)).toBe(3300 * (rounds + 1));
           if (chunks.length > 0) expect(decoder.decode(Buffer.concat(chunks))).toBe(seen);
           expect(ends).toBe(chunks.length > 0 ? 1 : 0);
           lookup.mockClear();
@@ -829,11 +829,13 @@ describe('ant-agent usage and framing regressions', () => {
       }
     }
     // The buffered loop, which returns the answer as JSON.
-    const { inner, requests } = recording(scripted([{ body: resultJson(status, [text, call]) }]));
-    const { body } = await new AntAgentProvider(inner, withLookup).handleRequest(makeReq(PATHS.responses));
-    expect(requests).toHaveLength(1);
-    expect(lookup).not.toHaveBeenCalled();
-    expect(JSON.parse(decoder.decode(body))).toEqual({ id: 'r1', status, output: [text], usage: RESPONSES_USAGE });
+    for (const rounds of [0, 1]) {
+      const { inner, requests } = recording(scripted([...(rounds ? [{ body: resultJson('completed', [lookupCall]) }] : []), { body: resultJson(status, [text, call]) }]));
+      const { body } = await new AntAgentProvider(inner, withLookup).handleRequest(makeReq(PATHS.responses));
+      expect(requests).toHaveLength(rounds + 1);
+      expect(lookup).toHaveBeenCalledTimes(rounds);
+      expect(JSON.parse(decoder.decode(body))).toMatchObject({ id: 'r1', status, output: [text], usage: { input_tokens: 1000 * (rounds + 1), output_tokens: 20 * (rounds + 1) } });
+    }
   });
 
   it.each(['completed', undefined])('a Responses call of the agent\'s tool with whole arguments runs (status: %s), and one cut off next to it is not asked about', async (status) => {
@@ -908,14 +910,14 @@ describe('ant-agent usage and framing regressions', () => {
     const answers = await lastAnswers(PATHS.messages, messagesStream([whole], 'tool_use', 1000), messagesStream([{ text: 'It is' }, call], reason));
     // Only the calls of the two rounds before ran.
     expect(lookup).toHaveBeenCalledTimes(2);
-    for (const { text, price } of answers) {
+    for (const { rounds, text, price } of answers) {
       expect(text).not.toContain('antseed_');
       expect(text).toContain('"text":"It is"');
       const events = eventsIn(text);
       expect(events.slice(-3).map(({ type }) => type)).toEqual(['content_block_stop', 'message_delta', 'message_stop']);
       expect(events.at(-2)!.delta).toMatchObject({ stop_reason: shown });
       expect(events.filter(({ type }) => type === 'message_start')).toHaveLength(1);
-      expect(price).toBe(1500 * 3 + 20 * 15);
+      expect(price).toBe(1500 * 3 + 20 * 15 + rounds * (1000 * 3 + 20 * 15));
     }
   });
 
@@ -1034,15 +1036,15 @@ describe('ant-agent usage and framing regressions', () => {
     lookup.mockClear();
     const answers = await lastAnswers(PATHS.chat, chatCalls([wholeChat], 'tool_calls', { prompt_tokens: 1000, text: '' }), chatCalls([call], reason));
     expect(lookup).toHaveBeenCalledTimes(2);
-    for (const { text, price } of answers) {
+    for (const { rounds, text, price } of answers) {
       expect(text).not.toMatch(/antseed_|tool_calls/);
       const choices = chunksIn(text).flatMap((chunk) => chunk.choices);
       expect(choices.map(({ delta }) => delta.content ?? '').join('')).toBe('It is');
       expect(choices.map(({ finish_reason }) => finish_reason).filter(Boolean)).toEqual([shown]);
-      expect(chunksIn(text).at(-1)!.usage).toMatchObject({ prompt_tokens: 1500, completion_tokens: 20 });
+      expect(chunksIn(text).at(-1)!.usage).toMatchObject({ prompt_tokens: 1500 + rounds * 1000, completion_tokens: 20 + rounds * 20 });
       expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
       expect(text.match(/\[DONE\]/g)).toHaveLength(1);
-      expect(price).toBe(1500 * 3 + 20 * 15);
+      expect(price).toBe(1500 * 3 + 20 * 15 + chatRounds(rounds));
     }
   });
 
@@ -1122,10 +1124,10 @@ describe('ant-agent usage and framing regressions', () => {
   it.each([
     ['cut off', { ...whole, json: '{' }, 'max_tokens'],
     ['with arguments that can\'t be read', { ...whole, json: '{word}' }, 'tool_use'],
-  ])('a Messages answer that ends on a call of the agent\'s tool %s costs its own call, also after a larger round', async (_name, call, reason) => {
+  ])('a Messages answer that is only a call of the agent\'s tool %s costs its own call, also after a larger round', async (_name, call, reason) => {
     const usage = (input_tokens: number, more: Record<string, number> = {}) => (text: string) => text.replace('"usage":{"input_tokens":1500,', `"usage":${JSON.stringify({ input_tokens, ...more }).slice(0, -1)},`);
     const round = usage(3000)(messagesStream([whole], 'tool_use'));
-    const last = messagesStream([{ text: 'It is' }, call], reason);
+    const last = messagesStream([call], reason);
     for (const [own, expected] of [
       [usage(500), { freshInputTokens: 500, cachedInputTokens: 0 }],
       [usage(100, { cache_creation_input_tokens: 150, cache_read_input_tokens: 250 }), { freshInputTokens: 250, cachedInputTokens: 250 }],
@@ -1134,6 +1136,78 @@ describe('ant-agent usage and framing regressions', () => {
         expect(usageIn(makeReq(PATHS.messages), encoder.encode(text))).toEqual({ inputTokens: 500, outputTokens: 20, ...expected });
         if (expected.cachedInputTokens) expect(eventsIn(text).findLast(({ type }) => type === 'message_delta')).toMatchObject({ usage: { input_tokens: 100, cache_creation_input_tokens: 150, cache_read_input_tokens: 250, output_tokens: 20 } });
         expect(text).not.toContain('antseed_');
+      }
+    }
+  });
+
+  // The last call ends on a cut-off call of the agent's tool. Whether the buyer gets anything else of it decides the price.
+  const cutTool = { ...whole, json: '{"wo', isOpen: true };
+  const cutItem = { ...lookupCall, status: 'incomplete', arguments: '{"wo' };
+  const jsonCut = { id: 'call_1', type: 'function', function: { name: 'antseed_lookup', arguments: '{"wo' } };
+  const messagesCut = (before: [string, unknown][]) => {
+    const text = messagesStream([cutTool], 'max_tokens').replaceAll('"index":0', '"index":1');
+    return text.replace(/(?=event: content_block_start)/, () => sse(before));
+  };
+  const block = (content_block: unknown, delta?: unknown): [string, unknown][] => [
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block }],
+    ...(delta ? [['content_block_delta', { type: 'content_block_delta', index: 0, delta }] satisfies [string, unknown]] : []),
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+  ];
+  const messagesJson = (content: unknown[], stop_reason: string, input_tokens = 1500) => JSON.stringify({ type: 'message', role: 'assistant', content, stop_reason, usage: { input_tokens, output_tokens: 20 } });
+  const chatCut = (delta: Record<string, unknown>) => sse([[null, chatEvent({ delta: { role: 'assistant', ...delta }, finish_reason: null })], ...chatCalls([cutChat], 'length', { text: '' }).split('\n\n').filter((event) => event !== '').map((event): [null, string] => [null, event.slice('data: '.length)])]);
+  const chatJson = (message: Record<string, unknown>, finish_reason: string, prompt_tokens = 1500) => JSON.stringify({ id: 'c1', choices: [{ index: 0, message: { role: 'assistant', ...message }, finish_reason }], usage: { prompt_tokens, completion_tokens: 20 } });
+  const responsesCut = (item: unknown, status = 'incomplete', input_tokens = 1500) => ({ id: 'r1', status, output: item === undefined ? [cutItem] : [item, cutItem], usage: { input_tokens, output_tokens: 20 } });
+  const responsesStream = (item: unknown, delta?: [string, unknown]) => sse([...(delta ? [delta] : []), ['response.incomplete', { type: 'response.incomplete', response: responsesCut(item) }]]);
+  const bufferedRounds = {
+    messages: messagesJson([{ type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: { word: 'answer' } }], 'tool_use', 1000),
+    chat: chatJson({ content: null, tool_calls: [{ ...jsonCut, function: { name: 'antseed_lookup', arguments: '{"word":"answer"}' } }] }, 'tool_calls', 1000),
+    responses: resultJson('completed', [lookupCall]),
+  };
+  const streamedRounds = { messages: () => messagesStream([whole], 'tool_use', 1000), chat: () => chatCalls([wholeChat], 'tool_calls', { prompt_tokens: 1000, text: '' }), responses: () => responsesOf(lookupCall) };
+  const message = (text: string) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+  const reasoning = (summary: unknown[]) => ({ type: 'reasoning', id: 'rs_1', summary, encrypted_content: 'b64' });
+
+  it.each<[name: string, format: keyof typeof bufferedRounds, isShown: boolean, stream: string, json: string]>([
+    ['Messages, text', 'messages', true, messagesCut(block({ type: 'text', text: '' }, { type: 'text_delta', text: 'It is' })), messagesJson([{ type: 'text', text: 'It is' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
+    ['Messages, thinking', 'messages', true, messagesCut(block({ type: 'thinking', thinking: '', signature: '' }, { type: 'thinking_delta', thinking: 'Let me see' })), messagesJson([{ type: 'thinking', thinking: 'Let me see', signature: 'b64' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
+    ['Messages, a result of the upstream\'s own tool', 'messages', true, messagesCut(block({ type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [{ type: 'web_search_result', url: 'https://example.com', title: 'Example' }] })), messagesJson([{ type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
+    ['Messages, nothing', 'messages', false, messagesStream([cutTool], 'max_tokens'), messagesJson([{ type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
+    ['Messages, blank text', 'messages', false, messagesCut(block({ type: 'text', text: '' }, { type: 'text_delta', text: '\n\n' })), messagesJson([{ type: 'text', text: '\n\n' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
+    ['Messages, thinking that is not shown', 'messages', false, messagesCut(block({ type: 'thinking', thinking: '', signature: '' }, { type: 'signature_delta', signature: 'b64' })), messagesJson([{ type: 'redacted_thinking', data: 'b64' }, { type: 'tool_use', id: 'tu_1', name: 'antseed_lookup', input: {} }], 'max_tokens')],
+    ['chat, text', 'chat', true, chatCut({ content: 'It is' }), chatJson({ content: 'It is', tool_calls: [jsonCut] }, 'length')],
+    ['chat, reasoning', 'chat', true, chatCut({ content: null, reasoning_content: 'Let me see' }), chatJson({ content: null, reasoning: 'Let me see', tool_calls: [jsonCut] }, 'length')],
+    ['chat, a refusal', 'chat', true, chatCut({ refusal: 'I can\'t' }), chatJson({ content: null, refusal: 'I can\'t', tool_calls: [jsonCut] }, 'length')],
+    ['chat, nothing', 'chat', false, chatCut({ content: null }), chatJson({ content: null, refusal: null, annotations: [], tool_calls: [jsonCut] }, 'length')],
+    ['chat, blank text', 'chat', false, chatCut({ content: '\n' }), chatJson({ content: '\n', tool_calls: [jsonCut] }, 'length')],
+    ['chat, reasoning that is not shown', 'chat', false, chatCut({ reasoning_details: [{ type: 'reasoning.encrypted', data: 'b64' }] }), chatJson({ content: '', reasoning_details: [{ type: 'reasoning.encrypted', data: 'b64' }], tool_calls: [jsonCut] }, 'length')],
+    ['Responses, text', 'responses', true, responsesStream(message('It is')), JSON.stringify(responsesCut(message('It is')))],
+    ['Responses, text that the end does not list', 'responses', true, responsesStream(undefined, ['response.output_text.delta', { type: 'response.output_text.delta', output_index: 1, delta: 'It is' }]), JSON.stringify(responsesCut(message('It is')))],
+    ['Responses, reasoning', 'responses', true, responsesStream(reasoning([{ type: 'summary_text', text: 'Let me see' }])), JSON.stringify(responsesCut(reasoning([{ type: 'summary_text', text: 'Let me see' }])))],
+    ['Responses, a call of the upstream\'s own tool', 'responses', true, responsesStream({ type: 'web_search_call', id: 'ws_1', status: 'completed' }), JSON.stringify(responsesCut({ type: 'web_search_call', id: 'ws_1', status: 'completed' }))],
+    ['Responses, nothing', 'responses', false, responsesStream(undefined, ['response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"wo' }]), JSON.stringify(responsesCut(undefined))],
+    ['Responses, an empty message', 'responses', false, responsesStream(message('')), JSON.stringify(responsesCut(message('')))],
+    ['Responses, reasoning that is not shown', 'responses', false, responsesStream(reasoning([])), JSON.stringify(responsesCut(reasoning([])))],
+  ])('an answer that ends on a cut-off call of the agent\'s tool costs every call if the buyer gets anything else of it (%s)', async (_name, format, isShown, stream, json) => {
+    lookup.mockClear();
+    const path = PATHS[format];
+    const priceOf = (rounds: number) => 1500 * 3 + 20 * 15 + (isShown ? rounds * 3300 : 0);
+    for (const { rounds, text, price } of await lastAnswers(path, streamedRounds[format](), stream)) {
+      expect(text).not.toContain('antseed_');
+      expect(price).toBe(priceOf(rounds));
+    }
+    // The same answer in JSON: to a request that is not streamed, to one that is, and after a round that was streamed.
+    for (const rounds of [0, 1]) {
+      const last = { body: json, stream: false };
+      const req = makeReq(path);
+      const callbacks = { onResponseStart: () => {}, onResponseChunk: () => {} };
+      const answers = [
+        await new AntAgentProvider(scripted([...(rounds ? [{ body: bufferedRounds[format] }] : []), last]), withLookup).handleRequest(req),
+        await new AntAgentProvider(scripted([...(rounds ? [{ body: bufferedRounds[format], stream: false }] : []), last]), withLookup).handleRequestStream!(req, callbacks),
+        ...(rounds ? [await new AntAgentProvider(scripted([{ body: streamedRounds[format]() }, last]), withLookup).handleRequestStream!(req, callbacks)] : []),
+      ];
+      for (const { body } of answers) {
+        expect(decoder.decode(body)).not.toContain('antseed_');
+        expect(cost(req.body, body)).toBe(priceOf(rounds));
       }
     }
   });

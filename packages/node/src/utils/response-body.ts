@@ -116,7 +116,8 @@ export class ExposedSseStream {
     }
     let start = 0;
     for (const match of text.matchAll(LINE_END)) {
-      out.push(...this._line({ text: text.slice(start, match.index), eol: match[0] === '\r' ? '\r\n' : match[0] }));
+      // One by one: an event can have more lines than a call can have arguments.
+      for (const line of this._line({ text: text.slice(start, match.index), eol: match[0] === '\r' ? '\r\n' : match[0] })) out.push(line);
       start = match.index + match[0].length;
     }
     this._pending = text.slice(start);
@@ -130,7 +131,7 @@ export class ExposedSseStream {
     this._afterCr = false;
     const out = rest ? this._line({ text: rest, eol: '' }) : [];
     if (this._held.length > 0) {
-      out.push(...this._event(this._held));
+      for (const line of this._event(this._held)) out.push(line);
       this._held = [];
     }
     return toBytes(out);
@@ -161,30 +162,26 @@ export class ExposedSseStream {
 
   /** A held event with each JSON value in its data rewritten in one line. A `[DONE]` or other text next to them stays. */
   private _event(lines: SseLine[]): SseLine[] {
-    const data = lines.filter((line) => ![undefined, '', '[DONE]'].includes(sseDataOf(line.text)));
-    let out = lines;
-    for (const { value, lines: indexes } of readEventData(data.map((line) => sseDataOf(line.text)!))) {
-      if (this._rewrite(value)) out = replaceLines(out, indexes.map((index) => data[index]!), value);
+    const data = lines.flatMap((line, index) => {
+      const text = sseDataOf(line.text);
+      return text && text !== '[DONE]' ? [{ text, index }] : [];
+    });
+    const out: (SseLine | undefined)[] = [...lines];
+    for (const { value, lines: written } of readEventData(data.map(({ text }) => text))) {
+      if (!this._rewrite(value)) continue;
+      const [first, last] = [data[written[0]!]!.index, data[written.at(-1)!]!.index];
+      for (const each of written) out[data[each]!.index] = undefined;
+      // The merged line ends the way the data did, or its first line if another line stays after it.
+      const hasOtherLineAfter = lines.length - first > written.length;
+      out[first] = dataLine(value, lines[hasOtherLineAfter ? first : last]!);
     }
-    return out;
+    return out.filter((line) => line !== undefined);
   }
 
   private _rewrite(parsed: unknown): boolean {
     this._billed.add(parsed);
     return rewrite(parsed, this._cost, this._billed.usage);
   }
-}
-
-/** `lines` with `value` in place of the data lines it was `written` in. */
-function replaceLines(lines: SseLine[], written: SseLine[], value: unknown): SseLine[] {
-  const merged = new Set(written);
-  const [first] = written;
-  const hasOtherLineAfter = lines.slice(lines.indexOf(first!)).some((line) => !merged.has(line));
-  return lines.flatMap((line) => {
-    // The merged line ends the way the data did, or its first line if another line stays after it.
-    if (line === first) return [dataLine(value, hasOtherLineAfter ? line : written.at(-1)!)];
-    return merged.has(line) ? [] : [line];
-  });
 }
 
 function toBytes(lines: SseLine[]): Uint8Array {

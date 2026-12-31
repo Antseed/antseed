@@ -18,7 +18,7 @@
     "@antseed/api-adapter": "workspace:*"
   },
   "peerDependencies": {
-    "@antseed/node": ">=0.2.216"
+    "@antseed/node": ">=0.2.217"
   },
   "devDependencies": {
     "typescript": "catalog:",

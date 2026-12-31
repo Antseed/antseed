@@ -23,7 +23,7 @@ export const parseObject = (body: Uint8Array | string): Item | undefined => pars
  */
 export const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
 
-/** A text in which no line ends with a bare CR, but with LF: buyers released before 0.2.216 read only LF and CRLF. */
+/** A text in which no line ends with a bare CR, but with LF: buyers released before 0.2.217 read only LF and CRLF. */
 export const withLineFeeds = (text: string): string => text.replace(/\r(?!\n)/g, '\n');
 
 /** An SSE event as the loop reads it. */

@@ -147,6 +147,69 @@ describe('ExposedSseStream', () => {
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
+  it('sends a held event of any length, ended by a blank line or by the end of the stream', () => {
+    const text = `data: note\n${'data: x\n'.repeat(200_000)}`;
+    for (const end of ['\n', '']) {
+      const stream = new ExposedSseStream(cost);
+      expect(decode(stream.push(encode(text + end))) + decode(stream.flush()) === text + end).toBe(true);
+    }
+  });
+
+  describe('a held event with several usage reports', () => {
+    const report = (output: number, more = {}) => ({ usage: { prompt_tokens: 1000, completion_tokens: output, ...more } });
+    const priced = (output: number, total = output) => `data: ${JSON.stringify(report(output, { estimated_cost: cost({ inputTokens: 1000, freshInputTokens: 1000, cachedInputTokens: 0, outputTokens: total }) }))}`;
+    const line = (output: number) => `data: ${JSON.stringify(report(output, { cost: 0.5 }))}`;
+    const split = (output: number) => [`data: {"usage":{"prompt_tokens":1000,`, `data: "completion_tokens":${output},"cost":0.5}}`];
+    const sent = (text: string, size = text.length) => {
+      const stream = new ExposedSseStream(cost);
+      const bytes = encode(text);
+      let out = '';
+      for (let at = 0; at < bytes.length; at += size) out += decode(stream.push(bytes.slice(at, at + size)));
+      return out + decode(stream.flush());
+    };
+
+    it('sends each report in the place of its first line, priced on the total up to it, and all other lines as they came', () => {
+      const [first, second] = [split(30), split(20)];
+      const lines = ['event: message', 'data: note', line(10), ': a comment', first[0]!, 'id: 7', first[1]!, 'data: {"type":"ping"}', '', line(40)].filter(Boolean);
+      const expected = ['event: message', 'data: note', priced(10), ': a comment', priced(30), 'id: 7', 'data: {"type":"ping"}', priced(40)];
+      // A later, smaller report leaves the total as it was.
+      const [more, moreExpected] = [[...second, 'data: more', 'data: [DONE]'], [priced(20, 40), 'data: more', 'data: [DONE]']];
+      for (const eol of ['\n', '\r\n']) {
+        const text = [...lines, ...more, '', ''].join(eol);
+        for (const size of [text.length, 5, 1]) expect(sent(text, size)).toBe([...expected, ...moreExpected, '', ''].join(eol));
+      }
+    });
+
+    it('ends a report\'s line as its first line did if another line follows it, else as its last line did', () => {
+      const [head, tail] = split(20);
+      const start = `data: note\n${line(10)}\r\n`;
+      const startSent = `data: note\n${priced(10)}\r\n`;
+      for (const [text, expected] of [
+        [`${start}${head}\r\n${tail}\n\n`, `${startSent}${priced(20)}\n\n`],
+        [`${start}${head}\r\n${tail}`, `${startSent}${priced(20)}`],
+        [`${start}${head}\r\n${tail}\n: end\n\n`, `${startSent}${priced(20)}\r\n: end\n\n`],
+        [`${start}${head}\r\n: inside\n${tail}\n\n`, `${startSent}${priced(20)}\r\n: inside\n\n`],
+        [`${start}${head}\r\n${tail}\n${line(30)}\n\n`, `${startSent}${priced(20)}\r\n${priced(30)}\n\n`],
+      ] as const) {
+        expect(sent(text)).toBe(expected);
+        expect(parseResponseUsage(encode(expected))).toEqual(parseResponseUsage(encode(text)));
+      }
+    });
+
+    it('rewrites very many reports in time that grows with their number', () => {
+      const count = 20_000;
+      const reports = Array.from({ length: count }, (_, index) => index + 1);
+      const text = `data: note\n${reports.map((output) => `${line(output)}\n`).join('')}\n`;
+      const started = performance.now();
+      const out = sent(text);
+      expect(performance.now() - started).toBeLessThan(2_000);
+      const lines = out.split('\n');
+      expect(lines).toHaveLength(count + 3);
+      expect(lines[1]).toBe(priced(1));
+      expect(lines[count]).toBe(priced(count));
+    }, 60_000);
+  });
+
   it('sends a single-line event as soon as its line ends', () => {
     const stream = new ExposedSseStream(cost);
     expect(decode(stream.push(encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n')))).toBe('data: {"choices":[{"delta":{"content":"ok"}}]}\n');
