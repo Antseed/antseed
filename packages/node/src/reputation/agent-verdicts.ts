@@ -1,4 +1,5 @@
 import type { PeerInfo } from '../types/peer.js';
+import { VERDICT_FIELDS } from './evidence-fields.js';
 import { isLiveVerificationRead, verificationServiceKey } from './model-reputation.js';
 import { VERIFICATION_POINTS_BPS } from './verification-points.js';
 
@@ -72,7 +73,7 @@ export function liveVerdicts(known: AgentVerdicts, nowMs: number): AgentVerdicts
 }
 
 /** `status` without a bonus. An unread multiplier stays unread: an earlier read of it still counts. */
-export function atMostNeutral(status: NonNullable<AgentVerdicts['status']>): NonNullable<AgentVerdicts['status']> {
+function atMostNeutral(status: NonNullable<AgentVerdicts['status']>): NonNullable<AgentVerdicts['status']> {
   const { pointsMultiplierBps: multiplier } = status;
   return { ...status, pointsMultiplierBps: multiplier === null ? null : Math.min(multiplier, VERIFICATION_POINTS_BPS) };
 }
@@ -109,4 +110,66 @@ export function mergeVerdictReads(known: AgentVerdicts | null | undefined, read:
   merged.status = { ...status, pointsMultiplierBps: source.status?.pointsMultiplierBps ?? null };
   if (Number.isFinite(readAt) && readAt !== later.fetchedAt) merged.multiplierFetchedAt = readAt;
   return merged;
+}
+
+const multiplierOf = (status: PeerInfo['onChainVerificationStatus']): number => status?.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS;
+
+/** The status can count a DIFF verdict on a service the seller did not list. */
+const isPenaltyStatus = (status: AgentVerdicts['status']): boolean => multiplierOf(status) < VERIFICATION_POINTS_BPS || (status?.diffCount ?? 0) > 0;
+
+const isPenalty = (read: AgentVerdicts): boolean => read.services.some((check) => check.verdict === 'diff') || isPenaltyStatus(read.status);
+
+/** What stays of `read` once the seller uses another agent id: what was checked and when, without SAME verdicts or a bonus. */
+function withoutBonus(read: AgentVerdicts, now: number): AgentVerdicts | null {
+  const live = liveVerdicts(read, now);
+  if (!live) return null;
+  const { status } = live;
+  return { ...live, services: live.services.map((check) => check.verdict === 'same' ? { service: check.service, fetchedAt: check.fetchedAt } : check),
+    ...(status ? { status: atMostNeutral(status) } : {}) };
+}
+
+/**
+ * Set the verification fields of `peer` from what is known of each agent id. Verdicts belong to an agent id, and a
+ * seller can change its agent id and the services it lists at will: everything known of its current agent counts, and
+ * the DIFF penalties of an earlier one, each until its own read expires. A clean read of an earlier one is kept too, so
+ * that a late report of an older read cannot bring back a penalty it cleared.
+ */
+export function applyVerdictReads(peer: PeerInfo, reads: readonly AgentVerdicts[], now: number): void {
+  for (const field of VERDICT_FIELDS) delete peer[field];
+  const agentId = peer.onChainAgentId ?? 0;
+  const current = reads.find((read) => read.agentId === agentId);
+  const own = current ? liveVerdicts(current, now) : null;
+  const earlier = reads.flatMap((read) => (read.agentId === agentId ? null : withoutBonus(read, now)) ?? []);
+  if (own || earlier.length > 0) peer.onChainAgentVerdicts = [...(own ? [own] : []), ...earlier];
+  const live = [...(own ? [own] : []), ...earlier.filter(isPenalty)];
+  if (live.length === 0) return;
+  // All of them apply: every DIFF verdict and the strictest multiplier.
+  const diffs = live.flatMap((read) => read.services.filter((check) => check.verdict === 'diff'));
+  const diffServices = [...new Set(diffs.map((check) => check.service))];
+  const penalties = [...diffs.map((check) => check.fetchedAt), ...live.filter((read) => isPenaltyStatus(read.status))
+    .map((read) => multiplierOf(read.status) < VERIFICATION_POINTS_BPS ? read.multiplierFetchedAt ?? read.fetchedAt : read.fetchedAt)];
+  const status = live.map(countingStatus).reduce((strictest, next) => multiplierOf(next) < multiplierOf(strictest) ? next : strictest);
+  // A reader that knows only this one time must not end a penalty early.
+  peer.onChainVerificationFetchedAt = penalties.length > 0 ? Math.max(...penalties) : live[0]!.fetchedAt;
+  peer.onChainDiffServices = diffServices;
+  peer.onChainSameServices = own?.services.flatMap((check) => check.verdict === 'same' && !diffServices.includes(check.service) ? [check.service] : []) ?? [];
+  if (status) peer.onChainVerificationStatus = status;
+}
+
+/**
+ * The agent id that got the verdict `peer` shows on each service: its own one when that has the verdict, else the earlier
+ * one with the latest. A service is left out when no agent id is known for its verdict.
+ */
+export function verdictAgentIds(peer: PeerInfo): Record<string, number> {
+  const reads = verdictReadsOf(peer).filter((read) => read.agentId > 0);
+  const agentOf = (service: string, verdict: 'diff' | 'same'): Array<[string, number]> => {
+    const sources = reads.flatMap((read) => read.services.filter((check) => check.service === service && check.verdict === verdict)
+      .map((check) => ({ agentId: read.agentId, fetchedAt: check.fetchedAt })));
+    const source = sources.find(({ agentId }) => agentId === peer.onChainAgentId) ?? sources.sort((a, b) => b.fetchedAt - a.fetchedAt)[0];
+    return source ? [[service, source.agentId]] : [];
+  };
+  return Object.fromEntries([
+    ...(peer.onChainSameServices ?? []).flatMap((service) => agentOf(service, 'same')),
+    ...(peer.onChainDiffServices ?? []).flatMap((service) => agentOf(service, 'diff')),
+  ]);
 }

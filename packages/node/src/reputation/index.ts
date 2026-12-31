@@ -3,7 +3,6 @@ export { ReportManager, type ReportManagerConfig } from './report-manager.js';
 export { RatingManager, type RatingManagerConfig } from './rating-manager.js';
 export {
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
-  MAX_CLOCK_AHEAD_MS,
   MISSING_CACHED_INPUT_PRICE_REPUTATION_MULTIPLIER,
   VERIFICATION_STATUS_STALE_MAX_MS,
   compareEffectiveModelReputation,
@@ -11,6 +10,8 @@ export {
   effectiveModelReputationScore,
   hasLiveDiffVerdict,
   hasLiveSameVerdict,
+  countedReadTime,
+  isAheadOfClock,
   isLiveVerificationRead,
   liveVerificationVerdict,
   normalizedModelReputationScore,
@@ -19,6 +20,6 @@ export {
   type ModelReputationSource,
   type VerificationDiffSource,
 } from './model-reputation.js';
-export { advertisedVerificationKeys, atMostNeutral, countingStatus, liveVerdicts, mergeVerdictReads, verdictReadsOf, type AgentVerdicts } from './agent-verdicts.js';
+export { advertisedVerificationKeys, applyVerdictReads, mergeVerdictReads, verdictAgentIds, verdictReadsOf, type AgentVerdicts } from './agent-verdicts.js';
 export { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './evidence-fields.js';
 export { verificationServiceUrl } from './model-verification-links.js';

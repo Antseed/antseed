@@ -494,6 +494,10 @@ test('model-check verdicts: live DIFF and SAME services, each linked to its audi
   const [unlinked] = mapPeers({ peers: { peers: [{ ...row, onChainAgentId: null }] }, health: null, verification: null, stats: [], now: NOW, explorerUrl: 'https://explorer.test' })
   assert.deepEqual(unlinked!.sameServices, ['open-model-b'])
   assert.equal(unlinked!.verificationUrls, undefined)
+  // A verdict links to the agent id that got it, which can be an earlier one of the seller; without that the link goes.
+  const [moved] = mapPeers({ peers: { peers: [{ ...row, onChainVerdictAgentIds: { 'open-model-a': 41 } }] }, health: null, verification: null, stats: [], now: NOW, explorerUrl: 'https://explorer.test' })
+  assert.deepEqual([moved!.agentId, moved!.diffServices, moved!.sameServices, Object.keys(moved!.verificationUrls ?? {})], [42, ['open-model-a'], ['open-model-b'], ['open-model-a']])
+  assert.match(moved!.verificationUrls!['open-model-a']!, /\/verification-service\/41~/)
   // A read past the buyer's fail-open window shows neither.
   const [stale] = mapPeers({ peers: { peers: [row] }, health: null, verification: null, stats: [], now: NOW + 15 * 60_000, explorerUrl: 'https://explorer.test' })
   assert.deepEqual([stale!.diffServices, stale!.sameServices, stale!.verificationUrls], [undefined, undefined, undefined])

@@ -562,7 +562,6 @@ export {
 export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 export {
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
-  MAX_CLOCK_AHEAD_MS,
   MISSING_CACHED_INPUT_PRICE_REPUTATION_MULTIPLIER,
   VERIFICATION_STATUS_STALE_MAX_MS,
   compareEffectiveModelReputation,
@@ -570,6 +569,8 @@ export {
   effectiveModelReputationScore,
   hasLiveDiffVerdict,
   hasLiveSameVerdict,
+  countedReadTime,
+  isAheadOfClock,
   isLiveVerificationRead,
   liveVerificationVerdict,
   normalizedModelReputationScore,
@@ -578,7 +579,7 @@ export {
   type ModelReputationSource,
   type VerificationDiffSource,
 } from './reputation/model-reputation.js';
-export { advertisedVerificationKeys, atMostNeutral, countingStatus, liveVerdicts, mergeVerdictReads, verdictReadsOf, type AgentVerdicts } from './reputation/agent-verdicts.js';
+export { advertisedVerificationKeys, applyVerdictReads, mergeVerdictReads, verdictAgentIds, verdictReadsOf, type AgentVerdicts } from './reputation/agent-verdicts.js';
 export { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './reputation/evidence-fields.js';
 export { verificationServiceUrl } from './reputation/model-verification-links.js';
 export {

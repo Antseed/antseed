@@ -22,9 +22,22 @@ export const VERIFICATION_STATUS_STALE_MAX_MS = 15 * 60_000;
 /** How far ahead of this buyer's clock a time still counts: of a read, and of an announcement in discovery (`peer-lookup.ts`). */
 export const MAX_CLOCK_AHEAD_MS = 5 * 60_000;
 
+/** Whether `at` is too far ahead of the clock to count: a clock error, or the clock was set back since. */
+export function isAheadOfClock(at: number, nowMs: number): boolean {
+  return !(at <= nowMs + MAX_CLOCK_AHEAD_MS);
+}
+
+/**
+ * The time to keep for a read made at `at`: 0 when it is too far ahead of the clock. What the read said stays, but it must
+ * not look newer than a later one, or fresh, once the clock comes near its time.
+ */
+export function countedReadTime(at: number, nowMs: number): number {
+  return isAheadOfClock(at, nowMs) ? 0 : at;
+}
+
 /** Whether a read made at `fetchedAt` is younger than `maxAgeMs`. The clock can have stepped back a little since; a time further ahead is a clock error. */
 export function isRecentRead(fetchedAt: number, nowMs: number, maxAgeMs: number): boolean {
-  return fetchedAt <= nowMs + MAX_CLOCK_AHEAD_MS && nowMs - fetchedAt < maxAgeMs;
+  return !isAheadOfClock(fetchedAt, nowMs) && nowMs - fetchedAt < maxAgeMs;
 }
 
 /**
@@ -32,8 +45,7 @@ export function isRecentRead(fetchedAt: number, nowMs: number, maxAgeMs: number)
  * further ahead than MAX_CLOCK_AHEAD_MS is a clock error: it does not count, and holds nothing back.
  */
 export function replacesKnownRead(at: number | null | undefined, knownAt: number | null | undefined, nowMs: number): boolean {
-  const latest = nowMs + MAX_CLOCK_AHEAD_MS;
-  return typeof at === 'number' && at <= latest && (typeof knownAt !== 'number' || knownAt > latest || at >= knownAt);
+  return typeof at === 'number' && !isAheadOfClock(at, nowMs) && (typeof knownAt !== 'number' || isAheadOfClock(knownAt, nowMs) || at >= knownAt);
 }
 
 /** Whether a verification read made at `fetchedAt` still counts. */

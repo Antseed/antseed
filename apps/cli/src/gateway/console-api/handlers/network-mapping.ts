@@ -223,7 +223,10 @@ export function mapPeers(input: {
     const verdictsLive = verdictReadAt !== null && input.now - verdictReadAt < VERIFICATION_STATUS_STALE_MAX_MS
     const diffServices = verdictsLive ? strings(row['onChainDiffServices']) : []
     const sameServices = verdictsLive ? strings(row['onChainSameServices']).filter((service) => !diffServices.includes(service)) : []
-    const verificationUrls = verdictUrls(input.explorerUrl ?? null, agentId, [...diffServices, ...sameServices])
+    // A DIFF badge can be of an agent id the seller used before. An older buyer daemon does not say whose a verdict is.
+    const verdictAgents = row['onChainVerdictAgentIds']
+    const agentOf = (service: string): number | null => verdictAgents === undefined ? agentId : num(asRecord(verdictAgents)[service])
+    const verificationUrls = verdictUrls(input.explorerUrl ?? null, agentOf, [...diffServices, ...sameServices])
     const checks = { diffServices, sameServices, verificationUrls: verificationUrls ?? undefined }
     return [{
       peerId,
@@ -296,10 +299,10 @@ export function modelCheckField(
 }
 
 /** Antscan pages of each service's verdict history, keyed by service key; null when there are none. */
-function verdictUrls(explorerUrl: string | null, agentId: number | null, services: readonly string[]): Record<string, string> | null {
+function verdictUrls(explorerUrl: string | null, agentOf: (service: string) => number | null, services: readonly string[]): Record<string, string> | null {
   const urls: Record<string, string> = {}
   for (const service of services) {
-    const url = verificationServiceUrl(explorerUrl, agentId, service)
+    const url = verificationServiceUrl(explorerUrl, agentOf(service), service)
     if (url) urls[service] = url
   }
   return Object.keys(urls).length > 0 ? urls : null

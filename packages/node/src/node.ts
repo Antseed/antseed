@@ -5,7 +5,7 @@ import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/
 import { computeTrustScore } from './reputation/trust-score.js';
 import { TrustSignalsClient, type TrustSignals, type TrustSignalsRead } from './payments/evm/trust-signals-client.js';
 import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/verification-signals-client.js';
-import { MAX_CLOCK_AHEAD_MS, VERIFICATION_STATUS_STALE_MAX_MS, isRecentRead, replacesKnownRead } from './reputation/model-reputation.js';
+import { VERIFICATION_STATUS_STALE_MAX_MS, countedReadTime, isAheadOfClock, isRecentRead, replacesKnownRead } from './reputation/model-reputation.js';
 import { advertisedVerificationKeys, countingStatus, liveVerdicts, mergeVerdictReads, verdictRead, type AgentVerdicts } from './reputation/agent-verdicts.js';
 import { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './reputation/evidence-fields.js';
 
@@ -277,14 +277,6 @@ type ChainRead = { signals: TrustSignals | null | undefined; fetchedAt: number; 
 /** When the last read that said something ended up in `read`. */
 function lastReadAt(read: ChainRead): number {
   return Math.max(read.fetchedAt, read.wash?.fetchedAt ?? 0);
-}
-
-/**
- * The time to keep for a read made at `at`: 0 when that is too far ahead, because the clock was set back since. What the
- * read said stays, but it must not look newer than a later one, or fresh, once the clock comes near its time.
- */
-function countedTime(at: number, nowMs: number): number {
-  return at > nowMs + MAX_CLOCK_AHEAD_MS ? 0 : at;
 }
 
 /** Mark a proven wash trader. The time of the complete read stays, so that the other signals are read again. */
@@ -1578,6 +1570,7 @@ export class AntseedNode extends EventEmitter {
       peer.verificationResults = results;
       // The check can outlast the chain reads this peer came with: later ones count.
       const now = Date.now();
+      this._retireReadsAheadOfClock([peer], now);
       const isLater = (at: number, knownAt: number | undefined): boolean => at !== knownAt && replacesKnownRead(at, knownAt, now);
       const read = this._freshOnChainStats(peer);
       const readAt = peer.onChainWashFetchedAt ?? peer.onChainStatsFetchedAt;
@@ -1767,6 +1760,7 @@ export class AntseedNode extends EventEmitter {
     }
     const resolver = this._sellerAddressResolver;
     const nowMs = Date.now();
+    this._retireReadsAheadOfClock(peers, nowMs);
     const peersToScore = new Set<PeerInfo>();
     const toResolve: PeerInfo[] = [];
     for (const p of peers) {
@@ -1811,7 +1805,8 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
     }
     const now = Date.now();
-    const readAt = countedTime(fetchedAt, now);
+    const readAt = countedReadTime(fetchedAt, now);
+    this._retireReadsAheadOfClock(stale.map((entry) => entry.peer), now);
     for (const { peer: p, address } of stale) {
       const cached = this._onChainStatsCache.get(p.peerId);
       const ofAddress = this._cachedChainRead(p);
@@ -1854,12 +1849,18 @@ export class AntseedNode extends EventEmitter {
   /** What is cached of the address the peer is paid at: a changed seller contract resolves to another one. */
   private _cachedChainRead(p: PeerInfo): ChainRead | undefined {
     const cached = this._onChainStatsCache.get(p.peerId);
-    if (cached) {
-      const now = Date.now();
-      cached.fetchedAt = countedTime(cached.fetchedAt, now);
-      if (cached.wash) cached.wash.fetchedAt = countedTime(cached.wash.fetchedAt, now);
-    }
     return cached?.sellerContract === sellerContractOf(p) ? cached : undefined;
+  }
+
+  /** Set the times of the peers' cached reads that are too far ahead of the clock to 0, for good: they must not count again once the clock comes near them. */
+  private _retireReadsAheadOfClock(peers: readonly PeerInfo[], nowMs: number): void {
+    for (const { peerId } of peers) {
+      const cached = this._onChainStatsCache.get(peerId);
+      if (!cached || !isAheadOfClock(lastReadAt(cached), nowMs)) continue;
+      const { wash } = cached;
+      this._onChainStatsCache.set(peerId, { ...cached, fetchedAt: countedReadTime(cached.fetchedAt, nowMs),
+        ...(wash ? { wash: { ...wash, fetchedAt: countedReadTime(wash.fetchedAt, nowMs) } } : {}) });
+    }
   }
 
   /** Cache a new or a used read at the end of the map: pruning drops the least recently used ones first. */

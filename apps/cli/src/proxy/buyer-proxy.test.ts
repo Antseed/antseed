@@ -32,6 +32,7 @@ import {
   hasLiveSameVerdict,
   computeTrustScore,
   requestBodyService,
+  verificationServiceUrl,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
   type RouteRecommendation,
@@ -50,6 +51,7 @@ import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 import { BuyerTelemetry } from '../telemetry/buyer.js'
 import type { PostHogEvent } from '@antseed/telemetry'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
+import { mapPeers } from '../gateway/console-api/handlers/network-mapping.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
@@ -6703,9 +6705,76 @@ test('a late older announcement with an older chain read changes neither the add
   discovered(chainScored(announcedSeller(2_000, {}, { publicAddress: 'new.seller.example:6882', ...catalog('new-model', 1) })))
   const before = { ...seller() }
 
-  discovered(chainScored(announcedSeller(1_000, { verifications: portfolioClaim }, { publicAddress: 'old.seller.example:6882', discoveryAddress: '192.0.2.1:6882',
+  // Seen before the newer one was: the report is late.
+  discovered(chainScored(announcedSeller(1_000, { verifications: portfolioClaim }, { lastSeen: before.lastSeen - 1, publicAddress: 'old.seller.example:6882', discoveryAddress: '192.0.2.1:6882',
     providers: ['retired'], capabilities: ['retired.v1'], ...catalog('old-model', 9), ...verifiedIdentity(Date.now()) }), { onChainAgentId: 6, onChainPoolPowerShareBps: 5_000, onChainStatsFetchedAt: before.onChainStatsFetchedAt! - 1 }))
   assert.deepEqual(seller(), before)
+})
+
+for (const pinned of [false, true]) {
+  test(`a seller that ${pinned ? 'its own lookup' : 'a refresh'} finds only at an endpoint with an older announcement is dialed there, by its newer announcement`, async () => {
+    const offline = '198.51.100.10:14532'
+    const reachable = '198.51.100.20:14532'
+    const contract = 'c'.repeat(40)
+    const now = Date.now()
+    const offers = (...services: string[]): Partial<PeerInfo> => ({ providerServiceApiProtocols: { openai: { services: Object.fromEntries(services.map((service) => [service, ['openai-chat-completions' as const]])) } } })
+    const older = (sellerContract: string) => announcedSeller(1_000, { sellerContract, verifications: portfolioClaim }, { publicAddress: reachable, lastSeen: now, ...offers('gpt-5', 'dropped-model') })
+    const dialed: Array<string | undefined> = []
+    let found = older(contract)
+    const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: {
+      router: permissiveRouter(),
+      discoverPeers: async () => [pinned ? makePeer('b', ['openai']) : found],
+      findPeer: async () => found,
+      sendRequest: async (peer: PeerInfo, request: { requestId: string }) => {
+        dialed.push(peer.publicAddress)
+        if (peer.publicAddress !== reachable) throw new Error('connect ECONNREFUSED')
+        return jsonResponse(request.requestId, 200, {})
+      },
+    } as any }) as any
+    proxy._mergeStateFile = async () => true
+    const known = announcedSeller(2_000, { sellerContract: contract }, { publicAddress: offline, lastSeen: now - 60_000, lastReachedAt: now - 30_000, ...offers('gpt-5') })
+    const request = () => {
+      // The cache is stale, so the request refreshes first.
+      proxy._cachedPeers = [known]
+      proxy._cacheLastUpdatedAtMs = 0
+      return invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': known.peerId }, body: { model: 'gpt-5', messages: [] } }))
+    }
+    assert.equal((await request()).statusCode, 200)
+    assert.deepEqual(dialed, [reachable])
+    const seller = proxy._cachedPeers.find((peer: PeerInfo) => peer.peerId === known.peerId)
+    assert.deepEqual([seller.lastSeen, seller.metadata, seller.providerServiceApiProtocols], [now, known.metadata, known.providerServiceApiProtocols])
+
+    // An endpoint that is paid at a retired contract is no way to reach the seller at the one it names now.
+    found = older('d'.repeat(40))
+    await request()
+    assert.deepEqual([dialed[1], proxy._cachedPeers.find((peer: PeerInfo) => peer.peerId === known.peerId).metadata.sellerContract], [offline, contract])
+  })
+}
+
+test('a seller is dialed where it was seen last, and a late report does not turn that back', () => {
+  const now = Date.now()
+  const { discovered, seller } = discoveringProxy()
+  const seen = (timestamp: number, lastSeen: number, publicAddress: string, discoveryAddress?: string) =>
+    discovered(announcedSeller(timestamp, { resolvedAtMs: lastSeen }, { lastSeen, publicAddress, ...(discoveryAddress ? { discoveryAddress } : {}) }))
+  const endpoint = () => [seller().publicAddress, seller().discoveryAddress, seller().lastSeen]
+  const [first, second] = ['198.51.100.10:14532', '198.51.100.20:14532']
+  seen(2_000, now - 60_000, first)
+  seen(1_000, now - 30_000, second, '192.0.2.1:6882')
+  assert.deepEqual(endpoint(), [second, '192.0.2.1:6882', now - 30_000])
+  // What an identity check that started with the first sighting reports.
+  seen(2_000, now - 60_000, first)
+  assert.deepEqual(endpoint(), [second, '192.0.2.1:6882', now - 30_000])
+  // The newest announcement found again, in the scan that found the older one first.
+  seen(2_000, now - 40_000, first)
+  assert.deepEqual(endpoint(), [first, undefined, now - 30_000])
+  seen(1_000, now - 30_000, second)
+  assert.deepEqual(endpoint(), [first, undefined, now - 30_000])
+  // Reached after the other endpoint was seen.
+  seller().lastReachedAt = now - 10_000
+  seen(1_000, now - 20_000, second)
+  assert.deepEqual(endpoint(), [first, undefined, now - 30_000])
+  seen(3_000, now - 25_000, second)
+  assert.deepEqual(endpoint(), [second, undefined, now - 25_000])
 })
 
 /** What a node read at `readAt` reports for `peer`, from the real node code; `null` signals are a confirmed "no agent id". */
@@ -6765,6 +6834,33 @@ test('a chain read made for a retired seller contract does not count for the add
   discovered(await nodeRead(announcedSeller(1_000, { sellerContract: 'c'.repeat(40) }), goodSignals, Date.now()))
   assert.equal(seller().onChainAgentId, undefined)
   assert.equal(seller().onChainReputationScore, undefined)
+})
+
+test('the audit link of a DIFF badge from an earlier agent id leads to that agent, also after a restart', async () => {
+  const explorerUrl = 'https://explorer.test'
+  const { discovered, seller } = discoveringProxy()
+  const shown = async (peer: PeerInfo) => {
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    const res = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peers' }))
+    const [mapped] = mapPeers({ peers: JSON.parse(res.body), health: null, verification: null, stats: [], now: Date.now(), explorerUrl })
+    return [mapped!.agentId, mapped!.diffServices, mapped!.sameServices, mapped!.verificationUrls]
+  }
+  const report = (agentId: number, at: number, diff: string[], same: string[]) => discovered(chainScored(announcedSeller(1_000, {}), { onChainAgentId: agentId,
+    onChainDiffServices: diff, onChainSameServices: same, onChainVerificationFetchedAt: at, onChainVerificationServices: ['gpt-4o', 'other-model'] }))
+  const now = Date.now()
+  report(7, now - 3_000, ['gpt-4o'], [])
+  report(8, now - 2_000, [], ['gpt-4o', 'other-model'])
+  const links = (diffAgent: number) => ({ 'gpt-4o': verificationServiceUrl(explorerUrl, diffAgent, 'gpt-4o'), 'other-model': verificationServiceUrl(explorerUrl, 8, 'other-model') })
+  for (const peer of [seller(), reloaded(seller())[0]!]) assert.deepEqual(await shown(peer), [8, ['gpt-4o'], ['other-model'], links(7)])
+  // Found on the agent id it uses now as well.
+  report(8, now - 1_000, ['gpt-4o'], ['other-model'])
+  assert.deepEqual(await shown(seller()), [8, ['gpt-4o'], ['other-model'], links(8)])
+
+  // A verdict that came without an agent id keeps its badge, without a link to the agent id known since.
+  const unknown = discoveringProxy()
+  unknown.discovered(announcedSeller(1_000, {}, { onChainDiffServices: ['gpt-4o'], onChainVerificationFetchedAt: now - 3_000 }))
+  unknown.discovered(chainScored(announcedSeller(1_000, {}), { onChainAgentId: 8 }))
+  assert.deepEqual(await shown(unknown.seller()), [8, ['gpt-4o'], undefined, undefined])
 })
 
 test('a DIFF verdict read later counts with an older announcement, and an older read does not lift it', () => {

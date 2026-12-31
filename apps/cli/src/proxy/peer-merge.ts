@@ -1,0 +1,381 @@
+/** How the buyer proxy merges what discovery and the chain say about a seller into what it knows. */
+import {
+  CHAIN_READ_FIELDS,
+  VERDICT_FIELDS,
+  applyVerdictReads,
+  computeTrustScore,
+  countedReadTime,
+  domainVerificationMethods,
+  isAheadOfClock,
+  isLiveVerificationRead,
+  mergeVerdictReads,
+  replacesKnownRead,
+  verdictReadsOf,
+  type DomainVerificationMethod,
+  type PeerInfo,
+  type PeerMetadata,
+} from '@antseed/node'
+
+/**
+ * Seller-announced catalog fields. Explicit tracking ensures stale catalog
+ * (for example after health checks hide all models) is cleared on the next
+ * peer refresh.
+ */
+const PEER_CATALOG_FIELDS = [
+  'providerPricing',
+  'providerServiceCategories',
+  'providerServiceApiProtocols',
+  'providerServiceUnitBillingModels',
+  'providerServiceCapabilities',
+  'providerServiceHealth',
+  'providerServicePerformance',
+] as const satisfies readonly (keyof PeerInfo)[]
+/** Where a seller can be dialed. */
+const ENDPOINT_FIELDS = ['publicAddress', 'discoveryAddress'] as const satisfies readonly (keyof PeerInfo)[]
+/** A wash verdict, which can be read later than the rest of a chain read, with the score it gives. */
+const WASH_FIELDS = ['onChainWashFlagged', 'onChainWashShareBps', 'onChainWashFetchedAt', 'onChainReputationScore', 'trust'] as const satisfies readonly (typeof CHAIN_READ_FIELDS)[number][]
+/** What the buyer finds out about a seller itself, each with a time of its own, unlike what the seller announces. */
+const EVIDENCE_FIELDS = [...CHAIN_READ_FIELDS, ...VERDICT_FIELDS, 'verificationResults'] as const
+
+type VerificationResults = NonNullable<PeerInfo['verificationResults']>
+type DomainCheck = VerificationResults['domains'][number]
+type DomainAttempt = DomainCheck['attempts'][number]
+type IdentityHistory = NonNullable<VerificationResults['identityHistory']>['identities'][number]
+
+function pickFields(peer: PeerInfo, fields: readonly (keyof PeerInfo)[]): Partial<PeerInfo> {
+  return Object.fromEntries(fields.filter((field) => field in peer).map((field) => [field, peer[field]]))
+}
+
+/**
+ * When the last complete chain read of `peer` was made, 0 for a score that carries no time, or null when there was none:
+ * a wash verdict alone gives a score too.
+ */
+function chainReadAt(peer: PeerInfo): number | null {
+  return peer.onChainStatsFetchedAt ?? ('onChainReputationScore' in peer && peer.onChainWashFetchedAt === undefined ? 0 : null)
+}
+
+/**
+ * The read times of `peer` that are further ahead of the clock than counts, as 0. What such a read said stays until the
+ * next one, but its time must not hold that one back once the clock comes near it.
+ */
+export function clockErrorsRetired(peer: PeerInfo, now: number): Partial<PeerInfo> {
+  const ahead = (['onChainStatsFetchedAt', 'onChainWashFetchedAt'] as const).filter((field) => isAheadOfClock(peer[field] ?? 0, now))
+  return Object.fromEntries(ahead.map((field) => [field, 0]))
+}
+
+/** The latest of `items` that is not ahead of the clock: the identity score counts no other. When all are ahead, the latest. */
+function latestNow<T>(items: readonly T[], timeOf: (item: T) => number, now: number): T | undefined {
+  const past = items.filter((item) => timeOf(item) <= now)
+  return (past.length > 0 ? past : items).reduce<T | undefined>((a, b) => a === undefined || timeOf(b) > timeOf(a) ? b : a, undefined)
+}
+
+function sellerContractKey(metadata: PeerMetadata | undefined): string | null {
+  return metadata?.sellerContract?.toLowerCase().replace(/^0x/, '') || null
+}
+
+// A claim without a repository is proven in the profile repository, as in the node's GitHub check.
+const githubClaimKey = (claim: { username: string; repository?: string }): string => `github:${claim.username}/${claim.repository || claim.username}`.toLowerCase()
+const domainClaimKey = (claim: { domain: string }): string => `domain:${claim.domain}`.toLowerCase()
+
+/** The external identities an announcement claims, each with the proof methods it accepts (none for GitHub, which has only one). */
+type IdentityClaims = ReadonlyMap<string, readonly DomainVerificationMethod[]>
+
+export function identityClaims(metadata: PeerMetadata | undefined): IdentityClaims {
+  return new Map<string, readonly DomainVerificationMethod[]>([
+    ...(metadata?.verifications?.github ?? []).map((claim) => [githubClaimKey(claim), []] as const),
+    ...(metadata?.verifications?.domains ?? []).map((claim) => [domainClaimKey(claim), domainVerificationMethods(claim)] as const),
+  ])
+}
+
+function sameClaims(a: IdentityClaims, b: IdentityClaims): boolean {
+  return a.size === b.size && [...a].every(([claim, methods]) => b.get(claim)?.join() === methods.join())
+}
+
+export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+export const isTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+const listOf = (value: unknown): Array<Record<string, unknown>> => Array.isArray(value) ? value.filter(isRecord) : []
+
+/** The identity claims of a saved announcement that can be read. */
+export function parseVerifications(value: unknown): PeerMetadata['verifications'] {
+  if (!isRecord(value)) return undefined
+  const github = listOf(value.github).filter((claim) => typeof claim.username === 'string' && (claim.repository === undefined || typeof claim.repository === 'string'))
+  const domains = listOf(value.domains).filter((claim) => typeof claim.domain === 'string' && (claim.methods === undefined || Array.isArray(claim.methods)))
+  return { ...value, ...(value.github === undefined ? {} : { github }), ...(value.domains === undefined ? {} : { domains }) } as PeerMetadata['verifications']
+}
+
+/**
+ * The proof checks in `value` that can be read, or undefined when there are none. One saved entry that cannot must not
+ * cost the others, and a check of another peer says nothing about `peerId`. Neither does one dated further ahead of the
+ * clock than counts: it must not hold back the next check. Of a domain, the attempts with a time that counts stay. A list
+ * that is not there stays absent: the results then score nothing until the next check of the seller.
+ */
+export function parseVerificationResults(value: unknown, peerId: string, claims: IdentityClaims, now: number): VerificationResults | undefined {
+  if (!isRecord(value)) return undefined
+  const isReadTime = (at: unknown): at is number => isTime(at) && !isAheadOfClock(at, now)
+  const isCheck = (check: Record<string, unknown>): boolean => check.peerId === peerId && typeof check.verified === 'boolean' && isTime(check.checkedAtMs)
+  const github = listOf(value.github).filter((check) => typeof check.username === 'string' && (check.repository === undefined || typeof check.repository === 'string') && isCheck(check) && isReadTime(check.checkedAtMs)) as unknown as VerificationResults['github']
+  const methods = domainVerificationMethods({ domain: '' })
+  const isMethod = (method: unknown): boolean => methods.includes(method as DomainVerificationMethod)
+  const saved = listOf(value.domains).filter((check) => typeof check.domain === 'string' && (check.method === undefined || isMethod(check.method)) && isCheck(check))
+    .map((check) => ({ ...check, attempts: listOf(check.attempts).filter((attempt) => isMethod(attempt.method) && typeof attempt.verified === 'boolean'
+      && (attempt.checkedAtMs === undefined || isTime(attempt.checkedAtMs))) })) as unknown as VerificationResults['domains']
+  const domains = saved.flatMap((check) => [check, ...domainAttempts(check)].every(({ checkedAtMs }) => isReadTime(checkedAtMs)) ? check
+    : mergeDomainChecks(undefined, check, claims.get(domainClaimKey(check)) ?? methods, now) ?? [])
+  const checks = [...github, ...domains]
+  if (checks.length === 0) return undefined
+  // What was dropped can have been the only proof of a claim.
+  const proven = new Set([...github.filter((check) => check.verified).map(githubClaimKey), ...domains.filter((check) => check.verified).map(domainClaimKey)])
+  const { identityHistory: history, github: _github, domains: _domains, ...results } = value
+  const identities = isRecord(history) ? listOf(history.identities).filter((entry) => typeof entry.kind === 'string' && typeof entry.claim === 'string' && isReadTime(entry.fetchedAtMs)
+    && (entry.identityId === undefined || typeof entry.identityId === 'string') && (entry.createdAtMs === undefined || isTime(entry.createdAtMs))) : []
+  return {
+    ...results,
+    verified: value.verified === true && checks.every((check) => check.verified) && [...claims.keys()].every((claim) => proven.has(claim)),
+    checkedAtMs: isReadTime(value.checkedAtMs) ? value.checkedAtMs : Math.max(...checks.map((check) => check.checkedAtMs)),
+    ...(Array.isArray(value.github) ? { github } : {}),
+    ...(Array.isArray(value.domains) ? { domains } : {}),
+    ...(isRecord(history) ? { identityHistory: { ...history, identities } as unknown as VerificationResults['identityHistory'] } : {}),
+  } as VerificationResults
+}
+
+/** What `check` found with each method, and when. */
+function domainAttempts(check: DomainCheck): Array<DomainAttempt & { checkedAtMs: number }> {
+  const attempts: DomainAttempt[] = check.attempts.length > 0 ? check.attempts : (check.method ? [{ method: check.method, verified: check.verified }] : [])
+  return attempts.map((attempt) => ({ ...attempt, checkedAtMs: attempt.checkedAtMs ?? check.checkedAtMs }))
+}
+
+/**
+ * Two checks of one domain as one, for a claim that accepts `methods`: the latest attempt of each method counts, whichever
+ * check made it. The domain is proven while the latest attempt of an accepted method is a success, and the result has the
+ * time of that proof. Attempts of other methods are kept, so that an older one cannot come back once the claim accepts them.
+ */
+function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck, methods: readonly DomainVerificationMethod[], now: number): DomainCheck | undefined {
+  const latest = new Map<DomainVerificationMethod, DomainAttempt & { checkedAtMs: number }>()
+  for (const attempt of [known, reported].flatMap((check) => check ? domainAttempts(check) : [])) {
+    if (replacesKnownRead(attempt.checkedAtMs, latest.get(attempt.method)?.checkedAtMs, now)) latest.set(attempt.method, attempt)
+  }
+  // In the order of the node's own checks, whichever attempt came first.
+  const attempts = domainVerificationMethods({ domain: reported.domain }).flatMap((method) => latest.get(method) ?? [])
+  if (attempts.length === 0) return undefined
+  const accepted = attempts.filter((attempt) => methods.includes(attempt.method))
+  const proof = latestNow(accepted.filter((attempt) => attempt.verified), (attempt) => attempt.checkedAtMs, now)
+  const { checkedAtMs } = proof ?? (accepted.length > 0 ? accepted : attempts).reduce((a, b) => b.checkedAtMs > a.checkedAtMs ? b : a)
+  return {
+    domain: reported.domain,
+    peerId: reported.peerId,
+    verified: proof !== undefined,
+    ...(proof ? { method: proof.method } : {}),
+    checkedAtMs,
+    attempts: attempts.map(({ checkedAtMs: at, ...attempt }) => at === checkedAtMs ? attempt : { ...attempt, checkedAtMs: at }),
+  }
+}
+
+/**
+ * The latest proof check of each of `claims`, from what is known and a new report, or undefined when there is none.
+ * Claim by claim: a check started for other claims still says something about those it has in common with them.
+ */
+function mergeResults(peerId: string, known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: IdentityClaims, now: number): VerificationResults | undefined {
+  // Results saved by an older version can lack one of the lists.
+  const sources = [known, reported].flatMap((results) => parseVerificationResults(results, peerId, claims, now) ?? [])
+  const githubByClaim = new Map<string, VerificationResults['github'][number]>()
+  for (const check of sources.flatMap((results) => results.github ?? [])) {
+    const key = githubClaimKey(check)
+    if (claims.has(key) && replacesKnownRead(check.checkedAtMs, githubByClaim.get(key)?.checkedAtMs, now)) githubByClaim.set(key, check)
+  }
+  const domainByClaim = new Map<string, DomainCheck>()
+  for (const check of sources.flatMap((results) => results.domains ?? [])) {
+    const key = domainClaimKey(check)
+    const methods = claims.get(key)
+    const merged = methods && mergeDomainChecks(domainByClaim.get(key), check, methods, now)
+    if (merged) domainByClaim.set(key, merged)
+  }
+  const github = [...githubByClaim.values()]
+  const domains = [...domainByClaim.values()]
+  const checks = [...github, ...domains]
+  if (checks.length === 0) return undefined
+
+  // The public history of an account comes from the report that brought its check. That of a domain is the same whichever
+  // method proved it: the one found last counts.
+  const domainHistories = new Map<string, IdentityHistory>()
+  for (const history of sources.flatMap((results) => results.identityHistory?.identities ?? [])) {
+    const key = `${history.kind}:${history.claim}`
+    if (!domainByClaim.has(key)) continue
+    const latest = domainHistories.get(key)
+    domainHistories.set(key, latest ? latestNow([latest, history], (entry) => entry.fetchedAtMs, now)! : history)
+  }
+  const histories = new Map<string, IdentityHistory>()
+  let version: NonNullable<VerificationResults['identityHistory']>['version'] | undefined
+  for (const results of sources) {
+    version = results.identityHistory?.version ?? version
+    for (const history of results.identityHistory?.identities ?? []) {
+      const key = `${history.kind}:${history.claim}`
+      const counts = history.kind === 'github'
+        ? github.some((check) => check.username.toLowerCase() === history.claim && results.github?.includes(check))
+        : history === domainHistories.get(key)
+      if (counts) histories.set(key, history)
+    }
+  }
+  return {
+    verified: checks.length === claims.size && checks.every((check) => check.verified),
+    checkedAtMs: latestNow(checks.map((check) => check.checkedAtMs), (at) => at, now)!,
+    domains,
+    github,
+    ...(version === undefined ? {} : { identityHistory: { version, identities: [...histories.values()] } }),
+  }
+}
+
+/**
+ * Bring the verdicts of `merged` up to date: those known for `prev`, with those of `report`. A report can end after the
+ * seller moved on from the agent id it was made for: its verdicts still belong to that one, as if it had ended before.
+ */
+function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo, now: number): void {
+  let reads = verdictReadsOf(prev)
+  for (const read of verdictReadsOf(report)) {
+    // Verdicts on a report without an agent id are left over from the agent it had before: they count only when that read is not known.
+    if (read.agentId === 0 && reads.some((entry) => replacesKnownRead(entry.fetchedAt, read.fetchedAt, now))) continue
+    const known = reads.find((entry) => entry.agentId === read.agentId)
+    reads = [mergeVerdictReads(known, read, now) ?? read, ...reads.filter((entry) => entry !== known)]
+  }
+  applyVerdictReads(merged, reads, now)
+}
+
+/** `peer` with the score its parts give at `now`. */
+function rescored(peer: PeerInfo, now: number): PeerInfo {
+  // Unscored until the chain has answered: identity points alone would be too low. A score saved without its parts stays as it is.
+  const bareScore = peer.onChainReputationScore !== undefined && !peer.trust
+  const chainAnswered = chainReadAt(peer) !== null || peer.onChainWashFetchedAt !== undefined
+  if (!chainAnswered || bareScore) return peer
+  const trust = computeTrustScore(peer, now) ?? undefined
+  return { ...peer, trust, onChainReputationScore: trust?.score }
+}
+
+/**
+ * A cached `peer` as its verdicts count at `now`. Verdicts expire one by one while the peer carries one time for all
+ * of them, and its score still holds the multiplier of the time it was computed.
+ */
+export function withLiveVerdicts(peer: PeerInfo, now: number): PeerInfo {
+  return hasExpiredVerdict(peer, now) ? withCountingVerdicts(peer, now) : peer
+}
+
+/** Whether anything `peer` carries of its verdicts expired by `now`. Runs for every seller on every read of the list. */
+function hasExpiredVerdict(peer: PeerInfo, now: number): boolean {
+  const expired = (fetchedAt: number | undefined): boolean => fetchedAt !== undefined && !isLiveVerificationRead(fetchedAt, now)
+  if (!peer.onChainAgentVerdicts) return expired(peer.onChainVerificationFetchedAt)
+  for (const read of peer.onChainAgentVerdicts) {
+    if (expired(read.fetchedAt) || expired(read.multiplierFetchedAt)) return true
+    for (const check of read.services) if (expired(check.fetchedAt)) return true
+  }
+  return false
+}
+
+/** `peer` with the verdicts that count at `now`, and the score they give. */
+export function withCountingVerdicts(peer: PeerInfo, now: number): PeerInfo {
+  const current = { ...peer }
+  applyVerdictReads(current, verdictReadsOf(peer), now)
+  return rescored(current, now)
+}
+
+/** `prev` with what `peer`, a newer or an unsigned report of the same seller, announces. The buyer's own evidence stays that of `prev`. */
+function mergeAnnouncement(prev: PeerInfo, peer: PeerInfo): PeerInfo {
+  const announced = peer.metadata
+  const update: Partial<PeerInfo> = { ...peer }
+  for (const field of EVIDENCE_FIELDS) delete update[field]
+  const merged: PeerInfo = { ...prev, ...update }
+  // The seller's announced catalog comes only from this scan: a seller
+  // that stopped advertising a service (for example after failed health
+  // checks) leaves these fields out, and the cached copy must not survive.
+  for (const field of PEER_CATALOG_FIELDS) {
+    if (peer[field] === undefined) delete merged[field]
+  }
+  // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
+  if (peer.discoveryAddress === undefined) delete merged.discoveryAddress
+  if (announced || prev.metadata) merged.metadata = { ...(prev.metadata ?? {}), ...(announced ?? {}) } as PeerMetadata
+  // A new announcement without a seller contract retires the old one: payments must not go through it.
+  if (announced && !announced.sellerContract) delete merged.metadata?.sellerContract
+  // The same for identity claims.
+  if (announced && !announced.verifications) delete merged.metadata?.verifications
+  // `lastReachedAt` is the buyer's own: announcements don't carry it.
+  if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) merged.lastReachedAt = prev.lastReachedAt
+  return merged
+}
+
+/**
+ * Set where to dial `merged`. A seller can run at several endpoints that serve announcements of different age, and be
+ * reachable only at the one with the older: what it signed last counts, but it is dialed where it was seen last.
+ */
+function mergeEndpoint(merged: PeerInfo, prev: PeerInfo, peer: PeerInfo, outdated: boolean, now: number): void {
+  const announced = peer.metadata
+  if (!announced) return
+  const knownSeen = countedReadTime(prev.lastSeen, now)
+  const reached = countedReadTime(prev.lastReachedAt ?? 0, now)
+  if (outdated) {
+    // An endpoint of another seller contract is not one for the contract paid now.
+    const isCompatible = peer.publicAddress !== undefined && sellerContractKey(announced) === sellerContractKey(prev.metadata)
+    if (!isCompatible || peer.lastSeen <= Math.max(knownSeen, reached)) return
+  } else {
+    // The announcement known already, reported again from before the seller was seen elsewhere: a late report, not a new sighting.
+    const isRepeated = announced.timestamp === prev.metadata?.timestamp && peer.lastSeen < knownSeen
+      && peer.lastSeen <= Math.max(prev.metadata.resolvedAtMs ?? knownSeen, reached)
+    merged.lastSeen = Math.max(knownSeen, peer.lastSeen)
+    if (!isRepeated) return
+  }
+  const seen = outdated ? peer : prev
+  for (const field of ENDPOINT_FIELDS) delete merged[field]
+  Object.assign(merged, pickFields(seen, ENDPOINT_FIELDS), { lastSeen: seen.lastSeen })
+}
+
+/**
+ * Merge what the node reports about a seller into what the buyer knows about it. A report can bring together parts of
+ * different age (a slow identity check reports the peer it started with), so each part is ordered by its own time:
+ * the announcement by when it was signed, the endpoint by when the seller was seen there, chain reads and proof
+ * checks by when they were made. The score follows from the merged parts.
+ */
+export function mergePeer(known: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
+  const prev = { ...known, ...clockErrorsRetired(known, now) }
+  const announced = peer.metadata
+  // A known time further ahead than discovery accepts is a clock error, and must not hold back what the seller says now.
+  const knownFrom = prev.metadata?.timestamp ?? 0
+  const outdated = announced !== undefined && announced.timestamp < knownFrom && !isAheadOfClock(knownFrom, now)
+  const merged = outdated ? { ...prev } : mergeAnnouncement(prev, peer)
+  mergeEndpoint(merged, prev, peer, outdated, now)
+
+  // A chain read counts only for the address the seller is paid at now.
+  const contract = sellerContractKey(merged.metadata)
+  const contractChanged = contract !== sellerContractKey(prev.metadata)
+  const readForAddress = !announced || sellerContractKey(announced) === contract
+  if (contractChanged) for (const field of CHAIN_READ_FIELDS) delete merged[field]
+  if (readForAddress && replacesKnownRead(chainReadAt(peer), chainReadAt(merged), now)) {
+    delete merged.onChainWashFetchedAt
+    Object.assign(merged, pickFields(peer, CHAIN_READ_FIELDS))
+    // A score comes with its own parts, never with those of the one before.
+    if (!('trust' in peer)) delete merged.trust
+  } else if (!outdated && merged.onChainStatsFetchedAt === undefined) {
+    // Without a chain read these two hold what the seller says about itself.
+    Object.assign(merged, pickFields(peer, ['onChainChannelCount', 'onChainGhostCount']))
+  }
+  // A read that failed otherwise can still have confirmed a wash verdict. It counts until a later complete read.
+  for (const source of [...(contractChanged ? [] : [prev]), ...(readForAddress ? [peer] : [])]) {
+    const knownAt = merged.onChainWashFetchedAt ?? merged.onChainStatsFetchedAt
+    // Of two reads with one time the report is the later one.
+    if (!replacesKnownRead(source.onChainWashFetchedAt, knownAt, now) || (source === prev && source.onChainWashFetchedAt === knownAt)) continue
+    delete merged.onChainWashShareBps
+    Object.assign(merged, pickFields(source, WASH_FIELDS))
+  }
+
+  mergeVerdicts(merged, prev, peer, now)
+
+  const claims = identityClaims(merged.metadata)
+  const results = peer.verificationResults
+  if (!announced && claims.size === 0) {
+    // Nothing says which claims the seller makes: the later check counts as a whole.
+    if (replacesKnownRead(results?.checkedAtMs, prev.verificationResults?.checkedAtMs, now)) merged.verificationResults = results
+  } else {
+    const isUnchanged = !results && claims.size > 0 && sameClaims(claims, identityClaims(prev.metadata))
+    const latest = isUnchanged ? parseVerificationResults(prev.verificationResults, merged.peerId, claims, now)
+      : mergeResults(merged.peerId, prev.verificationResults, results, claims, now)
+    if (latest) merged.verificationResults = latest
+    else delete merged.verificationResults
+  }
+
+  return rescored(merged, now)
+}
