@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { hasErrorDetail, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner, type ServiceApiProtocol } from '@antseed/api-adapter'
+import { hasErrorDetail, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner, type ParsedSseEvent, type ServiceApiProtocol } from '@antseed/api-adapter'
 import { isSseContentType } from '../http/stream-interruption.js'
 import type { FinishReason } from '../telemetry/buyer.js'
 
@@ -212,18 +212,23 @@ export function endsStream(event: Json, protocol: StreamProtocol | null): boolea
   return type === 'response.completed' || type === 'response.incomplete'
 }
 
+/** The choice an `index` names: SDKs read `1` and `"1"` as the same one. One without an index is the first. */
+export function choiceKey(index: unknown): string {
+  return typeof index === 'number' || typeof index === 'string' ? String(index) : '0'
+}
+
 /**
  * The choices of a chat stream: it has ended when each choice in it has its finish reason (`length` included).
  * One with more choices than it tracks is taken as ended: it is not judged on them.
  */
 class ChatChoices {
   /** Whether each choice seen has finished; only more of its answer reopens a finished one, not a usage or empty chunk. */
-  private readonly finishedByIndex = new Map<number, boolean>()
+  private readonly finishedByIndex = new Map<string, boolean>()
   overflowed = false
 
   /** One choice of a streamed chunk: its `index`, its `finish_reason` and whether it carried any of the answer. */
   feed(rawIndex: unknown, finishReason: unknown, hasAnswer: boolean): void {
-    const index = typeof rawIndex === 'number' ? rawIndex : 0
+    const index = choiceKey(rawIndex)
     if (!this.finishedByIndex.has(index) && this.finishedByIndex.size >= MAX_TRACKED_CHOICES) {
       this.overflowed = true
       return
@@ -1091,6 +1096,16 @@ function typedEvent(data: Json, eventName: string): Json {
   if (typeof data['type'] === 'string') return data
   const type = typeFromEventName(eventName)
   return type === null ? data : { ...data, type }
+}
+
+/** Whether an event can only be one of a completion stream, in any protocol: `[DONE]`, or JSON with a part of an answer, an error or a ping. */
+export function isCompletionEvent({ event, data }: ParsedSseEvent): boolean {
+  if (isDoneMarker(null, data)) return true
+  const parsed = parseJsonObject(data)
+  if (!parsed) return false
+  const name = event?.trim() ?? ''
+  const typed = typedEvent(parsed, name)
+  return protocolOf(typed) !== null || Array.isArray(typed['choices']) || isStreamError(typed) || isHeartbeat(parsed, name)
 }
 
 /** One whole body read as a stream. */

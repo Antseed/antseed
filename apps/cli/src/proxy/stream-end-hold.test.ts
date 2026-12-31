@@ -68,7 +68,7 @@ test('a chat answer with several choices goes on while the end of one is held', 
 })
 
 test('no choice of a chat answer changes its order when one event ends a choice and carries another on', () => {
-  const chunk = (...choices: Array<[index: number, content: string, finish?: string]>) =>
+  const chunk = (...choices: Array<[index: number | string, content: string, finish?: string]>) =>
     `data: ${JSON.stringify({ choices: choices.map(([index, content, finish = null]) => ({ index, delta: { content }, finish_reason: finish })) })}\n\n`
   const first = chunk([0, 'a'], [1, 'A'])
   const mixed = chunk([0, '', 'stop'], [1, 'B'])
@@ -87,6 +87,13 @@ test('no choice of a chat answer changes its order when one event ends a choice 
     const failed = new StreamEndHold('openai-chat-completions', undefined, false, false)
     assert.equal(push(failed, first + mixed + chunk([1, 'C'])), first)
     assert.equal(failed.fail({ code: 'c', message: 'it failed' }), '')
+    // SDKs read `1` and `"1"` as the same choice.
+    for (const [index, next] of [['1', 1], [1, '1']] as const) {
+      const sameChoice = new StreamEndHold('openai-chat-completions')
+      const heldPart = chunk([0, '', 'stop'], [index, 'B'])
+      assert.equal(push(sameChoice, first + heldPart + chunk([next, 'C']) + chunk([2, 'x'])), first + chunk([2, 'x']))
+      assert.equal(sameChoice.release(), heldPart + chunk([next, 'C']))
+    }
   }
 })
 

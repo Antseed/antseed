@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { SseStart } from './sse-start.js'
 
-/** What `body` gives in chunks of `size` bytes: all before its event stream, and the first piece of that. */
+/** What `body` gives in chunks of `size` bytes: all before its event stream, and the stream from there on. */
 function read(body: Buffer, size: number): { before: Buffer; events: string | null } {
   const start = new SseStart()
   const before: Uint8Array[] = []
@@ -11,28 +11,38 @@ function read(body: Buffer, size: number): { before: Buffer; events: string | nu
     before.push(found.before)
     if (found.events) return { before: Buffer.concat(before), events: Buffer.concat([found.events, body.subarray(at + size)]).toString() }
   }
-  return { before: Buffer.concat([...before, start.flush()]), events: null }
+  const last = start.flush()
+  return { before: Buffer.concat([...before, last.before]), events: last.events && Buffer.from(last.events).toString() }
 }
 
-test('an event stream starts at its first line with a data or event field, however the body is split', () => {
-  const events = 'data: {"a":1}\n\n'
-  for (const [before, rest] of [
-    ['', events], ['', `event: x\n${events}`], ['', 'data:[DONE]\n\n'], ['', `\ufeff${events}`],
-    ['\n\n', events], [': ping\n\n', events], ['id: 1\r\n', events], ['\r', events], ['dat\nda', '\ndata: x\n\n'], ['retry: 5\n{}\n', events],
+const CHAT = 'data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}'
+
+test('an event stream starts at its first event of a completion, however the body is split', () => {
+  for (const [before, events] of [
+    ['', `${CHAT}\n\n`], ['', `${CHAT}\r\n\r\n`], ['', `${CHAT}\r\r`], ['', `${CHAT}\n`], ['', CHAT], ['', `\ufeff${CHAT}\n\n`],
+    ['\n\n', `${CHAT}\n\n`], [': ping\n\n', `${CHAT}\n\n`], ['id: 1\r\n', `${CHAT}\r\n\r\n`], ['retry: 5\n{}\n', `${CHAT}\n\n`],
+    ['', 'data:[DONE]\n\n'], ['', 'data: {"error":{"message":"refused"}}\n\n'], ['', 'data: {"choices":[],"usage":{}}\n\n'],
+    ['', 'event: ping\ndata: {"type":"ping"}\n\n'], ['', 'data: {"type":"message_start","message":{}}\n\n'], ['', 'event: response.created\ndata: {"type":"response.created"}\n\n'],
+    // Its name says what it is, or its data takes several lines.
+    ['', 'event: content_block_delta\nid: 1\ndata: {"delta":{"text":"hi"}}\n\n'], ['', 'event: error\ndata: {"message":"refused"}\n\n'], ['', 'data: {"choices":\ndata: []}\n\n'],
+    // What only looks like an event comes first.
+    ['event: tomorrow\n\n', `${CHAT}\n\n`], ['data: {"a":1}\n\n', `event: x\n${CHAT}\n\n`], ['event: tomorrow\nat noon\n', `${CHAT}\n\n`], ['data:\n\ndat\nda\n', `${CHAT}\n\n`],
   ] as const) {
-    const body = Buffer.from(before + rest)
+    const body = Buffer.from(before + events)
     for (const size of [1, 2, 7, body.length]) {
       const found = read(body, size)
-      assert.equal(found.before.toString() + found.events, body.toString(), JSON.stringify(body.toString()))
-      assert.match(found.events ?? '', /^\ufeff?(?:data|event):/)
+      assert.equal(found.before.toString(), before, JSON.stringify(body.toString()))
+      assert.equal(found.events, events)
     }
   }
 })
 
-test('a body that is no event stream passes on byte for byte', () => {
+test('a body with no event of a completion passes on byte for byte', () => {
   for (const body of [
     Buffer.from('{\r\n  "data": "event: x",\r\n  "choices": []\r\n}'), Buffer.from('plain text\r\nwith data: in it\n\nda'), Buffer.from('event'), Buffer.from('\n \n'),
     Buffer.from([0x49, 0x44, 0x33, 0xff, 0x00, 0x0a, 0xef, 0xbb, 0x80, 0x0d, 0xc3]),
+    Buffer.from('summary\nevent: tomorrow\n'), Buffer.from('event: tomorrow\ndata: at noon\n\nevent: later\r\ndata: {"a":1}\r\n\r\ndata: ['), Buffer.from('data: 1\rdata: null\r\r'),
+    Buffer.from('ff000a646174613a20fe0d0a', 'hex'), Buffer.from('data: {"choices":'), Buffer.from('event: message_stop\ndata: tomorrow\n\n'),
   ]) {
     for (const size of [1, 3, body.length]) {
       const found = read(body, size)
@@ -40,7 +50,19 @@ test('a body that is no event stream passes on byte for byte', () => {
       assert.equal(found.events, null)
     }
   }
-  // Only the start of a line that may become a field waits.
-  assert.equal(Buffer.from(new SseStart().push(Buffer.from('{"id":')).before).toString(), '{"id":')
-  assert.equal(Buffer.from(new SseStart().push(Buffer.from('text\nda')).before).toString(), 'text\n')
+})
+
+test('only what may still be an event waits, up to a limit', () => {
+  const passes = (text: string): string => Buffer.from(new SseStart().push(Buffer.from(text)).before).toString()
+  assert.equal(passes('{"id":'), '{"id":')
+  assert.equal(passes('text\nda'), 'text\n')
+  assert.equal(passes('text\nevent: tomorrow\n'), 'text\n')
+  assert.equal(passes('event: tomorrow\nat noon\nmore'), 'event: tomorrow\nat noon\nmore')
+  const start = new SseStart()
+  const half = Buffer.from(`data: ${'x'.repeat(3 * 1024 * 1024)}`)
+  assert.equal(start.push(half).before.length, 0)
+  assert.equal(start.push(half).before.length, 2 * half.length)
+  const rest = start.push(Buffer.from(`\n\n${CHAT}\n\n`))
+  assert.equal(Buffer.from(rest.before).toString(), `\n\n${CHAT}\n\n`)
+  assert.equal(rest.events, null)
 })

@@ -988,10 +988,12 @@ export const UPSTREAM_ERROR = 'Upstream error';
 
 /**
  * What an error body in any of the standards says in words; null when it says nothing. The places the standards give
- * a message come first, then any text in a list or an error within the error.
+ * a message come first, then any text in a list or an error within the error. An `error` that is a text is often only a
+ * code, so all that `message` says comes before it.
  */
 export function errorText(parsed: Record<string, unknown>): string | null {
   const { error, message } = parsed;
+  if (typeof error === 'string') return textOf(message) ?? textOf(error);
   const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
   return textOf(direct, 0) ?? textOf(message, 0) ?? textOf(error) ?? textOf(message);
 }

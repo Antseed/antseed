@@ -10956,7 +10956,7 @@ const STREAM_END_ERRORS: Record<Exclude<StreamEnd, 'closes'>, () => Error> = {
 
 /** One streamed request over real HTTP to a buyer whose only seller sends `frames` and then ends as `end` says. */
 async function streamOverHttp(options: {
-  frames: string
+  frames: string | Buffer
   end?: StreamEnd
   seller?: ServiceApiProtocol
   path?: string
@@ -11001,7 +11001,7 @@ async function streamOverHttp(options: {
     await options.silent?.()
     then.forEach((data, index) => callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(data), done: end === 'closes' && index === then.length - 1 }))
     if (end !== 'closes') throw STREAM_END_ERRORS[end]()
-    return { ...start, body: Buffer.from(frames + then.join('')) }
+    return { ...start, body: Buffer.concat([Buffer.from(frames), Buffer.from(then.join(''))]) }
   }
   let noteReplyClosed!: () => void
   const replyClosed = new Promise<void>((resolve) => { noteReplyClosed = resolve })
@@ -11163,7 +11163,7 @@ test('a native stream that did not finish never ends like a whole answer', async
     await t.test(label, async () => {
       const run = await streamOverHttp(options)
       assert.equal(run.outcome.statusCode, 200)
-      assert.equal(run.outcome.body, options.sellerHeaders?.['content-type'] ? options.frames : passedOn(options.frames, options.path, ended === 'told'), 'the client gets all but the end')
+      assert.equal(run.outcome.body, options.sellerHeaders?.['content-type'] ? options.frames : passedOn(String(options.frames), options.path, ended === 'told'), 'the client gets all but the end')
       assert.equal(run.ended, ended)
       assert.equal(run.clientLeft, false, 'the client did not leave')
       assert.equal(run.telemetry, 'failed')
@@ -11245,12 +11245,68 @@ test('a native completion sent with another content type is read as the event st
       const lost = await streamOverHttp({ frames: json, sellerHeaders, end: LOST })
       assert.equal(lost.outcome.body, json)
     })
+    await t.test(`what comes before the first event, as ${type}`, async () => {
+      for (const lead of ['\ufeff', ': hi\n\n', '\n\n', 'id: 1\n', 'retry: 5\n\n', 'event: tomorrow\n\n']) {
+        for (const chunks of ['one', 'bytes'] as const) {
+          const whole = await streamOverHttp({ frames: lead + CHAT_HALF + CHAT_STOP + DONE, chunks, sellerHeaders })
+          assert.equal(whole.ended, 'whole', JSON.stringify(lead))
+          assert.ok(whole.outcome.body.endsWith(CHAT_HALF + CHAT_STOP + DONE), JSON.stringify(lead))
+          const stalled = await streamOverHttp({ frames: lead + CHAT_HALF + CHAT_STOP + DONE, chunks, sellerHeaders, end: 'timeout' })
+          assert.equal(stalled.ended, 'broken off', JSON.stringify(lead))
+          assert.ok(stalled.outcome.body.endsWith(CHAT_HALF), JSON.stringify(lead))
+          assert.equal(stalled.telemetry, 'failed')
+        }
+      }
+    })
     await t.test(`no completion, as ${type}`, async () => {
       const frames = CHAT_HALF + CHAT_STOP + DONE + CHAT_HALF
       const run = await streamOverHttp({ path: '/v1/images/generations', seller: 'openai-images', frames, sellerHeaders })
       assert.equal(run.outcome.body, frames)
       assert.equal(run.ended, 'whole')
     })
+  }
+})
+
+test('a native completion that is no event stream keeps every byte, also where a line looks like a field', async (t) => {
+  for (const [type, body] of [
+    ['text/plain', Buffer.from('summary\nevent: tomorrow\n')],
+    ['text/plain', Buffer.from('event: tomorrow\ndata: at noon\n\nand then')],
+    ['application/octet-stream', Buffer.from('ff000a646174613a20fe0d0a', 'hex')],
+  ] as const) {
+    for (const chunks of ['one', 'bytes', 'last'] as const) {
+      await t.test(`${type}, ${body.length} bytes, seller chunks: ${chunks}`, async () => {
+        const run = await streamOverHttp({
+          frames: body, chunks, sellerHeaders: { 'content-type': type },
+          request: (port, path, sent) => collectStreamingHttpOutcome((onResponse) => httpRequest({ hostname: '127.0.0.1', port, path, method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
+            onResponse(res)
+            res.setEncoding('latin1')
+          }), { body: sent }),
+        })
+        assert.equal(run.outcome.body, body.toString('latin1'))
+        assert.equal(run.ended, 'whole')
+        assert.equal(run.telemetry, 'success')
+        assert.deepEqual(run.routerResults, [true])
+      })
+    }
+  }
+})
+
+test('a native chat answer with two choices keeps the order of each when their indexes are numbers and strings', async () => {
+  const chunk = (...choices: Array<[index: number | string, content: string, finish?: string]>) =>
+    `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'example-model', choices: choices.map(([index, content, finish = null]) => ({ index, delta: { content }, finish_reason: finish })) })}\n\n`
+  const first = chunk([1, 'A'])
+  const held = chunk([0, 'a', 'stop'], ['1', 'B']) + chunk([1, 'C'])
+  for (const clientHeaders of [undefined, { 'x-antseed-hold-stream-end': '1' }]) {
+    for (const chunks of ['one', 'bytes'] as const) {
+      const whole = first + held + chunk([1, '', 'stop']) + DONE
+      const run = await streamOverHttp({ frames: whole, chunks, clientHeaders })
+      assert.equal(run.outcome.body, whole)
+      assert.equal(run.telemetry, 'success')
+      const stalled = await streamOverHttp({ frames: first + held, chunks, clientHeaders, end: 'timeout' })
+      assert.ok(stalled.outcome.body.startsWith(first))
+      assert.doesNotMatch(stalled.outcome.body, /"content":"[BC]"/)
+      assert.equal(stalled.telemetry, 'failed')
+    }
   }
 })
 

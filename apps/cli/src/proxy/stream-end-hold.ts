@@ -1,6 +1,6 @@
 import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner, type ParsedSseEvent, type ServiceApiProtocol } from '@antseed/api-adapter'
 import { SELLER_DID_NOT_FINISH, streamErrorEvent, type StreamError } from '../http/stream-interruption.js'
-import { asObject, clientReadsFailure, clientSkipsEvent, endsStream, isDoneMarker, isStopReason, type Json } from './response-quality.js'
+import { asObject, choiceKey, clientReadsFailure, clientSkipsEvent, endsStream, isDoneMarker, isStopReason, type Json } from './response-quality.js'
 
 /** The most characters kept of an event that is not complete and of what is held back: what the buyer buffers of a stream it does not pass on. */
 const MAX_HELD_CHARS = 16 * 1024 * 1024
@@ -68,8 +68,8 @@ export class StreamEndHold {
   private readonly decoder = new TextDecoder()
   /** The end of the whole stream is held back. */
   private ended = false
-  /** The choices of a chat answer in an event that is held back, by their index: all that follows of them waits too. */
-  private readonly heldChoices = new Set<unknown>()
+  /** The choices of a chat answer in an event that is held back, by `choiceKey`: all that follows of them waits too. */
+  private readonly heldChoices = new Set<string>()
   private held = ''
 
   constructor(
@@ -101,7 +101,7 @@ export class StreamEndHold {
       if (!holding || (ending === null && whole && this.goesOn(whole))) out += this.rewrite(block, event, whole)
       else if (event) {
         this.held += this.rewrite(block, event, whole)
-        for (const choice of whole ? choicesOf(whole) : []) this.heldChoices.add(choice['index'] ?? 0)
+        for (const choice of whole ? choicesOf(whole) : []) this.heldChoices.add(choiceKey(choice['index']))
       }
     }
     if (this.held.length + this.scanner.pendingLength <= MAX_HELD_CHARS) return out
@@ -112,7 +112,7 @@ export class StreamEndHold {
   /** Whether an event is only of choices of which nothing is held back. */
   private goesOn(event: Json): boolean {
     const choices = choicesOf(event)
-    return !this.ended && choices.length > 0 && choices.every((choice) => !this.heldChoices.has(choice['index'] ?? 0))
+    return !this.ended && choices.length > 0 && choices.every((choice) => !this.heldChoices.has(choiceKey(choice['index'])))
   }
 
   /** The stream ended well: what was held back, and a last event that was not complete. */

@@ -138,12 +138,14 @@ test('what a client got from a stream: a whole answer, an empty one, no events, 
 })
 
 test('a chat stream with several choices ends only when each of them has its finish reason', () => {
-  const choice = (index: number, delta: object, finish: string | null = null) => ({ choices: [{ index, delta, finish_reason: finish }] })
+  const choice = (index: number | string, delta: object, finish: string | null = null) => ({ choices: [{ index, delta, finish_reason: finish }] })
   const bothWrote = [choice(0, { content: 'one' }), choice(1, { content: 'two' })]
   assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'))), 'unfinished', 'the second choice was cut off')
   assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'length'))), 'unfinished', 'one choice at the output cap does not end the other')
   assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'), choice(1, {}, 'length'))), 'answered')
   assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'), '[DONE]')), 'answered', '[DONE] ends every choice')
+  assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'), choice('1', { content: 'more' }), choice(1, {}, 'stop'))), 'answered', '1 and "1" are the same choice')
+  assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(1, {}, 'stop'), choice('0', {}, 'stop'))), 'answered')
 })
 
 test('a stream cut off before any text is unfinished; only one that ended with nothing in it is empty', () => {

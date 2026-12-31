@@ -1,40 +1,106 @@
-/** A line that starts an event with data, also after a byte order mark. In Latin-1, one character per byte. */
+import { parseSseBlock } from '@antseed/api-adapter'
+import { isCompletionEvent } from './response-quality.js'
+
+/** How a line starts that may belong to an event of a completion: also after a byte order mark. In Latin-1, one character per byte. */
 const STARTS = ['data:', 'event:', '\u00ef\u00bb\u00bfdata:', '\u00ef\u00bb\u00bfevent:']
 const LONGEST_START = Math.max(...STARTS.map((start) => start.length))
+/** A line that an event stream can have, but for its byte order mark. */
+const FIELD = /^(?:data|event|id|retry)?(?::|$)/
+/** The most bytes kept of what may be an event. */
+const MAX_KEPT_BYTES = 4 * 1024 * 1024
 
 /**
- * Finds where an event stream starts in a body whose content type says that it is none, however the body is split:
- * at its first line with a `data` or `event` field. SDKs read a stream whatever its type. JSON, plain text or audio
- * has no such line, and passes on byte for byte.
+ * Finds where the event stream of a completion starts in a body whose content type says that it is none, however the
+ * body is split: at its first event that is one of a completion (`isCompletionEvent`). SDKs read a stream whatever its
+ * type. JSON, plain text or audio has no such event, and passes on byte for byte, also where a line looks like a field.
  */
 export class SseStart {
-  /** The next byte starts a line. */
-  private atLineStart = true
-  /** The start of a line that may still turn out to be such a one. */
-  private kept: Uint8Array = new Uint8Array(0)
+  /** What may be such an event: the first `length` bytes. */
+  private kept = Buffer.alloc(0)
+  private length = 0
+  /** How much of it was read for its lines. */
+  private read = 0
+  /** Where the line being read starts; null once it cannot be one of an event. */
+  private line: number | null = 0
+  /** Where the event being read starts. */
+  private event: number | null = null
+  /** Too much came that may be an event: the rest is not read. */
+  private gaveUp = false
 
   /** `before`: what is no event stream. `events`: the stream from its start on, once it has one; nothing more may be pushed then. */
   push(chunk: Uint8Array): { before: Uint8Array; events: Uint8Array | null } {
-    const bytes = this.kept.length > 0 ? Buffer.concat([this.kept, chunk]) : Buffer.from(chunk)
-    this.kept = new Uint8Array(0)
-    for (let at = 0; at <= bytes.length; at += 1) {
-      if (this.atLineStart) {
-        const line = bytes.toString('latin1', at, at + LONGEST_START)
-        if (STARTS.some((start) => line.startsWith(start))) return { before: bytes.subarray(0, at), events: bytes.subarray(at) }
-        if (STARTS.some((start) => start.startsWith(line))) {
-          this.kept = bytes.subarray(at)
-          return { before: bytes.subarray(0, at), events: null }
-        }
-      }
-      this.atLineStart = bytes[at] === 0x0a || bytes[at] === 0x0d
+    if (this.gaveUp) return { before: chunk, events: null }
+    this.append(chunk)
+    for (; this.read < this.length; this.read += 1) {
+      const byte = this.kept[this.read]
+      if (byte !== 0x0a && byte !== 0x0d) continue
+      if (this.line !== null && this.endLine(this.line, this.read)) return this.found()
+      this.line = this.read + 1
     }
-    return { before: bytes, events: null }
+    if (this.event === null && this.line !== null && !this.mayStartEvent(this.line)) this.line = null
+    const before = this.take(this.event ?? this.line ?? this.length)
+    if (this.length <= MAX_KEPT_BYTES) return { before, events: null }
+    this.gaveUp = true
+    return { before: Buffer.concat([before, this.take(this.length)]), events: null }
   }
 
-  /** The body has ended: what was kept of it. */
-  flush(): Uint8Array {
-    const { kept } = this
-    this.kept = new Uint8Array(0)
-    return kept
+  /** The body has ended: what was kept of it, which may be an event that only lacks its last line break. */
+  flush(): { before: Uint8Array; events: Uint8Array | null } {
+    if (this.line !== null && this.endLine(this.line, this.length)) return this.found()
+    return { before: this.take(this.length), events: null }
+  }
+
+  /** Reads one line, and says whether it shows that its event is one of a completion: by its own data, or as the blank line after it. */
+  private endLine(start: number, end: number): boolean {
+    if (end === start) {
+      const event = this.event
+      this.event = null
+      if (event === null || !this.isCompletion(event, end)) return false
+      this.event = event
+      return true
+    }
+    if (this.event !== null && !FIELD.test(this.kept.toString('latin1', start, Math.min(end, start + LONGEST_START)))) this.event = null
+    if (!this.mayStartEvent(start, end)) return false
+    this.event ??= start
+    return this.isCompletion(start, end)
+  }
+
+  private mayStartEvent(start: number, end?: number): boolean {
+    const line = this.kept.toString('latin1', start, Math.min(end ?? this.length, start + LONGEST_START))
+    return STARTS.some((field) => line.startsWith(field) || (end === undefined && field.startsWith(line)))
+  }
+
+  private isCompletion(start: number, end: number): boolean {
+    // It leaves out a byte order mark. Lines may end in a bare CR.
+    const event = parseSseBlock(new TextDecoder().decode(this.kept.subarray(start, end)).replace(/\r\n?/g, '\n'))
+    return event !== null && isCompletionEvent(event)
+  }
+
+  private found(): { before: Uint8Array; events: Uint8Array } {
+    const before = this.take(this.event ?? 0)
+    return { before, events: this.take(this.length) }
+  }
+
+  private append(chunk: Uint8Array): void {
+    const length = this.length + chunk.length
+    if (length > this.kept.length) {
+      const larger = Buffer.alloc(Math.max(length, 2 * this.length))
+      this.kept.copy(larger, 0, 0, this.length)
+      this.kept = larger
+    }
+    this.kept.set(chunk, this.length)
+    this.length = length
+  }
+
+  /** Removes the first `count` bytes and returns a copy of them. */
+  private take(count: number): Uint8Array {
+    if (count === 0) return new Uint8Array(0)
+    const taken = Buffer.from(this.kept.subarray(0, count))
+    this.kept.copyWithin(0, count, this.length)
+    this.length -= count
+    this.read = Math.max(0, this.read - count)
+    if (this.line !== null) this.line = Math.max(0, this.line - count)
+    if (this.event !== null) this.event = Math.max(0, this.event - count)
+    return taken
   }
 }

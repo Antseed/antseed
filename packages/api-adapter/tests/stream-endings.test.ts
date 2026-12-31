@@ -302,12 +302,23 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     { error: { message: ['server_error'] }, message: 'invalid input' },
     { error: { message: 'invalid input', error: 'server_error' }, message: 'server_error' },
     { error: 'server_error', message: 'invalid input' },
+    // Beside an error that is a text, also those found deeper in the message.
+    { error: 'server_error', message: ['invalid input'] },
+    { error: 'server_error', message: { message: 'invalid input' } },
   ])('tells the message of %j', (error) => {
     const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
     const text = adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame(error)), done: false }).map((chunk) => decoder.decode(chunk.data)).join('');
     expect(text).toContain('"message":"invalid input"');
     expect(text).not.toContain('"message":"server_error');
     expect(adapter.failedUnexplained()).toBe(false);
+  });
+
+  it('tells an error that is a text when its message says nothing', () => {
+    for (const message of [undefined, ' ', [], {}]) {
+      const text = decoder.decode(createStreamingAdapter({ from, to, fallbackModel: 'm' })!
+        .adaptChunk({ requestId: 'req', data: encoder.encode(frame({ error: 'refused', message })), done: false })[0]!.data);
+      expect(text).toContain('"message":"refused"');
+    }
   });
 
   it('reports a failure before any output', () => {
