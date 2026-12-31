@@ -54,6 +54,18 @@ import {
   countingStatus,
   CHAIN_READ_FIELDS,
   VERDICT_FIELDS,
+  HYDRATED_READ_ORDER,
+  copyPeerReadOrder,
+  getPeerReadOrder,
+  getVerdictOrder,
+  latestReadSeq,
+  proofSeqOf,
+  replacesKnownRead,
+  setPeerReadOrder,
+  setVerdictOrder,
+  type PeerReadOrder,
+  type ProofReadOrder,
+  type ReadSeq,
   type AgentVerdicts,
   type DomainVerificationMethod,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
@@ -877,19 +889,12 @@ function pickFields(peer: PeerInfo, fields: readonly (keyof PeerInfo)[]): Partia
   return Object.fromEntries(fields.filter((field) => field in peer).map((field) => [field, peer[field]]))
 }
 
-/** When the chain last answered for `peer`, 0 for a score that carries no time, or null when it never did. */
-function chainReadAt(peer: PeerInfo): number | null {
-  return peer.onChainStatsFetchedAt ?? ('onChainReputationScore' in peer ? 0 : null)
-}
-
 /**
- * Whether something found out at `at` replaces what is known from `knownAt`. The clock can have stepped back a little
- * since then, so a time slightly ahead still orders the two; one further ahead is a clock error, and does not count,
- * also when nothing is known yet.
+ * When the last complete chain read of `peer` was made, 0 for a score that carries no time, or null when there was none:
+ * a wash verdict alone gives a score too.
  */
-function replacesKnown(at: number | null | undefined, knownAt: number | null | undefined, now: number): boolean {
-  const latest = now + MAX_CLOCK_AHEAD_MS
-  return typeof at === 'number' && at <= latest && (typeof knownAt !== 'number' || knownAt > latest || at >= knownAt)
+function chainReadAt(peer: PeerInfo): number | null {
+  return peer.onChainStatsFetchedAt ?? ('onChainReputationScore' in peer && peer.onChainWashFetchedAt === undefined ? 0 : null)
 }
 
 /** The latest of `items` that is not ahead of the clock: the identity score counts no other. When all are ahead, the latest. */
@@ -971,11 +976,16 @@ function domainAttempts(check: DomainCheck): Array<DomainAttempt & { checkedAtMs
  * Two checks of one domain as one, for a claim that accepts `methods`: the latest attempt of each method counts, whichever
  * check made it. The domain is proven while the latest attempt of an accepted method is a success, and the result has the
  * time of that proof. Attempts of other methods are kept, so that an older one cannot come back once the claim accepts them.
+ * `order` is that of the reported checks, and `seqs` gets the order of each attempt that counts.
  */
-function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck, methods: readonly DomainVerificationMethod[], now: number): DomainCheck | undefined {
-  const latest = new Map<DomainVerificationMethod, DomainAttempt & { checkedAtMs: number }>()
-  for (const attempt of [known, reported].flatMap((check) => check ? domainAttempts(check) : [])) {
-    if (replacesKnown(attempt.checkedAtMs, latest.get(attempt.method)?.checkedAtMs, now)) latest.set(attempt.method, attempt)
+function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck, methods: readonly DomainVerificationMethod[], order: ProofReadOrder | undefined, seqs: Map<string, ReadSeq>, now: number): DomainCheck | undefined {
+  const latest = new Map((known ? domainAttempts(known) : []).map((attempt) => [attempt.method, attempt]))
+  for (const attempt of domainAttempts(reported)) {
+    const key = `${domainClaimKey(reported)}#${attempt.method}`
+    const seq = proofSeqOf(order, key)
+    if (!replacesKnownRead(attempt.checkedAtMs, seq, latest.get(attempt.method)?.checkedAtMs, seqs.get(key), now)) continue
+    latest.set(attempt.method, attempt)
+    seqs.set(key, seq)
   }
   // In the order of the node's own checks, whichever attempt came first.
   const attempts = domainVerificationMethods({ domain: reported.domain }).flatMap((method) => latest.get(method) ?? [])
@@ -993,24 +1003,40 @@ function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck
   }
 }
 
+/** The proof checks of a seller, and the order they were started in. */
+type OrderedResults = { results: VerificationResults | undefined; order: ProofReadOrder | undefined }
+
 /**
  * The latest proof check of each of `claims`, from what is known and a new report, or undefined when there is none.
  * Claim by claim: a check started for other claims still says something about those it has in common with them.
+ * Comes with the order of the checks that count.
  */
-function mergeResults(peerId: string, known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: IdentityClaims, now: number): VerificationResults | undefined {
+function mergeResults(peerId: string, known: OrderedResults, reported: OrderedResults, claims: IdentityClaims, now: number): Required<OrderedResults> | undefined {
   // Results saved by an older version can lack one of the lists.
-  const sources = [known, reported].flatMap((results) => parseVerificationResults(results, peerId) ?? [])
+  const checked = [known, reported].flatMap(({ results, order }) => {
+    const parsed = parseVerificationResults(results, peerId)
+    return parsed ? [{ results: parsed, order }] : []
+  })
+  const sources = checked.map(({ results }) => results)
+  const seqs = new Map<string, ReadSeq>()
   const githubByClaim = new Map<string, VerificationResults['github'][number]>()
-  for (const check of sources.flatMap((results) => results.github ?? [])) {
-    const key = githubClaimKey(check)
-    if (claims.has(key) && replacesKnown(check.checkedAtMs, githubByClaim.get(key)?.checkedAtMs, now)) githubByClaim.set(key, check)
+  for (const { results, order } of checked) {
+    for (const check of results.github ?? []) {
+      const key = githubClaimKey(check)
+      const seq = proofSeqOf(order, key)
+      if (!claims.has(key) || !replacesKnownRead(check.checkedAtMs, seq, githubByClaim.get(key)?.checkedAtMs, seqs.get(key), now)) continue
+      githubByClaim.set(key, check)
+      seqs.set(key, seq)
+    }
   }
   const domainByClaim = new Map<string, DomainCheck>()
-  for (const check of sources.flatMap((results) => results.domains ?? [])) {
-    const key = domainClaimKey(check)
-    const methods = claims.get(key)
-    const merged = methods && mergeDomainChecks(domainByClaim.get(key), check, methods, now)
-    if (merged) domainByClaim.set(key, merged)
+  for (const { results, order } of checked) {
+    for (const check of results.domains ?? []) {
+      const key = domainClaimKey(check)
+      const methods = claims.get(key)
+      const merged = methods && mergeDomainChecks(domainByClaim.get(key), check, methods, order, seqs, now)
+      if (merged) domainByClaim.set(key, merged)
+    }
   }
   const github = [...githubByClaim.values()]
   const domains = [...domainByClaim.values()]
@@ -1022,7 +1048,7 @@ function mergeResults(peerId: string, known: VerificationResults | undefined, re
   const domainHistories = new Map<string, IdentityHistory>()
   for (const history of sources.flatMap((results) => results.identityHistory?.identities ?? [])) {
     const key = `${history.kind}:${history.claim}`
-    if (!domainByClaim.has(key) || !replacesKnown(history.fetchedAtMs, null, now)) continue
+    if (!domainByClaim.has(key) || history.fetchedAtMs > now + MAX_CLOCK_AHEAD_MS) continue
     const latest = domainHistories.get(key)
     domainHistories.set(key, latest ? latestNow([latest, history], (entry) => entry.fetchedAtMs, now)! : history)
   }
@@ -1038,13 +1064,14 @@ function mergeResults(peerId: string, known: VerificationResults | undefined, re
       if (counts) histories.set(key, history)
     }
   }
-  return {
+  const results = {
     verified: checks.length === claims.size && checks.every((check) => check.verified),
     checkedAtMs: latestNow(checks.map((check) => check.checkedAtMs), (at) => at, now)!,
     domains,
     github,
     ...(version === undefined ? {} : { identityHistory: { version, identities: [...histories.values()] } }),
   }
+  return { results, order: { defaultSeq: latestReadSeq([...seqs.values()]), byKey: seqs } }
 }
 
 const multiplierOf = (status: PeerInfo['onChainVerificationStatus']): number => status?.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS
@@ -1059,8 +1086,8 @@ function withoutBonus(read: AgentVerdicts, now: number): AgentVerdicts | null {
   const live = liveVerdicts(read, now)
   if (!live) return null
   const { status } = live
-  return { ...live, services: live.services.map((check) => check.verdict === 'same' ? { service: check.service, fetchedAt: check.fetchedAt } : check),
-    ...(status ? { status: atMostNeutral(status) } : {}) }
+  return setVerdictOrder({ ...live, services: live.services.map((check) => check.verdict === 'same' ? { service: check.service, fetchedAt: check.fetchedAt } : check),
+    ...(status ? { status: atMostNeutral(status) } : {}) }, getVerdictOrder(live))
 }
 
 /**
@@ -1099,7 +1126,7 @@ function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo, now: 
   let reads = verdictReadsOf(prev)
   for (const read of verdictReadsOf(report)) {
     // Verdicts on a report without an agent id are left over from the agent it had before: they count only when that read is not known.
-    if (read.agentId === 0 && reads.some((entry) => entry.fetchedAt <= now + MAX_CLOCK_AHEAD_MS && entry.fetchedAt >= read.fetchedAt)) continue
+    if (read.agentId === 0 && reads.some((entry) => replacesKnownRead(entry.fetchedAt, getVerdictOrder(entry)?.seq, read.fetchedAt, getVerdictOrder(read)?.seq, now))) continue
     const known = reads.find((entry) => entry.agentId === read.agentId)
     reads = [mergeVerdictReads(known, read, now) ?? read, ...reads.filter((entry) => entry !== known)]
   }
@@ -1110,9 +1137,12 @@ function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo, now: 
 function rescored(peer: PeerInfo, now: number): PeerInfo {
   // Unscored until the chain has answered: identity points alone would be too low. A score saved without its parts stays as it is.
   const bareScore = peer.onChainReputationScore !== undefined && !peer.trust
-  if (chainReadAt(peer) === null || bareScore) return peer
+  const chainAnswered = chainReadAt(peer) !== null || peer.onChainWashFetchedAt !== undefined
+  if (!chainAnswered || bareScore) return peer
   const trust = computeTrustScore(peer, now) ?? undefined
-  return { ...peer, trust, onChainReputationScore: trust?.score }
+  const current = { ...peer, trust, onChainReputationScore: trust?.score }
+  copyPeerReadOrder(peer, current)
+  return current
 }
 
 /**
@@ -1137,6 +1167,7 @@ function hasExpiredVerdict(peer: PeerInfo, now: number): boolean {
 /** `peer` with the verdicts that count at `now`, and the score they give. */
 function withCountingVerdicts(peer: PeerInfo, now: number): PeerInfo {
   const current = { ...peer }
+  copyPeerReadOrder(peer, current)
   applyVerdictReads(current, verdictReadsOf(peer), now)
   return rescored(current, now)
 }
@@ -1181,9 +1212,9 @@ function mergeAnnouncement(prev: PeerInfo, peer: PeerInfo): PeerInfo {
 
 /**
  * Merge what the node reports about a seller into what the buyer knows about it. A report can bring together parts of
- * different age (a slow identity check reports the peer it started with), so each part is ordered by its own time:
- * the announcement by when it was signed, chain reads and proof checks by when they were made. The score follows
- * from the merged parts.
+ * different age (a slow identity check reports the peer it started with), so each part is ordered on its own:
+ * the announcement by when it was signed, chain reads and proof checks by which started later (`PeerReadOrder`).
+ * The score follows from the merged parts.
  */
 function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   const announced = peer.metadata
@@ -1191,14 +1222,18 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   const knownFrom = prev.metadata?.timestamp ?? 0
   const outdated = announced !== undefined && announced.timestamp < knownFrom && knownFrom <= now + MAX_CLOCK_AHEAD_MS
   const merged = outdated ? { ...prev } : mergeAnnouncement(prev, peer)
+  const [prevOrder, peerOrder] = [getPeerReadOrder(prev), getPeerReadOrder(peer)]
+  const order: PeerReadOrder = { ...prevOrder }
 
   // A chain read counts only for the address the seller is paid at now.
   const contract = sellerContractKey(merged.metadata)
   const contractChanged = contract !== sellerContractKey(prev.metadata)
   const readForAddress = !announced || sellerContractKey(announced) === contract
   if (contractChanged) for (const field of CHAIN_READ_FIELDS) delete merged[field]
-  if (readForAddress && replacesKnown(chainReadAt(peer), chainReadAt(merged), now)) {
+  if (readForAddress && replacesKnownRead(chainReadAt(peer), peerOrder?.chainStats, chainReadAt(merged), order.chainStats, now)) {
     delete merged.onChainWashFetchedAt
+    order.chainStats = peerOrder?.chainStats
+    order.wash = peerOrder?.wash
     Object.assign(merged, pickFields(peer, CHAIN_READ_FIELDS))
     // A score comes with its own parts, never with those of the one before.
     if (!('trust' in peer)) delete merged.trust
@@ -1208,9 +1243,12 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   }
   // A read that failed otherwise can still have confirmed a wash verdict. It counts until a later complete read.
   for (const source of [...(contractChanged ? [] : [prev]), ...(readForAddress ? [peer] : [])]) {
-    const knownAt = merged.onChainWashFetchedAt ?? merged.onChainStatsFetchedAt
-    // Of two reads with one time the report is the later one.
-    if (!replacesKnown(source.onChainWashFetchedAt, knownAt, now) || (source === prev && source.onChainWashFetchedAt === knownAt)) continue
+    const seq = (source === prev ? prevOrder : peerOrder)?.wash
+    const [knownAt, knownSeq] = merged.onChainWashFetchedAt === undefined ? [merged.onChainStatsFetchedAt, order.chainStats] : [merged.onChainWashFetchedAt, order.wash]
+    if (!replacesKnownRead(source.onChainWashFetchedAt, seq, knownAt, knownSeq, now)) continue
+    // Of two reads that cannot be told apart the report is the later one.
+    if (source === prev && seq === knownSeq && source.onChainWashFetchedAt === knownAt) continue
+    order.wash = seq
     delete merged.onChainWashShareBps
     Object.assign(merged, pickFields(source, WASH_FIELDS))
   }
@@ -1221,13 +1259,18 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   const results = peer.verificationResults
   if (!announced && claims.size === 0) {
     // Nothing says which claims the seller makes: the later check counts as a whole.
-    if (replacesKnown(results?.checkedAtMs, prev.verificationResults?.checkedAtMs, now)) merged.verificationResults = results
+    if (replacesKnownRead(results?.checkedAtMs, peerOrder?.proofs?.defaultSeq, prev.verificationResults?.checkedAtMs, order.proofs?.defaultSeq, now)) {
+      merged.verificationResults = results
+      order.proofs = peerOrder?.proofs
+    }
   } else if (results || claims.size === 0 || !sameClaims(claims, identityClaims(prev.metadata))) {
-    const latest = mergeResults(merged.peerId, prev.verificationResults, results, claims, now)
-    if (latest) merged.verificationResults = latest
+    const latest = mergeResults(merged.peerId, { results: prev.verificationResults, order: order.proofs }, { results, order: peerOrder?.proofs }, claims, now)
+    if (latest) merged.verificationResults = latest.results
     else delete merged.verificationResults
+    order.proofs = latest?.order
   }
 
+  setPeerReadOrder(merged, order)
   return rescored(merged, now)
 }
 /**
@@ -1671,27 +1714,11 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
   },
 }
 
-/** The times in a saved seller that the buyer's own clock gave: of chain and verdict reads and of proof checks. */
-const SAVED_READ_FIELDS = ['onChainStatsFetchedAt', 'onChainWashFetchedAt', 'onChainVerificationFetchedAt', 'onChainAgentVerdicts', 'verificationResults'] as const
-const READ_TIME_KEYS: ReadonlySet<string> = new Set([...SAVED_READ_FIELDS.slice(0, 3), 'fetchedAt', 'multiplierFetchedAt', 'checkedAtMs', 'fetchedAtMs'])
-
-/**
- * A saved state with every read in it dated before this process started. When the clock was set back since, a saved read
- * is ahead of it and would look newer than what this process reads first. One further ahead than counts stays as it is.
- */
-function withSavedReadsBeforeStart(state: unknown): unknown {
-  if (!isRecord(state) || !Array.isArray(state.discoveredPeers)) return state
-  const now = Date.now()
-  // The node starts to read before this runs.
-  const before = Math.min(now, performance.timeOrigin) - 1
-  const dated = (key: string, value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map((item) => dated('', item))
-    if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, dated(name, item)]))
-    return READ_TIME_KEYS.has(key) && isTime(value) && value > now && value <= now + MAX_CLOCK_AHEAD_MS ? before : value
-  }
-  return { ...state, discoveredPeers: state.discoveredPeers.map((entry: unknown) => isRecord(entry)
-    ? { ...entry, ...Object.fromEntries(SAVED_READ_FIELDS.filter((field) => field in entry).map((field) => [field, dated(field, entry[field])])) }
-    : entry) }
+/** Note that everything known of `peer` was read by an earlier process: whatever this one reads counts over it. */
+function markHydratedPeer(peer: PeerInfo): void {
+  const seq = HYDRATED_READ_ORDER
+  setPeerReadOrder(peer, { chainStats: seq, wash: seq, verdict: { seq }, proofs: { defaultSeq: seq } })
+  for (const read of peer.onChainAgentVerdicts ?? []) setVerdictOrder(read, { seq })
 }
 
 /**
@@ -1742,8 +1769,8 @@ export function parsePersistedPeers(
     if (typeof entry.discoveryAddress === 'string' && entry.discoveryAddress.length > 0) {
       peer.discoveryAddress = entry.discoveryAddress
     }
-    if (entry.providerPricing && typeof entry.providerPricing === 'object') {
-      peer.providerPricing = entry.providerPricing as PeerInfo['providerPricing']
+    if (isRecord(entry.providerPricing)) {
+      peer.providerPricing = Object.fromEntries(Object.entries(entry.providerPricing).filter(([, pricing]) => isRecord(pricing))) as PeerInfo['providerPricing']
     }
     if (entry.providerServiceCategories && typeof entry.providerServiceCategories === 'object') {
       peer.providerServiceCategories = entry.providerServiceCategories as PeerInfo['providerServiceCategories']
@@ -3524,7 +3551,8 @@ export class BuyerProxy {
       // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
-      const peers = parsePersistedPeers(withSavedReadsBeforeStart(parsed))
+      const peers = parsePersistedPeers(parsed)
+      for (const peer of peers) markHydratedPeer(peer)
       if (peers.length === 0) {
         return
       }
@@ -3845,7 +3873,9 @@ export class BuyerProxy {
       if (incomingById.has(prev.peerId)) continue
       const freshnessAnchor = Math.max(prev.lastSeen, prev.lastReachedAt ?? 0)
       if (freshnessAnchor > 0 && now - freshnessAnchor < CARRY_FORWARD_TTL_MS) {
-        merged.push({ ...prev })
+        const kept = { ...prev }
+        copyPeerReadOrder(prev, kept)
+        merged.push(kept)
       }
     }
 

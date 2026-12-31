@@ -579,6 +579,11 @@ export {
 } from './reputation/model-reputation.js';
 export { advertisedVerificationKeys, atMostNeutral, countingStatus, liveVerdicts, mergeVerdictReads, verdictReadsOf, type AgentVerdicts } from './reputation/agent-verdicts.js';
 export { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './reputation/evidence-fields.js';
+export {
+  HYDRATED_READ_ORDER, copyPeerReadOrder, getPeerReadOrder, getVerdictOrder, isOrderAtLeastAsNew,
+  latestReadSeq, nextReadSeq, proofSeqOf, replacesKnownRead, serviceSeqOf, setPeerReadOrder, setVerdictOrder,
+  type PeerReadOrder, type ProofReadOrder, type ReadSeq, type VerdictReadOrder,
+} from './reputation/read-order.js';
 export { verificationServiceUrl } from './reputation/model-verification-links.js';
 export {
   VERIFICATION_POINTS_BPS,

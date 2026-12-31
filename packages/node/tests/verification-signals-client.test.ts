@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AbiCoder, Interface, type AbstractProvider } from 'ethers';
 import { VerificationSignalsClient, type ServiceVerdicts } from '../src/payments/evm/verification-signals-client.js';
-import { liveVerdicts, mergeVerdictReads, verdictRead } from '../src/reputation/agent-verdicts.js';
+import { countingStatus, liveVerdicts, mergeVerdictReads, verdictRead } from '../src/reputation/agent-verdicts.js';
 import { VERIFICATION_STATUS_STALE_MAX_MS } from '../src/reputation/model-reputation.js';
 import { KBF_AUDITS_ABI, VERIFICATION_RESULTS_ABI, serviceHash } from '../src/payments/evm/verifier-client.js';
 import { MULTICALL3_ADDRESS } from '../src/payments/evm/multicall.js';
@@ -157,6 +157,18 @@ describe('VerificationSignalsClient', () => {
     const merged = mergeVerdictReads(mergeVerdictReads(saved, at(later, partial), later), at(later + 1, full), later + 1)!;
     expect(merged.status?.pointsMultiplierBps).toBe(8_400);
     expect(merged.multiplierFetchedAt).toBeUndefined();
+  });
+
+  it('caps a bonus when a DIFF read without the policy rates started later in the same millisecond, whichever ended first', () => {
+    const now = 1_700_000_000_000;
+    const bonus = verdictRead(7, now, ['a'], [], ['a'], { sameCount: 25, diffCount: 0, pointsMultiplierBps: 15_000 }, 1);
+    const diff = verdictRead(7, now, ['a'], ['a'], [], { sameCount: 25, diffCount: 1, pointsMultiplierBps: null }, 2);
+    for (const merged of [mergeVerdictReads(bonus, diff, now)!, mergeVerdictReads(diff, bonus, now)!]) {
+      expect(merged.services).toEqual([{ service: 'a', fetchedAt: now, verdict: 'diff' }]);
+      expect(countingStatus(merged)).toEqual({ sameCount: 25, diffCount: 1, pointsMultiplierBps: 10_000 });
+      // Reported again, and merged with itself.
+      expect(countingStatus(mergeVerdictReads(merged, merged, now)!)?.pointsMultiplierBps).toBe(10_000);
+    }
   });
 
   it('leaves the multiplier null without a policy address', async () => {

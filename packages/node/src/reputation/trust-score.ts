@@ -121,9 +121,11 @@ function isFreePrice(price: { inputUsdPerMillion?: number; outputUsdPerMillion?:
 /** The first announced model priced at $0, or `null` when the seller offers none. */
 export function firstFreeService(peer: PeerInfo): string | null {
   for (const [provider, entry] of Object.entries(peer.providerPricing ?? {})) {
+    // Saved pricing can hold anything.
+    if (!entry) continue;
     const services = entry.services ?? {};
     for (const [service, price] of Object.entries(services)) {
-      if (isFreePrice({ ...entry.defaults, ...price })) return service;
+      if (price && isFreePrice({ ...entry.defaults, ...price })) return service;
     }
     if (Object.keys(services).length === 0 && isFreePrice(entry.defaults)) return provider;
   }

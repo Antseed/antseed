@@ -169,9 +169,8 @@ export interface PeerInfo {
   }>;
   /**
    * Unix ms of the chain read behind this peer's on-chain stats, also when it confirmed that
-   * the peer has no agent id. Orders reads, and throttles repeats across discovery cycles. A read
-   * started later has a later time, here and in the verification read times: by a fraction of a
-   * ms when needed, and up to 5 minutes ahead of a clock that was set back.
+   * the peer has no agent id. Says how old the read is, and throttles repeats across discovery cycles.
+   * It does not say which of two reads started later, since the clock can be set back: `read-order.ts` does.
    */
   onChainStatsFetchedAt?: number;
   /** Full peer metadata, if available (set after metadata resolution). */

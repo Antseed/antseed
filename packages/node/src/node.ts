@@ -8,6 +8,7 @@ import { VerificationSignalsClient, type ServiceVerdicts } from './payments/evm/
 import { MAX_CLOCK_AHEAD_MS, VERIFICATION_STATUS_STALE_MAX_MS, isRecentRead } from './reputation/model-reputation.js';
 import { advertisedVerificationKeys, countingStatus, liveVerdicts, mergeVerdictReads, verdictRead, type AgentVerdicts } from './reputation/agent-verdicts.js';
 import { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './reputation/evidence-fields.js';
+import { getPeerReadOrder, getVerdictOrder, nextReadSeq, serviceSeqOf, setPeerReadOrder, setVerdictOrder } from './reputation/read-order.js';
 
 import type { Identity, IdentityStore } from "./p2p/identity.js";
 import { loadOrCreateIdentity } from "./p2p/identity.js";
@@ -197,6 +198,7 @@ function clearFields(p: PeerInfo, fields: readonly (keyof PeerInfo)[]): void {
 /** Drop a peer's verification verdicts. */
 function clearVerificationSignals(p: PeerInfo): void {
   clearFields(p, VERDICT_FIELDS);
+  setPeerReadOrder(p, { verdict: undefined });
 }
 
 /**
@@ -211,7 +213,7 @@ function clearAgentSignals(p: PeerInfo): void {
 }
 
 /** Copy one batched trust read onto a peer. */
-function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): void {
+function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number, seq: number): void {
   if (read.agentId > 0) {
     // The verdicts on the peer were read for its old agent id: they say nothing about the new one.
     if (p.onChainAgentId !== undefined && p.onChainAgentId !== read.agentId) clearVerificationSignals(p);
@@ -235,32 +237,7 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   if (read.washShareBps !== undefined) p.onChainWashShareBps = read.washShareBps;
   delete p.onChainWashFetchedAt;
   p.onChainStatsFetchedAt = fetchedAt;
-}
-
-/**
- * A clock for the start of reads, in Unix ms. A read that starts later gets a later time, also in the same ms or after
- * the clock was set back, so that the order goes wherever the time goes: into the caches, to the buyer proxy and into
- * its saved state. Only after a step back of more than MAX_CLOCK_AHEAD_MS can an earlier read have a later time: `orders`.
- */
-class ReadStartClock {
-  /** The time given to the last read. */
-  last = 0;
-
-  start(): number {
-    const now = Date.now();
-    const limit = now + MAX_CLOCK_AHEAD_MS;
-    if (this.last < now) this.last = now;
-    else if (this.last + 0.001 <= limit) this.last += 0.001;
-    // Set back as far as a time can be ahead: the last read still counts, and a reader takes the later report of two with
-    // one time. Set back further: later than every read that still counts, with room for the next ones.
-    else this.last = this.last <= limit ? limit : limit - 1;
-    return this.last;
-  }
-
-  /** False for a read from before the clock was set back that far: its time says nothing about its order. */
-  orders(fetchedAt: number): boolean {
-    return fetchedAt <= this.last && fetchedAt <= Date.now() + MAX_CLOCK_AHEAD_MS;
-  }
+  setPeerReadOrder(p, { chainStats: seq, wash: undefined });
 }
 
 /** Copy what is known of a peer's agent onto the peer, for the `services` the peer advertises, and note when it does not cover them all. */
@@ -271,9 +248,12 @@ function applyVerdicts(peer: PeerInfo, services: readonly string[], known: Agent
   peer.onChainSameServices = checks.filter((check) => check.verdict === 'same').map((check) => check.service);
   if (checks.length < listed.size) peer.onChainVerificationServices = checks.map((check) => check.service).sort();
   else delete peer.onChainVerificationServices;
+  const order = getVerdictOrder(known);
+  setPeerReadOrder(peer, { verdict: order });
   // One time is not enough for checks of different reads.
-  if (known.multiplierFetchedAt !== undefined || checks.some((check) => check.fetchedAt !== known.fetchedAt)) peer.onChainAgentVerdicts = [{ ...known, services: checks }];
-  else delete peer.onChainAgentVerdicts;
+  if (known.multiplierFetchedAt !== undefined || checks.some((check) => check.fetchedAt !== known.fetchedAt || serviceSeqOf(order, check.service) !== order?.seq)) {
+    peer.onChainAgentVerdicts = [setVerdictOrder({ ...known, services: checks }, order)];
+  } else delete peer.onChainAgentVerdicts;
   const status = countingStatus(known);
   if (status) peer.onChainVerificationStatus = { ...status };
   else delete peer.onChainVerificationStatus;
@@ -283,25 +263,31 @@ function applyVerdicts(peer: PeerInfo, services: readonly string[], known: Agent
 }
 
 /** The chain confirmed at `fetchedAt` that the peer has no agent id: score it without chain signals. */
-function applyNoAgentId(p: PeerInfo, fetchedAt: number): void {
+function applyNoAgentId(p: PeerInfo, fetchedAt: number, seq: number): void {
   clearAgentSignals(p);
-  // A reader orders this answer against other reads by its time, like any other.
+  // A reader orders this answer against other reads, like any other.
   p.onChainStatsFetchedAt = fetchedAt;
+  setPeerReadOrder(p, { chainStats: seq, wash: undefined });
   applyTrust(p);
 }
 
 /** A proven wash trader confirmed by a read whose other calls failed. */
-type WashRead = { washShareBps?: number; fetchedAt: number };
+type WashRead = { washShareBps?: number; fetchedAt: number; seq: number };
 
 /**
  * What the trust reads of the address a peer is paid at said. `signals` are of the last complete one, at `fetchedAt`
- * (null = no agent id), or undefined with time 0 when there was none. `wash` was confirmed after it.
+ * (null = no agent id), or undefined with time and order 0 when there was none. `wash` was confirmed after it.
  */
-type ChainRead = { signals: TrustSignals | null | undefined; fetchedAt: number; sellerContract: string | null; wash?: WashRead };
+type ChainRead = { signals: TrustSignals | null | undefined; fetchedAt: number; seq: number; sellerContract: string | null; wash?: WashRead };
 
 /** When the last read that said something ended up in `read`. */
 function lastReadAt(read: ChainRead): number {
   return read.wash?.fetchedAt ?? read.fetchedAt;
+}
+
+/** The order of that read. */
+function lastReadSeq(read: ChainRead): number {
+  return read.wash?.seq ?? read.seq;
 }
 
 /** Mark a proven wash trader. The time of the complete read stays, so that the other signals are read again. */
@@ -310,12 +296,13 @@ function applyWashRead(p: PeerInfo, wash: WashRead): void {
   if (wash.washShareBps === undefined) delete p.onChainWashShareBps;
   else p.onChainWashShareBps = wash.washShareBps;
   p.onChainWashFetchedAt = wash.fetchedAt;
+  setPeerReadOrder(p, { wash: wash.seq });
 }
 
 /** Copy a chain read onto a peer; true when it has signals to score the peer on. */
 function applyChainRead(p: PeerInfo, read: ChainRead): boolean {
-  if (read.signals) applyTrustSignals(p, read.signals, read.fetchedAt);
-  else if (read.signals === null) applyNoAgentId(p, read.fetchedAt);
+  if (read.signals) applyTrustSignals(p, read.signals, read.fetchedAt, read.seq);
+  else if (read.signals === null) applyNoAgentId(p, read.fetchedAt, read.seq);
   if (read.wash) applyWashRead(p, read.wash);
   return Boolean(read.signals || read.wash);
 }
@@ -805,8 +792,6 @@ export class AntseedNode extends EventEmitter {
   private _verificationSignalsClient: VerificationSignalsClient | null = null;
   /** Last good verification read per agent id, keyed by the services it covered. */
   private _verificationStatusCache = new Map<number, AgentVerdicts>();
-  private readonly _verdictReadClock = new ReadStartClock();
-  private readonly _chainReadClock = new ReadStartClock();
   private _sellerAddressResolver: SellerAddressResolver | null = null;
   private _identityClient: IdentityClient | null = null;
   private _paymentMuxes = new Map<PeerId, PaymentMux>();
@@ -878,6 +863,7 @@ export class AntseedNode extends EventEmitter {
   private _externalVerificationCache = new Map<PeerId, {
     claimsKey: string;
     checkedAtMs: number;
+    seq: number;
     results: PeerVerificationResults;
   }>();
   private _externalVerificationInFlight = new Set<string>();
@@ -1491,19 +1477,22 @@ export class AntseedNode extends EventEmitter {
     });
   }
 
+  /** The cached check of the peer's claims while it is valid. One from before the clock was set back would not score until the clock catches up. */
+  private _cachedExternalVerification(peer: PeerInfo, claimsKey: string, nowMs: number) {
+    const cached = this._externalVerificationCache.get(peer.peerId);
+    const valid = cached?.claimsKey === claimsKey && cached.checkedAtMs <= nowMs && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS;
+    return valid ? cached : undefined;
+  }
+
   private _attachCachedExternalVerificationResults(peers: PeerInfo[]): void {
     const nowMs = Date.now();
     for (const peer of peers) {
       const claimsKey = this._externalVerificationClaimsKey(peer);
       if (!claimsKey) continue;
-      const cached = this._externalVerificationCache.get(peer.peerId);
-      if (
-        cached
-        && cached.claimsKey === claimsKey
-        && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS
-      ) {
-        peer.verificationResults = cached.results;
-      }
+      const cached = this._cachedExternalVerification(peer, claimsKey, nowMs);
+      if (!cached) continue;
+      peer.verificationResults = cached.results;
+      setPeerReadOrder(peer, { proofs: { defaultSeq: cached.seq } });
     }
   }
 
@@ -1516,14 +1505,7 @@ export class AntseedNode extends EventEmitter {
       if (!claimsKey) continue;
       const cacheKey = `${peer.peerId}:${claimsKey}`;
       if (this._externalVerificationInFlight.has(cacheKey)) continue;
-      const cached = this._externalVerificationCache.get(peer.peerId);
-      if (
-        cached
-        && cached.claimsKey === claimsKey
-        && nowMs - cached.checkedAtMs < EXTERNAL_VERIFICATION_RESULT_TTL_MS
-      ) {
-        continue;
-      }
+      if (this._cachedExternalVerification(peer, claimsKey, nowMs)) continue;
       this._externalVerificationInFlight.add(cacheKey);
       queued.push(peer);
     }
@@ -1570,6 +1552,7 @@ export class AntseedNode extends EventEmitter {
     const claimsKey = this._externalVerificationClaimsKey(peer);
     if (!metadata || !claimsKey) return null;
 
+    const seq = nextReadSeq();
     try {
       const [domains, github] = await Promise.all([
         verifyPeerMetadataDomains(metadata),
@@ -1591,20 +1574,26 @@ export class AntseedNode extends EventEmitter {
       this._externalVerificationCache.set(peer.peerId, {
         claimsKey,
         checkedAtMs,
+        seq,
         results,
       });
       peer.verificationResults = results;
+      setPeerReadOrder(peer, { proofs: { defaultSeq: seq } });
       // The check can outlast the chain reads this peer came with: later ones count.
       const read = this._freshOnChainStats(peer);
-      const readAt = peer.onChainStatsFetchedAt ?? 0;
       const wash = this._cachedChainRead(peer)?.wash;
-      if (read && (read.fetchedAt > readAt || !this._chainReadClock.orders(readAt))) applyChainRead(peer, read);
-      else if (wash && (wash.fetchedAt > readAt || !this._chainReadClock.orders(readAt))) applyWashRead(peer, wash);
+      const order = getPeerReadOrder(peer);
+      const isLater = (at: number, readSeq: number, knownAt: number | undefined, knownSeq: number | undefined): boolean =>
+        knownSeq === undefined ? at > (knownAt ?? 0) : readSeq > knownSeq;
+      const [chainAt, chainSeq] = order?.wash === undefined ? [peer.onChainStatsFetchedAt, order?.chainStats] : [peer.onChainWashFetchedAt, order.wash];
+      if (read && isLater(lastReadAt(read), lastReadSeq(read), chainAt, chainSeq)) applyChainRead(peer, read);
+      else if (wash && isLater(wash.fetchedAt, wash.seq, chainAt, chainSeq)) applyWashRead(peer, wash);
       const known = peer.onChainAgentId === undefined ? undefined : this._verificationStatusCache.get(peer.onChainAgentId);
       const verdicts = known && liveVerdicts(known, Date.now());
       const services = advertisedVerificationKeys(peer);
-      const verdictsAt = peer.onChainVerificationFetchedAt ?? 0;
-      if (verdicts && (verdicts.fetchedAt > verdictsAt || !this._verdictReadClock.orders(verdictsAt))
+      // As they are now: a chain read above can have moved the peer to another agent id.
+      const verdictSeq = getPeerReadOrder(peer)?.verdict?.seq;
+      if (verdicts && isLater(verdicts.fetchedAt, getVerdictOrder(verdicts)?.seq ?? 0, peer.onChainVerificationFetchedAt, verdictSeq)
         && services.length > 0 && services.every((service) => verdicts.services.some((check) => check.service === service))) {
         applyVerdicts(peer, services, verdicts);
       }
@@ -1740,7 +1729,8 @@ export class AntseedNode extends EventEmitter {
     // One refresh covers every service any peer of that agent needs, including peers just
     // answered from the cache.
     const queries = [...staleAgents].map((agentId) => ({ agentId, services: [...servicesByAgent.get(agentId) ?? []] }));
-    const fetchedAt = this._verdictReadClock.start();
+    const seq = nextReadSeq();
+    const fetchedAt = Date.now();
     let read: Map<number, ServiceVerdicts> = new Map();
     try {
       read = await client.readServiceVerdicts(queries);
@@ -1755,9 +1745,10 @@ export class AntseedNode extends EventEmitter {
     }
     for (const { agentId, services } of queries) {
       const verdicts = read.get(agentId);
-      if (!verdicts || !this._verdictReadClock.orders(fetchedAt)) continue;
+      // Dated by a clock that was set back since: it cannot be told when this read expires.
+      if (!verdicts || fetchedAt > now + MAX_CLOCK_AHEAD_MS) continue;
       const cached = this._verificationStatusCache.get(agentId);
-      const known = mergeVerdictReads(cached && liveVerdicts(cached, now, this._verdictReadClock.last), verdictRead(agentId, fetchedAt, services, verdicts.diff, verdicts.same, verdicts.agent), now);
+      const known = mergeVerdictReads(cached, verdictRead(agentId, fetchedAt, services, verdicts.diff, verdicts.same, verdicts.agent, seq), now);
       if (known) this._verificationStatusCache.set(agentId, known);
     }
     // The cache now holds this read where it succeeded, together with what other reads found on
@@ -1817,8 +1808,9 @@ export class AntseedNode extends EventEmitter {
       this._applyTrust(peers, peersToScore);
       return;
     }
-    // Dated by its start: a slow read that ends late must not look newer than one made in the meantime.
-    const fetchedAt = this._chainReadClock.start();
+    // Dated and ordered by its start: a slow read that ends late must not look newer than one made in the meantime.
+    const seq = nextReadSeq();
+    const fetchedAt = Date.now();
     let signals: TrustSignalsRead['signals'] = new Map();
     let unregistered: TrustSignalsRead['unregistered'] = new Set();
     let washOnly: TrustSignalsRead['washOnly'];
@@ -1827,20 +1819,22 @@ export class AntseedNode extends EventEmitter {
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
     }
+    // Dated by a clock that was set back since, a read would look new for too long.
+    const validClock = fetchedAt <= Date.now() + MAX_CLOCK_AHEAD_MS;
     for (const { peer: p, address } of stale) {
       const cached = this._onChainStatsCache.get(p.peerId);
       const ofAddress = this._cachedChainRead(p);
       // An object is a trust read, null a confirmed "no agent id", undefined a failed read.
       const read = signals.get(address) ?? (unregistered.has(address) ? null : undefined);
-      if (read === undefined || !this._chainReadClock.orders(fetchedAt)) {
+      if (read === undefined || !validClock) {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown. The same
-        // goes for a read that cannot be ordered: another one may have come after it.
-        const wash = this._chainReadClock.orders(fetchedAt) ? washOnly?.get(address) : undefined;
+        // goes for a read without a valid time.
+        const wash = validClock ? washOnly?.get(address) : undefined;
         // A confirmed wash verdict counts at once, unless a read that started later has answered.
-        if (wash && !(ofAddress && this._endedFirst(ofAddress, fetchedAt))) {
-          const flagged: ChainRead = { signals: undefined, fetchedAt: 0, sellerContract: sellerContractOf(p), ...ofAddress, wash: { ...wash, fetchedAt } };
-          if (ofAddress || !cached || !this._endedFirst(cached, fetchedAt)) this._cacheChainRead(p.peerId, flagged);
+        if (wash && !(ofAddress && this._endedFirst(ofAddress, seq))) {
+          const flagged: ChainRead = { signals: undefined, fetchedAt: 0, seq: 0, sellerContract: sellerContractOf(p), ...ofAddress, wash: { ...wash, fetchedAt, seq } };
+          if (ofAddress || !cached || !this._endedFirst(cached, seq)) this._cacheChainRead(p.peerId, flagged);
           if (applyChainRead(p, flagged)) peersToScore.add(p);
           continue;
         }
@@ -1848,11 +1842,11 @@ export class AntseedNode extends EventEmitter {
         if (previous && applyChainRead(p, previous)) peersToScore.add(p);
         continue;
       }
-      let chainRead: ChainRead = { signals: read, fetchedAt, sellerContract: sellerContractOf(p) };
-      if (cached && this._endedFirst(cached, fetchedAt)) {
+      let chainRead: ChainRead = { signals: read, fetchedAt, seq, sellerContract: sellerContractOf(p) };
+      if (cached && this._endedFirst(cached, seq)) {
         // A read that started later ended first. It stays in the cache, and counts for this peer too when it is of the
         // same address. If it could only confirm a wash verdict, the rest is of this read when that is the later one.
-        if (ofAddress?.wash && !(ofAddress.fetchedAt > fetchedAt && this._chainReadClock.orders(ofAddress.fetchedAt))) {
+        if (ofAddress?.wash && ofAddress.seq < seq) {
           chainRead.wash = ofAddress.wash;
           this._cacheChainRead(p.peerId, chainRead);
         } else if (ofAddress) chainRead = ofAddress;
@@ -1870,10 +1864,9 @@ export class AntseedNode extends EventEmitter {
     return cached?.sellerContract === sellerContractOf(p) ? cached : undefined;
   }
 
-  /** Whether `cached` has the answer of a read that started after the one at `fetchedAt`. */
-  private _endedFirst(cached: ChainRead, fetchedAt: number): boolean {
-    const cachedAt = lastReadAt(cached);
-    return cachedAt > fetchedAt && this._chainReadClock.orders(cachedAt);
+  /** Whether `cached` has the answer of a read that started after the one with order `seq`. */
+  private _endedFirst(cached: ChainRead, seq: number): boolean {
+    return lastReadSeq(cached) > seq;
   }
 
   /** Cache a new or a used read at the end of the map: pruning drops the least recently used ones first. */
@@ -1893,7 +1886,7 @@ export class AntseedNode extends EventEmitter {
   private _pruneOnChainStatsCache(nowMs: number): void {
     if (this._onChainStatsCache.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) return;
     for (const [peerId, entry] of this._onChainStatsCache) {
-      if (nowMs - lastReadAt(entry) >= ON_CHAIN_STATS_TTL_MS) this._onChainStatsCache.delete(peerId);
+      if (!isRecentRead(lastReadAt(entry), nowMs, ON_CHAIN_STATS_TTL_MS)) this._onChainStatsCache.delete(peerId);
     }
     // Still full of fresh entries: drop the least recently used ones.
     for (const peerId of this._onChainStatsCache.keys()) {

@@ -20,4 +20,9 @@ export {
 } from './model-reputation.js';
 export { advertisedVerificationKeys, atMostNeutral, countingStatus, liveVerdicts, mergeVerdictReads, verdictReadsOf, type AgentVerdicts } from './agent-verdicts.js';
 export { CHAIN_READ_FIELDS, VERDICT_FIELDS } from './evidence-fields.js';
+export {
+  HYDRATED_READ_ORDER, copyPeerReadOrder, getPeerReadOrder, getVerdictOrder, isOrderAtLeastAsNew,
+  latestReadSeq, nextReadSeq, proofSeqOf, replacesKnownRead, serviceSeqOf, setPeerReadOrder, setVerdictOrder,
+  type PeerReadOrder, type ProofReadOrder, type ReadSeq, type VerdictReadOrder,
+} from './read-order.js';
 export { verificationServiceUrl } from './model-verification-links.js';

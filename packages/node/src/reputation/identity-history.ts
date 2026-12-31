@@ -61,7 +61,7 @@ function id(value: unknown): value is number {
 }
 
 export class IdentityHistoryCollector {
-  private cache = new Map<string, { expiresAt: number; result: Promise<IdentityHistory> }>();
+  private cache = new Map<string, { startedAt: number; expiresAt: number; result: Promise<IdentityHistory> }>();
   private bootstrap: { expiresAt: number; result: Promise<unknown> } | undefined;
 
   constructor(private readonly getJson = fetchPublicJson, private readonly now = Date.now) {}
@@ -97,9 +97,11 @@ export class IdentityHistoryCollector {
       }
       const key = account ? `github:${account.id}` : claimKey;
       let cached = this.cache.get(key);
-      if (!cached || cached.expiresAt <= this.now()) {
+      // One from before the clock was set back would not score until the clock catches up.
+      if (!cached || cached.expiresAt <= this.now() || cached.startedAt > this.now()) {
+        const startedAt = this.now();
         const result = this.load(kind, claim, account);
-        cached = { expiresAt: this.now() + RETRY_MS, result };
+        cached = { startedAt, expiresAt: startedAt + RETRY_MS, result };
         if (this.cache.size >= MAX_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value!);
         this.cache.set(key, cached);
         const entry = cached;
@@ -257,8 +259,9 @@ function isProofRepository(results: PeerVerificationResults, claim: string, name
 
 function scoreGithubPortfolio(item: IdentityHistory, results: PeerVerificationResults, years: (time: number) => number): number {
   const projects = Array.isArray(item.projects) ? item.projects.slice(0, MAX_PROJECTS_SCORED) : [];
-  // Evidence can come from a saved file: a value of another type counts for nothing.
-  const accountCreatedAtMs = typeof item.createdAtMs === 'number' ? item.createdAtMs : Infinity;
+  // Evidence can come from a saved file: a value that is not a time counts for nothing.
+  const accountCreatedAtMs = item.createdAtMs;
+  if (accountCreatedAtMs === undefined || !Number.isFinite(accountCreatedAtMs) || accountCreatedAtMs <= 0) return 0;
   const seenIds = new Set<number>();
   let starWeight = 0;
   let projectWeight = 0;
@@ -266,7 +269,7 @@ function scoreGithubPortfolio(item: IdentityHistory, results: PeerVerificationRe
   for (const project of projects) {
     if (!project || !id(project.id) || seenIds.has(project.id)) continue;
     if (!Number.isFinite(project.stars) || project.stars < MIN_PROJECT_STARS) continue;
-    if (typeof project.name !== 'string' || typeof project.archived !== 'boolean' || typeof project.createdAtMs !== 'number') continue;
+    if (typeof project.name !== 'string' || typeof project.archived !== 'boolean' || !Number.isFinite(project.createdAtMs)) continue;
     if (isProofRepository(results, item.claim, project.name)) continue;
     // A project older than the account was transferred in, not built here.
     if (project.createdAtMs < accountCreatedAtMs || years(project.createdAtMs) < MIN_PROJECT_AGE_YEARS) continue;

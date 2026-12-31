@@ -29,6 +29,15 @@ describe('identity history score', () => {
     expect(points(peerWithGithub(projects(10, 100, 12)))).toBe(0);
   });
 
+  it('gives no points for an account or a project without a valid creation time', () => {
+    for (const createdAtMs of [NaN, -Infinity, Infinity, 0, undefined]) {
+      const source = peerWithGithub();
+      source.verificationResults!.identityHistory!.identities[0]!.createdAtMs = createdAtMs;
+      expect(points(source)).toBe(0);
+      expect(points(peerWithGithub(projects().map((project) => ({ ...project, createdAtMs: createdAtMs as number }))))).toBe(0);
+    }
+  });
+
   it('takes the strongest identity and never adds identities or duplicate projects', () => {
     const source = peerWithGithub();
     const evidence = source.verificationResults!.identityHistory!;
@@ -93,6 +102,20 @@ describe('buyer-local collection', () => {
     await collector.collect(results);
     expect(getJson.mock.calls.filter(([url]) => url.includes('/repos?'))).toHaveLength(1);
     expect(getJson).toHaveBeenCalledTimes(3);
+  });
+
+  it('reads again what it cached before the clock was set back, which would not score yet', async () => {
+    const getJson = vi.fn(async (url: string): Promise<unknown> => url.includes('/repos?') ? [repo] : account);
+    let now = NOW;
+    const collector = new IdentityHistoryCollector(getJson, () => now);
+    const results = verification();
+    results.domains = [];
+    const fetchedAt = async () => (await collector.collect(results)).identities[0]!.fetchedAtMs;
+    expect(await fetchedAt()).toBe(NOW);
+    now = NOW - 60_000;
+    expect(await fetchedAt()).toBe(now);
+    now = NOW;
+    expect(await fetchedAt()).toBe(NOW - 60_000);
   });
 
   it('does not lend cached history to a reassigned username', async () => {

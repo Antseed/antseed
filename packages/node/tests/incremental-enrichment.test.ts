@@ -407,6 +407,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
   const clockSetBack = [
     { step: '1 ms', back: 1 },
     { step: '4 minutes', back: 4 * 60_000 },
+    { step: 'exactly 5 minutes, 100 ms before the first read ends', back: 300_000, later: 100 },
     { step: '5 minutes and 1 second, 2 seconds before the first read ends', back: 301_000, later: 2_000 },
     { step: '6 minutes, with a read of another seller in between', back: 6 * 60_000, other: 2 * 60_000 },
     { step: '44 minutes', back: 44 * 60_000 },
@@ -513,9 +514,7 @@ describe('AntseedNode incremental discovery enrichment', () => {
       vi.setSystemTime(1_700_000_000_000 - 44 * 60_000);
       await node._enrichPeersWithOnChainStats([peer, makePeer()]);
       expect(read).toHaveBeenCalledTimes(2);
-      // Later than every read that still counts, and not further ahead than that.
-      expect(peer.onChainStatsFetchedAt! - Date.now()).toBeGreaterThan(0);
-      expect(peer.onChainStatsFetchedAt! - Date.now()).toBeLessThanOrEqual(5 * 60_000);
+      expect(peer.onChainStatsFetchedAt).toBe(Date.now());
     } finally {
       vi.useRealTimers();
     }
@@ -704,6 +703,37 @@ describe('AntseedNode incremental discovery enrichment', () => {
       expect(peers[0]?.verificationResults?.identityHistory?.version).toBe(1);
     } finally {
       proofFetch.mockRestore();
+    }
+  });
+
+  it('checks identity claims again when the last check is from before the clock was set back', async () => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    const fetchProof = vi.spyOn(publicJson, 'fetchPublicProof').mockRejectedValue(new Error('offline'));
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline'); }));
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      node._identityHistoryCollector = { collect: vi.fn().mockResolvedValue({ version: 1, identities: [] }) };
+      node._started = true;
+      const claiming = (): PeerInfo => ({ ...makePeer(), metadata: { peerId: 'a'.repeat(40), verifications: { github: [{ username: 'octocat' }] } } as PeerInfo['metadata'] });
+      const checkedAgain = async (): Promise<boolean> => {
+        const before = fetchProof.mock.calls.length;
+        node._queueExternalVerification([claiming()]);
+        await node._externalVerificationChain;
+        return fetchProof.mock.calls.length > before;
+      };
+      expect(await checkedAgain()).toBe(true);
+      expect(await checkedAgain()).toBe(false);
+      vi.setSystemTime(1_700_000_000_000 - 60_000);
+      const peer = claiming();
+      node._attachCachedExternalVerificationResults([peer]);
+      expect(peer.verificationResults).toBeUndefined();
+      expect(await checkedAgain()).toBe(true);
+      node._attachCachedExternalVerificationResults([peer]);
+      expect(peer.verificationResults?.checkedAtMs).toBe(Date.now());
+    } finally {
+      fetchProof.mockRestore();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
     }
   });
 

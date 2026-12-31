@@ -7753,11 +7753,15 @@ test('a wash flag read by the later of two reads started in the same millisecond
     return { signals: new Map(addresses.map((address) => [address, { ...goodSignals, agentId: 7, washFlagged }])), unregistered: new Set<string>() }
   } }
   const enriched = async () => { const peer = announcedSeller(1_000, {}); await node._enrichPeersWithTrustSignals([peer]); return peer }
+  // A clean result that another discovery path read before these two.
+  const other = new AntseedNode({ role: 'buyer' }) as any
+  other._trustSignalsClient = { readWithMisses: async ([address]: string[]) => ({ signals: new Map([[address, goodSignals]]), unregistered: new Set<string>() }) }
+  const clean = announcedSeller(1_000, {})
+  await other._enrichPeersWithTrustSignals([clean])
+  assert.ok(clean.onChainReputationScore! > 0)
   const cleanRead = enriched()
   while (started === 0) await new Promise((resolve) => setImmediate(resolve))
   const flagged = await enriched()
-  // The clean result as an identity check or another discovery path can hold it.
-  const clean = { ...chainScored(announcedSeller(1_000, {})), onChainStatsFetchedAt: NOW }
   release()
   const late = await cleanRead
   const { discovered, seller, trust } = discoveringProxy()
@@ -7765,13 +7769,11 @@ test('a wash flag read by the later of two reads started in the same millisecond
     discovered(peer)
     assert.equal(trust(), 0)
   }
-  const restarted = discoveringProxy(parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(seller())] }))))
-  restarted.discovered(clean)
-  assert.equal(restarted.trust(), 0)
+  assert.equal(reloaded(seller())[0]!.onChainReputationScore, 0)
   assert.equal(started, 2)
 })
 
-for (const [step, back, later] of [['1 ms', 1, 0], ['5 minutes and 1 second', 301_000, 2_000], ['44 minutes', 44 * 60_000, 0]] as const) {
+for (const [step, back, later] of [['1 ms', 1, 0], ['exactly 5 minutes', 300_000, 100], ['5 minutes and 1 second', 301_000, 2_000], ['44 minutes', 44 * 60_000, 0]] as const) {
   test(`a penalty read after the clock was set back by ${step} stays when a read from before ends last, also after a restart`, async (t) => {
     for (const kind of ['trust', 'verdict'] as const) {
       t.mock.timers.reset()
@@ -7904,12 +7906,13 @@ test('a confirmed wash verdict scores a seller 0 when the second round trip of a
 })
 
 /** A buyer proxy started from the state file of another one that knew `peers`. */
-async function restartedFrom(...peers: PeerInfo[]) {
+const restartedFrom = (...peers: PeerInfo[]) => startedWith(peers.map(persisted))
+
+/** A buyer proxy started from a state file with the sellers in `rows`. */
+async function startedWith(rows: Array<Record<string, any>>) {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-restart-'))
   try {
-    const before = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
-    before._cachedPeers = peers
-    await writeFile(join(dir, 'buyer.state.json'), JSON.stringify(before._peersStatePatch()))
+    await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ discoveredPeers: rows }))
     const proxy = new BuyerProxy({ port: 0, dataDir: dir, node: { router: permissiveRouter(), on: () => {} } as any }) as any
     proxy._mergeStateFile = async () => true
     await proxy._hydratePeersFromStateFile()
@@ -7980,15 +7983,162 @@ for (const [back, step] of [[299_999, 'almost'], [300_000, 'exactly'], [300_001,
       discovered(await enriched())
       wash = !washFirst
       t.mock.timers.setTime(NOW - back)
-      // The node would use its complete read for two minutes: a wash verdict with the time of its next read.
-      const report = washFirst ? await enriched() : { ...announcedSeller(1_000, {}), onChainWashFlagged: true, onChainWashFetchedAt: node._chainReadClock.start(), onChainReputationScore: 0 }
-      discovered(report)
+      // The node would use its complete read for two minutes.
+      node._onChainStatsCache.clear()
+      discovered(await enriched())
       for (const peer of [seller(), reloaded(seller())[0]!]) {
         assert.deepEqual([peer.onChainWashFlagged, peer.onChainReputationScore! > 0], [!washFirst, washFirst], `wash first: ${washFirst}`)
       }
     }
   })
 }
+
+/**
+ * A node whose reads of one `kind` find a penalty (a wash or a DIFF verdict) or, when not `penalized`, that all is well.
+ * A read ends once the `gate` it started with opens, and takes `takes` ms.
+ */
+function penalizingNode(t: TestContext, kind: 'trust' | 'verdict') {
+  const rpc = { penalized: false, fails: false, started: 0, takes: 0, gate: undefined as Promise<void> | undefined }
+  const node = new AntseedNode({ role: 'buyer' }) as any
+  const answered = async (): Promise<boolean> => {
+    const { penalized, fails, gate } = rpc
+    rpc.started += 1
+    await gate
+    if (rpc.takes > 0) t.mock.timers.setTime(Date.now() + rpc.takes)
+    if (fails) throw new Error('RPC unavailable')
+    return penalized
+  }
+  node._trustSignalsClient = { readWithMisses: async ([address]: string[]) => {
+    const flagged = kind === 'trust' && await answered()
+    return { signals: new Map(flagged ? [] : [[address, goodSignals]]), unregistered: new Set<string>(), ...(flagged ? { washOnly: new Map([[address, {}]]) } : {}) }
+  } }
+  const status = (diffCount: number, pointsMultiplierBps: number) => ({ sameCount: 1, diffCount, pointsMultiplierBps })
+  if (kind === 'verdict') node._verificationSignalsClient = { readServiceVerdicts: async () => new Map([[7, await answered()
+    ? { diff: ['gpt-4o'], same: [], agent: status(1, 9_000) } : { diff: [], same: ['gpt-4o'], agent: status(0, 12_000) }]]) }
+  const enriched = async () => { const peer = announcedSeller(1_000, offers('gpt-4o')); await node._enrichPeersWithOnChainStats([peer]); return peer }
+  const isPenalized = (peer: PeerInfo): boolean => kind === 'trust' ? peer.onChainReputationScore === 0 : hasLiveDiffVerdict(peer, 'gpt-4o') && !hasLiveSameVerdict(peer, 'gpt-4o')
+  return { rpc, enriched, isPenalized }
+}
+
+for (const back of [300_001, 600_000]) {
+  for (const takes of [1, 100]) {
+    test(`a saved chain read ${back} ms ahead of the clock does not hold back a read that takes ${takes} ms, also after another restart`, async (t) => {
+      for (const penalized of [true, false]) {
+        t.mock.timers.reset()
+        t.mock.timers.enable({ apis: ['Date'], now: NOW })
+        const saved = chainScored(announcedSeller(1_000, offers('gpt-4o')), { onChainWashFlagged: !penalized })
+        t.mock.timers.setTime(NOW - back)
+        const { discovered, seller } = await restartedFrom({ ...saved, lastSeen: Date.now() })
+        const { rpc, enriched, isPenalized } = penalizingNode(t, 'trust')
+        Object.assign(rpc, { penalized, takes })
+        discovered(await enriched())
+        assert.equal(isPenalized(seller()), penalized)
+        // A wash verdict alone leaves the rest of the last complete read.
+        assert.equal(seller().onChainPoolStakeAnts, 10)
+        t.mock.timers.setTime(NOW + 60 * 60_000)
+        rpc.fails = true
+        discovered(await enriched())
+        const again = await restartedFrom({ ...seller(), lastSeen: Date.now() })
+        for (const peer of [seller(), again.seller()]) assert.equal(isPenalized(peer), penalized)
+      }
+    })
+  }
+}
+
+for (const kind of ['trust', 'verdict'] as const) {
+  for (const penalized of [true, false]) {
+    test(`a ${kind} read that ${penalized ? 'finds' : 'clears'} a penalty stays when one started exactly 5 minutes ahead of it, before the clock was set back, ends last`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: NOW })
+      const { rpc, enriched, isPenalized } = penalizingNode(t, kind)
+      const { discovered, seller } = discoveringProxy()
+      let release = (): void => {}
+      Object.assign(rpc, { penalized: !penalized, gate: new Promise<void>((resolve) => { release = resolve }) })
+      const early = enriched()
+      while (rpc.started === 0) await new Promise((resolve) => setImmediate(resolve))
+      t.mock.timers.setTime(NOW - 300_000)
+      Object.assign(rpc, { penalized, gate: undefined })
+      const later = await enriched()
+      t.mock.timers.setTime(NOW - 299_900)
+      release()
+      const reports = [later, await early, await enriched()]
+      t.mock.timers.setTime(kind === 'trust' ? NOW + 60 * 60_000 : NOW + 5 * 60_000)
+      rpc.fails = true
+      for (const report of [...reports, await enriched()]) {
+        assert.equal(isPenalized(report), penalized)
+        discovered(report)
+        const again = await restartedFrom({ ...seller(), lastSeen: Date.now() })
+        for (const peer of [seller(), again.seller()]) assert.equal(isPenalized(peer), penalized)
+      }
+    })
+  }
+}
+
+/** Run `during` as if this process had started at `startedAt`. */
+async function withProcessStart(startedAt: number, during: () => Promise<void>): Promise<void> {
+  Object.defineProperty(performance, 'timeOrigin', { value: startedAt, configurable: true })
+  try {
+    await during()
+  } finally {
+    delete (performance as { timeOrigin?: number }).timeOrigin
+  }
+}
+
+for (const startedAt of [NOW - 301_000, NOW - 1_200_001]) {
+  test(`a saved DIFF penalty counts for 15 minutes from its own read when the clock was set back, in a process started ${NOW - startedAt} ms before that read`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const listing = announcedSeller(1_000, offers('gpt-4o'))
+    const saved = chainScored(listing, verdicts(9_000, NOW, ['gpt-4o']))
+    const plain = chainScored(listing).onChainReputationScore!
+    t.mock.timers.setTime(NOW - 300_000)
+    await withProcessStart(startedAt, async () => {
+      const { proxy, discovered } = await restartedFrom({ ...saved, lastSeen: Date.now() })
+      const current = (): PeerInfo => proxy._currentPeers()[0]
+      for (const [at, counts] of [[NOW - 300_000, true], [NOW + 600_000, true], [NOW + VERIFICATION_STATUS_STALE_MAX_MS - 1, true], [NOW + VERIFICATION_STATUS_STALE_MAX_MS, false]] as const) {
+        t.mock.timers.setTime(at)
+        // A refresh that could not read the chain.
+        discovered({ ...listing, lastSeen: at })
+        assert.equal(hasLiveDiffVerdict(current(), 'gpt-4o'), counts)
+        assert.equal(current().onChainVerificationStatus?.pointsMultiplierBps, counts ? 9_000 : undefined)
+        assert.equal(current().onChainReputationScore! < plain, counts)
+      }
+    })
+  })
+}
+
+test('a saved proof check keeps its own time in a process that started long before it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const claims = { verifications: portfolioClaim }
+  const saved = chainScored(announcedSeller(1_000, claims, verifiedIdentity(NOW)))
+  t.mock.timers.setTime(NOW - 1_000)
+  await withProcessStart(NOW - 8 * 86_400_000, async () => {
+    const { discovered, seller } = await restartedFrom({ ...saved, lastSeen: Date.now() })
+    assert.equal(seller().verificationResults?.checkedAtMs, NOW)
+    t.mock.timers.setTime(NOW)
+    discovered(announcedSeller(1_000, claims))
+    assert.equal(seller().trust?.identity?.score, saved.trust!.identity!.score)
+  })
+})
+
+test('a saved seller with deeply nested evidence or without readable prices does not cost the other saved sellers', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const row = persisted({ ...chainScored(announcedSeller(1_000, { verifications: portfolioClaim }, verifiedIdentity(NOW - 1_000)), verdicts(9_000, NOW, ['gpt-4o'])), lastSeen: NOW })
+  const other = { ...persisted({ ...chainScored(announcedSeller(1_000, {})), lastSeen: NOW }), peerId: 'b'.repeat(40) }
+  let nested: unknown = 1
+  for (let depth = 0; depth < 4_000; depth += 1) nested = [nested]
+  const { identityHistory } = row.verificationResults
+  const deep = { ...row, verificationResults: { ...row.verificationResults, identityHistory: { ...identityHistory, identities: [{ ...identityHistory.identities[0], projects: nested }] } } }
+  // Also as an older version saved it, without the verdicts by agent id.
+  const unpriced = [null, 'free', { services: null }, { services: { 'gpt-4o': null } }].flatMap((entry) =>
+    [row, { ...row, onChainAgentVerdicts: null }].map((saved) => ({ ...saved, providerPricing: { model: entry } })))
+  for (const broken of [deep, ...unpriced]) {
+    const { proxy, discovered, seller } = await startedWith([broken, other])
+    assert.equal(proxy._cachedPeers.length, 2)
+    assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), true)
+    assert.equal(seller().trust!.freeModels, null)
+    discovered(announcedSeller(2_000, { verifications: portfolioClaim }))
+    assert.equal(proxy._peersStatePatch().discoveredPeers.length, 2)
+  }
+})
 
 test('a saved seller with identity evidence of the wrong type does not cost the other saved sellers', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW })
