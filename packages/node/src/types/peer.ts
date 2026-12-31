@@ -60,6 +60,8 @@ export interface PeerInfo {
    * transient DHT staleness.
    */
   lastReachedAt?: number;
+  /** The `publicAddress` of the peer that answered at `lastReachedAt`: discovery can have moved it to another since. */
+  lastReachedAddress?: string;
   /** LLM providers this peer is offering (empty if buyer-only). */
   providers: string[];
   /** Protocol capabilities announced by the peer. */

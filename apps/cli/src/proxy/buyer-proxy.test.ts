@@ -6619,7 +6619,9 @@ function discoveringProxy(peers: PeerInfo[] = []) {
   proxy._mergeStateFile = async () => true
   proxy._cachedPeers = peers
   return {
+    proxy,
     discovered: (peer: PeerInfo): void => discovered([peer]),
+    sellers: (): PeerInfo[] => proxy._cachedPeers,
     seller: (): PeerInfo => proxy._cachedPeers[0],
     trust: (): number | null => proxy._modelTrust(proxy._cachedPeers[0], 'gpt-4o').trust,
   }
@@ -6773,8 +6775,11 @@ test('a seller is dialed where it was seen last, and a late report does not turn
   seller().lastReachedAt = now - 10_000
   seen(1_000, now - 20_000, second)
   assert.deepEqual(endpoint(), [first, undefined, now - 28_000])
+  // The same for a newer announcement, until it is seen after that.
   seen(3_000, now - 25_000, second)
-  assert.deepEqual(endpoint(), [second, undefined, now - 25_000])
+  assert.deepEqual([...endpoint(), seller().metadata?.timestamp], [first, undefined, now - 28_000, 3_000])
+  seen(3_000, now - 5_000, second)
+  assert.deepEqual(endpoint(), [second, undefined, now - 5_000])
 })
 
 for (const restarted of [false, true]) {
@@ -6866,6 +6871,97 @@ for (const restarted of [false, true]) {
       discovered({ ...early(), metadata: { ...early().metadata!, timestamp } })
       for (const peer of [seller(), savedAndLoaded(seller())[0]!]) assert.deepEqual(endpointOf(peer), [reachable, fallback, NOW - 500])
     }
+  })
+
+  for (const streamed of [false, true]) {
+    test(`a ${streamed ? 'streamed' : 'buffered'} answer from one endpoint does not hold the seller at another it was moved to meanwhile (${when})`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: NOW - 10_000 })
+      const answers = { providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } } } as Partial<PeerInfo>
+      const running = discoveringProxy()
+      running.discovered(sighting(2_000, NOW - 10_000, reachable, {}, answers))
+      const older = (lastSeen: number) => sighting(1_000, lastSeen, offline, {}, { discoveryAddress: fallback })
+      const whileAnswering = () => {
+        t.mock.timers.setTime(NOW - 5_000)
+        running.discovered(older(NOW - 5_000))
+        t.mock.timers.setTime(NOW - 1_000)
+      }
+      const streamAnswer = streamingSellerStub(['data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n', 'data: [DONE]\n\n'])
+      Object.assign(running.proxy._node, {
+        sendRequest: async (_peer: PeerInfo, request: { requestId: string }) => {
+          whileAnswering()
+          return jsonResponse(request.requestId, 200, { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
+        },
+        sendRequestStream: async (...args: Parameters<typeof streamAnswer>) => {
+          whileAnswering()
+          return streamAnswer(...args)
+        },
+      })
+      const res = await invokeProxy(running.proxy, makeProxyRequest({
+        headers: { 'x-antseed-pin-peer': running.seller().peerId, ...(streamed ? { accept: 'text/event-stream' } : {}) },
+        body: { model: 'gpt-4o', messages: [{ role: 'user', content: 'hi' }], ...(streamed ? { stream: true } : {}) },
+      }))
+      assert.equal(res.statusCode, 200)
+      // The seller answered, wherever it is dialed next.
+      assert.deepEqual([...endpointOf(running.seller()), running.seller().lastReachedAt], [offline, fallback, NOW - 5_000, NOW - 1_000])
+      const { discovered, seller } = goOn(running)
+      t.mock.timers.setTime(NOW)
+      discovered(sighting(2_000, NOW - 3_000, reachable))
+      // It was reached there after the other endpoint was seen again.
+      discovered(older(NOW - 2_000))
+      for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
+        assert.deepEqual([...endpointOf(peer), peer.lastReachedAt], [reachable, undefined, NOW - 3_000, NOW - 1_000])
+      }
+    })
+  }
+
+  test(`a late report of a newer announcement does not turn a reachable endpoint of the same payment contract back (${when})`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const contract = { sellerContract: 'c'.repeat(40) }
+    const running = discoveringProxy()
+    running.discovered(sighting(NOW - 60_000, NOW - 10_000, offline, contract))
+    const older = () => sighting(NOW - 65_000, NOW - 3_000, reachable, contract, { discoveryAddress: fallback })
+    running.discovered(older())
+    running.seller().lastReachedAt = NOW - 1_000
+    const { discovered, seller } = goOn(running)
+    for (const report of [sighting(NOW - 59_000, NOW - 8_000, offline, contract, { displayName: 'Renamed' }), older()]) {
+      discovered(report)
+      for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
+        assert.deepEqual([...endpointOf(peer), peer.displayName, peer.metadata?.timestamp], [reachable, fallback, NOW - 3_000, 'Renamed', NOW - 59_000])
+      }
+    }
+    // With another payment contract the endpoint seen before is not one for it.
+    discovered(sighting(NOW - 58_000, NOW - 7_000, offline, { sellerContract: 'd'.repeat(40) }))
+    assert.deepEqual([seller().publicAddress, seller().discoveryAddress, seller().metadata?.sellerContract], [offline, undefined, 'd'.repeat(40)])
+  })
+
+  test(`a contact from before the clock was set back does not hold back a new sighting once the clock comes near it (${when})`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW + 301_000 })
+    const first = () => sighting(NOW - 60_000, NOW + 300_500, offline, { sellerContract: 'c'.repeat(40) })
+    const latest = () => sighting(NOW - 60_000, NOW + 2_000, reachable, { sellerContract: 'd'.repeat(40) })
+    const known = () => {
+      t.mock.timers.setTime(NOW + 301_000)
+      const running = discoveringProxy()
+      running.discovered(first())
+      running.seller().lastReachedAt = NOW + 301_000
+      t.mock.timers.setTime(NOW)
+      return running
+    }
+    // Between the two the seller is seen elsewhere, or only another seller is.
+    for (const between of [sighting(NOW - 60_000, NOW, '198.51.100.30:14532', { sellerContract: 'e'.repeat(40) }), { ...makePeer('b', ['openai']), lastSeen: NOW }]) {
+      const running = known()
+      running.discovered(between)
+      const { discovered, sellers } = restarted ? discoveringProxy(running.sellers().flatMap(savedAndLoaded)) : running
+      t.mock.timers.setTime(NOW + 2_000)
+      discovered(latest())
+      const seller = sellers().find((peer) => peer.peerId === latest().peerId)!
+      assert.deepEqual([...endpointOf(seller), seller.metadata?.sellerContract], [reachable, undefined, NOW + 2_000, 'd'.repeat(40)])
+    }
+    if (!restarted) return
+    // Nothing is seen before the restart, so loading is what finds the times.
+    const { discovered, seller } = goOn(known())
+    t.mock.timers.setTime(NOW + 2_000)
+    discovered(latest())
+    assert.deepEqual([...endpointOf(seller()), seller().metadata?.sellerContract], [reachable, undefined, NOW + 2_000, 'd'.repeat(40)])
   })
 }
 
