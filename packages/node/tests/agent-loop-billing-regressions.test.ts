@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { boundedUsage, computeCostUsdc, usageForBilling } from '@antseed/buyer-core';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol';
@@ -23,8 +22,8 @@ import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import type { AntAgentDefinition } from '../../ant-agent/src/loader.js';
 import { connectionPair, wireFrames } from './helpers/framed-connection.js';
 import { fakeChannelChain } from './helpers/fake-channel-chain.js';
-import { toPeerId, type PeerInfo } from '../src/types/peer.js';
-import type { Identity } from '../src/p2p/identity.js';
+import type { PeerInfo } from '../src/types/peer.js';
+import { identityFromPrivateKeyHex, type Identity } from '../src/p2p/identity.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
@@ -42,14 +41,7 @@ const AGENT: AntAgentDefinition = {
   knowledge: [{ name: 'facts', description: 'Facts', content: 'The answer is 42.' }],
 };
 
-function makeIdentity(): Identity {
-  const wallet = new Wallet('0x' + randomBytes(32).toString('hex'));
-  return {
-    wallet,
-    peerId: toPeerId(wallet.address.slice(2).toLowerCase()),
-    privateKey: Buffer.from(wallet.privateKey.slice(2), 'hex'),
-  };
-}
+const makeIdentity = (): Identity => identityFromPrivateKeyHex(randomBytes(32).toString('hex'));
 
 function sse(events: [string | null, unknown][]): string {
   return events
@@ -907,8 +899,9 @@ describe('agent loop billing and framing regressions', () => {
     );
     await h.settle();
     const text = decoder.decode(res.body);
+    expect(res.statusCode).toBe(200);
     expect(text).not.toContain('antseed_');
-    expect(() => JSON.parse(text)).not.toThrow();
+    expect(JSON.parse(text)).toMatchObject({ choices: [{ message: { content: '42' } }] });
   });
 
   it('does not prepend callback-streamed round 1 JSON tool calls ahead of round 2 SSE', async () => {
@@ -956,6 +949,9 @@ describe('agent loop billing and framing regressions', () => {
     );
     await h.settle();
     const text = decoder.decode(res.body);
+    expect(res.statusCode).toBe(200);
     expect(text).not.toContain('antseed_');
+    const chunks = [...text.matchAll(/^data: (\{.*)$/gm)].map(([, json]) => JSON.parse(json!) as { choices: { delta: { content?: string } }[] });
+    expect(chunks.flatMap(({ choices }) => choices.map(({ delta }) => delta.content ?? '')).join('')).toBe('42');
   });
 });

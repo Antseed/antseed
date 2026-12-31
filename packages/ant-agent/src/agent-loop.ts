@@ -19,10 +19,12 @@ import {
   isInternal,
   TOOL_PREFIX,
   withoutAgentTools,
+  callsOnlyAgentTools,
+  stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createSseEventBuffer, isEventStream, parseSSEResponse, readEvent, type Item, type SseEventBuffer } from './sse-parser.js';
-import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
+import { createSseEventBuffer, eventText, isEventStream, isItem, parseSSEResponse, readEvent, resultOf, type Item, type SseEvent, type SseEventBuffer } from './sse-parser.js';
+import { AnswerEnd, hasInternalCall, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -104,8 +106,7 @@ function forwardChunkAsEvents(
  * Used during streaming to decide whether to forward events to the buyer. It reads the payloads the loop
  * runs tools from. Data that can't be read is not taken apart: a tool's name in it hides it.
  */
-function eventHasInternalToolCall(event: string, format: RequestFormat): boolean {
-  const { payloads, unreadable } = readEvent(event);
+function eventHasInternalToolCall({ payloads, unreadable }: SseEvent, format: RequestFormat): boolean {
   if (unreadable.includes(`"name":"${TOOL_PREFIX}`) || unreadable.includes(`"name": "${TOOL_PREFIX}`)) return true;
   return payloads.some((payload: Item) => {
     if (format === 'openai-responses') return hasInternalCall(payload);
@@ -114,6 +115,23 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
     const toolCalls = choices?.[0]?.delta?.tool_calls;
     return Array.isArray(toolCalls) && toolCalls.some(tc => isInternal(tc?.function));
   });
+}
+
+/**
+ * A Responses stream that calls only the agent's tools, but none that can run because they are cut off: `before` is
+ * what precedes the first of them, `end` the event that ends the answer without them. Undefined for any other call.
+ */
+function withoutCutCalls(body: Uint8Array, answer: Record<string, unknown>, format: RequestFormat): { before: string; end: string } | undefined {
+  if (format !== 'openai-responses' || !isEventStream(body) || !callsOnlyAgentTools(answer, format)) return undefined;
+  const buffer = createSseEventBuffer();
+  const events = [...buffer.push(body), ...buffer.flush()];
+  const reads = events.map(readEvent);
+  const last = reads.flatMap(({ payloads }) => payloads).find(({ type }) => type === 'response.completed' || type === 'response.incomplete');
+  const result = last && stripInternalToolCalls(resultOf(last), format);
+  return {
+    before: events.slice(0, reads.findIndex((read) => eventHasInternalToolCall(read, format))).join(''),
+    end: last ? eventText(String(last.type), isItem(last.response) ? { ...last, response: result } : result!) : '',
+  };
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
@@ -281,11 +299,11 @@ export async function runAgentLoopStream(
     if (!isDone) for (const event of eventBuffer.flush()) forwardEvent(event);
     return response;
   };
-  /** End the loop with a call's response. One without events, after the stream began, is delivered as events. One that `isHidden` in part still has to end its stream. */
-  const finish = (response: SerializedHttpResponse, end: AnswerEnd, isHidden = false, isRetry = false): SerializedHttpResponse => {
+  /** End the loop with a call's response. One without events, after the stream began, is delivered as events. One that `isHidden` in part still has to end its stream. `original` is what the upstream answered, if `response` is only a part of it. */
+  const finish = (response: SerializedHttpResponse, end: AnswerEnd, isHidden = false, isRetry = false, original = response): SerializedHttpResponse => {
     if (!streamHeaders || end.isUsed || (usage.calls === 0 && !isRetry)) {
       // The buyer checks the seller's signature against the headers its stream began with.
-      const result = usage.finish(streamHeaders ? { ...response, headers: streamHeaders } : response, end, isHidden);
+      const result = usage.finish(streamHeaders ? { ...response, headers: streamHeaders } : response, end, isHidden, original);
       if (end.jsonStart) {
         callbacks.onResponseStart({ ...end.jsonStart, body: new Uint8Array(0) });
         callbacks.onResponseChunk({ requestId: req.requestId, data: result.body, done: true });
@@ -293,7 +311,7 @@ export async function runAgentLoopStream(
       if (isHidden) callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       return result;
     }
-    return usage.finish({ ...end.deliver(response, !messageStartSent), headers: streamHeaders }, end, !isAnswer(response.body, format));
+    return usage.finish({ ...end.deliver(response, !messageStartSent), headers: streamHeaders }, end, false, response);
   };
   /** What of a call's event the buyer may see. */
   const visible = (event: string): string => (format === 'openai-responses' ? withoutAgentRequest(event, buyerInstructions) : event);
@@ -308,9 +326,11 @@ export async function runAgentLoopStream(
     let end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
     let isHidden = false;
     const forwardEvent = (event: string): void => {
-      isHidden ||= !isLast && eventHasInternalToolCall(event, format);
       if (isHidden) return;
-      if (isStart(event)) {
+      const read = readEvent(event);
+      isHidden = !isLast && eventHasInternalToolCall(read, format);
+      if (isHidden) return;
+      if (isStart(read)) {
         if (messageStartSent) return;
         messageStartSent = true;
       }
@@ -357,8 +377,11 @@ export async function runAgentLoopStream(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      // Suppressed chunks and still done: an internal tool call next to one of the buyer's, for example.
-      const response = finish(streamResponse, end, isHidden);
+      // Suppressed chunks and still done: an internal tool call that is cut off or next to one of the buyer's.
+      const cut = withoutCutCalls(streamResponse.body, responseBody, format);
+      if (cut && isHidden && cut.end) end.event(visible(cut.end));
+      const shown = cut && !isHidden ? { ...streamResponse, body: encoder.encode(cut.before + visible(cut.end)) } : streamResponse;
+      const response = finish(shown, end, isHidden, false, streamResponse);
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
       return response;
     }

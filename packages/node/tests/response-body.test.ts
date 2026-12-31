@@ -90,6 +90,32 @@ describe('ExposedSseStream', () => {
     }
   });
 
+  it.each(['\n', '\r\n', '\r'])('prices a report next to a data line that is not JSON as it is billed (line end %j)', (eol) => {
+    const start = '{"type":"message_start","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":200,"output_tokens":1,"cost":0.5}}}';
+    const end = 'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\n';
+    for (const lines of [['note', start], ['note', start, 'more'], ['note', '{"type":"ping"}', start], ['note', start, '[DONE]']]) {
+      const text = `event: message_start\n${lines.map((line) => `data: ${line}\n`).join('')}\n${end}`.replaceAll('\n', eol);
+      for (const size of [text.length, 7]) {
+        const stream = new ExposedSseStream(cost);
+        const out: string[] = [];
+        const bytes = encode(text);
+        for (let i = 0; i < bytes.length; i += size) out.push(decode(stream.push(bytes.slice(i, i + size))));
+        out.push(decode(stream.flush()));
+        const sent = out.join('');
+        // The reader both sides bill by knows no bare CR.
+        const billed = parseResponseUsage(encode(sent.replace(/\r(?!\n)/g, '\n')));
+        expect(billed).toMatchObject({ freshInputTokens: 1000, cachedInputTokens: 200, outputTokens: 20 });
+        const shown = [...sent.matchAll(/"estimated_cost":([\d.e-]+)/g)].map(([, value]) => Number(value));
+        expect(shown).toHaveLength(2);
+        expect(shown.at(-1)).toBeCloseTo(cost(billed), 12);
+        // Everything else arrives as it was, without the upstream's own cost.
+        expect(sent).not.toContain('"cost"');
+        for (const line of lines.filter((each) => each !== start)) expect(sent).toContain(`data: ${line}${eol}`);
+        expect(sent.split(eol)).toHaveLength(text.split(eol).length);
+      }
+    }
+  });
+
   it('sends a single-line event as soon as its line ends', () => {
     const stream = new ExposedSseStream(cost);
     expect(decode(stream.push(encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n')))).toBe('data: {"choices":[{"delta":{"content":"ok"}}]}\n');

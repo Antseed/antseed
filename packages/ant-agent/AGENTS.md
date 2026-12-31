@@ -37,6 +37,8 @@
 - Every call that completes adds what `usageForBilling` counts for it, which for a chat call without a usage report is an estimate: of a tool round from the request the upstream got, of the answer from the buyer's request. A call that breaks off or fails adds nothing.
 - A usage report that is sent while its call goes on is marked `estimated`, because the call can still fail and buyer and seller bill the largest report that is not an estimate. That includes the one in `message_start`, so the last report of a Messages stream always has the input too.
 - A call that names no content type is held until its first text tells JSON from events (`streamCall` in `src/agent-loop.ts`): JSON waits for the outcome of the call and is never forwarded as it comes.
+- A Responses call of the agent's tool that is cut off (`status: incomplete`, or arguments that are not JSON) never runs, and never goes into the next request: an upstream refuses a call without a result. If no other call can run, the answer ends as the upstream ended it, without that call (`withoutCutCalls`).
+- Count what the upstream answered, not what the buyer sees of it: a call of the agent's tool that is stripped from the answer was generated too (`original` in `LoopUsage.finish`).
 - When the loop ends an open stream with a failure of its own, it returns a status of 400 or more. The node charges nothing for that, and signs the status the stream began with.
 - In OpenAI format the system `content` is assumed to be a string; a content-parts array becomes `[object Object]`.
 - Manifest tools run seller-supplied code in the seller process via `import()`.

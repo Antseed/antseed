@@ -750,6 +750,140 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
+  /** `inner`, and the bodies of the requests it gets. */
+  function recording(inner: Provider): { inner: Provider; requests: Record<string, unknown>[] } {
+    const requests: Record<string, unknown>[] = [];
+    const record = (req: SerializedHttpRequest) => { requests.push(JSON.parse(decoder.decode(req.body)) as Record<string, unknown>); };
+    return {
+      requests,
+      inner: {
+        ...inner,
+        handleRequest: (req) => { record(req); return inner.handleRequest(req); },
+        handleRequestStream: (req, callbacks) => { record(req); return inner.handleRequestStream!(req, callbacks); },
+      },
+    };
+  }
+
+  /** A Responses stream that names its output only in the event that ends it, and the same result as JSON. */
+  const RESPONSES_USAGE = { input_tokens: 1000, output_tokens: 20 };
+  const endOnly = (status: string, output: unknown[]) => sse([[`response.${status}`, { type: `response.${status}`, response: { id: 'r1', status, output, usage: RESPONSES_USAGE } }]]);
+  const resultJson = (status: string, output: unknown[]) => JSON.stringify({ id: 'r1', status, output, usage: RESPONSES_USAGE });
+  const factsCall = { type: 'function_call', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' };
+
+  it('a Responses request with a text as its input keeps that text after a tool round', async () => {
+    const req = makeReq(PATHS.responses);
+    req.body = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, input: 'What is 2+2?' }));
+    for (const isStream of [true, false]) {
+      const { inner, requests } = recording(scripted(isStream ? [{ body: endOnly('completed', [factsCall]) }, { body: responsesAnswer }] : [{ body: resultJson('completed', [factsCall]) }, { body: jsonAnswerOf.responses }]));
+      const provider = new AntAgentProvider(inner, agent);
+      const returned = isStream ? await provider.handleRequestStream!(req, { onResponseStart: () => {}, onResponseChunk: () => {} }) : await provider.handleRequest(req);
+      expect(decoder.decode(returned.body)).toContain('It is 42.');
+      expect(requests).toHaveLength(2);
+      expect(requests[0]!.input).toBe('What is 2+2?');
+      expect(requests[1]!.input).toEqual([
+        { role: 'user', content: 'What is 2+2?' },
+        factsCall,
+        { type: 'function_call_output', call_id: 'call_1', output: 'The answer is 42.' },
+      ]);
+    }
+  });
+
+  const lookup = vi.fn(() => 'It is 42.');
+  const withLookup: AntAgentDefinition = { ...agent, tools: [{ name: 'lookup', description: 'Look something up', parameters: {}, execute: lookup }] };
+  const lookupCall = { type: 'function_call', call_id: 'call_1', name: 'antseed_lookup', arguments: '{"word":"answer"}' };
+  const CUT_CALLS = [
+    ['is marked incomplete and cut off', 'incomplete', { ...lookupCall, status: 'incomplete', arguments: '{"word":"ans' }],
+    ['is marked incomplete with whole arguments', 'incomplete', { ...lookupCall, status: 'incomplete' }],
+    ['is still in progress', 'incomplete', { ...lookupCall, status: 'in_progress' }],
+    ['is cut off without a mark', 'incomplete', { ...lookupCall, arguments: '{"word":' }],
+    ['has no readable arguments in a completed answer', 'completed', { ...lookupCall, status: 'completed', arguments: '{word}' }],
+  ] as const;
+
+  it.each(CUT_CALLS)('a Responses call of the agent\'s tool that %s does not run, and the answer ends as the upstream ended it', async (_name, status, call) => {
+    lookup.mockClear();
+    const text = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'It is' }] };
+    const said = sse([['response.created', { type: 'response.created', response: { id: 'r1', status: 'in_progress', output: [] } }], ['response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, delta: 'It is' }]]);
+    const byItem = sse([['response.output_item.added', { type: 'response.output_item.added', output_index: 1, item: { ...call, arguments: '', status: 'in_progress' } }], ['response.output_item.done', { type: 'response.output_item.done', output_index: 1, item: call }]]);
+    for (const body of [said + endOnly(status, [text, call]), said + byItem + endOnly(status, [text, call])]) {
+      for (const rounds of [0, 1]) {
+        const specs = [...(rounds ? [responsesOf(lookupCall)] : []), body];
+        for (const inner of [scripted(specs.map((each) => ({ body: each }))), returning(specs)]) {
+          const { inner: recorded, requests } = recording(inner);
+          const req = makeReq(PATHS.responses);
+          const chunks: Uint8Array[] = [];
+          let ends = 0;
+          const returned = await new AntAgentProvider(recorded, withLookup).handleRequestStream!(req, { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); if (chunk.done) ends += 1; } });
+          const seen = decoder.decode(returned.body);
+          expect(requests).toHaveLength(rounds + 1);
+          expect(lookup).toHaveBeenCalledTimes(rounds);
+          expect(seen).toContain('"delta":"It is"');
+          expect(seen).not.toContain('antseed_');
+          expect(seen.match(/^event: response\.(completed|incomplete)$/gm)).toEqual([`event: response.${status}`]);
+          const last = JSON.parse(seen.trimEnd().split('\n').at(-1)!.slice('data: '.length)) as { response: unknown };
+          expect(last.response).toMatchObject({ status, output: [text], usage: RESPONSES_USAGE });
+          expect(cost(req.body, returned.body)).toBe(3300);
+          if (chunks.length > 0) expect(decoder.decode(Buffer.concat(chunks))).toBe(seen);
+          expect(ends).toBe(chunks.length > 0 ? 1 : 0);
+          lookup.mockClear();
+        }
+      }
+    }
+    // The buffered loop, which returns the answer as JSON.
+    const { inner, requests } = recording(scripted([{ body: resultJson(status, [text, call]) }]));
+    const { body } = await new AntAgentProvider(inner, withLookup).handleRequest(makeReq(PATHS.responses));
+    expect(requests).toHaveLength(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(JSON.parse(decoder.decode(body))).toEqual({ id: 'r1', status, output: [text], usage: RESPONSES_USAGE });
+  });
+
+  it.each(['completed', undefined])('a Responses call of the agent\'s tool with whole arguments runs (status: %s), and one cut off next to it is not asked about', async (status) => {
+    const call = { ...lookupCall, ...(status ? { status } : {}) };
+    const cut = { ...lookupCall, call_id: 'call_2', status: 'incomplete', arguments: '{"wo' };
+    for (const output of [[call], [call, cut]]) {
+      lookup.mockClear();
+      const { inner, requests } = recording(scripted([{ body: endOnly('incomplete', output) }, { body: responsesAnswer }]));
+      const returned = await new AntAgentProvider(inner, withLookup).handleRequestStream!(makeReq(PATHS.responses), { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(lookup.mock.calls).toEqual([[{ word: 'answer' }]]);
+      expect(decoder.decode(returned.body)).toContain('It is 42.');
+      // Every call in the next request has its result.
+      expect((requests[1]!.input as unknown[]).slice(1)).toEqual([call, { type: 'function_call_output', call_id: 'call_1', output: 'It is 42.' }]);
+    }
+  });
+
+  it('a call of the buyer\'s tool that is cut off still ends the loop', async () => {
+    lookup.mockClear();
+    const { inner, requests } = recording(scripted([{ body: resultJson('incomplete', [lookupCall, { type: 'function_call', call_id: 'call_2', name: 'get_weather', status: 'incomplete', arguments: '{"ci' }]) }]));
+    const { body } = await new AntAgentProvider(inner, withLookup).handleRequest(makeReq(PATHS.responses));
+    expect(requests).toHaveLength(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(decoder.decode(body)).toContain('get_weather');
+  });
+
+  it('a late chat JSON answer without usage costs the same streamed as buffered, with the call of the agent\'s tool that the buyer does not see', async () => {
+    const buyerCall = { id: 'call_2', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Paris"}' } };
+    const hiddenCall = { ...chatTool, function: { name: 'antseed_load_knowledge', arguments: JSON.stringify({ name: 'facts '.repeat(200) }) } };
+    const answerOf = (calls: unknown[]) => JSON.stringify({ id: 'c9', object: 'chat.completion', model: 'test-model', choices: [{ index: 0, message: { role: 'assistant', content: 'Let me look.', tool_calls: calls }, finish_reason: 'tool_calls' }] });
+    const outputOf = async (calls: unknown[]) => {
+      const req = makeReq(PATHS.chat);
+      const buffered = await new AntAgentProvider(scripted([{ body: jsonRound }, { body: answerOf(calls) }]), agent).handleRequest(req);
+      const expected = usageIn(req, buffered.body);
+      for (const inner of [scripted([{ body: chatRound }, { body: answerOf(calls), stream: false }]), streamingJson([{ body: chatRound, type: SSE }, { body: answerOf(calls) }])]) {
+        const { returned, received, text, ends } = await run(inner, PATHS.chat);
+        expect(usageIn(req, received)).toEqual(expected);
+        expect(usageIn(req, returned.body)).toEqual(expected);
+        expect(text).toContain('get_weather');
+        expect(text).not.toContain('antseed_');
+        // The count comes in an event like the others of its stream.
+        const events = [...text.matchAll(/^data: (\{.*)$/gm)].map(([, json]) => JSON.parse(json!) as Record<string, unknown>).filter(({ id }) => id === 'c9');
+        expect(events.at(-1)).toMatchObject({ object: 'chat.completion.chunk', model: 'test-model', choices: [], usage: { completion_tokens: expected.outputTokens } });
+        expect(ends).toBe(1);
+      }
+      return expected.outputTokens;
+    };
+    // The hidden call's text counts too: about 1,200 characters.
+    expect(await outputOf([buyerCall, hiddenCall]) - await outputOf([buyerCall])).toBeGreaterThan(200);
+  });
+
   const bothTools = jsonOf({ role: 'assistant', content: null, tool_calls: [chatTool, { ...chatTool, id: 'call_2', function: { name: 'get_weather', arguments: '{}' } }] }, 'tool_calls');
   it.each([
     ['at the round limit', [{ body: jsonRound }, { body: jsonRound }], 1, '"finish_reason":"stop"'],

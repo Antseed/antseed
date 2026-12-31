@@ -1,5 +1,5 @@
 import { extractUsage, type TokenUsage } from '@antseed/api-adapter';
-import { UsageTally } from '@antseed/buyer-core/response-usage';
+import { readEventData, UsageTally } from '@antseed/buyer-core/response-usage';
 
 /**
  * A response body's cost is the seller's own: whatever an upstream API says
@@ -85,7 +85,8 @@ const LINE_END = /\r\n|\r|\n/g;
  * Rewrites a server-sent event stream as it passes, so events keep flowing as
  * they arrive; a line split across chunks waits for its end. An event whose
  * JSON spans several `data:` lines (joined with newlines, as SSE defines) is
- * held until the blank line that ends it, then rewritten whole.
+ * held until the blank line that ends it, then rewritten whole, and so is one
+ * with data that is not JSON: it is read like the bill reads it (`readEventData`).
  * Usage can arrive in parts (Anthropic sends input counts at the start and
  * output counts at the end), so each usage event is priced on what the seller
  * would bill for the stream up to there (`UsageTally`).
@@ -159,25 +160,32 @@ export class ExposedSseStream {
     return [this._rewrite(parsed) ? dataLine(parsed, line) : line];
   }
 
-  /** A held event, its data lines joined and rewritten as one when they form JSON. A `[DONE]` next to them is no part of it and stays. */
+  /** A held event with each JSON value in its data rewritten in one line. A `[DONE]` or other text next to them stays. */
   private _event(lines: SseLine[]): SseLine[] {
     const data = lines.filter((line) => line.text.startsWith('data:') && dataValue(line.text).trim() !== '[DONE]');
-    const parsed = parseJson(data.map((line) => dataValue(line.text)).join('\n'));
-    if (parsed === undefined || !this._rewrite(parsed)) return lines;
-    const { eol } = data[data.length - 1]!;
-    const merged = new Set(data);
-    const hasOtherLineAfter = lines.slice(lines.indexOf(data[0]!)).some((line) => !merged.has(line));
-    return lines.flatMap((line) => {
-      // The merged line ends the way the event's data did, or its first line if another line stays after it.
-      if (line === data[0]) return [dataLine(parsed, { ...line, eol: hasOtherLineAfter ? line.eol : eol })];
-      return merged.has(line) ? [] : [line];
-    });
+    let out = lines;
+    for (const { value, lines: indexes } of readEventData(data.map((line) => dataValue(line.text)))) {
+      if (this._rewrite(value)) out = replaceLines(out, indexes.map((index) => data[index]!), value);
+    }
+    return out;
   }
 
   private _rewrite(parsed: unknown): boolean {
     this._billed.add(parsed);
     return rewrite(parsed, this._cost, this._billed.usage);
   }
+}
+
+/** `lines` with `value` in place of the data lines it was `written` in. */
+function replaceLines(lines: SseLine[], written: SseLine[], value: unknown): SseLine[] {
+  const merged = new Set(written);
+  const [first] = written;
+  const hasOtherLineAfter = lines.slice(lines.indexOf(first!)).some((line) => !merged.has(line));
+  return lines.flatMap((line) => {
+    // The merged line ends the way the data did, or its first line if another line stays after it.
+    if (line === first) return [dataLine(value, hasOtherLineAfter ? line : written.at(-1)!)];
+    return merged.has(line) ? [] : [line];
+  });
 }
 
 function toBytes(lines: SseLine[]): Uint8Array {

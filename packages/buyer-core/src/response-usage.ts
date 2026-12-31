@@ -107,20 +107,29 @@ function parseJson(payload: string): unknown {
 }
 
 /**
+ * The JSON values in the data lines of one event, `[DONE]` left out, each with the indexes of the lines it
+ * is written in. The lines are joined with "\n" into one payload, as the SSE spec says. Lines that do not
+ * join into JSON are read one by one: a stream written with no blank lines between its events, or JSON next
+ * to other text. Lines that are not JSON either are left out.
+ */
+export function readEventData(dataLines: readonly string[]): { value: unknown; lines: number[] }[] {
+  const joined = dataLines.length > 1 ? parseJson(dataLines.join('\n')) : NOT_JSON;
+  if (joined !== NOT_JSON) return [{ value: joined, lines: [...dataLines.keys()] }];
+  return dataLines.map((line, index) => ({ value: parseJson(line), lines: [index] })).filter(({ value }) => value !== NOT_JSON);
+}
+
+/**
  * The events of a server-sent event stream, read the same way by the buyer
- * and the seller. The data lines of one event are joined with "\n" into one
- * payload, as the SSE spec says. Lines that do not join into JSON are read one
- * by one: a stream written with no blank lines between its events. Data that
- * is not JSON, such as `[DONE]`, is left out.
+ * and the seller: `readEventData` reads the data of each. Data that is not
+ * JSON, such as `[DONE]`, is left out.
  */
 export function* readStreamEvents(text: string): Generator<StreamEvent> {
   let names: string[] = [];
   let dataLines: string[] = [];
   let allDataLines: string[] = [];
   const takeEvent = (closed: boolean): StreamEvent | null => {
-    const joined = dataLines.length > 1 ? parseJson(dataLines.join('\n')) : NOT_JSON;
     const event = names.length > 0 || dataLines.length > 0
-      ? { names, values: joined === NOT_JSON ? dataLines.map(parseJson).filter((value) => value !== NOT_JSON) : [joined], data: allDataLines.join('\n'), closed }
+      ? { names, values: readEventData(dataLines).map(({ value }) => value), data: allDataLines.join('\n'), closed }
       : null;
     names = [];
     dataLines = [];

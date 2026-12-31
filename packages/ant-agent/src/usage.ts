@@ -70,9 +70,8 @@ export const withoutAgentRequest = (event: string, instructions: unknown): strin
 }).text;
 
 /** Whether an SSE event opens an answer, by its own name or type: its text can quote either. */
-export function isStart(event: string): boolean {
+export function isStart({ names, payloads }: SseEvent): boolean {
   const isOpening = (type: unknown): boolean => type === 'message_start' || type === 'response.created';
-  const { names, payloads } = readEvent(event);
   return isOpening(names.at(-1)) || (payloads.length > 0 && payloads.every(({ type }) => isOpening(type)));
 }
 
@@ -216,8 +215,8 @@ export class LoopUsage {
     this._outputLimit = requestedMaxOutputTokens(_buyerRequestBody);
   }
 
-  /** Count a call if it completed. `requestBody` is what a call without a usage report is estimated from. Returns the payload with its last report, or its last payload. */
-  add(response: SerializedHttpResponse, requestBody: Uint8Array): Json | undefined {
+  /** Count a call if it completed. `requestBody` is what a call without a usage report is estimated from. Returns its payloads then. */
+  add(response: SerializedHttpResponse, requestBody: Uint8Array): Json[] | undefined {
     this.calls += 1;
     const text = withLineFeeds(decoder.decode(response.body));
     const payloads = completedCall(response.statusCode, text, this._format);
@@ -226,7 +225,7 @@ export class LoopUsage {
     const { written, reasoning } = partsOf(usage, reportsIn(payloads), this._format);
     const sum = this._sum;
     this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens, reasoning: sum.reasoning + reasoning };
-    return payloads.filter(usageHolder).pop() ?? payloads.at(-1);
+    return payloads;
   }
 
   /** Whether the buyer pays for a tool round and an answer after it, each as long as the request allows. The limit of a call is never lowered: any call can be the answer. */
@@ -280,12 +279,14 @@ export class LoopUsage {
     return end;
   }
 
-  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, which loses its calls of the agent's tools. There is no sum if the answer `isHidden` or only calls those, or if it is the only call and every report of its stream was sent as it came. A stream returns what was forwarded, or itself with the sum if the provider did not send it. */
-  finish(response: SerializedHttpResponse, sentEnd?: AnswerEnd, isHidden = false): SerializedHttpResponse {
+  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, which loses its calls of the agent's tools. There is no sum if the answer `isHidden` or only calls those, or if it is the only call and every report of its stream was sent as it came. A stream returns what was forwarded, or itself with the sum if the provider did not send it. `original` is what the upstream answered, if `response` is made from it: that is what counts, also the part that the buyer does not see. */
+  finish(response: SerializedHttpResponse, sentEnd?: AnswerEnd, isHidden = false, original = response): SerializedHttpResponse {
     const end = !sentEnd?.isUsed && response.statusCode < 400 && isEventStream(response.body) ? this._returnedStream(response) : sentEnd;
     // Also after rounds that all failed: the buyer may have seen what they reported.
     const isSum = this._needsSum || this.calls > 0;
-    const report = isSum && !isHidden && isAnswer(response.body, this._format) ? this.add(response, this._buyerRequestBody) : undefined;
+    const counted = isSum && !isHidden && isAnswer(original.body, this._format) ? this.add(original, this._buyerRequestBody) : undefined;
+    const payloads = counted && original !== response ? eventsOf(decoder.decode(response.body)).flatMap((event) => event.payloads) : counted;
+    const report = payloads?.filter(usageHolder).pop() ?? payloads?.at(-1);
     const { fresh, cached, output } = this._sum;
     const total = report && fresh + cached + output > 0 ? this._bounded(this._sum) : undefined;
     const answer = parseObject(response.body);

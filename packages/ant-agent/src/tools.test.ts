@@ -240,6 +240,30 @@ describe('inspectResponse', () => {
   });
 });
 
+describe('a tool call that is cut off', () => {
+  const call = (over: Record<string, unknown> = {}) => ({ type: 'function_call', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{"name":"faq"}', ...over });
+
+  it.each([
+    [{ status: 'incomplete' }], [{ status: 'in_progress' }], [{ arguments: '{"name":' }], [{ arguments: '' }],
+  ])('does not run (Responses, %j)', (over) => {
+    expect(inspectResponse({ status: 'incomplete', output: [call(over)] }, 'openai-responses').type).toBe('done');
+  });
+
+  it.each([
+    [{ status: 'completed' }, 'incomplete'], [{}, 'incomplete'], [{ arguments: undefined }, 'completed'],
+    // An upstream can leave out the event that completes the call.
+    [{ status: 'in_progress' }, 'completed'],
+  ])('runs if it is whole (Responses, %j, %s)', (over, status) => {
+    expect(inspectResponse({ status, output: [call(over)] }, 'openai-responses').type).toBe('continue');
+  });
+
+  it('ends the loop if it is the buyer\'s, next to a whole one of the agent\'s', () => {
+    expect(inspectResponse({ status: 'incomplete', output: [call(), call({ call_id: 'call-2', name: 'buyer_search', arguments: '{"q' })] }, 'openai-responses').type).toBe('done');
+    const tool_calls = [{ id: 'tc1', function: { name: 'antseed_load_knowledge', arguments: '{}' } }, { id: 'tc2', function: { name: 'buyer_search', arguments: '{"q' } }];
+    expect(inspectResponse({ choices: [{ message: { tool_calls } }] }, 'openai').type).toBe('done');
+  });
+});
+
 describe('executeTools', () => {
   it('returns module content for valid knowledge load', async () => {
     const calls = [{ id: 'tc1', name: 'antseed_load_knowledge', arguments: { name: 'pricing' } }];
