@@ -1085,9 +1085,9 @@ export function normalizeOpenAIChatResponseBody(
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const thinkCloser = createLeakedThinkCloserFilter();
   const refusal = typeof message.refusal === 'string' ? message.refusal : '';
-  // A refusal is the model's answer: it is carried as text, as a streamed one is. One that is a part of the
-  // content ends what a leaked tag can open.
-  const parts = Array.isArray(message.content) ? message.content : [];
+  // A refusal is the model's answer: it is carried as text, as a streamed one is. One that is the content
+  // or a part of it ends what a leaked tag can open.
+  const parts = Array.isArray(message.content) ? message.content : [message.content];
   const refusedAt = parts.findIndex((part) => part?.type === 'refusal');
   const said = toStringContent(refusedAt < 0 ? message.content : parts.slice(0, refusedAt));
   const refused = refusedAt < 0 ? '' : toStringContent(parts.slice(refusedAt));

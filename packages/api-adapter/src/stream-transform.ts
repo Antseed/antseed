@@ -207,7 +207,8 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const thinkCloser = createLeakedThinkCloserFilter();
-  // Blanks refused behind a whole held tag: only more of the answer tells whether the tag goes.
+  // Blanks refused behind a whole held tag, which do not tell whether the tag goes. They wait for a refusal in
+  // words, a tool call or the end: sent between two deltas of the content, they would land inside its text.
   let heldRefusal = '';
   // The answer began, also when its text is still held: reasoning that comes later has no place before it.
   let answerBegan = false;
@@ -229,15 +230,14 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   const parser = createChatStreamParser({
     onText(delta, reasoned) {
       answerBegan = true;
-      const text = thinkCloser.push(delta, reasoned);
-      emitText(text);
-      if (text.length > 0) releaseHeld(true);
+      emitText(thinkCloser.push(delta, reasoned));
     },
     // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
     onRefusal(delta) {
       answerBegan = true;
+      const waits = heldRefusal.length > 0 || thinkCloser.held() === 'tag';
       heldRefusal += delta;
-      if (heldRefusal.trim().length > 0 || thinkCloser.held() !== 'tag') releaseHeld(true);
+      if (!waits || heldRefusal.trim().length > 0) releaseHeld(true);
     },
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());
