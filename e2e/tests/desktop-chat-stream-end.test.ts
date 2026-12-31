@@ -412,6 +412,9 @@ describe('Desktop chat: how a streamed answer ended', () => {
     { error: { message: ['HTTP 503: server_error', 'invalid input'] } },
     { error: { message: ['HTTP 503: overloaded', 'invalid input'] } },
     { error: { message: ['HTTP 503: 超时', 'invalid input'] } },
+    { message: 'HTTP 403: rateLimitExceeded', error: { message: ['Daily quota exceeded: invalid input'] } },
+    { message: 'HTTP 403: RATE_LIMIT_EXCEEDED', error: { message: ['invalid input'] } },
+    { message: 'HTTP 403 Forbidden (HTTP 503)', error: { message: ['invalid input'] } },
   ]) for (const client of ['anthropic-messages', 'openai-responses'] as const) {
     it(`${client}, translated from openai-chat-completions: half, then ${JSON.stringify(failure)}: one request, and the message`, async () => {
       const { text } = ANSWERS['openai-chat-completions'];
@@ -423,7 +426,7 @@ describe('Desktop chat: how a streamed answer ended', () => {
     });
   }
 
-  for (const [status, message] of [['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 FORBIDDEN'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Access-denied'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden (403)'], ['the server is busy', 'HTTP/1.1 401 Unauthorized']] as const) for (const client of ['anthropic-messages', 'openai-responses'] as const) {
+  for (const [status, message] of [['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 FORBIDDEN'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Access-denied'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden (403)'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden (HTTP 408)'], ['the server is busy', 'HTTP/1.1 401 Unauthorized']] as const) for (const client of ['anthropic-messages', 'openai-responses'] as const) {
     it(`${client}, translated from openai-chat-completions: half, then ${message} beside ${status}: one request, and the message`, async () => {
       const { text } = ANSWERS['openai-chat-completions'];
       const usage = 'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\n';
@@ -441,6 +444,9 @@ describe('Desktop chat: how a streamed answer ended', () => {
       { error: ['HTTP 503 / HTTP 503'] },
       { error: ['HTTP 503 (503)'] },
       { error: ['HTTP 503: timeout'] },
+      { error: ['HTTP 403: timeout'] },
+      { message: 'HTTP 403: RATE_LIMIT_EXCEEDED', error: { message: [] } },
+      { message: 'HTTP 403: RATE_LIMIT_EXCEEDED', error: { message: '' } },
       { error: { error: 'server_error' } },
       { error: ['HTTP/503'] },
       { error: { error: 'upstream/timeout' } },

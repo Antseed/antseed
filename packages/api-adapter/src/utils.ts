@@ -1018,14 +1018,18 @@ const HTTP_STATUS = /(?<![\p{L}\p{N}])HTTP(?:\/\d+(?:\.\d+)?)?\s+(\d{3})(?![\p{L
 /** The statuses of a failure that may pass. One word beside such a status is a code too: `HTTP 503: timeout`. */
 const MAY_PASS = /^(?:408|429|5\d\d)$/;
 
+/** What names such a failure in any spelling: apps repeat a request on it, also beside a refusal, as in `HTTP 403: rateLimitExceeded`. */
+const REPEATED = /429|5\d\d|overload|rate.?limit|time.?out|terminated|unavailable|upstream.?connect|(?:server|internal|network|connection|returned).?(?:error|refused)/iu;
+
 /** What is left beside a status when it is one plain word, its reason: `HTTP 403 Forbidden`, not `HTTP 503: server_error`. */
 const REASON = /^[^\p{L}\p{N}]*\p{L}\p{Ll}*[^\p{L}\p{N}]*$/u;
 
-/** What a text shows beside the statuses in it, and what these say. */
+/** What a text shows beside the statuses in it, and what it says with them: a refusal only when nothing in it makes apps repeat the request. */
 function readStatus(text: string): { rest: string; status: 'none' | 'refused' | 'may pass' } {
+  const shown = visible(text);
   let status: 'none' | 'refused' | 'may pass' = 'none';
-  const rest = visible(text).replace(HTTP_STATUS, (_, code: string) => {
-    if (status !== 'may pass') status = MAY_PASS.test(code) ? 'may pass' : 'refused';
+  const rest = shown.replace(HTTP_STATUS, (_, code: string) => {
+    if (status !== 'refused') status = MAY_PASS.test(code) || REPEATED.test(shown) ? 'may pass' : 'refused';
     return '';
   });
   return { rest, status };

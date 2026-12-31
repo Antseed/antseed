@@ -502,6 +502,9 @@ test('an empty chunk between a carriage return and its line feed keeps them one 
   assert.equal(bare.streamState, 'answered')
 })
 
+const choiceLine = (index: number, delta: object, finish: string | null) => `data: ${JSON.stringify({ choices: [{ index, delta, finish_reason: finish }] })}\n`
+const choiceStop = (index: number) => choiceLine(index, {}, 'stop')
+const twoHalves = choiceLine(0, { content: 'a' }, null) + choiceLine(1, { content: 'b' }, null)
 const chatLine = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n`
 
 test('a line-delimited stream, with no blank line between its JSON objects, is still judged on its text and finish reason', () => {
@@ -808,6 +811,12 @@ test('how a stream ended for its client', () => {
     ['one object per line, the last one cut', chatLine({ content: 'a' }) + chatLine({}, 'stop') + 'data: {"choices":[{"ind', 'cut_off'],
     ['one object per line, whole, with a blank line', chatLine({ content: 'a' }) + chatLine({}, 'stop') + '\n', 'unknown'],
     ['one object per line, whole, in two events', chatLine({ content: 'a' }) + chatLine({ content: 'b' }) + '\n' + chatLine({ content: 'c' }) + chatLine({}, 'stop') + done, 'unknown'],
+    ['one object per line, one choice of two finished', twoHalves + choiceStop(0) + '\n', 'cut_off'],
+    ['one object per line, one choice of two finished, with no blank line', twoHalves + choiceStop(0), 'cut_off'],
+    ['one object per line, one choice of two finished, and its end again', twoHalves + '\n' + choiceStop(0) + choiceStop(0) + '\n', 'cut_off'],
+    ['one object per line, one choice of two finished, and [DONE]', twoHalves + choiceStop(0) + '\n' + done, 'unknown'],
+    ['one object per line, both choices finished', twoHalves + choiceStop(0) + choiceStop(1) + '\n', 'unknown'],
+    ['one object per line, both choices finished in two events', twoHalves + choiceStop(0) + '\n' + choiceStop(1) + `data: ${JSON.stringify({ choices: [] })}\n\n`, 'unknown'],
     ['one object per line, another format', 'data: {"progress":1}\ndata: {"progress":2}\n\n', 'unknown'],
     ['two objects in one event of a whole stream', half + chatLine({ content: 'a' }) + chatLine({ content: 'b' }) + '\n' + stop + done, 'cut_off'],
     ['a named event without its closing brace', 'event: response.output_text.delta\ndata: {"delta":"half"\n\n', 'cut_off'],

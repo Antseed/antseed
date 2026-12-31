@@ -353,10 +353,11 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     { error: { message: '\u200b' }, message: 'upstream/timeout' },
     { error: { message: '\u200b' }, message: 'HTTP/1.1 503' },
     { error: { message: ['HTTP/1.1 503'] }, message: 'upstream/timeout' },
-    ...['HTTP/1.1 503', 'HTTP 503', 'HTTP/2 502', 'HTTP/1.1\u00a0503.', 'HTTP 503!', '(HTTP 503)', 'HTTP 503: server_error', 'HTTP 503 / HTTP 503', 'HTTP 503 (503)', '502 503', 'HTTP 503: timeout', 'HTTP 503: TIMEOUT', 'HTTP 503: 超时', 'HTTP 429 overloaded', 'HTTP/2\u200b 502\ufe0f'].map((status) => ({ error: [status] })),
+    ...['HTTP/1.1 503', 'HTTP 503', 'HTTP/2 502', 'HTTP/1.1\u00a0503.', 'HTTP 503!', '(HTTP 503)', 'HTTP 503: server_error', 'HTTP 503 / HTTP 503', 'HTTP 503 (503)', '502 503', 'HTTP 503: timeout', 'HTTP 503: TIMEOUT', 'HTTP 503: 超时', 'HTTP 429 overloaded', 'HTTP 403: timeout', 'HTTP/2\u200b 502\ufe0f'].map((status) => ({ error: [status] })),
     ...['\u000b', '\f', '\t', '\r\n', '\u00a0', '\ufeff'].map((blank) => ({ error: [`upstream/${blank}timeout`], message: ['invalid_prompt'] })),
     ...['\ufe0f', '\u0301', ' ⚠️', '…'].map((mark) => ({ error: [`upstream/timeout${mark}`] })),
     { error: ['server\ufefferror'] },
+    ...['rateLimitExceeded', 'RATE_LIMIT_EXCEEDED', 'Overloaded', 'TIMEOUT', 'service_unavailable', 'Forbidden (503)'].flatMap((code) => [[], ''].map((message) => ({ message: `HTTP 403: ${code}`, error: { message } }))),
   ])('takes a code with blanks or marks in it, or after a message that shows nothing, for no explanation: %j', (body) => {
     const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
     adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame(body)), done: false });
@@ -381,6 +382,11 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     ...['HTTP 503: server_error', 'HTTP 503: overloaded', 'HTTP 503: 超时'].map((code): [object, string] => [{ error: { message: [code, 'invalid input'] } }, 'invalid input']),
     // A refusal keeps its own reason, however that is written; a failure that may pass does not come before what explains it.
     ...['HTTP 403 FORBIDDEN', 'HTTP 403 Access-denied', 'HTTP 403 Forbidden (403)', 'HTTP 403 access_denied'].map((text): [object, string] => [{ message: text, error: { message: ['HTTP/1.1 503 Service Unavailable'] } }, text]),
+    [{ message: 'HTTP 403 Forbidden (HTTP 408)', error: { message: ['HTTP/1.1 503 Service Unavailable'] } }, 'HTTP 403 Forbidden (HTTP 408)'],
+    // A code on which apps repeat a request is no reason of a refusal.
+    [{ message: 'HTTP 403: rateLimitExceeded', error: { message: ['Daily quota exceeded'] } }, 'Daily quota exceeded'],
+    ...['RATE_LIMIT_EXCEEDED', 'rate-limited', 'Overloaded', 'timeout', 'serverError', 'service_unavailable', 'connection-refused', 'Terminated', 'Forbidden (503)', 'Forbidden (HTTP 503)'].map((code): [object, string] => [{ message: `HTTP 403: ${code}`, error: { message: ['invalid input'] } }, 'invalid input']),
+    [{ message: 'HTTP 408 Timeout', error: { message: ['invalid input'] } }, 'invalid input'],
     [{ message: 'HTTP 403 (403)', error: { message: ['invalid input'] } }, 'invalid input'],
     [{ message: 'HTTP 503: timeout', error: { message: ['invalid input'] } }, 'invalid input'],
     [{ error: { message: ['HTTP/1.1 503', 'invalid input'] } }, 'invalid input'],

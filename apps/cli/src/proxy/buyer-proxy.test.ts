@@ -11441,6 +11441,9 @@ test('a native stream with an event that no app can read ends whole only when no
     // For clients that read each line on its own.
     ['one object per line, and usage after the finish reason', {}, `${CHAT_HALF.trimEnd()}\n${CHAT_STOP}${CHAT_USAGE.trimEnd()}\n${CHAT_USAGE}${DONE}`, true],
     ['one object per line, and usage before the finish reason', {}, `${CHAT_HALF.trimEnd()}\n${CHAT_HALF}${CHAT_USAGE.trimEnd()}\n${CHAT_USAGE}${DONE}`, false],
+    ['one object per line, and one choice goes on', {}, `${(two + twoStops[0]).trimEnd().replaceAll('\n\n', '\n')}\n\n`, false],
+    ['one object per line, and one choice goes on at the [DONE]', {}, `${(two + twoStops[0]).trimEnd().replaceAll('\n\n', '\n')}\n\n${DONE}`, true],
+    ['one object per line, and both choices finish', {}, `${(two + twoStops.join('')).trimEnd().replaceAll('\n\n', '\n')}\n\n`, true],
     ['one object per line, and usage while one choice goes on', {}, `${(two + twoStops[0]).trimEnd().replaceAll('\n\n', '\n')}\n\n${CHAT_USAGE.trimEnd()}\n${CHAT_USAGE}${DONE}`, false],
   ]
   for (const type of ['text/event-stream', 'text/plain']) for (const [label, native, frames, whole] of cases) for (const chunks of ['one', 'bytes'] as const) {
@@ -11898,7 +11901,7 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['[DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
     ['[DONE] before the answer, with more data in its event', { frames: 'data: [DONE]\ndata: garbage\n\n' + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
     ['Responses translated, an error in a list', { path: '/v1/responses', frames: `${CHAT_HALF}data: {"error":["invalid input"]}\n\n` }, /event: response\.failed\ndata: .*"error":\{"code":"upstream_error","message":"invalid input"\}/],
-    ...([['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 FORBIDDEN'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Access-denied'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden (403)'], ['the server is busy', 'HTTP/1.1 401 Unauthorized']] as const).flatMap(([status, message]): typeof failures => {
+    ...([['HTTP/1.1 503', 'refused'], ['HTTP 503', 'Invalid.'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 FORBIDDEN'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Access-denied'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden (403)'], ['HTTP/1.1 503 Service Unavailable', 'HTTP 403 Forbidden (HTTP 408)'], ['the server is busy', 'HTTP/1.1 401 Unauthorized']] as const).flatMap(([status, message]): typeof failures => {
       const frames = `${CHAT_HALF}${CHAT_USAGE}data: ${JSON.stringify({ error: { message: [status] }, message })}\n\n`
       const shown = message.replace(/[()]/g, '\\$&')
       return [

@@ -239,6 +239,11 @@ class ChatChoices {
     else if (hasAnswer || !this.finishedByIndex.has(index)) this.finishedByIndex.set(index, false)
   }
 
+  /** A choice was seen that has not finished. */
+  get open(): boolean {
+    return this.finishedByIndex.size > 0 && !this.ended
+  }
+
   get ended(): boolean {
     return this.finishedByIndex.size > 0 && (this.overflowed || [...this.finishedByIndex.values()].every(Boolean))
   }
@@ -564,6 +569,8 @@ export class SseStreamTracker {
   private readonly loose = new AnswerContent()
   /** The choices in those lines. */
   private readonly looseChoices = new ChatChoices()
+  /** One of them has not finished. */
+  private looseChoiceOpen = false
   /** What a last event with no blank line after it carried: clients drop it, so it says nothing of what they got. */
   private readonly trailing = new AnswerContent()
   private summary: SseStreamSummary | null = null
@@ -652,7 +659,9 @@ export class SseStreamTracker {
 
   /** Clients cannot read all of the answer. One sent wholly in lines read on their own is for clients that read those. */
   private get lostAnswer(): boolean {
-    return this.lostEvent || (this.protocol === null ? this.linesOpen : this.loose.output)
+    if (this.lostEvent || this.protocol !== null) return this.lostEvent || this.loose.output
+    // After a `[DONE]` a choice may be left open, as in a stream of single events.
+    return this.linesOpen || (this.looseChoiceOpen && !this.sawDone && !this.doneInLines)
   }
 
   /** The answer, or its end, came after a `[DONE]` at which its client stopped: an adapter does in a chat stream, the OpenAI SDKs in any. */
@@ -992,7 +1001,10 @@ export class SseStreamTracker {
     if (closed ? event && this.dataLineCount > 0 && !perLine
       : whole && lines?.firstLineStatus !== 'parsed' && this.data.text.trimStart().startsWith('{')) this.noteBroken(name, closed)
     if (!lines) return
-    if (whole && lines.content.recognised) this.linesOpen = lines.open
+    if (whole && lines.content.recognised) {
+      this.linesOpen = lines.open
+      this.looseChoiceOpen = this.looseChoices.open
+    }
     if (lines.error) this.hasError = true
     if (lines.outputAfterDone || (this.doneInLines && lines.content.output)) this.lostEvent = true
     this.doneInLines ||= lines.done
