@@ -483,18 +483,29 @@ function losesWorkerCredit(stored: string | null, incoming: string | null, amoun
   }
 }
 
+type UsageCounters = ReturnType<typeof usageCounters>;
+
+/** The usage the metadata of a signed authorization counts; nothing for metadata that cannot be read. */
+function usageCounters(encoded: string | null) {
+  const metadata = decodedMetadata(encoded);
+  return {
+    inputTokens: metadata?.cumulativeInputTokens ?? 0n,
+    outputTokens: metadata?.cumulativeOutputTokens ?? 0n,
+    requests: metadata?.cumulativeRequestCount ?? 0n,
+    outputImages: metadata?.cumulativeOutputImages ?? 0n,
+    videoGenerations: metadata?.cumulativeVideoGenerations ?? 0n,
+    videoSeconds: metadata?.cumulativeVideoSeconds ?? 0n,
+    inputCharacters: metadata?.cumulativeInputCharacters ?? 0n,
+    cachedInputTokens: (metadata?.services ?? []).reduce((sum, { cumulativeCachedInputTokens }) => sum + cumulativeCachedInputTokens, 0n),
+  };
+}
+
 /** Whether `stored`, the metadata of a signed authorization, counts more usage than `incoming`, or more credit for any worker. */
 function countsMoreThan(stored: string | null, incoming: string | null): boolean {
-  const counts = (encoded: string | null): bigint[] => {
-    const metadata = decodedMetadata(encoded);
-    return metadata ? [
-      metadata.cumulativeInputTokens, metadata.cumulativeOutputTokens, metadata.cumulativeRequestCount, metadata.cumulativeOutputImages ?? 0n,
-      metadata.cumulativeVideoGenerations ?? 0n, metadata.cumulativeVideoSeconds ?? 0n, metadata.cumulativeInputCharacters ?? 0n,
-      (metadata.services ?? []).reduce((sum, { cumulativeCachedInputTokens }) => sum + cumulativeCachedInputTokens, 0n),
-    ] : [];
-  };
-  const other = counts(incoming);
-  return counts(stored).some((count, index) => count > (other[index] ?? 0n)) || losesWorkerCredit(stored, incoming, MaxUint256);
+  const mine = usageCounters(stored);
+  const other = usageCounters(incoming);
+  return (Object.keys(mine) as Array<keyof UsageCounters>).some((counter) => mine[counter] > other[counter])
+    || losesWorkerCredit(stored, incoming, MaxUint256);
 }
 
 /** What a frame's reported tokens cost at `pricing`; nothing when the buyer knows no price. */
@@ -1227,13 +1238,17 @@ export class BuyerPaymentManager {
     this._disputedChannels.delete(sellerPeerId);
   }
 
-  /** The buyer refused (part of) an answer: from here on, only verified cost is signed on the seller's channel. */
+  /**
+   * The buyer refused (part of) an answer: from here on, only verified cost is signed on the seller's channel. That holds
+   * also when it cannot be stored, which throws; the next refusal then stores it.
+   */
   disputeChannel(sellerPeerId: string): void {
     this._adoptOnceVisible(sellerPeerId);
     // Without a channel, no total can hold the charge.
-    if (this._disputedChannels.has(sellerPeerId) || !this.getActiveSession(sellerPeerId)) return;
+    const session = this.getActiveSession(sellerPeerId);
+    if (!session) return;
     this._disputedChannels.add(sellerPeerId);
-    const unapproved = this._unapproved.get(this.getActiveSession(sellerPeerId)!.sessionId);
+    const unapproved = this._unapproved.get(session.sessionId);
     if (unapproved) unapproved.refused = true;
     this._storeVerifiedCost(sellerPeerId);
   }
@@ -2847,9 +2862,9 @@ export class BuyerPaymentManager {
     return false;
   }
 
-  /** `hasAnswersToPay` on a channel on which the buyer refused an answer. */
-  hasAnswersToPayOnDisputedChannel(sellerPeerId: string, sentBefore: ReadonlySet<string>): boolean {
-    return this._disputedChannels.has(sellerPeerId) && this.hasAnswersToPay(sellerPeerId, sentBefore);
+  /** Whether the buyer refused an answer on the seller's live channel. */
+  isChannelDisputed(sellerPeerId: string): boolean {
+    return this._disputedChannels.has(sellerPeerId);
   }
 
   /**

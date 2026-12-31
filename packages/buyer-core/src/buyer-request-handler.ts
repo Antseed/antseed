@@ -531,7 +531,7 @@ export class BuyerRequestHandler {
       let streamShown = false;
       // The whole answer in plaintext, once it arrived: a callback that is shown it can still end the request.
       let arrived: SerializedHttpResponse | null = null;
-      // Whether a frame was turned down unread, or the stream stalled, so what arrived is not all there.
+      // Whether a frame was turned down unread, or the stream stopped coming, so what arrived is not all there.
       let frameDropped = false;
       const releaseBuffers = (): void => {
         if (stream?.kind === 'buffered') {
@@ -575,7 +575,7 @@ export class BuyerRequestHandler {
           return;
         }
         if (settled) return;
-        abandon(new Error(`Connection to ${peer.peerId} ${state.toLowerCase()} during request ${req.requestId}`));
+        abandonUnfinished(new Error(`Connection to ${peer.peerId} ${state.toLowerCase()} during request ${req.requestId}`));
         mux.cancelProxyRequest(req.requestId);
       };
 
@@ -606,6 +606,11 @@ export class BuyerRequestHandler {
           releaseBuffers();
           reject(outcome);
         }
+      };
+      /** End the request as its answer stopped coming: a stream can have broken off within an image event. */
+      const abandonUnfinished = (error: Error): void => {
+        if (stream && stream.start.statusCode < 400) frameDropped = true;
+        abandon(error);
       };
       const recordAbandonedAnswer = (callerGaveUp: boolean): void => {
         if (!requestSent || !negotiator || isFreeService) return;
@@ -650,9 +655,7 @@ export class BuyerRequestHandler {
             `[BuyerRequest] Request ${req.requestId.slice(0, 8)} timed out after ${Date.now() - startTime}ms `
             + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${stream !== null ? "true" : "false"}, buffered=${stream?.kind === 'buffered' ? (stream.sealed ? 0 : stream.start.body.length) + stream.buffer.byteLength : 0}b)`,
           );
-          // A stream that stalls can have broken off within an image event.
-          if (stream && stream.start.statusCode < 400) frameDropped = true;
-          abandon(new Error(`Request ${req.requestId} timed out`));
+          abandonUnfinished(new Error(`Request ${req.requestId} timed out`));
           mux.cancelProxyRequest(req.requestId);
         }, ms);
       };

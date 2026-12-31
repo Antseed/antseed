@@ -836,6 +836,36 @@ describe('BuyerPaymentManager', () => {
     expect(decodeWorkerTail(close.metadata!)).toEqual([{ worker, cumulativeAmount: 100n }]);
   });
 
+  describe('a refusal that could not be stored', () => {
+    const refuseWithLockedStore = async () => {
+      const sellerPeerId = fakePeerId('seller-refusal-locked');
+      const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      const refuse = (requestId: string) => manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 0n, refused: 'all' });
+      const locked = vi.spyOn(store, 'upsertChannel').mockImplementation(() => { throw new Error('database is locked'); });
+      expect(() => refuse('first')).toThrow('database is locked');
+      locked.mockRestore();
+      const ask = async (buyer: BuyerPaymentManager) => {
+        await buyer.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '5000', currentAcceptedCumulative: '0', deposit: '10000000' }, mux);
+        return buyer.getCumulativeAmount(sellerPeerId);
+      };
+      return { refuse, ask };
+    };
+
+    it('is stored with the next one, and holds after a restart', async () => {
+      const { refuse, ask } = await refuseWithLockedStore();
+      refuse('second');
+      const restarted = new BuyerPaymentManager(identity, makeConfig(tempDir), store);
+      restarted.setSigner(Wallet.createRandom());
+      expect(await ask(restarted)).toBe(0n);
+    });
+
+    it('holds in the meantime', async () => {
+      const { ask } = await refuseWithLockedStore();
+      expect(await ask(manager)).toBe(0n);
+    });
+  });
+
   it('sends worker credit signed at an amount the seller accepted before again when the channel is replaced', async () => {
     const sellerPeerId = fakePeerId('seller-colony-pool-replaced');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);

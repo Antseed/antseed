@@ -64,7 +64,7 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     isLockRejected: vi.fn().mockReturnValue(false),
     recordAndPersistTokens: vi.fn(),
     recordDeliveredResponse: vi.fn(),
-    hasAnswersToPayOnDisputedChannel: vi.fn().mockReturnValue(false),
+    isChannelDisputed: vi.fn().mockReturnValue(false),
     resendSpendingAuthOnceStored: vi.fn().mockResolvedValue(undefined),
     signUnpaidAnswers: vi.fn().mockResolvedValue(null),
     hasAnswersToPay: vi.fn().mockReturnValue(false),

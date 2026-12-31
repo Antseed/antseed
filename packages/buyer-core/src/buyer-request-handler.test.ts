@@ -2319,6 +2319,16 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
           }
         });
 
+        it('signs nothing for a stream whose connection drops within an image', async () => {
+          for (const [size, signed] of [['1536x1024', 0n], ['auto', 40_000n]] as const) {
+            expect(await signedAfter((onResponse, onChunk, closeConnection) => {
+              start(onResponse);
+              onChunk(chunk(cut));
+              closeConnection();
+            }, { size, callbacks: callbacks() })).toBe(signed);
+          }
+        });
+
         it.each([
           ['within its data', cut, {}],
           ['before the blank line that closes it', event.slice(0, -1), {}],
@@ -2337,6 +2347,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         });
 
         const text = (body: Uint8Array): string => Buffer.from(body).toString();
+        let givenUp = new AbortController();
         const right = text(imageEvents(1536, 1024));
         const partial = text(imageEvents(1280, 720)).replace('.completed', '.partial_image');
         it.each([
@@ -2368,15 +2379,17 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
             onChunk({ ...chunk(Buffer.from('data: {"type":"image_generation.completed","url":"https://example.com/image.png"}\n\n')), done: true });
           }],
           ['a JSON answer', (onResponse) => onResponse(response(200, { data: [{ b64_json: png(1536, 1024) }] }), { streamingStart: false })],
-          ['a connection that drops within an image', (onResponse, onChunk, closeConnection) => {
+          ['a connection that drops before the answer starts', (_onResponse, _onChunk, closeConnection) => closeConnection()],
+          ['a caller that gives up within an image', (onResponse, onChunk) => {
             start(onResponse);
             onChunk(chunk(cut));
-            closeConnection();
+            givenUp.abort();
           }],
         ])('does not dispute the channel for %s', async (_name, answer) => {
           const disputed = vi.spyOn(BuyerPaymentManager.prototype, 'disputeChannel');
+          givenUp = new AbortController();
           try {
-            expect(await signedAfter(answer, { callbacks: callbacks() })).toBe(40_000n);
+            expect(await signedAfter(answer, { callbacks: callbacks(), signal: givenUp.signal })).toBe(40_000n);
             expect(disputed).not.toHaveBeenCalled();
           } finally {
             disputed.mockRestore();

@@ -407,6 +407,17 @@ describe('a channel whose seller charges for a refused image', () => {
     expect(onChain(stack)).toEqual([{ deposit: RESERVE, settled: COST, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }]);
   }, 60_000);
 
+  it.each([['nothing', 0n], ['all it owes', COST]])('is replaced with what it releases when its seller calls it used up, with %s signed on it', async (_name, signed) => {
+    const stack = setup(['wrong'], signed);
+    if (signed > 0n) expect(await next(stack, 'paid')).toBe(200);
+    expect(await next(stack, 'wrong')).toBe(502);
+    const [first] = stack.chain.keys();
+    stack.onAnswer = (response, send) => send(response.statusCode === 402 ? unnamed(response) : undefined);
+    expect(await next(stack, 'right')).toBe(200);
+    expect(onChain(stack)).toEqual([{ deposit: RESERVE, settled: signed, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }]);
+    await vi.waitFor(() => expect(statusOf(stack, first!)).toBe(CHANNEL_STATUS.SETTLED));
+  }, 60_000);
+
   it.each([['is saved after all', true], ['cannot be saved, and is signed again', false]])('gives up a used-up channel with no payment the store is still writing: one that %s', async (_name, saved) => {
     const stack = setup([], DEPOSIT);
     expect(await next(stack, 'paid')).toBe(200);

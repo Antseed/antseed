@@ -1134,10 +1134,10 @@ export class BuyerPaymentNegotiator {
     let replacing: string | null = null;
 
     const usedUp = channelExhausted && hasActiveSession && !aboutOtherChannel;
-    if (usedUp && session && await this._canStillPayOn(peer.peerId, session.sessionId, sentBefore)) {
+    if (usedUp && session && await this._isDisputedAndOpen(peer.peerId, session.sessionId)) {
       debugLog(
-        `[BuyerNegotiator] Channel ${session.sessionId.slice(0, 18)}... is used up for ${peer.peerId.slice(0, 12)}..., with answers `
-        + 'still to come or to be paid on it — replacing it once they are paid',
+        `[BuyerNegotiator] Channel ${session.sessionId.slice(0, 18)}... is used up for ${peer.peerId.slice(0, 12)}..., with an `
+        + 'answer refused on it — replacing it once all others are paid',
       );
       replacing = session.sessionId;
     } else if (usedUp) {
@@ -2335,11 +2335,12 @@ export class BuyerPaymentNegotiator {
   }
 
   /**
-   * Whether answers are left to pay on the disputed channel the seller calls used up (see `hasAnswersToPay`), and it can
-   * still be paid for them there: unless the chain shows that channel closed, a top-up can make room.
+   * Whether the channel the seller calls used up is a disputed one the chain does not show closed. Answers can still be
+   * paid there, and it holds its reserve until it is replaced: a seller that is owed more than was signed does not close
+   * it before.
    */
-  private async _canStillPayOn(peerId: PeerId, channelId: string, sentBefore: ReadonlySet<string>): Promise<boolean> {
-    if (!this._bpm.hasAnswersToPayOnDisputedChannel(peerId, sentBefore)) return false;
+  private async _isDisputedAndOpen(peerId: PeerId, channelId: string): Promise<boolean> {
+    if (!this._bpm.isChannelDisputed(peerId)) return false;
     const onChain = await this._getOnChainSessionState(channelId);
     return (onChain === null || (onChain.exists && onChain.status === CHANNEL_STATUS.ACTIVE)) && this._isLiveChannel(peerId, channelId);
   }
