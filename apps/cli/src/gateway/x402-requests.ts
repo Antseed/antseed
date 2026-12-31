@@ -186,7 +186,7 @@ export class X402Requests {
       const refusal = await this._deliver(sale, res, gateway)
       if (refusal) await askToPay(refusal)
     } catch (error) {
-      gateway.onLog?.(`gateway did not answer a sold request: ${sale?.payer ? `payer=${sale.payer} ` : ''}${errorMessage(error).replace(/\s+/g, ' ')}`)
+      log(gateway, `gateway did not answer a sold request: ${sale?.payer ? `payer=${sale.payer} ` : ''}${errorMessage(error)}`)
       sendError(res, 503, 'api_error', 'request_failed', REQUEST_FAILED)
     } finally {
       if (sale) this._sales.delete(sale.paymentId)
@@ -273,10 +273,10 @@ export class X402Requests {
     }
     res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
     if (!settlement.success) {
-      gateway.onLog?.(`gateway got no payment for an answer: payer=${sale.payer} ${settlement.errorReason}`)
+      log(gateway, `gateway got no payment for an answer: payer=${sale.payer} ${settlement.errorReason}`)
       return settlement.errorReason ?? 'unexpected_settle_error'
     }
-    gateway.onLog?.(`gateway ${transaction ? 'sent the answer to a sold request again' : 'sold a request'}: payer=${sale.payer} tx=${settlement.transaction}`)
+    log(gateway, `gateway ${transaction ? 'sent the answer to a sold request again' : 'sold a request'}: payer=${sale.payer} tx=${settlement.transaction}`)
     res.writeHead(200, { 'content-type': 'application/json' }).end(answer)
     return null
   }
@@ -308,7 +308,7 @@ export class X402Requests {
 
   /** Settles the payment for an answer. Throws when the outcome is not known: the client may have paid. */
   private async _settle({ payment, paymentId }: Sale, { facilitator, requirements }: SoldRequestRecord): Promise<Settlement> {
-    // If so, the facilitator's answer got lost, or another gateway on the same data folder still waits for it.
+    // If so, the outcome of an earlier attempt is unknown, or another gateway on the same data folder still waits for it.
     const sentBefore = this._store.incrementAnswerPaymentAttempts(paymentId) > 1
     const { success, transaction, errorReason } = await facilitatorAt(facilitator).settleOrThrow(payment, requirements)
     const settled = success || (sentBefore && transaction && errorReason === ALREADY_SETTLED)
@@ -336,6 +336,11 @@ export class X402Requests {
     if (!answer) throw new Error(`the answer is longer than ${MAX_ANSWER_BYTES} bytes`)
     return { status: response.statusCode ?? 502, headers: response.headers, body: answer }
   }
+}
+
+/** Logs one line, also when a facilitator or a seller has put more into its text. */
+function log({ onLog }: Gateway, line: string): void {
+  onLog?.(line.replace(/\s+/g, ' '))
 }
 
 /** Signed payments go to this URL only: a redirect would take them elsewhere, maybe over plain HTTP. */

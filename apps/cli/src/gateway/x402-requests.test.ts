@@ -440,6 +440,11 @@ test('an answer that is not paid for is not sent, and waits a day for another pa
   assert.equal((await ask('bob-6')).status, 429)
   t.mock.timers.tick(1)
   assert.equal((await ask('bob-6')).status, 200)
+
+  // The log has one line for it, whatever the facilitator says.
+  answers.settle = (res) => json(res, 200, { success: false, errorReason: 'first\nsecond', transaction: '' })
+  assert.equal((await ask('carol-1')).status, 402)
+  assert.equal(logged.at(-1), 'gateway got no payment for an answer: payer=carol first second')
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
