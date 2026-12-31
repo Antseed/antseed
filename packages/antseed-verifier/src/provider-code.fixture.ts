@@ -12,6 +12,7 @@ export const ZERO_G_COMMIT = '161c9cda7bce2b72aa59006006942280282695c9'
 export const ZERO_G_COMPOSE = `services:\n  gateway:\n    image: ${ZERO_G_IMAGE}\n`
 
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
+const digestOf = (image: string) => image.split('@sha256:')[1]!
 
 /** Made-up deployment files. Only the signed records in the fixture are real. */
 const deployment = (composeFile: string, over: Record<string, unknown> = {}) => JSON.stringify({
@@ -29,9 +30,13 @@ export function zeroGApp(composeFile = ZERO_G_COMPOSE): string {
 /** The deployment file that Phala's real signed release names. */
 export const PHALA_SIGNED = '9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6'
 
+/** The real 0G record, but once verified it counts for another image and commit: see forTestDeployments. */
+export const zeroGRecordFor = (image: string, commit: string) => ({ ...records.zeroG, countsFor: { image, commit } })
+
 /**
  * For `vi.mock('./image-provenance.js')`: the real signature checks, but a verified record that names
- * Phala's real deployment file counts for PHALA_APP. Also approves the settings around zeroGApp().
+ * Phala's real deployment file counts for PHALA_APP, and one from zeroGRecordFor() for its image and
+ * commit. Also approves the settings around zeroGApp().
  */
 export function forTestDeployments(real: typeof provenance): typeof provenance {
   for (const { code } of APPROVED_PROVIDERS) {
@@ -39,6 +44,13 @@ export function forTestDeployments(real: typeof provenance): typeof provenance {
   }
   return {
     ...real,
+    verifySignedRecord: async (bundle, policy) => {
+      const signed = await real.verifySignedRecord(bundle, policy)
+      const { countsFor } = bundle as Partial<ReturnType<typeof zeroGRecordFor>>
+      if (!countsFor) return signed
+      const statement = JSON.stringify(signed.statement).replaceAll(ZERO_G_COMMIT, countsFor.commit).replaceAll(digestOf(ZERO_G_IMAGE), digestOf(countsFor.image))
+      return { ...signed, statement: JSON.parse(statement) as Record<string, unknown> }
+    },
     subjectDigests: (statement, name) => real.subjectDigests(statement, name).flatMap((digest) => (digest === PHALA_SIGNED ? [sha256(PHALA_APP), sha256(PHALA_APP_ESCAPED)] : [digest])),
   }
 }

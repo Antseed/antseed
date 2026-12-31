@@ -169,7 +169,15 @@ export const PROOF_DEADLINE_MS = 8_000
 
 /** Apart from the seller's own image record, so that a provider that boots often can't push that one out. */
 const rememberProof = lookupCache<ProviderCodeEvidence>(64)
-const rememberRecord = lookupCache<{ record: unknown; commit?: string }>(64)
+const rememberRecords = lookupCache<SignedCode[]>(64)
+
+/** A record that passed the rule, and for an image the commit it names. */
+interface SignedCode {
+  record: unknown
+  commit?: string
+}
+/** Commits tried for one image, which can be built from several. */
+const MAX_COMMITS = 5
 
 const FETCH_TIMEOUT_MS = 10_000
 const MAX_FILE_BYTES = 512 * 1024
@@ -190,19 +198,22 @@ async function checkSource(rule: SignedImageRule, commit: string, composeFile: s
   if (source.replace(image, `$1${rule.image}@sha256:${digest}`) !== composeFile) throw new Error(`the compose file is not the one in commit ${commit} of ${rule.repository}`)
 }
 
-/** The record GitHub holds for a digest that passes the rule. It can hold others too, for example of a rebuild from another branch. */
-async function signedRecord(rule: ProviderCodeRule, digest: string, fetchImpl: typeof fetch): Promise<{ record: unknown; commit?: string }> {
+/** The records GitHub holds for a digest that pass the rule, one per commit. It can hold others too, for example of a rebuild from another branch. */
+async function signedRecords(rule: ProviderCodeRule, digest: string, fetchImpl: typeof fetch): Promise<SignedCode[]> {
   const predicateType = rule.kind === 'signed-release' ? rule.predicateType : SLSA_PROVENANCE_V1
   let error: unknown = new Error(`GitHub has no signed record of ${digest} in ${rule.repository}`)
+  const found = new Map<string | undefined, SignedCode>()
   for (const record of await githubRecords(rule.repository, `sha256:${digest}`, predicateType, fetchImpl)) {
     try {
       const { commit } = await verifyRecord(rule, record, digest)
-      return { record, commit }
+      if (!found.has(commit)) found.set(commit, { record, commit })
+      if (found.size === MAX_COMMITS) break
     } catch (err) {
       error = err
     }
   }
-  throw error
+  if (found.size === 0) throw error
+  return [...found.values()]
 }
 
 /** The boot log as another replica has it. A wrong guess is harmless: the log then doesn't replay to the quote's RTMR3. */
@@ -233,7 +244,10 @@ async function fetchReport(rule: SignedImageRule, rtmr3: Uint8Array, instanceId:
   for (let attempt = 1; ; attempt++) {
     try {
       // A new connection each time, so that another replica can answer.
-      const [answer, appCompose] = await Promise.all([rule.eventLogUrl, rule.appComposeUrl].map((url) => fetchText(url, fetchImpl, { connection: 'close' }))) as [string, string]
+      const [answer, appCompose] = await Promise.all([
+        fetchText(rule.eventLogUrl, fetchImpl, { connection: 'close' }),
+        fetchText(rule.appComposeUrl, fetchImpl, { connection: 'close' }),
+      ])
       const parsed: unknown = JSON.parse(answer)
       return matchReport({ eventLog: isObj(parsed) ? parsed['event_log'] : undefined, appCompose, instanceId }, rtmr3)
     } catch (err) {
@@ -250,12 +264,19 @@ async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: P
     : matchReport(report, rtmr3)
   const { composeFile } = readAppCompose(appCompose)
   const digest = rule.kind === 'signed-release' ? composeHash : promptImage(composeFile, rule)
-  const { record, commit } = await rememberRecord(`${rule.repository} ${digest}`, () => signedRecord(rule, digest, fetchImpl), now)
-  if (rule.kind === 'signed-image' && commit) await checkSource(rule, commit, composeFile, digest, fetchImpl)
-  const evidence = { eventLog, appCompose, code: { record, ...(commit ? { source: commit } : {}) } satisfies ProviderCodeProof }
-  const checked = await checkProviderCode(rule, evidence, rtmr3)
-  if ('error' in checked) throw new Error(checked.error)
-  return evidence
+  let error: unknown
+  for (const { record, commit } of await rememberRecords(`${rule.repository} ${digest}`, () => signedRecords(rule, digest, fetchImpl), now)) {
+    try {
+      if (rule.kind === 'signed-image' && commit) await checkSource(rule, commit, composeFile, digest, fetchImpl)
+      const evidence = { eventLog, appCompose, code: { record, ...(commit ? { source: commit } : {}) } satisfies ProviderCodeProof }
+      const checked = await checkProviderCode(rule, evidence, rtmr3)
+      if ('error' in checked) throw new Error(checked.error)
+      return evidence
+    } catch (err) {
+      error = err
+    }
+  }
+  throw error
 }
 
 /**

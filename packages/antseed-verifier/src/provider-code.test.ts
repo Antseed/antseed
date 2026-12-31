@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import { checkProviderCode, withProviderCode, type ProviderCodeRule, type SignedImageRule, type SignedReleaseRule } from './provider-code.js'
-import { PHALA_APP_ESCAPED, PHALA_SIGNED, ZERO_G_COMMIT, ZERO_G_COMPOSE, ZERO_G_IMAGE, bootOf, committed, publicBoot, zeroGApp, type ProviderBoot } from './provider-code.fixture.js'
+import { PHALA_APP_ESCAPED, PHALA_SIGNED, ZERO_G_COMMIT, ZERO_G_COMPOSE, ZERO_G_IMAGE, bootOf, committed, publicBoot, zeroGApp, zeroGRecordFor, type ProviderBoot } from './provider-code.fixture.js'
 
 vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
 
@@ -273,6 +273,27 @@ describe('withProviderCode (seller)', () => {
       expect(decodeTeeTdxEvidence(out).code !== undefined, extra).toBe(proven)
       if (!proven) expect(log).toHaveBeenCalledWith(expect.stringMatching(/not the one in commit 161c9cd/))
     }
+  })
+
+  it('finds the commit with the measured compose file when GitHub signed the image for several, in every round', async () => {
+    const image = ZERO_G_IMAGE.replace(/[0-9a-f]{64}$/, 'b'.repeat(64))
+    const compose = ZERO_G_COMPOSE.replace(ZERO_G_IMAGE, image)
+    const [first, second] = [{ commit: '1'.repeat(40), compose: `# older\n${compose}` }, { commit: '2'.repeat(40), compose }]
+    const github = vi.fn(() => answer({ attestations: [first, second].map(({ commit }) => ({ bundle: zeroGRecordFor(image, commit) })) }))
+    for (const running of [second, second, first]) {
+      const boot = { ...publicBoot(zeroG), ...bootOf(zeroGApp(running.compose)) }
+      const log = vi.fn()
+      const fetchImpl = web(boot, {
+        '/attestations/': github,
+        [`/${first.commit}/`]: () => answer(committed(first.compose)),
+        [`/${second.commit}/`]: () => answer(committed(second.compose)),
+      })
+      const out = decodeTeeTdxEvidence(await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, log, { fetchImpl }))
+      expect(log).not.toHaveBeenCalled()
+      expect(out.code).toMatchObject({ source: running.commit })
+      expect(await checkProviderCode(zeroGRule, out, boot.rtmr3)).toHaveProperty('runs')
+    }
+    expect(github).toHaveBeenCalledTimes(1)
   })
 
   it('keeps the proofs of recent boots only', async () => {
