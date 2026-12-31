@@ -677,6 +677,20 @@ export class BuyerRequestHandler {
         frameDropped = true;
         abandon(error);
       };
+      /**
+       * Dispute the channel for an answer to a sized request that is not all there: what is missing may have held an
+       * image of the wrong size. False when that could not be stored, which ends the request.
+       */
+      const refuseUnread = (): boolean => {
+        if (!negotiator || isFreeService || requestedSize === undefined) return true;
+        try {
+          negotiator.bpm.disputeChannel(peer.peerId);
+          return true;
+        } catch (error) {
+          fail(error as Error);
+          return false;
+        }
+      };
       const failStreamBufferLimit = (): void => {
         mux.cancelProxyRequest(req.requestId);
         fail(buyerFault(
@@ -736,7 +750,7 @@ export class BuyerRequestHandler {
           }
           if (streamShown && !metadata.streamingStart && (response.statusCode === 402 || response.statusCode === 429)) {
             // Either can send the request again, and the caller would see a second answer start.
-            abandon(peerFault(`Seller answered ${response.statusCode} after it started streaming ${req.requestId}`, 'peer-protocol-violation'));
+            fail(peerFault(`Seller answered ${response.statusCode} after it started streaming ${req.requestId}`, 'peer-protocol-violation'));
             return;
           }
           if (metadata.streamingStart) {
@@ -834,15 +848,9 @@ export class BuyerRequestHandler {
               return;
             }
           }
-          if (stream !== null && negotiator && !isFreeService) {
-            // It takes the place of a stream: images of the wrong size that came with that one are refused all the same.
-            try {
-              if (imageSizeMismatchOf(takeStreamed())) negotiator.bpm.disputeChannel(peer.peerId);
-            } catch (error) {
-              fail(error as Error);
-              return;
-            }
-          }
+          // It takes the place of a stream that never ended, or is itself one that ended inside an event.
+          const unread = (stream !== null && stream.start.statusCode < 400) || checkedImagesOf(plainResponse)?.endsInEvent;
+          if (unread && !refuseUnread()) return;
           arrived = plainResponse;
           // A reserve 429 may be retried: its start is given only if it becomes the answer.
           if (!isChannelReserveInFlight(plainResponse)) {
@@ -940,6 +948,8 @@ export class BuyerRequestHandler {
             : (active.forward && !includeStartInBody && active.start.body.length > 0
               ? (body.length === 0 ? active.start.body : concatChunks([active.start.body, body]))
               : undefined);
+          const whole = active.sealed ? body : verificationBody ?? body;
+          if (checkedImagesOf({ ...active.start, body: whole })?.endsInEvent && !refuseUnread()) return;
           arrived = { ...active.start, body };
           if (!startShown && active.start.statusCode < 400) {
             callbacks?.onResponseStart?.(adaptPeerResponse(withoutWrongImages(arrived)), { streaming: false });

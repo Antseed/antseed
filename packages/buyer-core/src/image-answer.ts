@@ -20,6 +20,8 @@ interface ImageAnswer {
   /** The items that carry an image. Absent when the answer has no list of images and streamed none. */
   images?: DeliveredImageOutput[];
   tokenUsage: TokenUsage;
+  /** Set when a stream ended inside an event: what that one held was not read. */
+  endsInEvent?: true;
 }
 
 /** What an OpenAI Images answer holds, for the size its request asked for. Reading one can take a while: pass it on. */
@@ -27,6 +29,8 @@ export interface CheckedImageAnswer {
   /** How many images it holds, those of the wrong size included. Absent when it has no list of images and streamed none. */
   imageCount?: number;
   tokenUsage: TokenUsage;
+  /** Set when a stream ended inside an event, which may have held an image. */
+  endsInEvent?: true;
   sizeMismatch: ImageSizeMismatch | null;
 }
 
@@ -68,13 +72,15 @@ function readStreamedImageAnswer(body: Uint8Array): ImageAnswer {
     return value && isDeliveredImageOutput(value) && COMPLETED_IMAGE_EVENTS.has(value.type as string) ? [value] : [];
   });
   // No completed image reads as no image count at all, as a non-JSON answer always has.
-  return { tokenUsage: streamUsage(events), ...(images.length > 0 ? { images } : {}) };
+  // `[DONE]` is the stream's own end marker, with or without a blank line behind it.
+  const endsInEvent = events.some(({ closed, data }) => !closed && data !== '[DONE]');
+  return { tokenUsage: streamUsage(events), ...(images.length > 0 ? { images } : {}), ...(endsInEvent ? { endsInEvent } : {}) };
 }
 
 /** Reads an answer to an OpenAI Images request that asked for `size`. */
 export function checkImageAnswer(body: Uint8Array, size: string | undefined): CheckedImageAnswer {
-  const { images, tokenUsage } = readImageAnswer(body);
-  return { ...(images ? { imageCount: images.length } : {}), tokenUsage, sizeMismatch: imageSizeMismatch(size, images ?? []) };
+  const { images, ...answer } = readImageAnswer(body);
+  return { ...answer, ...(images ? { imageCount: images.length } : {}), sizeMismatch: imageSizeMismatch(size, images ?? []) };
 }
 
 /**

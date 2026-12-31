@@ -67,7 +67,7 @@ const ACCEPTED = response(200, { queue_id: 'new-job' });
 type ProxyAnswer = Parameters<ProxyMux['sendProxyRequest']>[1];
 
 /** A payment manager that only records its calls. */
-const makeBpm = () => ({ clearRequestBilling: vi.fn(), holdRequestBilling: vi.fn(), releaseRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) });
+const makeBpm = () => ({ clearRequestBilling: vi.fn(), disputeChannel: vi.fn(), holdRequestBilling: vi.fn(), releaseRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) });
 
 function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null, config: BuyerRequestHandlerConfig = {}) {
   const queue = [...responses];
@@ -2241,19 +2241,23 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     describe('on a paid channel', () => {
       /** Send the request on an open channel, then have the seller ask for 40000 without naming a request: what the buyer signs. */
       async function signedAfter(
-        answer: (onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) => void,
+        answer: (onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void, closeConnection: () => void) => void,
         { callbacks, size = '1536x1024', config, signal, workerE2E }: {
           callbacks?: object; size?: string; config?: Parameters<typeof realPayments>[0]; signal?: AbortSignal; workerE2E?: WorkerE2EClient;
         } = {},
       ): Promise<bigint> {
-        const { handler, bpm, store, sendProxyRequest } = realPayments(config, workerE2E);
+        const { handler, negotiator, bpm, store, connection, sendProxyRequest } = realPayments(config, workerE2E);
+        vi.spyOn(negotiator, 'handle402').mockImplementation(async (response) => ({ action: 'return', response }));
+        const closeConnection = (): void => {
+          for (const [name, listener] of connection.on.mock.calls as unknown as Array<[string, (state: ConnectionState) => void]>) if (name === 'stateChange') listener(ConnectionState.Closed);
+        };
         const peer = workerE2E ? { ...pricedPeer, capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('openai')] } : pricedPeer;
         let row: unknown = null;
         Object.assign(store, { getActiveChannelByPeerAndBuyer: () => row, getChannel: () => row, upsertChannel: (next: unknown) => { row = next; }, replaceMetadataServiceTotals: vi.fn(), getChannelMetadata: () => ({ ...ZERO_METADATA }) });
         const mux = { sendSpendingAuth: vi.fn() } as never;
         const channelId = await bpm.authorizeSpending(pricedPeer.peerId, mux, 10_000n, tokenPrice);
         await bpm.handleAuthAck(pricedPeer.peerId, { channelId });
-        sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => answer(onResponse as never, onChunk as never));
+        sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => answer(onResponse as never, onChunk as never, closeConnection));
         await handler.sendRequest(peer, imageRequest(size), callbacks as never, signal ? { signal } : undefined).catch(() => {});
         await bpm.handleNeedAuth(pricedPeer.peerId, { channelId, requiredCumulativeAmount: '40000', currentAcceptedCumulative: '0', deposit: '10000000' }, mux);
         return bpm.getCumulativeAmount(pricedPeer.peerId);
@@ -2272,7 +2276,8 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         ['a 429', 429, false],
         ['a 402', 402, false],
       ])('signs nothing for a wrong image whose stream %s replaced', async (_name, status, aborts) => {
-        for (const [width, height, signed] of [[1280, 720, 0n], [1536, 1024, 40_000n]] as const) {
+        // With no size to miss, nothing can have been wrong.
+        for (const [size, signed] of [['1536x1024', 0n], ['auto', 40_000n]] as const) {
           const abort = new AbortController();
           const callbacks = {
             onResponseStart: (_start: unknown, { streaming }: { streaming: boolean }) => { if (aborts && !streaming) abort.abort(); },
@@ -2280,13 +2285,83 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
           };
           expect(await signedAfter((onResponse, onChunk) => {
             start(onResponse);
-            onChunk(chunk(imageEvents(width, height)));
+            onChunk(chunk(imageEvents(1280, 720)));
             onResponse(response(status, {}), { streamingStart: false });
-          }, { callbacks, signal: abort.signal })).toBe(signed);
+          }, { callbacks, size, signal: abort.signal })).toBe(signed);
         }
       });
 
       const event = imageEvents(1280, 720);
+      const cut = event.slice(0, event.length / 2);
+      describe.each([
+        ['streaming', () => ({ onResponseStart: vi.fn(), onResponseChunk: vi.fn() })],
+        ['buffered', () => undefined],
+        ['buffered, told of the start', () => ({ onResponseStart: vi.fn() })],
+      ])('for a %s caller', (_caller, callbacks) => {
+        it.each([500, 200, 402, 429])('signs nothing for a stream cut off within an image that a %i replaced', async (status) => {
+          for (const [size, signed] of [['1536x1024', 0n], ['auto', 40_000n]] as const) {
+            expect(await signedAfter((onResponse, onChunk) => {
+              start(onResponse);
+              onChunk(chunk(cut));
+              onResponse(response(status, {}), { streamingStart: false });
+            }, { size, callbacks: callbacks() })).toBe(signed);
+          }
+        });
+
+        it.each([
+          ['within its data', cut, {}],
+          ['before the blank line that closes it', event.slice(0, -1), {}],
+          ['within its data, covered by the free allowance', cut, covered],
+        ])('signs nothing for a stream that ends within an image: %s', async (_name, body, headers) => {
+          for (const [size, signed] of [['1536x1024', 0n], ['auto', 40_000n]] as const) {
+            // The event also spans the opening frame and the chunks.
+            for (const opening of [0, 20]) {
+              expect(await signedAfter((onResponse, onChunk) => {
+                start(onResponse, body.slice(0, opening), headers);
+                onChunk(chunk(body.slice(opening)));
+                onChunk({ ...chunk(new Uint8Array(0)), done: true });
+              }, { size, callbacks: callbacks() })).toBe(signed);
+            }
+          }
+        });
+
+        it.each<[string, Parameters<typeof signedAfter>[0]]>([
+          ...[
+            ['a closed event', ''], ['an end marker', 'data: [DONE]\n'], ['a named end marker', 'event: done\ndata: [DONE]\n'], ['a comment', ': keep-alive\n'],
+          ].map(([name, end]): [string, Parameters<typeof signedAfter>[0]] => [`a stream that ends with ${name}`, (onResponse, onChunk) => {
+            start(onResponse);
+            onChunk(chunk(imageEvents(1536, 1024)));
+            onChunk({ ...chunk(Buffer.from(end!)), done: true });
+          }]),
+          ['a stream of a linked image', (onResponse, onChunk) => {
+            start(onResponse);
+            onChunk({ ...chunk(Buffer.from('data: {"type":"image_generation.completed","url":"https://example.com/image.png"}\n\n')), done: true });
+          }],
+          ['a JSON answer', (onResponse) => onResponse(response(200, { data: [{ b64_json: png(1536, 1024) }] }), { streamingStart: false })],
+          ['a connection that drops within an image', (onResponse, onChunk, closeConnection) => {
+            start(onResponse);
+            onChunk(chunk(cut));
+            closeConnection();
+          }],
+        ])('does not dispute the channel for %s', async (_name, answer) => {
+          const disputed = vi.spyOn(BuyerPaymentManager.prototype, 'disputeChannel');
+          try {
+            expect(await signedAfter(answer, { callbacks: callbacks() })).toBe(40_000n);
+            expect(disputed).not.toHaveBeenCalled();
+          } finally {
+            disputed.mockRestore();
+          }
+        });
+      });
+
+      it('signs nothing for an answer sent whole that ends within an event', async () => {
+        const answer: Parameters<typeof signedAfter>[0] = (onResponse) => onResponse({
+          requestId: 'image-request', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: cut,
+        }, { streamingStart: false });
+        expect(await signedAfter(answer)).toBe(0n);
+        expect(await signedAfter(answer, { size: 'auto' })).toBe(40_000n);
+      });
+
       it.each<[string, Parameters<typeof signedAfter>[0], object]>([
         ['its opening frame is over the size limit', (onResponse) => start(onResponse, event), { maxStreamBufferBytes: 64 }],
         ['the event is over the size limit', (onResponse, onChunk) => { start(onResponse); onChunk(chunk(event)); }, { maxStreamBufferBytes: 64 }],
