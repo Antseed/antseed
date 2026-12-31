@@ -34,9 +34,15 @@ function request(body: unknown, raw?: string, path = '/v1/chat/completions', met
 }
 
 function input(
-  overrides: Partial<Omit<DefaultReasoningEffortInput, 'config'>> & { config?: BuyerReasoningEffortConfig | null; body?: unknown; path?: string },
+  overrides: Partial<Omit<DefaultReasoningEffortInput, 'config' | 'capabilities'>> & {
+    config?: BuyerReasoningEffortConfig | null
+    capabilities?: ServiceCapabilities
+    body?: unknown
+    path?: string
+  },
 ): DefaultReasoningEffortInput {
   const { body, path, config = CONFIG, ...rest } = overrides
+  const capabilities = 'capabilities' in overrides ? overrides.capabilities : LISTS_ALL
   const requestProtocol = rest.requestProtocol === undefined ? 'openai-chat-completions' : rest.requestProtocol
   return {
     config: config && reasoningEffortLevels(config),
@@ -44,9 +50,9 @@ function input(
     model: 'model-a',
     requestProtocol,
     targetProtocol: requestProtocol,
-    capabilities: LISTS_ALL,
     request: request(body ?? { model: 'model-a', messages: [] }, undefined, path ?? PATHS[requestProtocol ?? ''] ?? '/v1/chat/completions'),
     ...rest,
+    capabilities: () => capabilities,
   }
 }
 
@@ -182,6 +188,17 @@ test('the request header only turns the setting off for one request', () => {
   }
 })
 
+test('what a seller announces is not read when there is no level to add', () => {
+  const capabilities = () => assert.fail('read')
+  for (const [label, value] of [
+    ['no setting', input({ config: null })],
+    ['setting off', input({ config: { default: 'off', models: {} } })],
+    ['header off', input({ header: 'off' })],
+    ['another path', input({ path: '/v1/embeddings' })],
+    ['a messages seller', input({ targetProtocol: 'anthropic-messages' })],
+  ] as const) assertUntouched({ ...value, capabilities }, label)
+})
+
 test('off means off in any letter case, in the setting and in the header', () => {
   for (const off of ['OFF', 'Off', 'oFf']) {
     const capabilities = { reasoningEfforts: [off, 'medium'] }
@@ -196,6 +213,15 @@ test('a level that is not visible ASCII is never added', () => {
     const capabilities = { reasoningEfforts: [level] }
     assertUntouched(input({ config: { default: level, models: {} }, capabilities }), `default ${level}`)
   }
+})
+
+test('a request that fits the size limit is not pushed over it', () => {
+  const raw = '{"model":"model-a","messages":[]}'
+  const grown = raw.length + '"reasoning_effort":"medium",'.length
+  assertUntouched(input({ request: request(null, raw), maxBodyBytes: raw.length }), 'no room')
+  assertUntouched(input({ request: request(null, raw), maxBodyBytes: grown - 1 }), 'one byte short')
+  assert.equal(applyDefaultReasoningEffort(input({ request: request(null, raw), maxBodyBytes: grown })).added, 'medium')
+  assert.equal(applyDefaultReasoningEffort(input({ request: request(null, raw) })).added, 'medium', 'no limit')
 })
 
 test('adds nothing when either side speaks anthropic messages', () => {

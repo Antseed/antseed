@@ -2716,7 +2716,7 @@ async function postChatCompletion(
             : anthropic ? { 'anthropic-version': ANTHROPIC_VERSION } : {}),
           ...(route.peerId ? { 'x-antseed-pin-peer': route.peerId } : {}),
           // Through the buyer: the reference is the seller's answer to the request as written.
-          ...(route.type === 'antseed' ? { [DEFAULT_REASONING_EFFORT_HEADER]: REASONING_EFFORT_OFF } : {}),
+          ...(route.type === 'antseed' || route.peerId ? { [DEFAULT_REASONING_EFFORT_HEADER]: REASONING_EFFORT_OFF } : {}),
         },
         body: requestBody,
         signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,

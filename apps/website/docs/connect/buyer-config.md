@@ -108,8 +108,10 @@ When a request names no reasoning effort, each seller applies its own default, s
 ```bash
 antseed config buyer set reasoningEffort.default medium
 antseed config buyer set reasoningEffort.models.kimi-k3 high
-# a model id with a dot needs the JSON form, because key paths split on dots; it replaces every per-model level:
+# key paths split on dots, so a model id with a dot is added with the JSON form, which replaces every per-model level:
 antseed config buyer set reasoningEffort.models '{"glm-5.3":"high"}'
+# once it is in the file, its level can be changed by name:
+antseed config buyer set reasoningEffort.models.glm-5.3 low
 ```
 
 - A seller gets the level only when it announces the reasoning efforts it accepts for the service ([`reasoningEfforts`](/docs/provide/config#capabilities)) and that list has exactly that level. A seller that announces no list gets no default effort, and neither does one whose list lacks the level: no other level is put in its place, and this setting changes nothing in the request.

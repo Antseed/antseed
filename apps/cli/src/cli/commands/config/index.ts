@@ -481,9 +481,9 @@ function setConfigPath(config: Record<string, unknown>, parts: string[], key: st
   const lastKey = parts[parts.length - 1]!;
   const trimmed = value.trim();
 
-  // A reasoning effort label such as `3` or `false` stays a string.
+  // A reasoning effort label such as `3` or `false` stays a string. Defined, not assigned: a model id can be `__proto__`.
   if (REASONING_EFFORT_LEVEL_KEY.test(parts.join('.'))) {
-    current[lastKey] = trimmed;
+    Object.defineProperty(current, lastKey, { value: trimmed, enumerable: true, writable: true, configurable: true });
     return;
   }
 

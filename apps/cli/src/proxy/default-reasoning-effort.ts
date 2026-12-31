@@ -145,9 +145,11 @@ export interface DefaultReasoningEffortInput {
   requestProtocol: ServiceApiProtocol | null
   /** The seller's format: `selection.targetProtocol`, or the request's own on a native route. */
   targetProtocol: ServiceApiProtocol | null
-  /** What the seller announces for the routed service. */
-  capabilities: ServiceCapabilities | undefined
+  /** What the seller announces for the routed service; read only when there is a level to add. */
+  capabilities: () => ServiceCapabilities | undefined
   request: SerializedHttpRequest
+  /** Largest body the seller takes: a request that fits is sent without the level when adding it would not. */
+  maxBodyBytes?: number
 }
 
 /**
@@ -161,11 +163,13 @@ export function applyDefaultReasoningEffort(
   const none = { request, added: null }
   if (!requestProtocol || effortRequestProtocol(request) !== requestProtocol) return none
   if (!targetProtocol || !EFFORT_TARGET_PROTOCOLS.has(targetProtocol)) return none
-  const announced = input.capabilities?.reasoningEfforts
-  if (!Array.isArray(announced)) return none
   const wanted = wantedReasoningEffort(input.config, input.model, input.header)
-  if (wanted === null || !announced.includes(wanted)) return none
+  if (wanted === null) return none
+  const announced = input.capabilities()?.reasoningEfforts
+  if (!Array.isArray(announced) || !announced.includes(wanted)) return none
   const next = addReasoningEffort(request, requestProtocol, wanted)
   if (next === request) return none
+  const limit = input.maxBodyBytes ?? Infinity
+  if (request.body.length <= limit && next.body.length > limit) return none
   return { request: next, added: wanted }
 }

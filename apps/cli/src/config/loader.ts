@@ -763,9 +763,11 @@ function normalizeBooleanConfigValue(value: unknown, defaultValue: boolean, path
 
 /**
  * Load configuration from a JSON file.
- * Returns default configuration if the file does not exist.
+ * Returns default configuration if the file does not exist, or is not valid
+ * JSON unless `strictJson` is set: then it throws, so a running buyer that
+ * reloads a half-written file keeps what it has.
  */
-export async function loadConfig(configPath: string): Promise<AntseedConfig> {
+export async function loadConfig(configPath: string, options: { strictJson?: boolean } = {}): Promise<AntseedConfig> {
   const resolved = resolveConfigPath(configPath);
 
   let raw: string;
@@ -782,6 +784,7 @@ export async function loadConfig(configPath: string): Promise<AntseedConfig> {
   try {
     parsedRaw = JSON.parse(raw);
   } catch {
+    if (options.strictJson) throw new Error(`The config file ${resolved} is not valid JSON`);
     console.warn(`Warning: Could not parse config at ${resolved}. Using defaults.`);
     return createDefaultConfig();
   }

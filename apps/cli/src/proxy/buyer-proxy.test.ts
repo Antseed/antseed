@@ -24,6 +24,7 @@ import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
   CHANNEL_RESERVE_IN_FLIGHT_CODE,
+  DEFAULT_MAX_UPLOAD_BODY_BYTES,
   buyerFault,
   computeTrustScore,
   requestBodyService,
@@ -46,7 +47,6 @@ import { BuyerTelemetry } from '../telemetry/buyer.js'
 import type { PostHogEvent } from '@antseed/telemetry'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
-import { reasoningEffortLevels } from './default-reasoning-effort.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
@@ -2085,7 +2085,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry' | 'reasoningEffort'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -10956,8 +10956,11 @@ function makeEffortPeer(seed: string, capabilities?: Record<string, unknown>, re
 
 const LISTS_EFFORTS = { reasoning: true, reasoningEfforts: ['low', 'medium', 'high', 'max'] }
 
-function setReasoningEffort(proxy: BuyerProxy, level: string, models: Record<string, string> = {}): void {
-  ;(proxy as any)._reasoningEffort = reasoningEffortLevels({ default: level, models })
+/** A buyer with `peers` that adds "medium" to requests that name no effort. */
+function makeEffortProxy(peers: PeerInfo[]): BuyerProxy {
+  return makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, undefined, undefined, {
+    reasoningEffort: { default: 'medium', models: {} },
+  })
 }
 
 function sentJson(request: SerializedHttpRequest): Record<string, unknown> {
@@ -10988,8 +10991,7 @@ test('a seller without the level in its list gets the request byte for byte', as
   const sellers = [undefined, { reasoning: true }, { reasoning: true, reasoningEfforts: ['low', 'high'] }, { reasoning: true, reasoningEfforts: [] }]
   for (const capabilities of sellers) {
     const peer = makeEffortPeer('a', capabilities)
-    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-    setReasoningEffort(proxy, 'medium')
+    const proxy = makeEffortProxy([peer])
     let sent: SerializedHttpRequest | undefined
     captureProxyRequests(proxy, (request) => { sent = request })
     const raw = '{ "messages" : [ ],   "model":"model-a" ,"temperature":0.50 }'
@@ -11001,8 +11003,7 @@ test('a seller without the level in its list gets the request byte for byte', as
 
 test("a client's own effort reaches the seller unchanged with a default configured", async () => {
   const peer = makeEffortPeer('a', LISTS_EFFORTS)
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
+  const proxy = makeEffortProxy([peer])
   let sent: SerializedHttpRequest | undefined
   captureProxyRequests(proxy, (request) => { sent = request })
   const raw = '{"model":"model-a",  "messages":[],"reasoning_effort":"low"}'
@@ -11013,8 +11014,7 @@ test("a client's own effort reaches the seller unchanged with a default configur
 
 test('a 64-bit seed reaches a native seller unchanged beside an added effort', async () => {
   const peer = makeEffortPeer('a', LISTS_EFFORTS)
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
+  const proxy = makeEffortProxy([peer])
   let sent: SerializedHttpRequest | undefined
   captureProxyRequests(proxy, (request) => { sent = request })
   const response = await invokeProxy(proxy, makeProxyRequest({ rawBody: '{"model":"model-a","messages":[],"seed":9223372036854775807}' }))
@@ -11025,8 +11025,7 @@ test('a 64-bit seed reaches a native seller unchanged beside an added effort', a
 test('a large integer in a tool schema reaches a native responses seller unchanged beside an added effort', async () => {
   const peer = makeEffortPeer('a', LISTS_EFFORTS)
   peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'] } } }
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
+  const proxy = makeEffortProxy([peer])
   let sent: SerializedHttpRequest | undefined
   captureProxyRequests(proxy, (request) => { sent = request })
   const body = (reasoning: string) => '{"model":"model-a","input":"hi","tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":'
@@ -11039,8 +11038,7 @@ test('a large integer in a tool schema reaches a native responses seller unchang
 
 test('the default effort survives translation from responses to chat', async () => {
   const peer = makeEffortPeer('a', LISTS_EFFORTS)
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
+  const proxy = makeEffortProxy([peer])
   let sent: SerializedHttpRequest | undefined
   captureProxyRequests(proxy, (request) => { sent = request })
   const response = await invokeProxy(proxy, makeProxyRequest({
@@ -11056,8 +11054,7 @@ test('the default effort survives translation from responses to chat', async () 
 test('the default effort is decided again for the failover seller', async () => {
   const first = makeEffortPeer('a', LISTS_EFFORTS, 95)
   const second = makeEffortPeer('b', undefined, 80)
-  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
+  const proxy = makeEffortProxy([first, second])
   const sent: Array<{ peer: PeerInfo; request: SerializedHttpRequest }> = []
   answerProxyRequests(proxy, (peer) => peer.peerId === first.peerId ? 503 : 200, sent)
   const original = { model: 'model-a', messages: [] }
@@ -11084,8 +11081,7 @@ test('the effort comes from the entry named exactly like the routed service', ()
 
 test('a streamed request gets the default effort', async () => {
   const peer = makeEffortPeer('a', LISTS_EFFORTS)
-  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  setReasoningEffort(proxy, 'medium')
+  const proxy = makeEffortProxy([peer])
   let sent: SerializedHttpRequest | undefined
   ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: {
     onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void;
@@ -11127,8 +11123,7 @@ test('an added effort does not give a chat client the reasoning of a responses s
   for (const stream of [false, true]) {
     const peer = makeEffortPeer('a', LISTS_EFFORTS)
     peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'] } } }
-    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-    setReasoningEffort(proxy, 'medium')
+    const proxy = makeEffortProxy([peer])
     let sent: SerializedHttpRequest | undefined
     streamFromSeller(proxy, {}, [
       event('response.created', { response: { ...answer, status: 'in_progress', output: [] } }),
@@ -11159,8 +11154,7 @@ test('an added effort does not give a chat client the reasoning of a responses s
 test('an added effort leaves the reasoning opt-in of a responses client as it asked', async () => {
   for (const include of [undefined, ['reasoning.encrypted_content']]) {
     const peer = makeEffortPeer('a', LISTS_EFFORTS)
-    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-    setReasoningEffort(proxy, 'medium')
+    const proxy = makeEffortProxy([peer])
     let sent: SerializedHttpRequest | undefined
     ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
       sent = request
@@ -11179,8 +11173,7 @@ test('the default effort header turns the default off for one request and never 
   // Only "off" means anything: a client that wants a level names it in the body.
   for (const [header, expected] of [['off', undefined], ['high', 'medium']] as const) {
     const peer = makeEffortPeer('a', LISTS_EFFORTS)
-    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-    setReasoningEffort(proxy, 'medium')
+    const proxy = makeEffortProxy([peer])
     let sent: SerializedHttpRequest | undefined
     captureProxyRequests(proxy, (request) => { sent = request })
     const response = await invokeProxy(proxy, makeProxyRequest({
@@ -11235,5 +11228,59 @@ test('a config edit changes the default effort without a restart', async () => {
     assert.equal('reasoning_effort' in sentJson(sent.at(-1)!), false)
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a config file that is not valid JSON keeps the running default effort and its model levels', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-reasoning-effort-'))
+  try {
+    const configPath = join(dir, 'config.json')
+    const peer = makeEffortPeer('a')
+    peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['openai-chat-completions'] } } }
+    peer.providerServiceCapabilities = { openai: { services: { 'model-a': LISTS_EFFORTS, 'model-b': LISTS_EFFORTS } } }
+    const reasoningEffort = { default: 'low', models: { 'model-b': 'high' } }
+    const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+      port: 0,
+      dataDir: dir,
+      configPath,
+      reasoningEffort,
+      node: { router: permissiveRouter() } as any,
+    })
+    ;(proxy as any)._getPeers = async () => [peer]
+    ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+    const sent: SerializedHttpRequest[] = []
+    captureProxyRequests(proxy, (request) => { sent.push(request) })
+    const half = JSON.stringify({ buyer: { reasoningEffort } }).slice(0, -3)
+    for (const raw of [half, '']) {
+      await writeFile(configPath, raw)
+      await (proxy as any)._reloadRoutingPreferences()
+      for (const [model, level] of [['model-a', 'low'], ['model-b', 'high']] as const) {
+        await invokeProxy(proxy, makeProxyRequest({ body: { model, messages: [] } }))
+        assert.equal(sentJson(sent.at(-1)!)['reasoning_effort'], level, `${model} after ${JSON.stringify(raw)}`)
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("an added effort never pushes a native request over the seller's upload limit", async () => {
+  const chat = { path: '/v1/chat/completions', start: '{"model":"model-a","messages":[{"role":"user","content":"', end: '"}]}' }
+  const responses = { path: '/v1/responses', start: '{"model":"model-a","input":"', end: '"}' }
+  const member = '"reasoning_effort":"medium",'
+  for (const [label, { path, start, end }, size, added] of [
+    ['native, no room', chat, DEFAULT_MAX_UPLOAD_BODY_BYTES, false],
+    ['native, just enough room', chat, DEFAULT_MAX_UPLOAD_BODY_BYTES - member.length, true],
+    ['translated', responses, DEFAULT_MAX_UPLOAD_BODY_BYTES, true],
+  ] as const) {
+    const proxy = makeEffortProxy([makeEffortPeer('a', LISTS_EFFORTS)])
+    let sent: SerializedHttpRequest | undefined
+    captureProxyRequests(proxy, (request) => { sent = request })
+    const rawBody = start + 'x'.repeat(size - start.length - end.length) + end
+    const response = await invokeProxy(proxy, makeProxyRequest({ path, rawBody }))
+    assert.equal(response.statusCode, 200, label)
+    assert.equal(sent!.path, '/v1/chat/completions', label)
+    assert.equal(Buffer.from(sent!.body).includes('"reasoning_effort":"medium"'), added, label)
+    if (path === chat.path) assert.equal(sent!.body.length, DEFAULT_MAX_UPLOAD_BODY_BYTES, label)
   }
 })

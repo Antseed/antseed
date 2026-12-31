@@ -47,6 +47,7 @@ import {
   peerSupportsCooperativeClose,
   isRoutingSelection,
   DEFAULT_BUYER_IDENTITY,
+  DEFAULT_MAX_UPLOAD_BODY_BYTES,
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
@@ -3233,7 +3234,7 @@ export class BuyerProxy {
     // `telemetry.enabled` is read on its own, so a bad routing field cannot keep an opt-out from applying.
     this._telemetry?.reloadConsent()
     try {
-      const config = await loadConfig(this._configPath)
+      const config = await loadConfig(this._configPath, { strictJson: true })
       // Read straight from the file: no CLI flag or env var overrides routing
       // preferences, and resolving the full effective buyer config would let
       // an unrelated invalid field block this reload.
@@ -6465,8 +6466,10 @@ export class BuyerProxy {
       model: requestedService,
       requestProtocol,
       targetProtocol: selectedRoutePlan.selection?.targetProtocol ?? requestProtocol,
-      capabilities: findServiceCapabilities(selectedPeer, selectedRoutePlan.provider, latencyServiceId),
+      capabilities: () => findServiceCapabilities(selectedPeer, selectedRoutePlan.provider, latencyServiceId),
       request: requestForPeer,
+      // A translation writes the body again, so its size here says nothing about what is sent.
+      maxBodyBytes: selectedRoutePlan.selection?.requiresTransform ? undefined : DEFAULT_MAX_UPLOAD_BODY_BYTES,
     })
     requestForPeer = defaultEffort.request
     if (defaultEffort.added) {

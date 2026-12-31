@@ -900,30 +900,22 @@ test('reference build routes only target requests through a pinned Antseed peer'
   }
 })
 
-test('audit probes ask the buyer for no default effort', async () => {
+test('a reference endpoint pinned with antseedPeerId asks the buyer for no default effort', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-default-effort-'))
   const peerId = '34'.repeat(20)
-  const value = config({ upstreams: { 'trusted-seller': { type: 'antseed', peerId } } })
-  value.models![MODEL]!.upstream = {
-    name: 'trusted-seller',
-    model: 'seller-service',
-    pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 },
-  }
-  const requests: Array<{ url: string; headers: Record<string, string>; model: string }> = []
-  const fetchFn: typeof fetch = async (url, init) => {
+  const value = config()
+  Object.assign(value.referenceEndpoint!, { baseUrl: 'http://127.0.0.1:8377/v1', antseedPeerId: peerId })
+  const requests: Array<Record<string, string>> = []
+  const fetchFn: typeof fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
-    requests.push({ url: String(url), headers: init?.headers as Record<string, string>, model: body.model })
-    const logicalModel = body.model === 'seller-service' ? 'upstream-test' : body.model
-    return response(successfulContent(logicalModel, body.messages.at(-1)?.content ?? ''))
+    requests.push(init?.headers as Record<string, string>)
+    return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
   }
   try {
-    await buildModelReference({ model: MODEL, referencesDir: directory, config: value, buyerProxyPort: 8377, fetchFn })
-    const throughBuyer = requests.filter((request) => request.url.startsWith('http://127.0.0.1:8377/'))
-    const direct = requests.filter((request) => !request.url.startsWith('http://127.0.0.1:8377/'))
-    assert.equal(throughBuyer.length > 0, true)
-    assert.equal(throughBuyer.every((request) => request.headers['x-antseed-default-reasoning-effort'] === 'off'), true)
-    // An upstream reached directly never sees a buyer header.
-    assert.equal(direct.every((request) => request.headers['x-antseed-default-reasoning-effort'] === undefined), true)
+    await buildModelReference({ model: MODEL, referencesDir: directory, config: value, fetchFn })
+    assert.equal(requests.length > 0, true)
+    assert.equal(requests.every((headers) => headers['x-antseed-pin-peer'] === peerId), true)
+    assert.equal(requests.every((headers) => headers['x-antseed-default-reasoning-effort'] === 'off'), true)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -952,7 +944,12 @@ test('an antseed entry in verifier.upstreams routes target requests to that pinn
     const target = requests.filter((request) => request.model === 'seller-service')
     assert.equal(target.length > 0, true)
     assert.equal(target.every((request) => request.url === 'http://127.0.0.1:8377/v1/chat/completions'
-      && request.headers['x-antseed-pin-peer'] === peerId), true)
+      && request.headers['x-antseed-pin-peer'] === peerId
+      && request.headers['x-antseed-default-reasoning-effort'] === 'off'), true)
+    // An upstream reached directly never sees a buyer header.
+    const direct = requests.filter((request) => request.model !== 'seller-service')
+    assert.equal(direct.length > 0, true)
+    assert.equal(direct.every((request) => request.headers['x-antseed-default-reasoning-effort'] === undefined), true)
     assert.equal(built.reference.provenance?.sourceId, `test-source:antseed:${peerId}:seller-service`)
     assert.deepEqual(built.reference.provenance?.upstream, {
       name: 'trusted-seller',
