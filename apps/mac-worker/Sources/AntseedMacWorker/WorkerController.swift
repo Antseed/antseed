@@ -374,10 +374,7 @@ final class WorkerController: ObservableObject {
         startPolling()
         if localAPI.enabled { startLocalAPI() }
         Task {
-            // A pool admits only a hardened Mac, and the app is hardened only once its engine serves a model
-            // with a confidential witness. So without a model yet, it loads the built-in one before it joins
-            // to learn which models the pool runs; it offers nothing until the owner picks one.
-            _ = await load(choice ?? .fallback)
+            if let choice { _ = await load(choice) }
             rejoin()
         }
     }
@@ -814,6 +811,13 @@ final class WorkerController: ObservableObject {
         reconnectTask = nil
         guard let poolURL else {
             status = .needsPool
+            return
+        }
+        // A pool admits only a hardened Mac, and the app is hardened only once its engine serves a model with
+        // a confidential witness. So with none chosen yet, it loads the built-in one before it first joins to
+        // learn which models the pool runs; it offers nothing until the owner picks one.
+        if choice == nil, loadTask == nil {
+            Task { if await load(.fallback).rejoins { rejoin() } }
             return
         }
         // With none enrolled yet, the first pool joined with device verification on is.

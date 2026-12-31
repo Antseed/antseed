@@ -11,7 +11,6 @@ import {
   sealRequest,
   verifyWorkerKeyCertificate,
   type AttestedModel,
-  type SealedSparkReference,
   type WorkerAttestation,
   type WorkerAssignment,
   type WorkerKeyCertificate,
@@ -40,7 +39,8 @@ import {
   type WorkerFrame,
 } from './protocol.js';
 
-const HELLO_TIMEOUT_MS = 10_000;
+/** Covers a worker asking its sealed service for its key and then its identity, each with 10 s of its own. */
+const HELLO_TIMEOUT_MS = 25_000;
 const MAX_CLOSE_REASON_BYTES = 123;
 const CANARY_TIMEOUT_MS = 60_000;
 const PING_INTERVAL_MS = 15_000;
@@ -111,7 +111,11 @@ const PROOF_REPLY_MS = 60_000;
 /** Buyers' challenges one worker may have unanswered; more are told it is busy. */
 const MAX_PENDING_PROOFS = 8;
 
-export interface ColonyPoolOptions {
+/**
+ * `sealedSparks` are the operator's references, beside the shipped ones: a Spark joins only once it proved
+ * it is one of them. Buyers check each worker against references of their own.
+ */
+export interface ColonyPoolOptions extends WorkerProofTrust {
   poolId: string;
   /** Address buyers pay (the AntseedColonyPool contract, or the seller node's address). */
   seller: string;
@@ -151,16 +155,6 @@ export interface ColonyPoolOptions {
   responseIdleTimeoutMs?: number;
   /** How often workers are pinged; one that misses two pings in a row is disconnected (default 15 s). */
   heartbeatIntervalMs?: number;
-  /**
-   * The operator's references of sealed DGX Sparks, beside the shipped ones. A
-   * worker joins only once it proved it is one of them; with none, no worker
-   * joins. Buyers check each worker against references of their own.
-   */
-  sealedSparks?: readonly SealedSparkReference[];
-  /** Trust anchor of the TPM certificates; Nuvoton's root unless a test overrides it. */
-  tpmRootCertificate?: string;
-  /** Trust anchors of Apple's device attestations; Apple's root unless a test overrides it. */
-  deviceAttestationRoots?: string[];
   /** The operator's MDM, for Apple's attestations of enrolled Macs. Without it no Mac can join. */
   deviceAttestor?: DeviceAttestor;
   /**
@@ -1291,15 +1285,6 @@ export class ColonyPool {
     worker.renewTimer.unref();
   }
 
-  /** What the pool trusts a worker's proof against: its operator's values and the shipped ones. */
-  private proofTrust(): WorkerProofTrust {
-    return {
-      ...(this.opts.sealedSparks ? { sealedSparks: this.opts.sealedSparks } : {}),
-      ...(this.opts.tpmRootCertificate ? { tpmRootCertificate: this.opts.tpmRootCertificate } : {}),
-      ...(this.opts.deviceAttestationRoots ? { deviceAttestationRoots: this.opts.deviceAttestationRoots } : {}),
-    };
-  }
-
   /**
    * Challenges the worker and verifies its answer: returns until when its proof
    * lasts, and a Mac's attestation of itself. Throws when it has no proof.
@@ -1312,15 +1297,14 @@ export class ColonyPool {
     stalled?: () => boolean,
   ): Promise<{ until: number; attestation: WorkerAttestation | null }> {
     const timeout = this.opts.proofTimeoutMs ?? PROOF_REPLY_MS;
-    const trust = this.proofTrust();
-    let pending = beginWorkerProof(claim, certificate, trust);
+    let pending = beginWorkerProof(claim, certificate, this.opts);
     let evidence = await proofs.ask(pending, timeout, stalled);
     let attestation: WorkerAttestation | null = null;
     if (pending.type === APPLE_MAC_PROOF) {
       // Apple is asked about the Mac the app names, which can take the MDM a while: the app is then
       // challenged again, so what is verified is fresh.
       await device.attest(certificate, evidence as WorkerAttestation);
-      pending = beginWorkerProof(claim, certificate, trust);
+      pending = beginWorkerProof(claim, certificate, this.opts);
       attestation = await proofs.ask(pending, timeout, stalled) as WorkerAttestation;
       evidence = { attestation, device: await device.attest(certificate, attestation) };
     }

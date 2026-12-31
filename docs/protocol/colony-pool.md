@@ -422,7 +422,8 @@ cached-input:<cachedInputTokens>
 output:<outputTokens>
 ```
 
-The counts follow the usage rule above; input includes cache hits. Neither the
+The counts follow the usage rule above; input includes cache hits, and all are 0
+when the engine reported no usage. Neither the
 pool nor the relaying worker holds the key, and the receipt names the request
 and the answer, so it can't be made, edited or moved.
 
@@ -433,8 +434,9 @@ and the answer, so it can't be made, edited or moved.
   one whose clear usage was edited. An error answer is owed nothing and needs
   none.
 - **The worker** counts what it is owed from a receipt that verifies under the
-  signing key of the service it certified. An answer without one is not owed
-  and counts against the channel like a cut-off answer.
+  signing key of the service it certified. An answer without one, or whose
+  receipt reports no input and no output, is not owed and counts against the
+  channel like a cut-off answer.
 
 A Mac reads its own answers and signs no receipt.
 
@@ -985,7 +987,8 @@ the worker's word about itself are never proof.
 - The pool challenges each worker again every 5 minutes and disconnects
   (`4004`) one that no longer passes. A passed proof lasts 10 minutes.
 - A buyer challenges through the [assignment route](#assignment); the pool
-  relays it as another `prove` frame (at most 8 unanswered per worker) and
+  relays it in the same frame it challenges with itself (`attest` for a Mac,
+  `prove` otherwise; at most 8 unanswered per worker) and
   returns the evidence unread.
 - A challenge is answered once, within 120 seconds.
 
@@ -1099,10 +1102,10 @@ that an MDM profile sets), and only to the pool it enrolled with: the first
 pool joined with verification on, or the one joined when launched with
 `--device-verification on`. Any other pool gets both as `null`, signed as
 empty, until the owner shares them with that pool too. The app's choice ends
-at the pool: the pool forwards the worker's whole signed attestation, `serial`
-and `udid` included, with every assignment that names the worker (it can't
-strip them without breaking the signature), so every buyer assigned the worker
-receives them, whether or not it asked for Apple verification.
+at the pool: the pool returns the worker's whole signed attestation, `serial`
+and `udid` included, in the evidence that answers each buyer's proof challenge
+(it can't strip them without breaking the signature), so every buyer assigned
+the worker receives them.
 
 The signature covers:
 

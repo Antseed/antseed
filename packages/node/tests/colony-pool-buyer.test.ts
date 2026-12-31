@@ -132,7 +132,7 @@ const macAttestationKey = () => {
 type ReceiptFault = 'missing' | 'other-signer' | 'other-request' | 'other-channel' | 'other-counts' | 'other-answer';
 
 /** A pool with workers that really decrypt and encrypt, behind a fake mux. */
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; fault?: Fault | Array<Fault | undefined>; untrusting?: boolean; receipt?: ReceiptFault; mac?: boolean | 'self-report' | 'apple'; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; policy?: (workers: string[]) => { allowedWorkers?: string[] } } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; fault?: Fault | Array<Fault | undefined>; untrusting?: boolean; receipt?: ReceiptFault; mac?: boolean | 'self-report' | 'apple'; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; noUsage?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; policy?: (workers: string[]) => { allowedWorkers?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey(), attestationKey: macAttestationKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -282,7 +282,7 @@ function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; neg
         return;
       }
       const status = opts.answerStatus ?? 200;
-      let sealed = opened.sealer.sealBody(enc(status < 400 ? { choices: [{ message: { content: ANSWER } }], usage } : { error: { message: ANSWER, type: 'invalid_request_error' } }), status);
+      let sealed = opened.sealer.sealBody(enc(status < 400 ? { choices: [{ message: { content: ANSWER } }], ...(opts.noUsage ? {} : { usage }) } : { error: { message: ANSWER, type: 'invalid_request_error' } }), status);
       if (opts.forgeAnswer) {
         // The second recipient answers but claims to be the first, to be paid in its place.
         const envelope = JSON.parse(dec(sealed)) as { antseed_e2e: { worker: string } };
@@ -738,6 +738,12 @@ describe('buyer requests to colony pools', () => {
     const pool = fakePool({ receipt, payments: true });
     await expect(pool.handler.sendRequest(peer, chatRequest('rc1'))).rejects.toThrow(/failed verification/);
     expect(pool.deliveries().at(-1)).toBe('failed');
+  });
+
+  it('accepts a sealed machine\'s answer that reports no usage, under a receipt of zero counts', async () => {
+    const pool = fakePool({ noUsage: true, payments: true });
+    expect((await pool.handler.sendRequest(peer, chatRequest('nu1'))).statusCode).toBe(200);
+    expect(pool.deliveries().at(-1)).not.toBe('failed');
   });
 
   it('does not pay for a streamed answer without a receipt that holds', async () => {

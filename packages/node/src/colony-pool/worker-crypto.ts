@@ -38,7 +38,7 @@ export {
   WORKER_REASSIGN_HEADER,
   WORKER_REASSIGN_CODE,
 } from '@antseed/buyer-core/worker-e2e';
-import { isWorkerPayment, type WorkerPayment } from './worker-payment.js';
+import { isWorkerPayment, usageCounts, type WorkerPayment } from './worker-payment.js';
 export {
   modelFilesDigest,
   workerAttestationMessage,
@@ -588,15 +588,12 @@ export class ResponseSealer {
   }
 
   private receiptField(status: number): { [USAGE_RECEIPT_FIELD]?: UsageReceipt } {
-    if (!this.signer || !this.tally.reported) return {};
-    const { inputTokens, cachedInputTokens, outputTokens } = this.tally.usage;
+    if (!this.signer) return {};
     const bound: ReceiptBinding = {
       worker: this.worker, channel: this.signer.channel, request: this.signer.request, answer: this.digest.hex(), status,
     };
     return {
-      [USAGE_RECEIPT_FIELD]: signUsageReceipt(this.signer.key, bound, {
-        inputTokens: BigInt(inputTokens), cachedInputTokens: BigInt(cachedInputTokens), outputTokens: BigInt(outputTokens),
-      }),
+      [USAGE_RECEIPT_FIELD]: signUsageReceipt(this.signer.key, bound, usageCounts(this.tally.usage)),
     };
   }
 
@@ -743,12 +740,13 @@ export class ResponseOpener {
     }
     if (typeof parsed?.antseed_e2e?.ct !== 'string') return body;
     const named = this.keyFor(parsed.antseed_e2e.worker, parsed.antseed_e2e.salt);
-    const plaintext = open(named.key, 0, responseAad(status, 0, true), Buffer.from(parsed.antseed_e2e.ct, 'base64'));
+    const ciphertext = Buffer.from(parsed.antseed_e2e.ct, 'base64');
+    const plaintext = open(named.key, 0, responseAad(status, 0, true), ciphertext);
     this.key = named.key;
     this.answeredBy = named.worker;
     this.complete = true;
     const digest = new AnswerDigest(Buffer.from(parsed.antseed_e2e.salt as string, 'base64'));
-    digest.add(Buffer.from(parsed.antseed_e2e.ct, 'base64'));
+    digest.add(ciphertext);
     this.signed = { receipt: parsed[USAGE_RECEIPT_FIELD], answer: digest.hex(), status };
     const usage = usageOf(plaintext.toString('utf-8'));
     if (usage) {
@@ -787,11 +785,12 @@ export class ResponseOpener {
       if (envelope.seq !== this.seq || typeof envelope.ct !== 'string') throw new Error('Worker response events are out of order');
       const end = envelope.end === true;
       const named = this.seq === 0 ? this.keyFor(envelope.worker, envelope.salt) : { key: this.key!, worker: this.answeredBy! };
-      const plaintext = open(named.key, this.seq, responseAad(status, this.seq, end), Buffer.from(envelope.ct, 'base64')).toString('utf-8');
+      const ciphertext = Buffer.from(envelope.ct, 'base64');
+      const plaintext = open(named.key, this.seq, responseAad(status, this.seq, end), ciphertext).toString('utf-8');
       this.key = named.key;
       this.answeredBy = named.worker;
       if (this.seq === 0) this.digest = new AnswerDigest(Buffer.from(envelope.salt as string, 'base64'));
-      this.digest!.add(Buffer.from(envelope.ct, 'base64'));
+      this.digest!.add(ciphertext);
       this.seq++;
       if (end) {
         this.complete = true;

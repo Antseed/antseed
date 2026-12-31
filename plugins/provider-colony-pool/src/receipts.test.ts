@@ -48,17 +48,20 @@ describe('a worker is owed only what its sealed service signed for', () => {
   let upstream: Server;
   let worker: ReturnType<typeof upstreamWorker>;
   let saved: WorkerLedgerSnapshot | null;
+  /** What the upstream answers: its text, and its usage report if it makes one. */
+  let answer: { content: string; usage: typeof USAGE | undefined };
   const buyer = Wallet.createRandom();
 
   beforeEach(async () => {
     saved = null;
+    answer = { content: 'answer', usage: USAGE };
     dir = mkdtempSync(join(tmpdir(), 'colony-receipts-'));
     ledger = new WorkerLedger(join(dir, 'ledger.db'));
     upstream = createServer((req, res) => {
       req.resume();
       req.on('end', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'answer' } }], usage: USAGE }));
+        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: answer.content } }], usage: answer.usage }));
       });
     });
     await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
@@ -86,7 +89,7 @@ describe('a worker is owed only what its sealed service signed for', () => {
   });
 
   /** One paid request, served and delivered. */
-  async function ask(requestId: string): Promise<void> {
+  async function ask(requestId: string, status = 200): Promise<void> {
     const assigned = await provider.handleControlRequest({ requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }) });
     const certificate = (JSON.parse(dec(assigned.body)) as { workers: WorkerKeyCertificate[] }).workers[0]!;
     const sealed = await sealRequest({
@@ -94,7 +97,7 @@ describe('a worker is owed only what its sealed service signed for', () => {
       buyer: { address: buyer.address, channel: CHANNEL, signMessage: (m) => buyer.signMessage(m) },
     });
     const request = { requestId, method: 'POST', path: '/v1/chat/completions', headers: {}, body: sealed.body };
-    expect((await provider.handleRequest(request)).statusCode).toBe(200);
+    expect((await provider.handleRequest(request)).statusCode).toBe(status);
     provider.onResponseDelivered(request, true);
   }
 
@@ -105,6 +108,23 @@ describe('a worker is owed only what its sealed service signed for', () => {
     await vi.waitFor(() => expect(account()?.owed.map(String)).toEqual([COST]));
     expect(account()!.interrupted).toEqual([]);
   });
+
+  it('passes on an answer with no usage under a receipt of zero counts, owed nothing and counted', async () => {
+    answer.usage = undefined;
+    await ask('r1');
+    await vi.waitFor(() => expect(account()?.interrupted).toHaveLength(1));
+    expect(account()!.owed).toEqual([]);
+  });
+
+  it('does not count a buffered answer the pool discards as one cut off', async () => {
+    answer.content = 'x'.repeat(15 * 1024 * 1024);
+    await ask('r1', 502);
+    await ask('r2', 502);
+    answer.content = 'answer';
+    await ask('r3');
+    await vi.waitFor(() => expect(account()?.owed.map(String)).toEqual([COST]));
+    expect(account()!.interrupted).toEqual([]);
+  }, 30_000);
 
   it.each(FAULTS)('owes nothing, and counts the answer against the channel, when it %s', async (name, break_) => {
     // The moved receipt needs a genuine one first to move.

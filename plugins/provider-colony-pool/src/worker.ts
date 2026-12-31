@@ -998,7 +998,7 @@ export class PoolWorker {
       owed = { channel, price };
     }
     let answered: ReceiptCounts | null = null;
-    const progress: ServeProgress = { output: false, whole: false, unmetered: false };
+    const progress: ServeProgress = { output: false, whole: false, unmetered: false, discarded: false };
     try {
       const buyer = bound ?? free;
       if (buyer) this.claimOnce(buyer.hash, buyer.expires);
@@ -1021,7 +1021,7 @@ export class PoolWorker {
           });
         }
         // Cut off by this worker's own schedule: nothing the buyer did.
-        else if (signal.reason === SCHEDULED_DRAIN) this.payments.released(channel);
+        else if (signal.reason === SCHEDULED_DRAIN || progress.discarded) this.payments.released(channel);
         // Output sent and then cut off (cancelled, failed, or the pool connection
         // dropped): the buyer can't verify, so never pays for, an answer without
         // its end, yet may hold most of it. Not owed, but counted, so cancelling
@@ -1213,6 +1213,9 @@ export class PoolWorker {
           deadline.arm(idleMs);
           started.reader.push(event.data);
           bytes += event.data.length;
+          // The pool discards a buffered answer past its limit whole, and may cancel it at once: its buyer
+          // receives none of it, so it is not counted as one cut off.
+          if (!started.streamed && bytes > MAX_BUFFERED_RESPONSE_BYTES) progress.discarded = true;
           sendResponseChunks(id, event.data, (out) => {
             const sent = send(out);
             delivered = sent && delivered;
@@ -1245,9 +1248,8 @@ export class PoolWorker {
       return null;
     }
     progress.whole = true;
-    const { status, streamed, reader } = answeredWith(started);
-    if (!streamed && bytes > MAX_BUFFERED_RESPONSE_BYTES) {
-      // The pool discards it whole, so its buyer receives none of it: like an answer that never left, it is not owed.
+    const { status, reader } = answeredWith(started);
+    if (progress.discarded) {
       this.log(`the answer is larger than the ${MAX_BUFFERED_RESPONSE_BYTES} bytes the pool passes on buffered; it is not owed`);
       return null;
     }
@@ -1261,10 +1263,10 @@ export class PoolWorker {
       answer: answer.digest,
       status,
     }, signingKey);
-    if (counts) return counts;
-    // Without a receipt that holds, what it used is unknown: it counts against the channel like a
-    // cut-off answer, so a service that signs none gives away only a few.
-    this.log('the sealed service signed no usage receipt for this answer; it counts as unmetered, not owed');
+    if (counts && (counts.inputTokens > 0n || counts.outputTokens > 0n)) return counts;
+    // Without a receipt that holds and reports some use, there is nothing to price: it counts against the
+    // channel like a cut-off answer, so a service that reports none gives away only a few.
+    this.log('the sealed service signed for no usage on this answer; it counts as unmetered, not owed');
     progress.unmetered = true;
     return null;
   }
@@ -1292,6 +1294,8 @@ interface ServeProgress {
   whole: boolean;
   /** The whole answer was sent, successful, but with no usage to price it by. */
   unmetered: boolean;
+  /** A buffered answer past what the pool passes on. */
+  discarded: boolean;
 }
 
 /** `value`, or a rejection once `signal` aborts. */
