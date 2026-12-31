@@ -56,22 +56,25 @@ function responsesParts(payload: Item): unknown[] {
 }
 
 /**
- * Whether the answer that ends a loop has something for the buyer. It does not if it is nothing but calls of the
+ * What the buyer gets of the answer that ends a loop: whether calls of the agent's tools are taken out of it
+ * (`hidesCalls`), and whether it has something for the buyer (`isAnswer`). It does not if it is nothing but calls of the
  * agent's tools: these are hidden. This is judged by what is left once they are taken out, with the code that takes
  * them out of what the buyer gets, so that no other reading of the answer can disagree. An answer that calls none of
  * them is the buyer's as it is, also an empty one.
  */
-export function isAnswer(text: string, format: RequestFormat): boolean {
+export function readAnswer(text: string, format: RequestFormat): { hidesCalls: boolean; isAnswer: boolean } {
   const json = parseObject(text);
   let payloads: Item[];
+  let hidesCalls = true;
   if (json) {
     payloads = [stripInternalToolCalls(json, format)];
-    if (payloads[0] === json) return true;
+    if (payloads[0] === json) return { hidesCalls: false, isAnswer: true };
   } else {
     const { events, calls } = filterStream(new TextEncoder().encode(text), format);
-    if (!calls.callsAgentTool || calls.callsBuyerTool) return true;
+    hidesCalls = calls.hasAgentCall;
+    if (!calls.callsAgentTool || calls.callsBuyerTool) return { hidesCalls, isAnswer: true };
     payloads = events.flatMap(({ read }) => read.payloads);
   }
   const parts = format === 'openai' ? chatParts(payloads) : payloads.flatMap((payload) => (format === 'openai-responses' ? responsesParts(payload) : [payload.content, payload.content_block, payload.delta]));
-  return parts.some(isShown);
+  return { hidesCalls, isAnswer: parts.some(isShown) };
 }

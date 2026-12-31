@@ -1,8 +1,8 @@
 import { createSseEventBuffer, eventText, isFailureType, isFragment, isItem, readEvent, resultOf, withPayload, type Item, type ReadText, type SseEvent } from './sse-parser.js';
 import { chatCallName, hasCallName, isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 
-/** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. */
-interface Part { isAgents?: boolean; place?: number }
+/** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. `continues` if it turned out to be more of another one. */
+interface Part { isAgents?: boolean; place?: number; continues?: Part }
 
 /** How an event refers to a part. `keys` are what it is known by, `ids` what later events may call it by instead. `isBuyers` if it can't be a call of the agent's, also without a name. */
 interface Reference { keys: string[]; ids?: string[]; at?: number; name?: unknown; isCall: boolean; isOpening: boolean; isBuyers?: boolean }
@@ -22,6 +22,10 @@ class AnswerParts {
   private readonly _parts = new Map<string, Part>();
   /** Parts by an id that they may share. */
   private readonly _byId = new Map<string, Set<Part>>();
+  /** The chat calls that have an id. */
+  private readonly _identified = new Set<Part>();
+  /** Chat calls that opened without a name at an index that another one had. */
+  private readonly _unnamed: { part: Part; at: number; last: Part }[] = [];
   private readonly _removed = new Set<number>();
   private readonly _taken = new Set<number>();
 
@@ -32,6 +36,36 @@ class AnswerParts {
   /** Whether one of `keys` stands for a call of the agent's. */
   isAgents(keys: string[]): boolean {
     return keys.some((key) => this._parts.get(key)?.isAgents === true);
+  }
+
+  /**
+   * What a chat call with `id` at the index `at` is known by. An index can be used again: each id there is a call of its
+   * own, and a part without an id belongs to the call that came last. An id can also come after the first part of its call.
+   */
+  callKeys(at: number, id: string | undefined): string[] {
+    const place = `at ${at}`;
+    if (id === undefined) return [place];
+    const own = `${place} ${id}`;
+    const last = this._parts.get(place);
+    if (last && !this._parts.has(own) && !this._identified.has(last)) this._parts.set(own, last);
+    return [own];
+  }
+
+  /** Make `part` the call that came last at the index `at`. */
+  setLast(at: number, part: Part, id: string | undefined): void {
+    const last = this._parts.get(`at ${at}`);
+    if (last && last !== part && part.isAgents === undefined) this._unnamed.push({ part, at, last });
+    this._parts.set(`at ${at}`, part);
+    if (id !== undefined) this._identified.add(part);
+  }
+
+  /** At the end of the stream: some upstreams give every part of a call a new id. One that never got a name is more of the call before it, unless a call of the agent's had its index too: then it could be that one's. */
+  settle(): void {
+    for (const { part, at, last } of this._unnamed) {
+      if (part.isAgents !== undefined || this._removed.has(at)) continue;
+      part.isAgents = last.isAgents;
+      part.continues = last.continues ?? last;
+    }
   }
 
   /** The part that an event refers to. A name decides whose call it is, whatever had the same index before. */
@@ -59,7 +93,8 @@ class AnswerParts {
   }
 
   /** Where a part stands in what the buyer gets: fixed once its first event is sent. `isDense` counts the parts sent, else a part moves up by the agent's calls before it. */
-  placeOf(part: Part, at: number, isDense: boolean): number {
+  placeOf(of: Part, at: number, isDense: boolean): number {
+    const part = of.continues ?? of;
     if (part.place === undefined) {
       part.place = isDense ? this._taken.size : at - [...this._removed].filter((each) => each < at).length;
       while (this._taken.has(part.place)) part.place += 1;
@@ -107,6 +142,7 @@ export class AgentCallFilter {
 
   /** What is left at the end of the stream. */
   flush(): ReadText[] {
+    this._answers.forEach((answer) => answer.settle());
     return this._release(true);
   }
 
@@ -142,10 +178,12 @@ export class AgentCallFilter {
             const at = isNumber(call.index) ? call.index : undefined;
             // Two calls can share an id, so the index goes first.
             const ids = idsOf(call.id);
-            const keys = at === undefined ? ids : placeKey(at);
+            const keys = at === undefined ? ids : answer.callKeys(at, ids[0]);
             // The agent's tools are functions.
             const isBuyers = !isItem(call.function) && (isItem(call.custom) || (typeof call.type === 'string' && call.type !== '' && call.type !== 'function'));
-            return [call, answer.find({ keys, ids: at === undefined ? [] : ids, at, name: chatCallName(call), isCall: true, isOpening: keys.length > 0, isBuyers })];
+            const part = answer.find({ keys, ids: at === undefined ? [] : ids, at, name: chatCallName(call), isCall: true, isOpening: keys.length > 0, isBuyers });
+            if (at !== undefined) answer.setLast(at, part, ids[0]);
+            return [call, part];
           }),
           ...(older ? [[older, answer.find({ keys: ['older field'], name: older.name, isCall: true, isOpening: false })] satisfies [Item, Part]] : []),
         ];

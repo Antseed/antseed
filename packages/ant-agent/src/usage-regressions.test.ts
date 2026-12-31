@@ -1379,6 +1379,101 @@ describe('ant-agent usage and framing regressions', () => {
     expect(lookup).toHaveBeenCalledTimes(2);
   });
 
+  it.each<[string, Record<string, unknown>[]]>([
+    ['more arguments', [callPart(0, 'a', 'antseed_lookup', '{"wrapper":'), callPart(0, 'a', 'antseed_lookup', '{"word":"Paris"}')]],
+    ['more arguments and another name', [callPart(0, 'a', 'antseed_load_knowledge', '{"name":'), callPart(0, 'a', 'antseed_lookup', '{"word":"Paris"}')]],
+    ['another name', [callPart(0, 'a', 'antseed_load_knowledge', ''), callPart(0, 'a', 'antseed_lookup', '{"word":"Paris"}')]],
+    ['more arguments after another call', [callPart(0, 'a', 'antseed_lookup', '{"wrapper":'), callPart(0, 'b', 'antseed_lookup', '{}'), callPart(0, 'a', 'antseed_lookup', '{"word":"Paris"}')]],
+    ['more arguments, next to a whole call', [callPart(1, 'b', 'antseed_lookup', '{}'), callPart(0, 'a', 'antseed_lookup', '{"wrapper":'), callPart(0, 'a', 'antseed_lookup', '{"word":"Paris"}')]],
+    ['another name without its id', [callPart(0, 'a', 'antseed_load_knowledge', ''), { index: 0, function: { name: 'antseed_lookup', arguments: '{"word":"Paris"}' } }]],
+  ])('no tool runs for a chat stream that repeats a call of the agent\'s tool with %s', async (_name, parts) => {
+    for (const reason of ['length', 'tool_calls']) {
+      lookup.mockClear();
+      const last = callParts(parts.map((part) => [part])).replace('"finish_reason":"tool_calls"', `"finish_reason":"${reason}"`);
+      for (const { text, price } of await lastAnswers(PATHS.chat, streamedRounds.chat(), last)) {
+        expect(text).not.toMatch(/antseed_|Paris|wrapper/);
+        expect(text).toContain(`"finish_reason":"${reason === 'length' ? 'length' : 'stop'}"`);
+        expect(price).toBe(4800);
+      }
+      expect(lookup).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it.each<[string, Record<string, unknown>[]]>([
+    ['the agent\'s goes on after the buyer\'s', [callPart(0, 'a', 'antseed_lookup', '{"word":'), callPart(0, 'b', 'buyer_weather', '{"city":"Paris"}'), { index: 0, id: 'a', function: { arguments: '"hidden-argument"}' } }]],
+    ['the buyer\'s goes on after the agent\'s', [callPart(0, 'b', 'buyer_weather', '{"city":'), callPart(0, 'a', 'antseed_lookup', '{"word":"hidden-argument"}'), { index: 0, id: 'b', function: { arguments: '"Paris"}' } }]],
+    ['the buyer\'s goes on without its id', [callPart(0, 'a', 'antseed_lookup', '{"word":"hidden-argument"}'), callPart(0, 'b', 'buyer_weather', '{"city":'), { index: 0, function: { arguments: '"Paris"}' } }]],
+    ['the agent\'s opens with a blank name after the buyer\'s', [callPart(0, 'b', 'buyer_weather', '{"city":"Paris"}'), callPart(0, 'a', ' ', '{"word":"hidden-argument"}'), callPart(0, 'a', 'antseed_lookup', '')]],
+    ['the agent\'s opens without a name after the buyer\'s', [callPart(0, 'b', 'buyer_weather', '{"city":"Paris"}'), { index: 0, id: 'a', function: { arguments: '{"word":"hidden-argument"}' } }, callPart(0, 'a', 'antseed_lookup', '')]],
+    ['the buyer\'s opens with a blank name after the agent\'s', [callPart(0, 'a', 'antseed_lookup', '{"word":"hidden-argument"}'), callPart(0, 'b', ' ', '{"city":'), callPart(0, 'b', 'buyer_weather', '"Paris"}')]],
+  ])('the buyer gets all of its own chat call and none of the agent\'s that has the same index: %s', async (_name, parts) => {
+    lookup.mockClear();
+    for (const isForced of [false, true]) {
+      for (const { rounds, text, price } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts(parts.map((part) => [part])), isForced)) {
+        expect(text).not.toMatch(/antseed_|hidden-argument|"id":"a"/);
+        const calls = (eventsIn(text) as unknown as { choices: { delta?: { tool_calls?: { index: number; function: { arguments: string } }[] } }[] }[]).flatMap(({ choices }) => choices).flatMap(({ delta }) => delta?.tool_calls ?? []);
+        expect(new Set(calls.map(({ index }) => index)).size).toBe(1);
+        expect(calls.map((call) => call.function.arguments).join('')).toBe('{"city":"Paris"}');
+        expect(text).toContain('buyer_weather');
+        expect(price).toBe(4800 + rounds * 3300);
+      }
+    }
+    expect(lookup).toHaveBeenCalledTimes(4);
+  });
+
+  it.each<[string, Record<string, unknown>[], number]>([
+    ['alone', [], 0],
+    ['after a call of the agent\'s at another index', [callPart(0, 'a', 'antseed_lookup', '{"word":"hidden-argument"}')], 1],
+  ])('a chat call of the buyer\'s whose every part has a new id arrives whole, %s', async (_name, before, index) => {
+    const parts = [...before, callPart(index, 'b1', 'buyer_weather', ''), ...['{"ci', 'ty":', '"Paris"}'].map((args, at) => ({ index, id: `b${at + 2}`, function: { arguments: args } }))];
+    for (const isForced of [false, true]) {
+      for (const { rounds, text, price } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts(parts.map((part) => [part])), isForced)) {
+        const calls = (eventsIn(text) as unknown as { choices: { delta?: { tool_calls?: { index: number; function: { arguments: string } }[] } }[] }[]).flatMap(({ choices }) => choices).flatMap(({ delta }) => delta?.tool_calls ?? []);
+        expect(calls.map((call) => call.index)).toEqual([0, 0, 0, 0]);
+        expect(calls.map((call) => call.function.arguments).join('')).toBe('{"city":"Paris"}');
+        expect(text).not.toMatch(/antseed_|hidden-argument/);
+        expect(price).toBe(4800 + rounds * 3300);
+      }
+    }
+  });
+
+  it.each<[string, string, unknown]>([
+    ['no usage', '', undefined],
+    ['a usage of zeros', '', { prompt_tokens: 0, completion_tokens: 0 }],
+    ['no usage, next to text', 'It is', undefined],
+    ['a usage of zeros, next to text', 'It is', { prompt_tokens: 0, completion_tokens: 0 }],
+  ])('a hidden chat call of the agent\'s tool counts in the estimate of an answer with %s', async (_name, content, usage) => {
+    const args = JSON.stringify({ word: 'answer '.repeat(200) });
+    const call = callPart(0, 'a', 'antseed_lookup', args);
+    const { index: _index, ...jsonCall } = call;
+    const parts: [null, unknown][] = [...(content ? [content].map((text): [null, unknown] => [null, chatEvent({ delta: { content: text }, finish_reason: null })]) : []), [null, chatEvent({ delta: { tool_calls: [call] }, finish_reason: null })]];
+    const end: [null, unknown][] = [[null, chatEvent({ delta: {}, finish_reason: 'tool_calls' })], ...(usage ? [[null, chatEvent(null, { usage })] satisfies [null, unknown]] : []), [null, '[DONE]']];
+    const { body: request } = makeReq(PATHS.chat);
+    const streams = [sse([...parts, ...end]), sse([...parts, [null, '[DONE]']])];
+    for (const last of streams) {
+      const own = cost(request, encoder.encode(last));
+      expect(own).toBeGreaterThan(3000);
+      for (const { rounds, text, price } of await lastAnswers(PATHS.chat, streamedRounds.chat(), last, true)) {
+        expect(text).not.toMatch(/antseed_|answer answer/);
+        expect(price).toBe(own + (content ? rounds * 3300 : 0));
+      }
+    }
+    const json = chatJson({ content: content || null, tool_calls: [jsonCall] }, 'tool_calls').replace(/"usage":\{[^}]*\}/, `"usage":${JSON.stringify(usage ?? null)}`);
+    const req = makeReq(PATHS.chat);
+    for (const { body } of [
+      await new AntAgentProvider(scripted([{ body: json }]), withLookup, { maxIterations: 0 }).handleRequest(req),
+      await new AntAgentProvider(scripted([{ body: json, stream: false }]), withLookup, { maxIterations: 0 }).handleRequestStream!(req, { onResponseStart: () => {}, onResponseChunk: () => {} }),
+    ]) {
+      expect(decoder.decode(body)).not.toContain('antseed_');
+      expect(cost(req.body, body)).toBe(cost(req.body, encoder.encode(json)));
+    }
+  });
+
+  it('a chat answer without usage that hides nothing arrives as the upstream sent it', async () => {
+    const last = sse([[null, chatEvent({ delta: { content: 'It is 42.' }, finish_reason: null })], [null, chatEvent({ delta: {}, finish_reason: 'stop' })], [null, '[DONE]']]);
+    for (const { rounds, text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), last)) if (rounds === 0) expect(text).toBe(last);
+  });
+
   // What the model wrote for the agent's tool. No part of it may reach the buyer.
   const SECRET = 'hidden-argument';
   const chatPart = (call: Record<string, unknown>) => [null, chatEvent({ delta: { tool_calls: [call] }, finish_reason: null })] as [null, unknown];

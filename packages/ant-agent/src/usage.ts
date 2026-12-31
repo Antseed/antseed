@@ -2,7 +2,7 @@ import { extractReportedUsage, extractUsage, reasoningUsageFields, saysItFailed,
 import { boundedUsage, outputBudget, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { answerEvents, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withLineFeeds, withPayload, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
 import { isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
-import { isAnswer } from './visibility.js';
+import { readAnswer } from './visibility.js';
 
 /** Tokens the way a request is priced: fresh input, cached input and output, counted apart. `written` is the part of `fresh` written to a cache, `reasoning` the part of `output` spent on it: NaN if a call did not say. */
 interface Tokens { fresh: number; written: number; cached: number; output: number; reasoning: number }
@@ -261,13 +261,18 @@ export class LoopUsage {
     const answer = parseObject(response.body);
     const json = answer && stripInternalToolCalls(answer, this._format);
     // Also after rounds that all failed: the buyer may have seen what they reported.
-    const call = this._needsSum || this.calls > 0 ? this._read(original, this._buyerRequestBody) : undefined;
-    const isSum = call !== undefined && isAnswer(withLineFeeds(decoder.decode(original.body)), this._format);
+    const isCounted = this._needsSum || this.calls > 0;
+    // Only a chat call without a usage report is billed by its text.
+    const call = isCounted || this._format === 'openai' ? this._read(original, this._buyerRequestBody) : undefined;
+    const seen = call && readAnswer(withLineFeeds(decoder.decode(original.body)), this._format);
+    const isSum = isCounted && call !== undefined && seen?.isAnswer === true;
     if (isSum) this._add(call.tokens);
+    // The text of a hidden call can't be estimated from what the buyer gets, so the answer has to say it.
+    const isEstimate = this._format === 'openai' && seen?.hidesCalls === true && !call?.payloads.some(reportsTokens);
     // An answer without a sum costs its own call. The last report of a Messages stream has to say so: it can leave out the input, and a round before can have reported more.
-    const tokens = isSum ? this._sum : this._format === 'anthropic' && !json ? call?.tokens : undefined;
+    const tokens = isSum ? this._sum : isEstimate || (this._format === 'anthropic' && !json) ? call?.tokens : undefined;
     const payloads = original === response ? call?.payloads : eventsOf(decoder.decode(response.body)).flatMap((event) => event.payloads);
-    const report = payloads?.filter(usageHolder).pop() ?? payloads?.at(-1);
+    const report = payloads?.filter(usageHolder).pop() ?? payloads?.at(-1) ?? call?.payloads.at(-1);
     const total = tokens && report && tokens.fresh + tokens.cached + tokens.output > 0 ? this._bounded(tokens) : undefined;
     end?.release(json || !end.isUsed ? undefined : total, report);
     if (end?.isUsed && end.sent.length > 0) return { ...response, body: Buffer.concat(end.sent) };

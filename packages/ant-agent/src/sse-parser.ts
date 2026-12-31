@@ -195,6 +195,9 @@ export const isEventStream = (body: Uint8Array): boolean => !parseObject(body) &
  * OpenAI SSE lines look like:
  *   data: {"id":"...","choices":[{"delta":{"content":"Hi"}}]}
  *   data: [DONE]
+ *
+ * Throws if a tool call comes again with another name, or would lose the arguments it has: what the model
+ * asked for is not known then, so nothing may run.
  */
 function parseOpenAISSE(sseText: string): Record<string, unknown> {
   let id = '';
@@ -206,12 +209,14 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     type: string;
     function: { name: string; arguments: string };
   }[] = [];
+  /** Every call that had an id, also once another one took its index. */
+  const identified = new Map<string, (typeof toolCalls)[number]>();
 
   for (const chunk of payloadsOf(sseText)) {
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const choices = chunk.choices as { delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
+    const choices = chunk.choices as { index?: number; delta?: Record<string, unknown>; finish_reason?: string }[] | undefined;
     const choice = choices?.[0];
     if (!choice) continue;
 
@@ -230,6 +235,10 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
 
     if (deltaCalls) {
       for (const tc of deltaCalls) {
+        const key = JSON.stringify([choice.index, tc.index, tc.id]);
+        const known = tc.id ? identified.get(key) : toolCalls[tc.index];
+        const names = [known?.function.name, tc.function?.name].filter((name) => name?.trim());
+        if (new Set(names).size > 1 || (tc.id && known?.function.arguments)) throw new Error(`Tool call ${tc.index} is ambiguous`);
         if (tc.id) {
           toolCalls[tc.index] = {
             id: tc.id,
@@ -239,6 +248,7 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
               arguments: tc.function?.arguments ?? '',
             },
           };
+          identified.set(key, toolCalls[tc.index]!);
         } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
           toolCalls[tc.index]!.function.arguments += tc.function.arguments;
         }
