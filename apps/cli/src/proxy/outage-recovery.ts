@@ -107,6 +107,12 @@ export class OutageRecovery {
     return () => { if (this._probing.get(peerId) === claim) this._probing.delete(peerId) }
   }
 
+  /** The claimed probe was never sent: the next request may be it, unless something else has set the schedule since. */
+  returnProbe(peerId: string, now: number): void {
+    const outage = this._outages.get(peerId)
+    if (outage?.setAside && outage.probeBlocked === null) outage.probeAt ??= now
+  }
+
   /** The seller failed slowly or broke a stream, set aside or not: no probe until it answers. */
   stopProbes(peerId: string, why: ProbeBlock, now: number): void {
     const outage = this._outage(peerId)

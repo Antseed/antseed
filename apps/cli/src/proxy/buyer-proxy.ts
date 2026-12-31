@@ -1,4 +1,4 @@
-import { DEFAULT_ANTHROPIC_MAX_TOKENS, nativeVideoRoute, parseJsonObject, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { nativeVideoRoute, parseJsonObject, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -620,28 +620,25 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
   }
 }
 
-/** Room for the prompt a seller counts being larger than the client's: translation adds to it. */
+/** Room for a seller that counts the prompt a little differently, such as one on another version. */
 const PROMPT_ESTIMATE_MARGIN = 1.25
 
 /**
- * The most a chat request can cost on a route, as its seller estimates it before serving one from an open channel (the
- * output only when the request limits it); null when that cannot be told.
+ * The most a chat request, as it is sent, can cost on a route, as its seller estimates it before serving one from an
+ * open channel (the output only when the request limits it); null when that cannot be told.
  */
 function estimateMaxCostUsdc(
   request: SerializedHttpRequest,
-  route: { inputUsdPerMillion: number | null; outputUsdPerMillion: number | null; targetProtocol: ServiceApiProtocol | null },
-  requestProtocol: ServiceApiProtocol | null,
+  route: { inputUsdPerMillion: number | null; outputUsdPerMillion: number | null },
 ): bigint | null {
-  const { inputUsdPerMillion, outputUsdPerMillion, targetProtocol } = route
+  const { inputUsdPerMillion, outputUsdPerMillion } = route
   // Null too for a route priced by the unit.
   if (inputUsdPerMillion === null || outputUsdPerMillion === null) return null
   const body = parseJsonObject(request.body)
   if (!body) return null
-  // A translation for the Messages API sets a limit where the client set none.
-  const addedLimit = targetProtocol === 'anthropic-messages' && targetProtocol !== requestProtocol ? DEFAULT_ANTHROPIC_MAX_TOKENS : 0
   return computeCostUsdc(
     Math.ceil(estimatePromptTokensForChecks(body, request.body) * PROMPT_ESTIMATE_MARGIN),
-    requestedMaxOutputTokens(body) || addedLimit,
+    requestedMaxOutputTokens(body),
     { inputUsdPerMillion, outputUsdPerMillion },
   )
 }
@@ -2273,6 +2270,18 @@ export class BuyerProxy {
       if (channel.live && reserve !== null) headroom.set(channel.peerId.toLowerCase(), BigInt(reserve) - BigInt(channel.cumulativeSigned))
     }
     return headroom
+  }
+
+  /** Whether what is left on the seller's open channel now covers the most `request`, as it is sent, can cost. */
+  private _fitsOpenChannel(
+    buyerIdentity: string | undefined,
+    route: { peerId: string; inputUsdPerMillion: number | null; outputUsdPerMillion: number | null },
+    request: SerializedHttpRequest,
+  ): boolean {
+    const left = this._channelHeadroom(buyerIdentity).get(route.peerId.toLowerCase()) ?? 0n
+    if (left <= 0n) return false
+    const cost = estimateMaxCostUsdc(request, route)
+    return cost !== null && cost <= left
   }
 
   private _attemptTimeoutMs(
@@ -5956,9 +5965,8 @@ export class BuyerProxy {
       // One request may try a cooling seller early, to notice that it is back. The usual first seller
       // is right behind it. Never against the routing policy or on a dearer seller (`mayGoEarly`): a new
       // conversation stays on the seller that answers it. Never a turn that has a seller's prompt cache
-      // to lose, a request that brings its own payment or may cost more than is left on the open channel (the
-      // seller would close it, though smaller requests still fit), a seller at its concurrency limit, or a video
-      // or image, which is not tried on two sellers.
+      // to lose, a request that brings its own payment, a seller with nothing left on its open channel or at its
+      // concurrency limit, or a video or image, which is not tried on two sellers.
       const usual = candidates[0]!
       let probe: typeof usual | undefined
       const othersMs = new Map<typeof usual, number>()
@@ -5974,12 +5982,6 @@ export class BuyerProxy {
         const now = this._now()
         const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
         let headroom: Map<string, bigint> | null = null
-        const fitsOpenChannel = (candidate: typeof usual): boolean => {
-          const left = (headroom ??= this._channelHeadroom(buyerIdentity)).get(candidate.peerId.toLowerCase())
-          if (left === undefined || left <= 0n) return false
-          const cost = estimateMaxCostUsdc(serializedReq, candidate, requestProtocol)
-          return cost !== null && cost <= left
-        }
         probe = candidates.find((candidate) => {
           if (!isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now) || !this._outages.isProbeDue(candidate.peer.peerId, now)) return false
           const selection = selections.get(candidate)
@@ -5993,8 +5995,8 @@ export class BuyerProxy {
           const deadlineMs = this._attemptTimeoutMs(usual, shape, typicalMs)
           const ownMs = this._attemptTimeoutMs(candidate, shape, typicalMs)
           if (deadlineMs === null || ownMs === null || ownMs > deadlineMs * (1 + SELLER_SPREAD_TOLERANCE)) return false
-          // Last: it reads the whole request.
-          return selection.channel === 'free' || fitsOpenChannel(candidate)
+          // Whether this request fits is checked when it is ready to go out.
+          return selection.channel === 'free' || ((headroom ??= this._channelHeadroom(buyerIdentity)).get(candidate.peerId.toLowerCase()) ?? 0n) > 0n
         })
         if (probe) {
           probeClaim.release = this._outages.claimProbe(probe.peer.peerId)
@@ -6150,6 +6152,13 @@ export class BuyerProxy {
               attemptTimeoutMs: probeTimeoutMs ?? attemptTimeoutMs(),
               teeBinding,
               probe: selected === probe,
+              fitsOpenChannel: selected === probe && selection?.channel !== 'free'
+                ? (request) => {
+                  const fits = this._fitsOpenChannel(buyerIdentity, selected, request)
+                  if (!fits) this._outages.returnProbe(selected.peer.peerId, this._now())
+                  return fits
+                }
+                : null,
             },
           )
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
@@ -6651,6 +6660,7 @@ export class BuyerProxy {
       attemptTimeoutMs = null,
       teeBinding = null,
       probe = false,
+      fitsOpenChannel = null,
     }: {
       gatewayRouted?: boolean
       freeOnly?: boolean
@@ -6669,9 +6679,15 @@ export class BuyerProxy {
        * included in `attemptTimeoutMs`, and return any error it answers with instead of sending it to the client.
        */
       probe?: boolean
+      /**
+       * Asked about the request as it is about to go out: false returns a 402 with nothing sent. A seller closes a
+       * channel that a request may not fit, though smaller requests still would.
+       */
+      fitsOpenChannel?: ((request: SerializedHttpRequest) => boolean) | null
     } = {},
   ): Promise<PeerDispatchResult> {
-    traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
+    const noteAttempt = (): void => { traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now()) }
+    if (!fitsOpenChannel) noteAttempt()
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
@@ -6773,7 +6789,7 @@ export class BuyerProxy {
           ...dispatchFailure(response.statusCode, responseHeaders, response.body, { slow: sellerMs !== null && sellerMs > PROBE_MAX_FAILURE_MS }),
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
-          ...(failedAnswer ? { mayBeCharged: true } : {}),
+          ...(failedAnswer || probe && response.statusCode < 300 && telemetry.estimatedCostUsd !== 0 ? { mayBeCharged: true } : {}),
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
         }
       }
@@ -6866,6 +6882,11 @@ export class BuyerProxy {
           message: `Seller ${short}... is not allowed by the routing policy (resolved billing route is not free, free sellers only).`,
         },
       }))
+    }
+
+    if (fitsOpenChannel) {
+      if (!fitsOpenChannel(requestForPeer)) return dispatchFailure(402, {}, '')
+      noteAttempt()
     }
 
     if (DEBUG()) {
@@ -6997,6 +7018,8 @@ export class BuyerProxy {
     }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
+      // A translated stream tried early that is over without an answer: what the adapter made of that stays here.
+      if (probe && pendingStreamHead && ['error', 'cut_off', 'no_answer'].includes(streamResponseAdapter?.outcome() ?? '')) return
       flushStreamHead()
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)

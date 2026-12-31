@@ -55,6 +55,22 @@ test('one probe is out at a time, and only a quick failure brings the next', () 
   assert.equal(outages.isProbeDue(A, T + 20_000), true)
 })
 
+test('a probe that was never sent leaves its turn to the next request, unless the seller answered or hung meanwhile', () => {
+  const returned = (meanwhile: (outages: OutageRecovery) => void): boolean => {
+    const outages = new OutageRecovery()
+    outages.setAside(A, 3, 50, T)
+    const release = outages.claimProbe(A)
+    meanwhile(outages)
+    outages.returnProbe(A, T + 10_000)
+    release()
+    return outages.isProbeDue(A, T + 10_000)
+  }
+  assert.equal(returned(() => {}), true)
+  assert.equal(returned((outages) => outages.setAside(A, 4, 50, T + 9_000)), false, 'the wait after the later failure stands')
+  assert.equal(returned((outages) => outages.setAside(A, 4, 30_000, T + 9_000)), false)
+  assert.equal(returned((outages) => { outages.answered(A, 'm', T + 9_000) }), false)
+})
+
 test('after a slow failure or a broken stream no quick failure brings a probe until the seller answers', () => {
   const spoil: Array<(outages: OutageRecovery) => void> = [
     (outages) => outages.setAside(A, 3, 30_000, T),

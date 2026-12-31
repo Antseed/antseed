@@ -7751,7 +7751,7 @@ const wholeResponses = { id: 'resp_0', status: 'completed', error: null, output:
 for (const protocol of ['openai-chat-completions', 'openai-responses'] as const) {
   const translated = protocol === 'openai-responses'
   // Each sends its headers first. `invisible`: some of its answer follows, of which a translation shows the client nothing.
-  for (const ending of ['stalls', 'drops', 'ends', ...(translated ? ['drops after an invisible event'] : [])]) {
+  for (const ending of ['stalls', 'drops', 'ends', ...(translated ? ['drops after an invisible event', 'says at once that it failed'] : [])]) {
     test(`a request moves on when a seller tried early starts a ${translated ? 'translated' : 'native'} stream and ${ending}`, async (t) => {
       const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller(protocol)
       if (translated) {
@@ -7769,6 +7769,7 @@ for (const protocol of ['openai-chat-completions', 'openai-responses'] as const)
         : [{ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]
       const data = Buffer.from(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + (translated ? '' : 'data: [DONE]\n\n'))
       const invisible = Buffer.from('data: {"type":"response.in_progress","response":{}}\n\n')
+      const failed = Buffer.from(`data: ${JSON.stringify({ type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'backend failed' }, output: [] } })}\n\n`)
       ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
         attempts.push(peer.peerId)
         const { requestId } = request
@@ -7777,7 +7778,10 @@ for (const protocol of ['openai-chat-completions', 'openai-responses'] as const)
         if (peer.peerId === cheap.peerId) {
           if (ending.includes('invisible')) callbacks.onResponseChunk?.({ requestId, data: invisible, done: false })
           if (ending === 'stalls') await abortableSleep(5 * 60_000, options.signal)
-          if (ending !== 'ends') throw new Error('socket hang up')
+          if (ending.includes('failed')) callbacks.onResponseChunk?.({ requestId, data: failed, done: false })
+          else if (ending !== 'ends') throw new Error('socket hang up')
+          // As the node ends every stream.
+          callbacks.onResponseChunk?.({ requestId, data: Buffer.alloc(0), done: true })
           return start
         }
         callbacks.onResponseChunk?.({ requestId, data, done: false })
@@ -7944,6 +7948,139 @@ test('a request that may cost more than is left on the open channel leaves it op
   assert.equal(channel.live, true)
   assert.deepEqual(await ask({ max_tokens: 1_000 }), [cheap.peerId])
   assert.deepEqual([channel.live, opened], [true, 0])
+})
+
+/** A seller's own request handling on an open channel with `left` base units, all it has served being signed for. */
+async function makeAdmittingSeller(protocol: ServiceApiProtocol, answerBody: unknown): Promise<(request: SerializedHttpRequest, left: number) => Promise<{ statusCode: number; closed: boolean }>> {
+  const load = (path: string): Promise<any> => import(new URL(path, import.meta.resolve('@antseed/node')).href)
+  const [{ SellerRequestHandler }, { identityFromPrivateKeyHex }, { decodeFrame }, codec, { MessageType }, { VerificationMux }] = await Promise.all([
+    './seller-request-handler.js', './p2p/identity.js', './p2p/message-protocol.js', './proxy/request-codec.js', './types/protocol.js', './verification/index.js',
+  ].map(load))
+  return async (request, left) => {
+    const spent = 10_000n
+    const reserve = spent + BigInt(left)
+    let closed = false
+    const handler = new SellerRequestHandler({
+      identity: identityFromPrivateKeyHex('11'.repeat(32)),
+      providers: [{
+        name: 'openai',
+        services: ['gpt-5'],
+        serviceApiProtocols: { 'gpt-5': [protocol] },
+        pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        maxConcurrency: 1,
+        handleRequest: async ({ requestId }: { requestId: string }) => jsonResponse(requestId, 200, answerBody),
+        getCapacity: () => ({ current: 0, max: 1 }),
+      }],
+      sellerPaymentManager: {
+        hasSession: () => true, hasClosingChannel: () => false, getChannelByPeer: () => ({ sessionId: `0x${'ab'.repeat(32)}`, authMax: '0' }),
+        waitForPendingAuths: async () => {}, getAcceptedCumulative: () => spent, getCumulativeSpend: () => spent,
+        getEffectiveReserveMax: () => reserve, getReserveMax: () => reserve, refreshReserveMaxFromChain: async () => reserve,
+        isChannelBlocked: () => false, beginBillableRequest: () => {}, endBillableRequest: () => {}, recordSpend: () => {},
+        isTopUpRunning: () => false, isTopUpPendingFor: () => false, askAfterRestart: () => false, waitForTopUp: async () => false,
+        getPaymentRequirements: () => ({ minBudgetPerRequest: '0', suggestedAmount: '0' }),
+        closeSessionWhenIdle: async () => { closed = true },
+      },
+      sessionTracker: null, channelsClient: {}, announcer: null, emit: () => false, sellerBuyerLimiter: null, reserveEstimateOverdraftUsdc: 0n,
+    })
+    const sent: Uint8Array[] = []
+    const conn = { send: (raw: Uint8Array) => { sent.push(raw) }, hasRemoteCapability: () => false }
+    const { mux } = handler.handleConnection(conn, '22'.repeat(20), { sendNeedAuth: () => {}, sendPaymentRequired: () => {} }, new VerificationMux(conn))
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: codec.encodeHttpRequest(request) })
+    const reply = sent.map((raw) => decodeFrame(raw).message).find((message: { type: number }) => message.type === MessageType.HttpResponse)
+    return { statusCode: codec.decodeHttpResponse(reply.payload).statusCode, closed }
+  }
+}
+
+for (const [protocol, body] of [
+  ['openai-chat-completions', answer()],
+  ['anthropic-messages', { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }],
+  ['openai-responses', wholeResponses],
+] as Array<[ServiceApiProtocol, unknown]>) {
+  test(`a chat request goes early to a seller of ${protocol} only when that seller serves it from the open channel`, async () => {
+    for (const limits of [{ max_tokens: 100 }, { max_tokens: 100, max_completion_tokens: 2_048 }]) {
+      const { clock, proxy, cheap, attempts, goDown } = makeRestartingSeller(protocol)
+      const replies = (proxy as any)._node.sendRequest
+      const usual = async (peer: PeerInfo, request: { requestId: string }) => {
+        await replies(peer, request)
+        return jsonResponse(request.requestId, 200, body)
+      }
+      ;(proxy as any)._node.sendRequest = usual
+      await goDown()
+      clock.advance(10_000)
+      const admit = await makeAdmittingSeller(protocol, body)
+      const channel = { peerId: cheap.peerId, live: true, reserveCeiling: '0', cumulativeSigned: '10000' }
+      ;(proxy as any)._node.getActiveBuyerChannels = () => [channel]
+      let left = 0
+      let admitted: { statusCode: number; closed: boolean } | null = null
+      let early: SerializedHttpRequest | null = null
+      ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        if (peer.peerId !== cheap.peerId) return usual(peer, request)
+        early = request
+        admitted = await admit(request, left)
+        return jsonResponse(request.requestId, admitted.statusCode, body)
+      }
+      // Below what it may cost, the early try is left to the next request.
+      for (left = 100; left <= 6_000 && admitted === null; left += 10) {
+        channel.reserveCeiling = String(10_000 + left)
+        attempts.length = 0
+        const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hi' }], ...limits } }))
+        assert.equal(res.statusCode, 200)
+      }
+      assert.deepEqual(admitted, { statusCode: 200, closed: false }, `${JSON.stringify(limits)}, ${left} left`)
+      // The seller does refuse one that does not fit, and closes the channel: the check above is a real one.
+      assert.deepEqual(await admit(early!, 100), { statusCode: 402, closed: true })
+    }
+  })
+}
+
+test('a payment that uses up the open channel during the attestation check leaves the early try to a later request', async () => {
+  // At the second price a request costs nothing once rounded, but the seller still closes a channel that is used up.
+  for (const [price, signedMeanwhile] of [[1, '11900'], [0.001, '12000']] as const) {
+    const { clock, proxy, cheap, pricier, send, goDown } = makeRestartingSeller()
+    const pricing = { inputUsdPerMillion: price, outputUsdPerMillion: price }
+    cheap.providerPricing = { openai: { defaults: pricing, services: { 'gpt-5': pricing } } }
+    await goDown()
+    clock.advance(10_000)
+    const channel = { peerId: cheap.peerId, live: true, reserveCeiling: '12000', cumulativeSigned: '10000' }
+    ;(proxy as any)._node.getActiveBuyerChannels = () => [{ ...channel }]
+    ;(proxy as any)._verifier = { require: false, prefer: ['antseed-verifier'] }
+    let concurrent: string = signedMeanwhile
+    ;(proxy as any)._verifyPeer = async (peer: PeerInfo) => {
+      if (peer.peerId === cheap.peerId) channel.cumulativeSigned = concurrent
+      return { ok: true, verified: false }
+    }
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      sentTo.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    const sentTo: string[] = []
+    const request = () => makeProxyRequest({ body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hi' }], max_tokens: 100 } })
+    await send(request())
+    assert.deepEqual(sentTo.splice(0), [pricier.peerId], 'it may cost more than is left')
+    concurrent = '10000'
+    channel.cumulativeSigned = '10000'
+    await send(request())
+    assert.deepEqual(sentTo, [cheap.peerId])
+  }
+})
+
+test('a request is not repeated by the client after a seller tried early charged for an empty answer', async () => {
+  const empty = Buffer.from(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 1 } }))
+  for (const [name, body, shouldRetry] of [['billed', empty, 'false'], ['no body, so nothing to bill', Buffer.alloc(0), undefined]] as const) {
+    const { clock, proxy, cheap, pricier, attempts, goDown } = makeRestartingSeller()
+    await goDown()
+    clock.advance(10_000)
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      attempts.push(peer.peerId)
+      return peer.peerId === cheap.peerId
+        ? { ...jsonResponse(request.requestId, 200, {}), body }
+        : jsonResponse(request.requestId, 503, { error: { message: 'busy' } })
+    }
+    attempts.length = 0
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], name)
+    assert.deepEqual([res.statusCode, res.headers['x-should-retry']], [503, shouldRetry], name)
+  }
 })
 
 test('what a request may cost counts the output limit its translation adds, and is unknown without prices', async () => {
