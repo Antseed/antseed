@@ -89,13 +89,11 @@ export { runVerify } from './verifier.js'
 export {
   makeTdxCap,
   defaultVerifyQuote,
-  replayTdxVerification,
   verifyTdxEvidence,
   isTcbAcceptable,
   NODE_TEE_CAP_ID,
   PROVIDER_TEE_CAP_ID,
 } from './caps/tee-tdx.js'
-export type { TdxVerificationRecord } from './tdx-collateral.js'
 export type { VerifyQuoteFn, RawTdxVerification, ParsedTdxQuote, TdMeasurements } from './caps/tee-tdx.js'
 export type { ApprovedMeasurement, MeasuredImagePolicy } from './caps/measured-image.js'
 
