@@ -221,8 +221,9 @@ function teeFields(
 }
 
 /**
- * The cheapest of a seller's offers with the strongest TEE tier above the one listed. The listed one
- * stays the cheapest, since that is where a request goes that asks for no tier.
+ * The cheapest of a seller's offers with the strongest TEE tier above the one listed, among those of
+ * its type: a chat can't be sent to an image offer. The listed one stays the cheapest, since that is
+ * where a request goes that asks for no tier.
  */
 function strongerTeeOffer(
   listed: NetworkServiceOffer,
@@ -230,7 +231,7 @@ function strongerTeeOffer(
   tierOf: (offer: NetworkServiceOffer) => TeeTier,
   routable: NetworkModelBuildOptions['teeOfferRoutable'] = () => true,
 ): NetworkServiceOffer | undefined {
-  const stronger = offers.filter((offer) => !teeTierSatisfies(tierOf(listed), tierOf(offer)) && routable(offer, tierOf(offer)))
+  const stronger = offers.filter((offer) => (offer.type ?? 'text') === (listed.type ?? 'text') && !teeTierSatisfies(tierOf(listed), tierOf(offer)) && routable(offer, tierOf(offer)))
   const strongest = stronger.map(tierOf).reduce(maxTeeRequirement, 'none')
   return selectLowestPricedCanonicalOffers(stronger.filter((offer) => tierOf(offer) === strongest))[0]
 }
@@ -457,8 +458,13 @@ export function buildNetworkModels(
   const entries = [...byModelKey.values()]
   for (const entry of entries) {
     entry.aliases = [...new Set(entry.aliases.filter(Boolean))].sort((a, b) => a.localeCompare(b))
-    const modelHasCachedInputPricing = entry.peers.some((peer) => peer.cachedInputUsdPerMillion !== undefined)
-    for (const peer of entry.peers.flatMap((listed) => (listed.teeOffer ? [listed, listed.teeOffer] : [listed]))) {
+    const listedCaching = entry.peers.some((peer) => peer.cachedInputUsdPerMillion !== undefined)
+    // A `teeOffer` competes with what the other sellers offer at its tier, as in a list for that tier.
+    const cachingAt = (tier: TeeTier): boolean => entry.peers.some((peer) => [peer, peer.teeOffer]
+      .find((offer) => offer && teeTierSatisfies(offer.teeTier ?? 'none', tier))?.cachedInputUsdPerMillion !== undefined)
+    for (const [peer, modelHasCachedInputPricing] of entry.peers.flatMap((listed): Array<[NetworkModelPeerOffer, boolean]> => [
+      [listed, listedCaching], ...(listed.teeOffer ? [[listed.teeOffer, cachingAt(listed.teeOffer.teeTier ?? 'none')] as [NetworkModelPeerOffer, boolean]] : []),
+    ])) {
       peer.effectiveReputationScore = effectiveModelReputationScore(
         normalizedReputationByPeerId.get(peer.peerId) ?? null,
         peer.cachedInputUsdPerMillion !== undefined,

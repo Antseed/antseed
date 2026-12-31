@@ -42,6 +42,12 @@ describe('Models page catalog', () => {
   it('filters free and TEE, and searches routers by their name and seller', () => {
     expect(keys({ free: true })).toEqual(['qwen3-coder', `${'d'.repeat(40)}@fake-route`])
     expect(keys({ tee: true })).toEqual(['qwen3-vl'])
+    // One free offer and one paid TEE offer are no free TEE offer.
+    const offer = (free: boolean, teeTier: string, freeTier: unknown = null) => ({ free, teeTier, freeTier }) as unknown as NetworkModel['offers'][number]
+    const both = (...offers: NetworkModel['offers']) => filterCatalog(catalogEntries([model('m', { free: true, privateTeeSellers: 1, offers })], []), { ...EMPTY_CATALOG_FILTER, free: true, tee: true }, familyOf).length
+    expect(both(offer(true, 'none'), offer(false, 'private'))).toBe(0)
+    expect(both(offer(true, 'none'), offer(true, 'private', { base: { stakersOnly: true } }))).toBe(0)
+    expect(both(offer(false, 'none'), offer(true, 'private'))).toBe(1)
     expect(keys({ search: 'fake seller' })).toEqual([`${'d'.repeat(40)}@fake-route`])
     expect(keys({ search: 'CODING' })).toEqual(['qwen3-coder'])
     expect(filterActive(EMPTY_CATALOG_FILTER)).toBe(false)

@@ -1,4 +1,4 @@
-import type { NetworkModel, NetworkModelCapability, NetworkModelType } from '../api/types'
+import type { NetworkModel, NetworkModelCapability, NetworkModelOffer, NetworkModelType } from '../api/types'
 import { formatPricePerMillion, formatPriceRange } from './format'
 
 export const MODEL_TYPE_LABELS: Record<NetworkModelType, string> = { text: 'Text', image: 'Image', video: 'Video', decision: 'Decision', speech: 'Speech' }
@@ -16,10 +16,16 @@ export function findModel(models: readonly NetworkModel[] | undefined, id: strin
     ?? null
 }
 
+/** Free to anyone, as a model's own `free` counts its offers. */
+export function openlyFree(offer: Pick<NetworkModelOffer, 'free' | 'freeTier'>): boolean {
+  return offer.free && !offer.freeTier?.base.stakersOnly
+}
+
 /** One line of price for a seller's offer: free, per image, per million speech characters, or input and output per million tokens. */
 export function priceSummary(price: {
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
+  cachedInputUsdPerMillion?: number | null
   usdPerImage?: { min: number; max: number } | null
   usdPerMillionCharacters?: number
   free?: boolean
@@ -30,6 +36,9 @@ export function priceSummary(price: {
   }
   const { inputUsdPerMillion: input, outputUsdPerMillion: output } = price
   if (input === null && output === null) return price.free ? 'Free' : 'No price advertised'
-  if ((input ?? 0) === 0 && (output ?? 0) === 0) return 'Free'
+  if ((input ?? 0) === 0 && (output ?? 0) === 0) {
+    const cached = price.cachedInputUsdPerMillion ?? 0
+    return cached === 0 ? 'Free' : `$0 in · $0 out · ${formatPricePerMillion(cached)} cached input /M`
+  }
   return `${formatPricePerMillion(input)} in · ${formatPricePerMillion(output)} out /M`
 }

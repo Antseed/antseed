@@ -1,8 +1,8 @@
-import { Fragment, useState } from 'react'
+import { useState } from 'react'
 import { Button } from '@antseed/ui'
 import type { NetworkModel, NetworkModelOffer, RoutePreview } from '../api/types'
 import { formatPriceRange, formatTokens, shortId } from '../lib/format'
-import { CAPABILITY_LABELS, MODEL_TYPE_LABELS, priceSummary } from '../lib/models'
+import { CAPABILITY_LABELS, MODEL_TYPE_LABELS, openlyFree, priceSummary } from '../lib/models'
 import { modelCheckTitle, offerTrustLabel } from '../lib/model-check'
 import { panelPath } from '../lib/nav'
 import { modelCallFormat, pinnedModelId } from '../lib/snippets'
@@ -74,6 +74,13 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   const callLevel = maxTeeRequirement(pinnedOffer?.teeTier ?? 'none', policyLevel)
   // The chat sends no level itself, and Auto picks under the policy alone: there only the policy holds a seller to one.
   const optional = routeTee && !meetsTeeLevel(pin ? policyLevel : callLevel, routeTee.teeTier ?? 'none') ? teeBadgeView(routeTee) : null
+  // Free and the prices are the pinned offer's own too; a seller with several offers says which is free in its row.
+  const routeFree = onPin ? Boolean(pinnedOffer && openlyFree(pinnedOffer)) : model.free
+  const freeBelowTier = !onPin && model.free && best.tier !== 'none' && !model.offers.some((offer) => openlyFree(offer) && meetsTeeLevel(offer.teeTier, best.tier))
+  const priceRow = (field: 'inputUsdPerMillion' | 'outputUsdPerMillion'): string => {
+    const own = pinnedOffer?.[field] ?? null
+    return formatPriceRange(pinnedOffer ? own === null ? null : { min: own, max: own } : model[field])
+  }
   const callModel = pinned ? pinnedModelId(pinned.peerId, pinnedOffer?.serviceId ?? model.id) : model.id
   // A chat pins a seller, not a service: one entry each.
   const listedRoutes = new Set<Route>()
@@ -88,17 +95,12 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   const sellerOffers = offersBySeller(model.offers)
   const offersFrom = (peerId: string) => sellerOffers.get(peerId.toLowerCase()) ?? []
   const latencyOf = (peerId: string) => offersFrom(peerId)[0]?.firstTokenMsP50 ?? null
-  /** A seller's offers with each one's own price, checks and TEE badge, and copy and Pin, for its row. */
+  /** A seller's offers with each one's own price, checks and TEE badge, and copy and Pin, for its row; several are kept apart, one line each. */
   const offerExtras = (offers: NetworkModelOffer[]): SellerRowExtras => {
     const first = offers[0]
     if (!first) return {}
     const several = offers.length > 1
-    const tagged = offers.filter((offer) => (offer.teeTier ?? 'none') !== 'none' || offer.free || offer.freeTier)
-    // The chat pins the seller, so its services share one Pin.
-    const pinnable = pin ? [first] : offers
-    return {
-      selected: offers.some((entry) => route === routeOf(entry)),
-      meta: offers.map((offer) => <Fragment key={offerKey(offer)}>
+    const facts = (offer: NetworkModelOffer) => <>
         {several && <Mono>{offer.serviceId}</Mono>}
         {offer.free && offer.freeTier ? <FreeTierInfo program={offer.freeTier} agentId={offer.agentId} align="center" /> : <span>{priceSummary(offer)}</span>}
         {!offer.free && offer.freeTier && <FreeTierInfo program={offer.freeTier} agentId={offer.agentId} priced align="center" />}
@@ -106,27 +108,33 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
         {!several && offer.serviceId !== model.id && <Mono>{offer.serviceId}</Mono>}
         <ModelCheckInfo check={offer.modelCheck} />
         <ServicePerformanceInfo performance={offer.performance} />
-      </Fragment>),
-      badges: (first.verificationLinks?.length || tagged.length) ? <>
-        <VerificationLinks links={first.verificationLinks} />
-        {tagged.map((offer) => <Fragment key={offerKey(offer)}>
-        {several && <Mono>{offer.serviceId}</Mono>}
+      </>
+    const tagged = (offer: NetworkModelOffer) => (offer.teeTier ?? 'none') !== 'none' || offer.free || offer.freeTier
+    const badges = (offer: NetworkModelOffer) => <>
         <TeeBadge tee={offer} showUpstream />
         {offer.freeTier?.base.stakersOnly
           ? <Badge tone="success">Free for stakers</Badge>
           : (offer.free || offer.freeTier) && <Badge tone="success">{offer.free ? 'Free' : 'Free allowance'}</Badge>}
-        </Fragment>)}
-      </> : undefined,
-      actions: <>{pinnable.map((entry) => {
+      </>
+    const actions = (entry: NetworkModelOffer) => {
         const on = route === routeOf(entry)
-        return <span key={offerKey(entry)} className="gc-inline">
+        return <span className="gc-inline">
           <CopyButton iconOnly value={pinnedModelId(entry.peerId, pin && several ? model.id : entry.serviceId)} label={`Copy ${offerName(entry)}'s model id (peer@model)`} />
           <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on}
             aria-label={several && !pin ? `${on ? 'Pinned' : 'Pin'} ${serviceLabel(entry, offers)}` : undefined}
             title={pin ? 'Send this chat to this provider' : 'Use this provider in the API call below'}
             onClick={() => setRoute(on ? '' : routeOf(entry))}>{on ? 'Pinned' : 'Pin'}</Button>
         </span>
-      })}</>,
+    }
+    const links = first.verificationLinks?.length ? <VerificationLinks links={first.verificationLinks} /> : undefined
+    return {
+      selected: offers.some((entry) => route === routeOf(entry)),
+      meta: several
+        ? offers.map((offer) => <div key={offerKey(offer)} className="gc-panel-row__offer" role="group" aria-label={serviceLabel(offer, offers)}>{facts(offer)}{badges(offer)}{!pin && actions(offer)}</div>)
+        : facts(first),
+      badges: several ? links : (links || tagged(first)) ? <>{links}{badges(first)}</> : undefined,
+      // The chat pins the seller, so its services share one Pin.
+      actions: pin || !several ? actions(first) : undefined,
     }
   }
   const offerRow = (peerId: string) => offerExtras(offersFrom(peerId))
@@ -137,7 +145,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
         <span className="gc-seller__meta">
           <span className="gc-peer-id"><Mono title={model.id}>{model.id}</Mono><CopyButton iconOnly value={model.id} label="Copy model id" /></span>
           <Badge>{MODEL_TYPE_LABELS[model.type]}</Badge>
-          {model.free && <Badge tone="success">Free</Badge>}
+          {routeFree && <Badge tone="success">Free</Badge>}
           {routeTee && <TeeBadge tee={routeTee} />}
         </span>
         <DetailList items={[
@@ -148,12 +156,12 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
           ['Tags', model.tags.length ? <span className="gc-badges">{model.tags.map((tag) => <Badge key={tag}>{tag}</Badge>)}</span> : '—'],
           ['Aliases', model.aliases.length ? <Mono>{model.aliases.join(', ')}</Mono> : '—'],
           ...(perImage ? [] : [
-            ['Input $/M', formatPriceRange(model.inputUsdPerMillion)] as [string, string],
-            ['Output $/M', formatPriceRange(model.outputUsdPerMillion)] as [string, string],
+            ['Input $/M', priceRow('inputUsdPerMillion')] as [string, string],
+            ['Output $/M', priceRow('outputUsdPerMillion')] as [string, string],
           ]),
         ]} />
         {servingOffer && <TeeCard tee={servingOffer} seller={servingOffer.peerId} name={offerName(servingOffer)} expected={!pinned} />}
-        {optional && <p className="gc-fineprint">An available option, not a guarantee: your routing policy does not ask for {optional.label}.</p>}
+        {optional && <p className="gc-fineprint">An available option, not a guarantee: your routing policy does not ask for {optional.label}.{freeBelowTier && ' No free offer has this level.'}</p>}
       </div>
 
       {previewListsSellers(preview) || previewLoading

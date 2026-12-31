@@ -293,6 +293,16 @@ test('peer services, model offers and models carry the voices speech services ac
   assert.deepEqual(model!.offers[0]!.voices, ['af_sky', 'am_adam'])
 })
 
+test('an offer that charges for cached input is not free', () => {
+  const free = (cachedInputUsdPerMillion?: number) => {
+    const [model] = mapNetworkModels({ data: [{ id: 'm', peers: [{ peerId: PEER_A, provider: 'openai', serviceId: 'm', inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion }] }] }, [])
+    return [model!.free, model!.offers[0]!.free, model!.offers[0]!.cachedInputUsdPerMillion]
+  }
+  assert.deepEqual(free(1), [false, false, 1])
+  assert.deepEqual(free(0), [true, true, 0])
+  assert.deepEqual(free(), [true, true, null])
+})
+
 test('speech offers keep their per-character price and are free only when it is zero', () => {
   const speechOffer = (peerId: string, priceUsd: number) => ({
     peerId, provider: 'openai', serviceId: 'tts-model', protocol: 'openai-audio-speech',

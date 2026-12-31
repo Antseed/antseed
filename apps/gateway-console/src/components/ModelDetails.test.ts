@@ -7,13 +7,13 @@ import type { NetworkModel, NetworkModelOffer, RoutePreview } from '../api/types
 vi.mock('./SellerSelection', () => ({
   SellerSelection: ({ preview, row }: { preview: RoutePreview; row: (peerId: string) => Record<'meta' | 'badges' | 'actions', ReactNode> & { selected?: boolean } }) => preview.candidates.map((candidate) => {
     const extras = row(candidate.peerId)
-    page.actions.push(extras.actions)
+    page.rows.push(extras.meta, extras.actions)
     return createElement('li', { key: candidate.peerId, 'data-peer': candidate.peerId, 'data-selected': String(extras.selected) }, extras.meta, extras.badges, extras.actions)
   }),
 }))
 vi.mock('./ApiCall', () => ({ ApiCall: ({ model, teeLevel }: { model: string; teeLevel?: string }) => createElement('code', { 'data-call': model, 'data-level': teeLevel }) }))
 // A static render forgets its state: the Models page's own pin is kept here from one render to the next.
-const page = vi.hoisted(() => ({ route: '', actions: [] as unknown[] }))
+const page = vi.hoisted(() => ({ route: '', rows: [] as unknown[] }))
 vi.mock('react', async (original) => {
   const react = await original<typeof import('react')>()
   return { ...react, useState: (initial: unknown) => (initial === '' ? [page.route, (next: string) => { page.route = next }] : react.useState(initial)) }
@@ -44,7 +44,7 @@ const preview = (...peerIds: string[]) => ({
 
 function render(offers: NetworkModelOffer[], order: string[], pinnedPeer?: string | null, extra: Partial<NetworkModel> = {}, policy = {}): string {
   const pin = pinnedPeer === undefined ? undefined : { peerId: pinnedPeer, onChange: () => {} }
-  page.actions = []
+  page.rows = []
   return renderToStaticMarkup(createElement(ModelDetails, { model: model(offers, extra), preview: { ...preview(...order), policy }, previewLoading: false, pin }))
 }
 /** Clicks the button of this name among the seller rows of the last render. */
@@ -54,7 +54,7 @@ function click(label: string): void {
     if (!isValidElement<{ children?: unknown; onClick: () => void }>(node)) return []
     return [...((node.props as Record<string, unknown>)['aria-label'] === label ? [node.props] : []), ...buttons(node.props.children)]
   }
-  const found = buttons(page.actions)
+  const found = buttons(page.rows)
   expect(found, label).toHaveLength(1)
   found[0]!.onClick()
 }
@@ -128,6 +128,33 @@ describe('ModelDetails', () => {
     const required = show({ requireTee: true, teeLevel: 'private' })
     expect(required).toContain('data-level="private"')
     expect(required).not.toContain('not a guarantee')
+  })
+
+  it('shows the pinned offer\'s own price, and each offer of a seller beside its own badges and Pin', () => {
+    const free = offer('aa', 'example-model', { provider: 'relayer', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true })
+    const dear = offer('aa', 'example-model', { inputUsdPerMillion: 7, outputUsdPerMillion: 2, teeTier: 'private', teeUpstreams: ['tee.example'] })
+    const show = () => {
+      const html = render([free, dear], ['aa'], undefined, { free: true, privateTeeSellers: 1, inputUsdPerMillion: { min: 0, max: 7 }, outputUsdPerMillion: { min: 0, max: 2 } })
+      const [head, row] = html.split('data-peer="aa"') as [string, string]
+      return { head, groups: row.split('role="group"').slice(1) }
+    }
+    const names = (part: string) => ['Free</span>', 'Private (TEE)</span>', '$0.00', '$7.00', '$2.00'].filter((name) => part.includes(name))
+    page.route = ''
+    const auto = show()
+    expect(auto.head).toContain('Free</span>')
+    expect(auto.groups).toHaveLength(2)
+    expect(names(auto.groups[0]!)).toEqual(['Free</span>'])
+    expect(names(auto.groups[1]!)).toEqual(['Private (TEE)</span>', '$7.00', '$2.00'])
+    for (const [index, name] of ['Pin example-model', 'Pin example-model · Private (TEE)'].entries()) {
+      expect(auto.groups[index]!.match(/aria-label="(Pin [^"]*)"/g)).toEqual([`aria-label="${name}"`])
+    }
+    click('Pin example-model · Private (TEE)')
+    expect(names(show().head)).toEqual(['Private (TEE)</span>', '$7.00', '$2.00'])
+    click('Pin example-model')
+    expect(names(show().head)).toContain('Free</span>')
+    expect(names(show().head)).not.toContain('Private (TEE)</span>')
+    expect(auto.head).toContain('No free offer has this level.')
+    page.route = ''
   })
 
   it('says of a chat pinned to a TEE seller that only the policy can require its level', () => {

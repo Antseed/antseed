@@ -10,7 +10,7 @@ import { parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsag
 import { BuyerHistory } from '../payments/buyer-history.js';
 import { readConfig } from '../runtime/config-io.js';
 import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus } from '../../shared/gateway-types.js';
-import { applyPrivacyToKeys, hasActiveKey, keyPrivacy, keyIdForSecret, ownerPolicyFor, publishUnderCurrentPrivacy, savedKeyIds, type KeyPolicyView, type SavedKey } from './privacy-keys.js';
+import { applyPrivacyToKeys, keyPrivacy, keyIdForSecret, ownerPolicyFor, publishUnderCurrentPrivacy, savedKeyIds, type KeyPolicyView, type SavedKey } from './privacy-keys.js';
 import type { TeeRequestLevel } from './request-headers.js';
 import { PRIVACY_NAMES, privacyCovers } from '../../shared/privacy-mode.js';
 import { publishKeyWithPolicy } from './key-with-policy.js';
@@ -430,25 +430,20 @@ export async function getGatewayEndpoint(app?: { name: string; label?: string })
 }
 
 /**
- * The id of a key saved without one, or null once the gateway no longer takes it. One that still
- * works but can't be told from the others stays saved until its owner revokes it: an app may go on
- * using it under its old policy, and only a saved key holds back a stricter privacy mode.
+ * The id of a key saved without one, or null once the gateway refuses its secret. Until then it stays
+ * saved: an app may go on using it under its old policy, and only a saved key holds back a stricter
+ * privacy mode. The label proves nothing, since the console can change it.
  */
 async function identifyKey(scope: string): Promise<string | null> {
-  const listing = await runGatewayJson(['key', 'list']);
   const { label } = getLocalKeyEntry(scope)!;
-  let key: StoredGatewayKey | null = null;
+  let key: StoredGatewayKey;
   try {
-    key = getLocalKey(scope);
+    key = getLocalKey(scope)!;
   } catch {
-    // The secret can't be read on this computer: only the label is left to go by.
+    throw new Error(`The saved "${label}" key has no id and can't be read on this computer, so the gateway can't say whether it still works`);
   }
-  const id = key && keyIdForSecret(listing, key.secret);
-  if (id) {
-    setLocalKey(scope, { ...key!, id });
-    return id;
-  }
-  if (key ? await keyRejected(localGatewayOrigin(), key.secret) : !hasActiveKey(listing, label)) return null;
+  const id = await lookUpKeyId({ scope });
+  if (id || await keyRejected(localGatewayOrigin(), key.secret)) return id;
   throw new Error(`The gateway can't tell which key "${label}" is. Revoke it on the API keys page of the Gateway Console first`);
 }
 
@@ -749,7 +744,7 @@ async function applyGatewayPrivacy(mode: GatewayPrivacyMode): Promise<GatewayPri
 }
 
 /** The gateway's id for a key saved without one, found by its secret and saved with it. */
-async function lookUpKeyId({ scope }: SavedKey): Promise<string | null> {
+async function lookUpKeyId({ scope }: Pick<SavedKey, 'scope'>): Promise<string | null> {
   const key = getLocalKey(scope);
   const id = key && keyIdForSecret(await runGatewayJson(['key', 'list']), key.secret);
   if (key && id) setLocalKey(scope, { ...key, id });

@@ -817,6 +817,46 @@ test('lists the cheapest offer of a peer, and its cheapest one of a stronger pro
   assert.deepEqual(listed({ relay: 'none', lab: 'sealed' }, { teeClassification: undefined }), [['relay', 'glm-5-3', 1, undefined, undefined]])
 })
 
+test('a stronger TEE offer of another type is not named beside a text one, nor the other way round', () => {
+  const read = (relay: 'openai-chat-completions' | 'openai-images', enclave: 'openai-chat-completions' | 'openai-images') => {
+    const peer = makePeer({
+      peerId: 'a'.repeat(40), providers: ['relay', 'enclave'], capabilities: ['verifier.antseed-verifier'],
+      providerPricing: { relay: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }, enclave: { defaults: { inputUsdPerMillion: 4, outputUsdPerMillion: 4 } } },
+      providerServiceApiProtocols: { relay: { services: { 'open-model': [relay] } }, enclave: { services: { 'open-model': [enclave] } } },
+    })
+    const [model] = buildNetworkModels([peer], NOW_MS, {
+      teeScope: () => 'seller-node',
+      teeClassification: (_peer, offer) => ({ tier: offer.provider === 'enclave' ? 'private' : 'none', upstreamHosts: [], disclosures: [] }) as unknown as TeeClassification,
+    })
+    return model!.peers.map((offer) => [offer.provider, offer.teeOffer?.provider])
+  }
+  assert.deepEqual(read('openai-chat-completions', 'openai-chat-completions'), [['relay', 'enclave']])
+  for (const [own, other] of [read('openai-chat-completions', 'openai-images')[0]!, read('openai-images', 'openai-chat-completions')[0]!]) {
+    assert.ok(own)
+    assert.equal(other, undefined)
+  }
+})
+
+test('a stronger TEE offer is scored against the other offers of its tier, as in a list of that tier', () => {
+  const peer = makePeer({
+    peerId: 'a'.repeat(40), providers: ['relay', 'enclave'], capabilities: ['verifier.antseed-verifier'], onChainReputationScore: 80,
+    providerPricing: {
+      relay: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.1 } },
+      enclave: { defaults: { inputUsdPerMillion: 4, outputUsdPerMillion: 4 } },
+    },
+    providerServiceApiProtocols: Object.fromEntries(['relay', 'enclave'].map((provider) => [provider, { services: { 'open-model': ['openai-chat-completions' as const] } }])),
+  })
+  const list = (options: Parameters<typeof buildNetworkModels>[2] = {}) => buildNetworkModels([peer], NOW_MS, {
+    teeScope: () => 'seller-node',
+    teeClassification: (_peer, offer) => ({ tier: offer.provider === 'enclave' ? 'private' : 'none', upstreamHosts: [], disclosures: [] }) as unknown as TeeClassification,
+    ...options,
+  })[0]!.peers[0]!
+  const alone = list({ offerFilter: (offer) => offer.provider === 'enclave' })
+  assert.equal(alone.provider, 'enclave')
+  assert.equal(typeof alone.effectiveReputationScore, 'number')
+  assert.equal(list().teeOffer!.effectiveReputationScore, alone.effectiveReputationScore)
+})
+
 test('keeps only the lowest-priced duplicate image offer from one peer', () => {
   const peer = makePeer({
     peerId: '9'.repeat(40),

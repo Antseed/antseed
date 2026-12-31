@@ -37,23 +37,17 @@ export function keyPrivacy(view: KeyPolicyView): { mode: GatewayPrivacyMode; own
 
 export type SavedKey = { scope: string; id: string | null; label: string };
 
-/** Whether `key list --json` has an active key of this label; also when it can't be read, since then one may be. */
-export function hasActiveKey(listing: unknown, label: string): boolean {
-  return !Array.isArray(listing) || (listing as unknown[]).some((entry) => {
-    const key = policyRecord(entry);
-    return key?.['label'] === label && key['status'] === 'active';
-  });
-}
-
-/** The id of the one active key in `key list --json` whose hint this secret has; a short one's hint is too little to go by. */
+/**
+ * The id of the one active key in `key list --json` whose hint this secret has; a short one's hint is
+ * too little to go by, and so is a list with a row that can't be read, which may be a second match.
+ */
 export function keyIdForSecret(listing: unknown, secret: string): string | null {
   if (!Array.isArray(listing) || secret.length <= 16) return null;
+  const rows = (listing as unknown[]).map(policyRecord);
+  if (!rows.every((key) => typeof key?.['id'] === 'string' && typeof key['hint'] === 'string' && (key['status'] === 'active' || key['status'] === 'revoked'))) return null;
   const hint = apiKeyHint(secret);
-  const matches = (listing as unknown[]).flatMap((entry) => {
-    const key = policyRecord(entry);
-    return key?.['hint'] === hint && key['status'] === 'active' && typeof key['id'] === 'string' ? [key['id']] : [];
-  });
-  return matches.length === 1 ? matches[0]! : null;
+  const matches = rows.filter((key) => key!['hint'] === hint && key!['status'] === 'active');
+  return matches.length === 1 ? matches[0]!['id'] as string : null;
 }
 
 /**

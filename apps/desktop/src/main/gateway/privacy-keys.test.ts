@@ -156,6 +156,10 @@ test('a secret names a key only when exactly one active key has its hint', () =>
   assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }, key], secret), 'key_2');
   assert.equal(keyIdForSecret([{ ...key, status: 'revoked' }], secret), null);
   assert.equal(keyIdForSecret([key, { ...key, id: 'key_3' }], secret), null);
+  // A row that can't be read may be a second match.
+  for (const row of [{ ...key, id: 'key_3', status: undefined }, { ...key, id: 7 }, { id: 'key_3', status: 'active' }, null]) {
+    assert.equal(keyIdForSecret([key, row], secret), null);
+  }
   assert.equal(keyIdForSecret({ error: 'no' }, secret), null);
   assert.equal(keyIdForSecret([{ ...key, hint: 'short…' }], 'short'), null);
 });

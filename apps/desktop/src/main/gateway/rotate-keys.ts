@@ -49,14 +49,11 @@ export async function rotateKeys(
     const existing = ops.get(scope);
     try {
       const id = existing ? existing.id ?? await ops.identify(scope) : null;
-      const secret = id ? await ops.rotate(id) : null;
+      // Only an operation on this very id can say that the gateway knows it no more.
+      const secret = id ? await ops.rotate(id).catch((err: unknown) => { if (isKeyGone(err)) return null; throw err; }) : null;
       if (id && secret) ops.save(scope, secret, id);
       else ops.forget(scope);
     } catch (err) {
-      if (isKeyGone(err)) {
-        ops.forget(scope);
-        continue;
-      }
       failed.push(scope);
       reason = err instanceof Error ? err.message : String(err);
     }

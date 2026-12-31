@@ -1,5 +1,6 @@
 import type { NetworkModel, NetworkModelType, NetworkRouter } from '../api/types'
-import { MODEL_TYPE_LABELS } from './models'
+import { MODEL_TYPE_LABELS, openlyFree } from './models'
+import { meetsTeeLevel } from './tee'
 
 /** A row of the Models page: a model, or a routing service that picks one per request. */
 export type CatalogEntry =
@@ -57,6 +58,11 @@ export function entryTee(entry: CatalogEntry): boolean {
   return entry.kind === 'model' && entry.model.sealedTeeSellers + entry.model.privateTeeSellers > 0
 }
 
+/** Free and TEE together: one offer has to be both, not one of each. */
+function entryFreeInTee(entry: CatalogEntry): boolean {
+  return entry.kind === 'model' && entry.model.offers.some((offer) => openlyFree(offer) && meetsTeeLevel(offer.teeTier, 'sealed'))
+}
+
 /** The brand a model's mark and family come from: its first seller's provider and its name. */
 export function entryBrand(entry: CatalogEntry): { provider: string; label: string } | null {
   if (entry.kind === 'router') return null
@@ -96,6 +102,7 @@ export function filterCatalog(entries: readonly CatalogEntry[], filter: CatalogF
     if (types.size > 0 && !types.has(entryType(entry))) return false
     if (filter.free && !entryFree(entry)) return false
     if (filter.tee && !entryTee(entry)) return false
+    if (filter.free && filter.tee && !entryFreeInTee(entry)) return false
     if (filter.tags.length > 0) {
       const tags = new Set(entryTags(entry))
       if (!filter.tags.every((tag) => tags.has(tag))) return false

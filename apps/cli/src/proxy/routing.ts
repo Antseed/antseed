@@ -185,6 +185,11 @@ export function isRequestedServiceMatch(advertisedService: string, requestedServ
   return !CODING_ONLY_SERVICE_ID.test(advertisedService)
 }
 
+/** The same key for two names only when `isRequestedServiceMatch` finds the same services for both. */
+export function requestedServiceKey(requestedService: string): string {
+  return CODING_ONLY_SERVICE_ID.test(requestedService) ? requestedService.trim().toLowerCase() : canonicalModelKey(requestedService)
+}
+
 function findAdvertisedServiceOffers(
   peer: PeerInfo,
   provider: string,

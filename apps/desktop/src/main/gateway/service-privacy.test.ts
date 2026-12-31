@@ -11,9 +11,9 @@ const home = mkdtempSync(path.join(tmpdir(), 'antseed-service-privacy-'));
 process.env['HOME'] = home;
 process.env['USERPROFILE'] = home;
 delete process.env['ANTSEED_DESKTOP_CONNECT_DATA_DIR'];
-// Outside the app there is no keychain: secrets are saved as they are, and no wallet is made.
+// Outside the app there is no keychain: secrets are saved as they are (one that says `unreadable` can't be read back), and no wallet is made.
 const electron = `data:text/javascript,${encodeURIComponent(`
-export const safeStorage = { isEncryptionAvailable: () => false, encryptString: (text) => Buffer.from(text), decryptString: (bytes) => bytes.toString() };
+export const safeStorage = { isEncryptionAvailable: () => false, encryptString: (text) => Buffer.from(text), decryptString: (bytes) => { if (bytes.includes('unreadable')) throw new Error('no key'); return bytes.toString(); } };
 export const app = { commandLine: { appendSwitch() {} }, setName() {}, setPath() {}, getPath: () => ${JSON.stringify(home)}, isPackaged: false, getVersion: () => '0.0.0', on() {} };
 export const BrowserWindow = {}, net = {};`)}`;
 type Resolve = (specifier: string, context: object, next: (specifier: string, context: object) => object) => object;
@@ -37,7 +37,7 @@ const rank = (policy: Policy | null) => ['none', 'sealed', 'private'].indexOf(po
 const cap = (policy: Policy | null) => policy?.maxInputUsdPerMillion ?? Infinity;
 
 /** What `key list` answers, and the keys given a new secret or revoked. */
-let listing: Array<{ id: string; label: string; hint: string; status: string }> | Error = [];
+let listing: Array<{ id: string; label: string; hint: string; status?: string }> | Error = [];
 let changed: string[] = [];
 
 /** The gateway's `key policy` commands: an owner layer that asks for less than the admins' is refused unless accepted. */
@@ -147,4 +147,36 @@ test('Replace keys never lets go of an app key it can\'t identify while that key
   assert.equal(appKey(), undefined);
   await service.setGatewayPrivacy('sealed');
   assert.equal(getGatewaySettings().privacy, 'sealed');
+});
+
+test('an app key with no id and a secret this computer can\'t read is kept, whatever the gateway lists', async () => {
+  const label = 'Desktop · App';
+  const row = { id: 'app_1', label, hint: 'antseed_abcd…wxyz', status: 'active' };
+  let reopened = 0;
+  /** The keys and mode a restarted app reads from its settings file. */
+  const savedNow = async () => {
+    reopened += 1;
+    const fresh = await import(`./settings.js?reopened=${reopened}`) as typeof import('./settings.js');
+    return { app: fresh.listLocalKeys().find(({ scope }) => scope === 'app'), privacy: fresh.getGatewaySettings().privacy };
+  };
+  dead.clear();
+  // The console renamed it, a row says no status, the list can't be read or is empty: none of it says the key was revoked.
+  for (const answer of [[{ ...row, label: 'Renamed in the console' }], [{ ...row, status: undefined }], new Error('unknown key column'), []]) {
+    setLocalKey('app', { id: null, label, secret: 'unreadable' });
+    keys = { desktop: { admin: {}, owner: null }, app_1: { admin: {}, owner: null } };
+    listing = answer;
+    changed = [];
+    const kept = async () => {
+      for (const mode of ['sealed', 'private'] as const) await assert.rejects(service.setGatewayPrivacy(mode), /can't cover every connected app/);
+      assert.deepEqual(await savedNow(), { app: { scope: 'app', id: null, label }, privacy: 'anonymous' });
+      assert.equal(keys['desktop']!.owner, null);
+    };
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed.*can't be read on this computer/);
+    await kept();
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed.*can't be read on this computer/);
+    await kept();
+    updateGatewaySettings({ keyMode: 'per-app' });
+    assert.deepEqual(changed, ['rotate desktop']);
+  }
 });

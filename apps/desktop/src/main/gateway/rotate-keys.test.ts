@@ -41,6 +41,13 @@ test('a key saved without an id is replaced once found, and kept while it may st
   assert.deepEqual(s.keys, { zed: { id: 'z', secret: 'new-z' }, codex: { id: null, secret: 'old-c' } });
 });
 
+test('a key is kept when the search for its id fails, even with the words for a key that is gone', async () => {
+  const s = store({ codex: { id: null, secret: 'old-c' } });
+  s.ops.identify = async () => { throw new Error('Unknown key column in the list'); };
+  await assert.rejects(rotateKeys(['codex'], s.ops), /codex key could not be changed and still works/);
+  assert.deepEqual(s.keys, { codex: { id: null, secret: 'old-c' } });
+});
+
 test('a key that cannot come back, is saved without an id and no longer accepted, or is unknown to the gateway is forgotten', async () => {
   const s = store({ revoked: { id: 'r', secret: 'x' }, bare: { id: null, secret: 'y' }, gone: { id: 'g', secret: 'z' } });
   s.ops.rotate = async (id) => {

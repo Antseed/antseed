@@ -147,6 +147,7 @@ import {
   getExplicitPeerIdOverride,
   isOfferFreeByPrice,
   isRequestedServiceMatch,
+  requestedServiceKey,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
@@ -4752,10 +4753,10 @@ export class BuyerProxy {
     const openChannelsOnce = (): Set<string> | null => (openChannels === undefined ? (openChannels = this._openChannelPeers(undefined)) : openChannels)
     const routable = new Map<string, Set<string>>()
     const routableSellers = (serviceId: string, policy: RoutingPolicy): Set<string> => {
-      const key = canonicalModelKey(serviceId)
+      const key = requestedServiceKey(serviceId)
       let sellers = routable.get(key)
       if (!sellers) {
-        sellers = this._routableChatSellers([...(sellersByModel.get(key) ?? [])], serviceId, policy, openChannelsOnce)
+        sellers = this._routableChatSellers([...(sellersByModel.get(canonicalModelKey(serviceId)) ?? [])], serviceId, policy, openChannelsOnce)
         routable.set(key, sellers)
       }
       return sellers

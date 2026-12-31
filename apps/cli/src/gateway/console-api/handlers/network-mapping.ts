@@ -409,6 +409,7 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
       const capabilities = asRecord(offer['capabilities'])
       const input = num(offer['inputUsdPerMillion'])
       const output = num(offer['outputUsdPerMillion'])
+      const cachedInput = num(offer['cachedInputUsdPerMillion'])
       const minImage = num(offer['minImageUsdPerImage'])
       const maxImage = num(offer['maxImageUsdPerImage']) ?? minImage
       const tokenPriced = input !== null || output !== null
@@ -423,13 +424,13 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
         protocols: [...new Set([str(offer['protocol']), ...strings(offer['protocols'])].filter((value): value is string => value !== null))],
         inputUsdPerMillion: input,
         outputUsdPerMillion: output,
-        cachedInputUsdPerMillion: num(offer['cachedInputUsdPerMillion']),
+        cachedInputUsdPerMillion: cachedInput,
         usdPerImage: minImage !== null && maxImage !== null ? { min: Math.min(minImage, maxImage), max: Math.max(minImage, maxImage) } : null,
         ...(perMillionCharacters !== null ? { usdPerMillionCharacters: perMillionCharacters } : {}),
         contextLength: num(capabilities['contextWindow']),
         // Free when every advertised price is zero, and at least one is advertised.
         free: (tokenPriced || minImage !== null || perMillionCharacters !== null)
-          && (input ?? 0) === 0 && (output ?? 0) === 0 && (maxImage ?? 0) === 0 && (perMillionCharacters ?? 0) === 0,
+          && (input ?? 0) === 0 && (output ?? 0) === 0 && (cachedInput ?? 0) === 0 && (maxImage ?? 0) === 0 && (perMillionCharacters ?? 0) === 0,
         agentId: peer?.agentId ?? null,
         // The program this model is served under: its own, else the seller-wide
         // one, which only covers free models. A priced model's own program is a free allowance.

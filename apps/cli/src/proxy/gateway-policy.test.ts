@@ -2808,18 +2808,18 @@ test('a level picks the provider that meets it among one seller\'s, and never le
 })
 
 /** One seller of one service through two providers: free behind a relay, and paid behind an attested enclave. */
-function freeAndPrivateSeller(privateUsd: number): { peer: PeerInfo; outcome: Record<string, unknown> } {
+function freeAndPrivateSeller(privateUsd: number, freeName = 'gpt-5', privateName = freeName): { peer: PeerInfo; outcome: Record<string, unknown> } {
   const peer = makePeer('c', { input: 0, output: 0, trust: 50, capabilities: TEE_CAPS })
   peer.providers = ['relayer', 'openai']
   peer.providerPricing = {
     relayer: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
     openai: { defaults: { inputUsdPerMillion: privateUsd, outputUsdPerMillion: privateUsd } },
   }
-  const services = { 'gpt-5': ['openai-chat-completions' as const] }
-  peer.providerServiceApiProtocols = { relayer: { services }, openai: { services } }
+  const services = (name: string) => ({ services: { [name]: ['openai-chat-completions' as const] } })
+  peer.providerServiceApiProtocols = { relayer: services(freeName), openai: services(privateName) }
   const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: {
-    relay: { plugin: 'relayer', baseUrl: RELAY, services: { 'gpt-5': {} } },
-    enclave: { plugin: 'openai', baseUrl: ENCLAVE, services: { 'gpt-5': {} } },
+    relay: { plugin: 'relayer', baseUrl: RELAY, services: { [freeName]: {} } },
+    enclave: { plugin: 'openai', baseUrl: ENCLAVE, services: { [privateName]: {} } },
   } } }) }
   const claims = [...claimsFor(sellerConfig), ...enclaveOutcome.claims.filter(({ claim }) => claim.includes('seller-provider'))]
   return { peer, outcome: { ...enclaveOutcome, sellerConfig, claims } }
@@ -2857,6 +2857,22 @@ test('the catalog lists a seller\'s free offer as routing uses it, its Private o
   assert.equal((capped.proxy as any)._teeVerification.teeClassification(dear.peer, { provider: 'openai', serviceId: 'gpt-5' }).tier, 'private')
   assert.deepEqual(await listed(capped, withPolicy({})), [[free]])
   assert.deepEqual(await listed(capped, asked), [])
+})
+
+test('a free service is listed under a price limit, whichever order the seller names it and its dear coding-only sibling in', async (t) => {
+  for (const order of [['openai', 'relayer'], ['relayer', 'openai']]) {
+    const { peer, outcome } = freeAndPrivateSeller(50, 'opus-4.8', 'opus-4.8-coding-only')
+    const ordered = <T>(byProvider: Record<string, T>): Record<string, T> => Object.fromEntries(order.map((provider) => [provider, byProvider[provider]!]))
+    peer.providers = order
+    peer.providerPricing = ordered(peer.providerPricing!)
+    peer.providerServiceApiProtocols = ordered(peer.providerServiceApiProtocols!)
+    const h = await startHarness(t, [peer], { verifier: { require: false } })
+    ;(h.proxy as any)._node.router = await cappedRouter()
+    attest(h, { [peer.peerId]: outcome })
+    assert.equal((await chat(h, withPolicy({}), 'opus-4.8')).status, 200)
+    const { data } = await (await fetch(`${h.url}/v1/models`, { headers: withPolicy({}) })).json() as { data: Array<{ peers: Array<Record<string, unknown>> }> }
+    assert.deepEqual(data.map((model) => model.peers.map((offer) => [offer['serviceId'], offer['inputUsdPerMillion']])), [[['opus-4.8', 0]]], `${order[0]} first`)
+  }
 })
 
 /** The buyer's own router, with a cap of $10 per million tokens each way. */
