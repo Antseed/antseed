@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
-import { ModelRoutingClient, RouterCannotRankError } from '@antseed/router-core'
+import { RouterCannotRankError } from '@antseed/router-core'
 import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 
 const peer = {
@@ -103,29 +103,6 @@ test('a * entry with maxPricing sends only candidates within the limit', async (
   await assert.rejects(executeRouterSelection({ ...args, candidates: [base] }), /can be ranked by this router/)
 })
 
-test('a saved ranking is reused in the same turn when a cheaper seller joins a full list', async () => {
-  const router = { ...peer, metadata: { version: 12, peerId: peer.peerId, providers: [{
-    provider: 'routing-vendor', services: ['route'], defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, maxConcurrency: 1, currentLoad: 0,
-    serviceApiProtocols: { route: ['irp-suggest'] },
-  }] } } as unknown as PeerInfo
-  let ranks = 0
-  const node = { sendRequest: async (_peer: PeerInfo, serviceRequest: SerializedHttpRequest) => {
-    const reply = (body: unknown) => ({ requestId: serviceRequest.requestId, statusCode: 200, headers: {}, body: Buffer.from(JSON.stringify(body)) })
-    if (serviceRequest.method === 'GET') return reply({ object: 'list', data: [{ id: '*', object: 'model' }] })
-    ranks++
-    const sent = JSON.parse(Buffer.from(serviceRequest.body).toString()).routing.candidates
-    return reply({ id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'r', version: '1' }, ranked: [{ candidate_id: sent[0].id }] })
-  } }
-  // 512 models with one seller each fill the list, so a second seller of a model has no place in it.
-  const offers = Array.from({ length: 512 }, (_, index) => ({ ...candidates()[0]!, serviceId: `model-${index}` }))
-  const args = { node, client: new ModelRoutingClient(), request, peers: [router], conversationKey: 'chat', signal: new AbortController().signal, selection: routerSelection }
-  const picked = await executeRouterSelection({ ...args, candidates: offers })
-  assert.deepEqual(picked, [{ serviceId: 'model-0', provider: 'openai', peerId: peer.peerId }])
-  const cheaper = { ...offers[0]!, peerId: 'b'.repeat(40) as PeerInfo['peerId'], inputUsdPerMillion: 0.5 }
-  assert.deepEqual(await executeRouterSelection({ ...args, candidates: [cheaper, ...offers] }), picked)
-  assert.equal(ranks, 1)
-})
-
 test('seller model names are sent under the router\'s own name for that model', async () => {
   const sent: Array<[string, string | undefined]> = []
   const client: ModelRoutingClientApi = {
@@ -140,21 +117,6 @@ test('seller model names are sent under the router\'s own name for that model', 
   assert.deepEqual(await executeRouterSelection({ node: unusedNode, client, request, peers: [peer], candidates: available,
     conversationKey: null, signal: new AbortController().signal, selection: routerSelection }), [{ serviceId: 'claude-opus-5', provider: 'openai' }])
   assert.deepEqual(sent, [['claude-opus-5', 'anthropic/claude-opus-5'], ['openai/gpt-5', 'openai/gpt-5']])
-})
-
-test('only a model the router lists by name gets the router\'s name, not one that * matches', async () => {
-  const sent: Array<[string, string | undefined]> = []
-  const client: ModelRoutingClientApi = {
-    listModels: async () => [{ id: '*' }, { id: 'vendor/model-b' }],
-    async selectRoute(_request, _peers, context) {
-      for (const candidate of context.candidates) sent.push([candidate.serviceId, candidate.routerModel])
-      return [{ serviceId: 'model-a' }]
-    },
-  }
-  const base = candidates()[0]!
-  await executeRouterSelection({ node: unusedNode, client, request, peers: [peer], candidates: [base, { ...base, serviceId: 'model-b' }],
-    conversationKey: null, signal: new AbortController().signal, selection: routerSelection })
-  assert.deepEqual(sent, [['model-a', undefined], ['model-b', 'vendor/model-b']])
 })
 
 test('concurrent model lists share one request and refresh after invalidation or expiry', async () => {

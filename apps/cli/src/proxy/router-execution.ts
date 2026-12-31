@@ -204,9 +204,7 @@ export async function executeRouterSelection(args: {
   const protocol = routingProtocolOfTarget(peers, routingService)
   const options = protocol ? validateRouterOptions(routingClientAdapter(protocol).options, args.selection.options) : args.selection.options
   const attempt = async (): Promise<RouteRecommendation[]> => {
-    const listed = await untilAborted(signal, modelsCache.get(client, routingService, peers, node))
-    const routerModel = routerModelResolver(listed)
-    const listedNames = new Set(listed.map(({ id }) => id))
+    const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
     const allowed = args.candidates
       .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
         model.provider === candidate.provider && model.serviceId === candidate.serviceId))
@@ -214,9 +212,7 @@ export async function executeRouterSelection(args: {
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
       const model = routerModel(candidate.serviceId, candidatePricing(candidate))
-      if (!model) return []
-      // A model only `*` matches has no name of the router's own: it goes under the seller's.
-      return [listedNames.has(model) ? { ...candidate, routerModel: model } : candidate]
+      return model ? [{ ...candidate, routerModel: model }] : []
     })
     if (!candidates.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {

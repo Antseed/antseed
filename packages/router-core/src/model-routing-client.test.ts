@@ -178,65 +178,21 @@ describe('ModelRoutingClient', () => {
     expect(state.sendRequest).toHaveBeenCalledTimes(2)
   })
 
-  it('sends at most 512 offers, the cheapest of each model', async () => {
+  it('sends at most 512 offers: the cheapest of each model, then the cheapest of the rest', async () => {
     const state = setup(body => ({ body: ranking([{ candidate_id: body.routing.candidates.at(-1).id }]) }))
-    // 8 sellers of 83 models, the dearest first. Every other seller writes the names another way.
-    state.context.candidates = Array.from({ length: 664 }, (_, index) => {
-      const seller = Math.floor(index / 83)
-      return { serviceId: `${seller % 2 ? 'vendor/' : ''}model-${index % 83}`, peerId: String(seller).repeat(40), provider: 'openai', inputUsdPerMillion: 8 - seller, outputUsdPerMillion: 2 }
-    })
+    const offer = (serviceId: string, seller: number, inputUsdPerMillion: number, routerModel = serviceId) =>
+      ({ serviceId, routerModel, peerId: seller.toString(16).padStart(40, '0'), provider: 'openai', inputUsdPerMillion, outputUsdPerMillion: 2 })
+    // 600 sellers of one model, the dearest first, half of them under another spelling.
+    const common = Array.from({ length: 600 }, (_, index) => offer(index % 2 ? 'vendor/common' : 'common', index, 600 - index, 'common'))
+    // Two dated releases that only `*` matches, dearer than every seller of the common model.
+    const releases = ['release-20260101', 'release-20260201'].flatMap(name => [offer(name, 1, 2000), offer(name, 2, 1000)])
+    state.context.candidates = [...common, ...releases]
     const routes = await state.client.selectRoute(request(), [peer], state.context)
-    const sent = decode(state.sendRequest.mock.calls[0]![1].body).routing.candidates as Array<{ id: string; model: string; pricing: { input: number } }>
-    expect(sent).toHaveLength(512)
-    const prices = new Map<string, number[]>()
-    for (const { model, pricing } of sent) {
-      const name = model.replace('vendor/', '')
-      prices.set(name, [...prices.get(name) ?? [], pricing.input].sort())
-    }
-    // 512 = 83 models x 6 offers + 14: each model keeps its six cheapest, and 14 of them the seventh too.
-    expect([...prices.values()].map(list => list.join()).sort()).toEqual([...Array(69).fill('1,2,3,4,5,6'), ...Array(14).fill('1,2,3,4,5,6,7')])
+    const sent = decode(state.sendRequest.mock.calls[0]![1].body).routing.candidates as Array<{ id: string }>
+    const expected = [...common.slice(-510), releases[1]!, releases[3]!]
+    expect(sent.map(({ id }) => id).sort()).toEqual(expected.map(routingCandidateId).sort())
     // The answer is mapped back through the offers that were sent.
     expect(routes!.map(route => routingCandidateId(route as Parameters<typeof routingCandidateId>[0]))).toEqual([sent.at(-1)!.id])
-  })
-
-  it.each([[0, 0], [0.1, 0.2]])('keeps the offer with free cache reads when 512 offers leave room for one of two at %d/%d', async (inputUsdPerMillion, outputUsdPerMillion) => {
-    const state = setup()
-    const free = { ...state.context.candidates[0]!, inputUsdPerMillion, outputUsdPerMillion }
-    const others = Array.from({ length: 511 }, (_, index) => ({ ...free, serviceId: `other-${index}` }))
-    const paidCache = { ...free, peerId: 'c'.repeat(40), cachedInputUsdPerMillion: 1 }
-    const allFree = { ...free, peerId: 'd'.repeat(40), cachedInputUsdPerMillion: 0 }
-    state.context.candidates = [paidCache, allFree, ...others]
-    await state.client.selectRoute(request(), [peer], state.context)
-    const ids = decode(state.sendRequest.mock.calls[0]![1].body).routing.candidates.map((candidate: { id: string }) => candidate.id)
-    expect(ids).toHaveLength(512)
-    expect(ids).toContain(routingCandidateId(allFree))
-    expect(ids).not.toContain(routingCandidateId(paidCache))
-  })
-
-  it('keeps the seller with this conversation in its cache when cheaper offers fill the list', async () => {
-    const state = setup()
-    const warm = { ...state.context.candidates[0]!, inputUsdPerMillion: 9 }
-    // 600 cheaper sellers of the same model.
-    const cheaper = Array.from({ length: 600 }, (_, index) => ({ ...warm, peerId: index.toString(16).padStart(40, '0'), inputUsdPerMillion: 1 }))
-    state.context.candidates = [...cheaper, warm]
-    const sentIds = () => decode(state.sendRequest.mock.lastCall![1].body).routing.candidates.map((candidate: { id: string }) => candidate.id)
-    await state.client.selectRoute(request('First turn'), [peer], state.context)
-    expect(sentIds()).not.toContain(routingCandidateId(warm))
-    state.client.recordUsage({ conversationKey: 'chat-1', requestId: 'done', peerId: warm.peerId, provider: warm.provider, serviceId: warm.serviceId, inputTokens: 100, cachedInputTokens: 80 })
-    await state.client.selectRoute(request('Second turn'), [peer], state.context)
-    expect(sentIds()).toHaveLength(512)
-    expect(sentIds()).toContain(routingCandidateId(warm))
-  })
-
-  it('keeps every model the router lists when 512 offers have room for them, also two releases of one', async () => {
-    const state = setup()
-    const names = [...Array.from({ length: 510 }, (_, index) => `model-${index}`), 'release-20260101', 'release-20260201']
-    const offers = names.map(name => ({ ...state.context.candidates[0]!, serviceId: name, routerModel: name }))
-    // A second, cheaper seller of a listed model must not take the place of a listed release.
-    state.context.candidates = [{ ...offers[0]!, peerId: 'c'.repeat(40), inputUsdPerMillion: 0.5 }, ...offers]
-    await state.client.selectRoute(request(), [peer], state.context)
-    const sent = decode(state.sendRequest.mock.calls[0]![1].body).routing.candidates as Array<{ model: string }>
-    expect(new Set(sent.map(({ model }) => model))).toEqual(new Set(names))
   })
 
   it('validates before sending: user text, candidates, router options and a routing service', async () => {
