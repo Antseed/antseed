@@ -37,7 +37,7 @@ import {
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
-import { buyerFault, peerFault } from './errors.js';
+import { buyerFault, faultCodeOf, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 import {
   WORKER_ASSIGN_PATH,
@@ -256,11 +256,14 @@ export class BuyerRequestHandler {
 
     // Extract and strip x-antseed-spending-auth header if present (external auth compatibility).
     // In any spelling: an SDK caller's headers need not be lowercase.
-    const spendingAuths = Object.entries(req.headers).filter(([name]) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER);
-    const externalSpendingAuth = spendingAuths.find(([, value]) => value)?.[1] ?? null;
-    if (spendingAuths.length > 0) {
-      const cleanHeaders = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== ANTSEED_SPENDING_AUTH_HEADER));
-      req = { ...req, headers: cleanHeaders };
+    const cleanHeaders: [string, string][] = [];
+    let externalSpendingAuth: string | null = null;
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (name.toLowerCase() !== ANTSEED_SPENDING_AUTH_HEADER) cleanHeaders.push([name, value]);
+      else if (value) externalSpendingAuth ??= value;
+    }
+    if (cleanHeaders.length < Object.keys(req.headers).length) {
+      req = { ...req, headers: Object.fromEntries(cleanHeaders) };
     }
 
     // Refused before it is relayed: with pins, this request can still be refused later, unsent.
@@ -451,20 +454,26 @@ export class BuyerRequestHandler {
       const provider = [explicitProvider, billingRoute?.provider].find((name) => name && isWorkerE2EProvider(peer, name));
       // The assign call may be shared with other requests: it runs on the client's signal, and this
       // request's own only stops it waiting.
-      sealed = await workerE2E.seal(peer, plainReq, workerService, (body, signal) => this.sendRequest(peer, {
-        requestId: `${plainReq.requestId}-assign`,
-        method: 'POST',
-        path: WORKER_ASSIGN_PATH,
-        // Assigned by the pool the request goes to.
-        headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
-        body,
-      }, undefined, { controlPlane: true, signal }), channelId, {
-        payment,
-        chooseRecipients,
-        avoid: handedBack,
-        ...(sealedFor && !newWorkers ? { pin: sealedFor } : {}),
-        ...(options?.signal ? { signal: options.signal } : {}),
-      });
+      try {
+        sealed = await workerE2E.seal(peer, plainReq, workerService, (body, signal) => this.sendRequest(peer, {
+          requestId: `${plainReq.requestId}-assign`,
+          method: 'POST',
+          path: WORKER_ASSIGN_PATH,
+          // Assigned by the pool the request goes to.
+          headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
+          body,
+        }, undefined, { controlPlane: true, signal }), channelId, {
+          payment,
+          chooseRecipients,
+          avoid: handedBack,
+          ...(sealedFor && !newWorkers ? { pin: sealedFor } : {}),
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+      } catch (err) {
+        // "Route not allowed" tells routing the request was never sent: a retry can't claim that.
+        if (sealedFor && faultCodeOf(err) === 'buyer-route-not-allowed') throw new Error((err as Error).message);
+        throw err;
+      }
       sealedFor = sealed.recipientKeys;
       // Without the buyer's consent to reassignment, the pool must not be told it may hand the request back.
       req = workerE2E.reassign

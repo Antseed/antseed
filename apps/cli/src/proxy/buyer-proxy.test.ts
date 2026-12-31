@@ -1263,7 +1263,7 @@ test('a request pinned to a seller the buyer does not allow gets that refusal', 
     throw buyerFault('pinned', 'buyer-route-not-allowed')
   }
   const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peers[0]!.peerId }, body: { model: 'model-a', messages: [] } }))
-  assert.equal(response.statusCode, 400, response.body)
+  assert.equal(response.statusCode, 503, response.body)
   assert.match(response.body, /buyer-route-not-allowed/)
   assert.deepEqual(asked, [peers[0]!.peerId])
 })

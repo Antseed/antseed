@@ -146,8 +146,9 @@ export interface WorkerE2EClient {
    */
   readonly reassign?: boolean;
   /**
-   * Whether this buyer pinned workers for this seller: its requests are then
-   * sent encrypted or not at all, whatever the seller announces.
+   * Whether pins require client requests to this seller to be sealed,
+   * regardless of what it announces. Buyer-generated control requests, such as
+   * worker assignment, can still be sent without sealing.
    */
   requiresSealing?(peerId: string): boolean;
 }

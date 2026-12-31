@@ -1010,6 +1010,15 @@ function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
 }
 
+function canTryNextRecommendation(result: DispatchFailure): boolean {
+  // A buyer policy refusal is safe to skip: the request was not sent.
+  if (result.routeNotAllowed) return true
+  return result.errorMessage === null
+    && !result.mayBeCharged
+    && !isBuyerFault(result)
+    && RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)
+}
+
 type RouterSelection = Extract<RoutingSelection, { kind: 'router' }>
 type DefaultRouterSelection = RouterSelection & { service: RoutingServiceTarget }
 
@@ -1163,8 +1172,7 @@ function parseUsdcBaseUnits(value: string | undefined): bigint | null {
 
 function buyerFaultStatusCode(faultCode: string | null): number {
   switch (faultCode) {
-    case 'invalid-request':
-    case 'buyer-route-not-allowed': return 400
+    case 'invalid-request': return 400
     case 'buyer-budget-too-low': return 422
     case 'buyer-reserve-topup-timeout': return 504
     default: return 503
@@ -5268,7 +5276,7 @@ export class BuyerProxy {
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (!result.routeNotAllowed && (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode))) break
+      if (!canTryNextRecommendation(result)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return

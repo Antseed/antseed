@@ -150,9 +150,11 @@ export function sellerPayeeAddress(peer: BuyerPeerView): string {
   return contract ? `0x${contract.replace(/^0x/, '')}` : peerIdToAddress(peer.peerId);
 }
 
-function parseAssignments(response: SerializedHttpResponse): WorkerAssignment[] {
+function parseAssignments(response: SerializedHttpResponse, pinned: boolean): WorkerAssignment[] {
   if (response.statusCode !== 200) {
-    throw new Error(`Colony pool could not assign a worker (HTTP ${response.statusCode})`);
+    const message = `Colony pool could not assign a worker (HTTP ${response.statusCode})`;
+    // 503: it has none this buyer's pins allow. No request was sent, so routing may ask another seller.
+    throw pinned && response.statusCode === 503 ? buyerFault(message, 'buyer-route-not-allowed') : new Error(message);
   }
   const parsed = JSON.parse(new TextDecoder().decode(response.body)) as { workers?: unknown };
   if (!Array.isArray(parsed.workers) || parsed.workers.length === 0) throw new Error('Colony pool returned a malformed assignment');
@@ -492,14 +494,18 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     // leaving out workers this buyer would refuse. Every one it sends is still checked below.
     const pinned = this.pins.get(peer.peerId.toLowerCase())?.workers;
     const allowed = this.allowedWorkers;
-    const workerAllowlist = pinned && allowed ? [...pinned].filter((worker) => allowed.has(worker)) : pinned ?? allowed;
+    const workerAllowlist = pinned && allowed ? new Set([...pinned].filter((worker) => allowed.has(worker))) : pinned ?? allowed;
     const policy = {
       ...(workerAllowlist ? { workers: [...workerAllowlist] } : {}),
       ...(this.allowedTeamIds ? { teamIds: [...this.allowedTeamIds] } : {}),
       ...(this.options.requireAppleVerifiedBoundMacs ? { appleVerifiedBoundMacs: true } : {}),
     };
+    const pin = this.pins.get(peer.peerId.toLowerCase());
+    if (pin && (workerAllowlist?.size === 0 || pin.keys?.size === 0)) {
+      throw buyerFault('This buyer does not allow any worker of this seller: its pins list none', 'buyer-route-not-allowed');
+    }
     const request = { model: service, recipients: wanted, ...(Object.keys(policy).length > 0 ? { policy } : {}) };
-    const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify(request))));
+    const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify(request))), pin !== undefined);
     // Checked against the clock now that the answer is here: a certificate or attestation
     // that expired while the call ran must not encrypt a request.
     const now = this.now();

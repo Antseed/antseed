@@ -14,6 +14,12 @@ test('with colony pool pins, every command that would use a buyer on a port refu
   const config = join(home, 'config.json')
   await writeFile(config, JSON.stringify({ buyer: { colonyPoolPins: { ['ab'.repeat(20)]: { keys: [] } } } }))
 
+  const runCli = (...args: string[]) => spawnSync(process.execPath, [CLI_INDEX, '--data-dir', home, '--config', config, ...args], {
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: 'utf8',
+    timeout: 30_000,
+  })
+
   for (const args of [
     ['gateway', 'start'],
     ['gateway', 'start', '--no-buyer'],
@@ -26,20 +32,12 @@ test('with colony pool pins, every command that would use a buyer on a port refu
     ['apps', 'connect', 'claude-code'],
     ['verifier', 'run'],
   ]) {
-    const result = spawnSync(process.execPath, [CLI_INDEX, '--data-dir', home, '--config', config, ...args], {
-      env: { ...process.env, HOME: home, USERPROFILE: home },
-      encoding: 'utf8',
-      timeout: 30_000,
-    })
+    const result = runCli(...args)
     assert.notEqual(result.status, 0, args.join(' '))
     assert.match(`${result.stdout}${result.stderr}`, /can't run while buyer\.colonyPoolPins is set/, args.join(' '))
   }
 
-  const connect = spawnSync(process.execPath, [CLI_INDEX, '--data-dir', home, '--config', config, 'apps', 'connect', 'claude-code', '--json'], {
-    env: { ...process.env, HOME: home, USERPROFILE: home },
-    encoding: 'utf8',
-    timeout: 30_000,
-  })
+  const connect = runCli('apps', 'connect', 'claude-code', '--json')
   assert.notEqual(connect.status, 0)
   const report = JSON.parse(connect.stdout) as { ok: boolean; error: string }
   assert.equal(report.ok, false)

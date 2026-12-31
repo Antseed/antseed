@@ -781,6 +781,34 @@ describe('buyer requests to colony pools', () => {
     expect(pool.wire).toHaveLength(0);
   });
 
+  it('lets routing move on when a pinned pool has no worker to assign, before anything is sent', async () => {
+    const pins = (workers: string[]) => ({ pins: { [peer.peerId]: { workers: [workers[0]!] } } });
+    const offline = fakePool({ assignFails: true, policy: pins });
+    await expect(offline.handler.sendRequest(peer, chatRequest('o1'))).rejects.toMatchObject({ code: 'buyer-route-not-allowed' });
+    expect(offline.wire.every((req) => req.path === WORKER_ASSIGN_PATH)).toBe(true);
+    // Without pins the pool's refusal stays what it was.
+    const unpinned = fakePool({ assignFails: true });
+    await expect(unpinned.handler.sendRequest(peer, chatRequest('o2'))).rejects.not.toMatchObject({ code: 'buyer-route-not-allowed' });
+    // A list that can match nothing is refused without asking the pool.
+    for (const pin of [{ workers: [] }, { keys: [] }]) {
+      const empty = fakePool({ policy: () => ({ pins: { [peer.peerId]: pin } }) });
+      await expect(empty.handler.sendRequest(peer, chatRequest('o3'))).rejects.toMatchObject({ code: 'buyer-route-not-allowed' });
+      expect(empty.wire).toHaveLength(0);
+    }
+  });
+
+  it('does not call a route unused when the pinned workers go after the request was sent', async () => {
+    let clock = Math.floor(Date.now() / 1000);
+    const opts: NonNullable<Parameters<typeof fakePool>[0]> = {
+      payments: true, paymentRequiredOnce: true, now: () => clock,
+      onPayment: () => { clock += 4000; opts.assignFails = true; },
+      policy: (workers) => ({ pins: { [peer.peerId]: { workers: [workers[0]!] } } }),
+    };
+    const pool = fakePool(opts);
+    await expect(pool.handler.sendRequest(peer, chatRequest('s1'))).rejects.toSatisfy((err: { code?: string }) => err.code !== 'buyer-route-not-allowed');
+    expect(pool.wire.filter((req) => req.path !== WORKER_ASSIGN_PATH)).toHaveLength(1);
+  });
+
   it('refuses more pinned worker addresses than a pool accepts in one assignment', () => {
     const addresses = Array.from({ length: 1025 }, (_, i) => `0x${i.toString(16).padStart(40, '0')}`);
     const client = (workers: string[]) => new NodeWorkerE2EClient(Wallet.createRandom(), { pins: { [peer.peerId]: { workers } } });
