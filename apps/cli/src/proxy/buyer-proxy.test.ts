@@ -6764,15 +6764,15 @@ test('a seller is dialed where it was seen last, and a late report does not turn
   // What an identity check that started with the first sighting reports.
   seen(2_000, now - 60_000, first)
   assert.deepEqual(endpoint(), [second, '192.0.2.1:6882', now - 30_000])
-  // The newest announcement found again, in the scan that found the older one first.
+  // The newest announcement found again, but before the older one was.
   seen(2_000, now - 40_000, first)
-  assert.deepEqual(endpoint(), [first, undefined, now - 30_000])
-  seen(1_000, now - 30_000, second)
-  assert.deepEqual(endpoint(), [first, undefined, now - 30_000])
+  assert.deepEqual(endpoint(), [second, '192.0.2.1:6882', now - 30_000])
+  seen(2_000, now - 28_000, first)
+  assert.deepEqual(endpoint(), [first, undefined, now - 28_000])
   // Reached after the other endpoint was seen.
   seller().lastReachedAt = now - 10_000
   seen(1_000, now - 20_000, second)
-  assert.deepEqual(endpoint(), [first, undefined, now - 30_000])
+  assert.deepEqual(endpoint(), [first, undefined, now - 28_000])
   seen(3_000, now - 25_000, second)
   assert.deepEqual(endpoint(), [second, undefined, now - 25_000])
 })
@@ -6802,6 +6802,38 @@ for (const restarted of [false, true]) {
     assert.deepEqual(endpointOf(savedAndLoaded(seller())[0]!), [reachable, fallback, NOW - 3_000])
     discovered(sighting(2_000, NOW - 1_000, offline))
     assert.deepEqual(endpointOf(seller()), [offline, undefined, NOW - 1_000])
+  })
+
+  test(`a late report of a second sighting of the newest announcement does not turn a reachable endpoint back, but a new sighting does (${when})`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const running = discoveringProxy()
+    running.discovered(sighting(2_000, NOW - 10_000, offline))
+    const older = () => sighting(1_000, NOW - 3_000, reachable, {}, { discoveryAddress: fallback })
+    running.discovered(older())
+    const { discovered, seller } = goOn(running)
+    for (const report of [sighting(2_000, NOW - 8_000, offline), older()]) {
+      discovered(report)
+      for (const peer of [seller(), savedAndLoaded(seller())[0]!]) assert.deepEqual(endpointOf(peer), [reachable, fallback, NOW - 3_000])
+    }
+    discovered(sighting(2_000, NOW - 1_000, offline))
+    assert.deepEqual(endpointOf(seller()), [offline, undefined, NOW - 1_000])
+  })
+
+  test(`an announcement signed at the same time but seen before the seller was reached changes neither its endpoint nor its payment contract (${when})`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const [contract, other] = ['c'.repeat(40), 'd'.repeat(40)]
+    const running = discoveringProxy()
+    running.discovered(sighting(2_000, NOW - 10_000, reachable, { sellerContract: contract }))
+    running.seller().lastReachedAt = NOW - 1_000
+    const { discovered, seller } = goOn(running)
+    discovered({ ...sighting(2_000, NOW - 5_000, offline, { sellerContract: other }), onChainAgentId: 7, ...verdicts(9_000, NOW - 2_000, ['gpt-4o']) })
+    for (const peer of [seller(), savedAndLoaded(seller())[0]!]) {
+      assert.deepEqual([...endpointOf(peer), peer.metadata?.sellerContract], [reachable, undefined, NOW - 10_000, contract])
+      assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o'), true)
+    }
+    // Seen after that, it counts.
+    discovered(sighting(2_000, NOW, offline, { sellerContract: other }))
+    assert.deepEqual([...endpointOf(seller()), seller().metadata?.sellerContract], [offline, undefined, NOW, other])
   })
 
   test(`of two announcements signed at the same time the one seen last counts as a whole (${when})`, (t) => {

@@ -300,13 +300,12 @@ function mergeAnnouncement(prev: PeerInfo, peer: PeerInfo): PeerInfo {
 }
 
 /**
- * Whether `peer` reports the announcement time known already from an earlier sighting, before the seller was seen or
- * reached elsewhere. Two announcements can have one time and differ in all else, so the late one does not count.
+ * Whether `peer`, a report of the announcement time known already, is of a sighting from before the seller was last seen
+ * or reached. Two announcements can have one time and differ in all else, so the late one does not count.
  */
 function isLateSighting(prev: PeerInfo, peer: PeerInfo, now: number): boolean {
   const seen = countedReadTime(peer.lastSeen, now)
-  const announcementSeen = countedReadTime(prev.metadata?.resolvedAtMs ?? prev.lastSeen, now)
-  return seen < countedReadTime(prev.lastSeen, now) && seen <= Math.max(announcementSeen, countedReadTime(prev.lastReachedAt ?? 0, now))
+  return seen < Math.max(countedReadTime(prev.lastSeen, now), countedReadTime(prev.lastReachedAt ?? 0, now))
 }
 
 /**
