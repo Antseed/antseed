@@ -836,6 +836,36 @@ describe('BuyerPaymentManager', () => {
     expect(decodeWorkerTail(close.metadata!)).toEqual([{ worker, cumulativeAmount: 100n }]);
   });
 
+  it('sends worker credit signed at an amount the seller accepted before again when the channel is replaced', async () => {
+    const sellerPeerId = fakePeerId('seller-colony-pool-replaced');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.handleAuthAck(sellerPeerId, { channelId });
+    const worker = '0x1000000000000000000000000000000000000001';
+    (manager as unknown as { _currentReserveCeiling: Map<string, bigint> })._currentReserveCeiling.set(sellerPeerId, 10_000n);
+    const needAuth = { channelId, requiredCumulativeAmount: '10000', deposit: '10000' };
+    await manager.handleNeedAuth(sellerPeerId, { ...needAuth, currentAcceptedCumulative: '0' }, mux);
+    await manager.handleNeedAuth(sellerPeerId, { ...needAuth, currentAcceptedCumulative: '10000' }, mux);
+    expect(manager.getSellerAcceptedCumulative(sellerPeerId)).toBe(10_000n);
+    manager.recordWorkerAttribution(sellerPeerId, 'req-c', worker);
+    manager.recordDeliveredResponse(sellerPeerId, 'req-c', { costUsdc: 100n });
+    manager.recordWorkerDelivery(sellerPeerId, 'req-c', { inputTokens: 100n, cachedInputTokens: 0n, outputTokens: 10n });
+    // The connection drops before the authorization with the credit is sent.
+    await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 100n,
+      reportedInputTokens: 100n, reportedOutputTokens: 10n, service: 'qwen', requestId: 'req-c',
+    });
+    const latest = manager.latestSpendingAuth(sellerPeerId)!;
+    expect(latest.cumulativeAmount).toBe('10000');
+    expect(decodeWorkerTail(latest.metadata)).toEqual([{ worker, cumulativeAmount: 100n }]);
+
+    mux.sentSpendingAuths.length = 0;
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, undefined, TEST_PRICING, undefined, undefined, { channelId, signed: 10_000n });
+    const sent = mux.sentSpendingAuths as Array<{ channelId: string }>;
+    expect(sent.filter((payload) => payload.channelId === channelId)).toEqual([
+      expect.objectContaining({ cumulativeAmount: '10000', metadata: latest.metadata }),
+    ]);
+  });
+
   it('carries worker credit still owed in the close authorization', async () => {
     const sellerPeerId = fakePeerId('seller-colony-pool-close-owed');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);

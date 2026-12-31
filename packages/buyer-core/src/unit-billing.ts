@@ -41,7 +41,7 @@ import {
 import { AUDIO_SPEECH_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, ROUTING_PROTOCOLS, isRoutingProtocol, type RoutingProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import { routingWireProtocol } from '@antseed/protocol/routing';
 
-const ZERO_TOKEN_USAGE: TokenUsage = {
+export const ZERO_TOKEN_USAGE: TokenUsage = {
   inputTokens: 0,
   outputTokens: 0,
   freshInputTokens: 0,

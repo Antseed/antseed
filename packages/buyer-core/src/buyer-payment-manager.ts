@@ -1579,15 +1579,17 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * Send the latest SpendingAuth approved for `channel` again, unchanged, unless the seller is known to have accepted it.
+   * Send the latest SpendingAuth approved for `channel` again, unchanged, unless the seller accepted a higher one.
    * Approved is not sent: the connection can have dropped in between, and the seller closes the channel at the latest one
-   * it got. One still being stored is not sent here.
+   * it got. An amount it reports as accepted does not tell which one it holds: a worker's credit can be signed at the same
+   * amount. One still being stored is not sent here.
    */
   resendStoredSpendingAuth(channel: StoredChannel, paymentMux: PaymentMux): void {
     const stored = this._storedChannel(channel.sessionId);
     if (!stored?.latestSpendingAuthSig || !stored.latestMetadata) return;
     const accepted = this._sellerAccepted.get(stored.peerId);
-    if (BigInt(stored.authMax) <= (accepted?.channelId === stored.sessionId ? accepted.amount : 0n)) return;
+    const amount = BigInt(stored.authMax);
+    if (amount === 0n || (accepted?.channelId === stored.sessionId && amount < accepted.amount)) return;
     paymentMux.sendSpendingAuth({
       channelId: stored.sessionId,
       cumulativeAmount: stored.authMax,
@@ -2845,9 +2847,9 @@ export class BuyerPaymentManager {
     return false;
   }
 
-  /** Whether that is so on a channel on which the buyer refused an answer (see `hasUnclaimableCost`). */
-  owesOnDisputedChannel(sellerPeerId: string): boolean {
-    return this._disputedChannels.has(sellerPeerId) && this.hasUnclaimableCost(sellerPeerId);
+  /** `hasAnswersToPay` on a channel on which the buyer refused an answer. */
+  hasAnswersToPayOnDisputedChannel(sellerPeerId: string, sentBefore: ReadonlySet<string>): boolean {
+    return this._disputedChannels.has(sellerPeerId) && this.hasAnswersToPay(sellerPeerId, sentBefore);
   }
 
   /**

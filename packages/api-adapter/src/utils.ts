@@ -657,8 +657,16 @@ function hasImageOutputAttributes(attrs: ImageRequestFacts): boolean {
     || attrs.resolution !== undefined;
 }
 
-/** Whether an image item (a JSON `data` entry or a streamed completed event) carries an image: a non-empty `b64_json` or `url`. */
-export function isDeliveredImageOutput(value: unknown): boolean {
+/** An image item (a JSON `data` entry or a streamed completed event) that carries an image. */
+export interface DeliveredImageOutput {
+  b64_json?: unknown;
+  url?: unknown;
+  /** The event's type, for a streamed one. */
+  type?: unknown;
+}
+
+/** Whether an image item carries an image: a non-empty `b64_json` or `url`. */
+export function isDeliveredImageOutput(value: unknown): value is DeliveredImageOutput {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);

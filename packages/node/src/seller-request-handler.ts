@@ -1651,6 +1651,7 @@ export class SellerRequestHandler {
           }, finishedAt);
         }
         if (this._deps.sessionTracker) {
+          const error = failureMessage ?? refusedImages;
           await this._deps.sessionTracker.recordMetering({
             buyerPeerId,
             providerName: provider.name,
@@ -1664,7 +1665,7 @@ export class SellerRequestHandler {
             responseBody,
             billedUsage: responseUsage,
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
-            ...(failureMessage ?? refusedImages ? { error: failureMessage ?? refusedImages ?? undefined } : {}),
+            ...(error ? { error } : {}),
           });
         }
 

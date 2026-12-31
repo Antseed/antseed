@@ -531,7 +531,7 @@ export class BuyerRequestHandler {
       let streamShown = false;
       // The whole answer in plaintext, once it arrived: a callback that is shown it can still end the request.
       let arrived: SerializedHttpResponse | null = null;
-      // Whether a frame was turned down unread, so what arrived is not all there.
+      // Whether a frame was turned down unread, or the stream stalled, so what arrived is not all there.
       let frameDropped = false;
       const releaseBuffers = (): void => {
         if (stream?.kind === 'buffered') {
@@ -613,7 +613,7 @@ export class BuyerRequestHandler {
         if (!callerGaveUp && !sized) return;
         const partial = arrived ?? takeStreamed();
         const mismatch = imageSizeMismatchOf(partial);
-        // A frame turned down unread may have held an image of the wrong size: the channel is treated as if it did.
+        // What was not read may have held an image of the wrong size: the channel is treated as if it did.
         if (mismatch || (frameDropped && sized)) negotiator.bpm.disputeChannel(peer.peerId);
         if (isCoveredByFreeAllowance(partial)) return;
         // An ordinary seller is not told, so it may finish the generation and bill it (a colony pool is told,
@@ -650,6 +650,8 @@ export class BuyerRequestHandler {
             `[BuyerRequest] Request ${req.requestId.slice(0, 8)} timed out after ${Date.now() - startTime}ms `
             + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${stream !== null ? "true" : "false"}, buffered=${stream?.kind === 'buffered' ? (stream.sealed ? 0 : stream.start.body.length) + stream.buffer.byteLength : 0}b)`,
           );
+          // A stream that stalls can have broken off within an image event.
+          if (stream && stream.start.statusCode < 400) frameDropped = true;
           abandon(new Error(`Request ${req.requestId} timed out`));
           mux.cancelProxyRequest(req.requestId);
         }, ms);

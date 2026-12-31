@@ -60,6 +60,7 @@ export {
   SseBlockScanner,
   type ParsedSseEvent,
   isDeliveredImageOutput,
+  type DeliveredImageOutput,
   isImageEditPath,
   isMultipartFormData,
   parseMultipartForm,

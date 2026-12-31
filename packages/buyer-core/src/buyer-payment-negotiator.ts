@@ -50,12 +50,11 @@ import {
   computeFinalUnitBilling,
   estimateUnitRequestCost,
   extractUnitResponseUsage,
+  ZERO_TOKEN_USAGE,
   type FinalUnitBillingResult,
 } from './unit-billing.js';
 import { describeImageSizeMismatch, type CheckedImageAnswer, type ImageSizeMismatch } from './image-answer.js';
 import { AntseedRequestError, buyerFault, faultCodeOf, peerFault } from './errors.js';
-
-const NO_USAGE = { inputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
 
 export interface BuyerNegotiatorConfig {
   /**
@@ -1135,10 +1134,10 @@ export class BuyerPaymentNegotiator {
     let replacing: string | null = null;
 
     const usedUp = channelExhausted && hasActiveSession && !aboutOtherChannel;
-    if (usedUp && session && await this._canStillPayOn(peer.peerId, session.sessionId)) {
+    if (usedUp && session && await this._canStillPayOn(peer.peerId, session.sessionId, sentBefore)) {
       debugLog(
-        `[BuyerNegotiator] Channel ${session.sessionId.slice(0, 18)}... is used up for ${peer.peerId.slice(0, 12)}..., with verified cost `
-        + 'still to be paid on it — replacing it once that is paid',
+        `[BuyerNegotiator] Channel ${session.sessionId.slice(0, 18)}... is used up for ${peer.peerId.slice(0, 12)}..., with answers `
+        + 'still to come or to be paid on it — replacing it once they are paid',
       );
       replacing = session.sessionId;
     } else if (usedUp) {
@@ -1441,7 +1440,7 @@ export class BuyerPaymentNegotiator {
     if (sizeMismatch) {
       debugWarn(`[BuyerNegotiator] Not paying ${peer.peerId.slice(0, 12)}... for ${sizeMismatch.returned.length} image(s): ${describeImageSizeMismatch(sizeMismatch)}`);
     }
-    const reportedUsage = sizeMismatch?.everyImage ? NO_USAGE : unitBilling?.tokenUsage
+    const reportedUsage = sizeMismatch?.everyImage ? ZERO_TOKEN_USAGE : unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const maxOutputTokens = requestBody ? requestedMaxOutputTokens(requestBody) : 0;
     const usage = requestBody
@@ -1940,7 +1939,7 @@ export class BuyerPaymentNegotiator {
           pricing,
           pricingMap,
           peer.metadata,
-          ...(replaces ? [replaces] : []),
+          replaces,
         );
       } finally {
         if (replaces && !this._isLiveChannel(peer.peerId, replaces.channelId)) this._forgetSellerSession(peer.peerId);
@@ -2336,11 +2335,11 @@ export class BuyerPaymentNegotiator {
   }
 
   /**
-   * Whether the seller can still be paid what the buyer owes on the disputed channel it calls used up: unless the chain
-   * shows that channel closed, a top-up can make room for it.
+   * Whether answers are left to pay on the disputed channel the seller calls used up (see `hasAnswersToPay`), and it can
+   * still be paid for them there: unless the chain shows that channel closed, a top-up can make room.
    */
-  private async _canStillPayOn(peerId: PeerId, channelId: string): Promise<boolean> {
-    if (!this._bpm.owesOnDisputedChannel(peerId)) return false;
+  private async _canStillPayOn(peerId: PeerId, channelId: string, sentBefore: ReadonlySet<string>): Promise<boolean> {
+    if (!this._bpm.hasAnswersToPayOnDisputedChannel(peerId, sentBefore)) return false;
     const onChain = await this._getOnChainSessionState(channelId);
     return (onChain === null || (onChain.exists && onChain.status === CHANNEL_STATUS.ACTIVE)) && this._isLiveChannel(peerId, channelId);
   }

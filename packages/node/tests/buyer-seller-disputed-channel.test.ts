@@ -712,6 +712,18 @@ describe('a channel whose seller charges for a refused image', () => {
       expect(stack.chain.size).toBe(2);
     }, 60_000);
 
+    it('is paid for an answer still to come when the seller calls it used up, with all before it signed', async () => {
+      const { stack, finish, running } = await oneRunning(true);
+      expect(stack.buyer.hasUnclaimableCost(stack.sellerPeerId)).toBe(false);
+      callsItUsedUp(stack);
+      setTimeout(finish, 300);
+      const status = await next(stack, 'right');
+      expect((await running).statusCode).toBe(200);
+      await stack.settle();
+      expect(status).toBe(200);
+      expect(onChain(stack)).toEqual(allPaid);
+    }, 60_000);
+
     it('is replaced at once when the seller calls it used up and has closed it', async () => {
       const { stack, first } = await owing(0n);
       callsItUsedUp(stack);

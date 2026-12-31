@@ -8,6 +8,7 @@ import {
   parseExplicitImageSize,
   parseJsonObject,
   readImageDimensionsFromBase64,
+  type DeliveredImageOutput,
   type ImageDimensions,
   type TokenUsage,
 } from '@antseed/api-adapter';
@@ -17,7 +18,7 @@ import { readStreamEvents, streamUsage } from './response-usage.js';
 
 interface ImageAnswer {
   /** The items that carry an image. Absent when the answer has no list of images and streamed none. */
-  images?: unknown[];
+  images?: DeliveredImageOutput[];
   tokenUsage: TokenUsage;
 }
 
@@ -81,11 +82,10 @@ export function checkImageAnswer(body: Uint8Array, size: string | undefined): Ch
  * only an inline PNG, JPEG, WebP or GIF shows its size: a linked image or another format counts as
  * delivered, since nothing here fetches it. An inline image must be standard base64 for that.
  */
-function imageSizeMismatch(size: string | undefined, images: readonly unknown[]): ImageSizeMismatch | null {
+function imageSizeMismatch(size: string | undefined, images: readonly DeliveredImageOutput[]): ImageSizeMismatch | null {
   const requested = parseExplicitImageSize(size);
   if (!requested) return null;
-  const returned = images.flatMap((image) => {
-    const inline = (image as { b64_json?: unknown }).b64_json;
+  const returned = images.flatMap(({ b64_json: inline }) => {
     if (typeof inline !== 'string') return [];
     const size = readImageDimensionsFromBase64(inline);
     if (size === 'not-base64') return [null];

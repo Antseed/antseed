@@ -2300,6 +2300,11 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
           vi.advanceTimersByTime(2_000);
           onChunk(chunk(event));
         }, { maxStreamDurationMs: 1_000 }],
+        ['the stream stalls within the event', (onResponse, onChunk) => {
+          start(onResponse);
+          onChunk(chunk(event.slice(0, -1)));
+          vi.advanceTimersByTime(60_000);
+        }, { requestTimeoutMs: 1_000 }],
       ])('signs nothing for a wrong image it broke off unread: %s', async (_name, answer, config) => {
         expect(await signedAfter(answer, { config })).toBe(0n);
         // With no size to miss, nothing can have been wrong.
