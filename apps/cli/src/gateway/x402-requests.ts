@@ -42,7 +42,8 @@ export const LOOPBACK_ADDRESSES: ReadonlyMap<string, string> = new Map([
   ['127.0.0.1', '127.0.0.1'],
   ['0.0.0.0', '127.0.0.1'],
   ['::1', '::1'],
-  ['::', '::1'],
+  // It takes IPv4 too, and a computer can have no IPv6 address.
+  ['::', '127.0.0.1'],
 ])
 
 const ConfigSchema = z.strictObject({
