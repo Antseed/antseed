@@ -34,7 +34,10 @@ Options:
                         Relay to a sealed inference service (Antseed/spark-seal)
                         that holds the decryption key: this worker certifies its
                         key and passes requests and answers on without being
-                        able to read them. Free requests only. Buyers do not yet
+                        able to read them. It must be on this machine (localhost,
+                        127.0.0.1 or [::1]), since the worker certifies whatever
+                        key it answers: reach another with ssh -L. --services
+                        takes plain names. Free requests only. Buyers do not yet
                         check the service's TPM evidence through the pool, so the
                         pool alone proves nothing about it
   --tensorfold-binary <path>

@@ -1,4 +1,4 @@
-import { connect } from 'node:net';
+import { connect, isIPv4 } from 'node:net';
 import { decodeBody, encodeBody } from './protocol.js';
 
 /**
@@ -45,12 +45,21 @@ const MAX_LINE_CHARS = 16 * 1024 * 1024;
 const KEY_TIMEOUT_MS = 10_000;
 const PUBLIC_KEY = /^04[0-9a-f]{128}$/;
 
-/** The service at `address` (`host:port`). Nothing on the wire is secret: requests and answers are sealed. */
+/**
+ * The service at `address` (`host:port`), which must be on this machine. Its
+ * key answer is not authenticated and the worker certifies whatever it says, so
+ * it is never read over a network: a service elsewhere is reached through an
+ * authenticated tunnel (`ssh -L`). That keeps out whoever is on the network, not
+ * another program on either end, and is no evidence that the key is sealed.
+ */
 export function sealedService(address: string): SealedService {
   const url = new URL(`tcp://${address}`);
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const port = Number(url.port);
   if (!host || !port || url.pathname || url.username) throw new Error(`The sealed service address must be host:port, not ${address}`);
+  if (host !== 'localhost' && host !== '::1' && !(isIPv4(host) && host.startsWith('127.'))) {
+    throw new Error(`The sealed service must be on this machine (localhost, 127.0.0.1 or [::1]), not ${host}: reach another through an authenticated tunnel such as ssh -L`);
+  }
 
   async function* lines(request: Record<string, unknown>, signal: AbortSignal): AsyncGenerator<Record<string, unknown>> {
     const socket = connect({ host, port, signal });
@@ -62,6 +71,7 @@ export function sealedService(address: string): SealedService {
         buffered += chunk as string;
         let end: number;
         while ((end = buffered.indexOf('\n')) >= 0) {
+          if (end > MAX_LINE_CHARS) break;
           const reply = JSON.parse(buffered.slice(0, end)) as Record<string, unknown>;
           buffered = buffered.slice(end + 1);
           if (reply['error'] === 'key_changed') throw new SealedKeyChangedError();

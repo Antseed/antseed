@@ -3,7 +3,7 @@ import { createServer, type AddressInfo, type Server, type Socket } from 'node:n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Wallet } from 'ethers';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '@antseed/node';
 import {
   generateWorkerEncryptionKey,
@@ -31,6 +31,7 @@ const usage = { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 };
 /** A stand-in for the sealed service: it alone holds the decryption key, and seals a fixed answer. */
 class FakeSealedService {
   key: WorkerEncryptionKey = generateWorkerEncryptionKey();
+  serving = true;
   /** What it opened: the worker's `check` flag and the buyer's body. */
   readonly opened: Array<{ check: boolean; body: Record<string, unknown> }> = [];
   private readonly server: Server = createServer((socket) => this.accept(socket));
@@ -49,9 +50,11 @@ class FakeSealedService {
     const line = (reply: unknown) => socket.write(`${JSON.stringify(reply)}\n`);
     const publicHex = workerKeyHex(this.key.publicKey);
     if (request['op'] === 'key') {
-      line({ serviceKey: publicHex, serving: true });
+      line({ serviceKey: publicHex, serving: this.serving });
     } else if (request['key'] !== publicHex) {
       line({ error: 'key_changed' });
+    } else if (!this.serving) {
+      line({ error: 'RuntimeError' });
     } else {
       const opened = openRequest(Buffer.from(request['body'] as string, 'base64'), request['worker'] as string, this.key);
       const body = JSON.parse(dec(opened.body)) as Record<string, unknown>;
@@ -84,13 +87,7 @@ class FakeSealedService {
   }
 }
 
-async function waitFor(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error('timed out waiting for condition');
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
+const WAIT = { timeout: 5_000, interval: 20 };
 
 describe('worker in front of a sealed service', () => {
   let dir: string;
@@ -120,14 +117,14 @@ describe('worker in front of a sealed service', () => {
     worker = new PoolWorker({
       poolUrl: `ws://127.0.0.1:${await pool.start()}`,
       sealedService: sealedService(address),
-      services: { [SERVICE]: SERVICE, 'paid-model': SERVICE },
+      services: { [SERVICE]: SERVICE, 'paid-model': 'paid-model' },
       privateKey: Wallet.createRandom().privateKey,
       // Would be accepted if the worker asked: it must not serve paid requests at all.
       channelVerifier: async () => true,
       log: (line) => lines.push(line),
     });
     worker.start();
-    await waitFor(() => provider.services.includes(SERVICE));
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
   });
 
   afterEach(async () => {
@@ -194,11 +191,34 @@ describe('worker in front of a sealed service', () => {
     service.key = generateWorkerEncryptionKey();
     const refused = await provider.handleRequest(stale.request);
     expect(refused.statusCode).toBeGreaterThanOrEqual(400);
-    await waitFor(() => lines.some((line) => line.includes('has a new key')));
+    await vi.waitFor(() => expect(lines.some((line) => line.includes('has a new key'))).toBe(true), WAIT);
     // The pool's join check after the rejoin is sealed to the key the worker certified then, which only the
     // rebooted service's new private key opens. (Buyers wait out the bench for the failed request.)
     await expect.poll(() => service.opened.filter((request) => request.check).length, { timeout: 10_000 }).toBe(2);
   }, 20_000);
+
+  it('rejoins only once a rebooted service can serve', async () => {
+    const stale = await freeRequest('stale-loading');
+    service.key = generateWorkerEncryptionKey();
+    service.serving = false;
+    await provider.handleRequest(stale.request);
+    await vi.waitFor(() => expect(lines.some((line) => line.includes('is not serving yet'))).toBe(true), WAIT);
+    service.serving = true;
+    // The pool checks a worker once, on joining: joined too early, it would never be checked again.
+    await expect.poll(() => service.opened.filter((request) => request.check).length, { timeout: 10_000 }).toBe(2);
+  }, 20_000);
+
+  it('refuses a model mapping, which the sealed service would never see', () => {
+    const base = { poolUrl: 'ws://127.0.0.1:1', privateKey: Wallet.createRandom().privateKey, sealedService: sealedService('127.0.0.1:1') };
+    expect(() => new PoolWorker({ ...base, services: { s: 'other-model' } })).toThrow(/service=localModel/);
+  });
+
+  it('takes a sealed service only on this machine', () => {
+    for (const address of ['spark.example:8898', '10.0.0.2:8898', '0.0.0.0:8898', '127.999.0.1:8898', '[2001:db8::1]:8898']) {
+      expect(() => sealedService(address), address).toThrow(/on this machine/);
+    }
+    for (const address of ['127.0.0.1:8898', 'localhost:8898', '[::1]:8898']) expect(() => sealedService(address), address).not.toThrow();
+  });
 
   it('takes a sealed service or a key of its own, never both', () => {
     const base = { poolUrl: 'ws://127.0.0.1:1', services: { s: 's' }, privateKey: Wallet.createRandom().privateKey };
@@ -206,4 +226,25 @@ describe('worker in front of a sealed service', () => {
     expect(() => new PoolWorker({ ...base, baseUrl: 'http://127.0.0.1:1' })).toThrow(/not both or neither/);
     expect(() => sealedService('127.0.0.1')).toThrow(/host:port/);
   });
+});
+
+describe('a sealed service reply over the line limit', () => {
+  // The client's limit is 16 Mi characters a line.
+  const oversized = JSON.stringify({ serviceKey: `04${'ab'.repeat(64)}`, serving: true, padding: 'x'.repeat(16 * 1024 * 1024) });
+
+  it.each([
+    ['in one write with its newline', (socket: Socket) => { socket.end(`${oversized}\n`); }],
+    ['before its newline', (socket: Socket) => { socket.write(oversized); setTimeout(() => socket.end('\n'), 200); }],
+  ])('is refused when it arrives %s', async (_, reply) => {
+    const server = createServer((socket) => {
+      socket.on('error', () => {});
+      socket.once('data', () => reply(socket));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      await expect(sealedService(`127.0.0.1:${(server.address() as AddressInfo).port}`).key()).rejects.toThrow(/oversized/);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }, 20_000);
 });
