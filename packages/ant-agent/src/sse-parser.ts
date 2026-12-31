@@ -4,6 +4,7 @@
  */
 
 import { parseJsonObject } from '@antseed/api-adapter';
+import { readEventData } from '@antseed/node';
 import type { RequestFormat } from './tools.js';
 
 export type Item = Record<string, unknown>;
@@ -22,7 +23,7 @@ export const parseObject = (body: Uint8Array | string): Item | undefined => pars
  */
 export const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
 
-/** A text in which no line ends with a bare CR, but with LF: the reader buyer and seller bill by knows only LF and CRLF. */
+/** A text in which no line ends with a bare CR, but with LF: buyers released before 0.2.216 read only LF and CRLF. */
 export const withLineFeeds = (text: string): string => text.replace(/\r(?!\n)/g, '\n');
 
 /** An SSE event as the loop reads it. */
@@ -33,38 +34,84 @@ export interface SseEvent {
   data: string[];
   /** What its data lines say together, without a `[DONE]` next to them. A payload that names no type has the type its event is named. */
   payload?: Item;
-  /** Its payloads as the metering reads them: `payload`, or if there is none, each data line that parses alone. */
+  /** The JSON objects in its data, as buyer and seller read them to bill: `payload`, or if there is none, each that is written in lines of its own. */
   payloads: Item[];
   /** What `payloads` leaves out: data that is not JSON, or a text that is no event at all. */
   unreadable: string;
+}
+
+/** Whether a data line that can't be read looks like a part of JSON, not like text. */
+export const isFragment = (line: string): boolean => line !== '[DONE]' && /[{["]/.test(line);
+
+/** An event's text, and how it reads. */
+export interface ReadText { text: string; read: SseEvent }
+
+/** The JSON objects in an event's data lines, each with the indexes of the lines it is written in. */
+function objectsIn(data: string[]): { value: Item; lines: number[] }[] {
+  const indexes = data.flatMap((line, index) => (line === '' || line === '[DONE]' ? [] : [index]));
+  return readEventData(indexes.map((index) => data[index]!)).flatMap(({ value, lines }) => (isItem(value) ? [{ value, lines: lines.map((line) => indexes[line]!) }] : []));
 }
 
 export function readEvent(event: string): SseEvent {
   const names: string[] = [];
   const data: string[] = [];
   for (const [, field, value] of event.matchAll(/^(data|event):([^\r\n]*)/gm)) (field === 'data' ? data : names).push(value!.trim());
-  const typed = (text: string): Item | undefined => {
-    const json = parseObject(text);
-    return json && { ...json, type: typeof json.type === 'string' ? json.type : names.at(-1) };
-  };
-  const payload = typed(data.filter((line) => line !== '[DONE]').join('\n'));
-  if (payload) return { names, data, payload, payloads: [payload], unreadable: '' };
-  const lines = data.map(typed);
+  const objects = objectsIn(data);
+  const payloads = objects.map(({ value }): Item => ({ ...value, type: typeof value.type === 'string' ? value.type : names.at(-1) }));
+  const readable = new Set(objects.flatMap(({ lines }) => lines));
+  if (payloads.length === 1 && data.every((line, index) => readable.has(index) || line === '' || line === '[DONE]')) return { names, data, payload: payloads[0]!, payloads, unreadable: '' };
   let index = 0;
-  const unreadable = event.replace(/^data:[^\r\n]*/gm, (line) => (lines[index++] ? '' : line));
-  return { names, data, payloads: lines.filter(isItem), unreadable };
+  const unreadable = event.replace(/^data:[^\r\n]*/gm, (line) => (readable.has(index++) ? '' : line));
+  return { names, data, payloads, unreadable };
 }
 
 /** The Responses result an event carries: some upstreams send its fields without a `response` around them. */
 export const resultOf = (payload: Item): Item => (isItem(payload.response) ? payload.response : payload);
 
-/** The events in a text without a blank line: more than one if the upstream left out the blank lines between them, so that each data line is a payload of its own. A payload after a `[DONE]` stays with it: the stream would end before it. */
+/**
+ * The events in a text without a blank line. It is more than one if the upstream left out the blank lines between them,
+ * or wrote JSON next to other text: each JSON object is an event of its own then, so that one can be hidden or changed
+ * without the others. Data after a `[DONE]` stays with it: the stream would end before it.
+ */
 export function separateEvents(event: string): string[] {
-  const { data, payload } = readEvent(event);
-  if (data.length < 2 || (payload && data.at(-1) !== '[DONE]') || !data.every((line) => line === '[DONE]' || parseObject(line))) return [event];
+  const lines = event.match(/[^\r\n]*(?:\r\n?|\n)|[^\r\n]+$/g) ?? [];
+  const data = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice('data:'.length).trim());
+  if (data.length < 2) return [event];
+  const objects = objectsIn(data);
+  if (objects.length === 0) return [event];
+  // The data lines that begin a piece: the first of each object, the one after it, and a `[DONE]`.
+  const starts = new Set(objects.flatMap(({ lines: written }) => [written[0]!, written.at(-1)! + 1]));
+  const inObject = new Set(objects.flatMap(({ lines: written }) => Array.from({ length: written.at(-1)! - written[0]! }, (_, at) => written[0]! + at + 1)));
+  data.forEach((line, index) => { if (line === '[DONE]' && !inObject.has(index)) starts.add(index); });
+  const begins = (index: number): boolean => index > 0 && index < data.length && starts.has(index) && data[index - 1] !== '[DONE]';
+  const pieces: string[] = [];
+  let piece = '';
+  let hasData = false;
+  let index = 0;
+  for (const line of lines) {
+    // A line that is no data belongs to the data after it.
+    if (hasData && begins(index)) {
+      pieces.push(piece);
+      piece = '';
+      hasData = false;
+    }
+    if (line.startsWith('data:')) {
+      hasData = true;
+      index += 1;
+    }
+    piece += line;
+  }
+  pieces.push(piece);
+  if (pieces.length === 1) return [event];
+  // An object without a type has the type its event is named.
+  let name = '';
+  for (const [at, each] of pieces.entries()) {
+    const own = each.match(/^event:[^\r\n]*(?:\r\n?|\n)/gm)?.at(-1);
+    if (!own && name && readEvent(each).payloads.some(({ type }) => type === undefined)) pieces[at] = name + each;
+    name = own ?? name;
+  }
   const eol = /\r\n?|\n/.exec(event)![0];
-  const events = event.split(/(?<=^data:[^\r\n]*(?:\r\n?|\n))(?=.)/m);
-  return events.map((each, index) => (index < events.length - 1 ? each + eol : each));
+  return pieces.map((each, at) => (at < pieces.length - 1 ? each + eol : each));
 }
 
 export interface SseEventBuffer {
@@ -285,7 +332,8 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
 function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
   let id = '';
   let model = '';
-  let status = 'completed';
+  // Without the event that ends the answer, nothing says that it is complete.
+  let status = 'in_progress';
   const outputItems: Record<string, unknown>[] = [];
 
   // Track in-progress output items by index
@@ -297,10 +345,10 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
       const response = resultOf(data);
       if (response.id) id = response.id as string;
       if (response.model) model = response.model as string;
-      if (response.status) status = response.status as string;
+      if (event !== 'response.created') status = (response.status as string | undefined) || event.slice('response.'.length);
       // The output of the event that ends the answer is the whole output. Without one, the item events tell it.
       const output = listOf(response.output);
-      if (event !== 'response.created' && output.length > 0) return { ...response, output };
+      if (event !== 'response.created' && output.length > 0) return { ...response, output, status };
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;
       const item = data.item as Record<string, unknown>;
@@ -344,7 +392,7 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
 
   // Fill in any remaining builders that didn't get a done event
   for (const [idx, builder] of builders) {
-    if (!outputItems[idx]) outputItems[idx] = builder;
+    if (!outputItems[idx]) outputItems[idx] = { status: 'in_progress', ...builder };
   }
 
   return {

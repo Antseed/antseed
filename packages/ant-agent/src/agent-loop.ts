@@ -16,14 +16,12 @@ import {
   inspectResponse,
   executeTools,
   appendToolLoop,
-  isInternal,
-  TOOL_PREFIX,
   withoutAgentTools,
-  stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { createSseEventBuffer, eventText, isEventStream, isItem, parseSSEResponse, readEvent, resultOf, type Item, type SseEvent, type SseEventBuffer } from './sse-parser.js';
-import { AnswerEnd, hasInternalCall, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
+import { createSseEventBuffer, isEventStream, parseSSEResponse, readEvent, type ReadText, type SseEventBuffer } from './sse-parser.js';
+import { AgentCallFilter } from './agent-calls.js';
+import { AnswerEnd, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -67,6 +65,27 @@ function debugLog(...args: unknown[]): void {
   if (DEBUG_ENABLED) console.log(...args);
 }
 
+/** One model call of the loop. */
+interface ModelCall {
+  response: SerializedHttpResponse;
+  requestBody: Uint8Array;
+  end: AnswerEnd;
+  /** Takes the calls of the agent's tools out of its stream. The last call has none. */
+  calls?: AgentCallFilter;
+  /** What the buyer may see of its stream from the first of those calls on, not sent yet. */
+  rest: ReadText[];
+  isRetry: boolean;
+}
+
+/** Where the events of a call go. */
+interface EventSink {
+  event: (event: string) => void;
+  /** The stream has ended. */
+  flush: () => void;
+  /** Whether the end of the stream is not for the buyer yet. */
+  isHidden: () => boolean;
+}
+
 /**
  * Forward one raw network chunk as whole SSE events through an event-level
  * filter. Empty keep-alive chunks pass through untouched; nonempty fragments
@@ -98,104 +117,6 @@ function forwardChunkAsEvents(
     // terminal marker so its bytes are not delivered a second time.
     forwardRaw({ ...chunk, data: new Uint8Array(0) });
   }
-}
-
-/**
- * Check if an SSE event contains an internal (antseed_*) tool call.
- * Used during streaming to decide whether to forward events to the buyer. It reads the payloads the loop
- * runs tools from. Data that can't be read is not taken apart: a tool's name in it hides it.
- */
-function eventHasInternalToolCall({ payloads, unreadable }: SseEvent, format: RequestFormat): boolean {
-  if (unreadable.includes(`"name":"${TOOL_PREFIX}`) || unreadable.includes(`"name": "${TOOL_PREFIX}`)) return true;
-  return payloads.some((payload: Item) => {
-    if (format === 'openai-responses') return hasInternalCall(payload);
-    if (format === 'anthropic') return isInternal(payload.content_block as { name?: unknown } | undefined);
-    return chatCallsIn(payload).some((call) => isItem(call.function) && isInternal(call.function));
-  });
-}
-
-/** The parts of tool calls in a chat chunk. Like the loop, it reads the first choice only. */
-function chatCallsIn({ choices }: Item): Item[] {
-  const delta = Array.isArray(choices) && isItem(choices[0]) ? choices[0].delta : undefined;
-  return isItem(delta) && Array.isArray(delta.tool_calls) ? delta.tool_calls.filter(isItem) : [];
-}
-
-/**
- * A stream without its calls of the agent's tools, for an answer that ends the loop: `before` is what precedes the
- * first of them, `after` the events from there on. What comes after a call that is taken out moves up in the answer.
- * Undefined for a stream without such a call.
- */
-function withoutAgentCalls(body: Uint8Array, format: RequestFormat): { before: string; after: string[] } | undefined {
-  if (!isEventStream(body)) return undefined;
-  const buffer = createSseEventBuffer();
-  const events = [...buffer.push(body), ...buffer.flush()];
-  const reads = events.map(readEvent);
-  const first = reads.findIndex((read) => eventHasInternalToolCall(read, format));
-  if (first < 0) return undefined;
-
-  const position = format === 'anthropic' ? 'index' : 'output_index';
-  const removed = new Set<unknown>();
-  /** The place of a part of the answer without the agent's calls before it, or false if it belongs to one of them. */
-  const placeOf = (at: unknown, isAgents: boolean): unknown => {
-    if (isAgents && at !== undefined) removed.add(at);
-    if (isAgents || removed.has(at)) return false;
-    const shift = [...removed].filter((each) => Number(each) < Number(at)).length;
-    return shift > 0 ? Number(at) - shift : at;
-  };
-  const payloadsOfAll = reads.flatMap(({ payloads }) => payloads);
-  const opening = payloadsOfAll.find(({ type }) => type === 'message_start')?.message;
-  const callsBuyerTool = payloadsOfAll.some((payload) => {
-    const { content_block: block } = payload;
-    if (isItem(block) && block.type === 'tool_use' && !isInternal(block)) return true;
-    return chatCallsIn(payload).some((call) => isItem(call.function) && Boolean(call.function.name) && !isInternal(call.function));
-  });
-  /** A chat chunk without the parts of the agent's calls. Undefined if it had nothing else. */
-  const keptChunk = (payload: Item): Item | undefined => {
-    const [choice, ...others] = Array.isArray(payload.choices) ? payload.choices as unknown[] : [];
-    if (!isItem(choice)) return payload;
-    const calls = chatCallsIn(payload);
-    const left = calls.flatMap((call) => {
-      const index = placeOf(call.index, isItem(call.function) && isInternal(call.function));
-      return index === false ? [] : [index === call.index ? call : { ...call, index }];
-    });
-    const endsForAgent = !callsBuyerTool && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call');
-    if (!endsForAgent && left.length === calls.length && left.every((call, index) => call === calls[index])) return payload;
-    const { tool_calls: _calls, ...delta } = isItem(choice.delta) ? choice.delta : {};
-    const finish_reason = endsForAgent ? 'stop' : choice.finish_reason;
-    const isEmpty = left.length === 0 && !finish_reason && others.length === 0 && !isItem(payload.usage) && Object.values(delta).every((value) => value === null || value === '');
-    return isEmpty ? undefined : { ...payload, choices: [{ ...choice, delta: { ...delta, ...(left.length > 0 ? { tool_calls: left } : {}) }, finish_reason }, ...others] };
-  };
-  const kept = (payload: Item): Item | undefined => {
-    if (format === 'openai') return keptChunk(payload);
-    const at = payload[position];
-    const place = placeOf(at, isInternal(payload) || [payload.item, payload.content_block].some((part) => isItem(part) && isInternal(part)));
-    if (place === false) return undefined;
-    if (at !== undefined) return place === at ? payload : { ...payload, [position]: place };
-    if (format === 'openai-responses') {
-      const result = resultOf(payload);
-      const stripped = stripInternalToolCalls(result, format);
-      if (stripped === result) return payload;
-      return result === payload ? stripped : { ...payload, response: stripped };
-    }
-    if (payload.type !== 'message_delta' || !isItem(payload.delta)) return payload;
-    const { delta, usage } = payload;
-    return {
-      ...payload,
-      delta: delta.stop_reason === 'tool_use' && !callsBuyerTool ? { ...delta, stop_reason: 'end_turn' } : delta,
-      // The buyer does not get the call's own opening after a tool round, so its input is told here.
-      ...(isItem(usage) && isItem(opening) && isItem(opening.usage) ? { usage: { ...opening.usage, ...usage } } : {}),
-    };
-  };
-  const after = events.slice(first).flatMap((event, index) => {
-    const read = reads[first + index]!;
-    const hasAgentCall = eventHasInternalToolCall(read, format);
-    const results = read.payloads.map(kept);
-    // A call that can't be read is dropped with its data line.
-    if (results.every((result, each) => result === read.payloads[each]) && !hasAgentCall) return [event];
-    const texts = results.filter(isItem).map((result) => eventText(typeof result.type === 'string' ? result.type : null, result));
-    return read.data.includes('[DONE]') ? [...texts, 'data: [DONE]\n\n'] : texts;
-  });
-  return { before: events.slice(0, first).join(''), after };
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
@@ -318,8 +239,8 @@ export async function runAgentLoopStream(
     sent.push(start.body);
     callbacks.onResponseStart(start);
   };
-  /** Stream the call that `send` makes, its whole SSE events through `forwardEvent` until `isSuppressing`. A start can carry the first of them, or all. */
-  const streamCall = async (send: (callbacks: ProviderStreamCallbacks) => Promise<SerializedHttpResponse>, end: AnswerEnd, forwardEvent: (event: string) => void, isSuppressing = (): boolean => false): Promise<SerializedHttpResponse> => {
+  /** Stream the call that `send` makes, its whole SSE events into `sink`. A start can carry the first of them, or all. */
+  const streamCall = async (send: (callbacks: ProviderStreamCallbacks) => Promise<SerializedHttpResponse>, end: AnswerEnd, sink: EventSink): Promise<SerializedHttpResponse> => {
     const eventBuffer = createSseEventBuffer();
     let isDone = false;
     /** The start of a call that names no content type, and its chunks until their text tells JSON from events. */
@@ -340,10 +261,9 @@ export async function runAgentLoopStream(
       if (end.jsonStart) return;
       isDone ||= chunk.done;
       end.isUsed ||= chunk.done || chunk.data.length > 0;
-      // Once suppression starts, drop everything of this call, including the provider's done chunk.
-      if (isSuppressing()) return;
-      forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-        if (!isSuppressing()) end.marker(c);
+      forwardChunkAsEvents(chunk, eventBuffer, sink.event, (c) => {
+        if (c.done) sink.flush();
+        if (!sink.isHidden()) end.marker(c);
       });
     };
     const response = await send({
@@ -360,100 +280,111 @@ export async function runAgentLoopStream(
     // A buyer whose stream has begun also gets the events of a call that only returned them.
     if (streamHeaders && !end.isUsed && !end.jsonStart && response.statusCode < 400 && isEventStream(response.body)) onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
     // Without a done chunk, what follows the last blank line is still to be sent.
-    if (!isDone) for (const event of eventBuffer.flush()) forwardEvent(event);
+    if (!isDone) {
+      eventBuffer.flush().forEach(sink.event);
+      sink.flush();
+    }
     return response;
   };
-  /** End the loop with a call's response. One without events, after the stream began, is delivered as events. One that `isHidden` in part still has to end its stream. `original` is what the upstream answered, if `response` is only a part of it. */
-  const finish = (response: SerializedHttpResponse, end: AnswerEnd, isHidden = false, isRetry = false, original = response): SerializedHttpResponse => {
+  /** What of a call's event the buyer may see. */
+  const visible = (event: string): string => (format === 'openai-responses' ? withoutAgentRequest(event, buyerInstructions) : event);
+  /** Send an event to the buyer, without a second message_start or response.created: the calls are one continuous envelope. */
+  const send = ({ text, read }: ReadText, end: AnswerEnd): void => {
+    if (isStart(read)) {
+      if (messageStartSent) return;
+      messageStartSent = true;
+    }
+    end.event(visible(text));
+  };
+  /** A stream that a provider only returned, without its calls of the agent's tools. */
+  const filtered = (response: SerializedHttpResponse, calls: AgentCallFilter): SerializedHttpResponse => {
+    const buffer = createSseEventBuffer();
+    const events = [...buffer.push(response.body), ...buffer.flush()].flatMap((event) => calls.push(event));
+    events.push(...calls.flush());
+    return calls.hasAgentCall ? { ...response, body: encoder.encode(events.map(({ text }) => visible(text)).join('')) } : response;
+  };
+  /** End the loop with a call's response. One without events, after the stream began, is delivered as events. The buyer gets what its stream still hides, without the calls of the agent's tools. */
+  const finish = ({ response, end, calls, rest, isRetry }: ModelCall): SerializedHttpResponse => {
+    if (calls?.hasAgentCall) {
+      for (const event of rest) send(event, end);
+      end.marker({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+    }
     if (!streamHeaders || end.isUsed || (usage.calls === 0 && !isRetry)) {
+      const shown = calls && !end.isUsed && isEventStream(response.body) ? filtered(response, calls) : response;
       // The buyer checks the seller's signature against the headers its stream began with.
-      const result = usage.finish(streamHeaders ? { ...response, headers: streamHeaders } : response, end, isHidden, original);
+      const result = usage.finish(streamHeaders ? { ...shown, headers: streamHeaders } : shown, end, response);
       if (end.jsonStart) {
         callbacks.onResponseStart({ ...end.jsonStart, body: new Uint8Array(0) });
         callbacks.onResponseChunk({ requestId: req.requestId, data: result.body, done: true });
       }
-      if (isHidden) callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       return result;
     }
-    return usage.finish({ ...end.deliver(response, !messageStartSent), headers: streamHeaders }, end, false, response);
+    return usage.finish({ ...end.deliver(response, !messageStartSent), headers: streamHeaders }, end, response);
   };
-  /** What of a call's event the buyer may see. */
-  const visible = (event: string): string => (format === 'openai-responses' ? withoutAgentRequest(event, buyerInstructions) : event);
 
   /**
-   * Make one model call and forward its whole SSE events to the buyer, without a second message_start or
-   * response.created: the calls are one continuous envelope. Unless it `isLast`, the events of a call of the agent's
-   * tools and all after them are hidden.
+   * Make one model call and forward its whole SSE events to the buyer. Unless it `isLast`, what follows the first call
+   * of the agent's tools waits for the outcome: the loop may go on.
    */
-  const callModel = async (isLast: boolean): Promise<{ response: SerializedHttpResponse; requestBody: Uint8Array; end: AnswerEnd; isHidden: boolean; isRetry: boolean }> => {
+  const callModel = async (isLast: boolean): Promise<ModelCall> => {
     const requestOf = (stream: boolean): SerializedHttpRequest => ({ ...req, body: encoder.encode(JSON.stringify({ ...body, stream })) });
-    let end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
-    let isHidden = false;
-    const forwardEvent = (event: string): void => {
-      if (isHidden) return;
-      const read = readEvent(event);
-      isHidden = !isLast && eventHasInternalToolCall(read, format);
-      if (isHidden) return;
-      if (isStart(read)) {
-        if (messageStartSent) return;
-        messageStartSent = true;
-      }
-      end.event(visible(event));
+    const begin = (): Pick<ModelCall, 'end' | 'calls' | 'rest'> & { sink: EventSink } => {
+      const end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
+      const calls = isLast ? undefined : new AgentCallFilter(format);
+      const rest: ReadText[] = [];
+      const forward = (event: ReadText): void => {
+        if (calls?.hasAgentCall) rest.push(event);
+        else send(event, end);
+      };
+      const event = (text: string): void => (calls ? calls.push(text) : [{ text, read: readEvent(text) }]).forEach(forward);
+      return { end, calls, rest, sink: { event, flush: () => calls?.flush().forEach(forward), isHidden: () => calls?.hasAgentCall ?? false } };
     };
     const streamed = requestOf(true);
+    const { sink, ...call } = begin();
     try {
-      const response = await streamCall((streaming) => inner.handleRequestStream!(streamed, streaming), end, forwardEvent, () => isHidden);
-      return { response, requestBody: streamed.body, end, isHidden, isRetry: false };
+      const response = await streamCall((streaming) => inner.handleRequestStream!(streamed, streaming), call.end, sink);
+      return { ...call, response, requestBody: streamed.body, isRetry: false };
     } catch (err) {
       // If streaming fails, retry without streaming. What the failed call still held back is dropped with it. A buyer
       // that already has a part of its answer gets a failure instead: a second answer can't follow the first.
-      const { hasContent } = end;
+      const { hasContent } = call.end;
       debugLog(`${reqTag}: stream failed, ${hasContent ? 'ending it' : 'falling back to non-streaming'}`);
       if (hasContent && isLast) {
-        end.release();
+        call.end.release();
         throw err;
       }
-      const retry = requestOf(false);
-      end = new AnswerEnd(req.requestId, callbacks, format, usage, sent);
-      isHidden = false;
+      const request = requestOf(false);
+      const { sink: retrySink, ...retry } = begin();
       const response = hasContent
         ? { requestId: req.requestId, statusCode: 502, headers: {}, body: new Uint8Array(0) }
-        : await streamCall(() => inner.handleRequest(retry), end, forwardEvent, () => isHidden);
-      if (!streamHeaders) end.jsonStart = response;
-      return { response, requestBody: retry.body, end, isHidden, isRetry: true };
+        : await streamCall(() => inner.handleRequest(request), retry.end, retrySink);
+      if (!streamHeaders) retry.end.jsonStart = response;
+      return { ...retry, response, requestBody: request.body, isRetry: true };
     }
   };
 
   for (let i = 0; i < maxIterations && usage.hasRoomForRound(); i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
 
-    const { response: streamResponse, requestBody, end, isHidden, isRetry } = await callModel(false);
-    if (isRetry) return finish(streamResponse, end, isHidden, true);
+    const call = await callModel(false);
+    if (call.isRetry) return finish(call);
 
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
     try {
-      responseBody = parseSSEResponse(streamResponse.body, format);
+      responseBody = parseSSEResponse(call.response.body, format);
     } catch {
       // Can't parse — treat as done
-      return finish(streamResponse, end);
+      return finish(call);
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      // Suppressed chunks and still done: an internal tool call that is cut off or next to one of the buyer's. The buyer gets the rest.
-      const rest = withoutAgentCalls(streamResponse.body, format);
-      if (rest && isHidden) {
-        for (const event of rest.after) end.event(visible(event));
-        end.marker({ requestId: req.requestId, data: new Uint8Array(0), done: true });
-      }
-      const shown = rest && !isHidden ? { ...streamResponse, body: encoder.encode(rest.before + rest.after.map(visible).join('')) } : streamResponse;
-      const response = finish(shown, end, isHidden && !rest, false, streamResponse);
-      debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
-      return response;
+      debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls to run)`);
+      return finish(call);
     }
-    end.goOn();
-    usage.add(streamResponse, requestBody);
+    call.end.goOn();
+    usage.add(call.response, call.requestBody);
 
     // Internal tool calls found — execute them
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -465,6 +396,5 @@ export async function runAgentLoopStream(
   // Out of iterations (maxIterations can be 0) or output budget — one final streaming call, which no tool round follows
   debugLog(`${reqTag}: tool rounds ended after ${usage.calls} of ${maxIterations}, making final streaming call`);
   body = withoutAgentTools(body, format);
-  const { response, end, isHidden, isRetry } = await callModel(true);
-  return finish(response, end, isHidden, isRetry);
+  return finish(await callModel(true));
 }

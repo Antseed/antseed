@@ -1,5 +1,5 @@
 import type { KnowledgeModule } from './loader.js';
-import { isItem } from './sse-parser.js';
+import { isItem, parseObject } from './sse-parser.js';
 
 export type RequestFormat = 'anthropic' | 'openai' | 'openai-responses';
 
@@ -139,7 +139,7 @@ export function inspectResponse(
 ): LoopAction {
   // Also a call of the buyer's that is cut off: the buyer has to see it.
   const hasBuyerCalls = listToolCalls(responseBody, format).some((call) => !isInternal(call));
-  const internalCalls = hasBuyerCalls ? [] : extractToolCalls(responseBody, format);
+  const internalCalls = hasBuyerCalls ? [] : runnableCalls(responseBody, format).map(({ id, name, arguments: args }) => ({ id, name, arguments: args }));
   return internalCalls.length > 0 ? { type: 'continue', internalCalls } : { type: 'done' };
 }
 
@@ -149,40 +149,36 @@ export function callsOnlyAgentTools(responseBody: Record<string, unknown>, forma
   return calls.length > 0 && calls.every(isInternal);
 }
 
-/** The tool calls of a response that can run. One that is cut off, or whose arguments can't be read, is left out: the tool would run without what the model asked for. */
-function extractToolCalls(body: Record<string, unknown>, format: RequestFormat): InternalToolCall[] {
-  return listToolCalls(body, format).flatMap(({ id, name, input, isCut }) => {
-    if (isCut) return [];
-    if (format === 'anthropic') return [{ id, name, arguments: input as Record<string, unknown> }];
-    try {
-      return [{ id, name, arguments: JSON.parse(input as string) as Record<string, unknown> }];
-    } catch {
-      return [];
-    }
+/** The tool calls of a response that can run, each with the object that asks for it. One that is cut off, or whose arguments are no JSON object, is left out: the tool would run without what the model asked for. */
+function runnableCalls(body: Record<string, unknown>, format: RequestFormat): (InternalToolCall & { source: unknown })[] {
+  return listToolCalls(body, format).flatMap(({ id, name, input, isCut, source }) => {
+    const args = format === 'anthropic' ? input : typeof input === 'string' ? parseObject(input) : undefined;
+    return !isCut && isItem(args) ? [{ id, name, arguments: args, source }] : [];
   });
 }
 
 /** The tool calls of a response, with their arguments as the format sends them. `isCut` if a Responses or Messages call is unfinished. */
-function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { id: string; name: string; input: unknown; isCut?: boolean }[] {
+function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { id: string; name: string; input: unknown; isCut?: boolean; source: unknown }[] {
   if (format === 'openai') {
     const choices = body.choices as { message: { tool_calls?: unknown[] } }[] | undefined;
     const toolCalls = choices?.[0]?.message?.tool_calls as ({ id: string; function?: { name: string; arguments: string } } | null)[] | undefined;
-    return (toolCalls ?? []).flatMap((tc) => (typeof tc?.function?.name === 'string' ? [{ id: tc.id, name: tc.function.name, input: tc.function.arguments }] : []));
+    return (toolCalls ?? []).flatMap((tc) => (typeof tc?.function?.name === 'string' ? [{ id: tc.id, name: tc.function.name, input: tc.function.arguments, source: tc }] : []));
   }
   if (format === 'openai-responses') {
     const output = body.output as { type: string; call_id?: string; name?: string; arguments?: string; status?: string }[] | undefined;
     // A call can also stay in progress in a completed answer, if the upstream leaves out the event that completes the call.
-    const isCut = (status?: string): boolean => status === 'incomplete' || (status === 'in_progress' && body.status === 'incomplete');
-    return (output ?? []).flatMap((item) => (item.type === 'function_call' && item.call_id && item.name ? [{ id: item.call_id, name: item.name, input: item.arguments ?? '{}', isCut: isCut(item.status) }] : []));
+    const isCut = (status?: string): boolean => status === 'incomplete' || (status === 'in_progress' && body.status !== 'completed');
+    return (output ?? []).flatMap((item) => (item.type === 'function_call' && item.call_id && item.name ? [{ id: item.call_id, name: item.name, input: item.arguments ?? '{}', isCut: isCut(item.status), source: item }] : []));
   }
   const content = (body.content ?? []) as { type: string; id?: string; name?: string; input?: unknown }[];
   // At the token limit, the last call can be cut off before its arguments: it looks like one without any.
   const isAtLimit = body.stop_reason === 'max_tokens' || body.stop_reason === 'model_context_window_exceeded';
-  return content.flatMap(({ type, id, name, ...block }, index) => {
+  return content.flatMap((block, index) => {
+    const { type, id, name } = block;
     if (type !== 'tool_use' || !id || !name) return [];
     const input = block.input ?? {};
     const isCut = !isItem(input) || (isAtLimit && index === content.length - 1 && Object.keys(input).length === 0);
-    return [{ id, name, input, isCut }];
+    return [{ id, name, input, isCut, source: block }];
   });
 }
 
@@ -225,13 +221,12 @@ export function appendToolLoop(
   format: RequestFormat,
 ): Record<string, unknown> {
   // Of the model's tool calls only those that ran: an upstream refuses one without a result.
-  const hasRun = (id: unknown): boolean => results.some((result) => result.id === id);
+  const ran = new Set(runnableCalls(assistantResponse, format).filter(({ id }) => results.some((result) => result.id === id)).map(({ source }) => source));
 
   if (format === 'openai-responses') {
     // A text as the input is short for one message of the user.
     const input: unknown[] = typeof body.input === 'string' ? [{ role: 'user', content: body.input }] : Array.isArray(body.input) ? [...body.input] : [];
-    const output = assistantResponse.output as { type: string; call_id?: string }[] | undefined;
-    input.push(...(output ?? []).filter((item) => item.type === 'function_call' && hasRun(item.call_id)));
+    input.push(...((assistantResponse.output ?? []) as unknown[]).filter((item) => ran.has(item)));
     // Append function_call_output items for each result
     for (const result of results) {
       input.push({
@@ -248,8 +243,8 @@ export function appendToolLoop(
   if (format === 'openai') {
     const choices = assistantResponse.choices as { message: Record<string, unknown> }[] | undefined;
     const assistantMsg = choices?.[0]?.message;
-    const calls = assistantMsg?.tool_calls as ({ id?: string } | null)[] | undefined;
-    if (assistantMsg) messages.push({ ...assistantMsg, ...(calls ? { tool_calls: calls.filter((call) => hasRun(call?.id)) } : {}) });
+    const calls = assistantMsg?.tool_calls as unknown[] | undefined;
+    if (assistantMsg) messages.push({ ...assistantMsg, ...(calls ? { tool_calls: calls.filter((call) => ran.has(call)) } : {}) });
     for (const result of results) {
       messages.push({
         role: 'tool',
@@ -258,8 +253,8 @@ export function appendToolLoop(
       });
     }
   } else {
-    const content = assistantResponse.content as { type: string; id?: string }[] | undefined;
-    if (content) messages.push({ role: 'assistant', content: content.filter((block) => block.type !== 'tool_use' || hasRun(block.id)) });
+    const content = assistantResponse.content as { type: string }[] | undefined;
+    if (content) messages.push({ role: 'assistant', content: content.filter((block) => block.type !== 'tool_use' || ran.has(block)) });
     const toolResultBlocks = results.map(r => ({
       type: 'tool_result',
       tool_use_id: r.id,

@@ -106,16 +106,59 @@ function parseJson(payload: string): unknown {
   }
 }
 
+/** What ends a line of an event stream, by the SSE spec. */
+export const SSE_LINE_END = /\r\n|\r|\n/;
+
+/** The value of a stream's `data:` line; undefined for any other line. */
+export function sseDataOf(line: string): string | undefined {
+  const trimmed = line.trim();
+  return trimmed.startsWith('data:') ? trimmed.slice(5).trim() : undefined;
+}
+
+/** For each line, the line where the brackets it opens are closed, or -1. A JSON string never spans lines, so each line is scanned alone. */
+function closingLines(lines: readonly string[]): number[] {
+  const closing = lines.map(() => -1);
+  const open: { line: number; depth: number }[] = [];
+  let depth = 0;
+  for (const [index, line] of lines.entries()) {
+    const before = depth;
+    for (const [token] of line.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\]]/g)) depth += token === '{' || token === '[' ? 1 : token === '}' || token === ']' ? -1 : 0;
+    while (open.length > 0 && depth <= open[open.length - 1]!.depth) closing[open.pop()!.line] = index;
+    if (depth > before) open.push({ line: index, depth: before });
+  }
+  return closing;
+}
+
 /**
  * The JSON values in the data lines of one event, `[DONE]` left out, each with the indexes of the lines it
- * is written in. The lines are joined with "\n" into one payload, as the SSE spec says. Lines that do not
- * join into JSON are read one by one: a stream written with no blank lines between its events, or JSON next
- * to other text. Lines that are not JSON either are left out.
+ * is written in. The lines are joined with "\n" into one payload, as the SSE spec says. If they do not join
+ * into JSON, each value among them is read, from one line or from several: a stream written with no blank
+ * lines between its events, or JSON next to other text. Lines that are not JSON either are left out.
  */
 export function readEventData(dataLines: readonly string[]): { value: unknown; lines: number[] }[] {
   const joined = dataLines.length > 1 ? parseJson(dataLines.join('\n')) : NOT_JSON;
   if (joined !== NOT_JSON) return [{ value: joined, lines: [...dataLines.keys()] }];
-  return dataLines.map((line, index) => ({ value: parseJson(line), lines: [index] })).filter(({ value }) => value !== NOT_JSON);
+  const found: { value: unknown; lines: number[] }[] = [];
+  let closing: number[] | undefined;
+  // Brackets that hold no JSON are joined for nothing: only so many lines of them, or a long event could take minutes.
+  let triesLeft = 8 * dataLines.length;
+  for (let start = 0; start < dataLines.length; start += 1) {
+    const line = dataLines[start]!;
+    let end = start;
+    let value = parseJson(line);
+    if (value === NOT_JSON && /^[{[]/.test(line) && triesLeft > 0) {
+      closing ??= closingLines(dataLines);
+      if (closing[start]! > start) {
+        end = closing[start]!;
+        value = parseJson(dataLines.slice(start, end + 1).join('\n'));
+        if (value === NOT_JSON) triesLeft -= end - start;
+      }
+    }
+    if (value === NOT_JSON) continue;
+    found.push({ value, lines: Array.from({ length: end - start + 1 }, (_, index) => start + index) });
+    start = end;
+  }
+  return found;
 }
 
 /**
@@ -136,7 +179,7 @@ export function* readStreamEvents(text: string): Generator<StreamEvent> {
     allDataLines = [];
     return event;
   };
-  const lines = text.split('\n');
+  const lines = text.split(SSE_LINE_END);
   for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
     // What follows the last line break is where the stream ended, not a blank line that closes an event.
@@ -147,8 +190,8 @@ export function* readStreamEvents(text: string): Generator<StreamEvent> {
       continue;
     }
     if (trimmed.startsWith('event:')) names.push(trimmed.slice(6).trim());
-    if (!trimmed.startsWith('data:')) continue;
-    const payload = trimmed.slice(5).trim();
+    const payload = sseDataOf(line);
+    if (payload === undefined) continue;
     allDataLines.push(payload);
     if (payload && payload !== '[DONE]') dataLines.push(payload);
   }

@@ -477,13 +477,17 @@ describe('agent loop usage of a complete answer', () => {
     }
   });
 
-  it.each(['anthropic', 'chat', 'responses'] as const)('a stream (%s) whose last call still calls the agent\'s tool costs what it did before', async (format) => {
+  it.each(['anthropic', 'chat', 'responses'] as const)('a stream (%s) whose last call still calls the agent\'s tool costs its own call', async (format) => {
     const [first, second, answer] = STREAMS[format] as [string, string, string];
     const [start, ...tool] = (format === 'chat' ? second : second.replace(/("(?:output_)?index"):0/g, '$1:1')).split(/(?<=\n\n)/);
     const text = answer.split(/(?<=\n\n)/).slice(1, { anthropic: 4, chat: 2, responses: 3 }[format]);
     for (const last of [second, [start, ...text, ...tool].join(''), second.replaceAll('{\\"name\\":\\"facts\\"}', '{\\"name\\":')]) {
-      const { text: received, ends } = await stream(scriptedProvider([first, last]), format, 1);
-      expect(unmarked(received)).toBe(untotalled([first]) + last.split(/(?<=\n\n)/).filter((event) => !/message_start|response\.created/.test(event)).join(''));
+      const { text: received, received: bytes, ends } = await stream(scriptedProvider([first, last]), format, 1);
+      // The last report of a Messages stream leaves out the input. The buyer got the first call's, so the report says its own.
+      const own = '"usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":2000,"output_tokens":40}';
+      const sent = last.split(/(?<=\n\n)/).filter((event) => !/message_start|response\.created/.test(event)).join('');
+      expect(unmarked(received)).toBe(untotalled([first]) + (format === 'anthropic' ? sent.replace('"usage":{"output_tokens":40}', own) : sent));
+      expect(cost(bytes, format)).toBe(cost(encoder.encode(last), format));
       expect(ends).toBe(1);
     }
   });
@@ -944,13 +948,22 @@ describe('agent loop usage of an irregular loop', () => {
     ['the finish reason is empty', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":""')], 3300],
     ['the stop reason is true', 'anthropic', [messagesCall, messagesAnswer.replace('"stop_reason":"end_turn"', '"stop_reason":true').replace(/event: message_stop[^]*/, '')], 3300],
     ['[DONE] shares its event with other data', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":null') + 'data: garbage\ndata: [DONE]\n\n'], 3300],
-    ['the finish reason is in an event that is not valid JSON', 'chat', [chatCall, chatEnd.replace(/\n\n(data: [^\n]*"finish_reason":"stop")/, '\n\ndata: garbage\n$1')], 3300],
   ])('%s: the bytes and the price stay', async (_name, format, bodies, price) => {
     for (const maxIterations of [5, bodies.length - 1]) {
       const { received, text } = await stream(scriptedProvider(bodies), format, maxIterations);
       // A report that more of the answer follows is an estimate until the call is over.
       expect(unmarked(text)).toBe(untotalled(bodies));
       expect(cost(received, format)).toBe(price);
+    }
+  });
+
+  it('an answer whose finish shares its event with other text is complete, and costs every call', async () => {
+    const answer = chatEnd.replace(/\n\n(data: [^\n]*"finish_reason":"stop")/, '\n\ndata: garbage\n$1');
+    expect(answer).toContain('garbage');
+    for (const maxIterations of [5, 1]) {
+      const { received, text } = await stream(scriptedProvider([chatCall, answer]), 'chat', maxIterations);
+      expect(cost(received, 'chat')).toBe(6600);
+      expect(text).toContain('data: garbage\n');
     }
   });
 

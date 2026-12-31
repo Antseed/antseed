@@ -1,5 +1,5 @@
 import { extractUsage, type TokenUsage } from '@antseed/api-adapter';
-import { readEventData, UsageTally } from '@antseed/buyer-core/response-usage';
+import { readEventData, SSE_LINE_END, sseDataOf, UsageTally } from '@antseed/buyer-core/response-usage';
 
 /**
  * A response body's cost is the seller's own: whatever an upstream API says
@@ -73,13 +73,13 @@ export function exposedJsonBody(body: Uint8Array, cost?: SellerCost): Uint8Array
   }
 }
 
-/** A received line and the line ending it came with (CRLF, LF or CR; none at the stream's end). */
+/** A received line and the line ending it is sent with: the one it came with, CRLF for a bare CR, none at the stream's end. */
 interface SseLine {
   text: string;
   eol: string;
 }
 
-const LINE_END = /\r\n|\r|\n/g;
+const LINE_END = new RegExp(SSE_LINE_END, 'g');
 
 /**
  * Rewrites a server-sent event stream as it passes, so events keep flowing as
@@ -89,11 +89,14 @@ const LINE_END = /\r\n|\r|\n/g;
  * with data that is not JSON: it is read like the bill reads it (`readEventData`).
  * Usage can arrive in parts (Anthropic sends input counts at the start and
  * output counts at the end), so each usage event is priced on what the seller
- * would bill for the stream up to there (`UsageTally`).
+ * would bill for the stream up to there (`UsageTally`). What is sent reads the
+ * same in every buyer: one released before this knows no bare CR, and no JSON
+ * that spans only some of an event's lines, so a report is one line and a bare
+ * CR goes out as CRLF.
  */
 export class ExposedSseStream {
   private _pending = '';
-  /** The last line ended in CR at a chunk's end, so a LF opening the next chunk completes its CRLF. */
+  /** The last line ended in CR at a chunk's end and has its CRLF, so a LF opening the next chunk is a part of it. */
   private _afterCr = false;
   /** The lines of an event whose data did not parse on its first line. */
   private _held: SseLine[] = [];
@@ -109,16 +112,11 @@ export class ExposedSseStream {
     const out: SseLine[] = [];
     if (this._afterCr && text.length > 0) {
       this._afterCr = false;
-      if (text.startsWith('\n')) {
-        text = text.slice(1);
-        // The CR's line was already sent, or is still held with its event.
-        if (this._held.length > 0) this._held[this._held.length - 1]!.eol += '\n';
-        else out.push({ text: '', eol: '\n' });
-      }
+      if (text.startsWith('\n')) text = text.slice(1);
     }
     let start = 0;
     for (const match of text.matchAll(LINE_END)) {
-      out.push(...this._line({ text: text.slice(start, match.index), eol: match[0] }));
+      out.push(...this._line({ text: text.slice(start, match.index), eol: match[0] === '\r' ? '\r\n' : match[0] }));
       start = match.index + match[0].length;
     }
     this._pending = text.slice(start);
@@ -140,7 +138,7 @@ export class ExposedSseStream {
 
   /** The lines to send for one received line: none while its event is held. */
   private _line(line: SseLine): SseLine[] {
-    const blank = line.text === '';
+    const blank = line.text.trim() === '';
     if (this._held.length > 0) {
       if (!blank) {
         this._held.push(line);
@@ -151,8 +149,9 @@ export class ExposedSseStream {
       return [...event, line];
     }
     // A `[DONE]` is no part of the JSON that may follow it in its event.
-    if (!line.text.startsWith('data:') || dataValue(line.text).trim() === '[DONE]') return [line];
-    const parsed = parseJson(dataValue(line.text));
+    const data = sseDataOf(line.text);
+    if (!data || data === '[DONE]') return [line];
+    const parsed = parseJson(data);
     if (parsed === undefined) {
       this._held.push(line);
       return [];
@@ -162,9 +161,9 @@ export class ExposedSseStream {
 
   /** A held event with each JSON value in its data rewritten in one line. A `[DONE]` or other text next to them stays. */
   private _event(lines: SseLine[]): SseLine[] {
-    const data = lines.filter((line) => line.text.startsWith('data:') && dataValue(line.text).trim() !== '[DONE]');
+    const data = lines.filter((line) => ![undefined, '', '[DONE]'].includes(sseDataOf(line.text)));
     let out = lines;
-    for (const { value, lines: indexes } of readEventData(data.map((line) => dataValue(line.text)))) {
+    for (const { value, lines: indexes } of readEventData(data.map((line) => sseDataOf(line.text)!))) {
       if (this._rewrite(value)) out = replaceLines(out, indexes.map((index) => data[index]!), value);
     }
     return out;
@@ -190,12 +189,6 @@ function replaceLines(lines: SseLine[], written: SseLine[], value: unknown): Sse
 
 function toBytes(lines: SseLine[]): Uint8Array {
   return lines.length > 0 ? encoder.encode(lines.map((line) => line.text + line.eol).join('')) : new Uint8Array(0);
-}
-
-/** A `data:` field's value, without the one leading space that is not part of it. */
-function dataValue(text: string): string {
-  const value = text.slice(5);
-  return value.startsWith(' ') ? value.slice(1) : value;
 }
 
 /** A rewritten payload as a single `data:` line, keeping the original line ending. */

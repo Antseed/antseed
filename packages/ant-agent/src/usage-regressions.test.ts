@@ -1119,6 +1119,142 @@ describe('ant-agent usage and framing regressions', () => {
     }
   });
 
+  it.each([
+    ['cut off', { ...whole, json: '{' }, 'max_tokens'],
+    ['with arguments that can\'t be read', { ...whole, json: '{word}' }, 'tool_use'],
+  ])('a Messages answer that ends on a call of the agent\'s tool %s costs its own call, also after a larger round', async (_name, call, reason) => {
+    const usage = (input_tokens: number, more: Record<string, number> = {}) => (text: string) => text.replace('"usage":{"input_tokens":1500,', `"usage":${JSON.stringify({ input_tokens, ...more }).slice(0, -1)},`);
+    const round = usage(3000)(messagesStream([whole], 'tool_use'));
+    const last = messagesStream([{ text: 'It is' }, call], reason);
+    for (const [own, expected] of [
+      [usage(500), { freshInputTokens: 500, cachedInputTokens: 0 }],
+      [usage(100, { cache_creation_input_tokens: 150, cache_read_input_tokens: 250 }), { freshInputTokens: 250, cachedInputTokens: 250 }],
+    ] as const) {
+      for (const { text } of await lastAnswers(PATHS.messages, round, own(last))) {
+        expect(usageIn(makeReq(PATHS.messages), encoder.encode(text))).toEqual({ inputTokens: 500, outputTokens: 20, ...expected });
+        if (expected.cachedInputTokens) expect(eventsIn(text).findLast(({ type }) => type === 'message_delta')).toMatchObject({ usage: { input_tokens: 100, cache_creation_input_tokens: 150, cache_read_input_tokens: 250, output_tokens: 20 } });
+        expect(text).not.toContain('antseed_');
+      }
+    }
+  });
+
+  // What the model wrote for the agent's tool. No part of it may reach the buyer.
+  const SECRET = 'hidden-argument';
+  const chatPart = (call: Record<string, unknown>) => [null, chatEvent({ delta: { tool_calls: [call] }, finish_reason: null })] as [null, unknown];
+  const chatOpen = (index: number, name?: string, args = '') => chatPart({ index, id: `call_${index}`, type: 'function', function: { ...(name ? { name } : {}), arguments: args } });
+  const chatEnd = (reason: string) => [[null, chatEvent({ delta: {}, finish_reason: reason })], [null, chatEvent(null, { usage: { prompt_tokens: 1500, completion_tokens: 20 } })], [null, '[DONE]']] as [null, unknown][];
+  const said = [null, chatEvent({ delta: { role: 'assistant', content: 'It is' }, finish_reason: null })] as [null, unknown];
+  const agentItem = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'antseed_lookup', arguments: `{"word":"${SECRET}"}` };
+  const buyerItem = { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'get_weather', arguments: '{"city":"Paris"}' };
+  const responsesEnd = (output: unknown[]) => ['response.completed', { type: 'response.completed', response: { id: 'r1', status: 'completed', output, usage: RESPONSES_USAGE } }] as [string, unknown];
+  const itemEvent = (kind: string, output_index: number, item: unknown) => [`response.output_item.${kind}`, { type: `response.output_item.${kind}`, output_index, item }] as [string, unknown];
+  const argsDelta = (at: Record<string, unknown>, delta: string) => ['response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', ...at, delta }] as [string, unknown];
+  const said2 = ['response.output_text.delta', { type: 'response.output_text.delta', delta: 'It is' }] as [string, unknown];
+  const messagesMixed = (stray: [string, unknown][]) => messagesStream([{ text: 'It is' }, { ...whole, json: `{"word":"${SECRET}"}` }, { id: 'tu_9', name: 'get_weather', json: '{"city":"Paris"}' }], 'tool_use')
+    .replace(/(?=event: content_block_start\ndata: \{"type":"content_block_start","index":2)/, () => sse(stray));
+  const messagesRoundOf = () => messagesStream([whole], 'tool_use', 1000);
+  const chatRoundOf = () => chatCalls([wholeChat], 'tool_calls', { prompt_tokens: 1000, text: '' });
+  const { name: _name, ...unnamed } = agentItem;
+
+  it.each<[name: string, path: string, round: () => string, last: () => string]>([
+    ['Responses, arguments with the item\'s id only', PATHS.responses, () => responsesOf(lookupCall), () => sse([
+      said2, itemEvent('added', 0, { ...agentItem, arguments: '' }), argsDelta({ item_id: 'fc_1' }, SECRET), itemEvent('done', 0, agentItem), itemEvent('added', 1, { ...buyerItem, arguments: '' }), itemEvent('done', 1, buyerItem), responsesEnd([agentItem, buyerItem]),
+    ])],
+    ['Responses, arguments with an unknown id only', PATHS.responses, () => responsesOf(lookupCall), () => sse([
+      said2, itemEvent('added', 0, { ...agentItem, id: undefined, arguments: '' }), argsDelta({ item_id: 'fc_x' }, SECRET), itemEvent('done', 0, agentItem), itemEvent('done', 1, buyerItem), responsesEnd([agentItem, buyerItem]),
+    ])],
+    ['Responses, a name that comes when the item is done', PATHS.responses, () => responsesOf(lookupCall), () => sse([
+      said2, itemEvent('added', 0, { ...unnamed, arguments: '' }), argsDelta({ item_id: 'fc_1', output_index: 0 }, SECRET), itemEvent('done', 0, agentItem), itemEvent('added', 1, { ...buyerItem, arguments: '' }), itemEvent('done', 1, buyerItem), responsesEnd([agentItem, buyerItem]),
+    ])],
+    ['Responses, a name that only the end tells', PATHS.responses, () => responsesOf(lookupCall), () => sse([
+      said2, itemEvent('added', 0, { ...unnamed, arguments: '' }), argsDelta({ item_id: 'fc_1', output_index: 0 }, SECRET), itemEvent('done', 1, buyerItem), responsesEnd([agentItem, buyerItem]),
+    ])],
+    ['Messages, arguments without an index', PATHS.messages, messagesRoundOf, () => messagesMixed([['content_block_delta', { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: SECRET } }]])],
+    ['Messages, arguments that can\'t be read', PATHS.messages, messagesRoundOf, () => messagesMixed([['content_block_delta', `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"${SECRET}`]])],
+    ['chat, a part that can\'t be read', PATHS.chat, chatRoundOf, () => sse([said, chatOpen(0, 'antseed_lookup'), [null, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"${SECRET}`], chatOpen(1, 'get_weather', '{"city":"Paris"}'), ...chatEnd('tool_calls')])],
+    ['chat, arguments without an index', PATHS.chat, chatRoundOf, () => sse([said, chatOpen(0, 'antseed_lookup'), chatPart({ function: { arguments: SECRET } }), chatOpen(1, 'get_weather', '{"city":"Paris"}'), ...chatEnd('tool_calls')])],
+    ['chat, a call in the older field', PATHS.chat, chatRoundOf, () => sse([said, chatOpen(0, 'antseed_lookup'), chatOpen(1, 'get_weather', '{"city":"Paris"}'), [null, chatEvent({ delta: { function_call: { name: 'antseed_lookup', arguments: '' } }, finish_reason: null })], [null, chatEvent({ delta: { function_call: { arguments: SECRET } }, finish_reason: null })], ...chatEnd('tool_calls')])],
+    ['chat, a name that comes after the arguments', PATHS.chat, chatRoundOf, () => sse([said, chatOpen(0, undefined, SECRET), chatOpen(0, 'antseed_lookup'), chatOpen(1, 'get_weather', '{"city":"Paris"}'), ...chatEnd('tool_calls')])],
+  ])('no part of a call of the agent\'s tool reaches the buyer: %s', async (_case, path, round, last) => {
+    for (const { text } of await lastAnswers(path, round(), last())) {
+      expect(text).not.toMatch(new RegExp(`${SECRET}|antseed_|call_1"|fc_1"|fc_x|function_call":`.replace('|call_1"', path === PATHS.chat ? '' : '|call_1"')));
+      expect(text).toContain('It is');
+      expect(text).toContain('get_weather');
+      expect(text).toContain('Paris');
+      expect(text).toMatch(/\[DONE\]\n\n$|"type":"(message_stop|response\.completed)"/);
+    }
+  });
+
+  it('text and an upstream\'s error next to a call of the agent\'s tool still reach the buyer', async () => {
+    const last = sse([said, chatOpen(0, 'antseed_lookup', SECRET), [null, 'plain note'], [null, chatEvent({ delta: { content: ' 42.' }, finish_reason: null })]]) + 'event: error\ndata: upstream dropped\n\n';
+    for (const { text } of await lastAnswers(PATHS.chat, chatRoundOf(), last)) {
+      expect(text).not.toMatch(new RegExp(`${SECRET}|antseed_`));
+      for (const part of ['It is', ' 42.', 'data: plain note', 'event: error\ndata: upstream dropped']) expect(text).toContain(part);
+    }
+  });
+
+  it('a chat call of the buyer\'s tool keeps one index when a call of the agent\'s comes between its parts', async () => {
+    const last = sse([said, chatOpen(1, 'get_weather', '{'), chatOpen(0, 'antseed_lookup', '{}'), chatPart({ index: 1, function: { arguments: '}' } }), chatOpen(2, 'get_time', '{}'), ...chatEnd('tool_calls')]);
+    for (const { text } of await lastAnswers(PATHS.chat, chatRoundOf(), last)) {
+      const parts = chunksIn(text).flatMap(({ choices }) => choices).flatMap(({ delta }) => delta.tool_calls ?? []);
+      expect(parts.map(({ index, function: { arguments: args } }) => [index, args])).toEqual([[0, '{'], [0, '}'], [1, '{}']]);
+      expect(text).not.toContain('antseed_');
+    }
+  });
+
+  it('a mixed chat answer whose usage shares an event with other lines costs every call', async () => {
+    const lines = ['note', JSON.stringify(chatEvent(null, { usage: { prompt_tokens: 500, completion_tokens: 20 } })), '[DONE]'];
+    const finish = [null, chatEvent({ delta: {}, finish_reason: 'tool_calls' })] as [null, unknown];
+    const calls = sse([said, chatOpen(0, 'antseed_lookup', '{}'), chatOpen(1, 'get_weather', '{}'), finish]);
+    const usage = `{"choices":[],"usage":\ndata: {"prompt_tokens":500,"completion_tokens":20}}`;
+    for (const end of [lines, ['note', usage, '[DONE]'], ['{"choices":[]}', usage, '[DONE]'], [lines[1]!, 'note', '[DONE]']]) {
+      const last = `${calls}${end.map((line) => `data: ${line}\n`).join('')}\n`;
+      for (const { rounds, text } of await lastAnswers(PATHS.chat, chatRoundOf(), last)) {
+        expect(usageIn(makeReq(PATHS.chat), encoder.encode(text))).toMatchObject({ inputTokens: 500 + rounds * 1000, outputTokens: 20 + rounds * 20 });
+        if (end.includes('note')) expect(text).toContain('data: note');
+        expect(text.match(/\[DONE\]/g)).toHaveLength(1);
+      }
+    }
+  });
+
+  it.each([
+    ['chat, null', PATHS.chat, () => chatCalls([{ ...wholeChat, args: ['null'] }], 'tool_calls')],
+    ['chat, a list', PATHS.chat, () => chatCalls([{ ...wholeChat, args: ['[]'] }], 'tool_calls')],
+    ['Responses, a list', PATHS.responses, () => endOnly('completed', [{ ...lookupCall, arguments: '[]' }])],
+    ['Responses, null', PATHS.responses, () => endOnly('completed', [{ ...lookupCall, arguments: 'null' }])],
+    ['Responses, an item in progress when the stream stops', PATHS.responses, () => sse([itemEvent('added', 0, { ...lookupCall, status: 'in_progress', arguments: '{}' })])],
+    ['Responses, an item that is only added when the stream stops', PATHS.responses, () => sse([itemEvent('added', 0, { ...lookupCall, arguments: '{}' })])],
+    ['Responses, an item in progress in an incomplete answer without a status', PATHS.responses, () => sse([itemEvent('added', 0, { ...lookupCall, status: 'in_progress', arguments: '{}' }), ['response.incomplete', { type: 'response.incomplete', response: { id: 'r1', usage: RESPONSES_USAGE } }]])],
+  ])('a call of the agent\'s tool without whole arguments does not run (%s)', async (_case, path, body) => {
+    lookup.mockClear();
+    const { inner, requests } = recording(scripted([{ body: body() }]));
+    const { body: returned } = await new AntAgentProvider(inner, withLookup).handleRequestStream!(makeReq(path), { onResponseStart: () => {}, onResponseChunk: () => {} });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(1);
+    expect(decoder.decode(returned)).not.toContain('antseed_');
+  });
+
+  it('two chat calls with one id go back to the model with a result each, and one that was cut off does not', async () => {
+    for (const [second, runs] of [[cutChat.args, 1], [wholeChat.args, 2]] as const) {
+      lookup.mockClear();
+      const { inner, requests } = recording(scripted([{ body: chatCalls([wholeChat, { ...wholeChat, index: 1, args: [...second] }], 'tool_calls') }, { body: chatAnswer }]));
+      await new AntAgentProvider(inner, withLookup).handleRequestStream!(makeReq(PATHS.chat), { onResponseStart: () => {}, onResponseChunk: () => {} });
+      expect(lookup).toHaveBeenCalledTimes(runs);
+      const messages = requests[1]!.messages as { role: string; tool_calls?: { function: { arguments: string } }[] }[];
+      expect(messages.find(({ tool_calls }) => tool_calls)!.tool_calls!.map((call) => call.function.arguments)).toEqual(Array(runs).fill('{"word":"answer"}'));
+      expect(messages.filter(({ role }) => role === 'tool')).toHaveLength(runs);
+    }
+  });
+
+  it('a chat stream keeps to data lines when a chunk names its type', async () => {
+    const typed = (text: string) => text.replaceAll('data: {', 'data: {"type":"chat.completion.chunk",');
+    const last = typed(sse([said, chatPart(chatTool), chatOpen(1, 'get_weather', '{}'), ...chatEnd('tool_calls')]));
+    for (const { text } of await lastAnswers(PATHS.chat, chatRoundOf(), last)) {
+      expect(text).not.toMatch(/^event:/m);
+      expect(text).toContain('get_weather');
+    }
+  });
+
   it('a late chat JSON answer without usage costs the same streamed as buffered, with the call of the agent\'s tool that the buyer does not see', async () => {
     const buyerCall = { id: 'call_2', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Paris"}' } };
     const hiddenCall = { ...chatTool, function: { name: 'antseed_load_knowledge', arguments: JSON.stringify({ name: 'facts '.repeat(200) }) } };

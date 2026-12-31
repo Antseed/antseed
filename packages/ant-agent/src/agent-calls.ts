@@ -1,0 +1,229 @@
+import { eventText, isFragment, isItem, readEvent, resultOf, type Item, type ReadText, type SseEvent } from './sse-parser.js';
+import { isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
+import { isFailureType, withPayload } from './usage.js';
+
+/** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. */
+interface Part { isAgents?: boolean; place?: number }
+
+/** How an event refers to a part. `keys` are what it is known by. */
+interface Reference { keys: string[]; at?: number; name?: unknown; isCall: boolean; isOpening: boolean }
+
+const isNumber = (value: unknown): value is number => typeof value === 'number';
+const idsOf = (...values: unknown[]): string[] => values.filter((value) => typeof value === 'string' && value !== '').map((value) => `id ${String(value)}`);
+const placeKey = (at: unknown): string[] => (isNumber(at) ? [`at ${at}`] : []);
+const callsOf = (delta: unknown): Item[] => (isItem(delta) && Array.isArray(delta.tool_calls) ? delta.tool_calls.filter(isItem) : []);
+
+/** The parts of one answer, in chat of one choice. */
+class AnswerParts {
+  hasAgentCall = false;
+  callsBuyerTool = false;
+  private readonly _parts = new Map<string, Part>();
+  private readonly _removed = new Set<number>();
+  private readonly _taken = new Set<number>();
+
+  knows(key: string): boolean {
+    return this._parts.has(key);
+  }
+
+  /** The part that an event refers to. A name decides whose call it is, whatever had the same index before. */
+  find({ keys, at, name, isCall, isOpening }: Reference): Part {
+    const known = keys.map((key) => this._parts.get(key)).filter((part) => part !== undefined);
+    const isAgents = isCall && typeof name === 'string' && name !== '' ? isInternal({ name }) : undefined;
+    let part = known.find((each) => each.isAgents) ?? known[0];
+    const isOther = isCall ? isAgents !== undefined && part?.isAgents !== undefined && part.isAgents !== isAgents : isOpening && part?.isAgents;
+    if (!part || isOther) {
+      // Arguments that name no call are the agent's as soon as they can be.
+      const guess = this.hasAgentCall ? true : this.callsBuyerTool ? false : undefined;
+      part = { isAgents: !isCall ? false : isOpening ? undefined : guess };
+    }
+    if (isAgents !== undefined) {
+      part.isAgents = isAgents;
+      this.callsBuyerTool ||= !isAgents;
+    }
+    if (part.isAgents) {
+      this.hasAgentCall = true;
+      if (at !== undefined) this._removed.add(at);
+    }
+    for (const key of keys) this._parts.set(key, part);
+    return part;
+  }
+
+  /** Where a part stands in what the buyer gets: fixed once its first event is sent. `isDense` counts the parts sent, else a part moves up by the agent's calls before it. */
+  placeOf(part: Part, at: number, isDense: boolean): number {
+    if (part.place === undefined) {
+      part.place = isDense ? this._taken.size : at - [...this._removed].filter((each) => each < at).length;
+      while (this._taken.has(part.place)) part.place += 1;
+      this._taken.add(part.place);
+    }
+    return part.place;
+  }
+}
+
+/**
+ * Takes the calls of the agent's tools out of a stream. What remains reads as one answer: the parts after such a call
+ * move up, and an answer that ended only to call the agent's tools has just ended. A call can be named after its first
+ * events, so these wait for the name, with all that follows them. One that never gets a name is dropped, and so are
+ * arguments that can't be told from those of an agent's call.
+ */
+export class AgentCallFilter {
+  private readonly _answers = new Map<unknown, AnswerParts>();
+  private readonly _waiting: { event: ReadText; parts: Map<Item, Part> }[] = [];
+  private _hasUnreadableCall = false;
+
+  constructor(private readonly _format: RequestFormat) {}
+
+  /** Whether the stream called one of the agent's tools so far. */
+  get hasAgentCall(): boolean {
+    return this._hasUnreadableCall || [...this._answers.values()].some((answer) => answer.hasAgentCall);
+  }
+
+  /** What the buyer may see of `event` and of the events that waited for it. */
+  push(event: string): ReadText[] {
+    const read = readEvent(event);
+    this._hasUnreadableCall ||= this._namesAgentTool(read);
+    this._waiting.push({ event: { text: event, read }, parts: new Map(read.payloads.flatMap((payload) => this._partsOf(payload))) });
+    return this._release(false);
+  }
+
+  /** What is left at the end of the stream. */
+  flush(): ReadText[] {
+    return this._release(true);
+  }
+
+  private _release(isEnded: boolean): ReadText[] {
+    const released: ReadText[] = [];
+    while (this._waiting.length > 0) {
+      const { event, parts } = this._waiting[0]!;
+      if (!isEnded && [...parts.values()].some(({ isAgents }) => isAgents === undefined)) break;
+      this._waiting.shift();
+      released.push(...this._shown(event, parts));
+    }
+    return released;
+  }
+
+  private _answer(choice?: unknown): AnswerParts {
+    const answer = this._answers.get(choice) ?? new AnswerParts();
+    this._answers.set(choice, answer);
+    return answer;
+  }
+
+  private _namesAgentTool({ unreadable }: SseEvent): boolean {
+    return unreadable.includes(`"name":"${TOOL_PREFIX}`) || unreadable.includes(`"name": "${TOOL_PREFIX}`);
+  }
+
+  /** The parts that a payload tells of, each with the object that does. */
+  private _partsOf(payload: Item): [Item, Part][] {
+    if (this._format === 'openai') {
+      return (Array.isArray(payload.choices) ? payload.choices.filter(isItem) : []).flatMap(({ index: choice, delta }): [Item, Part][] => {
+        const answer = this._answer(choice);
+        const older = isItem(delta) && isItem(delta.function_call) ? delta.function_call : undefined;
+        return [
+          ...callsOf(delta).map((call): [Item, Part] => {
+            const at = isNumber(call.index) ? call.index : undefined;
+            const name = isItem(call.function) ? call.function.name : undefined;
+            // Two calls can share an id, so the index goes first.
+            const keys = at === undefined ? idsOf(call.id) : placeKey(at);
+            return [call, answer.find({ keys, at, name, isCall: true, isOpening: keys.length > 0 })];
+          }),
+          ...(older ? [[older, answer.find({ keys: ['older field'], name: older.name, isCall: true, isOpening: false })] satisfies [Item, Part]] : []),
+        ];
+      });
+    }
+    const reference = this._format === 'anthropic' ? this._blockIn(payload) : this._itemIn(payload);
+    return reference ? [[payload, this._answer().find(reference)]] : [];
+  }
+
+  private _blockIn({ type, index, content_block: block, delta }: Item): Reference | undefined {
+    if (type !== 'content_block_start' && type !== 'content_block_delta' && type !== 'content_block_stop') return undefined;
+    const at = isNumber(index) ? index : undefined;
+    const isOpening = type === 'content_block_start';
+    const isCall = isOpening ? isItem(block) && (block.type === 'tool_use' || isInternal(block)) : type === 'content_block_stop' ? at === undefined : isItem(delta) && delta.type === 'input_json_delta';
+    return { keys: placeKey(at), at, name: isItem(block) ? block.name : undefined, isCall, isOpening };
+  }
+
+  private _itemIn(payload: Item): Reference | undefined {
+    const { output } = resultOf(payload);
+    const isCallItem = (item: Item): boolean => item.type === 'function_call' || isInternal(item);
+    // The whole output can be the first to name a call.
+    for (const [at, item] of (Array.isArray(output) ? output : []).entries()) {
+      if (!isItem(item) || !isCallItem(item)) continue;
+      const ids = idsOf(item.id, item.call_id);
+      const keys = ids.some((id) => this._answer().knows(id)) ? ids : [...ids, ...placeKey(at)];
+      this._answer().find({ keys, name: item.name, isCall: true, isOpening: true });
+    }
+    const item = isItem(payload.item) ? payload.item : undefined;
+    const at = isNumber(payload.output_index) ? payload.output_index : undefined;
+    const isCall = item ? isCallItem(item) : isInternal(payload) || (typeof payload.type === 'string' && payload.type.startsWith('response.function_call_arguments.'));
+    const keys = [...placeKey(at), ...idsOf(item?.id, item?.call_id, payload.item_id, payload.call_id)];
+    return isCall || keys.length > 0 ? { keys, at, name: (item ?? payload).name, isCall, isOpening: item !== undefined } : undefined;
+  }
+
+  private _shown({ text, read }: ReadText, parts: Map<Item, Part>): ReadText[] {
+    const { data, names, payload, payloads } = read;
+    if (payloads.length === 0) {
+      // A cut-off event may be a part of the agent's call. Plain text and errors are not.
+      const isAgents = this._namesAgentTool(read) || (this.hasAgentCall && data.some(isFragment) && !names.some(isFailureType));
+      return isAgents ? [] : [{ text, read }];
+    }
+    const shown = payloads.map((each) => (this._format === 'openai' ? this._shownChunk(each, parts) : this._shownPayload(each, parts.get(each))));
+    if (shown.every((each, index) => each === payloads[index]) && !this._namesAgentTool(read)) return [{ text, read }];
+    const texts = payload && shown[0] ? [withPayload(text, shown[0])] : [
+      ...shown.filter(isItem).map((each) => eventText(this._format !== 'openai' && typeof each.type === 'string' ? each.type : null, each)),
+      ...(data.includes('[DONE]') ? ['data: [DONE]\n\n'] : []),
+    ];
+    return texts.map((each) => ({ text: each, read: readEvent(each) }));
+  }
+
+  /** A chat chunk without the agent's calls. Undefined if it had nothing else. */
+  private _shownChunk(payload: Item, parts: Map<Item, Part>): Item | undefined {
+    if (!Array.isArray(payload.choices)) return payload;
+    const before = payload.choices as unknown[];
+    const choices = before.map((choice) => {
+      if (!isItem(choice)) return choice;
+      const answer = this._answer(choice.index);
+      const { tool_calls: _calls, function_call: older, ...rest } = isItem(choice.delta) ? choice.delta : {};
+      const calls = callsOf(choice.delta);
+      const left = calls.flatMap((call) => {
+        const part = parts.get(call)!;
+        if (part.isAgents !== false) {
+          answer.hasAgentCall = true;
+          return [];
+        }
+        const place = isNumber(call.index) ? answer.placeOf(part, call.index, true) : undefined;
+        return [place === undefined || place === call.index ? call : { ...call, index: place }];
+      });
+      const hidesOlder = isItem(older) && parts.get(older)!.isAgents !== false;
+      answer.hasAgentCall ||= hidesOlder;
+      const endsForAgent = answer.hasAgentCall && !answer.callsBuyerTool && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call');
+      if (!endsForAgent && !hidesOlder && left.length === calls.length && left.every((call, index) => call === calls[index])) return choice;
+      const delta = { ...rest, ...(left.length > 0 ? { tool_calls: left } : {}), ...(older !== undefined && !hidesOlder ? { function_call: older } : {}) };
+      return { ...choice, delta, finish_reason: endsForAgent ? 'stop' : choice.finish_reason };
+    });
+    if (choices.every((choice, index) => choice === before[index])) return payload;
+    const isEmpty = (choice: unknown): boolean => isItem(choice) && !choice.finish_reason && !choice.error && Object.values(choice.delta ?? {}).every((value) => value === null || value === '');
+    return !isItem(payload.usage) && !payload.error && choices.every(isEmpty) ? undefined : { ...payload, choices };
+  }
+
+  /** A payload of a Messages or Responses stream without the agent's calls. Undefined if it is a part of one. */
+  private _shownPayload(payload: Item, part: Part | undefined): Item | undefined {
+    const answer = this._answer();
+    if (part && part.isAgents !== false) {
+      answer.hasAgentCall = true;
+      return undefined;
+    }
+    const position = this._format === 'anthropic' ? 'index' : 'output_index';
+    const at = payload[position];
+    if (part && isNumber(at)) {
+      const place = answer.placeOf(part, at, false);
+      return place === at ? payload : { ...payload, [position]: place };
+    }
+    if (this._format === 'openai-responses') {
+      const result = resultOf(payload);
+      const stripped = stripInternalToolCalls(result, this._format);
+      if (stripped === result) return payload;
+      return result === payload ? stripped : { ...payload, response: stripped };
+    }
+    const endsForAgent = answer.hasAgentCall && !answer.callsBuyerTool && isItem(payload.delta) && payload.delta.stop_reason === 'tool_use';
+    return endsForAgent ? { ...payload, delta: { ...(payload.delta as Item), stop_reason: 'end_turn' } } : payload;
+  }
+}
