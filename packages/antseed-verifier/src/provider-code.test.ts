@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { APPROVED_PROVIDERS } from './approved-providers.js'
 import { decodeTeeTdxEvidence, encodeTeeTdxEvidence } from './caps/tee-tdx.js'
 import { checkProviderCode, withProviderCode, type ProviderCodeRule, type PublishedReleaseRule, type SignedReleaseRule } from './provider-code.js'
-import { PHALA_SIGNED, ZERO_G_COMPOSE, ZERO_G_IMAGE, bootOf, publicBoot, zeroGApp, type ProviderBoot } from './provider-code.fixture.js'
+import { PHALA_APP_ESCAPED, PHALA_SIGNED, ZERO_G_COMPOSE, ZERO_G_IMAGE, bootOf, publicBoot, zeroGApp, type ProviderBoot } from './provider-code.fixture.js'
 
 vi.mock('./image-provenance.js', async (original) => (await import('./provider-code.fixture.js')).forTestDeployments(await original()))
 
@@ -34,6 +34,12 @@ describe('a signed release (Phala)', () => {
     expect(await run(signed, { ...boot, appCompose: changed })).toEqual(fails(/not the one the provider booted/))
     const forged = tampered(boot.code.record, PHALA_SIGNED, sha256(changed))
     expect(await run(signed, { ...bootOf(changed), code: { record: forged } })).toHaveProperty('error')
+  })
+
+  it('accepts a signed deployment file however its JSON is written', async () => {
+    expect(PHALA_APP_ESCAPED).not.toBe(boot.appCompose)
+    expect(JSON.parse(PHALA_APP_ESCAPED)).toEqual(JSON.parse(boot.appCompose))
+    expect(await run(signed, { ...bootOf(PHALA_APP_ESCAPED), code: boot.code })).toHaveProperty('runs')
   })
 
   it('refuses a record from another signer, of another kind or before the cutoff', async () => {
@@ -213,6 +219,30 @@ describe('withProviderCode (seller)', () => {
     expect(log).toHaveBeenCalledWith('still looking it up')
     release()
     expect(decodeTeeTdxEvidence(await withProviderCode(evidence, {}, log, { fetchImpl: slow })).code).toBeDefined()
+  })
+
+  it('finds a release that is not on the first page', async () => {
+    const composeFile = `# older\n${ZERO_G_COMPOSE}`
+    const boot = { ...publicBoot(zeroG), ...bootOf(zeroGApp(composeFile)) }
+    const page = (tag: string, digest: string) => Array.from({ length: 30 }, () => ({ tag_name: tag, draft: false, assets: [{ name: published.asset, digest }] }))
+    const fetchImpl = web(boot, {
+      'page=1': () => answer(page('newer', 'sha256:0')),
+      'page=2': () => answer(page('older', `sha256:${sha256(composeFile)}`)),
+    })
+    const out = await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, vi.fn(), { fetchImpl })
+    expect(decodeTeeTdxEvidence(out).code).toMatchObject({ release: 'older' })
+  })
+
+  it('keeps the proofs of recent boots only', async () => {
+    const boots = Array.from({ length: 80 }, () => publicBoot(zeroG))
+    const prove = async (boot: ProviderBoot) => {
+      const fetchImpl = web(boot)
+      expect(decodeTeeTdxEvidence(await withProviderCode(evidenceFor(boot, zeroG.origins[0]!), {}, vi.fn(), { fetchImpl })).code).toBeDefined()
+      return fetchImpl.mock.calls.filter(([url]) => String(url) === published.appComposeUrl).length
+    }
+    for (const boot of boots) expect(await prove(boot)).toBe(1)
+    expect(await prove(boots.at(-1)!)).toBe(0)
+    expect(await prove(boots[0]!)).toBe(1)
   })
 
   it('never fails the round: a bad answer or a short quote leaves the evidence as it is', async () => {

@@ -67,18 +67,21 @@ export interface ProviderCodeEvidence {
 
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
 
-/** The compose file inside a deployment file, and the hash of everything around it. */
-function splitAppCompose(appCompose: string): { composeFile: string; settings: string; initScripts: string[] } {
+/** The compose file inside a deployment file, and its init scripts. */
+function readAppCompose(appCompose: string): { composeFile: string; initScripts: string[] } {
   const app: unknown = JSON.parse(appCompose)
   if (!isObj(app) || typeof app['docker_compose_file'] !== 'string') throw new Error('the deployment file has no compose file')
-  const composeFile = app['docker_compose_file']
-  // Cut out of the text, not out of the parsed object, so that nothing in the file escapes the hash.
-  const around = appCompose.split(JSON.stringify(composeFile))
-  if (around.length !== 2) throw new Error('the deployment file does not hold its compose file once')
   const init = app['init_script'] ?? []
   const initScripts = typeof init === 'string' ? [init] : init
   if (!Array.isArray(initScripts) || !initScripts.every((s): s is string => typeof s === 'string')) throw new Error('the deployment file has a malformed init_script')
-  return { composeFile, settings: sha256(around.join('""')), initScripts }
+  return { composeFile: app['docker_compose_file'], initScripts }
+}
+
+/** The hash of everything around the compose file. Cut out of the text, not out of the parsed object, so that nothing in the file escapes it. */
+function settingsHash(appCompose: string, composeFile: string): string {
+  const around = appCompose.split(JSON.stringify(composeFile))
+  if (around.length !== 2) throw new Error('the deployment file does not hold its compose file once')
+  return sha256(around.join('""'))
 }
 
 const PINNED_IMAGE = /^([a-z0-9][a-z0-9._/:-]*?)(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?@sha256:([0-9a-f]{64})$/
@@ -132,12 +135,12 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
     const app = measuredAppFromEventLog(eventLog, rtmr3)
     if ('error' in app) return app
     if (sha256(appCompose) !== app.composeHash) return { error: 'the deployment file is not the one the provider booted' }
-    const { composeFile, settings, initScripts } = splitAppCompose(appCompose)
+    const { composeFile, initScripts } = readAppCompose(appCompose)
     if (initScripts.map(sha256).join() !== app.initScriptHashes.join()) return { error: 'the provider ran init scripts that are not in its deployment file' }
 
     if (rule.kind === 'signed-release') return { runs: await verifyRecord(rule, code['record'], app.composeHash) }
     if (rule.kind !== 'published-release') return { error: 'unknown code rule' }
-    if (!rule.settings.includes(settings)) return { error: 'the start scripts or settings around the compose file were not reviewed' }
+    if (!rule.settings.includes(settingsHash(appCompose, composeFile))) return { error: 'the start scripts or settings around the compose file were not reviewed' }
     const built = await verifyRecord(rule, code['record'], promptImage(composeFile, rule))
     const release = code['release']
     if (typeof release !== 'string' || !release) return { error: `the compose file is in no GitHub release of ${rule.repository}` }
@@ -149,8 +152,10 @@ export async function checkProviderCode(rule: ProviderCodeRule, evidence: Provid
 
 const FETCH_TIMEOUT_MS = 10_000
 const MAX_FILE_BYTES = 512 * 1024
-/** 30 releases, with their notes. */
+/** A page of releases, with their notes. */
 const MAX_RELEASES_BYTES = 2 * 1024 * 1024
+const RELEASES_PER_PAGE = 30
+const MAX_RELEASE_PAGES = 5
 /** A replica that didn't answer, or another one that did, is asked again after this. */
 const RETRY_AFTER_MS = 60_000
 async function fetchText(url: string, fetchImpl: typeof fetch): Promise<string> {
@@ -160,11 +165,15 @@ async function fetchText(url: string, fetchImpl: typeof fetch): Promise<string> 
 
 /** The tag of the published GitHub release that holds a file with this name and hash. */
 async function releaseWith(rule: PublishedReleaseRule, hash: string, fetchImpl: typeof fetch): Promise<string> {
-  const releases = await githubJson(`${rule.repository}/releases?per_page=30`, fetchImpl, MAX_RELEASES_BYTES)
-  const release = (Array.isArray(releases) ? releases : []).find((r) => isObj(r) && r['draft'] === false && Array.isArray(r['assets'])
-    && r['assets'].some((a) => isObj(a) && a['name'] === rule.asset && a['digest'] === `sha256:${hash}`))
-  if (!isObj(release) || typeof release['tag_name'] !== 'string') throw new Error(`the compose file is in no GitHub release of ${rule.repository}`)
-  return release['tag_name']
+  for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+    const releases = await githubJson(`${rule.repository}/releases?per_page=${RELEASES_PER_PAGE}&page=${page}`, fetchImpl, MAX_RELEASES_BYTES)
+    if (!Array.isArray(releases)) break
+    const release: unknown = releases.find((r) => isObj(r) && r['draft'] === false && Array.isArray(r['assets'])
+      && r['assets'].some((a) => isObj(a) && a['name'] === rule.asset && a['digest'] === `sha256:${hash}`))
+    if (isObj(release) && typeof release['tag_name'] === 'string') return release['tag_name']
+    if (releases.length < RELEASES_PER_PAGE) break
+  }
+  throw new Error(`the compose file is in no recent GitHub release of ${rule.repository}`)
 }
 
 /** The record GitHub holds for a digest that passes the rule. It can hold others too, for example of a rebuild from another branch. */
@@ -197,7 +206,7 @@ async function collectProof(rule: ProviderCodeRule, rtmr3: Uint8Array, report: {
   const app = measuredAppFromEventLog(eventLog, rtmr3)
   if ('error' in app) throw new Error(app.error)
 
-  const { composeFile } = splitAppCompose(appCompose)
+  const { composeFile } = readAppCompose(appCompose)
   const fileHash = sha256(composeFile)
   const digest = rule.kind === 'signed-release' ? app.composeHash : promptImage(composeFile, rule)
   const [record, release] = await Promise.all([

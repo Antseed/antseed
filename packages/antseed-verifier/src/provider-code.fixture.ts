@@ -16,6 +16,8 @@ const deployment = (composeFile: string, over: Record<string, unknown> = {}) => 
   manifest_version: '3', runner: 'docker-compose', docker_compose_file: composeFile, allowed_envs: ['TEST_TOKEN'], init_script: [], ...over,
 })
 export const PHALA_APP = deployment('services:\n  gateway:\n    image: ghcr.io/example/launcher\n')
+/** The same file with its slashes escaped, which is valid JSON that JSON.stringify never writes. */
+export const PHALA_APP_ESCAPED = PHALA_APP.replaceAll('/', '\\/')
 export function zeroGApp(composeFile = ZERO_G_COMPOSE): string {
   return deployment(composeFile, { init_script: ['echo init'], pre_launch_script: 'echo pre-launch' })
 }
@@ -33,7 +35,7 @@ export function forTestDeployments(real: typeof provenance): typeof provenance {
   }
   return {
     ...real,
-    subjectDigests: (statement, name) => real.subjectDigests(statement, name).map((digest) => (digest === PHALA_SIGNED ? sha256(PHALA_APP) : digest)),
+    subjectDigests: (statement, name) => real.subjectDigests(statement, name).flatMap((digest) => (digest === PHALA_SIGNED ? [sha256(PHALA_APP), sha256(PHALA_APP_ESCAPED)] : [digest])),
   }
 }
 

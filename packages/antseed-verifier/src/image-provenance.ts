@@ -225,15 +225,26 @@ async function fetchImageBuild(digest: string, fetchImpl: typeof fetch): Promise
   return record
 }
 
+/** Lookups kept. The least recently used one goes first: a provider's proof has a new key after each of its boots. */
+const MAX_REMEMBERED = 64
 const cache = new Map<string, { at: number; value: Promise<unknown> }>()
 
 /** Look something up once and keep it; a failed lookup is remembered for a while, then tried again. */
 export async function remember<T>(key: string, lookup: () => Promise<T>, now = Date.now(), retryAfterMs = RETRY_AFTER_MS): Promise<T> {
   const hit = cache.get(key)
-  if (hit && (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false)))) return hit.value as Promise<T>
+  if (hit) {
+    cache.delete(key)
+    cache.set(key, hit)
+    if (now - hit.at < retryAfterMs || (await hit.value.then(() => true, () => false))) return hit.value as Promise<T>
+  }
   const value = lookup()
   value.catch(() => undefined)
+  cache.delete(key)
   cache.set(key, { at: now, value })
+  for (const oldest of cache.keys()) {
+    if (cache.size <= MAX_REMEMBERED) break
+    cache.delete(oldest)
+  }
   return value
 }
 
