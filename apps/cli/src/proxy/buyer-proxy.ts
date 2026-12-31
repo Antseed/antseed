@@ -31,6 +31,7 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
+  mayChargeForResponse,
   computeTrustScore,
   decodeSweepRequest,
   decodeTransferRequest,
@@ -6618,7 +6619,9 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, rateLimitRetriesSkipped }: {
+      { sellerReply, telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, rateLimitRetriesSkipped }: {
+        /** All of the seller's own reply, before any translation: what it may charge for. */
+        sellerReply: SerializedHttpResponse
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6648,9 +6651,9 @@ export class BuyerProxy {
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       // A busy seller waiting for its retry is asked whether or not the one comparison seller was, but
-      // after an empty answer only when the buyer pays nothing for the seller's own reply (`telemetry` is of that).
+      // after an empty answer only when the seller cannot charge for it.
       const anotherSeller = extraAttempt || retryWaiting
-      const billed = telemetry.estimatedCostUsd !== 0
+      const billed = (retryWaiting || holdsReply) && mayChargeForResponse(selectedPeer, requestForPeer, sellerReply)
       const asksBusySeller = retryWaiting && !billed
       const retryEmptyAnswer = emptyAutoRoutedAnswer && (retryWaiting ? asksBusySeller : extraAttempt)
       // The seller may have charged for a 2xx that said it failed: only after an empty one is another seller asked.
@@ -7103,7 +7106,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, rateLimitRetriesSkipped,
+          sellerReply: { ...response, body: fullBody() }, telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, rateLimitRetriesSkipped,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -7176,7 +7179,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, rateLimitRetriesSkipped,
+          sellerReply: upstreamResponse, telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, rateLimitRetriesSkipped,
         })
       }
     } catch (err) {

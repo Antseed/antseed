@@ -36,7 +36,7 @@ import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
-import { parseResponseUsage } from './response-usage.js';
+import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
 import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
@@ -52,6 +52,51 @@ import {
   type FinalUnitBillingResult,
 } from './unit-billing.js';
 import { AntseedRequestError, buyerFault, faultCodeOf, peerFault } from './errors.js';
+
+/** What a seller may charge for an answer, in USDC base units (see `responseCharge`). */
+export interface ResponseCharge {
+  /** The usage the answer reports, or the estimate it is billed by. */
+  reportedUsage: ResponseUsage;
+  /** `reportedUsage` within what the request can honestly have used (`boundedUsage`). */
+  usage: ResponseUsage;
+  tokenCostUsdc: bigint;
+  /** Tokens and units together. */
+  costUsdc: bigint;
+  /** What an older seller may charge instead, when it reads the same usage higher. */
+  olderSellerCostUsdc?: bigint;
+}
+
+/**
+ * What the seller may charge for an answer sent at `pricing`. The payment records are made from it,
+ * and `mayChargeForResponse` answers from it, so routing never takes an answer for unpaid that is charged.
+ */
+export function responseCharge(
+  response: SerializedHttpResponse,
+  { pricing, requestBody, elapsedMs, unitBilling }: {
+    pricing: ServicePricing | null | undefined;
+    requestBody?: Uint8Array;
+    elapsedMs?: number;
+    unitBilling?: FinalUnitBillingResult | null;
+  },
+): ResponseCharge {
+  const reportedUsage = unitBilling?.tokenUsage
+    ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+  const maxOutputTokens = requestBody ? requestedMaxOutputTokens(requestBody) : 0;
+  const bounded = (usage: ResponseUsage): ResponseUsage =>
+    requestBody ? boundedUsage(usage, requestBody.length, elapsedMs, maxOutputTokens) : usage;
+  const priced = (usage: ResponseUsage): bigint =>
+    pricing ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens) : 0n;
+  const usage = bounded(reportedUsage);
+  const tokenCostUsdc = priced(usage);
+  const costUsdc = tokenCostUsdc + (unitBilling?.costUsdc ?? 0n);
+  // A seller on an older release adds `prompt_tokens_details.cached_tokens` beside `input_tokens`
+  // on top of the input. Its charge for such an answer is judged by its own reading, the higher
+  // one, so mixed versions keep working; a current seller bills the lower one.
+  const olderCost = !unitBilling && requestBody
+    ? priced(bounded(usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage))
+    : 0n;
+  return { reportedUsage, usage, tokenCostUsdc, costUsdc, ...(olderCost > costUsdc ? { olderSellerCostUsdc: olderCost } : {}) };
+}
 
 export interface BuyerNegotiatorConfig {
   /**
@@ -1312,12 +1357,12 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const reportedUsage = unitBilling?.tokenUsage
-      ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
-    const maxOutputTokens = requestBody ? requestedMaxOutputTokens(requestBody) : 0;
-    const usage = requestBody
-      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, maxOutputTokens)
-      : reportedUsage;
+    const pricing = sentPricing !== undefined
+      ? sentPricing
+      : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
+    const { reportedUsage, usage, tokenCostUsdc, costUsdc, olderSellerCostUsdc } = responseCharge(response, {
+      pricing, requestBody, elapsedMs, unitBilling,
+    });
     if (usage !== reportedUsage) {
       debugWarn(
         `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... reported in=${reportedUsage.inputTokens} out=${reportedUsage.outputTokens} ` +
@@ -1330,28 +1375,6 @@ export class BuyerPaymentNegotiator {
           reason: `reported ${reportedUsage.inputTokens} in / ${reportedUsage.outputTokens} out tokens; at most ${usage.inputTokens} / ${usage.outputTokens} possible`,
         });
       }
-    }
-    const pricing = sentPricing !== undefined
-      ? sentPricing
-      : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
-    const tokenCostUsdc = pricing
-      ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
-      : 0n;
-    const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
-    const costUsdc = tokenCostUsdc + unitCostUsdc;
-    // A seller on an older release adds `prompt_tokens_details.cached_tokens` beside `input_tokens`
-    // on top of the input. Its charge for such an answer is judged by its own reading, the higher
-    // one, so mixed versions keep working; a current seller bills the lower one.
-    let olderSellerCostUsdc: bigint | undefined;
-    if (pricing && !unitBilling && requestBody) {
-      const olderUsage = boundedUsage(
-        usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage,
-        requestBody.length,
-        elapsedMs,
-        maxOutputTokens,
-      );
-      const olderCost = computeCostUsdc(olderUsage.freshInputTokens, olderUsage.outputTokens, pricing, olderUsage.cachedInputTokens);
-      if (olderCost > costUsdc) olderSellerCostUsdc = olderCost;
     }
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
 
@@ -1386,7 +1409,7 @@ export class BuyerPaymentNegotiator {
 
     debugLog(
       `[BuyerNegotiator] Estimated cost for ${peer.peerId.slice(0, 12)}...: ` +
-      `cost=${costUsdc} token=${tokenCostUsdc} unit=${unitCostUsdc} (in=${usage.freshInputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens})`,
+      `cost=${costUsdc} token=${tokenCostUsdc} unit=${costUsdc - tokenCostUsdc} (in=${usage.freshInputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens})`,
     );
 
     this._bpm.recordAndPersistTokens(peer.peerId, usage.inputTokens, usage.outputTokens);

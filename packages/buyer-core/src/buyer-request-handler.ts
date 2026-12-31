@@ -17,7 +17,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import { responseCharge, type BuyerPaymentNegotiator, type SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -29,7 +29,7 @@ import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
-import { isUnitBilledProtocol } from './unit-billing.js';
+import { captureUnitBillingContext, computeFinalUnitBilling, isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
@@ -1654,6 +1654,43 @@ export function isRequestFreeByPrice(
   const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
   if (videoRoute && !billingRoute?.unitModel) return false;
   return freeByPrice;
+}
+
+/**
+ * Whether the seller may charge for its own `response` (before any translation) to `request`, as sent
+ * to `peer`: by the price `BuyerRequestHandler.sendRequest` sent it for, and by either reading of its
+ * usage that the payment code accepts. True when the buyer cannot tell: it holds no price for the peer,
+ * the units delivered cannot be priced, or it is a video, whose job is charged on delivery. No time
+ * bound is applied to the usage: that only lowers a charge, never to nothing.
+ */
+export function mayChargeForResponse(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+  response: SerializedHttpResponse,
+): boolean {
+  if (response.statusCode >= 400 || isCoveredByFreeAllowance(response)) return false;
+  const { routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
+  if (videoRoute) return true;
+  if (freeByPrice) return false;
+  const pricing = sentTokenPricing(peer, request, routedService, billingRoute);
+  if (!pricing && !billingRoute?.unitModel) return true;
+  try {
+    const unitBilling = billingRoute?.unitModel ? finalUnitBilling(request, response, billingRoute, billingRoute.unitModel) : null;
+    const { costUsdc, olderSellerCostUsdc = 0n } = responseCharge(response, { pricing, requestBody: request.body, unitBilling });
+    return costUsdc > 0n || olderSellerCostUsdc > 0n;
+  } catch {
+    return true;
+  }
+}
+
+function finalUnitBilling(
+  request: SerializedHttpRequest,
+  response: SerializedHttpResponse,
+  route: SelectedBillingRoute,
+  unitModel: NonNullable<SelectedBillingRoute['unitModel']>,
+): ReturnType<typeof computeFinalUnitBilling> {
+  const { context, requestFacts } = captureUnitBillingContext({ ...route, request });
+  return computeFinalUnitBilling(unitModel, context, response, requestFacts);
 }
 
 /** Fallback gate when no billing route could be resolved for the service. */

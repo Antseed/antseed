@@ -701,6 +701,7 @@ describe('HttpRelay', () => {
       ['answers 503', () => [new Response('{}', { status: 503 }), new Response('{}', { status: 503 })]],
       ['cannot be reached', () => [new Error('refused'), new Error('refused')]],
       ['lacks the model', () => [new Response('{}', { status: 404 })]],
+      ['answers 429 after its own retry', () => [new Response('{}', { status: 503 }), new Response('{}', { status: 429, headers: { 'retry-after': '30' } })]],
     ])('is the answer when the backup upstream %s', async (_name, backup) => {
       expect(await answerOf(withBackup, toBuyer, [limited(), ...backup()]))
         .toEqual({ status: 429, skipped: '1', retryAfter: '7', body: '{"error":"primary limited"}' });
@@ -711,6 +712,12 @@ describe('HttpRelay', () => {
       ['refuses the request itself', () => new Response('{}', { status: 400 }), 400],
     ])('is dropped when the backup upstream %s', async (_name, backup, status) => {
       expect(await answerOf(withBackup, toBuyer, [limited(), backup()])).toMatchObject({ status, skipped: undefined });
+    });
+
+    it('gives way to a backup upstream\'s 429 whose retries were left to the buyer too', async () => {
+      const backup = new Response('{"error":"backup limited"}', { status: 429, headers: { 'retry-after': '3' } });
+      expect(await answerOf(withBackup, toBuyer, [limited(), backup]))
+        .toEqual({ status: 429, skipped: '1', retryAfter: '3', body: '{"error":"backup limited"}' });
     });
 
     it('is not kept for a buyer that leaves the retries to the relay: the last upstream answers', async () => {

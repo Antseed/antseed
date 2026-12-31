@@ -419,7 +419,7 @@ export class HttpRelay {
             }
             continue;
           }
-          if (attempt.response.status !== 429 && FAILOVER_STATUS_CODES.has(attempt.response.status) && await deliverSkipped429()) return;
+          if (!attempt.skipped429Retries && FAILOVER_STATUS_CODES.has(attempt.response.status) && await deliverSkipped429()) return;
           if (!isStreamingAttempt(attempt)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.

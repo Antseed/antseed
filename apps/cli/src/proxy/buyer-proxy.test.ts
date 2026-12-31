@@ -11907,6 +11907,39 @@ for (const [name, { reply, withThird }, expected] of [
   })
 }
 
+// What the payment code charges for B's empty answer, not what the price headers show for it.
+const allCachedUsage = { input_tokens: 1_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 1_000 } }
+for (const [name, { defaults, service, usage, provider }, attempts] of [
+  ['a mixed-case provider with free defaults prices the service', { provider: 'OpenAI', defaults: 0, service: { inputUsdPerMillion: 1, outputUsdPerMillion: 2.4 }, usage: paidEmptyAnswer.usage }, ['busy', 'empty']],
+  ['a mixed-case provider with paid defaults offers the service free', { provider: 'OpenAI', defaults: 1, service: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, usage: paidEmptyAnswer.usage }, ['busy', 'empty', 'busy']],
+  ['an older seller reads all-cached input as fresh', { provider: 'openai', defaults: 1, service: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }, usage: allCachedUsage }, ['busy', 'empty']],
+  ['every reading of all-cached input is free', { provider: 'openai', defaults: 1, service: { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }, usage: { prompt_tokens: 1_000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 1_000 } } }, ['busy', 'empty', 'busy']],
+] as const) {
+  test(`a rate-limited seller is asked again only after an empty 200 the payment code charges nothing for: ${name}`, async () => {
+    // Two sellers at the same prices, named by the order asked.
+    const { cheap, pricier } = makeModelSellers()
+    for (const seller of [cheap, pricier]) {
+      seller.providers = [provider]
+      seller.defaultInputUsdPerMillion = defaults
+      seller.defaultOutputUsdPerMillion = defaults
+      seller.providerPricing = { [provider]: { defaults: { inputUsdPerMillion: defaults, outputUsdPerMillion: defaults }, services: { 'gpt-5': service } } }
+      seller.providerServiceApiProtocols = { [provider]: { services: { 'gpt-5': ['openai-chat-completions'] } } }
+    }
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const asked: string[] = []
+    let firstAsked: string | null = null
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      firstAsked ??= peer.peerId
+      asked.push(peer.peerId === firstAsked ? 'busy' : 'empty')
+      if (peer.peerId !== firstAsked) return jsonResponse(request.requestId, 200, { ...answer(''), usage })
+      return asked.length === 1 ? tooManyRequests(request.requestId, '0', 'rate_limited') : jsonResponse(request.requestId, 200, answer('served'))
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(asked, attempts)
+  })
+}
+
 test('a paid empty answer on a busy seller\'s retry ends the request with the held refusal, not another busy seller', async () => {
   const { cheap, pricier, extra } = makeModelSellers()
   const peers = [cheap, pricier, extra]
