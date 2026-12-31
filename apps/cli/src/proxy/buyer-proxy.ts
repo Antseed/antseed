@@ -113,6 +113,7 @@ import {
   substituteRoutedModelAlias,
   overrideRoutedModelInBody,
   rewriteRoutedServiceInBody,
+  withBilledService,
   withProviderHeader,
   ROUTED_MODEL_ALIAS,
   SYSTEM_PROXY_SOURCE_HEADER,
@@ -6466,7 +6467,7 @@ export class BuyerProxy {
           }))
         }
       }
-      if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
+      if (!peerAllowedByPolicy(policyRouter, withBilledService(pinnedPolicyRequest, pinnedServiceId), selectedPeer)) {
         log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
         return dispatchFailure(502, { 'content-type': 'text/plain' },
           `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

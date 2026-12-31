@@ -340,6 +340,23 @@ export function withProviderHeader(request: SerializedHttpRequest, provider: str
   return { ...request, headers }
 }
 
+/**
+ * `request` as the buyer's router must read it to price it: the router takes the service from the
+ * `model` of a JSON body alone, while billing takes it from `service` first, and from forms. It names
+ * the service billing reads, else `serviceId`. Only for that check, never to be sent.
+ */
+export function withBilledService(request: SerializedHttpRequest, serviceId: string | null): SerializedHttpRequest {
+  const service = requestService(request) ?? serviceId
+  if (!service) return request
+  const fields = extractRequestBodyFields(request.headers, request.body)
+  if (fields?.['model'] === service && headerValue(request.headers, 'content-type').toLowerCase().includes('application/json')) return request
+  const { body, headers } = encodeRewrittenJsonBody({ ...fields, model: service }, request.headers)
+  return {
+    ...request, body,
+    headers: { ...Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'content-type')), 'content-type': 'application/json' },
+  }
+}
+
 function rewriteMultipartServiceField(
   body: Uint8Array,
   contentType: string,

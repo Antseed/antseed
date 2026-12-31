@@ -19,7 +19,7 @@
 
 - antseed-verifier: attestation documents and measured seller configurations with a repeated JSON key are refused, since two readers could take different values from them. Evidence responses are counted as they arrive and cut off at 4 MB, whatever length they declare. A TDX quote whose debug mode can't be read, a seller signature that is not in canonical form, and a measured-image policy that can't be read now fail the check.
 - CLI: a seller that serves a model through several providers is judged, and used, by the one that meets the level asked for. A router's pick, a pinned seller and a seller checked for the first time follow the same rule.
-- CLI: a pinned seller is held to the buyer's price limit by the price of the provider the request is sent through. Before, a cheaper provider of the same seller could let a dearer one through.
+- CLI: a pinned seller is held to the buyer's price limit by the model's own price at the provider the request is sent through. Before, a cheaper provider of the same seller could let a dearer one through, and a request naming its model in `service` or in a form (such as an image edit) was compared with the provider's default price.
 - CLI: a seller whose attestation could not be checked because of an outage is not held to have failed it, and is checked again.
 - CLI: a model whose sellers could take a request in another API format, but are ruled out by a price limit, is reported as `model_not_found`, not `unsupported_protocol`.
 - CLI: right after start, a request whose TEE checks rule out every seller found so far waits for more to be found, as one those sellers were already ruled out for does. `503 discovery_in_progress` says with `prompt_sent: false` that no part of the request was passed on.

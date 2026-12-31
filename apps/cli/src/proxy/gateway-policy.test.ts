@@ -2807,6 +2807,72 @@ test('a level picks the provider that meets it among one seller\'s, and never le
   }
 })
 
+/** The buyer's own router, with a cap of $10 per million tokens each way. */
+const cappedRouter = () => localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } }) })
+const editForm = (field: string, service: string): FormData => {
+  const form = new FormData()
+  form.set(field, service)
+  form.set('prompt', 'An ant')
+  form.set('image', new Blob([new Uint8Array([137, 80, 78, 71, 0, 255])], { type: 'image/png' }), 'source.png')
+  return form
+}
+
+test('a pinned request is held to the buyer\'s price limit by its service\'s own price, however it names the service', async (t) => {
+  const json = { 'content-type': 'application/json' }
+  const requests: Array<[string, string, Record<string, string>, string | FormData]> = [
+    ['model in JSON', '/v1/chat/completions', json, JSON.stringify({ model: 'gpt-5', messages: [] })],
+    ['service in JSON', '/v1/chat/completions', json, JSON.stringify({ service: 'gpt-5', messages: [] })],
+    ['service in JSON for an image', '/v1/images/generations', json, JSON.stringify({ service: 'img-model', prompt: 'An ant' })],
+    ['model in a form', '/v1/images/edits', {}, editForm('model', 'img-model')],
+    ['service in a form', '/v1/images/edits', {}, editForm('service', 'img-model')],
+  ]
+  for (const [price, status] of [[{ inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, 502], [{ inputUsdPerMillion: 8, outputUsdPerMillion: 50 }, 502], [{ inputUsdPerMillion: 8, outputUsdPerMillion: 8 }, 200]] as const) {
+    const peer = makePeer('c', { input: 5, output: 5, trust: 50 })
+    // The planner takes the second provider, whose default is within the cap: it is cheaper, and the only one that makes images.
+    const priced = (defaults: number, service: { inputUsdPerMillion: number; outputUsdPerMillion: number }) =>
+      ({ defaults: { inputUsdPerMillion: defaults, outputUsdPerMillion: defaults }, services: { 'gpt-5': service, 'img-model': service } })
+    const chatOnly = { 'gpt-5': ['openai-chat-completions' as const] }
+    peer.providers = ['first', 'second']
+    peer.providerPricing = { first: priced(20, { inputUsdPerMillion: 60, outputUsdPerMillion: 60 }), second: priced(5, price) }
+    peer.providerServiceApiProtocols = { first: { services: chatOnly }, second: { services: { ...chatOnly, 'img-model': ['openai-images'] } } }
+    const h = await startHarness(t, [peer])
+    ;(h.proxy as any)._node.router = await cappedRouter()
+    for (const [name, path, headers, body] of requests) {
+      const request = new Request(`${h.url}${path}`, { method: 'POST', headers: { ...headers, 'x-antseed-pin-peer': peer.peerId }, body })
+      const native = Buffer.from(await request.clone().arrayBuffer())
+      h.dispatched.length = 0
+      const res = await fetch(request)
+      const text = await res.text()
+      assert.equal(res.status, status, `${name}, $${price.inputUsdPerMillion}/$${price.outputUsdPerMillion}: ${text}`)
+      if (status === 502) assert.match(text, /outside your buyer routing policy/)
+      // What the price check read is not what goes out.
+      assert.deepEqual(h.dispatched.map((entry) => Buffer.from(entry.body!)), status === 200 ? [native] : [], name)
+    }
+  }
+})
+
+test('a pinned seller\'s dearer alias is held to the buyer\'s price limit when only `service` names it', async (t) => {
+  for (const [lab, status] of [[50, 502], [8, 200]] as const) {
+    const { peer, outcome } = aliasSeller('c', { relayed: 1, lab })
+    const h = await startHarness(t, [peer], { verifier: { require: false } })
+    ;(h.proxy as any)._node.router = await cappedRouter()
+    const runs = attest(h, { [peer.peerId]: outcome })
+    // The first request learns from its own check that only the dearer alias is sealed, the second from the verdict that left.
+    for (const checked of ['by this request', 'earlier']) {
+      const res = await fetch(`${h.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...withPolicy({ teeLevel: 'sealed' }), 'x-antseed-pin-peer': peer.peerId },
+        body: JSON.stringify({ service: 'glm-5-3', messages: [] }),
+      })
+      const text = await res.text()
+      assert.equal(res.status, status, `$${lab}, checked ${checked}: ${text}`)
+      if (status === 502) assert.match(text, /outside your buyer routing policy/)
+    }
+    assert.deepEqual(runs, [peer.peerId])
+    assert.deepEqual(h.dispatched.map((entry) => JSON.parse(Buffer.from(entry.body!).toString())), status === 200 ? Array(2).fill({ service: 'glm-5.3', messages: [] }) : [])
+  }
+})
+
 test('a pinned seller planned again with another provider is held to the buyer\'s price limit by that provider\'s price', async (t) => {
   const services = { 'gpt-5': ['openai-chat-completions' as const] }
   const outcome = { sellerConfig: { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: {
@@ -2820,7 +2886,7 @@ test('a pinned seller planned again with another provider is held to the buyer\'
     peer.providerPricing = { relayer: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }, ...peer.providerPricing }
     peer.providerServiceApiProtocols = { relayer: { services }, openai: { services } }
     const h = await startHarness(t, [peer], { verifier: { require: false } })
-    ;(h.proxy as any)._node.router = await localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } }) })
+    ;(h.proxy as any)._node.router = await cappedRouter()
     const runs = attest(h, { [peer.peerId]: outcome })
     // The first request learns it from its own check, the second from the verdict that left.
     for (const checked of ['by this request', 'earlier']) {
