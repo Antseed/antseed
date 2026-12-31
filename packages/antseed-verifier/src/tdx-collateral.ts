@@ -5,11 +5,15 @@ type Dcap = typeof import('@phala/dcap-qvl')
 /** The library's collateral with the quoting machine's own certificate chain, which its types leave out. */
 type QuoteCollateral = Collateral & { pck_certificate_chain?: string | null }
 
-interface CacheEntry { collateral: QuoteCollateral; expiresAt: number }
+/** A fetched CRL, with what platforms share it for: a PCK CA, or the root CA. */
+interface FetchedCrl { scope: string; der: Buffer; issuedAt: number; fetchId: number }
+interface FetchedCollateral { collateral: QuoteCollateral; crls: FetchedCrl[] }
+interface CacheEntry extends FetchedCollateral { expiresAt: number }
 
 /** A new TCB level or revocation can go unnoticed for this long while quotes pass with cached collateral. */
 const MAX_AGE_SECS = 24 * 3600
 const MAX_PLATFORMS = 32
+const MAX_CLOCK_SKEW_SECS = 5 * 60
 
 /** Collateral fetched from the PCCS that passed a quote, by platform, least recently used first. */
 const cache = new Map<string, CacheEntry>()
@@ -22,21 +26,20 @@ const newestFetch = new Map<string, number>()
 /** Counts the fetches, in the order they started. */
 let fetchCount = 0
 /**
- * The newest CRL fetched for each PCK CA and for the root CA, whatever became of the quote. Platforms
- * share these, so one platform's fetch can bring a revocation that cached collateral of another lacks.
+ * The newest CRL fetched for each PCK CA and for the root CA. Platforms share these, so one platform's
+ * fetch can bring a revocation that collateral of another, cached or still on its way, lacks.
  */
-const newestCrls = new Map<string, { crl: number[] | string; issuedAt: number; fetchId: number }>()
+const newestCrls = new Map<string, FetchedCrl>()
 
 const nowSecs = () => Math.floor(Date.now() / 1000)
 
 /** What Intel issues collateral for, and this machine's own certificates. Undefined for a quote that doesn't carry them. */
-function platformOf(dcap: Dcap, quoteBytes: Buffer): { key: string; ca: string; pckChain: string } | undefined {
+function platformOf(dcap: Dcap, quoteBytes: Buffer): { key: string; pckChain: string } | undefined {
   try {
     const quote = dcap.Quote.parse(quoteBytes)
     const tee = quote.header.isSgx() ? 'sgx' : 'tdx'
     const fmspc = Buffer.from(dcap.intel.getFmspc(quote)).toString('hex')
-    const ca = dcap.intel.getCa(quote)
-    return { key: `${tee}:${fmspc}:${ca}`, ca, pckChain: Buffer.from(quote.rawCertChain()).toString('utf8') }
+    return { key: `${tee}:${fmspc}:${dcap.intel.getCa(quote)}`, pckChain: Buffer.from(quote.rawCertChain()).toString('utf8') }
   } catch {
     return undefined
   }
@@ -85,29 +88,60 @@ function crlDates(crl: number[] | string): { issuedAt: number; nextUpdate: numbe
   return { issuedAt: derTime(der, der[issuer.end], thisUpdate), nextUpdate: derTime(der, der[thisUpdate.end], nextUpdate) }
 }
 
-/** The two CRLs of a platform's collateral, by what they are shared for. */
-const sharedCrls = (ca: string, { pck_crl, root_ca_crl }: QuoteCollateral) => [[`pck:${ca}`, pck_crl], ['root', root_ca_crl]] as const
-
-/** Remember fetched CRLs that are newer than the known ones. Of two issued at the same time, the one fetched last counts. */
-function noteCrls(ca: string, collateral: QuoteCollateral, fetchId: number): void {
-  for (const [scope, crl] of sharedCrls(ca, collateral)) {
+/** The two CRLs of fetched collateral. One that can't be read or isn't valid now counts as older than any other. */
+function crlsOf(dcap: Dcap, quoteBytes: Buffer, collateral: QuoteCollateral, fetchId: number, now: number): FetchedCrl[] {
+  const quote = dcap.Quote.parse(quoteBytes)
+  // Not every quote carries its certificate chain, but its collateral does.
+  quote.rawCertChain = () => Buffer.from(collateral.pck_certificate_chain ?? '')
+  const shared = [[`pck:${dcap.intel.getCa(quote)}`, collateral.pck_crl], ['root', collateral.root_ca_crl]] as const
+  return shared.map(([scope, crl]) => {
+    let issuedAt = -Infinity
     try {
-      const { issuedAt } = crlDates(crl)
-      const known = newestCrls.get(scope)
-      if (issuedAt > (known?.issuedAt ?? -Infinity) || (issuedAt === known?.issuedAt && fetchId > known.fetchId)) {
-        newestCrls.set(scope, { crl, issuedAt, fetchId })
-      }
+      const dates = crlDates(crl)
+      if (dates.issuedAt <= now + MAX_CLOCK_SKEW_SECS && now < dates.nextUpdate) issuedAt = dates.issuedAt
     } catch {
-      // Unreadable: it says nothing about the known one.
+      // Unreadable.
     }
-  }
+    return { scope, der: crlDer(crl ?? []), issuedAt, fetchId }
+  })
 }
 
-function hasNewestCrls(ca: string, collateral: QuoteCollateral): boolean {
-  return sharedCrls(ca, collateral).every(([scope, crl]) => {
-    const newest = newestCrls.get(scope)
-    return newest !== undefined && crlDer(newest.crl).equals(crlDer(crl))
-  })
+const isNewest = ({ scope, der }: FetchedCrl) => newestCrls.get(scope)?.der.equals(der) ?? false
+
+/** Whether a CRL is older than the newest one known. Of two issued at the same time, the one fetched last is newer. */
+function isOlder({ scope, issuedAt, fetchId }: FetchedCrl): boolean {
+  const known = newestCrls.get(scope)
+  return known !== undefined && (issuedAt < known.issuedAt || (issuedAt === known.issuedAt && fetchId < known.fetchId))
+}
+
+class OutdatedCrlError extends Error {}
+
+async function fetchCollateral(dcap: Dcap, quote: Buffer, fetchId: number): Promise<FetchedCollateral> {
+  const collateral = await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote)
+  return { collateral, crls: crlsOf(dcap, quote, collateral, fetchId, nowSecs()) }
+}
+
+/** Throws for fetched collateral with an older CRL than an earlier fetch brought. */
+function requireCurrentCrls({ crls }: FetchedCollateral): void {
+  if (crls.some((crl) => !isNewest(crl) && isOlder(crl))) throw new OutdatedCrlError('The fetched collateral has an older CRL than one already known')
+}
+
+/**
+ * Verify a quote with fetched collateral, and remember its CRLs if the library got past them: it gave a
+ * verdict, or found a certificate revoked. The library checks their signatures and dates only from 0.5.6 on.
+ */
+function verifyFetched(dcap: Dcap, quote: Buffer, { collateral, crls }: FetchedCollateral, now: number): VerifiedReport {
+  const remember = () => {
+    for (const crl of crls) if (crl.issuedAt > -Infinity && !isOlder(crl)) newestCrls.set(crl.scope, crl)
+  }
+  try {
+    const verified = dcap.verify(quote, collateral, now)
+    remember()
+    return verified
+  } catch (err) {
+    if (err instanceof Error && err.message === 'Certificate is revoked') remember()
+    throw err
+  }
 }
 
 /** Put an entry in the cache as the one used last. */
@@ -141,11 +175,25 @@ function expiryOf({ tcb_info, qe_identity, pck_crl, root_ca_crl }: QuoteCollater
  * PCCS decides. The cached one stays for other quotes until that fresh collateral has arrived.
  */
 export async function verifyWithPlatformCollateral(dcap: Dcap, quote: Buffer): Promise<VerifiedReport> {
+  try {
+    return await verifyOnce(dcap, quote)
+  } catch (err) {
+    // Another check brought a newer CRL while this answer was on its way, so ask once more.
+    if (err instanceof OutdatedCrlError) return verifyOnce(dcap, quote)
+    throw err
+  }
+}
+
+async function verifyOnce(dcap: Dcap, quote: Buffer): Promise<VerifiedReport> {
   const platform = platformOf(dcap, quote)
-  if (!platform) return dcap.verify(quote, await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote), nowSecs())
+  if (!platform) {
+    const answer = await fetchCollateral(dcap, quote, ++fetchCount)
+    requireCurrentCrls(answer)
+    return verifyFetched(dcap, quote, answer, nowSecs())
+  }
   const cached = cache.get(platform.key)
   const startedAt = nowSecs()
-  if (cached && startedAt < cached.expiresAt && hasNewestCrls(platform.ca, cached.collateral)) {
+  if (cached && startedAt < cached.expiresAt && cached.crls.every(isNewest)) {
     try {
       // The library checks the quote with the collateral's certificate chain, so it must be this machine's.
       const verified = dcap.verify(quote, { ...structuredClone(cached.collateral), pck_certificate_chain: platform.pckChain } as QuoteCollateral, startedAt)
@@ -162,23 +210,24 @@ export async function verifyWithPlatformCollateral(dcap: Dcap, quote: Buffer): P
 
   const thisFetch = ++fetchCount
   newestFetch.set(platform.key, thisFetch)
-  let collateral: QuoteCollateral | undefined
+  let fetched: FetchedCollateral | undefined
   let accepted = false
   try {
-    collateral = await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote)
-    noteCrls(platform.ca, collateral, thisFetch)
+    const answer = await fetchCollateral(dcap, quote, thisFetch)
+    requireCurrentCrls(answer)
+    fetched = answer
     const now = nowSecs()
-    const verified = dcap.verify(quote, collateral, now)
+    const verified = verifyFetched(dcap, quote, fetched, now)
     accepted = isTcbAcceptable(verified.status)
     if (accepted && newestFetch.get(platform.key) === thisFetch) {
-      const expiresAt = expiryOf(collateral, now)
-      if (now < expiresAt) store(platform.key, { collateral, expiresAt })
+      const expiresAt = expiryOf(fetched.collateral, now)
+      if (now < expiresAt) store(platform.key, { ...fetched, expiresAt })
     }
     return verified
   } finally {
-    const rejected = collateral !== undefined && !accepted
+    const rejected = fetched !== undefined && !accepted
     // Collateral that this fetch was to replace is outdated once it brought any, cached or not.
-    const outdated = collateral !== undefined && cache.get(platform.key) === cached
+    const outdated = fetched !== undefined && cache.get(platform.key) === cached
     if (rejected || outdated) cache.delete(platform.key)
     if (rejected || newestFetch.get(platform.key) === thisFetch) newestFetch.delete(platform.key)
   }
