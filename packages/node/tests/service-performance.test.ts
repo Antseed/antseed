@@ -132,11 +132,13 @@ describe('StreamOutcome', () => {
   ] as const)('classifies error %j consistently in JSON and SSE', (error, failed) => {
     const first = { index: 0, finish_reason: 'stop' };
     const cases = [
-      { payload: { error }, probeFailed: failed },
-      { payload: { choices: [{ error }] }, probeFailed: failed },
-      { payload: { choices: [first, { index: 1, error }] }, probeFailed: false },
+      // With nothing else beside it, an empty error is an error too: there is no answer it could belong to.
+      { payload: { error }, probeFailed: true, failed: true },
+      { payload: { choices: [{ error }] }, probeFailed: failed, failed },
+      { payload: { choices: [first, { index: 1, error }] }, probeFailed: false, failed },
+      { payload: { choices: [first], error }, probeFailed: failed, failed },
     ];
-    for (const { payload, probeFailed } of cases) {
+    for (const { payload, probeFailed, failed } of cases) {
       const json = JSON.stringify(payload);
       const frame = 'data: ' + json + '\n\n';
       for (const body of [json, frame]) {
