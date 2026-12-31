@@ -365,7 +365,7 @@ antseed gateway key create --label "Paid requests" --daily-limit 5
 antseed gateway key policy set <keyId> --max-input-price 0.3 --max-output-price 1.2 --allow-peer <peerId>
 ```
 
-Allow only sellers you trust, because a seller reports the tokens it bills.
+Allow only sellers you trust, because a seller reports the tokens it bills. To keep these requests off your team's wallet and budget, create the key with `--workspace` in a [workspace](/docs/gateway/funding#workspace-wallets) of its own.
 
 The key needs a spend limit, because a seller is paid before you are. Without an active key that has one, clients get a `503` and are not asked to pay.
 
@@ -373,7 +373,7 @@ If the first attempt to settle a payment is refused, its client doesn't get the 
 
 A payer with four unpaid answers gets no more. Each counts for as long as it can still be bought, or for ten minutes if the outcome of its payment is unknown. But one client can have many Canton parties, so only the key's limit bounds what unpaid and failed answers can cost you.
 
-Leave room in that limit. Each request [holds](/docs/gateway/budgets#how-spend-is-counted) the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) until a minute after it ends, so a limit of $5 is enough for about 16 at once.
+Leave room in that limit. Each request, also one that fails, [holds](/docs/gateway/budgets#how-spend-is-counted) the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) until a minute after it ends, so a limit of $5 is enough for about 16 at once. When there is no room, clients get a `503` and pay nothing.
 
 Describe the sale in a file, and start the gateway with `--x402-requests <file>`:
 
@@ -392,11 +392,11 @@ On an installed server, put the file in `/etc/antseed`, readable by the `antseed
 
 - **Payment:** in [USDCx](https://developers.circle.com/xreserve/references/supported-blockchains-and-domains), which USDC backs one to one. `payTo` needs a transfer preapproval for it, and should not be used by another x402 service: a payment doesn't say which service it is for.
 - **Price:** each model has a fixed price per request. Here, an answer is estimated to cost you up to $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20. It costs more if a seller reports more tokens.
-- **Facilitator:** for example `https://facilitator.ftptech.xyz`. It gets signed payments, so plain `http` is only for one on the same computer, and redirects are not followed. It has to list `exact` for `canton:mainnet` in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. If its answer to a settlement gets lost, the gateway asks again when the client sends its request again. If the payment had settled, that answer has to be a success or `invalid_exact_canton_payment_already_settled`, with the `transaction`. The scheme doesn't require this, so check it: without it, the client has paid for nothing.
+- **Facilitator:** for example `https://facilitator.ftptech.xyz`. It gets signed payments, so plain `http` is only for one on the same computer, and redirects are not followed. It has to work without an authorization token, to list `exact` for `canton:mainnet` in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. If its answer to a settlement gets lost, the gateway asks again when the client sends its request again. If the payment had settled, that answer has to be a success or `invalid_exact_canton_payment_already_settled`, with the `transaction`. The scheme doesn't require this, so check it: without it, the client has paid for nothing.
 - **Requests:** text only, on `/v1/chat/completions`, with `model`, `messages` and `max_tokens`, and optionally `temperature` and `top_p`. Others are refused, and so are streamed answers. The gateway works on up to 100 paid requests at once, and stores about 1 GB of answers at most.
 - **Address:** `--host` has to be `127.0.0.1` (the default), `::1`, `0.0.0.0` or `::`, because the gateway sends each sold request to itself. It doesn't start with another one.
 - **Your own nginx:** set `large_client_header_buffers 4 32k`. A payment is a header of about 10 KB.
-- **Cloudflare:** it [cuts a connection](/docs/gateway/server#keep-long-running-requests-alive-through-a-proxy) after about 100 quiet seconds, and a client gets nothing until its whole answer is there. Behind it, also with a tunnel, choose a `maxOutputTokens` that sellers can generate in well under that time.
+- **Cloudflare:** it [cuts a connection](/docs/gateway/server#keep-long-running-requests-alive-through-a-proxy) after about 100 quiet seconds, and a client gets nothing until its whole answer is there and its payment has settled. Behind it, also with a tunnel, choose a `maxOutputTokens` that sellers can generate in well under that time.
 
 The flow is standard x402 v2:
 
@@ -404,7 +404,7 @@ The flow is standard x402 v2:
 2. It sends the request again with a signed `PAYMENT-SIGNATURE` header. The gateway checks the payment and gets the answer from a seller.
 3. Once the payment settles on Canton, the client gets the answer, with a `PAYMENT-RESPONSE` header.
 
-If no seller answers, the client pays nothing. x402 client libraries sign a new payment for every call, so a client that doesn't want to pay twice has to keep its `PAYMENT-SIGNATURE` header itself:
+If no seller gives a whole answer, the client pays nothing. One that is empty, or that reaches `max_tokens`, is whole. x402 client libraries sign a new payment for every call, also when an SDK tries again by itself. So a client that doesn't want to pay twice has to turn off its SDK's automatic retries, and to keep its `PAYMENT-SIGNATURE` header itself:
 
 - **`5xx` or a lost connection:** the client sends the same request with the same `PAYMENT-SIGNATURE` again. If the payment has settled, it gets its answer, for up to a day, even if you have changed the file since.
 - **`402` to a request with a payment:** `error` says why. `duplicate_settlement` and `invalid_exact_canton_payment_already_settled` mean that the payment was used before. To get the answer that it bought, the client sends the original request with the same `PAYMENT-SIGNATURE`. After a day, it has to ask you.
