@@ -81,13 +81,21 @@ export function isWithinWindows(windows: readonly ComputeWindow[], at: Date): bo
   return windows.some((w) => (w.days === undefined || w.days.includes(day)) && minute >= w.startMinute && minute < w.endMinute);
 }
 
+/** How long ago the last window before `at`, a time outside every window, ended; looks back no further than `limitMs`. */
+function msSinceWindowEnd(windows: readonly ComputeWindow[], at: Date, limitMs: number): number {
+  // Windows end on whole minutes, so step back through those.
+  let end = at.getTime() - (at.getTime() % 60_000);
+  while (at.getTime() - end < limitMs && !isWithinWindows(windows, new Date(end - 1))) end -= 60_000;
+  return at.getTime() - end;
+}
+
 export interface ComputeWindowSchedulerOptions {
   windows: readonly ComputeWindow[];
   /** Stop or resume taking new work; called with `true` the instant a window ends, and `false` once a new one both started and `isReady` (below) agrees. */
   setPaused: (paused: boolean) => void;
   /** Resolves true once the engine can take new work; polled at the start of a window. Always ready when absent. */
   isReady?: () => Promise<boolean>;
-  /** How long work already running gets after a window ends before `onDrainComplete` fires (default 2 minutes). */
+  /** How long work already running gets from a window's end before `onDrainComplete` fires (default 2 minutes). */
   drainMs?: number;
   /** Called once `drainMs` elapses after a window ended, unless a new window opened first. */
   onDrainComplete?: () => void;
@@ -183,11 +191,13 @@ export class ComputeWindowScheduler {
     this.log('compute window ended; refusing new work');
     this.pause();
     if (this.drainTimer) clearTimeout(this.drainTimer);
+    // The drain runs from when the window ended, which may be well before anyone looked.
     const drainMs = this.opts.drainMs ?? 2 * 60_000;
+    const left = Math.max(0, drainMs - msSinceWindowEnd(this.opts.windows, this.clock(), drainMs));
     this.drainTimer = setTimeout(() => {
       this.drainTimer = null;
       this.opts.onDrainComplete?.();
-    }, drainMs);
+    }, left);
     this.drainTimer.unref?.();
   }
 
