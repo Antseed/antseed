@@ -109,7 +109,7 @@ export function planSummary(session: AgentSession, question?: UserMessage): Summ
 
   /** The longest prompt that leaves room for a full reply, and the longest that leaves room for a useful one. */
   const withReply = model.contextWindow - model.maxTokens;
-  let limit = Math.max(withReply, Math.floor((model.contextWindow - USEFUL_REPLY_TOKENS) / COUNT_MARGIN));
+  const limit = Math.max(withReply, Math.floor((model.contextWindow - USEFUL_REPLY_TOKENS) / COUNT_MARGIN));
   let keep = session.settingsManager.getCompactionSettings().keepRecentTokens;
   const refused = refusedAsTooLong(session);
   // The messages it refused.
@@ -117,7 +117,6 @@ export function planSummary(session: AgentSession, question?: UserMessage): Summ
   if (refused && around - questionTokens + sent <= model.contextWindow) {
     // They seemed to fit: the seller counts more tokens, or the reply too.
     keep = Math.min(keep, Math.floor(sent / 2));
-    limit = withReply;
   }
   /** What pi has to be told to keep, so that it keeps `tokens` with the images. */
   const asText = (tokens: number) => text[from.filter((sum) => sum >= tokens).length - 1] ?? tokens;

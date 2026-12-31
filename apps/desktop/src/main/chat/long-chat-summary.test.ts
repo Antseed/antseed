@@ -60,6 +60,8 @@ type Seller = {
   images?: number;
   /** The model takes no images. */
   textOnly?: boolean;
+  /** The longest reply the seller announces. */
+  maxOutput?: number;
   /** Characters per token, as the seller counts them. */
   density?: number;
   /** The tools question A is answered with, once or this many times in a row. */
@@ -73,7 +75,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: string[] = [];
@@ -88,7 +90,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
       return json(200, { data: Object.entries(announced).map(([model, window]) => ({
-        id: model, type: 'text', context_length: window, architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] },
+        id: model, type: 'text', context_length: window, ...(maxOutput ? { max_output_tokens: maxOutput } : {}), architecture: { input_modalities: textOnly ? ['text'] : ['text', 'image'] },
       })) });
     }
     if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
@@ -539,6 +541,32 @@ test('a chat refused although it seems to fit keeps less than usual after its su
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question B']);
 });
 
+test('after a turn on a shorter reply, a later summary in it makes room for a full one again', async (t) => {
+  const { chat, files } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, strict: true, rounds: 2, summaryMs: [300] });
+  const sent = chat.send('question A');
+  await until(() => chat.requests.includes('summary'));
+  // What the tools answer the second time leaves more room.
+  files.forEach((file) => writeFileSync(file, 'a line of the answer\n'.repeat(600)));
+  const { ok, error } = await sent;
+  assert.equal(ok, true, error);
+  assert.ok(chat.requests.lastIndexOf('summary') > chat.requests.indexOf('question A', chat.requests.indexOf('summary')), chat.requests.join());
+  assert.ok(chat.replyLimits.some((limit) => limit < 16_384));
+  assert.equal(chat.replyLimits.at(-1), 16_384);
+});
+
+test('a seller that also counts the reply answers a refused message with a shorter one after a summary', async (t) => {
+  const chat = await longChat(t, { old: 3, sizes: [6_000, 6_000, 6_000], windows: { m: 16_000 }, strict: true });
+  const { ok, error } = await chat.send('question A '.padEnd(24_000, 'a'));
+  assert.equal(ok, true, error);
+  assert.ok(chat.replyLimits.at(-1)! < chat.replyLimits[0]!);
+});
+
+test('a refused message that a summary could read but that does not fit after it is not summarized away', async (t) => {
+  const chat = await longChat(t, { old: 3, sizes: [1_000, 1_000, 1_000], windows: { m: 16_000 } });
+  assert.equal((await chat.send('question A '.padEnd(56_000, 'a'))).ok, false);
+  assert.deepEqual(chat.requests, ['question A']);
+});
+
 test('no summary is paid for a message that none makes fit, and the chat says so each time it is refused', async (t) => {
   const chat = await longChat(t, { old: 3, sizes: [6_000, 6_000, 6_000], windows: { m: 16_000 } });
   for (const question of ['question A', 'question B', 'question C']) {
@@ -654,6 +682,8 @@ test('images sent earlier count when a summary decides how much of the chat to k
     ['mostly images', { images: 20, sizes: short }, 'question A', 11],
     // No old question fits next to this one. The model reads them all for the summary, which carries no images.
     ['a long question', { images: 20, sizes: short }, 'question A '.padEnd(720_000, 'a'), 12],
+    // A full reply of this model is short, so it still fits next to an even longer question.
+    ['a longer question', { images: 20, sizes: short, maxOutput: 2_000 }, 'question A '.padEnd(752_000, 'a'), 12],
     // Its requests carry no images.
     ['a model without images', { images: 60, textOnly: true }, 'question A', 9],
   ] satisfies Array<[string, Seller, string, number]>) {
