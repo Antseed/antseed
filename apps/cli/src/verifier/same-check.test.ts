@@ -646,7 +646,7 @@ test('submit leaves out a DIFF another check flagged, holds one it cannot read, 
     const excluded = new Map(confirming.prepared.excluded.map((entry) => [entry.agentId, entry.reason]))
     assert.match(excluded.get('3') ?? '', /a DIFF is confirmed only by the same check, so nothing is sent and the seller keeps its record/)
     assert.match(excluded.get('4') ?? '', /could not be read from its published evidence \(no model audit was found/)
-    assert.deepEqual(confirming.prepared.heldBack.map((line) => line.split(':')[0]), ['model-a 4'], 'only the unreadable one is tried again')
+    assert.deepEqual(confirming.prepared.heldBack.map(({ detail }) => detail.split(':')[0]), ['model-a 4'], 'only the unreadable one is tried again')
 
     // Right before the send the rule is decided again on fresh events: the same evidence still holds…
     assert.equal(await changedSincePrepared(audit, filter), null)

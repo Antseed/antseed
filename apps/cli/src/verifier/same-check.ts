@@ -3,6 +3,7 @@ import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { VERIFIER_VERDICT, modelHash, serviceHash as hashService, type ModelAuditedEvent } from '@antseed/node/payments'
 import { isChannelReport } from './channel/reports.js'
+import { ChainUnreadableError } from './errors.js'
 import { epochReports, waitingCheckFlags, type ConfirmationTarget, type ReportEvent } from './pending-confirmations.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import {
@@ -161,7 +162,7 @@ export function createPublishedFlagReader(chain: PublishedFlagChain, fetchText: 
     reportRound: (agentId, service) => chain.reportRound(agentId, service),
     blockTimestamp: async (blockNumber) => {
       const block = await chain.provider.getBlock(blockNumber)
-      if (!block) throw new Error(`block ${blockNumber} is unavailable`)
+      if (!block) throw new ChainUnreadableError(`block ${blockNumber} is unavailable`)
       return block.timestamp
     },
     checkFlags: chain.checkFlags,

@@ -232,6 +232,12 @@ test('nothing is sent once KBF is detached from the verification registry', asyn
   const prepared = await prepareKbfV2({ suite: fakeSuite().suite, self: SELF, audit: original })
   const again = { original, results: prepared.results, guards: async () => ({}) as ModuleGuards }
   assert.equal(await recheckKbfV2(fakeSuite().suite, SELF, prepared.audit!, again), null)
+  const unread = Object.assign(new Error('rpc down'), { code: 'TIMEOUT' })
+  await assert.rejects(
+    recheckKbfV2(fakeSuite().suite, SELF, prepared.audit!, { ...again, guards: async () => { throw unread } }),
+    (error: Error) => /^could not re-read this epoch's reports right before sending \(rpc down\)/.test(error.message) && error.cause === unread,
+    'a failed read holds the send back',
+  )
   assert.match((await recheckKbfV2(fakeSuite({ slotPlusOne: 0 }).suite, SELF, prepared.audit!, again))!, /KBF is in no verification registry slot/)
 })
 

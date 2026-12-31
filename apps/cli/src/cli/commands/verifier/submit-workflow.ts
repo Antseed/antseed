@@ -4,8 +4,9 @@ import type { Provider } from 'ethers'
 import { ReceiptWaitTimeoutError, verifierVerdict } from '@antseed/node/payments'
 import { acquirePidFileLock, LockHeldError, type FileLock } from '../../../verifier/atomic-files.js'
 import type { VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
-import { confirmationCell, heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
-import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage } from '../../../verifier/epoch-submission-record.js'
+import { confirmationCell, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
+import type { CoveredRun, UnsentItem } from '../../../verifier/epoch-submission-record.js'
+import { verifierRunLockPath, type SubmitErrorStage, type SubmitStageError } from '../../../verifier/health.js'
 import { prepareAuditPublication, publishVerificationToPinata, type PreparedVerificationPublication } from '../../../verifier/ipfs-publication.js'
 import {
   canonicalEvidenceBytes,
@@ -19,6 +20,7 @@ import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { publishVerificationToDirectory } from '../../../verifier/test-publication.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
 import { asError, normalized } from '../../../verifier/utils.js'
+import { confirmationsHeldForRecheck } from './submit-health.js'
 
 /** Where `submit` publishes a model audit's evidence: Pinata (public IPFS), or this machine for a dry run on a fork. */
 export type PublicationTarget = { kind: 'pinata'; jwt: string } | { kind: 'local-test'; directory: string }
@@ -75,7 +77,7 @@ export function validateRunEpoch(manifest: VerifierRunManifestV1, window: EpochW
  */
 export async function epochSubmissionManifest(
   evidenceDir: string, epoch: bigint, testTiming: TestTimingConfig | null,
-): Promise<{ manifest: VerifierRunManifestV1; runIds: string[]; held: string[] } | null> {
+): Promise<{ manifest: VerifierRunManifestV1; runIds: string[]; runs: CoveredRun[]; held: UnsentItem[] } | null> {
   const state = await loadEpochState(evidenceDir, epoch.toString(), testTiming)
   if (state.manifests.length === 0) return null
   const manifest = await writeEpochSubmissionManifest(evidenceDir, state)
@@ -83,11 +85,8 @@ export async function epochSubmissionManifest(
     `Epoch ${epoch}: merging ${state.manifests.length} run(s) (${state.manifests.map((run) => run.runId.slice(0, 10)).join(', ')}); `
     + 'the latest result per model and seller is submitted.',
   ))
-  // A DIFF confirmation that ended UNDETERMINED is held for its re-check (`heldForConfirmationRecheck`), not submitted yet.
-  const held = [...state.cells.values()]
-    .filter((cell) => heldForConfirmationRecheck(confirmationCell(state, cell)))
-    .map((cell) => `${cell.model} ${cell.peerId.slice(0, 12)}: confirmation held for its re-check`)
-  return { manifest, runIds: state.manifests.map((run) => run.runId), held }
+  const held = confirmationsHeldForRecheck([...state.cells.values()].map((cell) => confirmationCell(state, cell)))
+  return { manifest, runIds: state.manifests.map((run) => run.runId), runs: state.manifests, held }
 }
 
 /** `<evidence>/.submit.lock`, or null while another live submit holds it (a dead one's lock is taken over). */
@@ -113,26 +112,6 @@ export async function waitForSubmitLock(evidenceDir: string, signal?: AbortSigna
     }
     if (Date.now() >= until) return null
     await new Promise((resolve) => setTimeout(resolve, 2_000))
-  }
-}
-
-/**
- * Says once, in the first submit of an epoch, when the previous epoch ended with runs no submit covered
- * (`epoch-submission-record.ts`): their results can no longer be sent. Never fails a submit.
- */
-export async function warnUnsentPreviousEpoch(
-  evidenceDir: string, currentEpoch: bigint,
-  warn: (text: string) => void = (text) => console.warn(chalk.yellow(text)),
-): Promise<void> {
-  if (currentEpoch === 0n) return
-  const previous = (currentEpoch - 1n).toString()
-  try {
-    const unsent = await unsentEpochRuns(evidenceDir, previous)
-    if (!unsent) return
-    warn(unsentEpochRunsMessage(unsent))
-    await markUnsentReported(evidenceDir, previous)
-  } catch {
-    // Only a warning: an unreadable record must not stop this epoch's submit.
   }
 }
 
@@ -206,7 +185,7 @@ export async function publish(
 ): Promise<AuditPublicationV1> {
   let runLock: FileLock
   try {
-    runLock = await acquirePidFileLock(join(evidenceDir, '.run.lock'), {
+    runLock = await acquirePidFileLock(verifierRunLockPath(evidenceDir), {
       heldMessage: 'a `verifier submit` is publishing audit evidence; run again when it has finished',
     })
   } catch (error) {
@@ -289,6 +268,7 @@ export interface SendLoopDeps {
   writeEvidence: (audit: PreparedModelAudit) => Promise<void>
   publish: ((audit: PreparedModelAudit) => Promise<AuditPublicationV1>) | null
   writeLedger: (ledger: ModelAuditLedgerV1) => Promise<void>
+  /** The last read before a send: a reason not to send now, or null. Throws when it cannot read. */
   recheckBeforeSend: (audit: PreparedModelAudit) => Promise<string | null>
   submit: (audit: PreparedModelAudit, evidenceUri: string) => Promise<{ transactionHash: string; blockNumber: number | null }>
   warn: (line: string) => void
@@ -306,12 +286,15 @@ export interface SendLoopTally {
   deferred: number
   held: number
   heldForRun: number
-  unsent: string[]
+  /** What this submit did not send (`recordSubmitOutcome`). */
+  unsent: UnsentItem[]
+  /** Why each model that failed or needs another submit did, tagged with the stage. */
+  failures: SubmitStageError[]
 }
 
 /** Fresh zeroed tally for normal sends, deferred sends, and recovery-only runs. */
 export function emptySendLoopTally(): SendLoopTally {
-  return { submitted: 0, recovered: 0, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [] }
+  return { submitted: 0, recovered: 0, rerun: 0, failed: 0, notMined: 0, deferred: 0, held: 0, heldForRun: 0, unsent: [], failures: [] }
 }
 
 export async function sendModelAudits(
@@ -321,16 +304,22 @@ export async function sendModelAudits(
 ): Promise<SendLoopTally> {
   const tally: SendLoopTally = emptySendLoopTally()
   for (const { audit, previous } of items) {
+    const unsent = (text: string) => tally.unsent.push({ model: audit.model, detail: `${audit.key}: ${text}` })
     if (tally.notMined > 0) {
+      // The nonce after an unmined transaction would not mine before it either.
       tally.deferred += 1
       tally.failed += 1
-      tally.unsent.push(`${audit.key}: not sent after an unmined transaction`)
+      unsent('not sent after an unmined transaction')
       continue
     }
     let publication = reusablePublication(previous, audit.evidenceHash)
+    let stage: SubmitErrorStage = 'other'
     try {
       const earlier = earlierAttemptToCheck(previous, audit)
       if (earlier) {
+        // An earlier attempt under this key sent other evidence, or may have: no transaction is pending now
+        // (`pendingTransactionCount`), so it is either mined or gone. Mined, its results are on-chain and this
+        // preparation may repeat them: record it, and the next submit prepares the model again without them.
         const sent = await deps.findSubmission({ modelHash: audit.modelHash, evidenceHash: earlier })
         if (sent && previous) {
           ledger.models[audit.key] = {
@@ -340,21 +329,32 @@ export async function sendModelAudits(
           await deps.writeLedger(ledger)
           tally.recovered += 1
           tally.rerun += 1
-          tally.unsent.push(`${audit.key}: not sent: an earlier attempt's evidence is on-chain; the next submit prepares it again`)
+          unsent('not sent: an earlier attempt\'s evidence is on-chain; the next submit prepares it again')
+          tally.failures.push({ stage: 'held', model: audit.model, error: new Error('an earlier attempt is on-chain') })
+          // Its other results are not lost, but they go out only with the next submit: say so, and exit 1, so a
+          // submit run by hand is run again (on the last submit of an epoch they are otherwise lost).
           deps.warn((`${audit.key}: an earlier attempt's evidence is on-chain and the ledger is updated; `
             + `the results it did not hold are not sent yet. Run \`${deps.submitAgain}\` again to send them.`))
           continue
         }
       }
       await deps.writeEvidence(audit)
-      if (deps.publish && !publication) publication = await deps.publish(audit)
+      if (deps.publish && !publication) {
+        stage = 'publish'
+        publication = await deps.publish(audit)
+        stage = 'other'
+      }
+      // Only a URI of exactly this evidence: an earlier attempt's names other evidence when its hash differs.
       const evidenceUri = publication?.uri
         ?? (previous && normalized(previous.evidenceHash) === normalized(audit.evidenceHash) ? previous.evidenceUri : '')
+      // A DIFF is sent only with a publication of exactly this evidence: a confirmer reads which check flagged from
+      // it (same-check.ts).
       if (audit.results.some((result) => result.verdict === verifierVerdict('DIFF')) && !publication) {
+        // Its ledger entry goes, so the next submit prepares the model again and its other results are not stuck.
         delete ledger.models[audit.key]
         await deps.writeLedger(ledger)
         tally.held += 1
-        tally.unsent.push(`${audit.key}: not sent: its DIFF has no publication of this evidence`)
+        unsent('not sent: its DIFF has no publication of this evidence')
         deps.warn((`${audit.key}: not sent: a DIFF goes out only with its evidence published to IPFS, and this evidence is not. `
           + 'Submit again with publication on; the DIFF is otherwise lost this epoch.'))
         continue
@@ -378,19 +378,30 @@ export async function sendModelAudits(
         continue
       }
 
-      const changed = await deps.recheckBeforeSend(audit)
+      let unread: unknown
+      const changed = await deps.recheckBeforeSend(audit).catch((error: unknown) => {
+        unread = error
+        return asError(error).message
+      })
       if (changed) {
+        // Its ledger entry goes, so the next submit builds the audit again from the results that may
+        // still be sent.
         delete ledger.models[audit.key]
         await deps.writeLedger(ledger)
         tally.held += 1
+        // Its other rows are still unsent: say what to run, and exit non-zero so a submit run by hand is run again.
         tally.rerun += 1
-        tally.unsent.push(`${audit.key}: held for a new check (${changed})`)
+        unsent(`held for a new check (${changed})`)
+        // The read's own error, so an RPC error is alerted as one.
+        tally.failures.push({ stage: 'held', model: audit.model, error: unread ?? new Error(changed) })
         deps.warn((`${audit.key}: not sent: ${changed}. Its other results are prepared again by \`${deps.submitAgain}\` `
           + '(or the next watch tick).'))
         continue
       }
 
+      stage = 'transaction'
       const { transactionHash, blockNumber } = await deps.submit(audit, evidenceUri)
+      stage = 'other'
       ledger.models[audit.key] = {
         ...entry,
         status: 'submitted',
@@ -403,8 +414,9 @@ export async function sendModelAudits(
       deps.log('submitted', `${audit.key}: submitted ${audit.results.length} seller result(s) (${transactionHash})`)
     } catch (error) {
       if (error instanceof RunInProgressError) {
+        // Held, not failed: nothing was published or sent, and the ledger is as it was.
         tally.heldForRun += 1
-        tally.unsent.push(`${audit.key}: held while a verifier run is in progress`)
+        unsent('held while a verifier run is in progress')
         deps.warn((`${audit.key}: ${error.message}`))
         continue
       }
@@ -419,8 +431,10 @@ export async function sendModelAudits(
       }
       await deps.writeLedger(ledger)
       tally.failed += 1
+      tally.failures.push({ stage, model: audit.model, error })
       if (unmined) tally.notMined += 1
-      tally.unsent.push(`${audit.key}: ${unmined ? 'sent but not mined' : `failed (${message.slice(0, 160)})`}`)
+      if (unmined) unsent('sent but not mined')
+      else unsent(`failed (${message.slice(0, 160)})`)
       deps.warn((`${audit.key}: ${describeSubmissionFailure(error)}`))
     }
   }

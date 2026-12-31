@@ -293,7 +293,7 @@ test('the last read before a send reads the reports again and holds a row that c
   assert.match((await recheck())!, /lost its KBF role/)
   chain.removed = new Set()
   chain.fail = true
-  assert.match((await recheck())!, /^could not re-read this epoch's reports right before sending \(rpc down\)/)
+  await assert.rejects(recheck(), /could not re-read this epoch's reports right before sending \(rpc down\)/)
 })
 
 test('the last read before a send holds a row whose answered DIFF is another one now', async () => {

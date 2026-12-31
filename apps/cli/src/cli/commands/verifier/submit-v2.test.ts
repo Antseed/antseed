@@ -23,6 +23,9 @@ import {
 import { epochQuestionSetPath } from '../../../verifier/probe-bank.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { loadEpochCarriedTests, loadEpochRetryCandidates } from './run.js'
+import { isRpcError, type SubmitReport } from '../../../verifier/health.js'
+import { stageErrorsOf, type ExchangeContext } from './exchange-context.js'
+import { kbfExchange } from './exchange-kbf.js'
 import { decisionsAfterGuards, heldModels, mergeDecisions, prepareV2Audits, submitV2, v2SubmissionSource, withLedgerKey, type SubmitV2Input } from './submit-v2.js'
 
 function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunManifestV1> = {}): VerifierRunManifestV1 {
@@ -338,7 +341,7 @@ test('once the chain is in the next epoch, or its epoch is unreadable, nothing i
     const mock = mockV2Suite({ epoch: 7n, epochNow: () => (sending ? epochAfter() : 7n), onNonceRead: () => { sending = true } })
     const { tally } = await submitFixture(fixture, mock.suite, { target: { kind: 'local-test', directory } })
     assert.deepEqual([mock.calls.length, tally?.failed], [0, 1])
-    assert.match(tally!.unsent[0]!, reason)
+    assert.match(tally!.unsent[0]!.detail, reason)
     assert.deepEqual(await readdir(directory).catch(() => []), [])
   }
 })
@@ -350,7 +353,7 @@ test('a submit that loses every model to the next epoch during its preparation c
   const submission = await v2SubmissionSource({ evidenceDir: fixture.evidenceDir, window, testTiming: null })
   const { tally } = await submitFixture(fixture, mock.suite, { prefetched: { window, submission: submission! } })
   assert.deepEqual([mock.calls.length, tally?.failed], [0, 2])
-  assert.match(tally!.unsent[0]!, /KBF V2 takes only the current epoch \(8\); this audit is of epoch 7/)
+  assert.match(tally!.unsent[0]!.detail, /KBF V2 takes only the current epoch \(8\); this audit is of epoch 7/)
 })
 
 test('a DIFF names its check and goes out with its evidence published; without a publication it is not sent', async (t) => {
@@ -612,7 +615,7 @@ test('a report another auditor makes after the preparation stops the send', asyn
   const mock = mockV2Suite({ epoch: 7n, onNonceRead: () => { sending = true }, serviceEvents: () => (sending ? [kbfEvent(OTHER_AUDITOR)] : []) })
   const { tally } = await submitFixture(fixture, mock.suite)
   assert.deepEqual([mock.calls.length, tally?.held], [0, 1])
-  assert.match(tally!.unsent[0]!, /already judged this epoch/)
+  assert.match(tally!.unsent[0]!.detail, /already judged this epoch/)
 })
 
 test('after a submit, the results still waiting for another auditor are listed by payout address', async (t) => {
@@ -644,7 +647,7 @@ test('a submit records what it left unsent, then covers its runs, and writes the
 
 test('the first submit of an epoch says once what the last one left', async (t) => {
   const fixture = await prepareFixtureRun(t, '6')
-  await recordSubmitOutcome(fixture.evidenceDir, '6', ['run-1'], ['model-a: failed (rpc down)'])
+  await recordSubmitOutcome(fixture.evidenceDir, '6', ['run-1'], [{ model: 'model-a', detail: 'model-a: failed (rpc down)' }])
   const submit = () => captured(() => submitFixture(fixture, mockV2Suite({ epoch: 7n }).suite))
   const warned = (lines: string[]) => lines.filter((line) => /Epoch 6 ended with results that may never have reached the chain/.test(line))
   const first = warned((await submit()).lines)
@@ -1031,6 +1034,42 @@ test('a missing billing role or a failing billing read never stops KBF V2', asyn
   assert.match((await unsentEpochRuns(broken.evidenceDir, '7'))!.outstanding!.items[0]!, /billing audits of epoch 7 could not be prepared \(rpc down\)/)
 })
 
+test('the health snapshot hears what either contract could not send', async (t) => {
+  const submit = async (chain: Partial<Parameters<typeof mockV2Suite>[0]>) => {
+    const fixture = await billingRuns(t, [{ epoch: '7' }])
+    const report: SubmitReport = { errors: [] }
+    const health = { report, readBalance: async () => 1n }
+    await submitFixture(fixture, mockV2Suite({ epoch: 7n, billing: {}, ...chain }).suite, { health }).catch((error: Error) => report.errors.push({ stage: 'other', error }))
+    return { report, errors: report.errors.map(({ stage, model }) => [stage, model]) }
+  }
+  const both = await submit({})
+  assert.deepEqual([both.errors, both.report.sent, both.report.idle, both.report.unsubmittedModels], [[], true, false, []])
+  const noGas = async () => { throw new Error('insufficient funds for gas') }
+  for (const chain of [{ billing: { submit: noGas } }, { kbfSubmit: noGas }]) {
+    const { report, errors } = await submit(chain)
+    assert.deepEqual([errors, report.sent, report.idle, report.unsubmittedModels], [[['transaction', 'model-a']], true, false, ['model-a']])
+  }
+  // Not prepared: what that contract still takes, and any confirmation on it, is as last known.
+  const billingDown = await submit({ billing: { serviceEvents: () => { throw new Error('rpc down') } } })
+  assert.deepEqual([billingDown.errors, billingDown.report.sent, billingDown.report.unsubmittedModels, billingDown.report.confirmation], [[['other', undefined]], true, undefined, undefined])
+  const kbfDown = await submit({ kbfReadFails: () => true })
+  assert.deepEqual([kbfDown.errors, kbfDown.report.sent, kbfDown.report.unsubmittedModels, kbfDown.report.confirmation], [[['other', undefined]], true, undefined, undefined])
+  const pending = await submit({ pendingNonce: 6 })
+  assert.deepEqual([pending.errors, pending.report.pendingTxCount, pending.report.sent, pending.report.unsubmittedModels], [[], 1, undefined, ['model-a']])
+})
+
+test('the deadline in the health snapshot also counts a FAULT that waits for this auditor', async (t) => {
+  const fixture = await waitingConfirmationFixture(t)
+  const waiting = { modelHash: modelHash(WAITING_MODEL), transactionHash: FIRST_TX }
+  const billing: MockBilling = {
+    serviceEvents: () => [billingEvent(OTHER_AUDITOR, { ...waiting, agentId: 2n, serviceHash: serviceHash(WAITING_MODEL) })],
+    modelEvents: [{ ...waiting, auditor: OTHER_AUDITOR, epoch: 7n, evidenceHash: '0x' + '00'.repeat(32), evidenceUri: 'ipfs://example', resultCount: 1, blockNumber: 15, logIndex: 2 } as ModelAuditedEvent],
+  }
+  const report: SubmitReport = { errors: [] }
+  await submitFixture(fixture, mockV2Suite({ epoch: 7n, roster: [OTHER_AUDITOR, fixture.auditor.address], billing }).suite, { health: { report } })
+  assert.equal(typeof report.confirmation?.endsAt, 'number')
+})
+
 test('KBF V2 audits that cannot be prepared never stop the billing audits, and the submit still fails', async (t) => {
   const fixture = await billingRuns(t, [{ epoch: '7' }])
   const down = mockV2Suite({ epoch: 7n, billing: {}, kbfReadFails: () => true })
@@ -1188,7 +1227,7 @@ async function waitingBillingFault(t: test.TestContext, options: { kbfToo?: bool
       },
     })
     const { dropped, billing } = await submitFixture({ ...dirs('second'), auditor, seller, config }, mock.suite, { ...(run.merged ? {} : { runId: run.runId }), target, ipfsGateway })
-    return { mock, dropped, unsent: billing.flatMap((tally) => tally.unsent) }
+    return { mock, dropped, unsent: billing.flatMap((tally) => tally.unsent.map(({ detail }) => detail)) }
   }
   const confirming = { confirmsDiff: true as const, confirming: { checks: ['billing' as const], reportedAt: atEpochTime('00:10:00') } }
   return { base, overbilled, confirming, submit, first, firstFlags: sent.serviceResults[0]!.faultFlags, evidenceDir: dirs('second').evidenceDir }
@@ -1423,4 +1462,64 @@ test('a late-mined tx whose rows are now already-on-chain still reconciles its f
   assert.equal(repaired.models['model-a']?.transactionHash, lateTxHash)
   assert.equal(repaired.models['model-a']?.blockNumber, 42)
   assert.equal(repaired.models['model-a']?.error, null)
+})
+
+test('a submit tells the health snapshot what it sent, what is left and why', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7')
+  const submit = async (suite: VerificationV2Suite, overrides: Partial<SubmitV2Input> = {}) => {
+    const report: SubmitReport = { errors: [] }
+    await submitFixture(fixture, suite, { health: { report }, ...overrides })
+    assert.equal(report.epoch?.epoch, '7')
+    assert.ok(report.runsReadAt)
+    return report
+  }
+  const pending = await submit(mockV2Suite({ epoch: 7n, pendingNonce: 6, latestNonce: 5 }).suite)
+  assert.deepEqual([pending.pendingTxCount, pending.errors, pending.idle, pending.unsubmittedModels], [1, [], undefined, ['model-a']])
+  const unread = await submit(mockV2Suite({ epoch: 7n, nonceError: new Error('rpc down') }).suite)
+  assert.deepEqual([unread.errors.map(({ error }) => isRpcError(error)), unread.idle], [[true], undefined])
+  const refused = await submit(mockV2Suite({ epoch: 7n, kbfSubmit: async () => { throw new Error('insufficient funds for gas') } }).suite)
+  assert.deepEqual([refused.errors.map(({ stage, model }) => [stage, model]), refused.sent, refused.unsubmittedModels], [[['transaction', 'model-a']], false, ['model-a']])
+
+  const held = await submit(mockV2Suite({ epoch: 7n }).suite, { channel: channelWith(true, ['model-a']) })
+  assert.deepEqual([held.idle, held.epochOnChain, held.unsubmittedModels], [true, false, ['model-a']], 'shared with the other auditors is not submitted')
+  const { suite, calls } = mockV2Suite({ epoch: 7n })
+  const sent = await submit(suite)
+  assert.deepEqual([calls.length, sent.sent, sent.idle, sent.errors, sent.unsubmittedModels], [1, true, false, [], []])
+  assert.equal(sent.confirmation?.endsAt, null)
+
+  const own = kbfEvent(fixture.auditor.address, { transactionHash: '0x' + '11'.repeat(32) })
+  const again = await submit(mockV2Suite({ epoch: 7n, serviceEvents: () => [own] }).suite)
+  assert.deepEqual([again.idle, again.epochOnChain, again.unsubmittedModels], [true, true, []])
+
+  const over = await submit(mockV2Suite({ epoch: 7n, epochNow: (() => { let reads = 0; return () => (reads++ === 0 ? 7n : 8n) })(), canAct: true }).suite)
+  assert.deepEqual([over.errors.map(({ stage, model }) => [stage, model]), over.idle], [[['other', 'model-a']], undefined])
+})
+
+test('an exchange tells the health snapshot which models wait and at which stage it failed', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { models: ['model-a', 'model-b'], verdicts: { 'model-a': 'DIFF' } })
+  const { suite } = mockV2Suite({ epoch: 7n })
+  Object.assign(suite.kbf, { signingDomain: async () => ({ name: 'AntseedVerification', version: '1', chainId: 8453n, verifyingContract: suite.addresses.kbfAuditsV2 }) })
+  const { window } = await longEpoch(fixture.evidenceDir)
+  Object.assign(suite.registry, { epochStartTime: async (epoch: bigint) => BigInt(epoch === 7n ? window.startedAt : window.endsAt) })
+  const hold = async (target: ExchangeContext['target'], working: string[] = []) => {
+    const view = channelWith(true)
+    const report: SubmitReport = { errors: [], exchange: { workingModels: new Set() } }
+    const unsubmitted: string[][] = []
+    const { own } = view
+    await kbfExchange.hold({
+      config: fixture.config, suite, signer: fixture.auditor, auditor: fixture.auditor.address, window, now: async () => window.startedAt + 7_200,
+      dataDir: join(fixture.evidenceDir, '..'), evidenceDir: fixture.evidenceDir, banksDir: fixture.banksDir, target, testTiming: null,
+      health: { report }, own, ownDirectory: join(fixture.evidenceDir, '..', 'own'), save: async () => {}, view: async () => view, share: async () => {},
+      unshared: [], billingWithDiff: [], unsubmitted, workingModels: async () => new Set(working),
+    }).catch((error: unknown) => report.errors.push(...stageErrorsOf(error)))
+    return { report, unsubmitted, held: own.audits.map(({ model }) => model) }
+  }
+  const failed = await hold({ kind: 'local-test', directory: join(fixture.evidenceDir, 'runs', 'run-1.json') })
+  assert.deepEqual([failed.held, failed.report.errors.map(({ stage, model }) => [stage, model])], [[], [['publish', 'model-a']]])
+  assert.deepEqual(failed.unsubmitted.map((models) => [...models].sort()), [['model-a', 'model-b']])
+  const working = await hold(null, ['model-b'])
+  assert.deepEqual([working.unsubmitted, [...working.report.exchange!.workingModels]], [[['model-a']], ['model-b']])
+  const shared = await hold({ kind: 'local-test', directory: join(fixture.evidenceDir, '..', 'published') })
+  assert.deepEqual([shared.held, shared.report.errors, shared.unsubmitted, shared.report.epoch?.epoch], [['model-a'], [], [['model-b']], '7'])
+  assert.equal(shared.report.confirmation?.endsAt, null)
 })
