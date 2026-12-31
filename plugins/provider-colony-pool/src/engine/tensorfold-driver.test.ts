@@ -196,15 +196,22 @@ void TensorFoldEngine.start({ binaryPath: ${JSON.stringify(binaryPath)}, expecte
   }, 30_000);
 
   it('counts a zombie as no longer running', async () => {
-    // The shell's child exits after the shell has turned into a `sleep`, which never reaps it.
-    const parent = spawn('/bin/sh', ['-c', 'sleep 0.2 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    // A parent that reaps nothing while it blocks reading its input, then reaps its child and exits.
+    const parent = spawn(process.execPath, ['-e', `const fs = require('node:fs');
+const child = require('node:child_process').spawn('sleep', ['30'], { stdio: 'ignore' });
+fs.writeSync(1, String(child.pid));
+fs.readFileSync(0);`], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const reaped = new Promise((resolve) => parent.once('exit', resolve));
+    const pid = Number(await new Promise((resolve) => parent.stdout.once('data', resolve)));
     try {
-      const pid = Number(await new Promise((resolve) => parent.stdout!.once('data', resolve)));
+      process.kill(pid, 'SIGKILL');
       await waitUntil(() => !running(pid));
       expect(() => process.kill(pid, 0)).not.toThrow();
     } finally {
-      parent.kill('SIGKILL');
+      parent.stdin.end();
+      await reaped;
     }
+    expect(running(pid)).toBe(false);
   });
 
   it('reports capabilities probed over the engine\'s own Unix socket', async () => {

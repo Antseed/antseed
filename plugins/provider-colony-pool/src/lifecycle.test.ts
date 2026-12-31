@@ -73,7 +73,7 @@ async function startFakePool(opts: { prices?: Record<string, ServicePrice> } = {
   const frames: Array<Record<string, unknown>> = [];
   let socket: WebSocket | null = null;
   // Like the pool once the buyer's connection takes the whole answer, unless a test holds it back.
-  const pool = { deliver: true };
+  const pool = { deliver: true, welcome: true, sendWelcome: () => {} };
   server.on('connection', (ws) => {
     socket = ws;
     ws.on('message', (data) => {
@@ -87,7 +87,8 @@ async function startFakePool(opts: { prices?: Record<string, ServicePrice> } = {
         // worker to learn prices for something it has not yet offered needs `opts.prices` for.
         const defaultPrice = { inputUsdPerMillion: 1, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.5 };
         const prices = opts.prices ?? Object.fromEntries((frame['services'] as string[]).map((service) => [service, defaultPrice]));
-        ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices }));
+        pool.sendWelcome = () => ws.send(JSON.stringify({ t: 'welcome', workerId: frame['address'], accepted: frame['services'], rejected: [], workerShareBps: 9000, prices }));
+        if (pool.welcome) pool.sendWelcome();
       }
     });
     ws.send(JSON.stringify({ t: 'challenge', version: COLONY_POOL_PROTOCOL_VERSION, pool: 'fake', nonce: 'ab'.repeat(32), seller: SELLER }));
@@ -1394,6 +1395,19 @@ describe('worker lifecycle', () => {
     if (paused) joining.setPaused(true);
     await waitFor(() => lines.some((line) => line.includes('joined pool')));
     expect(lines.find((line) => line.includes('joined pool'))).toContain(said);
+  });
+
+  it('says what a worker unpaused before its welcome offers, not that it serves nothing', async () => {
+    fakePool.pool.welcome = false;
+    upstream = await startUpstream((_body, res) => answer(res));
+    const lines: string[] = [];
+    const joining = start({ log: (line) => lines.push(line) });
+    joining.setPaused(true);
+    await waitFor(() => fakePool.frames.some((f) => f['t'] === 'hello'));
+    joining.setPaused(false);
+    fakePool.pool.sendWelcome();
+    await waitFor(() => lines.some((line) => line.includes('joined pool')));
+    expect(lines.find((line) => line.includes('joined pool'))).toContain(`offering ${SERVICE},`);
   });
 
   it('a ram-only worker offers only its free services, even to a pool that does not understand servePaid and would route paid work anyway', async () => {

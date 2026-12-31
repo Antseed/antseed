@@ -416,6 +416,8 @@ export class PoolWorker {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 1_000;
   private paused = false;
+  /** Whether the current connection's hello went out paused, so offering nothing. */
+  private helloPaused = false;
   private welcome: WelcomeFrame | null = null;
   private seller: string | null = null;
   private readonly checkTimes: number[] = [];
@@ -600,6 +602,7 @@ export class PoolWorker {
           this.wallet.signMessage(workerKeyCertificateMessage(frame.seller, key, expires, attester?.publicKey)),
           attester?.attest(frame.nonce, this.wallet.address, key),
         ]);
+        this.helloPaused = this.paused;
         this.send({
           t: 'hello',
           address: this.wallet.address,
@@ -656,7 +659,7 @@ export class PoolWorker {
     if (welcome.accepted.length > 0) return `serving ${welcome.accepted.join(', ')}`;
     const ramOnly = this.opts.servePaid === false;
     const later = this.eligibleServices();
-    if (welcome.rejected.length > 0 || later.length === 0 || !(ramOnly || this.paused)) return 'serving nothing';
+    if (welcome.rejected.length > 0 || later.length === 0 || !(ramOnly || this.helloPaused)) return 'serving nothing';
     return `offering ${ramOnly ? 'free ' : ''}${later.join(', ')}${this.paused ? ' once unpaused' : ''}`;
   }
 
