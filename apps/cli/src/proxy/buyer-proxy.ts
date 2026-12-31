@@ -1,4 +1,6 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import type { WorkerPins } from '@antseed/node'
+import { pinsFingerprint } from './loaded-pins.js'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -307,6 +309,8 @@ export interface BuyerProxyConfig {
   maxPricing?: TokenPricingUsdPerMillion
   /** `payments.maxReserveAmountUsdc` (USDC base units) each new payment channel reserves; recorded like `maxPricing`. */
   maxReserveAmountUsdc?: string
+  /** `buyer.colonyPoolPins` this buyer's node started with; recorded so others can confirm it (loaded-pins.ts). */
+  colonyPoolPins?: Record<string, WorkerPins>
   /** Chain reads behind `GET /_antseed/balances`; absent when payments are disabled. */
   balanceReader?: BuyerBalanceReader
   /**
@@ -1768,6 +1772,7 @@ export class BuyerProxy {
 
   private readonly _minPeerReputation: number | null
   private readonly _maxPricing: TokenPricingUsdPerMillion | null
+  private readonly _colonyPoolPins: string | undefined
   private readonly _maxReserveAmountUsdc: string | null
   /** Gateway control secret, read lazily (the gateway may create it after the buyer starts). */
   private _controlSecret: string | null = null
@@ -1788,6 +1793,7 @@ export class BuyerProxy {
     this._maxVideoDownloadBytes = config.maxVideoDownloadBytes ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES
     this._minPeerReputation = config.minPeerReputation ?? null
     this._maxPricing = config.maxPricing ? { ...config.maxPricing } : null
+    this._colonyPoolPins = pinsFingerprint(config.colonyPoolPins)
     this._maxReserveAmountUsdc = config.maxReserveAmountUsdc ?? null
     this._balanceReader = config.balanceReader ?? null
     this._restartHandler = config.onRestartRequested ?? null
@@ -3327,6 +3333,7 @@ export class BuyerProxy {
         minPeerReputation: this._minPeerReputation,
         maxPricing: this._maxPricing,
         maxReserveAmountUsdc: this._maxReserveAmountUsdc,
+        colonyPoolPins: this._colonyPoolPins,
       },
       ...sessionOverrides,
     })

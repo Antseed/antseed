@@ -168,8 +168,8 @@ function isAddrInUseError(error: unknown): boolean {
  * Whether `buyer start` may leave a taken port to the buyer already on it. Never with colony pool
  * pins: that buyer's pins can't be checked.
  */
-export async function canReuseBuyerProxy(error: unknown, port: number, colonyPoolPins: object | undefined): Promise<boolean> {
-  return colonyPoolPins === undefined && isAddrInUseError(error) && await isCompatibleBuyerProxy(port)
+export async function canReuseBuyerProxy(error: unknown, port: number, hasColonyPoolPins: boolean): Promise<boolean> {
+  return !hasColonyPoolPins && isAddrInUseError(error) && await isCompatibleBuyerProxy(port)
 }
 
 async function isPortReachable(port: number, timeoutMs = 700): Promise<boolean> {
@@ -392,6 +392,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           // seller can extract via an inflated 402 target (per 402 round trip).
           maxPerRequestUsdc: config.payments?.maxPerRequestUsdc ?? '300000',
           maxReserveAmountUsdc: config.payments?.maxReserveAmountUsdc ?? '1000000',
+        ...(effectiveBuyerConfig.colonyPoolPins !== undefined ? { colonyPoolPins: effectiveBuyerConfig.colonyPoolPins } : {}),
           ...(config.payments?.maxVideoRequestUsdc ? { maxVideoRequestUsdc: config.payments.maxVideoRequestUsdc } : {}),
           ...(config.payments?.defaultAuthDurationSecs !== undefined ? { defaultAuthDurationSecs: config.payments.defaultAuthDurationSecs } : {}),
           disableMetadataV2Services: effectiveBuyerConfig.disableMetadataV2Services,
@@ -648,7 +649,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           console.log(chalk.dim('  Verifier: disabled'))
         }
       } catch (err) {
-        if (await canReuseBuyerProxy(err, proxyPort, effectiveBuyerConfig.colonyPoolPins)) {
+        if (await canReuseBuyerProxy(err, proxyPort, effectiveBuyerConfig.colonyPoolPins !== undefined)) {
           proxySpinner.succeed(chalk.yellow(`Proxy port ${proxyPort} already in use; reusing existing local proxy.`))
           console.log(chalk.yellow('Proxy request logs will be emitted by the process that already owns this port.'))
         } else {

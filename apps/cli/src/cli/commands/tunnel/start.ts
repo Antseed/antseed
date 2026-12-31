@@ -171,7 +171,7 @@ export function registerTunnelStartCommand(cmd: Command): void {
       const log = (message: string): void => { process.stderr.write(`[tunnel] ${message}\n`) }
 
       const topup = topupConfig()
-      const buyer = options.buyer ? await startGatewayBuyer(buyerPort, globalOptions, log) : null
+      const buyer = await startGatewayBuyer(buyerPort, globalOptions, log, { start: options.buyer })
       const updates = createGatewayUpdates({ dataDir, current: pkg.version, log })
       const spinner = ora('Starting authenticated API gateway...').start()
       let gateway: GatewayRuntime

@@ -11,6 +11,7 @@ import {
   buildOpenCodeConfigContent,
   normalizeAntseedBaseUrl,
   parseWrappedToolArgs,
+  requirePinnedBaseUrl,
   resolveDefaultAntseedBaseUrl,
 } from './wrapped-tools.js'
 
@@ -249,4 +250,15 @@ test('wrapped tool execution', async (t) => {
       assert.ok(antseedProvider.models['gpt-oss-120b'])
     })
   })
+})
+
+test('with colony pool pins, a tool is only pointed at a local buyer that confirms them', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-wrapped-pins-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const config = join(dir, 'config.json')
+  await writeFile(config, JSON.stringify({ buyer: {} }))
+  await requirePinnedBaseUrl('http://example.test:8377', dir, config)
+  await writeFile(config, JSON.stringify({ buyer: { colonyPoolPins: { ['ab'.repeat(20)]: { keys: [] } } } }))
+  await assert.rejects(requirePinnedBaseUrl('http://localhost:8377', dir, config), /can't be confirmed/)
+  await assert.rejects(requirePinnedBaseUrl('http://example.test:8377', dir, config), /on this computer/)
 })

@@ -6,6 +6,8 @@ import { accessSync, constants } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
+import { loadConfig } from '../../config/loader.js'
+import { requireLoadedPins } from '../../proxy/loaded-pins.js'
 import { getGlobalOptions } from './types.js'
 
 type ToolName = 'codex' | 'claude' | 'opencode'
@@ -325,6 +327,17 @@ function proxyDisplayUrl(toolName: ToolName, baseUrl: NormalizedBaseUrl): string
   return toolName === 'claude' ? baseUrl.root : baseUrl.v1
 }
 
+/** With colony pool pins set, a tool is pointed only at a local buyer that confirms it loaded them. */
+export async function requirePinnedBaseUrl(baseUrl: string, dataDir: string, configPath: string): Promise<void> {
+  const pins = (await loadConfig(configPath)).buyer.colonyPoolPins
+  if (pins === undefined) return
+  const url = new URL(baseUrl)
+  if (!['localhost', '127.0.0.1'].includes(url.hostname)) {
+    throw new Error(`buyer.colonyPoolPins is set, and the buyer at ${url.host} can't be confirmed to have loaded these pins. Use a buyer on this computer.`)
+  }
+  await requireLoadedPins(dataDir, Number(url.port || 80), pins)
+}
+
 async function runWrappedTool(toolName: ToolName, rawArgs: string[], dataDir: string, configPath: string): Promise<void> {
   const tool = TOOL_CONFIGS[toolName]
   let parsed: ParsedWrappedToolArgs
@@ -333,6 +346,7 @@ async function runWrappedTool(toolName: ToolName, rawArgs: string[], dataDir: st
   try {
     parsed = parseWrappedToolArgs(rawArgs)
     baseUrl = normalizeAntseedBaseUrl(parsed.antseedBaseUrl ?? await resolveDefaultAntseedBaseUrl(dataDir, configPath))
+    await requirePinnedBaseUrl(baseUrl.root, dataDir, configPath)
     prepared = await prepareToolInvocation(toolName, parsed, baseUrl)
   } catch (err) {
     console.error(chalk.red((err as Error).message))

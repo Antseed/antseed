@@ -16,7 +16,8 @@ import { defaultBuyerClient, type BuyerClient } from '../../../gateway/console-a
 import { ConsoleError } from '../../../gateway/console-api/router.js'
 import { CLI_ACTOR, PolicyProblemError, type Actor, type ServiceContext } from '../../../gateway/services/context.js'
 import { liveBuyerAddresses } from '../../../gateway/services/wallet-address.js'
-import { setupShutdownHandler } from '../../shutdown.js'
+import { setupShutdownHandler, shutdownForRestart } from '../../shutdown.js'
+import { requireLoadedPins, unverifiedPinsMessage, watchLoadedPins } from '../../../proxy/loaded-pins.js'
 import { getGlobalOptions } from '../types.js'
 import { parsePositiveInteger } from '../parse-positive-integer.js'
 import { observeCliGatewayAudit } from '../../../telemetry/gateway.js'
@@ -296,13 +297,39 @@ const BUYER_START_WAIT_MS = 60_000
 /**
  * Starts a buyer for the gateway on `buyerPort` and stops it when the
  * gateway stops (`gateway start`, `tunnel start`), unless one is already running there (started by hand, a
- * service or the desktop app), which the gateway then uses.
+ * service or the desktop app), which the gateway then uses. With `start: false`
+ * (`--no-buyer`) it never starts one.
+ *
+ * With colony pool pins set, the gateway serves only once the buyer on the port
+ * confirms it loaded them, and stops when that buyer is replaced by one that
+ * doesn't.
  */
 export async function startGatewayBuyer(
   buyerPort: number,
   globalOptions: { dataDir: string; config: string; verbose: boolean },
   log: (message: string) => void,
+  options: { start?: boolean; pinWaitMs?: number; pinCheckMs?: number } = {},
 ): Promise<GatewayBuyer | null> {
+  const pins = (await loadConfig(globalOptions.config)).buyer.colonyPoolPins
+  const requirePins = async (): Promise<void> => {
+    if (pins === undefined) return
+    await requireLoadedPins(globalOptions.dataDir, buyerPort, pins, options.pinWaitMs ?? BUYER_START_WAIT_MS)
+    const stopWatching = watchLoadedPins({
+      dataDir: globalOptions.dataDir,
+      port: buyerPort,
+      pins,
+      ...(options.pinCheckMs !== undefined ? { checkMs: options.pinCheckMs } : {}),
+      onUnverified: () => {
+        log(unverifiedPinsMessage(buyerPort))
+        shutdownForRestart()
+      },
+    })
+    setupShutdownHandler(async () => stopWatching())
+  }
+  if (options.start === false) {
+    await requirePins()
+    return null
+  }
   const startBuyer = (): GatewayBuyer => {
     const buyer = new GatewayBuyer({
       buyerPort,
@@ -315,6 +342,7 @@ export async function startGatewayBuyer(
     return buyer
   }
   if (await portInUse(buyerPort)) {
+    await requirePins()
     log(`using the buyer already running on port ${buyerPort}`)
     // Shutdown runs last-registered first, and the gateway registers after this
     // returns, so it stops before any buyer started here.
@@ -329,6 +357,12 @@ export async function startGatewayBuyer(
   }
   log(`starting a buyer on port ${buyerPort} (run your own with --no-buyer)`)
   const buyer = startBuyer()
+  try {
+    await requirePins()
+  } catch (err) {
+    await buyer.stop()
+    throw err
+  }
   // Shutdown runs last-registered first, so the gateway stops before its buyer.
   setupShutdownHandler(() => buyer.stop())
   // Serve once the buyer answers the gateway, so the first requests do not

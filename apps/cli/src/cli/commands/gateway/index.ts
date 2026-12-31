@@ -79,7 +79,7 @@ export function registerGatewayCommands(program: Command): void {
       // started, and its closed pipes can't end the gateway first.
       stopWhenStdinCloses(process.stdin, requestShutdown)
       stopWhenParentExits(requestShutdown)
-      const buyer = options.buyer ? await startGatewayBuyer(buyerPort, globalOptions, log) : null
+      const buyer = await startGatewayBuyer(buyerPort, globalOptions, log, { start: options.buyer })
       const updates = createGatewayUpdates({ dataDir: globalOptions.dataDir, current: pkg.version, log })
       let runtime: GatewayRuntime
       try {

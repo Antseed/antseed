@@ -4,7 +4,7 @@ import type { Command } from 'commander'
 import chalk from 'chalk'
 import ora from 'ora'
 import { getGlobalOptions } from '../types.js'
-import { setupShutdownHandler } from '../../shutdown.js'
+import { setupShutdownHandler, shutdownForRestart } from '../../shutdown.js'
 import { CAManager } from '../../../system-proxy/ca-manager.js'
 import { CertCache } from '../../../system-proxy/cert-cache.js'
 import { SystemProxyServer } from '../../../system-proxy/proxy-server.js'
@@ -13,6 +13,9 @@ import { writeNodeProxyHook } from '../../../system-proxy/node-hook.js'
 import type { SystemProxySnapshot } from '../../../system-proxy/system-proxy.js'
 
 const DEFAULT_SYSTEM_PROXY_PORT = 8378
+import { loadConfig } from '../../../config/loader.js'
+import { requireLoadedPins, unverifiedPinsMessage, watchLoadedPins } from '../../../proxy/loaded-pins.js'
+
 const DEFAULT_BUYER_PORT = 8377
 
 function systemProxyDir(dataDir: string): string { return join(dataDir, 'system-proxy') }
@@ -59,6 +62,10 @@ export function registerSystemProxyStartCommand(cmd: Command): void {
       const peerId = options.peer
       const defaultModel = options.defaultModel?.trim() || undefined
       const servedModels = new Set(options.servedModel.map((model) => model.trim()).filter(Boolean))
+
+      // With colony pool pins set, only a buyer that confirms it loaded them gets requests.
+      const pins = (await loadConfig(globalOpts.config)).buyer.colonyPoolPins
+      await requireLoadedPins(dataDir, buyerPort, pins)
 
       const caManager = new CAManager(dataDir)
 
@@ -122,6 +129,19 @@ export function registerSystemProxyStartCommand(cmd: Command): void {
       } catch (err) {
         proxySpinner.fail(chalk.red(`Failed to start System Proxy: ${(err as Error).message}`))
         process.exit(1)
+      }
+
+      if (pins !== undefined) {
+        const stopWatching = watchLoadedPins({
+          dataDir,
+          port: buyerPort,
+          pins,
+          onUnverified: () => {
+            console.error(chalk.red(unverifiedPinsMessage(buyerPort)))
+            shutdownForRestart()
+          },
+        })
+        process.once('exit', stopWatching)
       }
 
       await mkdir(systemProxyDir(dataDir), { recursive: true })

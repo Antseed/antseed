@@ -195,9 +195,8 @@ test('buyer start never reuses a proxy when colony pool pins are set', async () 
     res.end(JSON.stringify({ object: 'list', data: [] }));
   }, async (port) => {
     const inUse = new Error('listen EADDRINUSE');
-    assert.equal(await canReuseBuyerProxy(inUse, port, undefined), true);
-    assert.equal(await canReuseBuyerProxy(inUse, port, { ['ab'.repeat(20)]: { keys: [] } }), false);
-    assert.equal(await canReuseBuyerProxy(inUse, port, {}), false);
+    assert.equal(await canReuseBuyerProxy(inUse, port, false), true);
+    assert.equal(await canReuseBuyerProxy(inUse, port, true), false);
   });
 });
 
