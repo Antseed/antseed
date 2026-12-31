@@ -87,28 +87,28 @@ function expiryOf({ tcb_info, qe_identity, pck_crl, root_ca_crl }: QuoteCollater
 
 /**
  * Verify a quote that came without collateral. Collateral that passed an earlier quote of the same
- * platform is used again. It can only pass a quote: when it doesn't, it is dropped, and fresh
- * collateral from the public PCCS decides.
+ * platform is used again. It can only pass a quote: when it doesn't, fresh collateral from the public
+ * PCCS decides. The cached one stays for other quotes until that fresh collateral has arrived.
  */
 export async function verifyWithPlatformCollateral(dcap: Dcap, quote: Buffer): Promise<VerifiedReport> {
   const platform = platformOf(dcap, quote)
   if (!platform) return dcap.verify(quote, await dcap.getCollateral(dcap.PHALA_PCCS_URL, quote), nowSecs())
   const cached = cache.get(platform.key)
-  if (cached) {
-    cache.delete(platform.key)
-    const now = nowSecs()
-    if (now < cached.expiresAt) {
-      try {
-        // The library checks the quote with the collateral's certificate chain, so it must be this machine's.
-        const verified = dcap.verify(quote, { ...structuredClone(cached.collateral), pck_certificate_chain: platform.pckChain } as QuoteCollateral, now)
-        if (isTcbAcceptable(verified.status)) {
-          cache.set(platform.key, cached)
-          return verified
-        }
-      } catch {
-        // The collateral may be outdated for this quote.
+  const startedAt = nowSecs()
+  if (cached && startedAt < cached.expiresAt) {
+    try {
+      // The library checks the quote with the collateral's certificate chain, so it must be this machine's.
+      const verified = dcap.verify(quote, { ...structuredClone(cached.collateral), pck_certificate_chain: platform.pckChain } as QuoteCollateral, startedAt)
+      if (isTcbAcceptable(verified.status)) {
+        cache.delete(platform.key)
+        cache.set(platform.key, cached)
+        return verified
       }
+    } catch {
+      // The collateral may be outdated for this quote.
     }
+  } else {
+    cache.delete(platform.key)
   }
 
   const thisFetch = Symbol()
@@ -120,17 +120,21 @@ export async function verifyWithPlatformCollateral(dcap: Dcap, quote: Buffer): P
     const now = nowSecs()
     const verified = dcap.verify(quote, collateral, now)
     accepted = isTcbAcceptable(verified.status)
-    const expiresAt = expiryOf(collateral, now)
-    if (accepted && now < expiresAt && newestFetch.get(platform.key) === thisFetch) {
-      cache.delete(platform.key)
-      cache.set(platform.key, { collateral, expiresAt })
-      const [oldest] = cache.keys()
-      if (cache.size > MAX_PLATFORMS && oldest !== undefined) cache.delete(oldest)
+    if (accepted && newestFetch.get(platform.key) === thisFetch) {
+      const expiresAt = expiryOf(collateral, now)
+      if (now < expiresAt) {
+        cache.delete(platform.key)
+        cache.set(platform.key, { collateral, expiresAt })
+        const [oldest] = cache.keys()
+        if (cache.size > MAX_PLATFORMS && oldest !== undefined) cache.delete(oldest)
+      }
     }
     return verified
   } finally {
     const rejected = collateral !== undefined && !accepted
-    if (rejected) cache.delete(platform.key)
+    // Collateral that this fetch was to replace is outdated once it brought any, cached or not.
+    const outdated = collateral !== undefined && cache.get(platform.key) === cached
+    if (rejected || outdated) cache.delete(platform.key)
     if (rejected || newestFetch.get(platform.key) === thisFetch) newestFetch.delete(platform.key)
   }
 }

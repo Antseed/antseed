@@ -72,10 +72,9 @@ vi.mock('@phala/dcap-qvl', () => {
   }
   const getCollateral = async (_url: string, bytes: Uint8Array) => {
     pccs.fetches += 1
-    if (pccs.down) throw new Error('Failed to fetch TCB info: 503')
-    const quote = parse(bytes)
-    const answer = collateralFor(quote, pccs)
+    const answer = pccs.down ? undefined : collateralFor(parse(bytes), pccs)
     await pccs.hold
+    if (!answer) throw new Error('Failed to fetch TCB info: 503')
     return answer
   }
   const verify = (bytes: Uint8Array, collateral: FakeCollateral) => {
@@ -109,6 +108,26 @@ const quote = (over: Partial<FakeQuote> = {}) =>
 let verifyQuote: VerifyQuoteFn
 /** Check a quote that came without collateral. */
 const check = (over: Partial<FakeQuote> = {}) => verifyQuote(quote(over), undefined, now())
+
+const outcomeOf = (result: ReturnType<typeof check>) => result.then(({ status }) => status, (err: Error) => err.message)
+/** Start a check that fetches the service's present answer, which only arrives once `arrive` is called. */
+const startCheck = async (over: Partial<FakeQuote> = {}) => {
+  let release = () => {}
+  pccs.hold = new Promise((resolve) => { release = resolve })
+  const { fetches } = pccs
+  const outcome = outcomeOf(check(over))
+  // Each try also moves the fake clock by the interval.
+  await vi.waitFor(() => expect(pccs.fetches, 'fetches once the check has started its own').toBe(fetches + 1), { interval: 1 })
+  return { arrive: () => { release(); return outcome } }
+}
+/** Two checks at once, the second started a second later, each with its own state of the service. */
+const startTwo = async (first: Partial<typeof pccs>, second: Partial<typeof pccs>, over: Partial<FakeQuote> = {}) => {
+  Object.assign(pccs, first)
+  const one = await startCheck(over)
+  later(1)
+  Object.assign(pccs, second)
+  return [one, await startCheck(over)] as const
+}
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: START * 1000 })
@@ -251,46 +270,55 @@ describe('TDX collateral cache', () => {
     expect(pccs.fetches).toBe(1)
   })
 
-  describe('with overlapping fetches for one platform', () => {
-    const outcomeOf = (result: ReturnType<typeof check>) => result.then(({ status }) => status, (err: Error) => err.message)
-    /** Start a check that fetches the service's present answer, which only arrives once `arrive` is called. */
-    const startCheck = async () => {
-      let release = () => {}
-      pccs.hold = new Promise((resolve) => { release = resolve })
-      const { fetches } = pccs
-      const outcome = outcomeOf(check())
-      while (pccs.fetches === fetches) await new Promise(setImmediate)
-      return { arrive: () => { release(); return outcome } }
-    }
-    /** Two checks at once, the second started a second later, each with its own state of the service. */
-    const startTwo = async (first: Partial<typeof pccs>, second: Partial<typeof pccs>) => {
-      Object.assign(pccs, first)
-      const one = await startCheck()
-      later(1)
-      Object.assign(pccs, second)
-      return [one, await startCheck()] as const
-    }
+  describe('when a quote that the cached collateral rejects needs a refresh', () => {
+    beforeEach(async () => {
+      pccs.revoked = ['machine-b']
+      await check()
+    })
 
-    it.each([
-      ['OutOfDate', 'started last', 'arrives first'],
-      ['OutOfDate', 'started last', 'arrives last'],
-      ['OutOfDate', 'started first', 'arrives first'],
-      ['OutOfDate', 'started first', 'arrives last'],
-      ['Certificate is revoked', 'started last', 'arrives first'],
-      ['Certificate is revoked', 'started last', 'arrives last'],
-    ])('does not reuse the passing answer when the one that says %s %s and %s', async (verdict, started, arrives) => {
+    it('keeps the cached collateral for other quotes when the fetch fails', async () => {
+      pccs.down = true
+      await expect(check({ machine: 'machine-b' })).rejects.toThrow('Failed to fetch TCB info: 503')
+      await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+      expect(pccs.fetches).toBe(2)
+      later(DAY)
+      await expect(check()).rejects.toThrow('Failed to fetch TCB info: 503')
+    })
+
+    it.each<[string, Partial<typeof pccs>, string]>([
+      ['rejects the quote too', {}, 'Certificate is revoked'],
+      ['passes the quote but cannot be cached', { revoked: [], documents: { pck_crl: crl(Buffer.alloc(0)) } }, 'UpToDate'],
+    ])('drops it when fresh collateral %s', async (_case, fresh, outcome) => {
+      Object.assign(pccs, fresh)
+      expect(await outcomeOf(check({ machine: 'machine-b' }))).toBe(outcome)
+      pccs.down = true
+      await expect(check()).rejects.toThrow('Failed to fetch TCB info: 503')
+    })
+
+    it.each([[0, 1], [1, 0]])('drops it when one of two fetches brings fresh collateral and the later one fails (arriving %i, %i)', async (...order) => {
+      const checks = await startTwo({ revoked: [] }, { down: true }, { machine: 'machine-b' })
+      const outcomes = ['UpToDate', 'Failed to fetch TCB info: 503']
+      for (const i of order) expect(await checks[i]!.arrive()).toBe(outcomes[i])
+      await expect(check()).rejects.toThrow('Failed to fetch TCB info: 503')
+    })
+  })
+
+  describe('with overlapping fetches for one platform', () => {
+    const outOfDate = { verdict: 'OutOfDate', rejecting: { status: 'OutOfDate' } }
+    const revoked = { verdict: 'Certificate is revoked', rejecting: { revoked: ['machine-a'] } }
+    it.each<{ verdict: string; rejecting: Partial<typeof pccs>; startsLast: boolean; arrivesLast: boolean }>([
+      { ...outOfDate, startsLast: true, arrivesLast: false },
+      { ...outOfDate, startsLast: true, arrivesLast: true },
+      { ...outOfDate, startsLast: false, arrivesLast: false },
+      { ...outOfDate, startsLast: false, arrivesLast: true },
+      { ...revoked, startsLast: true, arrivesLast: false },
+      { ...revoked, startsLast: true, arrivesLast: true },
+    ])('does not reuse the passing answer when the other one says $verdict (starts last: $startsLast, arrives last: $arrivesLast)', async ({ verdict, rejecting, startsLast, arrivesLast }) => {
       const passing = { status: 'UpToDate', revoked: [] }
-      const rejecting = verdict === 'OutOfDate' ? { status: verdict } : { revoked: ['machine-a'] }
-      const last = started === 'started last'
-      const [one, two] = last ? await startTwo(passing, rejecting) : await startTwo(rejecting, passing)
-      const [pass, reject] = last ? [one, two] : [two, one]
-      if (arrives === 'arrives first') {
-        expect(await reject.arrive()).toBe(verdict)
-        expect(await pass.arrive()).toBe('UpToDate')
-      } else {
-        expect(await pass.arrive()).toBe('UpToDate')
-        expect(await reject.arrive()).toBe(verdict)
-      }
+      const [one, two] = startsLast ? await startTwo(passing, rejecting) : await startTwo(rejecting, passing)
+      const pass = { ...(startsLast ? one : two), outcome: 'UpToDate' }
+      const reject = { ...(startsLast ? two : one), outcome: verdict }
+      for (const { arrive, outcome } of arrivesLast ? [pass, reject] : [reject, pass]) expect(await arrive()).toBe(outcome)
       Object.assign(pccs, { ...rejecting, hold: undefined })
       expect(await outcomeOf(check())).toBe(verdict)
       later(23 * HOUR)
