@@ -1883,7 +1883,7 @@ describe('ant-agent usage and framing regressions', () => {
   });
 
   it('a chat call of the agent\'s that got its arguments from a part without a name keeps the next ones too', async () => {
-    const parts = [{ ...quoted, index: undefined, function: { name: 'antseed_lookup', arguments: '' } }, hiddenPart('{"word":"hidden-argument'), pa, hiddenPart('hidden-argument'), hiddenPart('ris"}', { id: 'c' }), hiddenPart('"}', { id: 'a' })];
+    const parts = [{ ...quoted, index: undefined, function: { name: 'antseed_lookup', arguments: '' } }, hiddenPart('{"word":"hidden-argument'), pa, hiddenPart('hidden-argument'), hiddenPart('ris"}', { id: 'c' }), hiddenPart('{"word":""}', { id: 'a' })];
     for (const { text } of await lastAnswers(PATHS.chat, streamedRounds.chat(), callParts(parts.map((part) => [part])))) {
       expect(text).not.toMatch(/antseed_|hidden-argument/);
       expect(text).toContain('"finish_reason":"length"');
