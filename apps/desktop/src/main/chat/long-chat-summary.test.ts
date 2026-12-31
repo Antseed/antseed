@@ -44,6 +44,8 @@ type Seller = {
   strict?: boolean;
   /** The replies count no tokens. */
   uncounted?: boolean;
+  /** How long each request's summary is, in characters: pi asks for one in two halves when it ends within a turn. */
+  summaryLength?: number;
   /** How long a reply is, in characters. */
   replyLength?: number;
   /** Tokens the last old reply counted. */
@@ -75,7 +77,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, summaryLength = 0, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, maxOutput, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: string[] = [];
@@ -133,7 +135,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     }
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     const input = windows ? tokens : long ? used : 21_000;
-    const text = summary ? 'the summary' : `reply to ${question}`.padEnd(replyLength, ' b');
+    const text = summary ? 'the summary'.padEnd(summaryLength, ' s') : `reply to ${question}`.padEnd(replyLength, ' b');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
@@ -355,6 +357,22 @@ test('the words of a try that broke off go once the next one answers, and what t
   }
 });
 
+test('the tokens of a hidden try still count for the chat, also in the list of chats', async () => {
+  const manager = SessionManager.create(mkdtempSync(path.join(home, 'work-')), CHAT_SESSIONS_DIR);
+  manager.appendMessage({ role: 'user', content: 'question A', timestamp: 1 });
+  for (const [text, stopReason, inputTokens, outputTokens] of [['partial', 'error', 700, 30], ['reply', 'stop', 800, 50]] as const) {
+    manager.appendMessage(Object.assign({
+      role: 'assistant' as const, content: [{ type: 'text' as const, text }], api: 'openai-completions' as const, provider: 'antseed-gateway', model: 'm', stopReason, timestamp: 2,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    }, { meta: { inputTokens, outputTokens } }));
+  }
+  const store = new PiConversationStore();
+  const chat = (await store.get(manager.getSessionId()))!;
+  assert.deepEqual(chat.messages.map(({ content }) => (typeof content === 'string' ? content : content.map((block) => ('text' in block ? block.text : '')).join(''))), ['question A', 'reply']);
+  assert.deepEqual(chat.usage, { inputTokens: 1_500, outputTokens: 80 });
+  assert.equal((await store.list()).find(({ id }) => id === chat.id)!.totalTokens, 1_580);
+});
+
 test('the words of a try that broke off stay when no later one answers, as do those of a stopped reply', async (t) => {
   settings(t, { retry: { baseDelayMs: 10, maxRetries: 1 } });
   const failed = await longChat(t, { old: 1, brokenOff: () => true });
@@ -408,6 +426,28 @@ test('a refused turn goes on with a shorter reply when what its last tools answe
   // Only for that turn: the next message gets a full reply again.
   assert.equal((await chat.send('question B')).ok, true);
   assert.equal(chat.replyLimits.at(-1), 16_384);
+});
+
+test('a summary longer than expected leaves less room for the reply, and the message is still answered', async (t) => {
+  const strict = { windows: { m: 64_000 }, strict: true };
+  // It takes 5,000 tokens in two halves, not the 1,000 expected. In a refused turn:
+  const { chat } = await readingChat(t, 4, 12_000, { ...strict, summaryLength: 10_000 });
+  const refused = await chat.send('question A');
+  assert.equal(refused.ok, true, refused.error);
+  assert.deepEqual(chat.requests, ['question A', 'question A', 'summary', 'summary', 'question A']);
+  // Before a message that is sent for the first time.
+  const before = await longChat(t, { ...strict, old: 3, counted: 40_000, summaryLength: 10_000 });
+  const { ok, error } = await before.send('question A '.padEnd(180_000, 'a'));
+  assert.equal(ok, true, error);
+  assert.deepEqual(before.requests, ['summary', 'summary', 'question A']);
+  for (const limit of [chat.replyLimits.at(-1)!, before.replyLimits[0]!]) assert.ok(limit > 1_024 && limit < 10_000, String(limit));
+});
+
+test('a summary that leaves next to no room still asks for a short reply', async (t) => {
+  const { chat } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 }, summaryLength: 21_000 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.equal(chat.replyLimits.at(-1), 1_024);
 });
 
 test('a refused turn fails, without a summary, when what its last tools answered leaves no room for a useful reply', async (t) => {

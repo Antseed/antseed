@@ -16,6 +16,7 @@ import { GATEWAY_PROVIDER_ID } from './gateway-model.js';
 import { clearLegacySellerPin, sessionServiceId } from './legacy-seller-pin.js';
 import { restoreResponseRoutes } from './response-route.js';
 import {
+  convertAssistantMessageForUi,
   convertPiMessagesToUi,
   deriveCost,
   deriveTitle,
@@ -155,7 +156,8 @@ export class PiConversationStore {
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
     const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), manager.getBranch());
-    const usage = deriveUsage(messages);
+    // Also the tries that failed and aren't shown: their tokens were used all the same.
+    const usage = deriveUsage((context.messages as Message[]).flatMap((message) => (message.role === 'assistant' ? [convertAssistantMessageForUi(message)] : [])));
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
     const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.floor(createdAtRaw) : Date.now();

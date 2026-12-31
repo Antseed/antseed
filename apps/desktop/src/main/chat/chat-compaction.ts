@@ -67,24 +67,36 @@ const SUMMARY_TOKENS = 1_000;
 /** The shortest reply worth a summary, for a model that writes longer ones. */
 const USEFUL_REPLY_TOKENS = 4_000;
 
+/** The shortest reply asked for, also when a summary turned out so long that this may not fit. */
+const MIN_REPLY_TOKENS = 1_024;
+
 /** How much more than estimated a seller may count, when only a shorter reply still fits. */
 const COUNT_MARGIN = 1.05;
 
-export type SummaryPlan = {
-  /** How much of the chat stays as it is (pi's setting). */
-  keepRecentTokens: number;
-  /** The longest reply to ask for after it: many sellers count that too, and refuse what doesn't fit their window. */
-  maxTokens: number;
-};
+/** The system prompt and the tools, which every message carries. */
+const fixedTokens = ({ agent: { state: { systemPrompt, tools } } }: AgentSession) => (
+  Math.ceil((systemPrompt.length + JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))).length) / 4));
 
 /**
- * The next summary, planned so that `question` fits after it, or without one, that the turn just refused fits. pi's own
- * target keeps the whole message that crosses it: a very long one stays, and each new summary is paid for without making the chat fit.
+ * The longest reply to ask for after a summary, by what is sent with it: many sellers count the reply too, and refuse what
+ * doesn't fit their window. Only once the summary is written, as nothing tells how long it gets. pi sends no failed tries.
+ */
+export function replyLimit(session: AgentSession, question?: UserMessage): number {
+  const model = session.model!;
+  const sent = [...session.messages.filter((message) => message.role !== 'assistant' || answered(message)), ...(question ? [question] : [])];
+  const prompt = sent.reduce((sum, message) => sum + messageTokens(model, message), fixedTokens(session));
+  if (prompt <= model.contextWindow - model.maxTokens) return model.maxTokens;
+  return Math.min(model.maxTokens, Math.max(model.contextWindow - Math.ceil(prompt * COUNT_MARGIN), MIN_REPLY_TOKENS));
+}
+
+/**
+ * How much of the chat the next summary leaves as it is (pi's `keepRecentTokens`), so that `question` fits after it, or
+ * without one, that the turn just refused fits. pi's own target keeps the whole message that crosses it: a very long one stays, and each new summary is paid for without making the chat fit.
  *
  * Undefined when no summary helps: it would replace less than it takes, the model can't read enough at once, or
  * what has to stay leaves no room for a useful reply.
  */
-export function planSummary(session: AgentSession, question?: UserMessage): SummaryPlan | undefined {
+export function planSummary(session: AgentSession, question?: UserMessage): number | undefined {
   const model = session.model!;
   const entries = session.sessionManager.getBranch();
   const summarizedAt = lastSummaryIndex(entries);
@@ -94,9 +106,8 @@ export function planSummary(session: AgentSession, question?: UserMessage): Summ
   const start = keptFrom < 0 ? summarizedAt + 1 : keptFrom;
 
   const questionTokens = question ? messageTokens(model, question) : 0;
-  const { systemPrompt, tools } = session.agent.state;
   const summaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : SUMMARY_TOKENS;
-  const around = Math.ceil((systemPrompt.length + JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))).length) / 4) + summaryTokens + questionTokens;
+  const around = fixedTokens(session) + summaryTokens + questionTokens;
   /** The tokens of the messages from each entry on; `text` without the images people attached, as `findCutPoint` and a summary count them. */
   const from = Array<number>(entries.length + 1).fill(0);
   const text = [...from];
@@ -112,14 +123,18 @@ export function planSummary(session: AgentSession, question?: UserMessage): Summ
   const limit = Math.max(withReply, Math.floor((model.contextWindow - USEFUL_REPLY_TOKENS) / COUNT_MARGIN));
   let keep = session.settingsManager.getCompactionSettings().keepRecentTokens;
   const refused = refusedAsTooLong(session);
-  // The messages it refused.
-  const sent = from[start]! - from[entries.findIndex((entry) => entry.type === 'message' && entry.message === refused)]!;
-  if (refused && around - questionTokens + sent <= model.contextWindow) {
-    // They seemed to fit: the seller counts more tokens, or the reply too.
-    keep = Math.min(keep, Math.floor(sent / 2));
+  if (refused) {
+    const refusedAt = entries.findIndex((entry) => entry.type === 'message' && entry.message === refused);
+    // The messages it refused. If they seemed to fit, the seller counts more tokens, or the reply too.
+    const sent = refusedAt < 0 ? 0 : from[start]! - from[refusedAt]!;
+    if (sent > 0 && around - questionTokens + sent <= model.contextWindow) keep = Math.min(keep, Math.floor(sent / 2));
   }
   /** What pi has to be told to keep, so that it keeps `tokens` with the images. */
-  const asText = (tokens: number) => text[from.filter((sum) => sum >= tokens).length - 1] ?? tokens;
+  const asText = (tokens: number) => {
+    let index = entries.length;
+    while (index >= 0 && from[index]! < tokens) index--;
+    return text[index] ?? tokens;
+  };
   const firstKept = (tokens: number) => findCutPoint(entries, start, entries.length, asText(tokens)).firstKeptEntryIndex;
   // The refused turn goes on from its question, or from its last tool calls and what they answered: a summary is no replacement.
   let latest = entries.length;
@@ -143,7 +158,6 @@ export function planSummary(session: AgentSession, question?: UserMessage): Summ
     keep = less;
     first = later;
   }
-  const prompt = around + from[first]!;
-  if (prompt > limit || from[start]! - from[first]! <= SUMMARY_TOKENS) return undefined;
-  return { keepRecentTokens: asText(keep), maxTokens: prompt <= withReply ? model.maxTokens : model.contextWindow - Math.ceil(prompt * COUNT_MARGIN) };
+  if (around + from[first]! > limit || from[start]! - from[first]! <= SUMMARY_TOKENS) return undefined;
+  return asText(keep);
 }

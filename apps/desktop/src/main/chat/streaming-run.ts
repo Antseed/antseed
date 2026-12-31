@@ -72,7 +72,7 @@ import {
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, planSummary } from './chat-compaction.js';
+import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, planSummary, replyLimit } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
@@ -877,15 +877,15 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         try {
           // The turn may still run on a shorter reply, after an earlier summary.
           session.agent.setModel(gatewayModel);
-          const plan = planSummary(session, next?.());
-          if (!plan) outcome = 'nothing';
+          const keepRecentTokens = planSummary(session, next?.());
+          if (keepRecentTokens === undefined) outcome = 'nothing';
           else {
-            settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan.keepRecentTokens } });
+            settingsManager.applyOverrides({ compaction: { keepRecentTokens } });
             // On the agent only: the session's own `setModel` would save it as the chat's model.
             session.agent.setModel(endedBy(gatewayModel, attempt.signal));
             await session.compact();
             outcome = 'summarized';
-            nextModel = { ...gatewayModel, maxTokens: plan.maxTokens };
+            nextModel = { ...gatewayModel, maxTokens: replyLimit(session, next?.()) };
           }
         } catch (error) {
           if (!signal.aborted) appendSystemLog(`Could not summarize the chat${next ? ', sending all of it' : ''}: ${asErrorMessage(error)}`);
