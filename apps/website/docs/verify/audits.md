@@ -41,7 +41,7 @@ A manual run confirms only the `DIFF`s and `FAULT`s already waiting when it star
 
    Next, before the questions, the auditor checks how the seller is asked not to think. Every audited model has one fixed setting in the audit rules, the same for every auditor: a level, and one fallback for an endpoint that refuses it (rule `audit-thinking-table-v1`). A model whose maker documents that thinking can be turned off is asked with `none` (DeepSeek V4 Pro, Kimi K3, Kimi K3.1 Pro, MiMo v2.6 Pro, Qwen 3.8 27B); a model that always thinks is asked with its lowest level, `low` (the Claude, Gemini 4, GPT-6.2, GPT-6.3, Grok 4.7 and GLM 5.3 models). The table was chosen from a measurement of each model's genuine route and its sellers on the network. The reference endpoint is asked for the level in OpenRouter's `reasoning: {effort}`, and every seller in OpenAI Chat Completions' own `reasoning_effort`, which the buyer proxy passes on as `reasoning.effort` to a seller that speaks OpenAI Responses, and as `output_config: {effort}` to a seller that offers the model only over Anthropic Messages (`minimal`, for which Messages has no word, as `low`, and `none` as `thinking: {type: "disabled"}`). The auditor sends a fixed batch of ten easy questions with the level; only when the seller refuses it (an HTTP 4xx other than 429) is the batch sent with the fallback. Nothing else is tried, and nothing is chosen at run time: the answers and the reasoning count are recorded as they came, with the request the seller signed and whether it carries the setting (`sellerThinking`). A reply that reports no reasoning count has an unknown count, never 0. Every question batch the seller signs must carry the same setting, in exactly one of the fields of the API it was signed for, or the questions do not count it as asked the audit's way. A model's bank is built the same way: its reference is asked with the level, the fallback only if the reference refuses it, and a build whose reference does not answer the ten questions cleanly with them stops, since the table's entry then needs changing. A bank asked with another setting than the level or its fallback is rebuilt. A bank asked on a maker's own API instead of OpenRouter (a [reference upstream](#reference-upstreams)) keeps the older rule: each setting is tried in turn until one gets at least 5 answers with no reasoning tokens, starting with the reference's own (`kbf-discovery-reference-first-v1`). This is checked once per seller and model in each run. Text inside `<think>…</think>` is not read as an answer. Every test asks the seller this one way: the questions, the cap check, the echo check and FLIPS all send the seller its setting, and the reference the setting its bank was built with. The billing check sends the seller its setting on Chat Completions requests only. The tokenizer pre-check and the input overhead check send no setting, since they only read input counts.
 
-   After the questions comes the [cap check](#cap-check): one request under a small reply limit, with the seller's own thinking setting, shows whether the seller bills beyond the limit it was given. Then the [echo check](#echo-check): the seller repeats a short and a long text, and the output tokens it bills are compared with the model's. A seller that clearly bills more than the model wrote is flagged. Last comes the [billing check](#billing-check): an agent conversation of 23 short calls, whose signed usage is compared with what was sent and delivered.
+   After the questions comes the [cap check](#cap-check): one request under a small reply limit, with the seller's own thinking setting, shows whether the seller bills beyond the limit it was given. Then the [echo check](#echo-check): the seller repeats a short and a long text, and the output tokens it bills are compared with the model's. A seller that clearly bills more than the model wrote is flagged. Then comes the [billing check](#billing-check): an agent conversation of 23 short calls, whose signed usage is compared with what was sent and delivered. The [signature check](#signature-check) ends the audit where it applies.
 3. **Verdicts.** Each seller gets two, sent to two contracts. The **model verdict** compares its answers with the genuine ones:
 
 | Verdict | Meaning |
@@ -72,6 +72,7 @@ A manual run confirms only the `DIFF`s and `FAULT`s already waiting when it star
    | [Billing check](#billing-check) | yes | billing `FAULT`: input overbilling, output overbilling or impossible cache use |
    | [Cap check](#cap-check) | no, recorded only for now | nothing |
    | [Randomness check (FLIPS)](#randomness-check-flips) | no, recorded only for now | nothing yet, a model `DIFF` once it counts |
+   | [Signature check](#signature-check) | no, recorded only for now | nothing |
 
    So: if the questions say `SAME` and no test that counts flags, the overall verdict is `SAME`. A test that counts and flags makes it `DIFF`. A test that ran and did not decide, or did not run for the seller (it failed, timed out, the audit stopped), blocks nothing. Otherwise the overall verdict is the questions' own.
 
@@ -151,24 +152,31 @@ A billing check flag means the seller bills a conversation beyond what was sent 
 
 ### Signature check
 
-The signature check asks whether a Claude or GPT seller's reasoning really comes from the model's maker. Anthropic signs a model's reasoning and OpenAI encrypts it, and only they can read that value back. It runs after the billing check and is recorded only: it does not change a verdict.
+The signature check asks whether a seller's reasoning really comes from the model's maker. Claude, GPT and Gemini answers carry a signed or encrypted value that only the maker can read back. The check runs after the billing check and is recorded only: it does not change a verdict.
 
-- **The value comes from the bytes the seller signed.** You ask a question that needs reasoning and take the value from the signed answer.
+- **The value comes from the bytes the seller signed.** The request is pinned to the seller's own API for the model, so nothing translates it on the way.
 - **You replay it to the maker with your own key,** together with a copy with one character changed.
-- **A flag needs two rejections** on fresh questions, each while the changed copy is rejected too.
+- **A flag needs two rejections** on fresh questions.
 - **No value is not a flag.** Many sellers answer through an API that carries none.
 - **An accepted value does not show which model answered:** another model of the same maker passes too.
 
-Add the maker's official API to `verifier.upstreams`; a relay or a compatible API is never used. Without one the check is skipped for that maker's models. A GPT seller is checked only when its offer speaks the Responses API.
+**Gemini** has two APIs, AI Studio and Vertex AI, and each verifies only its own values. A value passes when Vertex AI accepts it and rejects the changed copy. AI Studio also accepts a forged value, so a value only it accepts decides nothing. A value counts against the seller only when both reject it.
 
-`verifier.signature: false` turns the check off for a test run; like any change to the audit rules it needs `--skip-version-check`.
+**Setup.** For Claude and GPT, add the maker's official API to `verifier.upstreams`; a relay or a compatible API is never used. For Gemini, set `verifier.geminiSignature`: an AI Studio key, and a Google Cloud project with the Vertex AI API enabled. Vertex AI is reached as the service account the auditor runs as on Google Cloud, which needs the Vertex AI User role. Elsewhere, name an environment variable holding an access token in `vertexTokenEnv`; such a token expires within an hour. Without its setup the check is skipped for that maker's models. A GPT seller is checked only when it speaks the Responses API, and a Gemini seller only when it speaks Chat Completions. Merge these entries into your configuration:
 
 ```json
-"upstreams": {
-  "anthropic": { "type": "anthropic", "baseUrl": "https://api.anthropic.com", "apiKeyEnv": "ANTHROPIC_API_KEY" },
-  "openai": { "type": "openai", "baseUrl": "https://api.openai.com", "apiKeyEnv": "OPENAI_API_KEY" }
+{
+  "verifier": {
+    "upstreams": {
+      "anthropic": { "type": "anthropic", "baseUrl": "https://api.anthropic.com", "apiKeyEnv": "ANTHROPIC_API_KEY" },
+      "openai": { "type": "openai", "baseUrl": "https://api.openai.com", "apiKeyEnv": "OPENAI_API_KEY" }
+    },
+    "geminiSignature": { "studioApiKeyEnv": "GEMINI_API_KEY", "vertexProject": "my-project" }
+  }
 }
 ```
+
+`verifier.signature: false` turns the check off for a test run; like any change to the audit rules it needs `--skip-version-check`.
 
 ### Following a run
 

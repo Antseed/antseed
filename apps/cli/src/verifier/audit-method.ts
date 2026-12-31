@@ -286,6 +286,8 @@ export type RecordCheck<Slot extends CheckSlot = CheckSlot> = RecordCheckBody<Sl
 /** Everything of a `RecordCheck` but its phase and its thinking declaration. */
 export interface RecordCheckBody<Slot extends CheckSlot = CheckSlot> {
   slot: Slot
+  /** The test joined the list after audits were already being saved under the current format. */
+  addedAfterFormat?: true
   /** In attribution order. */
   findings: readonly CheckFinding<Slot>[]
   /** The record as an audit's summary carries it; submit compares the two. */
@@ -491,6 +493,8 @@ export interface SellerAuditStart {
     pricing?: BillingCallPrices | null
     /** The seller's provider that speaks its native API untranslated (`BillingSeller.provider`). */
     provider?: string | null
+    /** The seller's provider for each API it speaks natively, within the audit's price cap. */
+    nativeProviders?: Readonly<Record<string, string>>
   }
   /** The audit's question set: a test asks its reference on the route this set was enrolled on. */
   bank: KbfReferenceV1

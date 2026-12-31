@@ -382,7 +382,7 @@ export async function renderModelAuditReports(
         incorrect: result.parsedProbeCount === 0 ? '—' : String(result.incorrectProbeCount),
         correctRate: result.correctRate === null ? 'N/A' : `${(result.correctRate * 100).toFixed(1)}%`,
         verdict: result.status,
-        reason: sellerResultReason(result),
+        reason: withSignatureDiagnostic(sellerResultReason(result), result),
         nextAction: result.outcomeReason?.nextAction ?? '—',
         auditId: result.auditId,
         evidencePath: result.evidencePath,
@@ -461,6 +461,14 @@ export async function renderModelAuditReports(
     )
     return { model: entry.model, path, html: text }
   })
+}
+
+/** The signature check decides no verdict, so no verdict reason names it: its outcome is shown beside the reason. */
+export function withSignatureDiagnostic(reason: string, result: SellerAuditReportResult): string {
+  const signature = result.signature
+  if (!signature) return reason
+  const diagnostic = `signature check (recorded only): ${signature.outcome}, ${signature.reason}`
+  return reason === '—' ? diagnostic : `${reason}; ${diagnostic}`
 }
 
 /**

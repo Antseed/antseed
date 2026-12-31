@@ -52,6 +52,7 @@ import {
   readModelAuditCheckpoints,
   auditableSellers,
   sellerOfferTerms,
+  nativeProvidersOf,
   verifyModelTarget,
   type ModelVerificationResumeInput,
   type ModelVerificationSkip,
@@ -3277,4 +3278,25 @@ test('target eligibility and crowds skip colony pool worker-encrypted routes acr
   } as unknown as Partial<PeerInfo>)
   assert.deepEqual(classifyVerificationTarget(spoofedPlaintext, model.toLowerCase(), policy), { eligible: true, service: model })
   assert.deepEqual(auditableSellers([spoofedPlaintext], [model], policy, 'billing').map((entry) => entry.peerId), [spoofedPlaintext.peerId])
+})
+
+test('a probe is pinned to the provider that speaks its API natively, never to a cheaper one that translates', () => {
+  const offer = (price: number, protocols: string[]) => ({
+    defaults: { inputUsdPerMillion: price, outputUsdPerMillion: price },
+    services: { 'gpt-5.6-sol': { inputUsdPerMillion: price, outputUsdPerMillion: price } },
+    protocols,
+  })
+  const seller = peer({
+    providers: ['cheap', 'native'],
+    providerPricing: { cheap: offer(1, ['openai-chat-completions']), native: offer(2, ['openai-responses']) },
+    providerServiceApiProtocols: {
+      cheap: { services: { 'gpt-5.6-sol': ['openai-chat-completions'] } },
+      native: { services: { 'gpt-5.6-sol': ['openai-responses'] } },
+    },
+  })
+  const providers = nativeProvidersOf(seller, 'gpt-5.6-sol', targetPolicy.priceCap)
+  assert.equal(providers['openai-responses'], 'native')
+  assert.equal(providers['openai-chat-completions'], 'cheap')
+  const tight = { ...targetPolicy.priceCap, reference: { inputUsdPerMillion: 1.5, outputUsdPerMillion: 1.5 } }
+  assert.equal(nativeProvidersOf(seller, 'gpt-5.6-sol', tight)['openai-responses'], undefined)
 })

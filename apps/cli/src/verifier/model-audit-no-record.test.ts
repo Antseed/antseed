@@ -127,7 +127,7 @@ test('a published seller result carries the evidence\'s own tests without a reco
       'output-cap-reference.json': reference('output-cap', { applies: false, reason: 'the reference\'s own answer could not be measured' }),
     })
     assert.deepEqual(echoOff.noRecord, [{ slot: 'outputEcho', reason: 'the reference did not echo cleanly, so the echo check does not apply to the model this run' }])
-    assert.deepEqual(echoOff.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips', 'signature'])
+    assert.deepEqual(echoOff.inactive?.map((entry) => entry.check), ['output-cap', 'output-echo', 'output-offset', 'flips'])
     assert.equal(echoOff.verdict, 'SAME')
   } finally {
     await rm(directory, { recursive: true, force: true })

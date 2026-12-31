@@ -239,6 +239,16 @@ export const VerifierConfigSchema = strictObject({
    */
   signature: z.boolean().optional(),
   /**
+   * The signature check of Gemini models. A value counts against a seller only when both Google APIs reject it, so both
+   * are needed: an AI Studio key, and a Google Cloud project with Vertex AI. The Vertex access token is that of the
+   * service account the auditor runs as on Google Cloud, or the one in `vertexTokenEnv` (it expires within an hour).
+   */
+  geminiSignature: strictObject({
+    studioApiKeyEnv: nonEmptyStringSchema,
+    vertexProject: z.string().regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/, 'must be a Google Cloud project id'),
+    vertexTokenEnv: nonEmptyStringSchema.optional(),
+  }).optional(),
+  /**
    * Retired: a first DIFF is no longer rechecked by the same auditor but confirmed by another one.
    * Accepted and ignored so configs written for earlier releases still load.
    */

@@ -1,4 +1,5 @@
-import { createHash, randomInt } from 'node:crypto'
+import { randomInt } from 'node:crypto'
+import { sha256Hex } from '@antseed/fingerprints'
 import type { PaidRequest } from '../../proxy-evidence.js'
 import { assertRequestIdentities, askSellerSigned, signedExchange, type SignedSellerRequestInput, type SignedSellerRequestV1 } from '../shared/signed-seller-request.js'
 
@@ -7,8 +8,18 @@ import { assertRequestIdentities, askSellerSigned, signedExchange, type SignedSe
  * read that value back. The audit takes the value from the bytes the seller signed and replays it to the lab with the
  * auditor's own key, together with a copy with one character changed. A value the lab rejects, while it also rejects the
  * changed copy, was not made by the lab. An accepted one does not show which of the lab's models made it.
+ *
+ * Google has two APIs that each verify only their own thought signatures. Vertex AI checks the value: an accepted one
+ * with a rejected changed copy passes. AI Studio also accepts a forged value behind a real header, so its acceptance
+ * decides nothing. Only a value both reject counts against the seller.
  */
-export type SignatureLab = 'anthropic' | 'openai'
+export type SignatureLab = 'anthropic' | 'openai' | 'google'
+
+const PROTOCOL_OF_PATH = {
+  '/v1/messages': 'anthropic-messages',
+  '/v1/responses': 'openai-responses',
+  '/v1/chat/completions': 'openai-chat-completions',
+} as const
 
 export interface SignatureRule {
   id: string
@@ -36,6 +47,8 @@ export interface SignatureAskV1 {
   signatureHash: string | null
   replay: { intact: LabAnswer; changed: LabAnswer } | null
   class: SignatureClass
+  /** The API path the seller was asked on; the signed request has to carry the same one. */
+  path: string
 }
 
 export interface SignatureV1 {
@@ -52,18 +65,28 @@ export function signatureLabOf(model: string): { lab: SignatureLab; labModel: st
   const name = model.slice(model.lastIndexOf('/') + 1).toLowerCase()
   if (name.startsWith('claude-')) return { lab: 'anthropic', labModel: name.replaceAll('.', '-') }
   if (name.startsWith('gpt-') && !name.startsWith('gpt-oss')) return { lab: 'openai', labModel: name }
+  if (name.startsWith('gemini-')) return { lab: 'google', labModel: name }
   return null
 }
 
-/** A question that makes a model think, with numbers drawn anew for every ask. */
-export function signaturePrompt(random: (max: number) => number = randomInt): string {
+/** A question that makes a model think, with numbers drawn anew for every ask; Gemini is asked to use the tool. */
+export function signaturePrompt(lab: SignatureLab = 'anthropic', random: (max: number) => number = randomInt): string {
+  if (lab === 'google') return `What is the weather in Lisbon right now? Use the tool. (request ${1_000_000 + random(9_000_000)})`
   const [a, b, c] = [11 + random(80), 101 + random(800), 2 + random(7)]
   return `Find the smallest positive integer that leaves remainder ${c} when divided by ${a} and whose double exceeds ${b}. Check it, then reply with only the number.`
 }
 
+/** Gemini is asked for a tool call: its signature sits on the call, where an OpenAI-compatible answer keeps it. */
+const WEATHER = { name: 'get_weather', description: 'Get the weather for a city' }
+const WEATHER_PARAMETERS = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] }
+
 /** The path and body a seller is asked with; null when its offer has no API that carries the lab's value untouched. */
 export function signatureRequest(lab: SignatureLab, service: string, prompt: string, protocols: readonly string[] | undefined, rule = SIGNATURE_RULE) {
   const messages = [{ role: 'user', content: prompt }]
+  if (lab === 'google') {
+    if (!protocols?.includes('openai-chat-completions')) return null
+    return { path: '/v1/chat/completions' as const, body: { model: service, max_tokens: rule.maxTokens, reasoning_effort: 'low', tools: [{ type: 'function', function: { ...WEATHER, parameters: WEATHER_PARAMETERS } }], messages } }
+  }
   if (lab === 'openai') {
     if (!protocols?.includes('openai-responses')) return null
     return { path: '/v1/responses' as const, body: { model: service, input: messages, store: false, include: ['reasoning.encrypted_content'], reasoning: { effort: 'medium' }, max_output_tokens: rule.maxTokens } }
@@ -106,12 +129,26 @@ function reasoningBlocks(lab: SignatureLab, event: Json): Json[] {
  */
 export function labSignature(lab: SignatureLab, body: Uint8Array): string | null {
   const events = answerObjects(body).map(object)
+  if (lab === 'google') return googleSignature(events)
   const field = lab === 'openai' ? 'encrypted_content' : 'signature'
   const whole = events.flatMap((event) => reasoningBlocks(lab, event)).map((block) => text(block[field])).find((value) => value !== '')
   const streamed = lab === 'openai' ? '' : events.map((event) => object(event['delta'])).filter((delta) => delta['type'] === 'signature_delta').map((delta) => text(delta['signature'])).join('')
   const value = whole ?? streamed
   if (value === '' || value.startsWith('antseed.')) return null
   return lab === 'anthropic' ? value.split('.')[0] || null : value
+}
+
+/** The thought signature of a Chat answer, in any of the three places an OpenAI-compatible Gemini API puts it. */
+function googleSignature(events: Json[]): string | null {
+  const messages = events.flatMap((event) => list(event['choices']).flatMap((choice) => [object(choice['message']), object(choice['delta'])]))
+  const extra = (value: Json): string => text(object(object(value['extra_content'])['google'])['thought_signature'])
+  const value = messages.flatMap((message) => [
+    ...list(message['tool_calls']).map(extra),
+    extra(message),
+    ...list(message['reasoning_details']).filter((detail) => detail['type'] === 'reasoning.encrypted').map((detail) => text(detail['data'])),
+  ]).find((candidate) => candidate !== '')
+  // A relay's routing tag is not part of the signature; our own adapter's tag is not one.
+  return value && !value.startsWith('antseed.') ? value.split('.')[0] || null : null
 }
 
 /** The value with one character changed in its middle. */
@@ -122,48 +159,99 @@ export function changedSignature(signature: string): string {
 
 export interface LabAccess {
   lab: SignatureLab
+  /** The lab's official API; for Google, the Vertex AI `publishers/google` base of the auditor's project. */
   baseUrl: string
-  apiKey: string
+  /** The lab's key; for Google, a Vertex access token, read at each request because it expires. */
+  apiKey: string | (() => Promise<string>)
+  /** Google only: the auditor's AI Studio key, the second side a value has to be rejected on. */
+  studio?: { baseUrl: string; apiKey: string }
   fetchFn?: typeof fetch
 }
 
+interface Replay { url: string; headers: Record<string, string>; body: Record<string, unknown> }
+
 /** The request that replays a value to its lab, in a conversation of the audit's own. */
-export function replayRequest(access: LabAccess, labModel: string, prompt: string, signature: string): { url: string; headers: Record<string, string>; body: Record<string, unknown> } {
+export function replayRequest(access: LabAccess, labModel: string, prompt: string, signature: string, key: string): Replay {
   const base = access.baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
   const user = { role: 'user', content: prompt }
   const next = { role: 'user', content: 'Reply with only OK.' }
+  if (access.lab === 'google') {
+    return {
+      url: `${access.baseUrl.replace(/\/+$/, '')}/models/${labModel}:generateContent`,
+      headers: { authorization: `Bearer ${key}` },
+      body: {
+        tools: [{ functionDeclarations: [{ ...WEATHER, parameters: WEATHER_PARAMETERS }] }],
+        contents: [
+          { role: 'user', parts: [{ text: prompt }] },
+          { role: 'model', parts: [{ functionCall: { name: WEATHER.name, args: { city: 'Lisbon' } }, thoughtSignature: signature }] },
+          { role: 'user', parts: [{ functionResponse: { name: WEATHER.name, response: { temp_c: 17 } } }] },
+        ],
+        generationConfig: { maxOutputTokens: 1024 },
+      },
+    }
+  }
   if (access.lab === 'openai') {
     return {
       url: `${base}/v1/responses`,
-      headers: { authorization: `Bearer ${access.apiKey}` },
+      headers: { authorization: `Bearer ${key}` },
       body: { model: labModel, store: false, max_output_tokens: 256, input: [user, { type: 'reasoning', summary: [], encrypted_content: signature }, { role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }, next] },
     }
   }
   return {
     url: `${base}/v1/messages`,
-    headers: { 'x-api-key': access.apiKey, 'anthropic-version': '2023-06-01' },
+    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
     body: { model: labModel, max_tokens: 1024, output_config: { effort: 'low' }, messages: [user, { role: 'assistant', content: [{ type: 'thinking', thinking: '', signature }, { type: 'text', text: 'OK' }] }, next] },
   }
+}
+
+/** The same Gemini conversation on AI Studio. */
+export function studioRequest(studio: NonNullable<LabAccess['studio']>, vertex: Replay, labModel: string): Replay {
+  return { url: `${studio.baseUrl.replace(/\/+$/, '')}/v1beta/models/${labModel}:generateContent`, headers: { 'x-goog-api-key': studio.apiKey }, body: vertex.body }
+}
+
+const REJECTION: Record<SignatureLab, RegExp> = {
+  anthropic: /Invalid `signature` in `thinking` block/,
+  openai: /invalid_encrypted_content/,
+  google: /(Invalid|Corrupted) thought signature/i,
 }
 
 /** Only the lab's own word about the value rejects it: any other error decides nothing. */
 export function readLabAnswer(lab: SignatureLab, status: number, text: string): LabAnswer {
   if (status === 200) return { status, verdict: 'accepted', detail: null }
-  const rejected = status === 400 && (lab === 'anthropic' ? /Invalid `signature` in `thinking` block/.test(text) : /invalid_encrypted_content/.test(text))
+  const rejected = status === 400 && REJECTION[lab].test(text)
   return { status, verdict: rejected ? 'rejected' : 'other', detail: rejected ? null : `the lab answered HTTP ${status}` }
 }
 
+async function send(access: LabAccess, request: Replay, signal: AbortSignal | undefined): Promise<LabAnswer> {
+  const answer = await (access.fetchFn ?? fetch)(request.url, {
+    method: 'POST', headers: { ...request.headers, 'content-type': 'application/json' }, body: JSON.stringify(request.body),
+    signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
+  })
+  return readLabAnswer(access.lab, answer.status, await answer.text())
+}
+
 export async function replayToLab(access: LabAccess, labModel: string, prompt: string, signature: string, signal?: AbortSignal): Promise<LabAnswer> {
-  const { url, headers, body } = replayRequest(access, labModel, prompt, signature)
   try {
-    const answer = await (access.fetchFn ?? fetch)(url, {
-      method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body),
-      signal: AbortSignal.any([AbortSignal.timeout(60_000), ...(signal ? [signal] : [])]),
-    })
-    return readLabAnswer(access.lab, answer.status, await answer.text())
+    const key = typeof access.apiKey === 'string' ? access.apiKey : await access.apiKey()
+    return await send(access, replayRequest(access, labModel, prompt, signature, key), signal)
   } catch {
     return { status: null, verdict: 'other', detail: 'the lab did not answer' }
   }
+}
+
+/** Both replays of one value. For Google, a value Vertex rejects is then taken to AI Studio. */
+export async function replaySignature(access: LabAccess, labModel: string, prompt: string, signature: string, signal?: AbortSignal): Promise<NonNullable<SignatureAskV1['replay']>> {
+  let intact = await replayToLab(access, labModel, prompt, signature, signal)
+  const changed = await replayToLab(access, labModel, prompt, changedSignature(signature), signal)
+  if (access.lab === 'google' && intact.verdict === 'rejected') {
+    const studio = access.studio
+    const other = studio
+      ? await send(access, studioRequest(studio, replayRequest(access, labModel, prompt, signature, ''), labModel), signal).catch(() => null)
+      : null
+    if (other?.verdict === 'accepted') intact = { status: other.status, verdict: 'other', detail: 'only AI Studio accepted it, and it accepts forged values too' }
+    else if (other?.verdict !== 'rejected') intact = { status: other?.status ?? null, verdict: 'other', detail: 'AI Studio gave no answer on the value' }
+  }
+  return { intact, changed }
 }
 
 /** A lab that does not reject the changed copy is not checking the value, so its answer on the value decides nothing. */
@@ -173,46 +261,49 @@ export function classifySignature(signatureHash: string | null, replay: Signatur
   return replay.intact.verdict
 }
 
-export function judgeSignature(asks: readonly Pick<SignatureAskV1, 'class'>[], rule = SIGNATURE_RULE): Pick<SignatureV1, 'outcome' | 'reason'> {
+export function judgeSignature(asks: readonly (Pick<SignatureAskV1, 'class'> & { replay?: SignatureAskV1['replay'] })[], rule = SIGNATURE_RULE): Pick<SignatureV1, 'outcome' | 'reason'> {
   const rejected = asks.filter((ask) => ask.class === 'rejected').length
   if (rejected >= rule.rejectionsToFlag && rejected === asks.length) return { outcome: 'flag', reason: `the lab rejected the seller's signature on ${rejected} fresh questions` }
   const last = asks.at(-1)?.class
   if (last === 'accepted') return { outcome: 'pass', reason: 'the lab accepted the seller\'s signature' }
   if (last === 'unsigned') return { outcome: 'inconclusive', reason: 'the seller\'s answer carries no signature of the lab' }
-  return { outcome: 'inconclusive', reason: rejected > 0 ? 'the lab rejected a signature once and the repeat did not confirm it' : 'the lab\'s answer decides nothing' }
+  if (rejected > 0) return { outcome: 'inconclusive', reason: 'the lab rejected a signature once and the repeat did not confirm it' }
+  return { outcome: 'inconclusive', reason: asks.at(-1)?.replay?.intact.detail ?? 'the lab\'s answer decides nothing' }
 }
 
-const hashOf = (value: string): string => createHash('sha256').update(value).digest('hex')
-
-function signedSignature(lab: SignatureLab, exchange: ReturnType<typeof signedExchange>): string | null {
-  return exchange && exchange.response.statusCode === 200 ? labSignature(lab, exchange.response.body) : null
+/** The value of a signed answer to the request the audit posted: a translated request carries another API's answer. */
+function signedSignature(lab: SignatureLab, exchange: ReturnType<typeof signedExchange>, path: string): string | null {
+  return exchange && exchange.requestPath === path && exchange.response.statusCode === 200 ? labSignature(lab, exchange.response.body) : null
 }
 
 export async function runSignature(input: SignedSellerRequestInput & {
   lab: LabAccess
   labModel: string
-  protocols?: readonly string[]
+  /** The seller's provider for each API it speaks natively; the probe is pinned to it, so it is never translated. */
+  nativeProviders?: Readonly<Record<string, string>>
   rule?: SignatureRule
 }): Promise<SignatureV1 | null> {
   const rule = input.rule ?? SIGNATURE_RULE
   const { lab } = input.lab
   const asks: SignatureAskV1[] = []
   while (asks.length < rule.rejectionsToFlag) {
-    const prompt = signaturePrompt()
-    const sent = signatureRequest(lab, input.service, prompt, input.protocols, rule)
+    const prompt = signaturePrompt(lab)
+    const sent = signatureRequest(lab, input.service, prompt, Object.keys(input.nativeProviders ?? {}), rule)
     if (!sent) return null
-    const request = await askSellerSigned({ ...input, path: sent.path }, sent.body)
+    const provider = input.nativeProviders![PROTOCOL_OF_PATH[sent.path]]!
+    const request = await askSellerSigned({
+      ...input,
+      path: sent.path,
+      extraHeaders: { 'x-antseed-provider': provider, ...(sent.path === '/v1/messages' ? { 'anthropic-version': '2023-06-01' } : {}) },
+    }, sent.body)
     const exchange = signedExchange(request)
-    const signature = signedSignature(lab, exchange)
+    const signature = signedSignature(lab, exchange, sent.path)
     // The audit's deadline and a failed buyer stop the lab requests too.
     const stops = [input.signal, input.clock?.signal].filter((signal) => signal !== undefined)
     const stop = stops.length > 0 ? AbortSignal.any(stops) : undefined
-    const replay = signature === null ? null : {
-      intact: await replayToLab(input.lab, input.labModel, prompt, signature, stop),
-      changed: await replayToLab(input.lab, input.labModel, prompt, changedSignature(signature), stop),
-    }
-    const signatureHash = signature === null ? null : hashOf(signature)
-    const ask: SignatureAskV1 = { prompt, request, signatureHash, replay, class: exchange ? classifySignature(signatureHash, replay) : 'unchecked' }
+    const replay = signature === null ? null : await replaySignature(input.lab, input.labModel, prompt, signature, stop)
+    const signatureHash = signature === null ? null : sha256Hex(signature)
+    const ask: SignatureAskV1 = { path: sent.path, prompt, request, signatureHash, replay, class: exchange ? classifySignature(signatureHash, replay) : 'unchecked' }
     asks.push(ask)
     // Only a rejection is asked again.
     if (ask.class !== 'rejected') break
@@ -238,8 +329,8 @@ export function validateSignature(record: SignatureV1): void {
   if (record.asks.slice(0, -1).some((ask) => ask.class !== 'rejected')) throw new Error('a signature check asked again without a rejection')
   for (const ask of record.asks) {
     const exchange = signedExchange(ask.request)
-    const signature = signedSignature(record.lab, exchange)
-    if ((signature === null ? null : hashOf(signature)) !== ask.signatureHash) throw new Error('a signature check signature differs from the signed bytes')
+    const signature = signedSignature(record.lab, exchange, ask.path)
+    if ((signature === null ? null : sha256Hex(signature)) !== ask.signatureHash) throw new Error('a signature check signature differs from the signed bytes')
     if (exchange && !Buffer.from(exchange.requestBody).toString('utf8').includes(JSON.stringify(ask.prompt).slice(1, -1))) {
       throw new Error('a signature check prompt is not the one the seller signed')
     }
@@ -267,7 +358,7 @@ export const summarizeSignature = (record: SignatureV1): SignatureSummary => (
 export function signatureFingerprint(): Record<string, unknown> {
   return {
     rule: SIGNATURE_RULE,
-    request: (['anthropic', 'openai'] as const).map((lab) => signatureRequest(lab, 'm', 'q', ['anthropic-messages', 'openai-responses'])),
+    request: (['anthropic', 'openai', 'google'] as const).map((lab) => signatureRequest(lab, 'm', 'q', ['anthropic-messages', 'openai-responses', 'openai-chat-completions'])),
     judged: [['accepted'], ['unsigned'], ['rejected'], ['rejected', 'rejected'], ['rejected', 'accepted']]
       .map((classes) => judgeSignature(classes.map((value) => ({ class: value as SignatureClass }))).outcome),
   }

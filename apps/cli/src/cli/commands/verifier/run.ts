@@ -1711,7 +1711,7 @@ export async function runVerifierRound(
             seller: () => new ConcurrencyLimiter(config.verifier?.auditMaxConcurrentBatches ?? 24),
           },
           warn: (line) => console.warn(chalk.yellow(line)),
-          labAccess: (lab) => labAccessFrom(config.verifier?.upstreams, lab),
+          labAccess: (lab) => labAccessFrom(config.verifier, lab),
         }, config.verifier)
         // The address is read in every run, also one in which no test asked for it.
         await auditorForTests()

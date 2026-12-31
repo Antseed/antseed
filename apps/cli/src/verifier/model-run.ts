@@ -273,6 +273,8 @@ export interface BuyerProxySnapshot {
  * `CheckScreens`, where each is described; a slot is absent when its test does not run.
  */
 export interface ProxyVerificationContext extends Partial<CheckScreens> {
+  /** The audited model's price cap, held to the native offers a test is pinned to. */
+  priceCap?: AuditPriceCap
   proxy: BuyerProxySnapshot
   evidenceDir: string
   checkpointRootDir?: string
@@ -1225,6 +1227,21 @@ function planNativeRoute(peer: PeerInfo, protocol: ServiceApiProtocol, service: 
   return providers.some((provider) => findAdvertisedServiceOffer(peer, provider, service, true) !== null) ? null : plans[0] ?? null
 }
 
+/**
+ * The seller's provider for each text API it speaks natively, for a test that must reach the seller untranslated. An
+ * offer priced above the audit's cap, or whose price is invalid, is left out.
+ */
+export function nativeProvidersOf(peer: PeerInfo, service: string, cap?: AuditPriceCap): Record<string, string> {
+  const paths = { 'anthropic-messages': '/v1/messages', 'openai-responses': '/v1/responses', 'openai-chat-completions': '/v1/chat/completions' } as const
+  return Object.fromEntries(Object.entries(paths).flatMap(([protocol, path]) => {
+    const plan = planNativeRoute(peer, protocol as ServiceApiProtocol, service)
+    if (!plan) return []
+    const offer = plan.serviceId ? resolveProviderOffer(peer, plan.provider, plan.serviceId, path) : null
+    if (cap && (offer?.kind !== 'valid' || auditPriceRejection(offer.offer, cap))) return []
+    return [[protocol, plan.provider]]
+  }))
+}
+
 /** The native route of the billing check's probes, in the API the check chooses from `protocols`. */
 function planNativeBillingRoute(
   peer: PeerInfo,
@@ -1412,6 +1429,7 @@ async function auditModelTarget(input: ModelTargetInput): Promise<ModelVerificat
     serviceAliases: [...input.reference.serviceAliases, ...currentServiceNames(input.reference.referenceModel)],
     // What the billing check probes natively and prices its calls at, when the seller announces them.
     ...sellerOfferTerms(input.target, input.service),
+    nativeProviders: nativeProvidersOf(input.target, input.service, input.context.priceCap),
   }
   const auditStart: SellerAuditStart = {
     seller: sellerTarget,

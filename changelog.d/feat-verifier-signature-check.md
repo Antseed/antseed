@@ -1,6 +1,6 @@
 ### Added
 
-- CLI: `antseed verifier` audits run a signature check for Claude and GPT sellers: the seller's signed reasoning value
-  is replayed to Anthropic or OpenAI with the auditor's own key, taken from a `verifier.upstreams` entry on the lab's
-  official API. GPT sellers are checked only when they offer the Responses API. Recorded only; verifier compat 8.
-  `verifier.signature: false` with `--skip-version-check` leaves it out of a test run.
+- CLI: `antseed verifier` audits run a signature check for Claude, GPT and Gemini sellers: the seller's signed reasoning
+  value is replayed to the model's maker with the auditor's own access. Claude and GPT use a `verifier.upstreams` entry on
+  the official API; Gemini uses `verifier.geminiSignature` (an AI Studio key and a Vertex AI project). Recorded only;
+  verifier compat 8. `verifier.signature: false` with `--skip-version-check` leaves it out of a test run.

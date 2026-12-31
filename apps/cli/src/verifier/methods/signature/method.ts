@@ -4,6 +4,7 @@ import { runSignature, signatureFingerprint, signatureLabOf, signaturePaidReques
 /** The signature check as the list of tests holds it (`../index.ts`): how its record is read, and how a run and an audit run it. */
 export const SIGNATURE_CHECK: RecordCheck<'signature'> = {
   slot: 'signature',
+  addedAfterFormat: true,
   findings: [{
     id: 'signature', subject: 'model', label: 'the signature check',
     ofRecord: (record) => outcome(record.outcome, 'flag', 'pass'),
@@ -27,6 +28,8 @@ export const SIGNATURE_CHECK: RecordCheck<'signature'> = {
     why: 'the check asks the seller to think in its own request: a lab value exists only for reasoning',
   },
   screen: (own) => ({
+    // A diagnostic never costs the audit its verdict: a checkpoint that can't be written is only logged.
+    bestEffortCheckpoint: true,
     check: (audit) => own.check(audit.seller, audit.clock),
   }),
   toggle: { key: 'signature', pinned: true },
@@ -38,14 +41,16 @@ export const SIGNATURE_CHECK: RecordCheck<'signature'> = {
       if (!target) return null
       const access = labAccess(target.lab)
       if (!access) {
-        if (!warned.has(target.lab)) warn(`signature check: no official ${target.lab} upstream in verifier.upstreams, so it is skipped for its models`)
+        if (!warned.has(target.lab)) warn(target.lab === 'google'
+          ? 'signature check: verifier.geminiSignature is not set up, so Gemini models are skipped'
+          : `signature check: no official ${target.lab} upstream in verifier.upstreams, so it is skipped for its models`)
         warned.add(target.lab)
         return null
       }
       return {
         check: (audited, clock) => runSignature({
           ...seller, peerId: audited.peerId, service: audited.service, serviceAliases: audited.serviceAliases,
-          protocols: audited.protocols, clock, lab: access, labModel: target.labModel,
+          nativeProviders: audited.nativeProviders, clock, lab: access, labModel: target.labModel,
         }),
       }
     }
