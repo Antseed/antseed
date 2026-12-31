@@ -8,6 +8,7 @@ import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { mayChargeForResponse } from '@antseed/buyer-core';
 import { computeCostUsdc } from '../src/payments/pricing.js';
+import { captureUnitBillingContext } from '../src/billing/unit.js';
 import { extractUsage, extractUsageBeforeDetailsSubset } from '@antseed/api-adapter';
 import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
@@ -561,6 +562,47 @@ describe('review probes: buyer NeedAuth accounting', () => {
     const before = signed();
     await sellerSends({ ...claim('hidden', 400_000n, 400_000n), inputTokens: '3000000', freshInputTokens: '400000', cachedInputTokens: '2600000' });
     expect(signed()).toBeGreaterThan(before);
+    expect(mayChargeForResponse(peer, request, response)).toBe(true);
+  });
+
+  it('an older image seller\'s claim for cached tokens, in an answer without an image, advances the signed amount, so it may be charged', async () => {
+    const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+    const unitModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const usage = { input_tokens: 40_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 40_000 } };
+    const request = {
+      requestId: 'image', method: 'POST', path: '/v1/images/generations',
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'test-model', prompt: 'a cat', n: 1 })),
+    };
+    const response = {
+      requestId: 'image', statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ data: [], usage })),
+    };
+    const peer = {
+      peerId: toPeerId(sellerPeerId), providers: ['openai'],
+      providerPricing: { openai: { defaults: pricing, services: { 'test-model': pricing } } },
+      providerServiceApiProtocols: { openai: { services: { 'test-model': ['openai-images' as const] } } },
+      providerServiceUnitBillingModels: { openai: { services: { 'test-model': { 'openai-images': unitModel } } } },
+    };
+    const older = extractUsageBeforeDetailsSubset({ usage });
+    const charge = computeCostUsdc(older.freshInputTokens, older.outputTokens, pricing, older.cachedInputTokens);
+    expect(charge).toBe(40_000n);
+    const { context, requestFacts } = captureUnitBillingContext({
+      sellerPeerId, provider: 'openai', service: 'test-model', serviceApiProtocol: 'openai-images', request,
+    });
+    manager.trackRequestBilling('image', { context, unitModel, tokenPricing: pricing, requestFacts });
+    send('image');
+    negotiator.estimateCostFromResponse(peer as never, response, 'test-model', 'image', request.body, 60_000, pricing);
+    manager.endPaidRequest(sellerPeerId, 'image');
+    expect(verified()).toBe(0n);
+    const before = signed();
+    await sellerSends({
+      requestId: 'image', lastRequestCost: charge.toString(), inputTokens: '80000', freshInputTokens: '40000', cachedInputTokens: '40000',
+      outputTokens: '0', requiredCumulativeAmount: charge.toString(),
+    });
+    expect(signed() - before).toBe(charge);
+    expect(verified()).toBe(0n);
     expect(mayChargeForResponse(peer, request, response)).toBe(true);
   });
 

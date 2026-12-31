@@ -77,11 +77,13 @@ export interface ResponseCharge {
  */
 export function responseCharge(
   response: SerializedHttpResponse,
-  { pricing, requestBody, elapsedMs, unitBilling }: {
+  { pricing, requestBody, elapsedMs, unitBilling, olderImageUsage }: {
     pricing: ServicePricing | null | undefined;
     requestBody?: Uint8Array;
     elapsedMs?: number;
     unitBilling?: FinalUnitBillingResult | null;
+    /** An image answer's tokens as an older seller reads them: counted only in `claimableCostUsdc`. */
+    olderImageUsage?: ResponseUsage;
   },
 ): ResponseCharge {
   const reportedUsage = unitBilling?.tokenUsage
@@ -101,7 +103,7 @@ export function responseCharge(
     ? usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage
     : reportedUsage;
   const olderCost = priced(bounded(olderUsage));
-  const [claimed, olderClaimed] = [priced(reportedUsage), priced(olderUsage)];
+  const [claimed, olderClaimed] = [priced(reportedUsage), priced(olderImageUsage ?? olderUsage)];
   return {
     reportedUsage,
     usage,

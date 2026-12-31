@@ -30,10 +30,12 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { captureUnitBillingContext, computeFinalUnitBilling, isUnitBilledProtocol } from './unit-billing.js';
+import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
+  extractUsageBeforeDetailsSubset,
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
@@ -1678,11 +1680,14 @@ export function mayChargeForResponse(
   if (!pricing && !billingRoute?.unitModel) return true;
   try {
     let unitBilling: ReturnType<typeof computeFinalUnitBilling> | null = null;
+    let olderImageUsage: ResponseUsage | undefined;
     if (billingRoute?.unitModel) {
       const { context, requestFacts } = captureUnitBillingContext({ ...billingRoute, request });
       unitBilling = computeFinalUnitBilling(billingRoute.unitModel, context, response, requestFacts);
+      // Of the units, only images are billed with tokens beside them.
+      if (requestFacts.kind === 'image') olderImageUsage = parseResponseUsage(response.body, extractUsageBeforeDetailsSubset);
     }
-    return responseCharge(response, { pricing, requestBody: request.body, unitBilling }).claimableCostUsdc > 0n;
+    return responseCharge(response, { pricing, requestBody: request.body, unitBilling, olderImageUsage }).claimableCostUsdc > 0n;
   } catch {
     return true;
   }

@@ -11974,6 +11974,36 @@ for (const [name, { defaults, service, usage, provider }, attempts] of [
   })
 }
 
+// Image sellers that also bill tokens. An empty completion beside `data: []` is one the proxy tries again elsewhere.
+const emptyCompletion = { choices: [{ message: { content: '' }, finish_reason: 'stop' }] }
+for (const [name, body, attempts] of [
+  ['an older seller reads all-cached input as fresh', { data: [], ...emptyCompletion, usage: allCachedUsage }, ['busy', 'empty']],
+  ['every reading of all-cached input is free', { data: [], ...emptyCompletion, usage: { prompt_tokens: 1_000, prompt_tokens_details: { cached_tokens: 1_000 } } }, ['busy', 'empty', 'busy']],
+  ['an answer without images that is no completion goes to the client', { data: [], usage: allCachedUsage }, ['busy', 'empty']],
+] as const) {
+  test(`a rate-limited image seller is asked again only after an empty 200 the payment code charges nothing for: ${name}`, async () => {
+    const { cheap, pricier } = makeModelSellers()
+    const tokens = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 2.4 }
+    for (const seller of [cheap, pricier]) {
+      seller.providerPricing = { openai: { defaults: tokens, services: { 'gpt-5': tokens } } }
+      seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-images'] } } }
+      seller.providerServiceUnitBillingModels = { openai: { services: { 'gpt-5': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } } } }
+    }
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+    const asked: string[] = []
+    let firstAsked: string | null = null
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      firstAsked ??= peer.peerId
+      asked.push(peer.peerId === firstAsked ? 'busy' : 'empty')
+      if (peer.peerId !== firstAsked) return jsonResponse(request.requestId, 200, body)
+      return asked.length === 1 ? tooManyRequests(request.requestId, '0', 'rate_limited') : jsonResponse(request.requestId, 200, { data: [{ b64_json: 'aGk=' }] })
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/images/generations', body: { model: 'gpt-5', prompt: 'a cat', n: 1 } }))
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(asked, attempts)
+  })
+}
+
 test('a paid empty answer on a busy seller\'s retry ends the request with the held refusal, not another busy seller', async () => {
   const { cheap, pricier, extra } = makeModelSellers()
   const peers = [cheap, pricier, extra]

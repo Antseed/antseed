@@ -1927,4 +1927,27 @@ describe('mayChargeForResponse', () => {
     expect(mayChargeForResponse(peer, image, response(200, { data: [{ b64_json: 'aGk=' }] }))).toBe(true);
     expect(mayChargeForResponse(peer, image, response(200, { data: [] }))).toBe(false);
   });
+
+  const olderCached = { input_tokens: 40_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 40_000 } };
+  it.each([
+    ['tokens only an older image seller bills', 'openai-images', cachedFree, { data: [], usage: olderCached }, true],
+    ['tokens free in either reading', 'openai-images', cachedFree, { data: [], usage: { prompt_tokens: 40_000, prompt_tokens_details: { cached_tokens: 40_000 } } }, false],
+    ['no image and no usage, never estimated', 'openai-images', cachedFree, { data: [], choices: [{ message: { content: '' }, finish_reason: 'stop' }] }, false],
+    ['tokens of an image service that prices only images', 'openai-images', free, { data: [], usage: olderCached }, false],
+    ['tokens beside speech, which bills none', 'openai-audio-speech', cachedFree, { usage: olderCached }, false],
+  ] as const)('with a price per unit: %s', (_name, protocol, tokens, answer, expected) => {
+    const speech = protocol === 'openai-audio-speech';
+    const model = { version: 1 as const, components: [{ unit: speech ? 'input_characters' as const : 'output_images' as const, priceUsd: 0.04 }] };
+    const peer: BuyerPeerView = {
+      ...peerPricing('openai', tokens, tokens),
+      providerServiceApiProtocols: { openai: { services: { m: [protocol] } } },
+      providerServiceUnitBillingModels: { openai: { services: { m: { [protocol]: model } } } },
+    };
+    const request: SerializedHttpRequest = {
+      ...chat,
+      path: speech ? '/v1/audio/speech' : '/v1/images/generations',
+      body: Buffer.from(JSON.stringify(speech ? { model: 'm', input: 'Hi', voice: 'alloy' } : { model: 'm', prompt: 'cat', n: 1 })),
+    };
+    expect(mayChargeForResponse(peer, request, response(200, answer))).toBe(expected);
+  });
 });
