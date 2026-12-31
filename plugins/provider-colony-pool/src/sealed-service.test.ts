@@ -38,6 +38,8 @@ class FakeSealedService {
   failure: string | null = null;
   /** How many of the next pool checks it takes and never answers. */
   stallChecks = 0;
+  /** A model whose next pool check it takes and never answers. */
+  stallModelOnce: string | null = null;
   /** Takes connections and answers nothing, as a hung service or tunnel does. */
   hung = false;
   /** Ends answers after their status, with no data. */
@@ -70,6 +72,9 @@ class FakeSealedService {
       socket.write(`${this.failure}\n`);
     } else if (request['check'] && this.stallChecks > 0) {
       this.stallChecks--;
+      return;
+    } else if (request['check'] && this.stallModelOnce !== null && (JSON.parse(dec(openRequest(decodeBody(request['body'] as string), request['worker'] as string, this.key).body)) as { model: string }).model === this.stallModelOnce) {
+      this.stallModelOnce = null;
       return;
     } else if (this.empty) {
       line({ accepted: true });
@@ -116,7 +121,7 @@ describe('worker in front of a sealed service', () => {
   let provider: ColonyPoolProvider;
   let service: FakeSealedService;
   let worker: PoolWorker;
-  let startWorker: () => void;
+  let startWorker: (services?: Record<string, string>) => void;
   let address: string;
   const buyer = Wallet.createRandom();
   const lines: string[] = [];
@@ -130,18 +135,18 @@ describe('worker in front of a sealed service', () => {
     const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
     const paid = { inputUsdPerMillion: 1, outputUsdPerMillion: 4 };
     pool = new ColonyPool({
-      poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'paid-model'], prices: { [SERVICE]: free, 'paid-model': paid },
+      poolId: 'test-pool', seller: SELLER, catalog: [SERVICE, 'paid-model', 'other-model'], prices: { [SERVICE]: free, 'paid-model': paid, 'other-model': free },
       workerShareBps: 9000, ledger, port: 0, host: '127.0.0.1', verifyOnJoin: true, acceptTimeoutMs: 300,
     });
     provider = new ColonyPoolProvider({
       pool, ledger, pricing: { defaults: paid, services: { [SERVICE]: free } }, workerShareBps: 9000, maxConcurrency: 8,
     });
     const poolUrl = `ws://127.0.0.1:${await pool.start()}`;
-    startWorker = () => {
+    startWorker = (services = { [SERVICE]: SERVICE, 'paid-model': 'paid-model' }) => {
       worker = new PoolWorker({
         poolUrl,
         sealedService: sealedService(address),
-        services: { [SERVICE]: SERVICE, 'paid-model': 'paid-model' },
+        services,
         privateKey: Wallet.createRandom().privateKey,
         // Would be accepted if the worker asked: it must not serve paid requests at all.
         channelVerifier: async () => true,
@@ -275,6 +280,16 @@ describe('worker in front of a sealed service', () => {
     expect(lines.filter((line) => line.includes('disconnected'))).toEqual([]);
     expect(provider.services).toContain(SERVICE);
   });
+
+  it('rejoins for a later service whose check stalls after another passed', async () => {
+    worker.stop();
+    await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);
+    service.stallModelOnce = 'other-model';
+    startWorker({ [SERVICE]: SERVICE, 'other-model': 'other-model' });
+    await vi.waitFor(() => expect(provider.services).toContain(SERVICE), WAIT);
+    await expect.poll(() => provider.services, { timeout: 10_000 }).toContain('other-model');
+    expect(provider.services).toContain(SERVICE);
+  }, 20_000);
 
   it('leaves the pool when a cancelled buyer request finds the service hung', async () => {
     const { request } = await freeRequest('free-hung');

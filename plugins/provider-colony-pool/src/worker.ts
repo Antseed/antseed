@@ -472,8 +472,8 @@ export class PoolWorker {
   /** The next rejoin for a pool check the sealed service never answered, and how long it waits. */
   private stalledCheckTimer: ReturnType<typeof setTimeout> | null = null;
   private stalledCheckMs = 1_000;
-  /** Whether the sealed service has answered a pool check on the current connection. */
-  private sealedCheckPassed = false;
+  /** Services whose pool check the sealed service has answered, while offered on the current connection. */
+  private readonly sealedPassed = new Set<string>();
   private paused = false;
   /** Whether the current connection's hello went out paused, so offering nothing. */
   private helloPaused = false;
@@ -580,7 +580,10 @@ export class PoolWorker {
   }
 
   private sendServices(): void {
-    this.send({ t: 'services', services: this.offeredServices(), ...this.modelsField() });
+    const services = this.offeredServices();
+    // The pool checks a withdrawn service again when it is offered again.
+    for (const service of this.sealedPassed) if (!services.includes(service)) this.sealedPassed.delete(service);
+    this.send({ t: 'services', services, ...this.modelsField() });
   }
 
   /**
@@ -650,7 +653,7 @@ export class PoolWorker {
     ws.on('close', (code, reason) => {
       clearInterval(watchdog);
       this.welcome = null;
-      this.sealedCheckPassed = false;
+      this.sealedPassed.clear();
       // Requests release their slots as they unwind; their answers can't reach the next connection.
       this.cancelStalledCheckRejoin();
       this.cancelActiveWork();
@@ -767,12 +770,12 @@ export class PoolWorker {
     return this.opts.models && Object.keys(this.opts.models).length > 0 ? { models: this.opts.models } : {};
   }
 
-  /** Room for one more pool check this hour. */
   /** How long an upstream has to start answering, then between chunks: a local model and a sealed service alike. */
   private get upstreamDeadlineMs(): { start: number; idle: number } {
     return { start: this.opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS, idle: this.opts.upstreamIdleMs ?? DEFAULT_UPSTREAM_IDLE_MS };
   }
 
+  /** Room for one more pool check this hour. */
   private allowCheck(): boolean {
     return takeHourlySlot(this.checkTimes, this.opts.checksPerHour ?? DEFAULT_CHECKS_PER_HOUR);
   }
@@ -1306,8 +1309,9 @@ export class PoolWorker {
     if (signal.aborted) deadline.abort();
     let status: number | null = null;
     let answered = false;
+    const { start, idle: idleMs } = this.upstreamDeadlineMs;
     try {
-      deadline.arm(this.upstreamDeadlineMs.start);
+      deadline.arm(start);
       this.log(bound ? `relaying ${inspected.model} free for buyer ${bound.buyer} to the sealed service` : `relaying a pool check for ${inspected.model} to the sealed service`);
       const request = { worker: inspected.worker, key: this.sealedKey, check: !bound, body: sealedBody };
       for await (const event of service.serve(request, deadline.signal)) {
@@ -1318,10 +1322,10 @@ export class PoolWorker {
           // One of the two types an answer has, never the service's own text.
           const contentType = event.contentType.includes('text/event-stream') ? 'text/event-stream' : 'application/json';
           send({ t: 'response-start', id, status: event.status, headers: { 'content-type': contentType } });
-          deadline.arm(this.upstreamDeadlineMs.idle);
+          deadline.arm(idleMs);
         } else {
           if (status === null) throw new Error('The sealed service answered without a status');
-          deadline.arm(this.upstreamDeadlineMs.idle);
+          deadline.arm(idleMs);
           answered ||= event.data.length > 0;
           sendResponseChunks(id, event.data, send);
         }
@@ -1329,13 +1333,13 @@ export class PoolWorker {
       if (!answered) throw new Error('The sealed service sent no answer');
       send({ t: 'response-end', id });
       if (!bound && status === 200) {
-        this.sealedCheckPassed = true;
+        this.sealedPassed.add(inspected.model);
         this.stalledCheckMs = 1_000;
       }
     } catch {
       // Only the pool cancels its checks, when one takes too long (a lost connection closes the socket first).
-      // Once one has passed, a later one is a health probe: not worth dropping what already works.
-      if (!bound && !this.sealedCheckPassed && (signal.aborted || deadline.didTimeOut())) this.rejoinAfterStalledCheck();
+      // Once a service's has passed, a later one is a health probe: not worth dropping what already works.
+      if (!bound && !this.sealedPassed.has(inspected.model) && (signal.aborted || deadline.didTimeOut())) this.rejoinAfterStalledCheck();
       // A cancelled request too: a service that hangs is often cancelled before it fails.
       else void this.leaveUnlessSealedServes(service);
       // A fixed message: whatever the service said could quote the prompt, and this goes to the pool unsealed.
