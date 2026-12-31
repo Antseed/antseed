@@ -186,6 +186,8 @@ interface ReferenceBuildCheckpointV1 {
   requestsUsed: number
   /** Where a new bank of a model with an attested reference is built; null is `referenceEndpoint`. */
   start?: ReferenceBuildStart
+  /** The provider pin and settings `referenceEndpoint` gave the `unattested` answers with, as a hash. */
+  fallback?: string
   responses: Record<string, ReferenceCachedResponseV1>
   /** What was paid for answers that are not in `responses`: refused, empty or replaced ones, and those of a source the build has left. */
   uncounted?: ReferenceCachedCostV1[]
@@ -300,7 +302,6 @@ interface ReferenceQueryOptions {
 }
 
 type ReferenceQuery = ((model: string, body: Record<string, unknown>, options?: ReferenceQueryOptions) => Promise<string>) & {
-  costSummary?: () => ReferenceBuildCostV1
   /** Every request this build paid for, also those whose answers it does not use. */
   paidRequests?: () => ReferenceCachedCostV1[]
   /** One thinking-discovery request on an explicit route; see `discoverThinkingSuppression`. */
@@ -362,8 +363,8 @@ export interface ReferenceUpstreamProvenanceV1 {
   peerId?: string
   /** The answers are covered by a TEE attestation of this one trusted upstream, except `unattested`; the exchanges name the rounds. */
   attested?: AttestedUpstream
-  /** Answers that `referenceEndpoint` gave, its thinking check included, because no attested seller could: no attestation covers them, and their exchanges name none. */
-  unattested?: { sourceId: string; baseUrl: string; answers: number }
+  /** Answers that `referenceEndpoint` gave, its thinking check included, because no attested seller could: no attestation covers them, and their exchanges name none. A bank whose builds had them from several endpoints gives only their number. */
+  unattested?: { sourceId?: string; baseUrl?: string; answers: number }
 }
 
 /** One raw request/response pair sent to a reference upstream, without credentials. */
@@ -505,8 +506,8 @@ class EndpointTakeover {
     log?: (message: string) => void
     /** Asks the thinking setting check of a route (`ReferenceQuery.probeThinking`). */
     probe: (route: ReferenceRequestRoute, maxTokens: number) => ReturnType<ThinkingDiscoveryProbe>
-    /** Told the route once it is known. */
-    started?: (route: ReferenceRequestRoute) => void
+    /** Told the route once it is known, before anything but the check of its setting is asked there. */
+    started: (route: ReferenceRequestRoute) => Promise<void>
   }) {
     this.config = withoutAttestedReference(input.config, input.model)
     this.resolved = resolveVerifierModelConfig(this.config, input.model, input.catalog)
@@ -554,8 +555,9 @@ class EndpointTakeover {
       this.writingMaxTokens = candidateWritingMaxTokens(checked)
     }
     // No setting was tried on this route, so a model without one in the audit rules' table gets room to think.
-    this.route = routeWithThinkingStrategy(route, checked?.strategy ?? 'bare-expanded')
-    this.input.started?.(this.route)
+    const settled = routeWithThinkingStrategy(route, checked?.strategy ?? 'bare-expanded')
+    await this.input.started(settled)
+    this.route = settled
     log?.(`${model} is asked at referenceEndpoint from now on (${asError(reason).message})`)
   }
 }
@@ -630,7 +632,10 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
   const takeover = attestedTarget.tee ? new EndpointTakeover({
     config: input.config!, model: input.model, catalog: input.catalog ?? null, fetchFn: input.fetchFn ?? fetch, log: input.log,
     probe: (route, maxTokens) => query.probeThinking!(modelConfig.upstreamModel, route, maxTokens),
-    started: (route) => candidateWriting.useFallback(candidateWritingFallback(route)),
+    started: async (route) => {
+      await checkpoint.useFallback(route)
+      candidateWriting.useFallback(candidateWritingFallback(route))
+    },
   }) : null
   // An audited model that is asked on an attested seller has its contrast models asked on one too, where one qualifies.
   const targetKey = normalized(modelConfig.upstreamModel)
@@ -1710,6 +1715,7 @@ export async function calibrateReferenceSets(input: {
   const takeover = new EndpointTakeover({
     config, model: input.model, catalog, fetchFn: input.fetchFn ?? fetch, log: input.log,
     probe: (on, maxTokens) => query.probeThinking!(modelConfig.upstreamModel, on, maxTokens),
+    started: (on) => checkpoint.useFallback(on),
   })
   const query = createReferenceQuery({
     timeoutMs: settings.queryProfile.requestTimeoutMs,
@@ -1727,6 +1733,8 @@ export async function calibrateReferenceSets(input: {
     takeoverUnderway: () => takeover.underway,
     log: input.log,
   })
+  // As for a build: which of the answers `referenceEndpoint` gave still count is known only once it is asked again.
+  if (checkpoint.unattestedAnswers > 0) await takeover.start(new Error('an earlier run of this calibration went on there'))
   const calibratedAt = new Date(input.now?.() ?? Date.now()).toISOString()
   const calibrations = await allSettledOrThrow(input.references.map(async (reference): Promise<KbfReferenceCalibrationV1> => {
     const auditBatches = kbfAuditBatches(reference.probes)
@@ -2638,7 +2646,6 @@ function createReferenceQuery(input: {
       if (undecided.get(key) === answer) undecided.delete(key)
     }
   }) as ReferenceQuery
-  query.costSummary = () => summarizeReferenceCosts(query.paidRequests?.() ?? [])
   // Also what earlier runs paid for and this one had no reason to ask again.
   query.paidRequests = () => [...input.checkpoint.answers, ...input.checkpoint.uncounted]
   query.probeThinking = async (model, route, maxTokens) => {
@@ -2843,6 +2850,27 @@ export class ReferenceBuildCheckpoint {
   /** Answers of the audited model that `referenceEndpoint` gave instead of an attested seller. */
   get unattestedAnswers(): number {
     return this.answers.filter((response) => response.unattested).length
+  }
+
+  /**
+   * `referenceEndpoint` answers on `route` from now on. What it answered with another provider or other settings counts no more,
+   * but stays paid; its checks of a setting stay, because each is of the route it was made on.
+   */
+  async useFallback({ apiKey: _apiKey, ...route }: ReferenceRequestRoute): Promise<void> {
+    const fallback = canonicalHashBytes32(route)
+    if (this.value.fallback === fallback) return
+    const dropped = new Set(Object.entries(this.value.responses)
+      .filter(([, { unattested, purpose }]) => unattested && purpose !== 'thinking-discovery').map(([key]) => key))
+    if (dropped.size > 0) {
+      const exchanges = (await this.readExchanges()).filter(({ cacheKey }) => !dropped.has(cacheKey))
+      await writeTextAtomic(this.exchangesPath, exchanges.map((exchange) => `${JSON.stringify(exchange)}\n`).join(''))
+    }
+    for (const key of dropped) {
+      this.keepCharge(key)
+      delete this.value.responses[key]
+    }
+    this.value.fallback = fallback
+    await this.save()
   }
 
   /** Whether an attested seller answered any question to the audited `model`. */

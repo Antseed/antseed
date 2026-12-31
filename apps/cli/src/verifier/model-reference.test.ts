@@ -31,7 +31,7 @@ import {
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
 import { setAuditedModelsForTesting } from './audited-models.js'
 import { CANONICAL_KBF_DOMAINS } from './canonical-kbf-domains.js'
-import { appendModelReferenceToBank, loadBankEnrollmentReference } from './probe-bank.js'
+import { appendModelReferenceToBank, loadBankEnrollmentReference, loadBankReferenceExchanges } from './probe-bank.js'
 import { TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, losingAnswer, onOtherPort, questionOf } from './tee-reference.test-support.js'
 
 const MODEL = 'gpt-test'
@@ -1313,6 +1313,38 @@ test('a build that went on at referenceEndpoint stays there when it is resumed, 
   assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
 })
 
+test('a resumed build does not count the answers of a provider that referenceEndpoint no longer lists, and keeps the seller\'s', async (context) => {
+  let answered = 0
+  const h = await contrastBuild(context, { answer: (_prompt, model) => model === TEE_SERVICE && (answered += 1) >= 5 ? { statusCode: 503 } : undefined })
+  h.config.referenceEndpoint!.baseUrl = 'https://openrouter.ai/api/v1'
+  h.config.models![MODEL]!.referenceProvider = { order: ['first/fp8', 'second/fp8'] }
+  let listed = ['first/fp8', 'second/fp8']
+  const endpoint = answerThinkingDiscovery(async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+    return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
+  })!
+  const asked: string[] = []
+  const fetchFn: typeof fetch = async (url, init) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+    if (!String(url).endsWith('/chat/completions')) return Response.json({ data: { endpoints: listed.map((tag) => ({ tag, provider_name: tag })) } })
+    const { model, provider } = JSON.parse(String(init?.body)) as { model: string; provider?: { order: string[] } }
+    if (model === 'upstream-test') asked.push(provider!.order.join())
+    return endpoint(url, init)
+  }
+  await assert.rejects(h.build({ maxNewRequests: 200, fetchFn }), /request budget exhausted for this run/)
+  const before = asked.length
+  assert.ok(before > 0)
+  listed = ['second/fp8']
+  const built = await h.build({ fetchFn })
+  assert.deepEqual([...new Set(asked.slice(before))], ['second/fp8'])
+  assert.deepEqual(sourceOf(built), [ON_VENICE, true])
+  const { exchanges } = JSON.parse(await readFile(built.exchanges!.path, 'utf8')) as { exchanges: Array<{ model: string; purpose: string; requestBody: string; attestation?: string }> }
+  const answers = exchanges.filter(({ model, purpose }) => model === 'upstream-test' && purpose !== 'thinking-discovery')
+  assert.ok(answers.some(({ attestation }) => attestation), 'the seller\'s answers still count')
+  assert.ok(answers.every(({ requestBody }) => !requestBody.includes('first/fp8')))
+  assert.equal(built.cost.models.find(({ model }) => model === 'upstream-test')!.requestCount, exchanges.filter(({ model }) => model === 'upstream-test').length + before)
+})
+
 test('a build that stopped before its first answer starts on the seller there is now', async (context) => {
   const h = await contrastBuild(context)
   await assert.rejects(h.build({ maxNewRequests: 2 }), /request budget exhausted for this run/)
@@ -1505,6 +1537,31 @@ for (const [what, change] of [
     await assert.rejects(appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: moved.reference, cost: moved.cost }), /incompatible/)
   })
 }
+
+test('a bank does not say that one endpoint gave the answers of two', async (context) => {
+  const h = await contrastBuild(context)
+  const banksDir = join(h.directory, 'banks')
+  const enrolled = await h.build()
+  await enrolled.finalize()
+  await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: enrolled.reference, cost: enrolled.cost })
+  type Unattested = { sourceId?: string; baseUrl?: string; answers: number }
+  const unattestedIn = (reference: KbfReferenceV1) => (reference.provenance!.upstream as { unattested: Unattested }).unattested
+  h.buyer.reprice(TOO_DEAR)
+  const { sourceId } = h.config.referenceEndpoint!
+  let answers = 0
+  for (const [baseUrl, told] of [['https://reference.test/v1', { sourceId, baseUrl: 'https://reference.test/v1' }], ['https://moved.test/v1', {}]] as const) {
+    h.config.referenceEndpoint!.baseUrl = baseUrl
+    const more = await h.build({ settingsReference: await loadBankEnrollmentReference(banksDir, MODEL, '7') })
+    await more.finalize()
+    const added = unattestedIn(more.reference)
+    assert.deepEqual([added.baseUrl, added.answers > 0], [baseUrl, true])
+    await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: more.reference, cost: more.cost, exchanges: more.exchanges })
+    answers += added.answers
+    assert.deepEqual(unattestedIn((await loadBankEnrollmentReference(banksDir, MODEL, '7'))!), { ...told, answers })
+  }
+  // Which endpoint gave how many stays with each build's exchanges.
+  assert.deepEqual((await loadBankReferenceExchanges(banksDir, MODEL, '7')).map(({ upstream }) => upstream.unattested?.baseUrl), ['https://reference.test/v1', 'https://moved.test/v1'])
+})
 
 test('Antseed reference route failures preserve cached work and never fall back', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-route-resume-'))

@@ -591,6 +591,48 @@ test('a calibration resumed with another referenceEndpoint does not pass the old
   assert.equal(requestsUsed, buyer.asked.length + asked['reference.test'] + asked['moved.test'], 'and in the request limit')
 })
 
+test('a resumed calibration does not count the answers of a provider that referenceEndpoint no longer lists', async (context) => {
+  const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance, referenceModel: 'glm-5.3' }
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ statusCode: 402 }))
+  const { 'model-a': model } = config.models!
+  let listed = ['first/fp8', 'second/fp8']
+  const asked: string[][] = []
+  const checkpointPath = join(buyer.dataDir, 'run.json')
+  const calibrate = (maxNewRequests: number) => calibrateReferenceSets({
+    model: MODEL, references: [long], passes: 1, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    config: {
+      ...config, referenceBatchRetryCount: 0, models: { 'glm-5.3': { ...model, referenceProvider: { order: ['first/fp8', 'second/fp8'] } } },
+      referenceEndpoint: { ...config.referenceEndpoint!, baseUrl: 'https://openrouter.ai/api/v1' },
+    },
+    checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests, maxRequests: 100,
+    fetchFn: async (url, init) => {
+      if (!String(url).startsWith('https://openrouter.ai/')) return fetch(url, init)
+      if (!String(url).endsWith('/chat/completions')) return Response.json({ data: { endpoints: listed.map((tag) => ({ tag, provider_name: tag })) } })
+      const { order } = (JSON.parse(String(init?.body)) as { provider: { order: string[] } }).provider
+      asked.push(order)
+      return Response.json({ provider: order[0], choices: [{ message: { content: 'answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
+    },
+  })
+  await assert.rejects(calibrate(10), /request budget exhausted for this run/)
+  const before = asked.length
+  assert.ok(before > 1)
+  listed = ['second/fp8']
+  const { exchanges, calibrations, cost } = await calibrate(100)
+  const after = asked.slice(before)
+  assert.ok(after.every((order) => order.join() === 'second/fp8'))
+  const attempts = calibrations[0]!.batches!.reduce((total, batch) => total + batch.attempts, 0)
+  assert.ok(after.length >= attempts, `${after.length} requests to the new provider for ${attempts} attempts`)
+  const calibrated = (await exchangesOf(exchanges) as unknown as Array<{ purpose: string; response: unknown }>).filter(({ purpose }) => purpose === 'calibration')
+  assert.equal(calibrated.length, attempts)
+  assert.ok(calibrated.every((exchange) => !JSON.stringify(exchange).includes('first/fp8')))
+  assert.equal(cost.requestCount, asked.length, 'what the first one was paid stays in the costs')
+  const { requestsUsed } = JSON.parse(await readFile(checkpointPath, 'utf8')) as { requestsUsed: number }
+  assert.equal(requestsUsed, buyer.asked.length + asked.length, 'and in the request limit')
+  // The same provider again: nothing is bought twice.
+  assert.equal((await calibrate(100)).cost.requestCount, asked.length)
+  assert.equal(asked.length, before + after.length)
+})
+
 test('a calibration that may move to referenceEndpoint asks nothing before that has a price of its own', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   const { pricing: _pricing, ...unpriced } = config.models!['model-a']!

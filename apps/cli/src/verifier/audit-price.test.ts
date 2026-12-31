@@ -61,6 +61,30 @@ test('a reference route or upstream price wins over configured pricing and the c
   assert.deepEqual(configured.reference, { inputUsdPerMillion: 9, outputUsdPerMillion: 45 })
 })
 
+test('what an attested seller may charge for a reference answer is no audit price', async () => {
+  const pricing = { inputUsdPerMillion: 9, outputUsdPerMillion: 45 }
+  const attested = (ceiling: typeof pricing, own?: typeof pricing): VerifierCLIConfig => ({
+    referenceEndpoint: endpoint,
+    upstreams: { attested: { type: 'antseed', requireTee: true } },
+    models: { 'claude-fable-5.2': { upstream: { name: 'attested', pricing: ceiling }, ...(own ? { pricing: own } : {}) } },
+  })
+  const capOf = async (config: VerifierCLIConfig) =>
+    (await resolveAuditPriceCaps(config, ['claude-fable-5.2'], async () => catalog, async () => null)).caps.get('claude-fable-5.2')!
+
+  // Below the model's price: a seller between the two is audited.
+  const low = await capOf(attested({ inputUsdPerMillion: 1, outputUsdPerMillion: 5 }, pricing))
+  assert.deepEqual([low.source, low.reference], ['configured', pricing])
+  assert.equal(auditPriceRejection({ inputUsdPerMillion: 8, outputUsdPerMillion: 40 }, low), null)
+
+  // Above it: a buyer that allows the model's price is enough, and no seller above that price is audited.
+  for (const [own, source, price] of [[pricing, 'configured', pricing], [undefined, 'catalog', { inputUsdPerMillion: 10, outputUsdPerMillion: 50 }]] as const) {
+    const high = await capOf(attested({ inputUsdPerMillion: 30, outputUsdPerMillion: 150 }, own))
+    assert.deepEqual([high.source, high.reference], [source, price])
+    assert.equal(buyerCapShortfall(price, high), null)
+    assert.match(auditPriceRejection({ inputUsdPerMillion: 11, outputUsdPerMillion: 50 }, high) ?? '', /not audited/)
+  }
+})
+
 test('a model without any reference price cannot be audited', () => {
   assert.throws(
     () => resolveAuditPriceCap({ referenceEndpoint: endpoint }, 'kimi-k3', catalog),

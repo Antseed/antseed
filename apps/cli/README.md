@@ -708,7 +708,7 @@ Its prices come from the OpenRouter catalog. With `referenceEndpoint.contrastMod
 the model's price there: `upstream.pricing` is only the most a seller may charge.
 The log names each switch, and the question set and its raw exchanges record how many answers `referenceEndpoint` gave
 (`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint`, or that no seller answered any of,
-belongs to it and stays there, and an interrupted build that went on there does too; the
+belongs to it and stays there, and an interrupted build or calibration that went on there does too; the
 next epoch's set starts on a seller again. A question whose paid answer's attestation cannot
 be read from the buyer stays unanswered and is not asked again anywhere. Only a contrast model's thinking check that
 is lost this way is made again at `referenceEndpoint`, because each source has a setting of its own. When neither a
@@ -773,7 +773,7 @@ the data-dir identity, and refuse a signer whose address differs from
 
 An audit never pays a seller more than the model costs upstream. At the start of
 a run each model's price is resolved (its `upstream.pricing` or
-`referenceRoute.pricing`, then `verifier.models.<model>.pricing`, then the
+`referenceRoute.pricing`, unless `requireTee` makes that only the most a reference seller may charge, then `verifier.models.<model>.pricing`, then the
 OpenRouter catalog). A seller whose input or output price is above that price
 times `verifier.auditPriceRatio` (default 1.0) is skipped with
 `price_above_reference` and listed in the published evidence. The verifier does

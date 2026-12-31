@@ -335,16 +335,22 @@ export async function appendModelReferenceToBank(input: {
   }
 }
 
-/** The bank's source record names the upstream of its first build; the answers of later builds that no attestation covers are counted in it too. */
+/**
+ * The bank's source record names the upstream of its first build; the answers of later builds that no attestation covers are
+ * counted in it too. Once they are of more than one endpoint it names none: each build's exchanges name its own.
+ */
 function addUnattestedAnswers(bank: ProbeBankV1, added: KbfReferenceV1): void {
   type Upstream = Partial<ReferenceUpstreamProvenanceV1> | undefined
   const more = (added.provenance?.upstream as Upstream)?.unattested
   const provenance = bank.referenceTemplate.provenance
   if (!more || !provenance) return
   const upstream = provenance.upstream as Upstream
+  const before = upstream?.unattested
+  const answers = more.answers + (before?.answers ?? 0)
+  const sameEndpoint = !before || (before.sourceId === more.sourceId && before.baseUrl === more.baseUrl)
   bank.referenceTemplate.provenance = {
     ...provenance,
-    upstream: { ...upstream, unattested: { ...more, answers: more.answers + (upstream?.unattested?.answers ?? 0) } },
+    upstream: { ...upstream, unattested: sameEndpoint ? { ...more, answers } : { answers } },
   } as typeof provenance
 }
 
