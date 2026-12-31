@@ -2807,6 +2807,58 @@ test('a level picks the provider that meets it among one seller\'s, and never le
   }
 })
 
+/** One seller of one service through two providers: free behind a relay, and paid behind an attested enclave. */
+function freeAndPrivateSeller(privateUsd: number): { peer: PeerInfo; outcome: Record<string, unknown> } {
+  const peer = makePeer('c', { input: 0, output: 0, trust: 50, capabilities: TEE_CAPS })
+  peer.providers = ['relayer', 'openai']
+  peer.providerPricing = {
+    relayer: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    openai: { defaults: { inputUsdPerMillion: privateUsd, outputUsdPerMillion: privateUsd } },
+  }
+  const services = { 'gpt-5': ['openai-chat-completions' as const] }
+  peer.providerServiceApiProtocols = { relayer: { services }, openai: { services } }
+  const sellerConfig: AttestedSellerConfig = { platform: 'dstack', configJson: JSON.stringify({ seller: { providers: {
+    relay: { plugin: 'relayer', baseUrl: RELAY, services: { 'gpt-5': {} } },
+    enclave: { plugin: 'openai', baseUrl: ENCLAVE, services: { 'gpt-5': {} } },
+  } } }) }
+  const claims = [...claimsFor(sellerConfig), ...enclaveOutcome.claims.filter(({ claim }) => claim.includes('seller-provider'))]
+  return { peer, outcome: { ...enclaveOutcome, sellerConfig, claims } }
+}
+
+test('the catalog lists a seller\'s free offer as routing uses it, its Private one beside it, and only that one under Private', async (t) => {
+  const { peer, outcome } = freeAndPrivateSeller(4)
+  const h = await startHarness(t, [peer], { verifier: { require: false } })
+  attest(h, { [peer.peerId]: outcome })
+  const asked = withPolicy({ teeLevel: 'private' })
+  assert.equal((await chat(h, asked)).status, 200)
+  assert.equal((await chat(h, withPolicy({}))).status, 200)
+  // The pinned call the console shows for the Private offer: the header, and no provider, keeps it there.
+  assert.equal((await chat(h, { [ANTSEED_TEE_LEVEL_HEADER]: 'private', 'x-antseed-pin-peer': peer.peerId })).status, 200)
+  assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['openai', 'relayer', 'openai'])
+
+  type Listed = Record<string, unknown> & { teeOffer?: Record<string, unknown> }
+  const listed = async (harness: Harness, headers: Record<string, string>, path = '/v1/models') => {
+    const { data } = await (await fetch(`${harness.url}${path}`, { headers })).json() as { data: Array<{ peers: Listed[] }> }
+    const facts = (offer: Record<string, unknown>) => [offer['provider'], offer['inputUsdPerMillion'], offer['teeTier']]
+    return data.flatMap(({ peers }) => peers.map((offer) => [facts(offer), ...(offer.teeOffer ? [facts(offer.teeOffer)] : [])]))
+  }
+  const free = ['relayer', 0, 'none']
+  const secret = ['openai', 4, 'private']
+  assert.deepEqual(await listed(h, withPolicy({})), [[free, secret]])
+  assert.deepEqual(await listed(h, {}, '/v1/models?scope=network'), [[free, secret]])
+  assert.deepEqual(await listed(h, asked), [[secret]])
+
+  // Above the buyer's price limit no request reaches the Private offer, so it is not named either.
+  const dear = freeAndPrivateSeller(50)
+  const capped = await startHarness(t, [dear.peer], { verifier: { require: false } })
+  ;(capped.proxy as any)._node.router = await cappedRouter()
+  attest(capped, { [dear.peer.peerId]: dear.outcome })
+  await (capped.proxy as any)._teeVerification.verifyForDisplay(dear.peer, () => (capped.proxy as any)._runVerifier(dear.peer))
+  assert.equal((capped.proxy as any)._teeVerification.teeClassification(dear.peer, { provider: 'openai', serviceId: 'gpt-5' }).tier, 'private')
+  assert.deepEqual(await listed(capped, withPolicy({})), [[free]])
+  assert.deepEqual(await listed(capped, asked), [])
+})
+
 /** The buyer's own router, with a cap of $10 per million tokens each way. */
 const cappedRouter = () => localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } }) })
 const editForm = (field: string, service: string): FormData => {

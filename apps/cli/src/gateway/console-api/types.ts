@@ -1117,7 +1117,7 @@ export interface NetworkModel {
   sealedTeeSellers: number
   privateTeeSellers: number
   verifiedSellers: number
-  /** In the buyer's routing order. */
+  /** In the buyer's routing order; a seller's cheapest offer, and after it its stronger TEE one when it has one. */
   offers: NetworkModelOffer[]
   /** Speech models: the voices every offer accepts. Absent when none is known to be. */
   voices?: string[]

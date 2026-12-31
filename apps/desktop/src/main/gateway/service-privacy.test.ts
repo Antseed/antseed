@@ -20,10 +20,11 @@ type Resolve = (specifier: string, context: object, next: (specifier: string, co
 (nodeModule as unknown as { registerHooks: (hooks: { resolve: Resolve }) => void }).registerHooks({
   resolve: (specifier, context, next) => (specifier === 'electron' ? { url: electron, shortCircuit: true } : next(specifier, context)),
 });
-// Nothing here reaches a real gateway or buyer: the gateway answers, the buyer doesn't say whose it is.
-globalThis.fetch = (async (url: string | URL | Request) => (String(url).includes('/_antseed/')
+// Nothing here reaches a real gateway or buyer: the gateway takes any key but the `dead` ones, the buyer doesn't say whose it is.
+const dead = new Set<string>();
+globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => (String(url).includes('/_antseed/')
   ? new Response('', { status: 404 })
-  : new Response('{}', { status: 200 }))) as typeof fetch;
+  : new Response('{}', { status: dead.has(String((init?.headers as Record<string, string> | undefined)?.['authorization']).replace('Bearer ', '')) ? 401 : 200 }))) as typeof fetch;
 
 const dataDir = path.join(home, '.antseed');
 mkdirSync(dataDir, { recursive: true });
@@ -35,9 +36,22 @@ let keys: Record<string, { admin: Policy; owner: Policy | null }>;
 const rank = (policy: Policy | null) => ['none', 'sealed', 'private'].indexOf(policy?.teeLevel ?? (policy?.requireTee ? 'sealed' : 'none'));
 const cap = (policy: Policy | null) => policy?.maxInputUsdPerMillion ?? Infinity;
 
+/** What `key list` answers, and the keys given a new secret or revoked. */
+let listing: Array<{ id: string; label: string; hint: string; status: string }> | Error = [];
+let changed: string[] = [];
+
 /** The gateway's `key policy` commands: an owner layer that asks for less than the admins' is refused unless accepted. */
 async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
-  const [, , , action, id] = args.slice(args.indexOf('gateway'));
+  const [, , command, action, id] = args.slice(args.indexOf('gateway'));
+  if (command === 'list') {
+    if (listing instanceof Error) throw listing;
+    return { stdout: JSON.stringify(listing) };
+  }
+  if (command === 'show') return { stdout: JSON.stringify({ status: 'active' }) };
+  if (command === 'rotate' || command === 'revoke') {
+    changed.push(`${command} ${action}`);
+    return { stdout: command === 'rotate' ? JSON.stringify({ id: action, apiKey: `new-secret-${action}` }) : '' };
+  }
   const key = keys[id!]!;
   if (action === 'show') {
     const effective = { ...key.owner, ...(rank(key.admin) > rank(key.owner) ? key.admin : {}) };
@@ -55,7 +69,8 @@ async function runCliCommand(args: string[]): Promise<{ stdout: string }> {
 }
 
 const service = await import('./service.js');
-const { getGatewaySettings, updateGatewaySettings } = await import('./settings.js');
+const { getGatewaySettings, getLocalKey, listLocalKeys, setLocalKey, updateGatewaySettings } = await import('./settings.js');
+const { apiKeyHint } = await import('@antseed/node/gateway-process');
 service.initGatewayService({
   processManager: { getState: () => [{ mode: 'gateway', running: true }], runCliCommand } as unknown as ProcessManager,
   appendLog: () => undefined,
@@ -83,4 +98,53 @@ test('a switch is still refused when the admins allow an app less than its own p
   await assert.rejects(service.setGatewayPrivacy('sealed'), /\(maxInputUsdPerMillion\)/);
   assert.deepEqual(keys, { desktop: { admin: {}, owner: null }, app });
   assert.equal(getGatewaySettings().privacy, 'anonymous');
+});
+
+test('Replace keys never lets go of an app key it can\'t identify while that key still works', async () => {
+  const secret = 'antseed_an-app-key-saved-without-its-id';
+  const label = 'Desktop · App';
+  const entry = (id: string, extra = {}) => ({ id, label, hint: apiKeyHint(secret), status: 'active', ...extra });
+  const appKey = () => listLocalKeys().find(({ scope }) => scope === 'app');
+  const reset = () => {
+    setLocalKey('app', { id: null, label, secret });
+    changed = [];
+    dead.clear();
+    keys = { desktop: { admin: {}, owner: null }, app_1: { admin: {}, owner: null } };
+  };
+
+  // The lookup fails, finds two keys that fit, or none: the app may still use the key under its old policy.
+  for (const answer of [new Error('database is locked'), [entry('app_1'), entry('app_2')], []]) {
+    reset();
+    listing = answer;
+    await assert.rejects(service.rotateLocalKeys(), /app key could not be changed and still works/);
+    assert.deepEqual(appKey(), { scope: 'app', id: null, label });
+    assert.equal(getLocalKey('app')!.secret, secret);
+    assert.deepEqual(changed, ['rotate desktop']);
+    await assert.rejects(service.setGatewayPrivacy('sealed'), /can't cover every connected app/);
+    assert.deepEqual([getGatewaySettings().privacy, keys['desktop']!.owner], ['anonymous', null]);
+    // Back on one shared key it is not dropped unrevoked either.
+    updateGatewaySettings({ keyMode: 'shared' });
+    await assert.rejects(service.revokeUnusedAppKeys(), /app key could not be changed and still works/);
+    updateGatewaySettings({ keyMode: 'per-app' });
+    assert.ok(appKey());
+  }
+
+  // Found by its secret, it gets a new one, and a stricter mode reaches it.
+  reset();
+  listing = [entry('app_1'), entry('other', { hint: 'antseed_zzzz…zzzz' })];
+  await service.rotateLocalKeys();
+  assert.deepEqual(changed, ['rotate desktop', 'rotate app_1']);
+  assert.deepEqual(getLocalKey('app'), { id: 'app_1', label, secret: 'new-secret-app_1' });
+  await service.setGatewayPrivacy('sealed');
+  assert.deepEqual(keys['app_1']!.owner, SEALED);
+  updateGatewaySettings({ privacy: 'anonymous' });
+
+  // Revoked in the console, it works nowhere: forgotten, and the mode is free to change.
+  reset();
+  listing = [];
+  dead.add(secret);
+  await service.rotateLocalKeys();
+  assert.equal(appKey(), undefined);
+  await service.setGatewayPrivacy('sealed');
+  assert.equal(getGatewaySettings().privacy, 'sealed');
 });

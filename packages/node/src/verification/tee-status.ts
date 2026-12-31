@@ -742,18 +742,22 @@ export function prepareTeeEvidence(
     technicalProof: { ...technicalProof, claims: technicalProof.claims.map((claim) => ({ ...claim })) },
   })
 
+  const claimed = claimedOrigins(claims)
   const readConfig = (sellerConfig: AttestedSellerConfig | undefined) => {
     const providers = sellerConfig ? attestedProviders(sellerConfig, policy) : []
     const inject = sellerConfig ? inspectAttestedBodyInject(sellerConfig) : undefined
+    const everywhere = configOrigins(providers)
     return {
       providers,
       inject,
       injectedModels: inject?.ok ? injectedModelsOf(inject.injected) : [],
-      everywhere: configOrigins(providers),
+      // The claim lists every upstream of the measured config. One the whole returned config doesn't name
+      // means that config is not the measured one; `private` also takes one it leaves out for a cut list.
+      claimsOnlyConfigured: claimed.length > 0 && claimed.every((origin) => everywhere.has(origin)),
+      claimsAllConfigured: sameOrigins(claimed, everywhere),
     }
   }
   let config: ReturnType<typeof readConfig> | undefined
-  const claimed = claimedOrigins(claims)
   const gpuFailed = facts?.providerGpuCcStatus === 'failed' || claims.some((claim) => claim.claim === TEE_PROVIDER_GPU_CC_CLAIM && claim.ok !== true)
   // Everything the provider's own TEE still lacks for `private`, when it brought one at all.
   const shortfalls: TeeDisclosure[] = passedClaim(claims, TEE_PROVIDER_CLAIM)
@@ -772,7 +776,7 @@ export function prepareTeeEvidence(
     }
     if (!ignoreExpiry && !(evidence.expiresAt > now)) return result('none', [], [], 'The attestation is out of date')
 
-    const { providers, inject, injectedModels, everywhere } = config ??= readConfig(evidence.sellerConfig)
+    const { providers, inject, injectedModels, claimsOnlyConfigured, claimsAllConfigured } = config ??= readConfig(evidence.sellerConfig)
     const upstreams = reachableUpstreams(providers, service)
     const destinations = upstreams.map(({ destination }) => destination)
     if (facts?.malformedPolicy) {
@@ -790,11 +794,8 @@ export function prepareTeeEvidence(
     const origins = [...new Set(destinations.map((destination) => destination.origin))]
     const [origin] = origins
     const knownPlugins = destinations.every((destination) => Object.hasOwn(TEE_PLUGIN_DEFAULT_URLS, destination.plugin))
-    // The claim lists every upstream of the measured config, so one it leaves out means the returned
-    // config is not the measured one, and so does one the whole returned config doesn't name.
-    const confirmed = claimed.length > 0 && origins.every((item) => claimed.includes(item)) && claimed.every((item) => everywhere.has(item))
-    // `private` also takes a list that leaves out an upstream of the seller's other services for a cut one.
-    if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins && sameOrigins(claimed, everywhere)
+    const confirmed = claimsOnlyConfigured && origins.every((item) => claimed.includes(item))
+    if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins && claimsAllConfigured
       && origins.length === 1 && origin !== '' && origin === facts?.providerOrigin) {
       return result('private', destinations.map((destination) => ({ ...destination, destinationClass: 'tee_provider', approved: true })), [])
     }

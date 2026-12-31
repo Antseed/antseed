@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react'
+import { createElement, isValidElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { NetworkModel, NetworkModelOffer, RoutePreview } from '../api/types'
@@ -7,10 +7,17 @@ import type { NetworkModel, NetworkModelOffer, RoutePreview } from '../api/types
 vi.mock('./SellerSelection', () => ({
   SellerSelection: ({ preview, row }: { preview: RoutePreview; row: (peerId: string) => Record<'meta' | 'badges' | 'actions', ReactNode> & { selected?: boolean } }) => preview.candidates.map((candidate) => {
     const extras = row(candidate.peerId)
+    page.actions.push(extras.actions)
     return createElement('li', { key: candidate.peerId, 'data-peer': candidate.peerId, 'data-selected': String(extras.selected) }, extras.meta, extras.badges, extras.actions)
   }),
 }))
-vi.mock('./ApiCall', () => ({ ApiCall: ({ model }: { model: string }) => createElement('code', { 'data-call': model }) }))
+vi.mock('./ApiCall', () => ({ ApiCall: ({ model, teeLevel }: { model: string; teeLevel?: string }) => createElement('code', { 'data-call': model, 'data-level': teeLevel }) }))
+// A static render forgets its state: the Models page's own pin is kept here from one render to the next.
+const page = vi.hoisted(() => ({ route: '', actions: [] as unknown[] }))
+vi.mock('react', async (original) => {
+  const react = await original<typeof import('react')>()
+  return { ...react, useState: (initial: unknown) => (initial === '' ? [page.route, (next: string) => { page.route = next }] : react.useState(initial)) }
+})
 
 const { ModelDetails } = await import('./ModelDetails')
 
@@ -35,9 +42,21 @@ const preview = (...peerIds: string[]) => ({
   candidates: peerIds.map((peerId, index) => ({ peerId, displayName: null, rank: index + 1, eligible: true, reasons: [], selection: null })),
 }) as unknown as RoutePreview
 
-function render(offers: NetworkModelOffer[], order: string[], pinnedPeer?: string | null, extra: Partial<NetworkModel> = {}): string {
+function render(offers: NetworkModelOffer[], order: string[], pinnedPeer?: string | null, extra: Partial<NetworkModel> = {}, policy = {}): string {
   const pin = pinnedPeer === undefined ? undefined : { peerId: pinnedPeer, onChange: () => {} }
-  return renderToStaticMarkup(createElement(ModelDetails, { model: model(offers, extra), preview: preview(...order), previewLoading: false, pin }))
+  page.actions = []
+  return renderToStaticMarkup(createElement(ModelDetails, { model: model(offers, extra), preview: { ...preview(...order), policy }, previewLoading: false, pin }))
+}
+/** Clicks the button of this name among the seller rows of the last render. */
+function click(label: string): void {
+  const buttons = (node: unknown): Array<{ onClick: () => void }> => {
+    if (Array.isArray(node)) return node.flatMap(buttons)
+    if (!isValidElement<{ children?: unknown; onClick: () => void }>(node)) return []
+    return [...((node.props as Record<string, unknown>)['aria-label'] === label ? [node.props] : []), ...buttons(node.props.children)]
+  }
+  const found = buttons(page.actions)
+  expect(found, label).toHaveLength(1)
+  found[0]!.onClick()
 }
 const PROOF = 'View technical proof'
 
@@ -81,6 +100,39 @@ describe('ModelDetails', () => {
     // No tier, several services to choose from, and a seller that left: nothing is claimed for the route.
     for (const peer of ['cc', 'aa', 'ee']) expect(badges(peer), peer).toEqual([])
     expect(render([single, plain], ['bb', 'cc'], 'bb').split('data-peer')[0]).toContain('Sealed (TEE)</span>')
+  })
+
+  it('calls a pinned offer at the level it is shown with, where the seller has the same service through a cheaper provider', () => {
+    const free = offer('aa', 'example-model', { provider: 'relayer', inputUsdPerMillion: 0, outputUsdPerMillion: 0, free: true, teeTier: 'none', teeUpstreams: ['relay.example'] })
+    const dear = offer('aa', 'example-model', { inputUsdPerMillion: 7, teeTier: 'private', teeUpstreams: ['tee.example'] })
+    const show = (policy = {}) => render([free, dear], ['aa'], undefined, { privateTeeSellers: 1 }, policy)
+    page.route = ''
+    // Automatic, the free offer may answer: Private is there to choose, and nothing says this call gets it.
+    const auto = show()
+    expect(auto).not.toContain(PROOF)
+    expect(auto).toContain('data-level="none"')
+    expect(auto).toContain('An available option, not a guarantee: your routing policy does not ask for Private (TEE).')
+    click('Pin example-model · Private (TEE)')
+    const secretly = show()
+    expect(secretly).toContain('data-call="aa@example-model" data-level="private"')
+    expect(secretly).toContain('Direct to tee.example')
+    expect(secretly).toContain(PROOF)
+    expect(secretly).not.toContain('not a guarantee')
+    expect(secretly.match(/aria-pressed="true"/g)).toHaveLength(1)
+    click('Pin example-model')
+    const freely = show()
+    expect(freely).toContain('data-call="aa@example-model" data-level="none"')
+    expect(freely).not.toContain(PROOF)
+    page.route = ''
+    // A policy that asks for the level holds every call to it.
+    const required = show({ requireTee: true, teeLevel: 'private' })
+    expect(required).toContain('data-level="private"')
+    expect(required).not.toContain('not a guarantee')
+  })
+
+  it('says of a chat pinned to a TEE seller that only the policy can require its level', () => {
+    expect(render([single], ['bb'], 'bb')).toContain('not a guarantee: your routing policy does not ask for Sealed (TEE)')
+    expect(render([single], ['bb'], 'bb', {}, { requireTee: true })).not.toContain('not a guarantee')
   })
 
   it('gives every service of a seller its own price, badge and Pin', () => {

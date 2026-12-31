@@ -31,7 +31,7 @@ export function ModelChooser({ models, loading, value, onChange, favorites = [],
   const starred = useMemo(() => new Set(favorites.map((id) => id.toLowerCase())), [favorites])
   const shown = useMemo(() => [...(models ?? [])]
     .filter((model) => matches(model, query.trim()))
-    .sort((a, b) => Number(starred.has(b.id.toLowerCase())) - Number(starred.has(a.id.toLowerCase())) || b.offers.length - a.offers.length || a.name.localeCompare(b.name)),
+    .sort((a, b) => Number(starred.has(b.id.toLowerCase())) - Number(starred.has(a.id.toLowerCase())) || b.sellers - a.sellers || a.name.localeCompare(b.name)),
   [models, query, starred])
   const pick = (id: string) => { onChange(id); setOpen(false); setQuery('') }
   return (
@@ -57,7 +57,7 @@ export function ModelChooser({ models, loading, value, onChange, favorites = [],
                       <span className="gc-choice__meta">
                         {model.name !== model.id && <code>{model.id}</code>}
                         <span>{MODEL_TYPE_LABELS[model.type]}</span>
-                        <span>{model.offers.length} provider{model.offers.length === 1 ? '' : 's'}</span>
+                        <span>{model.sellers} provider{model.sellers === 1 ? '' : 's'}</span>
                         {model.inputUsdPerMillion && <span>{formatPriceRange(model.inputUsdPerMillion)}/M in</span>}
                       </span>
                     </span>

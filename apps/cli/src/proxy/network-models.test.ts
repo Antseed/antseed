@@ -780,7 +780,7 @@ test('keeps only the cheapest canonical offer across providers for one peer', ()
   ])
 })
 
-test('keeps the offer of the strongest proven TEE tier from one peer, and the cheapest among those', () => {
+test('lists the cheapest offer of a peer, and its cheapest one of a stronger proven TEE tier beside it', () => {
   const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
   const providers = ['relay', 'lab', 'lab-dear', 'enclave']
   const peer = makePeer({
@@ -798,12 +798,21 @@ test('keeps the offer of the strongest proven TEE tier from one peer, and the ch
     })
     assert.equal(models.length, 1)
     assert.ok(models[0]!.aliases.includes('glm-5.3'))
-    return models[0]!.peers.map((entry) => [entry.provider, entry.serviceId, entry.inputUsdPerMillion, entry.teeTier, entry.teeUpstreams])
+    assert.equal(models[0]!.peers.length, 1, 'a seller is listed once')
+    assert.equal(models[0]!.capability_coverage.total_offers, 1)
+    const [cheapest] = models[0]!.peers
+    return [cheapest!, ...(cheapest!.teeOffer ? [cheapest!.teeOffer] : [])]
+      .map((entry) => [entry.provider, entry.serviceId, entry.inputUsdPerMillion, entry.teeTier, entry.teeUpstreams])
   }
-  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', 'lab-dear': 'sealed' }), [['lab', 'glm-5.3', 2, 'sealed', ['lab.example']]])
-  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', enclave: 'private' }), [['enclave', 'glm-5.3', 4, 'private', ['enclave.example']]])
-  assert.deepEqual(listed({ relay: 'sealed', lab: 'sealed' }), [['relay', 'glm-5-3', 1, 'sealed', ['relay.example']]])
-  // Nothing is proven of the seller, or nobody asks: the cheapest, as before.
+  const relay = (tier: Tier) => ['relay', 'glm-5-3', 1, tier, ['relay.example']]
+  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', 'lab-dear': 'sealed' }), [relay('none'), ['lab', 'glm-5.3', 2, 'sealed', ['lab.example']]])
+  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', enclave: 'private' }), [relay('none'), ['enclave', 'glm-5.3', 4, 'private', ['enclave.example']]])
+  assert.deepEqual(listed({ relay: 'sealed', lab: 'none', enclave: 'private' }), [relay('sealed'), ['enclave', 'glm-5.3', 4, 'private', ['enclave.example']]])
+  assert.deepEqual(listed({ relay: 'sealed', lab: 'sealed' }), [relay('sealed')])
+  // What a request for the tier could not be routed to is not named, the next one down is.
+  assert.deepEqual(listed({ relay: 'none', lab: 'sealed', enclave: 'private' }, { teeOfferRoutable: (_offer, tier) => tier !== 'private' }),
+    [relay('none'), ['lab', 'glm-5.3', 2, 'sealed', ['lab.example']]])
+  // Nothing is proven of the seller, or nobody asks: the cheapest alone.
   assert.deepEqual(listed({ relay: 'none', lab: 'sealed' }, { teeScope: () => null }), [['relay', 'glm-5-3', 1, undefined, undefined]])
   assert.deepEqual(listed({ relay: 'none', lab: 'sealed' }, { teeClassification: undefined }), [['relay', 'glm-5-3', 1, undefined, undefined]])
 })

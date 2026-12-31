@@ -30,13 +30,16 @@ export function isKeyGone(err: unknown): boolean {
  * because the old secret may be leaked and can still spend. One failure doesn't
  * stop the others. `rotate` answers null for a key that can't come back
  * (revoked or expired): that one is forgotten, and a new key follows on demand.
+ * A key saved without its id is found by `identify` first, which answers null
+ * once the gateway takes the key no more and fails while it still might.
  */
 export async function rotateKeys(
   scopes: readonly string[],
   ops: {
     get: (scope: string) => RotatableKey | null | undefined;
+    identify: (scope: string) => Promise<string | null>;
     rotate: (id: string) => Promise<string | null>;
-    save: (scope: string, secret: string) => void;
+    save: (scope: string, secret: string, id: string) => void;
     forget: (scope: string) => void;
   },
 ): Promise<void> {
@@ -45,8 +48,9 @@ export async function rotateKeys(
   for (const scope of scopes) {
     const existing = ops.get(scope);
     try {
-      const secret = existing?.id ? await ops.rotate(existing.id) : null;
-      if (secret) ops.save(scope, secret);
+      const id = existing ? existing.id ?? await ops.identify(scope) : null;
+      const secret = id ? await ops.rotate(id) : null;
+      if (id && secret) ops.save(scope, secret, id);
       else ops.forget(scope);
     } catch (err) {
       if (isKeyGone(err)) {

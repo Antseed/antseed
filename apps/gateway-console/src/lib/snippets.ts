@@ -5,6 +5,7 @@
  * format the buyer accepts. Snippets for a model use `$ANTSEED_API_KEY`;
  * only the key-created dialog puts a (new) secret in them.
  */
+import { ANTSEED_TEE_LEVEL_HEADER, type TeeRequirement } from '@antseed/node/tee-status'
 import type { NetworkModelOffer, NetworkModelType, Peer, SellerServiceKind } from '../api/types'
 
 export function gatewayBaseUrl(publicUrl: string | null | undefined, origin: string): string {
@@ -32,6 +33,12 @@ function jsKey(key: KeyRef): string {
 function pyKey(key: KeyRef): string {
   return 'secret' in key ? `"${key.secret}"` : `os.environ["${key.env}"]`
 }
+
+/** A client option sending the least TEE level a call accepts; none for a call that accepts any seller. */
+function teeHeaderLines(level: TeeRequirement, line: (header: string, value: string) => string): string[] {
+  return level === 'none' ? [] : [line(ANTSEED_TEE_LEVEL_HEADER, level)]
+}
+const jsTeeHeader = (header: string, value: string): string => `  defaultHeaders: { '${header}': '${value}' },`
 
 /** `<peerId>@<model>` with the peer id lowercased and without 0x: what the buyer pins on. */
 export function pinnedModelId(peerId: string, model: string): string {
@@ -101,24 +108,26 @@ function requestBody(format: ApiFormat, model: string, voice?: string): string {
  * shell. `key: null` for a local buyer, which takes none. `voice` is the voice
  * a speech request asks for, a placeholder when omitted.
  */
-export function curlSnippet(baseUrl: string, model: string, format: ApiFormat = 'openai-chat-completions', key: KeyRef | null = ENV_KEY, voice?: string): string {
+export function curlSnippet(baseUrl: string, model: string, format: ApiFormat = 'openai-chat-completions', key: KeyRef | null = ENV_KEY, voice?: string, teeLevel: TeeRequirement = 'none'): string {
   return [
     `curl ${baseUrl}${API_PATHS[format]} \\`,
     ...(key ? [`  -H "Authorization: Bearer ${shellKey(key)}" \\`] : []),
     '  -H "Content-Type: application/json" \\',
+    ...teeHeaderLines(teeLevel, (header, value) => `  -H "${header}: ${value}" \\`),
     `  -d '${requestBody(format, model, voice).replaceAll("'", `'\\''`)}'${format === 'openai-audio-speech' ? ' \\' : ''}`,
     // Speech answers with the audio file itself.
     ...(format === 'openai-audio-speech' ? ['  -o speech.mp3'] : []),
   ].join('\n')
 }
 
-export function openAiJsSnippet(baseUrl: string, model: string, format: ApiFormat = 'openai-chat-completions', key: KeyRef = ENV_KEY): string {
+export function openAiJsSnippet(baseUrl: string, model: string, format: ApiFormat = 'openai-chat-completions', key: KeyRef = ENV_KEY, teeLevel: TeeRequirement = 'none'): string {
   return [
     "import OpenAI from 'openai'",
     '',
     'const client = new OpenAI({',
     `  baseURL: '${baseUrl}/v1',`,
     `  apiKey: ${jsKey(key)},`,
+    ...teeHeaderLines(teeLevel, jsTeeHeader),
     '})',
     '',
     ...(format === 'openai-images'
@@ -129,12 +138,12 @@ export function openAiJsSnippet(baseUrl: string, model: string, format: ApiForma
   ].join('\n')
 }
 
-export function openAiPythonSnippet(baseUrl: string, model: string, format: ApiFormat = 'openai-chat-completions', key: KeyRef = ENV_KEY): string {
+export function openAiPythonSnippet(baseUrl: string, model: string, format: ApiFormat = 'openai-chat-completions', key: KeyRef = ENV_KEY, teeLevel: TeeRequirement = 'none'): string {
   return [
     ...('env' in key ? ['import os'] : []),
     'from openai import OpenAI',
     '',
-    `client = OpenAI(base_url="${baseUrl}/v1", api_key=${pyKey(key)})`,
+    `client = OpenAI(base_url="${baseUrl}/v1", api_key=${pyKey(key)}${teeHeaderLines(teeLevel, (header, value) => `, default_headers={"${header}": "${value}"}`).join('')})`,
     '',
     ...(format === 'openai-images'
       ? [`result = client.images.generate(model="${model}", prompt="${IMAGE_PROMPT}")`, 'print(result.data[0].url or result.data[0].b64_json)']
@@ -144,13 +153,14 @@ export function openAiPythonSnippet(baseUrl: string, model: string, format: ApiF
   ].join('\n')
 }
 
-export function anthropicJsSnippet(baseUrl: string, model: string, key: KeyRef = ENV_KEY): string {
+export function anthropicJsSnippet(baseUrl: string, model: string, key: KeyRef = ENV_KEY, teeLevel: TeeRequirement = 'none'): string {
   return [
     "import Anthropic from '@anthropic-ai/sdk'",
     '',
     'const client = new Anthropic({',
     `  baseURL: '${baseUrl}',`,
     `  authToken: ${jsKey(key)}, // sent as Authorization: Bearer`,
+    ...teeHeaderLines(teeLevel, jsTeeHeader),
     '})',
     '',
     'const reply = await client.messages.create({',
@@ -166,7 +176,7 @@ export function anthropicJsSnippet(baseUrl: string, model: string, key: KeyRef =
  * preset (`@preset/<slug>`): with a raw GPT model name Codex switches to a
  * tool format some sellers drop.
  */
-export function codexSnippet(baseUrl: string, model: string): string {
+export function codexSnippet(baseUrl: string, model: string, teeLevel: TeeRequirement = 'none'): string {
   return [
     '# ~/.codex/config.toml',
     `model = "${model}"`,
@@ -178,24 +188,27 @@ export function codexSnippet(baseUrl: string, model: string): string {
     `env_key = "${API_KEY_ENV}"`,
     // Codex only speaks the Responses API; the buyer translates for chat-completions sellers.
     'wire_api = "responses"',
+    ...teeHeaderLines(teeLevel, (header, value) => `http_headers = { "${header}" = "${value}" }`),
   ].join('\n')
 }
 
-export function claudeCodeSnippet(baseUrl: string, model: string): string {
+export function claudeCodeSnippet(baseUrl: string, model: string, teeLevel: TeeRequirement = 'none'): string {
   return [
     `export ANTHROPIC_BASE_URL="${baseUrl}"`,
     `export ANTHROPIC_AUTH_TOKEN="$${API_KEY_ENV}"`,
     `export ANTHROPIC_MODEL="${model}"`,
+    ...teeHeaderLines(teeLevel, (header, value) => `export ANTHROPIC_CUSTOM_HEADERS="${header}: ${value}"`),
     'claude',
   ].join('\n')
 }
 
 /** Cursor and other OpenAI-compatible tools: the three values to paste in their settings. */
-export function openAiCompatibleSnippet(baseUrl: string, model: string): string {
+export function openAiCompatibleSnippet(baseUrl: string, model: string, teeLevel: TeeRequirement = 'none'): string {
   return [
     `Base URL:  ${baseUrl}/v1`,
     `API key:   $${API_KEY_ENV}  (your Antseed key)`,
     `Model:     ${model}`,
+    ...teeHeaderLines(teeLevel, (header, value) => `Header:    ${header}: ${value}  (or set this TEE level on the key)`),
   ].join('\n')
 }
 
@@ -233,17 +246,18 @@ export function modelSnippets(baseUrl: string, peerId: string, model: string, fo
  * A ready-to-run call for `model` (a network model id, `<peerId>@<model>` or
  * a preset): curl and the OpenAI SDKs, plus the Anthropic SDK for a model
  * that speaks Messages; curl alone for speech, asking for `voice` (see
- * {@link curlSnippet}). The key is always `$ANTSEED_API_KEY`.
+ * {@link curlSnippet}). The key is always `$ANTSEED_API_KEY`. With a `teeLevel`
+ * every one of them asks for it: a pinned seller may serve the model at a lower one too.
  */
-export function apiCallTabs(baseUrl: string, model: string, format: ApiFormat, voice?: string): ConnectTab[] {
-  const curl: ConnectTab = { id: 'curl', label: 'curl', language: 'shell', code: curlSnippet(baseUrl, model, format, ENV_KEY, voice) }
+export function apiCallTabs(baseUrl: string, model: string, format: ApiFormat, voice?: string, teeLevel: TeeRequirement = 'none'): ConnectTab[] {
+  const curl: ConnectTab = { id: 'curl', label: 'curl', language: 'shell', code: curlSnippet(baseUrl, model, format, ENV_KEY, voice, teeLevel) }
   if (format === 'openai-audio-speech') return [curl]
   const tabs: ConnectTab[] = [
     curl,
-    { id: 'openai-python', label: 'Python', language: 'python', code: openAiPythonSnippet(baseUrl, model, format) },
-    { id: 'openai-js', label: 'JavaScript', language: 'javascript', code: openAiJsSnippet(baseUrl, model, format) },
+    { id: 'openai-python', label: 'Python', language: 'python', code: openAiPythonSnippet(baseUrl, model, format, ENV_KEY, teeLevel) },
+    { id: 'openai-js', label: 'JavaScript', language: 'javascript', code: openAiJsSnippet(baseUrl, model, format, ENV_KEY, teeLevel) },
   ]
-  if (format === 'anthropic-messages') tabs.push({ id: 'anthropic', label: 'Anthropic SDK', language: 'javascript', code: anthropicJsSnippet(baseUrl, model) })
+  if (format === 'anthropic-messages') tabs.push({ id: 'anthropic', label: 'Anthropic SDK', language: 'javascript', code: anthropicJsSnippet(baseUrl, model, ENV_KEY, teeLevel) })
   return tabs
 }
 
@@ -259,17 +273,17 @@ export interface ConnectTab {
 /**
  * The seller page's Connect tabs for one model. `codexModel` is the preset
  * to put in the Codex config (`@preset/<slug>`), or null when none exists
- * yet; `voice` is the voice a speech model's call asks for.
+ * yet; `voice` is the voice a speech model's call asks for; `teeLevel` as in {@link apiCallTabs}.
  */
-export function connectTabs(baseUrl: string, peerId: string, model: string, format: ApiFormat, codexModel: string | null, voice?: string): ConnectTab[] {
+export function connectTabs(baseUrl: string, peerId: string, model: string, format: ApiFormat, codexModel: string | null, voice?: string, teeLevel: TeeRequirement = 'none'): ConnectTab[] {
   const modelId = pinnedModelId(peerId, model)
-  const tabs = apiCallTabs(baseUrl, modelId, format, voice)
+  const tabs = apiCallTabs(baseUrl, modelId, format, voice, teeLevel)
   // Coding tools only speak the text APIs.
   if (format === 'openai-images' || format === 'openai-audio-speech') return tabs
   tabs.push(
-    { id: 'codex', label: 'Codex', language: 'toml', code: codexSnippet(baseUrl, codexModel ?? '@preset/<your-preset>') },
-    { id: 'claude-code', label: 'Claude Code', language: 'shell', code: claudeCodeSnippet(baseUrl, modelId) },
-    { id: 'openai-compatible', label: 'Cursor / OpenAI-compatible', language: 'text', code: openAiCompatibleSnippet(baseUrl, modelId) },
+    { id: 'codex', label: 'Codex', language: 'toml', code: codexSnippet(baseUrl, codexModel ?? '@preset/<your-preset>', teeLevel) },
+    { id: 'claude-code', label: 'Claude Code', language: 'shell', code: claudeCodeSnippet(baseUrl, modelId, teeLevel) },
+    { id: 'openai-compatible', label: 'Cursor / OpenAI-compatible', language: 'text', code: openAiCompatibleSnippet(baseUrl, modelId, teeLevel) },
   )
   return tabs
 }

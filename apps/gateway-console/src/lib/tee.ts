@@ -32,12 +32,7 @@ export function bestTee(views: readonly TeeTierView[]): { teeTier: TeeTier; teeU
   return { teeTier, teeUpstreams: upstreamsOf(views, teeTier) }
 }
 
-/** The tier a seller earns for one of its models: judged for that model when the buyer says so, else over all it routes to. */
-export function serviceTier(peer: Peer, service: Peer['services'][number]): TeeTier {
-  return service.teeTier ?? peer.teeTier ?? 'none'
-}
-
-/** That tier with what it rests on; both from the model's own verdict, or both from the seller's. */
+/** What a seller earns for one of its models: the model's own verdict when the buyer gives one, else the seller's over all it routes to. */
 export function serviceTee(peer: Peer, service: Peer['services'][number]): TeeTierView {
   return service.teeTier === undefined ? peer : service
 }

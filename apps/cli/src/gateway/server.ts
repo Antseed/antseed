@@ -47,6 +47,9 @@ import { observeResponseInterruption, readStreamErrorTrailer } from '../http/str
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
+/** What binding a request to a live buyer connection came to; the client may leave first. */
+type BuyerBinding = BuyerCapabilityProbe | { status: 'client-closed' }
+
 /** Largest 402 body the gateway holds back to check for the buyer's out-of-credits answer (which is well under 1 KiB). */
 const OUT_OF_CREDITS_REWRITE_MAX_BYTES = 16 * 1024
 /** A seller's video job hold lists at most a few dozen short job IDs. */
@@ -571,7 +574,7 @@ export class GatewayServer {
       if (needsTeeBuyer && !buyerAgent) {
         // Bound only now: admission can wait for a restarting buyer, which would outlive an earlier socket.
         const cappedVideoCreate = video?.action === 'create' && admission.remainingUsdc !== null
-        let bound: Awaited<ReturnType<GatewayServer['_bindCapableBuyerForResponse']>> | null = null
+        let bound: BuyerBinding | null = null
         try {
           bound = await this._bindCapableBuyerForResponse(res,
             [TEE_LEVEL_CAPABILITY, ...(cappedVideoCreate ? [VIDEO_BUDGET_CAPABILITY] : [])], !cappedVideoCreate)
@@ -821,7 +824,7 @@ export class GatewayServer {
     res: http.ServerResponse,
     capabilities: readonly string[],
     holdForRestart = false,
-  ): Promise<BuyerCapabilityProbe | { status: 'client-closed' }> {
+  ): Promise<BuyerBinding> {
     if (res.destroyed || res.writableEnded) return { status: 'client-closed' }
     if (!this._options.buyerHasCapability) return { status: 'failed' }
     const probeAbort = new AbortController()

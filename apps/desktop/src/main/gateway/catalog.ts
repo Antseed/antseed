@@ -240,8 +240,14 @@ function offerTeeTier(peer: Record<string, unknown>): TeeTier | undefined {
   return isValidTeeRequirement(tier) && strings(peer['advertisedVerifierIds']).includes(TEE_VERIFIER_ID) ? tier : undefined;
 }
 
+/** A listed seller's offers of the model: its cheapest, and the stronger TEE one that only a request asking for its tier reaches. */
+function sellerOffers(peer: Record<string, unknown>): Array<Record<string, unknown>> {
+  return [peer, ...records([peer['teeOffer']])];
+}
+
 /** What the sellers' attestations add up to for the model: the best tier, and where that tier's sellers send prompts. */
-function entryTee(peers: Array<Record<string, unknown>>): Pick<ChatModel, 'tee' | 'teeTier' | 'teeUpstreams' | 'teeHasSealed' | 'teeHasPrivate'> {
+function entryTee(listed: Array<Record<string, unknown>>): Pick<ChatModel, 'tee' | 'teeTier' | 'teeUpstreams' | 'teeHasSealed' | 'teeHasPrivate'> {
+  const peers = listed.flatMap(sellerOffers);
   const tiers = peers.map(offerTeeTier);
   const best = (['private', 'sealed', 'none'] as const).find((tier) => tiers.includes(tier));
   if (!best) return { tee: false };
@@ -334,7 +340,7 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
   // Normalized once; every projection below reads the same peer list.
   const listed = records(entry['peers']);
   const level = options.teeLevel ?? 'none';
-  const peers = level === 'none' ? listed : listed.filter((peer) => teeTierSatisfies(offerTeeTier(peer) ?? 'none', level));
+  const peers = level === 'none' ? listed : listed.flatMap((peer) => sellerOffers(peer).filter((offer) => teeTierSatisfies(offerTeeTier(offer) ?? 'none', level)).slice(0, 1));
   const protocols = entryProtocols(entry, peers);
   const type = entryType(entry, protocols);
   const name = typeof entry['name'] === 'string' && entry['name'].trim() ? entry['name'].trim() : entry.id;

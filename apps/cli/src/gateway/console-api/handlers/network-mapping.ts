@@ -401,7 +401,8 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
   return rows(asRecord(body)['data']).flatMap((row): NetworkModel[] => {
     const id = str(row['id'])
     if (!id) return []
-    const offers = rows(row['peers']).flatMap((offer): NetworkModelOffer[] => {
+    // A seller's stronger TEE offer comes with its cheapest one; here each is an offer of its own.
+    const offers = rows(row['peers']).flatMap((offer) => [offer, ...rows([offer['teeOffer']])]).flatMap((offer): NetworkModelOffer[] => {
       const peerId = str(offer['peerId'])
       if (!peerId) return []
       const peer = known.get(peerKey(peerId))
@@ -450,6 +451,7 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
         ...modelCheckField(peer, serviceId),
       }]
     })
+    const sellersWith = (keep: (offer: NetworkModelOffer) => boolean): number => new Set(offers.filter(keep).map((offer) => peerKey(offer.peerId))).size
     const capabilityRows = rows(row['peers']).map((offer) => asRecord(offer['capabilities']))
     const capabilities: NetworkModelCapability[] = []
     if (capabilityRows.some((caps) => caps['toolUse'] === true)) capabilities.push('toolUse')
@@ -466,18 +468,18 @@ export function mapNetworkModels(body: unknown, peers: readonly Peer[]): Network
       tags: modelTagsFor(id),
       contextLength: range(offers.map((offer) => offer.contextLength))?.max ?? num(row['context_length']),
       capabilities,
-      sellers: new Set(offers.map((offer) => peerKey(offer.peerId))).size,
+      sellers: sellersWith(() => true),
       inputUsdPerMillion: range(offers.map((offer) => offer.inputUsdPerMillion)),
       outputUsdPerMillion: range(offers.map((offer) => offer.outputUsdPerMillion)),
       // Free to everyone: a stakers-only offer is free only to its seller's stakers.
       free: offers.some((offer) => offer.free && !offer.freeTier?.base.stakersOnly),
       freeForStakers: offers.some((offer) => offer.freeTier?.base.stakersOnly === true),
       freeAllowance: offers.some((offer) => !offer.free && offer.freeTier !== null && !offer.freeTier.base.stakersOnly),
-      teeSellers: offers.filter((offer) => offer.tee).length,
-      fullTeeSellers: offers.filter((offer) => offer.teeScope === 'end-to-end').length,
-      sealedTeeSellers: offers.filter((offer) => offer.teeTier === 'sealed').length,
-      privateTeeSellers: offers.filter((offer) => offer.teeTier === 'private').length,
-      verifiedSellers: offers.filter((offer) => offer.verified).length,
+      teeSellers: sellersWith((offer) => offer.tee),
+      fullTeeSellers: sellersWith((offer) => offer.teeScope === 'end-to-end'),
+      sealedTeeSellers: sellersWith((offer) => offer.teeTier === 'sealed'),
+      privateTeeSellers: sellersWith((offer) => offer.teeTier === 'private'),
+      verifiedSellers: sellersWith((offer) => offer.verified),
       offers,
       ...(voices.length > 0 ? { voices } : {}),
     }]

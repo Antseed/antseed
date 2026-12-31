@@ -2,7 +2,7 @@ import type { Peer, PeerList, RoutingPolicy } from '../api/types'
 import { normalizePeerId } from './peer-id'
 import { offerTrust } from './model-check'
 import { effectiveTeeLevel, maxTeeRequirement } from '@antseed/node/tee-status'
-import { meetsTeeLevel, serviceTier } from './tee'
+import { meetsTeeLevel, serviceTee } from './tee'
 
 /**
  * Client-side approximation of the gateway's policy combination and seller
@@ -99,7 +99,7 @@ export function matchingPeers(policy: RoutingPolicy, peers: readonly Peer[], lis
     if (p.requireVerified && !peer.verified) return false
     // TEE and trust are judged per model: a live DIFF model check cuts it to 10% for that model only.
     return peer.services.some((service) => serviceFits(p, service)
-      && meetsTeeLevel(serviceTier(peer, service), teeLevel)
+      && meetsTeeLevel(serviceTee(peer, service).teeTier, teeLevel)
       && (p.minTrustScore === undefined || (offerTrust(peer.trustScore ?? 0, service.modelCheck) ?? 0) >= p.minTrustScore))
   })
 }

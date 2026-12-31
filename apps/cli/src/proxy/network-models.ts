@@ -25,7 +25,7 @@ import { freeTierProgramForService, isPricedService, type FreeTierProgram } from
 import type { RoutingProtocol, ServiceHealth, ServicePerformance } from '@antseed/node'
 import type { RouterOptionSpec } from '@antseed/router-core'
 import type { RetailPrice, RetailPriceMap } from '@antseed/node/retail-prices'
-import { maxTeeRequirement, TEE_VERIFIER_ID, type TeeClassification, type TeeDisclosure, type TeeScope, type TeeTier } from '@antseed/node/tee-status'
+import { maxTeeRequirement, teeTierSatisfies, TEE_VERIFIER_ID, type TeeClassification, type TeeDisclosure, type TeeScope, type TeeTier } from '@antseed/node/tee-status'
 import { videoOfferPrice } from './video-price.js'
 
 export { effectiveModelReputationScore } from '@antseed/node'
@@ -41,12 +41,19 @@ export interface TeeOfferFields {
   teePlatform?: NonNullable<TeeClassification['platform']>
 }
 
-export function teeOfferFields(classification: TeeClassification | null | undefined): TeeOfferFields {
-  if (!classification) return {}
+/** The verdict itself, as routing facts and catalog entries both name it. */
+export function teeVerdictFields(classification: TeeClassification): Required<Pick<TeeOfferFields, 'teeTier' | 'teeUpstreams' | 'teeDisclosures'>> {
   return {
     teeTier: classification.tier,
     teeUpstreams: classification.upstreamHosts,
     teeDisclosures: classification.disclosures,
+  }
+}
+
+export function teeOfferFields(classification: TeeClassification | null | undefined): TeeOfferFields {
+  if (!classification) return {}
+  return {
+    ...teeVerdictFields(classification),
     ...(classification.platform ? { teePlatform: classification.platform } : {}),
   }
 }
@@ -86,6 +93,11 @@ export type NetworkModelPeerOffer = TeeOfferFields & {
   health?: ServiceHealth
   /** How the offer served the seller's buyers in the last hour, as the seller measured it. */
   performance?: ServicePerformance
+  /**
+   * The seller's cheapest offer of its strongest TEE tier for this model, when that is stronger than
+   * this offer's. A request reaches it only by asking for that tier.
+   */
+  teeOffer?: NetworkModelPeerOffer
 }
 
 export type NetworkModelCapabilityCoverage = {
@@ -179,6 +191,8 @@ export type NetworkModelBuildOptions = {
   teeScope?: (peer: PeerInfo) => TeeScope | null
   /** The TEE tier a seller's passed attestation earns for this very offer. */
   teeClassification?: (peer: PeerInfo, offer: NetworkServiceOffer) => TeeClassification | null
+  /** Whether a request asking for `tier` could be routed to this offer; `teeOffer` names only such ones. */
+  teeOfferRoutable?: (offer: NetworkServiceOffer, tier: TeeTier) => boolean
   /** `buildNetworkServiceOffers(peers)`, when the caller already built it. */
   offers?: NetworkServiceOffer[]
   /** Retail prices by canonical model key; text models found there list them as `reference_price`. */
@@ -204,6 +218,21 @@ function teeFields(
   return scope
     ? { advertisedVerifierIds: offer.advertisedVerifierIds, teeScope: scope, ...(peer ? teeOfferFields(classify?.(peer, offer)) : {}) }
     : { advertisedVerifierIds: offer.advertisedVerifierIds.filter((id) => id !== TEE_VERIFIER_ID) }
+}
+
+/**
+ * The cheapest of a seller's offers with the strongest TEE tier above the one listed. The listed one
+ * stays the cheapest, since that is where a request goes that asks for no tier.
+ */
+function strongerTeeOffer(
+  listed: NetworkServiceOffer,
+  offers: readonly NetworkServiceOffer[],
+  tierOf: (offer: NetworkServiceOffer) => TeeTier,
+  routable: NetworkModelBuildOptions['teeOfferRoutable'] = () => true,
+): NetworkServiceOffer | undefined {
+  const stronger = offers.filter((offer) => !teeTierSatisfies(tierOf(listed), tierOf(offer)) && routable(offer, tierOf(offer)))
+  const strongest = stronger.map(tierOf).reduce(maxTeeRequirement, 'none')
+  return selectLowestPricedCanonicalOffers(stronger.filter((offer) => tierOf(offer) === strongest))[0]
 }
 
 function normalizedModelAlias(serviceId: string): string {
@@ -337,14 +366,40 @@ export function buildNetworkModels(
     offersByPeerModel.set(peerModelKey, duplicateOffers)
   }
 
-  // A seller's strongest TEE tier for a model stays listed, even where another of its offers is cheaper.
-  const strongestOffers = (duplicates: NetworkServiceOffer[]): NetworkServiceOffer[] => {
-    if (!options.teeClassification || duplicates.length < 2) return duplicates
-    const tiers = duplicates.map((offer) => teeFields(offer, peerById.get(offer.peerId), options).teeTier ?? 'none')
-    const strongest = tiers.reduce(maxTeeRequirement)
-    return duplicates.filter((_, index) => tiers[index] === strongest)
+  const peerOffer = (offer: NetworkServiceOffer, peer: PeerInfo | undefined, tee: ReturnType<typeof teeFields>): NetworkModelPeerOffer => {
+    const priced = isPricedService({
+      ...offer,
+      unitBillingModels: offer.unitBillingModels ?? peer?.providerServiceUnitBillingModels?.[offer.provider]?.services?.[offer.serviceId],
+    })
+    const freeTier = freeTierProgramForService(peer?.capabilities, offer.serviceId, priced, { video: offer.type === 'video' })
+    const video = offer.type === 'video' ? videoOfferPrice(offer) : null
+    return {
+      ...tee,
+      peerId: offer.peerId,
+      ...(offer.displayName ? { displayName: offer.displayName } : {}),
+      provider: offer.provider,
+      serviceId: offer.serviceId,
+      protocol: offer.protocol,
+      protocols: offer.protocols,
+      type: offer.type,
+      ...(offer.unitBillingModels ? { unitBillingModels: offer.unitBillingModels } : {}),
+      ...(offer.capabilities ? { capabilities: offer.capabilities } : {}),
+      ...(offer.categories ? { categories: offer.categories } : {}),
+      reputationScore: normalizedReputationByPeerId.get(offer.peerId) ?? null,
+      effectiveReputationScore: normalizedReputationByPeerId.get(offer.peerId) ?? null,
+      onChainReputationScore: onChainReputationScore(peer),
+      ...(offer.inputUsdPerMillion !== undefined ? { inputUsdPerMillion: offer.inputUsdPerMillion } : {}),
+      ...(offer.outputUsdPerMillion !== undefined ? { outputUsdPerMillion: offer.outputUsdPerMillion } : {}),
+      ...(offer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion } : {}),
+      ...(offer.minImageUsdPerImage !== undefined ? { minImageUsdPerImage: offer.minImageUsdPerImage } : {}),
+      ...(offer.maxImageUsdPerImage !== undefined ? { maxImageUsdPerImage: offer.maxImageUsdPerImage } : {}),
+      ...(video ? { videoUsdPerSecond: video.perSecondUsd, ...(video.perVideoUsd > 0 ? { videoUsdPerVideo: video.perVideoUsd } : {}) } : {}),
+      ...(freeTier ? { freeTier } : {}),
+      ...(offer.health ? { health: offer.health } : {}),
+      ...(offer.performance ? { performance: offer.performance } : {}),
+    }
   }
-  const selectedOffers = new Set(selectLowestPricedCanonicalOffers([...offersByPeerModel.values()].flatMap(strongestOffers)))
+  const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers))
   for (const duplicateOffers of offersByPeerModel.values()) {
     const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
     if (!offer) continue
@@ -384,36 +439,11 @@ export function buildNetworkModels(
     if (offer.type === 'text') entry.type = 'text'
     else if (offer.type === 'image' && entry.type === 'decision') entry.type = 'image'
     const peer = peerById.get(offer.peerId)
-    const priced = isPricedService({
-      ...offer,
-      unitBillingModels: offer.unitBillingModels ?? peer?.providerServiceUnitBillingModels?.[offer.provider]?.services?.[offer.serviceId],
-    })
-    const freeTier = freeTierProgramForService(peer?.capabilities, offer.serviceId, priced, { video: offer.type === 'video' })
-    const video = offer.type === 'video' ? videoOfferPrice(offer) : null
+    const teeOf = new Map(duplicateOffers.map((duplicate) => [duplicate, teeFields(duplicate, peer, options)]))
+    const teeOffer = strongerTeeOffer(offer, duplicateOffers, (duplicate) => teeOf.get(duplicate)?.teeTier ?? 'none', options.teeOfferRoutable)
     entry.peers.push({
-      ...teeFields(offer, peer, options),
-      peerId: offer.peerId,
-      ...(offer.displayName ? { displayName: offer.displayName } : {}),
-      provider: offer.provider,
-      serviceId: offer.serviceId,
-      protocol: offer.protocol,
-      protocols: offer.protocols,
-      type: offer.type,
-      ...(offer.unitBillingModels ? { unitBillingModels: offer.unitBillingModels } : {}),
-      ...(offer.capabilities ? { capabilities: offer.capabilities } : {}),
-      ...(offer.categories ? { categories: offer.categories } : {}),
-      reputationScore: normalizedReputationByPeerId.get(offer.peerId) ?? null,
-      effectiveReputationScore: normalizedReputationByPeerId.get(offer.peerId) ?? null,
-      onChainReputationScore: onChainReputationScore(peer),
-      ...(offer.inputUsdPerMillion !== undefined ? { inputUsdPerMillion: offer.inputUsdPerMillion } : {}),
-      ...(offer.outputUsdPerMillion !== undefined ? { outputUsdPerMillion: offer.outputUsdPerMillion } : {}),
-      ...(offer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion } : {}),
-      ...(offer.minImageUsdPerImage !== undefined ? { minImageUsdPerImage: offer.minImageUsdPerImage } : {}),
-      ...(offer.maxImageUsdPerImage !== undefined ? { maxImageUsdPerImage: offer.maxImageUsdPerImage } : {}),
-      ...(video ? { videoUsdPerSecond: video.perSecondUsd, ...(video.perVideoUsd > 0 ? { videoUsdPerVideo: video.perVideoUsd } : {}) } : {}),
-      ...(freeTier ? { freeTier } : {}),
-      ...(offer.health ? { health: offer.health } : {}),
-      ...(offer.performance ? { performance: offer.performance } : {}),
+      ...peerOffer(offer, peer, teeOf.get(offer)!),
+      ...(teeOffer ? { teeOffer: peerOffer(teeOffer, peer, teeOf.get(teeOffer)!) } : {}),
     })
   }
 
@@ -428,7 +458,7 @@ export function buildNetworkModels(
   for (const entry of entries) {
     entry.aliases = [...new Set(entry.aliases.filter(Boolean))].sort((a, b) => a.localeCompare(b))
     const modelHasCachedInputPricing = entry.peers.some((peer) => peer.cachedInputUsdPerMillion !== undefined)
-    for (const peer of entry.peers) {
+    for (const peer of entry.peers.flatMap((listed) => (listed.teeOffer ? [listed, listed.teeOffer] : [listed]))) {
       peer.effectiveReputationScore = effectiveModelReputationScore(
         normalizedReputationByPeerId.get(peer.peerId) ?? null,
         peer.cachedInputUsdPerMillion !== undefined,

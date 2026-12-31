@@ -14,7 +14,8 @@ import { ServiceHealthInfo, ServicePerformanceInfo } from './ServiceHealthInfo'
 import { PanelRow, PanelSection } from './SidePanel'
 import { FreeTierInfo } from './FreeTierInfo'
 import { ModelCheckInfo } from './ModelCheckInfo'
-import { modelTee } from '../lib/tee'
+import { ANTSEED_TEE_LEVEL_HEADER, effectiveTeeLevel, maxTeeRequirement } from '@antseed/node/tee-status'
+import { meetsTeeLevel, modelTee, teeBadgeView } from '../lib/tee'
 import { TeeBadge, TeeCard } from './TeeBadge'
 import { Badge, CopyButton, DetailList, Mono, PageLink, SelectField } from './ui'
 import { VerificationLinks } from './VerificationLinks'
@@ -29,6 +30,12 @@ export function context(value: number | null): string {
 
 function offerName(offer: NetworkModelOffer): string {
   return offer.displayName ?? shortId(offer.peerId, 8, 4)
+}
+
+/** An offer's service name, with its TEE level where the seller has the same service at another. */
+function serviceLabel(offer: NetworkModelOffer, siblings: readonly NetworkModelOffer[]): string {
+  const level = siblings.some((other) => other !== offer && other.serviceId === offer.serviceId) ? teeBadgeView(offer)?.label : undefined
+  return level ? `${offer.serviceId} · ${level}` : offer.serviceId
 }
 
 /** `''` routes automatically; otherwise the pinned offer's key, or in the chat, which pins a seller, its peer id. */
@@ -61,6 +68,12 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   // On Auto the best tier any seller earns; pinned, only what that one offer earned, and nothing while it is unclear which one serves.
   const best = modelTee(model)
   const routeTee = onPin ? pinnedOffer : { teeTier: best.tier, teeUpstreams: best.upstreams }
+  // Pinning a seller names no provider of it, and another may serve the same service at a lower level: the
+  // call asks for the level the pinned offer is shown with, and for the policy's own if that is higher.
+  const policyLevel = effectiveTeeLevel(preview?.policy)
+  const callLevel = maxTeeRequirement(pinnedOffer?.teeTier ?? 'none', policyLevel)
+  // The chat sends no level itself, and Auto picks under the policy alone: there only the policy holds a seller to one.
+  const optional = routeTee && !meetsTeeLevel(pin ? policyLevel : callLevel, routeTee.teeTier ?? 'none') ? teeBadgeView(routeTee) : null
   const callModel = pinned ? pinnedModelId(pinned.peerId, pinnedOffer?.serviceId ?? model.id) : model.id
   // A chat pins a seller, not a service: one entry each.
   const listedRoutes = new Set<Route>()
@@ -109,7 +122,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
         return <span key={offerKey(entry)} className="gc-inline">
           <CopyButton iconOnly value={pinnedModelId(entry.peerId, pin && several ? model.id : entry.serviceId)} label={`Copy ${offerName(entry)}'s model id (peer@model)`} />
           <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on}
-            aria-label={several && !pin ? `${on ? 'Pinned' : 'Pin'} ${entry.serviceId}` : undefined}
+            aria-label={several && !pin ? `${on ? 'Pinned' : 'Pin'} ${serviceLabel(entry, offers)}` : undefined}
             title={pin ? 'Send this chat to this provider' : 'Use this provider in the API call below'}
             onClick={() => setRoute(on ? '' : routeOf(entry))}>{on ? 'Pinned' : 'Pin'}</Button>
         </span>
@@ -140,12 +153,13 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
           ]),
         ]} />
         {servingOffer && <TeeCard tee={servingOffer} seller={servingOffer.peerId} name={offerName(servingOffer)} expected={!pinned} />}
+        {optional && <p className="gc-fineprint">An available option, not a guarantee: your routing policy does not ask for {optional.label}.</p>}
       </div>
 
       {previewListsSellers(preview) || previewLoading
         ? <SellerSelection preview={preview} loading={previewLoading} row={offerRow} latencyOf={latencyOf} pin={pin} />
         : (
-          <PanelSection title={`Providers (${model.offers.length})`}>
+          <PanelSection title={`Providers (${model.sellers})`}>
             {preview && !preview.modelAllowed && <p className="gc-fineprint">Your routing policy does not allow this model: requests for it are refused.</p>}
             {model.offers.length === 0 ? <p className="gc-fineprint">No provider offers this model right now.</p> : (
               <ul className="gc-panel-rows" aria-label="Providers offering this model">
@@ -163,14 +177,15 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
       <PanelSection title="API call"
         actions={model.offers.length > 0 && (
           <SelectField size="sm" aria-label="Route the call" value={route} onChange={setRoute}
-            options={[{ value: '', label: 'Best provider (automatic)' }, ...callable.map((offer) => ({ value: routeOf(offer), label: !pin && offersFrom(offer.peerId).length > 1 ? `${offerName(offer)} · ${offer.serviceId}` : offerName(offer) }))]} />
+            options={[{ value: '', label: 'Best provider (automatic)' }, ...callable.map((offer) => ({ value: routeOf(offer), label: !pin && offersFrom(offer.peerId).length > 1 ? `${offerName(offer)} · ${serviceLabel(offer, offersFrom(offer.peerId))}` : offerName(offer) }))]} />
         )}>
         <p className="gc-fineprint">
           {pinned
             ? <>Pinned to {offerName(pinned)} with <code>{shortId(callModel, 10, 12)}</code>.</>
             : <>The gateway picks the best provider for <code>{model.id}</code> under your routing policy.</>}
+          {callLevel !== 'none' && <> The <code>{ANTSEED_TEE_LEVEL_HEADER}</code> header keeps the call at {teeBadgeView({ teeTier: callLevel, teeUpstreams: [] })?.label} or better; without it, a lower level may answer.</>}
         </p>
-        <ApiCall id="gc-model-call" model={callModel} format={format} voice={(pinnedOffer ?? model).voices?.[0]}
+        <ApiCall id="gc-model-call" model={callModel} format={format} voice={(pinnedOffer ?? model).voices?.[0]} teeLevel={callLevel}
           unsupported={`${MODEL_TYPE_LABELS[model.type]} models are not served through the gateway's /v1 API.`} />
       </PanelSection>
     </>

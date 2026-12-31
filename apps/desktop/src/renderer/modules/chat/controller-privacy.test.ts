@@ -1569,6 +1569,22 @@ describe('Sealed and Private', () => {
       };
     }
 
+    it('leaves the failure of a run the chat did not start, such as Telegram\'s, to be shown on its own', async () => {
+      const { api, uiState, events, report } = await openChat();
+      const other = { conversationId: 'conv-1', error: 'The other run failed', stopReason: { kind: 'network_error', message: 'The other run failed' } };
+      api.sendMessage('new');
+      await tick();
+      for (const by of ORDERS[0]) await report(0, by, { error: 'The send failed' });
+      expect(uiState.chatError).toContain('The send failed');
+      events.error!(other);
+      await tick();
+      expect(uiState.chatError).toContain('The other run failed');
+      // Each such run is one of its own: none is taken for a repeat of the last.
+      events.error!({ ...other, stopReason: { ...other.stopReason, message: 'It failed again' } });
+      await tick();
+      expect(uiState.chatError).toContain('It failed again');
+    });
+
     for (const order of ORDERS) {
       const first = `${order[0]} first`;
 

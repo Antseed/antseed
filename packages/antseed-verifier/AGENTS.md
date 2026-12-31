@@ -20,7 +20,7 @@ TEE attestation as one plugin: the default export is the buyer verifier and `pro
 | A version bump changes `package.json`, `src/verifier.ts`, `src/prover.ts` and the registry pin together. | review only |
 | Verifier and claim ids match `packages/node/src/verification/tee-status.ts`. Vendored types match `packages/node/src/interfaces/plugin.ts`. | review only |
 | The node quote binds the buyer's own connection; no binding (WebRTC) or another session's quote fails. The prover omits the node cap rather than mint it unbound. | `src/caps/tee-tdx.test.ts`, `src/prover-binding.test.ts` |
-| A provider quote counts only when fetched from the one upstream the measured seller config sends prompts to. Evidence fetches refuse redirects. | `src/caps/tee-tdx.test.ts`, `src/verifier.test.ts`, `src/adapters/adapters.test.ts` |
+| A provider quote counts only when fetched from an upstream the measured seller config sends prompts to, and covers that origin alone. Evidence fetches refuse redirects. | `src/caps/tee-tdx.test.ts`, `src/verifier.test.ts`, `src/adapters/adapters.test.ts` |
 | The compose is rejected for anything not on its allow-list (scripts, extra services, code-loading settings, http upstreams, ...). The seller config is named by its content hash, so a change recreates the container. | `src/dstack-app-compose.test.ts`, `src/confidential-space.test.ts` |
 | A build record approves an image only if this repo's `tee-seller-image.yml` on main signed it after `IMAGES_BUILT_AFTER`, dated by its signing certificate. | `src/image-provenance.test.ts` |
 | A failing or throwing cap yields `ok: false` for that claim, never a thrown verify. | `src/caps/tee-tdx.test.ts`, `src/verifier.test.ts` |

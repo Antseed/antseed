@@ -368,7 +368,9 @@ antseed network browse
 ```
 
 `GET /v1/models` is network-wide and groups compatible aliases. Duplicate
-offers from one seller collapse to its cheapest matching service. For recognized
+offers from one seller collapse to its cheapest matching service. When another of
+them earns a stronger TEE level, the cheapest of those is listed inside it as
+`teeOffer`: a request reaches it by asking for that level. For recognized
 conversations, the first successful automatic route becomes a soft affinity:
 later turns prefer the same seller and service while they remain healthy and
 policy-eligible, but can still fail over. Explicit pins remain hard.

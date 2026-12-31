@@ -160,6 +160,15 @@ describe('model API calls', () => {
     expect(tabs.every((tab) => tab.code.includes('ANTSEED_API_KEY'))).toBe(true)
     expect(apiCallTabs(BASE, 'm', 'anthropic-messages').map((tab) => tab.id)).toContain('anthropic')
   })
+  it('every snippet of a call shown at a TEE level asks for that level', () => {
+    for (const format of ['openai-chat-completions', 'openai-responses', 'anthropic-messages', 'openai-images', 'openai-audio-speech'] as const) {
+      for (const tab of connectTabs(BASE, PEER, 'm', format, null, undefined, 'private')) expect(tab.code, `${format} ${tab.id}`).toMatch(/x-antseed-tee-level['"]?(: | = )['"]?private/)
+      for (const tab of connectTabs(BASE, PEER, 'm', format, null)) expect(tab.code, `${format} ${tab.id}`).not.toContain('x-antseed-tee-level')
+    }
+    const [curl, python] = apiCallTabs(BASE, 'm', 'openai-chat-completions', undefined, 'sealed')
+    expect(curl!.code).toContain('  -H "x-antseed-tee-level: sealed" \\\n  -d ')
+    expect(python!.code).toContain('api_key=os.environ["ANTSEED_API_KEY"], default_headers={"x-antseed-tee-level": "sealed"})')
+  })
   it('the images API for image models', () => {
     const tabs = apiCallTabs(BASE, 'flux-schnell', 'openai-images')
     expect(tabs[0]!.code).toContain(`${BASE}/v1/images/generations`)

@@ -37,6 +37,14 @@ export function keyPrivacy(view: KeyPolicyView): { mode: GatewayPrivacyMode; own
 
 export type SavedKey = { scope: string; id: string | null; label: string };
 
+/** Whether `key list --json` has an active key of this label; also when it can't be read, since then one may be. */
+export function hasActiveKey(listing: unknown, label: string): boolean {
+  return !Array.isArray(listing) || (listing as unknown[]).some((entry) => {
+    const key = policyRecord(entry);
+    return key?.['label'] === label && key['status'] === 'active';
+  });
+}
+
 /** The id of the one active key in `key list --json` whose hint this secret has; a short one's hint is too little to go by. */
 export function keyIdForSecret(listing: unknown, secret: string): string | null {
   if (!Array.isArray(listing) || secret.length <= 16) return null;

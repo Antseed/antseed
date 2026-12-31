@@ -133,6 +133,7 @@ import {
   parseModelTypeFilter,
   type NetworkRouterEntry,
   teeOfferFields,
+  teeVerdictFields,
   type TeeOfferFields,
 } from './network-models.js'
 import {
@@ -210,6 +211,7 @@ import {
   type TeeClassification,
   type TeeRequirement,
   type TeeServiceRef,
+  type TeeTier,
 } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
@@ -1489,9 +1491,7 @@ export function parsePersistedPeers(
 /** The routing facts a classification gives about a seller. */
 function classificationFacts(classification: TeeClassification): Pick<PolicyPeerFacts, 'teeTier' | 'teeUpstreams' | 'teeDisclosures' | 'teeReason'> {
   return {
-    teeTier: classification.tier,
-    teeUpstreams: classification.upstreamHosts,
-    teeDisclosures: classification.disclosures,
+    ...teeVerdictFields(classification),
     ...(classification.reason ? { teeReason: classification.reason } : {}),
   }
 }
@@ -4780,6 +4780,12 @@ export class BuyerProxy {
               // Routing's own answer for chat models, so limits only it applies
               // (the price cap, a trust cut per model) can't list a model that fails.
               && ((offer.type ?? 'text') !== 'text' || routableSellers(offer.serviceId, listPolicy).has(offer.peerId)),
+            // A seller's stronger TEE offer costs more, so it is asked about on its own, as a request for its tier.
+            teeOfferRoutable: (offer: NetworkServiceOffer, tier: TeeTier) => {
+              const peer = peerById.get(offer.peerId)
+              return (offer.type ?? 'text') !== 'text' || Boolean(peer
+                && this._routableChatSellers([peer], offer.serviceId, { ...listPolicy, requireTee: true, teeLevel: tier === 'private' ? 'private' : 'sealed' }, openChannelsOnce).has(peer.peerId))
+            },
           }
         : {}),
     }))

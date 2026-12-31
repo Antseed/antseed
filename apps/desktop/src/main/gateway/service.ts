@@ -10,7 +10,7 @@ import { parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsag
 import { BuyerHistory } from '../payments/buyer-history.js';
 import { readConfig } from '../runtime/config-io.js';
 import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus } from '../../shared/gateway-types.js';
-import { applyPrivacyToKeys, keyPrivacy, keyIdForSecret, ownerPolicyFor, publishUnderCurrentPrivacy, savedKeyIds, type KeyPolicyView, type SavedKey } from './privacy-keys.js';
+import { applyPrivacyToKeys, hasActiveKey, keyPrivacy, keyIdForSecret, ownerPolicyFor, publishUnderCurrentPrivacy, savedKeyIds, type KeyPolicyView, type SavedKey } from './privacy-keys.js';
 import type { TeeRequestLevel } from './request-headers.js';
 import { PRIVACY_NAMES, privacyCovers } from '../../shared/privacy-mode.js';
 import { publishKeyWithPolicy } from './key-with-policy.js';
@@ -429,6 +429,29 @@ export async function getGatewayEndpoint(app?: { name: string; label?: string })
   return { mode: 'local', origin: localGatewayOrigin(), apiKey: key.secret };
 }
 
+/**
+ * The id of a key saved without one, or null once the gateway no longer takes it. One that still
+ * works but can't be told from the others stays saved until its owner revokes it: an app may go on
+ * using it under its old policy, and only a saved key holds back a stricter privacy mode.
+ */
+async function identifyKey(scope: string): Promise<string | null> {
+  const listing = await runGatewayJson(['key', 'list']);
+  const { label } = getLocalKeyEntry(scope)!;
+  let key: StoredGatewayKey | null = null;
+  try {
+    key = getLocalKey(scope);
+  } catch {
+    // The secret can't be read on this computer: only the label is left to go by.
+  }
+  const id = key && keyIdForSecret(listing, key.secret);
+  if (id) {
+    setLocalKey(scope, { ...key!, id });
+    return id;
+  }
+  if (key ? await keyRejected(localGatewayOrigin(), key.secret) : !hasActiveKey(listing, label)) return null;
+  throw new Error(`The gateway can't tell which key "${label}" is. Revoke it on the API keys page of the Gateway Console first`);
+}
+
 /** Issues new secrets for every local key in use. Callers re-patch apps afterwards. */
 export async function rotateLocalKeys(): Promise<void> {
   if (getGatewaySettings().mode !== 'local') throw new Error('Keys of a remote gateway are managed in its console');
@@ -439,6 +462,7 @@ export async function rotateLocalKeys(): Promise<void> {
     .filter((target) => getGatewaySettings().keyMode === 'per-app' || target === DESKTOP_KEY_SCOPE);
   await rotateKeys(usedScopes, {
     get: getLocalKeyEntry,
+    identify: identifyKey,
     rotate: async (id) => {
       // The user asked for a working key, so here a revoked or expired one gives way to a new one.
       if (!keyIsUsable(await readKeyRecord(id))) {
@@ -447,9 +471,9 @@ export async function rotateLocalKeys(): Promise<void> {
       }
       return (await runGatewayKeyCommand(['key', 'rotate', id])).secret;
     },
-    save: (target, secret) => {
+    save: (target, secret, id) => {
       const existing = getLocalKeyEntry(target);
-      if (existing) setLocalKey(target, { ...existing, secret });
+      if (existing) setLocalKey(target, { ...existing, id, secret });
     },
     forget: retireLocalKey,
   });
@@ -465,6 +489,7 @@ export async function revokeUnusedAppKeys(): Promise<void> {
   const unused = unusedAppKeyScopes(getGatewaySettings(), listLocalKeys().map((entry) => entry.scope), DESKTOP_KEY_SCOPE);
   await rotateKeys(unused, {
     get: getLocalKeyEntry,
+    identify: identifyKey,
     rotate: async (id) => {
       await runGatewayCli(['key', 'revoke', id]);
       return null;

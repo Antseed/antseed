@@ -543,6 +543,14 @@ test('the buyer\'s TEE tier reaches sellers, services, offers and preview candid
   assert.deepEqual(mapped.offers.map((offer) => offer.teeTier), ['sealed', 'private'])
   assert.deepEqual(withOffers(['full', true]).offers.map((offer) => offer.teeTier), [undefined, undefined])
 
+  // A seller's stronger TEE offer is one more offer with its own price, and no more sellers.
+  const [free] = mapNetworkModels({ data: [{ id: 'm', peers: [{
+    peerId: PEER_A, provider: 'relayer', serviceId: 'm', inputUsdPerMillion: 0, outputUsdPerMillion: 0, advertisedVerifierIds: ['antseed-verifier'], ...sealed, teeTier: 'none',
+    teeOffer: { peerId: PEER_A, provider: 'openai', serviceId: 'm', inputUsdPerMillion: 4, outputUsdPerMillion: 8, advertisedVerifierIds: ['antseed-verifier'], ...sealed, teeTier: 'private' },
+  }] }] }, []) as [NetworkModel]
+  assert.deepEqual(free.offers.map((offer) => [offer.provider, offer.serviceId, offer.inputUsdPerMillion, offer.free, offer.teeTier]), [['relayer', 'm', 0, true, 'none'], ['openai', 'm', 4, false, 'private']])
+  assert.deepEqual([free.free, free.sellers, free.teeSellers, free.sealedTeeSellers, free.privateTeeSellers], [true, 1, 1, 0, 1])
+
   const [candidate] = enrichCandidates([{ peerId: PEER_A, ...sealed }], PEERS_BODY)
   assert.deepEqual([candidate!.teeTier, candidate!.teeUpstreams], ['sealed', ['api.example.com']])
   assert.ok(!('teeOnly' in candidate!))

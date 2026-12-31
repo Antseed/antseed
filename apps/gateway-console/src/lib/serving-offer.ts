@@ -1,8 +1,8 @@
 import type { NetworkModelOffer } from '../api/types'
 
-/** One offer: a seller can serve a model under more than one of its own service names. */
-export function offerKey(offer: Pick<NetworkModelOffer, 'peerId' | 'serviceId'>): string {
-  return `${offer.peerId.toLowerCase()}:${offer.serviceId}`
+/** One offer: a seller can serve a model through more than one provider, under the same service name or another. */
+export function offerKey(offer: Pick<NetworkModelOffer, 'peerId' | 'provider' | 'serviceId'>): string {
+  return `${offer.peerId.toLowerCase()}:${offer.provider}:${offer.serviceId}`
 }
 
 /** Every seller's offers, by its peer id in lower case. */

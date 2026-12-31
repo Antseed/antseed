@@ -1785,7 +1785,8 @@ export function initChatModule({
 
   /**
    * Takes in the failure of send `sendId`, once: its answer and its error event both report it, in
-   * either order. The notice names the model it went out on, whatever the chat is on by now.
+   * either order. A run the chat did not start itself (Telegram) has no `sendId` and is always taken
+   * in. The notice names the model it went out on, whatever the chat is on by now.
    */
   function finishFailedSend(convId: string, sendId: number | undefined, result: { error?: string; stopReason?: RequestStop }): void {
     if (sendId !== undefined) {
@@ -1895,9 +1896,8 @@ export function initChatModule({
   }
 
   /** Why the chat's history keeps it from going out in the mode on now, or null when it may. */
-  function historyRefusalNow(convId: string): string | null {
+  function historyRefusalNow(convId: string, needed = historyMode(convId)): string | null {
     const mode = privacyResource.getSnapshot().data?.mode;
-    const needed = historyMode(convId);
     return !mode || privacyCovers(mode, needed) ? null : historyRefusal(needed, mode);
   }
 
@@ -1921,12 +1921,13 @@ export function initChatModule({
       showChatError(privacyNotConfirmed(privacyAtSubmit, mode));
       return null;
     }
-    const refusal = historyRefusalNow(convId) ?? otherRefusal?.();
+    const historyNeeded = historyMode(convId);
+    const refusal = historyRefusalNow(convId, historyNeeded) ?? otherRefusal?.();
     if (refusal) {
       showChatError(refusal);
       return null;
     }
-    const requirePrivacy = strictestPrivacy(mode ?? 'anonymous', historyMode(convId));
+    const requirePrivacy = strictestPrivacy(mode ?? 'anonymous', historyNeeded);
     const markedBefore = uiState.chatPrivacyByConversation[convId];
     if (mode === 'sealed' || mode === 'private') markTeeChat(convId, mode);
     const marked = uiState.chatPrivacyByConversation[convId];
@@ -2681,7 +2682,7 @@ export function initChatModule({
         setConversationSending(data.conversationId, false);
         if (data.conversationId !== uiState.chatActiveConversation) notifyUiStateChanged();
       }
-      finishFailedSend(data.conversationId, data.sendId ?? latestSends.get(data.conversationId), { error: data.error, ...(stopReason ? { stopReason } : {}) });
+      finishFailedSend(data.conversationId, data.sendId, { error: data.error, ...(stopReason ? { stopReason } : {}) });
       if (isAbort) return;
       appendSystemLog(`AI Chat error (${stopReason?.kind ?? 'unknown'}): ${data.error}`);
     });

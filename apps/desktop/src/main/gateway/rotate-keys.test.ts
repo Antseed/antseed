@@ -7,8 +7,9 @@ function store(keys: Record<string, { id: string | null; secret: string }>) {
     keys,
     ops: {
       get: (scope: string) => keys[scope],
+      identify: async (_scope: string): Promise<string | null> => null,
       rotate: async (id: string): Promise<string | null> => `new-${id}`,
-      save: (scope: string, secret: string) => { keys[scope] = { ...keys[scope]!, secret }; },
+      save: (scope: string, secret: string, id: string) => { keys[scope] = { id, secret }; },
       forget: (scope: string) => { delete keys[scope]; },
     },
   };
@@ -30,7 +31,17 @@ test('a failure keeps the key for another try, reports it and still replaces the
   assert.deepEqual(s.keys, { desktop: { id: 'a', secret: 'old-a' }, zed: { id: 'b', secret: 'new-b' } });
 });
 
-test('a key that cannot come back, has no id, or is unknown to the gateway is forgotten', async () => {
+test('a key saved without an id is replaced once found, and kept while it may still work', async () => {
+  const s = store({ zed: { id: null, secret: 'old-z' }, codex: { id: null, secret: 'old-c' } });
+  s.ops.identify = async (scope) => {
+    if (scope === 'codex') throw new Error('more than one key fits');
+    return 'z';
+  };
+  await assert.rejects(rotateKeys(['codex', 'zed'], s.ops), /codex key could not be changed and still works.*more than one key fits/);
+  assert.deepEqual(s.keys, { zed: { id: 'z', secret: 'new-z' }, codex: { id: null, secret: 'old-c' } });
+});
+
+test('a key that cannot come back, is saved without an id and no longer accepted, or is unknown to the gateway is forgotten', async () => {
   const s = store({ revoked: { id: 'r', secret: 'x' }, bare: { id: null, secret: 'y' }, gone: { id: 'g', secret: 'z' } });
   s.ops.rotate = async (id) => {
     if (id === 'g') throw new Error('Command failed (exit 1): Unknown key "g". Run `antseed gateway key list`.');

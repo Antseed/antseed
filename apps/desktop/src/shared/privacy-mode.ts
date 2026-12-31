@@ -23,8 +23,10 @@ export function privacyCovers(mode: GatewayPrivacyMode, needed: GatewayPrivacyMo
   return teeTierSatisfies(teeRequirement(mode), teeRequirement(needed));
 }
 
+const stricter = (one: GatewayPrivacyMode, other: GatewayPrivacyMode): GatewayPrivacyMode => (privacyCovers(one, other) ? one : other);
+
 export function strictestPrivacy(...modes: GatewayPrivacyMode[]): GatewayPrivacyMode {
-  return modes.reduce((strictest, mode) => (privacyCovers(strictest, mode) ? strictest : mode), 'anonymous');
+  return modes.reduce(stricter, 'anonymous');
 }
 
 /** The TEE level a mode asks sellers for. */
@@ -66,7 +68,7 @@ export function privacyOfReply(meta: unknown): GatewayPrivacyMode | null {
 
 /** The strictest mode any of a chat's replies went out under: what its history needs. */
 export function historyPrivacy(messages: ReadonlyArray<{ meta?: unknown }>): GatewayPrivacyMode {
-  return strictestPrivacy(...messages.map((message) => privacyOfReply(message.meta) ?? 'anonymous'));
+  return messages.reduce<GatewayPrivacyMode>((strictest, message) => stricter(strictest, privacyOfReply(message.meta) ?? 'anonymous'), 'anonymous');
 }
 
 /** Whether the prompt was refused under its TEE level before any of it went out, so the chat's history is no more private than before. */
