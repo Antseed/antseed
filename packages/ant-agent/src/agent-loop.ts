@@ -312,6 +312,7 @@ export async function runAgentLoopStream(
     }
     if (!streamHeaders || end.isUsed || (usage.calls === 0 && !isRetry)) {
       const shown = !end.isUsed && isEventStream(response.body) ? filtered(response) : response;
+      end.hidesCalls = calls.hasAgentCall;
       // The buyer checks the seller's signature against the headers its stream began with.
       const result = usage.finish(streamHeaders ? { ...shown, headers: streamHeaders } : shown, end, response);
       if (end.jsonStart) {

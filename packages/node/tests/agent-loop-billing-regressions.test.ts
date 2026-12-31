@@ -516,6 +516,9 @@ describe('agent loop billing and framing regressions', () => {
   it.each<[string, keyof typeof OPENING, string, bigint | undefined]>([
     ['has no usage and breaks off', 'openai-chat-completions', chatText('It is 42.'), undefined],
     ['has nothing but its end', 'openai-chat-completions', sse([[null, '[DONE]']]), 0n],
+    ['has nothing but an id and its end', 'openai-chat-completions', sse([[null, { id: 'c1', object: 'chat.completion.chunk' }], [null, '[DONE]']]), 0n],
+    ['breaks off in a call of the agent\'s tool', 'openai-chat-completions', chatText('It is 42.') + sse([[null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'antseed_lookup', arguments: '{"word":"example' } }] }, finish_reason: null }] }]]), undefined],
+    ['has the cache field of another format and fails', 'anthropic-messages', sse([['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'It is' } }], ['message_delta', { type: 'message_delta', delta: { stop_reason: null }, usage: { input_tokens: 10, output_tokens: 2, prompt_tokens_details: { cached_tokens: 5 } } }]]) + FAILURES['anthropic-messages'], 60n],
     ['reports zeros next to its reasoning and fails', 'openai-chat-completions', chatText('It is 42.', zeros) + FAILURES['openai-chat-completions'], 0n],
     ['reports zeros next to its reasoning and breaks off', 'openai-chat-completions', chatText('a', zeros) + chatText(' over a dozen words in this sentence are not counted as part of the answer'), undefined],
     ...(Object.keys(OPENING) as (keyof typeof OPENING)[]).flatMap((protocol): [string, keyof typeof OPENING, string, bigint][] => [
@@ -530,6 +533,17 @@ describe('agent loop billing and framing regressions', () => {
       const { spent, signed, settled } = await paidLoop(protocol, [...Array<string>(5).fill(text + small(protocol, false) + failure), last], 1);
       expect({ spent, signed, settled }).toEqual({ spent: own, signed: own, settled: own });
     }
+  }, 20_000);
+
+  it('an agent request whose answer breaks off without usage is charged no more than the buyer records for it', async () => {
+    const recorded = vi.spyOn(BuyerPaymentManager.prototype, 'recordDeliveredResponse');
+    const { spent, signed, settled } = await paidLoop('openai-chat-completions', [...Array<string>(2).fill(chatText('Let me look up a few facts.') + small('openai-chat-completions', false)), chatText(' abc'.repeat(60_000))], 1);
+    const costs = recorded.mock.calls.map(([, , { costUsdc }]) => costUsdc);
+    recorded.mockRestore();
+    expect({ signed, settled }).toEqual({ signed: spent, settled: spent });
+    expect(spent).toBeGreaterThan(490_000n);
+    expect(costs).toHaveLength(1);
+    expect(spent <= costs[0]!).toBe(true);
   }, 20_000);
 
   it.each(Object.keys(OPENING) as (keyof typeof OPENING)[])('an agent request (%s) whose model calls the agent\'s tool as long as it is offered is answered after the last round, and every call is paid', async (protocol) => {

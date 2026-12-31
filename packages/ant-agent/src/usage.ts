@@ -1,4 +1,4 @@
-import { extractReportedUsage, extractUsage, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol, type TokenUsage } from '@antseed/api-adapter';
+import { extractReportedUsage, extractUsage, extractUsageBeforeDetailsSubset, reasoningUsageFields, saysItFailed, type ReasoningUsageProtocol, type TokenUsage } from '@antseed/api-adapter';
 import { boundedUsage, outputBudget, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { answerEvents, createSseEventBuffer, eventsOf, eventText, failureEvent, isEventStream, isFailureType, isFragment, isItem, parseObject, readEvent, resultOf, withLineFeeds, withPayload, type Item as Json, type ReadText, type SseEvent } from './sse-parser.js';
 import { isInternal, stripInternalToolCalls, type RequestFormat } from './tools.js';
@@ -141,8 +141,9 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   if (events.some(({ names, payloads }) => names.some(isFailureType) || payloads.some(isFailure))) return undefined;
   const payloads = events.map(({ payload }) => payload).filter(isItem);
   const isDone = format === 'openai' && events.some(({ data, payload }) => data.includes('[DONE]') && (payload || data.every((line) => line === '[DONE]')));
-  // Without a `[DONE]`, every chat choice has to finish.
+  // Without a `[DONE]`, every chat choice has to finish. With one, there has to be an answer, or its usage.
   const choices = payloads.flatMap((payload) => (Array.isArray(payload.choices) ? payload.choices.filter(isItem) : []));
+  if (format === 'openai' && choices.length === 0 && !payloads.some(reportsTokens)) return undefined;
   const finished = new Set(choices.filter((choice) => isReason(choice.finish_reason)).map((choice) => choice.index));
   const ended = isDone || (payloads.some((payload) => isEnd(payload, format)) && choices.every((choice) => finished.has(choice.index)));
   return ended && payloads.length > 0 && events.at(-1)!.data.length === 0 ? payloads : undefined;
@@ -240,7 +241,8 @@ export class LoopUsage {
     const { freshInputTokens: fresh, cachedInputTokens: cached, outputTokens: output } = extractUsage({ usage });
     const tokens = { fresh, written: writtenIn(usage, fresh), cached, output, reasoning: reasoningIn(usage, this._format) };
     const counted = this._bounded(tokens);
-    if (counted === tokens) return payload;
+    // Older releases add the cache field of another format to the input. Written in its own format, a report costs the same everywhere.
+    if (counted === tokens && extractUsageBeforeDetailsSubset({ usage }).inputTokens === fresh + cached) return payload;
     return withUsage(payload, { ...usageOf(counted, this._format, usage), ...(usage.estimated === true ? { estimated: true } : {}) });
   }
 
@@ -261,9 +263,17 @@ export class LoopUsage {
     return this._withReports(event, asZeros).text;
   }
 
-  /** What the buyer is billed for the event stream `text`. */
-  billed(text: string): TokenUsage {
-    return usageForBilling(this._buyerRequestBody, { statusCode: 200, body: encoder.encode(text) }).usage;
+  /** What the buyer is billed for the event stream `body`. */
+  billed(body: Uint8Array): Tokens {
+    const { usage } = usageForBilling(this._buyerRequestBody, { statusCode: 200, body });
+    return { fresh: usage.freshInputTokens, written: 0, cached: usage.cachedInputTokens, output: usage.outputTokens, reasoning: NaN };
+  }
+
+  /** What an answer that broke off costs, by all that the upstream sent of it. Undefined if the buyer got just that, and nothing before. */
+  private _ownCost(original: SerializedHttpResponse, isWhole: boolean): Tokens | undefined {
+    const billed = this.billed(original.body);
+    const tokens = this._bounded(billed);
+    return isWhole && tokens === billed ? undefined : tokens;
   }
 
   /** The end of a stream that a provider returned whole, without sending it: read like one that was sent, so that its last report can take the sum. */
@@ -294,8 +304,9 @@ export class LoopUsage {
     const payloads = original === response ? call?.payloads : eventsOf(decoder.decode(response.body)).flatMap((event) => event.payloads);
     const report = payloads?.filter(usageHolder).pop() ?? payloads?.at(-1) ?? call?.payloads.at(-1);
     const total = tokens && report && tokens.fresh + tokens.cached + tokens.output > 0 ? this._bounded(tokens) : undefined;
-    // An answer that broke off costs what its own events do. A complete one says it itself, also that it has no tokens.
-    end?.release(json || !end.isUsed ? undefined : total, report, isCounted && end.isUsed && response.statusCode < 400 && (call === undefined || total !== undefined));
+    // An answer that broke off costs what its own call does. A complete one says it itself, also that it has no tokens.
+    const isBroken = end?.isUsed === true && response.statusCode < 400 && (isCounted || this._format === 'openai') && call === undefined;
+    end?.release(json || !end.isUsed ? undefined : total, report, () => (isBroken || (total && end.isUsed) ? this._ownCost(original, !isCounted && original === response && !end.hidesCalls) : undefined));
     if (end?.isUsed && end.sent.length > 0) return { ...response, body: Buffer.concat(end.sent) };
     if (!json) return response;
     const result = total ? withUsage(json, usageOf(total, this._format, usageHolder(json)?.usage)) : this._boundedPayload(json);
@@ -310,8 +321,12 @@ export class LoopUsage {
  */
 export class AnswerEnd {
   private readonly _held: { chunk: SerializedHttpResponseChunk; payload?: Json; isReadable: boolean }[] = [];
-  /** The events of this call as they came, with no more usage than the buyer counts: what an answer that breaks off costs. */
-  private readonly _events: string[] = [];
+  /** The last payload of this call, or the last that reported usage: what a report of its own is written like. */
+  private _pattern: Json = {};
+  /** Whether the buyer got a failure of this call. */
+  private _isFailed = false;
+  /** Whether the buyer does not get a call of the agent's tools that this call made. */
+  hidesCalls = false;
   /** Whether the call streamed anything, forwarded or not. */
   isUsed = false;
   /** Whether the buyer got more of this call than the opening of an answer. */
@@ -349,7 +364,7 @@ export class AnswerEnd {
 
   event(received: string): void {
     const { text, read: { data: lines, names, payload, payloads } } = this._usage.boundedEvent(withLineFeeds(received));
-    this._events.push(text);
+    this._note(payloads);
     const chunk = { requestId: this._requestId, data: encoder.encode(text), done: false };
     const isDone = lines.includes('[DONE]');
     // A Messages stop reason comes with the last usage report, before the end.
@@ -365,6 +380,7 @@ export class AnswerEnd {
     // What an answer costs that broke off goes before its failure, or before an event without its end.
     const isFailed = names.some(isFailureType) || payloads.some(isFailure);
     this.hasContent ||= isFailed;
+    this._isFailed ||= isFailed;
     if (!holds && !isFailed && /\n\r?\n$/.test(text)) this.goOn();
   }
 
@@ -376,9 +392,12 @@ export class AnswerEnd {
 
   /** Take note of an event that the buyer does not get. What it reports, the last report has to say. */
   keep(event: string): void {
-    const { text } = this._usage.boundedEvent(withLineFeeds(event));
-    this._events.push(text);
-    this._usage.provisionalEvent(text);
+    this._note(readEvent(event).payloads);
+    this._usage.provisionalEvent(event);
+  }
+
+  private _note(payloads: Json[]): void {
+    for (const payload of payloads) if (usageHolder(payload) || !usageHolder(this._pattern)) this._pattern = payload;
   }
 
   /** Send what is held while the call goes on, or once it turned out to be a tool round. */
@@ -387,46 +406,46 @@ export class AnswerEnd {
   }
 
   /**
-   * Make an answer that broke off cost what its own events do, also if the buyer has text of the rounds before or did
-   * not get every report of this call. If what the buyer gets says that already, it stays as it is. Else the last report
-   * that is held says it, or an event before the rest, and no other report counts. An answer that costs nothing can't
-   * say so next to the text of a round: it ends as a failure.
+   * Make an answer that broke off cost `own`, also if the buyer has text of the rounds before or did not get all of this
+   * call. The held reports stay as they are if they say that. Else the last of them says it, or an event before the rest,
+   * and no other report counts. An answer that costs nothing can't say so next to the text of a round: it ends as a failure.
    */
-  private _sayOwn(held: { chunk: SerializedHttpResponseChunk; payload?: Json }[]): void {
-    const own = this._events.map((event) => `${event}\n\n`).join('');
-    const usage = this._usage.billed(own);
-    const got = this._usage.billed(decoder.decode(Buffer.concat([...this.sent, ...held.map(({ chunk }) => chunk.data)])));
-    if (usage.inputTokens === got.inputTokens && usage.cachedInputTokens === got.cachedInputTokens && usage.outputTokens === got.outputTokens) return;
+  private _sayOwn(held: { chunk: SerializedHttpResponseChunk; payload?: Json }[], own: Tokens): void {
+    const billed = (chunks: Uint8Array[]): Tokens => this._usage.billed(Buffer.concat(chunks));
     const say = (text: string): void => this._send({ requestId: this._requestId, data: encoder.encode(text), done: false });
-    if (usage.inputTokens + usage.outputTokens === 0) {
-      say(failureEvent(this._format));
+    if (own.fresh + own.cached + own.output === 0) {
+      const text = this._format === 'openai' && !this._isFailed ? billed([...this.sent, ...held.map(({ chunk }) => chunk.data)]) : own;
+      if (text.fresh + text.output > 0) say(failureEvent(this._format));
       return;
     }
+    if (held.some(({ payload }) => reportsTokens(payload))) {
+      const said = billed(held.map(({ chunk }) => chunk.data));
+      if (said.fresh === own.fresh && said.cached === own.cached && said.output === own.output) return;
+    }
     for (const each of held) each.chunk = this._provisional(each.chunk);
-    const usageLike = (reported?: Json): Json => ({ ...usageOf({ fresh: usage.freshInputTokens, written: 0, cached: usage.cachedInputTokens, output: usage.outputTokens, reasoning: NaN }, this._format, reported), estimated: true });
+    const usageLike = (reported?: Json): Json => ({ ...usageOf(own, this._format, reported), estimated: true });
     const last = held.filter(({ payload }) => usageHolder(payload)).pop();
     if (last) {
       last.chunk = { ...last.chunk, data: encoder.encode(withPayload(decoder.decode(last.chunk.data), withUsage(last.payload!, usageLike(usageHolder(last.payload)!.usage)))) };
       return;
     }
-    const payloads = eventsOf(own).flatMap((event) => event.payloads);
-    const payload = payloads.filter(usageHolder).pop() ?? payloads.at(-1)!;
-    const said = usageLike(usageHolder(payload)?.usage);
+    const said = usageLike(usageHolder(this._pattern)?.usage);
     say(this._format === 'anthropic' ? eventText('message_delta', { delta: { stop_reason: null, stop_sequence: null }, usage: said })
-      : this._format === 'openai' ? eventText(null, { ...withUsage(payload, said), choices: [] })
-        : eventText('response.in_progress', { ...withUsage(payload, said), type: 'response.in_progress' }));
+      : this._format === 'openai' ? eventText(null, { ...withUsage(this._pattern, said), choices: [] })
+        : eventText('response.in_progress', { ...withUsage(this._pattern, said), type: 'response.in_progress' }));
   }
 
   private _provisional(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk {
     return { ...chunk, data: encoder.encode(this._usage.provisionalEvent(decoder.decode(chunk.data))) };
   }
 
-  /** Send what is held, with `total` in its last usage report, else in the event that ends a Responses answer or has the stop reason of a Messages one, else in an event of its own before the end. Not if JSON that can't be read follows the last report: it could be a later one. Without a `total`, an answer that `isBroken` says what it costs itself. */
-  release(total?: Tokens, report?: Json, isBroken = false): void {
+  /** Send what is held, with `total` in its last usage report, else in the event that ends a Responses answer or has the stop reason of a Messages one, else in an event of its own before the end. Not if JSON that can't be read follows the last report: it could be a later one. Without a `total`, an answer that broke off says its `ownCost`. */
+  release(total?: Tokens, report?: Json, ownCost?: () => Tokens | undefined): void {
     const held = this._held.splice(0);
     const lastReport = held.map(({ payload }) => Boolean(usageHolder(payload))).lastIndexOf(true);
     const adds = total && report && held.slice(lastReport + 1).every(({ isReadable }) => isReadable);
-    if (isBroken && !adds) this._sayOwn(held);
+    const own = adds ? undefined : ownCost?.();
+    if (own) this._sayOwn(held, own);
     const lastOf = (holds: (payload?: Json) => unknown) => (adds ? held.filter(({ payload }) => holds(payload)).pop() : undefined);
     const last = lastOf(usageHolder) ?? lastOf((payload) => payload?.type === 'message_delta' || (this._format === 'openai-responses' && isEnd(payload, this._format)));
     if (adds && !last && this._format !== 'openai-responses') {
