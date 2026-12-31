@@ -118,7 +118,7 @@ const lastSummaryIndex = (entries: SessionEntry[]): number => {
 };
 
 /** The replies since the last summary: older ones count the chat as it was then. By their place in the chat: a reply can start in the summary's millisecond. */
-export const repliesSinceSummary = ({ sessionManager }: AgentSession): AssistantMessage[] => {
+const repliesSinceSummary = ({ sessionManager }: AgentSession): AssistantMessage[] => {
   const entries = sessionManager.getBranch();
   return entries.slice(lastSummaryIndex(entries) + 1)
     .flatMap((entry) => (entry.type === 'message' && entry.message.role === 'assistant' ? [entry.message] : []));
@@ -128,10 +128,16 @@ export const repliesSinceSummary = ({ sessionManager }: AgentSession): Assistant
 const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
   .filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
 
+/** Whether the model answered, with words or tool calls: a try that failed or was stopped is no answer. */
+const answered = (reply: AssistantMessage): boolean => reply.stopReason !== 'error' && reply.stopReason !== 'aborted';
+
+/** Whether the model has answered since the last summary. */
+export const answeredSinceSummary = (session: AgentSession): boolean => repliesSinceSummary(session).some(answered);
+
 /** This model's refusal of the chat as too long, if it has not answered since. */
 function refusedAsTooLong(session: AgentSession): AssistantMessage | undefined {
   const last = repliesSinceSummary(session).filter((reply) => reply.provider === session.model?.provider && reply.model === session.model.id
-    && (isContextOverflow(reply) || !['error', 'aborted'].includes(reply.stopReason))).at(-1);
+    && (isContextOverflow(reply) || answered(reply))).at(-1);
   return last && isContextOverflow(last) ? last : undefined;
 }
 

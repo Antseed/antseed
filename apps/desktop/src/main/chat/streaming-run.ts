@@ -67,12 +67,12 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
+  answeredSinceSummary,
   chatTokenLimits,
   justRefusedAsTooLong,
   makeGatewayModel,
   needsSummary,
   planSummary,
-  repliesSinceSummary,
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
@@ -479,6 +479,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let pendingAssistantMessage: AiChatMessage | null = null;
     let terminalStreamError: string | null = null;
     let terminalStreamFailure: ChatStreamStopReason | null = null;
+    /** The turns that failed since the last answer: the next answer replaces them. */
+    let failedTurns: number[] = [];
     let automaticRetryAttempted = false;
     let automaticRetrySucceeded = false;
     let hadPartialOutput = false;
@@ -761,6 +763,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
               ? 'Request aborted'
               : 'The request ended unexpectedly.');
             terminalStreamFailure = classifyGatewayFailure(message, terminalStreamError, message.stopReason);
+            failedTurns.push(turnIndex - 1);
             return;
           }
 
@@ -770,6 +773,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
           replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
+          if (failedTurns.length > 0) emitRunEvent('chat:ai-reply-meta', { conversationId, meta: {}, replacedTurns: failedTurns });
+          failedTurns = [];
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
           pendingAssistantMessage = mergeAssistantMessagesForUi(
             pendingAssistantMessage,
@@ -917,7 +922,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       await chatRun.result;
       // Refused as too long, as the seller counts more tokens or the tools' answers filled the window: the turn goes on
       // after a summary. Again only once the model has answered since the last one.
-      for (let first = true; compaction.enabled && !signal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || repliesSinceSummary(session).length > 1); first = false) {
+      for (let first = true; compaction.enabled && !signal.aborted && summary !== 'failed' && justRefusedAsTooLong(session) && (first || answeredSinceSummary(session)); first = false) {
         summary = await summarize();
         if (summary !== 'summarized') break;
         appendSystemLog('The model refused the chat as too long. Asking again after a summary.');

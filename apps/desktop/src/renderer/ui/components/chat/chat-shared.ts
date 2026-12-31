@@ -34,6 +34,8 @@ export type ContentBlock = {
   details?: Record<string, unknown>;
   status?: 'ready' | 'running' | 'success' | 'error';
   streaming?: boolean;
+  /** While streaming: the agent turn the block came from, once that turn is over. */
+  turn?: number;
 };
 
 export type AssistantMeta = {

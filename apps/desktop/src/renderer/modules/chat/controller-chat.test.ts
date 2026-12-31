@@ -48,6 +48,7 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
       sends.push({ convId, content, modelId });
       return { ok: true };
     },
+    onChatAiReplyMeta: on('replyMeta'),
     onChatAiStreamStart: on('start'),
     onChatAiStreamBlockStart: on('blockStart'),
     onChatAiStreamDelta: on('delta'),
@@ -524,6 +525,56 @@ describe('chat controller', () => {
     answer.resolve({ ok: true });
     await waitFor(() => !uiState.chatSending);
     expect(uiState.chatReplyCompletionVersion).toBe(1);
+  });
+
+  it('takes away the words of a try that broke off once the next one answers, and keeps earlier tool turns', async () => {
+    const { uiState, emit, emitReplyBlock, emitReplyStart, answer, sendId } = await startPendingReply();
+    const lastMessage = () => JSON.stringify(uiState.chatMessages[uiState.chatMessages.length - 1]);
+    emitToolTurn(emit, emitReplyBlock, { words: 'Running the tests now.' });
+    emitReplyStart('conv-a', 'Weighing WRONG', 'thinking', 1);
+    emitReplyBlock('conv-a', 'partial WRONG', 'text', 1);
+    emitReplyStart('conv-a', 'Weighing', 'thinking', 2);
+    emitReplyBlock('conv-a', 'One more check.', 'text', 1);
+    emit('blockStart', { conversationId: 'conv-a', index: 2, blockType: 'tool_use', toolId: 'tool-2', toolName: 'bash' });
+    emit('replyMeta', { conversationId: 'conv-a', sendId, meta: {}, replacedTurns: [1] });
+    expect(JSON.stringify(uiState.chatStreamingMessage)).not.toContain('WRONG');
+    // The next turn's blocks take no key the remaining ones have.
+    emitReplyStart('conv-a', 'All tests pass.', 'text', 3);
+    emitReplyBlock('conv-a', 'Reading the results', 'thinking');
+    await waitFor(() => JSON.stringify(uiState.chatStreamingMessage).includes('Reading the results'));
+    const keys = (uiState.chatStreamingMessage as { content: Array<{ renderKey: string }> }).content.map((block) => block.renderKey);
+    expect(new Set(keys).size).toBe(keys.length);
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+    for (const kept of ['Running the tests now.', 'tool-1', 'Weighing', 'One more check.', 'tool-2', 'Reading the results', 'All tests pass.']) expect(lastMessage()).toContain(kept);
+    expect(lastMessage()).not.toContain('WRONG');
+    expect(lastMessage()).not.toContain('"turn"');
+    expect(uiState.chatReplyCompletionVersion).toBe(1);
+  });
+
+  it('counts the answer of a try that replaced one that broke off', async () => {
+    const { uiState, emit, emitReplyStart, answer, sendId } = await startPendingReply();
+    emitReplyStart('conv-a', 'partial question WRONG');
+    emitReplyStart('conv-a', 'reply to question A', 'text', 1);
+    emit('replyMeta', { conversationId: 'conv-a', sendId, meta: {}, replacedTurns: [0] });
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+    expect((uiState.chatMessages as Array<{ content: unknown }>).at(-1)?.content).toEqual([{ type: 'text', text: 'reply to question A' }]);
+    expect(uiState.chatReplyCompletionVersion).toBe(1);
+  });
+
+  it('keeps the words of a try that broke off when the next one is stopped', async () => {
+    const { api, uiState, emit, emitReplyStart, answer } = await startPendingReply();
+    emitReplyStart('conv-a', 'partial words');
+    emitReplyStart('conv-a', 'stopped words', 'text', 1);
+    await api.abortChat();
+    answer.resolve({ ok: false });
+    await waitFor(() => !uiState.chatSending);
+    const kept = JSON.stringify(uiState.chatMessages[uiState.chatMessages.length - 1]);
+    expect(kept).toContain('partial words');
+    expect(kept).toContain('stopped words');
   });
 
   it('tracks how long the open chat waits on its provider in each agent turn, from its start until it shows output', async () => {

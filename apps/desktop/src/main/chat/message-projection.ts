@@ -236,7 +236,14 @@ export function convertPiMessageToUiBlocks(message: Message): string | ContentBl
 
 export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   const converted: AiChatMessage[] = [];
+  /** How many tries in a row failed just before: they show only if no later one answered. */
+  let failed = 0;
   for (const message of messages) {
+    if (message.role === 'assistant' && message.stopReason === 'error') failed += 1;
+    else {
+      if (message.role === 'assistant' && message.stopReason !== 'aborted') converted.length -= failed;
+      failed = 0;
+    }
     if (message.role === 'user') {
       converted.push({
         role: 'user',

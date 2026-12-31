@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { convertPersistedAttachmentPromptToBlocks } from './message-projection.js';
+import type { Message } from '@mariozechner/pi-ai';
+import { convertPersistedAttachmentPromptToBlocks, convertPiMessagesToUi } from './message-projection.js';
 
 test('uploaded image id tags are hidden from projected user text', () => {
   assert.equal(convertPersistedAttachmentPromptToBlocks('<uploaded-image id="att-2" name="a.png" mime="image/png">'), '');
@@ -19,4 +20,17 @@ test('uploaded video tags become their attachment cards again', () => {
       { type: 'file', fileName: 'dance.mp4', mimeType: 'video/mp4', size: 1024, status: 'ready', truncated: false, attachmentId: 'att-3' },
     ],
   );
+});
+
+test('a failed try is hidden only when a later one in the same turn answered', () => {
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const question = (text: string): Message => ({ role: 'user', content: text, timestamp: 1 });
+  const reply = (text: string, stopReason: 'stop' | 'error' | 'aborted'): Message => (
+    { role: 'assistant', content: [{ type: 'text', text }], api: 'openai-completions', provider: 'p', model: 'm', usage, stopReason, timestamp: 1 });
+  const shown = (...messages: Message[]) => convertPiMessagesToUi(messages)
+    .map(({ content }) => (typeof content === 'string' ? content : content.map((block) => ('text' in block ? block.text : '')).join('')));
+  assert.deepEqual(shown(question('A'), reply('one', 'error'), reply('two', 'error'), reply('three', 'stop')), ['A', 'three']);
+  assert.deepEqual(shown(question('A'), reply('one', 'error'), reply('two', 'aborted')), ['A', 'one', 'two']);
+  assert.deepEqual(shown(question('A'), reply('one', 'aborted'), reply('two', 'stop')), ['A', 'one', 'two']);
+  assert.deepEqual(shown(question('A'), reply('one', 'error'), question('B'), reply('two', 'stop')), ['A', 'one', 'B', 'two']);
 });

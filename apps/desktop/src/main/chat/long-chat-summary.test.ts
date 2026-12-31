@@ -52,6 +52,8 @@ type Seller = {
   summaryFailures?: Array<{ status: number; ms: number }>;
   /** The message with this number, from 1, finds its seller overloaded. */
   overloaded?: number;
+  /** The messages with these numbers get some words, then the connection to their seller breaks off. */
+  brokenOff?: (message: number) => boolean;
   /** How long each old question is, in characters. */
   sizes?: number[];
   /** How many images each old question has, of about 1,200 tokens each. */
@@ -71,7 +73,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, sizes, images = 0, textOnly, density = 4, tools, rounds }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], failSummaries = false, replyMs = 0, windows, old = 20, unserved, strict, uncounted, replyLength = 0, counted = 1_010, summaryFailures = [], overloaded, brokenOff, sizes, images = 0, textOnly, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Everything sent to the window. */
   const shown: string[] = [];
@@ -115,6 +117,10 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       bodies.push(raw);
       await sleep(replyMs);
       if (bodies.length === overloaded) return res.writeHead(503, { 'content-type': 'application/json', 'x-should-retry': 'false' }).end('{"error":{"message":"overloaded"}}');
+      if (brokenOff?.(bodies.length)) {
+        const broken = (choice: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, ...choice }] })}\n\n`;
+        return res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`${broken({ delta: { role: 'assistant', content: `partial ${question} WRONG` } })}${broken({ delta: {}, finish_reason: 'network_error' })}data: [DONE]\n\n`);
+      }
       if ((long && used > limit) || limit === 0) {
         return json(400, { error: { message: `This model's maximum context length is ${limit} tokens. However, you requested about ${used} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
       }
@@ -192,7 +198,9 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       await store.setModel(id, 'm');
     },
     stop: () => engine.abort(id),
-    /** The chat's new messages, read again as after a restart. */
+    /** The chat, read again as after a restart. */
+    messages: async () => (await new PiConversationStore().get(id))!.messages,
+    /** The same, only the words of its new messages. */
     reopened: async () => (await new PiConversationStore().get(id))!.messages
       .map((message) => (typeof message.content === 'string' ? message.content : message.content.map((block) => ('text' in block ? block.text ?? '' : '')).join('')))
       .filter((text) => text.includes('question')),
@@ -302,11 +310,60 @@ test('when the seller is overloaded, also before or after such a summary, the ru
   }
 });
 
-test('with summaries turned off in the settings, a refused message fails without one', async (t) => {
-  const settings = path.join(CHAT_AGENT_DIR, 'settings.json');
+/** The chat settings a person can change, for one test. */
+const settings = (t: TestContext, values: object) => {
+  const file = path.join(CHAT_AGENT_DIR, 'settings.json');
   mkdirSync(CHAT_AGENT_DIR, { recursive: true });
-  writeFileSync(settings, JSON.stringify({ compaction: { enabled: false } }));
-  t.after(() => rmSync(settings));
+  writeFileSync(file, JSON.stringify(values));
+  t.after(() => rmSync(file));
+};
+
+test('an overload after a summary is no answer: refused again, the chat gets no second summary', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const chat = await longChat(t, { limit: 0, overloaded: 2 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, false);
+  assert.match(error!, /maximum context length/);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question A']);
+  assert.equal(chat.saved().split('"type":"compaction"').length - 1, 1);
+});
+
+test('the words of a try that broke off go once the next one answers, and what tools did before stays', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10 } });
+  const file = path.join(home, 'short.txt');
+  writeFileSync(file, 'exact value');
+  const tools = [{ name: 'read', arguments: { path: file } }];
+  for (const [name, seller, replaced] of [
+    ['one try', { brokenOff: (n) => n === 1 }, [[0]]],
+    ['two tries', { brokenOff: (n) => n < 3 }, [[0, 1]]],
+    ['before and after a tool', { brokenOff: (n) => n !== 2 && n !== 4, tools, rounds: 1 }, [[0], [2]]],
+  ] satisfies Array<[string, Seller, number[][]]>) {
+    const chat = await longChat(t, { old: 1, ...seller });
+    assert.equal((await chat.send('question A')).ok, true, name);
+    // The window hears which tries to take away.
+    const metas = chat.shown.filter((event) => event.startsWith('chat:ai-reply-meta')).map((event) => JSON.parse(event.slice(event.indexOf('{'))) as { replacedTurns?: number[] });
+    assert.deepEqual(metas.flatMap(({ replacedTurns }) => (replacedTurns ? [replacedTurns] : [])), replaced, name);
+    assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A'], name);
+    assert.equal((await chat.messages()).filter((message) => JSON.stringify(message.content).includes('"tool_use"')).length, 'tools' in seller ? 1 : 0, name);
+  }
+});
+
+test('the words of a try that broke off stay when no later one answers, as do those of a stopped reply', async (t) => {
+  settings(t, { retry: { baseDelayMs: 10, maxRetries: 1 } });
+  const failed = await longChat(t, { old: 1, brokenOff: () => true });
+  assert.equal((await failed.send('question A')).ok, false);
+  assert.deepEqual(await failed.reopened(), ['question A', 'partial question A WRONG', 'partial question A WRONG']);
+  const stopped = await longChat(t, { old: 1, brokenOff: (n) => n === 1, replyMs: 300 });
+  const sent = stopped.send('question A');
+  await until(() => stopped.requests.length === 2);
+  await stopped.stop();
+  assert.equal((await sent).ok, false);
+  assert.deepEqual(await stopped.reopened(), ['question A', 'partial question A WRONG']);
+  assert.ok(![...failed.shown, ...stopped.shown].some((event) => event.includes('replacedTurns')));
+});
+
+test('with summaries turned off in the settings, a refused message fails without one', async (t) => {
+  settings(t, { compaction: { enabled: false } });
   const chat = await longChat(t, { limit: 180_000 });
   const { ok, error } = await chat.send('question A');
   assert.equal(ok, false);
