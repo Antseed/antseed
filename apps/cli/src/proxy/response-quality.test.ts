@@ -35,6 +35,19 @@ test('Anthropic messages and streams', () => {
   assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start' }, { type: 'message_delta', delta: { stop_reason: 'end_turn' } })), false, 'unrecognised: no content events at all')
 })
 
+test('a stream of events that never carry an answer is no answer; one with an unknown event is', () => {
+  const state = (body: Uint8Array | string) => streamAnswerState(SSE_TYPE, Buffer.from(body))
+  const namedPing = 'event: ping\r\ndata: {}\r\n\r\n'
+  for (const framing of [sse({ type: 'ping' }), namedPing, sse({ type: 'response.output_text.done', text: '' }), sse({ type: 'response.created', response: {} }), sse({ choices: [] })]) {
+    assert.equal(state(framing), 'unfinished', String(framing))
+    assert.equal(state(`${framing}data: [DONE]\n\n`), 'empty', String(framing))
+    assert.equal(state(`${framing}${sse({ type: 'vendor.custom' })}`), 'answered', String(framing))
+    assert.equal(state(`${framing}${sse({ type: 'response.completed', response: { status: 'completed' } })}`), 'answered', String(framing))
+    assert.equal(state(`${framing}data: ${'x'.repeat(4 * 1024 * 1024 + 1)}\n\n`), 'answered', 'an event too large to read')
+  }
+  assert.equal(state(sse({ choices: [{ delta: {}, finish_reason: 'length' }] })), 'answered', 'cut at the output cap')
+})
+
 test('OpenAI Responses', () => {
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', output: [{ type: 'reasoning' }] })), true)
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }] })), false)

@@ -264,7 +264,7 @@ const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'mess
  * the name every SSE event has by default, says nothing of its data.
  */
 function typeFromEventName(name: string): string | null {
-  return name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || isStreamErrorType(name) ? name : null
+  return name === 'ping' || name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || isStreamErrorType(name) ? name : null
 }
 
 /** Maps one provider reason onto the fixed set. */
@@ -338,7 +338,7 @@ function isSseContentType(contentType: string | undefined): boolean {
  * event), `empty` (ended with no text, refusal or tool call, and not cut at
  * the output cap), `no_events` (no complete event with a JSON payload at
  * all) or `answered`. A stream in a format this does not recognise counts as
- * `answered`.
+ * `answered`, unless all it sent are events known to carry none of an answer.
  */
 export type StreamAnswerState = 'answered' | 'empty' | 'no_events' | 'unfinished'
 
@@ -463,6 +463,8 @@ export class SseStreamTracker {
   private summary: SseStreamSummary | null = null
   private sawEvent = false
   private sawAnswerEvent = false
+  /** A complete event did more than frame the stream: with none, nothing in it is of a format this does not know. */
+  private beyondFraming = false
   private anthropicStream = false
   private ended = false
   private hasError = false
@@ -531,7 +533,7 @@ export class SseStreamTracker {
 
   private streamState(): StreamAnswerState {
     if (!this.sawEvent) return 'no_events'
-    if (!(this.content.recognised || this.anthropicStream)) return 'answered'
+    if (!(this.content.recognised || this.anthropicStream) && this.beyondFraming) return 'answered'
     if (!this.ended && !this.choices.ended) return 'unfinished'
     // A cut at the output cap is not judged empty: the request's own max_tokens may have caused it.
     return this.content.answered || this.content.truncated ? 'answered' : 'empty'
@@ -755,7 +757,10 @@ export class SseStreamTracker {
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
     this.sawEvent = true
-    if (!this.hasError && !carriesNoAnswer(event) && !endsStream(event)) this.sawAnswerEvent = true
+    if (!carriesNoAnswer(event)) {
+      this.beyondFraming = true
+      if (!this.hasError && !endsStream(event)) this.sawAnswerEvent = true
+    }
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)
     if (endsStream(event)) this.ended = true

@@ -7796,6 +7796,7 @@ test('the client never sees a native stream of a seller tried early that fails b
   const textStart = { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }
   const anthropicError = `event: error\n${sse({ type: 'error', error: { type: 'overloaded_error', message: 'early failed' } })}`
   const created = { type: 'response.created', response: { id: 'r', output: [] } }
+  const namedPing = 'event: ping\r\ndata: {}\r\n\r\n'
   const responseFailed = { type: 'response.failed', response: { id: 'r', status: 'failed', error: { code: 'server_error', message: 'early failed' }, output: [] } }
   type Protocol = 'openai-chat-completions' | 'anthropic-messages' | 'openai-responses'
   // `passes`: the client gets this stream as it came, from the seller tried early.
@@ -7829,6 +7830,18 @@ test('the client never sees a native stream of a seller tried early that fails b
     { name: 'an error in one of several lines and then more than is held back', chunks: [`${sse(failed).trim()}\ndata: {}\n`, `: ${'x'.repeat(1024 * 1024)}\n`, '\n', sse(chat({ content: 'par' }))], passes: false },
     { name: 'an answer of which one line reads as an error', chunks: ['data: {"choices":[{"index":0,"delta":{"content":"early","x":[\ndata: {"error":{"message":"quoted"}}\n', 'data: ]},"finish_reason":"stop"}]}\n\n', sse('[DONE]')], passes: true },
     { name: 'the same, longer than is held back: never a part of it', chunks: ['data: {"choices":[{"index":0,"delta":{"content":"early","x":[\ndata: {"error":{"message":"quoted"}}\n', `: ${'x'.repeat(1024 * 1024)}\n`, 'data: ]},"finish_reason":"stop"}]}\n\n', sse('[DONE]')], passes: false },
+    ...([['openai-chat-completions', opening, sse(failed)], ['anthropic-messages', messageStart, anthropicError], ['openai-responses', created, sse(responseFailed)]] as Array<[Protocol, object, string]>).flatMap(([protocol, first, error]) => [
+      { name: `${protocol}: an error after a ping named by its event line`, protocol, chunks: [sse(first), namedPing, error], passes: false },
+      { name: `${protocol}: the same in one piece longer than is held back`, protocol, chunks: [sse(first), `${namedPing}${error}: ${'x'.repeat(1024 * 1024)}\n\n`], passes: false },
+      { name: `${protocol}: only a ping`, protocol, chunks: [sse({ type: 'ping' })], passes: false },
+      { name: `${protocol}: only a ping named by its event line`, protocol, chunks: [namedPing], passes: false },
+      { name: `${protocol}: only a ping and an end`, protocol, chunks: [sse({ type: 'ping' }, '[DONE]')], passes: false },
+    ]),
+    { name: 'only an empty Responses text', protocol: 'openai-responses', chunks: [sse({ type: 'response.output_text.done', text: '' })], passes: false },
+    { name: 'an error after a named ping and some text', chunks: [namedPing, sse(chat({ content: 'par' })), sse(failed)], passes: true },
+    { name: 'a last event that does not say what the answer was', protocol: 'openai-responses', chunks: [sse({ type: 'ping' }, { type: 'response.completed', response: { status: 'completed' } })], passes: true },
+    { name: 'an Anthropic answer cut at its limit before any text', protocol: 'anthropic-messages', chunks: [sse(messageStart, { type: 'message_delta', delta: { stop_reason: 'max_tokens' } }, { type: 'message_stop' })], passes: true },
+    { name: 'a Responses answer cut at its limit before any text', protocol: 'openai-responses', chunks: [sse(created, { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] } })], passes: true },
     { name: 'an Anthropic error after some text', protocol: 'anthropic-messages', chunks: [sse(messageStart, textStart), sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'par' } }), anthropicError], passes: true },
     { name: 'an Anthropic error after some thinking', protocol: 'anthropic-messages', chunks: [sse(messageStart), sse({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hm' } }), anthropicError], passes: true },
     { name: 'an Anthropic error after a tool call began', protocol: 'anthropic-messages', chunks: [sse(messageStart), sse({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't', name: 'f', input: {} } }), anthropicError], passes: true },

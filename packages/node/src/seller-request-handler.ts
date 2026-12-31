@@ -50,6 +50,7 @@ import {
   computeUsageCostUsdc,
   estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
+import { ByteBlocks } from './utils/byte-blocks.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
 import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
@@ -1317,14 +1318,11 @@ export class SellerRequestHandler {
       /** The last two bytes streamed to the buyer (LF is 10): whether a cut stream left a line or an event open. */
       let streamTail: number[] = [10, 10];
       /** What the stream sent the buyer, for the receipt of one that is cut short. Null: not signed, or more than is kept. */
-      let sentBody: Uint8Array[] | null = buyerSupportsResponseAuth && !isDownload ? [] : null;
-      let sentBytes = 0;
+      let sentBody: ByteBlocks | null = buyerSupportsResponseAuth && !isDownload ? new ByteBlocks() : null;
       const keepForReceipt = (data: Uint8Array | undefined): void => {
         if (!sentBody || !data?.length) return;
-        sentBytes += data.length;
-        if (sentBytes > MAX_CUT_STREAM_RECEIPT_BYTES) sentBody = null;
-        // A copy: the provider may reuse its buffer once this returns.
-        else sentBody.push(Uint8Array.from(data));
+        if (sentBody.length + data.length > MAX_CUT_STREAM_RECEIPT_BYTES) sentBody = null;
+        else sentBody.add(data);
       };
       /** The answer to sign when it is not `responseForAuth`: a stream cut short, or null when that is too long to sign. */
       let cutStream: SerializedHttpResponse | null | undefined;
@@ -1598,7 +1596,7 @@ export class SellerRequestHandler {
               // Billed on the error alone, but signed as the buyer got it.
               responseForAuth = { ...start, body: errorFrame };
               keepForReceipt(errorFrame);
-              cutStream = sentBody && { ...start, body: Buffer.concat(sentBody) };
+              cutStream = sentBody && { ...start, body: sentBody.concat() };
             }
           } else {
             const health = serviceHealthOf(provider.serviceHealth, requestedModel);
