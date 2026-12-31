@@ -197,7 +197,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { OutageRecovery, PROBE_MAX_FAILURE_MS, type ProbeBlock } from './outage-recovery.js'
+import { OutageRecovery, PROBE_BASE_DELAY_MS, PROBE_MAX_FAILURE_MS, type ProbeBlock } from './outage-recovery.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -620,7 +620,7 @@ async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
   }
 }
 
-/** The most held back of a native stream of a seller tried early, waiting for its answer to begin. */
+/** The most held back of the stream of a seller tried early, waiting for its answer to begin. */
 const MAX_HELD_STREAM_BYTES = 1024 * 1024
 
 /** Room for a seller that counts the prompt a little differently, such as one on another version. */
@@ -6099,6 +6099,8 @@ export class BuyerProxy {
           if (probeTimeoutMs !== null) probeTimeoutMs -= Date.now() - verifyStartedAt
           if (outcome === null || (probeTimeoutMs !== null && probeTimeoutMs <= 0)) {
             log(`Peer ${selected.peer.peerId.slice(0, 12)}... was not verified in the time an early request has; going on to the usual seller.`)
+            // The check goes on and may still pass. Not at once again: each request that waits for it is held up.
+            this._outages.returnProbe(selected.peer.peerId, this._now() + PROBE_BASE_DELAY_MS)
             continue
           }
           teeBinding = outcome.boundTo ?? null
@@ -7009,7 +7011,7 @@ export class BuyerProxy {
     // For native streams, defer committing HTTP headers until the first non-empty payload byte
     // (or clean empty completion) so pre-payload failures such as buyer-stream-limit can still
     // return a structured HTTP error response instead of resetting the socket. So are a translated
-    // stream's of a seller tried early: until the client got something, the request can still move on.
+    // stream's of a seller tried early: until the client got some of the answer, the request can still move on.
     let pendingStreamHead: { statusCode: number; headers: Record<string, string>; at: number } | null = null
     const flushStreamHead = (): void => {
       if (!pendingStreamHead) return
@@ -7021,7 +7023,8 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
-    // The start of a native stream of a seller tried early, until its answer begins: one that fails before is never seen.
+    // The start of the stream of a seller tried early, as the client would get it, until its answer begins: one that
+    // fails before is never seen.
     let held: Uint8Array[] = []
     let heldBytes = 0
     let heldDropped = false
@@ -7030,13 +7033,14 @@ export class BuyerProxy {
       held = []
       for (const chunk of bytes) writeToClient(chunk)
     }
-    /** Passes on what a native stream sent, already read by `tracker`. */
+    /** Passes on what a stream sent, as the client gets it, already read by `tracker`. */
     const passOn = (bytes: Uint8Array, tracker: SseStreamTracker): void => {
       if (!probe || !pendingStreamHead) return writeToClient(bytes)
       if (heldDropped) return
       held.push(bytes)
       heldBytes += bytes.length
-      if (tracker.answerBegan) return releaseHeld()
+      // A translated answer can also end whole without any text, such as one cut at the output limit.
+      if (tracker.answerBegan || ['completed', 'incomplete'].includes(streamResponseAdapter?.outcome() ?? '')) return releaseHeld()
       if (heldBytes <= MAX_HELD_STREAM_BYTES) return
       if (!tracker.failed) return releaseHeld()
       // An error came before any answer: none of this stream is for the client, whatever still follows.
@@ -7049,7 +7053,12 @@ export class BuyerProxy {
       if (probe && pendingStreamHead && ['error', 'cut_off', 'no_answer'].includes(streamResponseAdapter?.outcome() ?? '')) return
       flushStreamHead()
       res.write(Buffer.from(bytes))
-      clientTracker?.feed(bytes)
+    }
+    /** Passes on what the adapter made of a stream. */
+    const passOnAdapted = (bytes: Uint8Array): void => {
+      if (bytes.length === 0 || !clientTracker) return
+      clientTracker.feed(bytes)
+      passOn(bytes, clientTracker)
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -7105,7 +7114,7 @@ export class BuyerProxy {
             pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             if (streamResponseAdapter && !probe) flushStreamHead()
             tracker.feed(startResponse.body)
-            if (streamResponseAdapter) writeToClient(adaptedStartResponse.body)
+            if (streamResponseAdapter) passOnAdapted(adaptedStartResponse.body)
             else passOn(startResponse.body, tracker)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
@@ -7118,7 +7127,7 @@ export class BuyerProxy {
               passOn(chunk.data, started.tracker)
             } else {
               for (const adaptedChunk of streamResponseAdapter.adaptChunk(chunk)) {
-                writeToClient(adaptedChunk.data)
+                passOnAdapted(adaptedChunk.data)
               }
             }
           },
@@ -7439,7 +7448,7 @@ export class BuyerProxy {
             res.destroy()
           } else {
             for (const chunk of ending) {
-              writeToClient(chunk.data)
+              passOnAdapted(chunk.data)
             }
             if (!alreadyFinishedAnswer && advertisedStreamErrorTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
               const trailerCode = hitBufferLimit

@@ -270,7 +270,8 @@ export class BuyerRequestHandler {
     const opName = callbacks ? "sendRequestStream" : "sendRequest";
     debugLog(`[BuyerRequest] ${opName} ${req.method} ${req.path} → peer ${peer.peerId.slice(0, 12)}... (reqId=${req.requestId.slice(0, 8)})`);
 
-    const conn = await this._deps.getConnection(peer);
+    // A connection still being opened is no longer waited for once the request is given up. It goes on opening: others may wait for it.
+    const conn = await untilAborted(this._deps.getConnection(peer), options?.signal, () => new Error(`Request ${req.requestId} aborted`));
     debugLog(`[BuyerRequest] Connection to ${peer.peerId.slice(0, 12)}... state=${conn.state}`);
     if (options?.channelBinding !== undefined && conn.channelBinding !== options.channelBinding) {
       throw buyerFault(

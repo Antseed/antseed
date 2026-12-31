@@ -149,6 +149,77 @@ describe('BuyerRequestHandler TEE connection binding', () => {
   });
 });
 
+describe('BuyerRequestHandler connection wait', () => {
+  /** A handler whose connection opens, or fails to, only when told. */
+  const dialling = () => {
+    const { negotiator } = makeHandler([]);
+    const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(response(200, {}), { streamingStart: false }));
+    let open!: () => void;
+    let fail!: (error: Error) => void;
+    const connection = new Promise((resolve, reject) => {
+      open = () => resolve({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null });
+      fail = reject;
+    });
+    const getMux = vi.fn(() => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never));
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: negotiator as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: () => connection as never,
+      getMux,
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) }) as never,
+      registerPaymentMux: vi.fn(),
+    });
+    return { handler, negotiator, sendProxyRequest, getMux, open, fail };
+  };
+
+  it.each(['opens', 'fails'])('ends with an aborted request, which sets up nothing when the connection %s later', async (later) => {
+    const { handler, negotiator, sendProxyRequest, getMux, open, fail } = dialling();
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const controller = new AbortController();
+      let error: unknown;
+      const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, { signal: controller.signal, noNewReserve: true }).catch((e: unknown) => { error = e; });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(error).toBeUndefined();
+      controller.abort();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(String(error)).toMatch(/Request chat-request aborted/);
+      // Neither side's fault is claimed: whoever ended it knows why.
+      expect(faultCodeOf(error)).toBeNull();
+      if (later === 'opens') open();
+      else fail(new Error('dial timed out'));
+      await sent;
+      await new Promise((resolve) => setImmediate(resolve));
+      for (const touched of [getMux, sendProxyRequest, negotiator.getOrCreatePaymentMux, negotiator.bpm.refuseTopUp]) expect(touched).not.toHaveBeenCalled();
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
+  it('leaves the connection to another request that waits for it', async () => {
+    const { handler, sendProxyRequest, open } = dialling();
+    const controller = new AbortController();
+    const given = handler.sendRequest(chatPeer(), chatRequest('given-up'), undefined, { signal: controller.signal }).catch(() => 'aborted');
+    const other = handler.sendRequest(chatPeer(), chatRequest('other'), undefined, { signal: new AbortController().signal });
+    controller.abort();
+    open();
+    expect(await given).toBe('aborted');
+    expect((await other).statusCode).toBe(200);
+    expect(sendProxyRequest.mock.calls.map(([request]) => request.requestId)).toEqual(['other']);
+  });
+
+  it('fails as the connection does when nothing was aborted', async () => {
+    const { handler, fail } = dialling();
+    const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, { signal: new AbortController().signal });
+    fail(new Error('dial refused'));
+    await expect(sent).rejects.toThrow('dial refused');
+  });
+});
+
 describe('BuyerRequestHandler payment negotiation', () => {
   it.each([400, 409, 500, 503])('returns a non-payment response without negotiation (%s)', async (statusCode) => {
     const { handler, handle402, sendProxyRequest } = makeHandler([response(statusCode, { error: 'rejected' })]);

@@ -7913,6 +7913,86 @@ test('the client never sees a native stream of a seller tried early that fails b
   assert.deepEqual(wrong, [])
 })
 
+test('the client never sees a translated stream of a seller tried early that fails before its answer begins', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const sse = (...events: unknown[]) => events.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join('')
+  const chat = (delta: object, finish_reason: string | null = null) => ({ id: 'c', choices: [{ index: 0, delta, finish_reason }] })
+  const created = sse({ type: 'response.created', response: { id: 'r', model: 'gpt-5', status: 'in_progress', output: [] } })
+  const role = sse(chat({ role: 'assistant', content: '' }))
+  const responseFailed = sse({ type: 'response.failed', response: { id: 'r', status: 'failed', error: { code: 'server_error', message: 'early failed' }, output: [] } })
+  const cutAtLimit = sse({ type: 'response.incomplete', response: { id: 'r', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] } })
+  const text = sse({ type: 'response.output_text.delta', delta: 'early' })
+  const completed = sse({ type: 'response.completed', response: wholeResponses })
+  const clients = {
+    messages: ['/v1/messages', { messages: [{ role: 'user', content: 'Hi' }], max_tokens: 10 }],
+    chat: ['/v1/chat/completions', { messages: [] }],
+    responses: ['/v1/responses', { input: 'Hi' }],
+  } as const
+  const openings = { messages: 'event: message_start', chat: '"role":"assistant"', responses: 'event: response.created' }
+  type Then = 'ends' | 'stalls' | 'drops'
+  // Each of `chunks` comes on its own. `passes`: the client gets it all, from the seller tried early.
+  const cases: Array<{ client: keyof typeof clients; seller: ServiceApiProtocol; opened?: string; chunks: string[]; then: Then; passes: boolean }> = [
+    ...(['messages', 'chat'] as const).flatMap((client) => [
+      { client, chunks: [created], then: 'stalls' as const, passes: false },
+      { client, chunks: [created], then: 'drops' as const, passes: false },
+      { client, chunks: [created], then: 'ends' as const, passes: false },
+      { client, chunks: [created, responseFailed], then: 'ends' as const, passes: false },
+      { client, chunks: [], opened: created, then: 'stalls' as const, passes: false },
+      { client, chunks: [created, sse({ type: 'response.output_text.delta', delta: '' })], then: 'stalls' as const, passes: false },
+      { client, chunks: [created, completed.replace('"ok"', '""')], then: 'ends' as const, passes: false },
+      { client, chunks: [created, text, completed], then: 'ends' as const, passes: true },
+      { client, chunks: [created, text, responseFailed], then: 'ends' as const, passes: true },
+      { client, chunks: [created, cutAtLimit], then: 'ends' as const, passes: true },
+      { client, chunks: [created, cutAtLimit], then: 'drops' as const, passes: true },
+    ].map((stream) => ({ seller: 'openai-responses' as const, ...stream }))),
+    { client: 'responses', seller: 'openai-chat-completions', chunks: [role], then: 'stalls', passes: false },
+    { client: 'responses', seller: 'openai-chat-completions', chunks: [role, sse({ error: { message: 'early failed' } })], then: 'ends', passes: false },
+    { client: 'responses', seller: 'openai-chat-completions', chunks: [role, sse(chat({ content: 'early' })), sse(chat({}, 'stop'), '[DONE]')], then: 'ends', passes: true },
+  ]
+  const wrong: string[] = []
+  for (const { client, seller, opened = '', chunks, then, passes } of cases) {
+    const bodies: string[] = []
+    // Asked by name, the seller's stream is passed on as it comes: what the client would get of it.
+    for (const pinned of [false, true]) {
+      if (pinned && !passes) continue
+      const { clock, proxy, cheap, attempts, goDown } = makeRestartingSeller(seller, seller === 'openai-responses' ? wholeResponses : undefined)
+      await goDown()
+      clock.advance(10_000)
+      const startedAt = Date.now()
+      let usualAskedAt = startedAt
+      ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, { requestId }: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: DeadlineSendOptions) => {
+        attempts.push(peer.peerId)
+        const early = peer.peerId === cheap.peerId
+        if (!early) usualAskedAt = Date.now()
+        const sent = early ? chunks : seller === 'openai-responses' ? [created, text.replace('early', 'usual'), completed] : [role, sse(chat({ content: 'usual' }, 'stop'), '[DONE]')]
+        const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(early ? opened : '') }
+        callbacks.onResponseStart?.(start, { streaming: true })
+        for (const data of sent) callbacks.onResponseChunk?.({ requestId, data: Buffer.from(data), done: false })
+        if (early && then === 'stalls') await abortableSleep(5 * 60_000, options.signal)
+        if (early && then === 'drops') throw new Error('socket hang up')
+        callbacks.onResponseChunk?.({ requestId, data: Buffer.alloc(0), done: true })
+        return { ...start, body: Buffer.from(sent.join('')) }
+      }
+      attempts.length = 0
+      const failures = sellerHealthOf(proxy, cheap, clock.now()).failures
+      const [path, body] = clients[client]
+      const request = makeProxyRequest({ path, ...(pinned ? { headers: { 'x-antseed-pin-peer': cheap.peerId } } : {}), body: { model: 'gpt-5', stream: true, ...body } })
+      const name = `${client}, ${JSON.stringify([opened, ...chunks]).slice(0, 160)}, ${then}${pinned ? ', by name' : ''}`
+      const res = await invokeOnSellerDeadlineClock(t, proxy, request).catch((error: Error) => { wrong.push(`${name}: ${error.message}`) })
+      if (!res) continue
+      bodies.push(res.body.replaceAll(/"created(_at)?":\d+/g, ''))
+      const asked = attempts.map((peerId) => (peerId === cheap.peerId ? 'early' : 'usual')).join()
+      if (res.statusCode !== 200 || asked !== (passes ? 'early' : 'early,usual')) wrong.push(`${name}: ${res.statusCode} from ${asked}: ${res.body.slice(0, 200)}`)
+      if (passes) continue
+      if (!res.body.includes('usual') || /early/.test(res.body) || res.body.split(openings[client]).length !== 2) wrong.push(`${name}: ${res.body.slice(0, 300)}`)
+      if (usualAskedAt - startedAt >= 60_000) wrong.push(`${name}: moved on after ${usualAskedAt - startedAt}ms`)
+      if (!(sellerHealthOf(proxy, cheap, clock.now()).failures > failures)) wrong.push(`${name}: not counted against it`)
+    }
+    if (passes && bodies[0] !== bodies[1]) wrong.push(`${client}, ${JSON.stringify(chunks).slice(0, 160)}, ${then}: ${bodies[0]} is not ${bodies[1]}`)
+  }
+  assert.deepEqual(wrong, [])
+})
+
 test('a ping before output of an unknown format changes nothing: a stream of pings alone is no answer, any other is', async () => {
   const typed = 'data: {"type":"ping"}\n\n'
   const named = 'event: ping\ndata: {}\n\n'
@@ -10584,6 +10664,80 @@ for (const [name, verifyMs, asked] of [
       ;(proxy as any)._recordPeerFailure(cheap.peerId, 'request-failed', 'unknown', 50)
       assert.equal((proxy as any)._outages.isProbeDue(cheap.peerId, clock.now() + 60_000), true)
     }
+  })
+}
+
+test('a seller whose attestation came too late for an early request is tried early again soon, but not by every request', async (t) => {
+  const { clock, proxy, cheap, pricier, attempts, state, send, goDown } = makeRestartingSeller()
+  await goDown()
+  state.down = false
+  clock.advance(10_000)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const deadlineMs = (proxy as any)._attemptTimeoutMs({ peerId: pricier.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed: false })
+  ;(proxy as any)._verifier = { require: false, prefer: ['antseed-verifier'] }
+  // One check for all requests, as the proxy shares it, that ends just after the first request gave up on it.
+  let check: Promise<void> | undefined
+  let checksAwaited = 0
+  ;(proxy as any)._verifyPeer = async (peer: PeerInfo, signal: AbortSignal) => {
+    if (peer.peerId === cheap.peerId) {
+      checksAwaited += 1
+      await (check ??= abortableSleep(deadlineMs + 2_000, signal))
+    }
+    return { ok: true, verified: false }
+  }
+  attempts.length = 0
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
+  assert.deepEqual([attempts, checksAwaited], [[pricier.peerId], 1])
+  attempts.length = 0
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
+  assert.deepEqual([attempts, checksAwaited], [[pricier.peerId], 1], 'the next request does not wait for the check too')
+  t.mock.timers.tick(5_000)
+  clock.advance(9_999)
+  assert.deepEqual(await send(), [pricier.peerId])
+  clock.advance(1)
+  assert.ok(healthOf(proxy, cheap)?.cooldownUntil > clock.now(), 'still cooling down')
+  assert.deepEqual(await send(), [cheap.peerId])
+  assert.equal(healthOf(proxy, cheap)?.cooldownUntil, 0)
+})
+
+for (const streamed of [false, true]) {
+  test(`${streamed ? 'a streamed' : 'an'} early request does not outwait its deadline for a connection that never opens`, async (t) => {
+    const { clock, proxy, cheap, pricier, goDown } = makeRestartingSeller()
+    await goDown()
+    clock.advance(10_000)
+    const { BuyerRequestHandler } = await import(new URL('./buyer-request-handler.js', import.meta.resolve('@antseed/node')).href)
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    const deadlineMs = (proxy as any)._attemptTimeoutMs({ peerId: pricier.peerId, serviceId: 'gpt-5' }, { outputTokens: 400, streamed })
+    assert.ok(deadlineMs < 50_000)
+    const dialled: string[] = []
+    let usualAskedAt = 0
+    let failDial!: (error: Error) => void
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: 'f'.repeat(40), negotiator: null, verificationStorage: null, verificationSampler: null,
+      getConnection: (peer: PeerInfo) => {
+        dialled.push(peer.peerId)
+        if (peer.peerId === cheap.peerId) return new Promise((_resolve, reject) => { failDial = reject })
+        usualAskedAt = Date.now()
+        return Promise.resolve({ state: 'open', send: () => {}, on: () => {}, off: () => {}, channelBinding: null })
+      },
+      getMux: () => ({
+        sendProxyRequest: ({ requestId }: { requestId: string }, onResponse: (...args: unknown[]) => void) => onResponse(jsonResponse(requestId, 200, answer()), { streamingStart: false }),
+        cancelProxyRequest: () => {}, activeRequestCount: () => 1,
+      }),
+      getVerificationMux: () => ({}), registerPaymentMux: () => {},
+    })
+    ;(proxy as any)._node.sendRequest = (peer: PeerInfo, request: SerializedHttpRequest, options: NodeRequestOptions) => handler.sendRequest(peer, request, undefined, options)
+    ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => handler.sendRequest(peer, request, callbacks, options)
+    const failures = sellerHealthOf(proxy, cheap, clock.now()).failures
+    const res = await invokeOnSellerDeadlineClock(t, proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], ...(streamed ? { stream: true } : {}) } }))
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(dialled, [cheap.peerId, pricier.peerId])
+    assert.ok(usualAskedAt - 1_000_000 <= deadlineMs + 1_000, `moved on after ${usualAskedAt - 1_000_000}ms`)
+    const added = sellerHealthOf(proxy, cheap, clock.now()).failures - failures
+    assert.ok(Math.abs(added - 0.5) < 1e-9, `counted as any missed deadline: ${added}`)
+    // The dial fails later, unheard: the test runner fails a test that leaves a rejection unhandled.
+    failDial(new Error('dial timed out'))
+    await new Promise((resolve) => setImmediate(resolve))
   })
 }
 
