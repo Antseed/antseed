@@ -297,7 +297,9 @@ async function oneRequest(sc, i, results) {
       }
     }
   } catch (err) {
-    if (rec.clientAborted) {} else rec.error = `fetch:${err.cause?.code ?? err.name ?? err.message}`;
+    if (rec.clientAborted) {}
+    else if (stream && rec.status === 200) rec.error = 'stream-broken-off';
+    else rec.error = `fetch:${err.cause?.code ?? err.name ?? err.message}`;
   }
   rec.ms = Date.now() - t0;
   return rec;

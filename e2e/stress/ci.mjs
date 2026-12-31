@@ -22,8 +22,9 @@ const GATES = {
   c64: { minOk: 0.99 },
   smallreserve: { minOk: 0.99 },
   images: { minOk: 0.99 },
-  // Faults are injected upstream: only those may fail.
-  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated)$/ },
+  // Faults are injected upstream: only those may fail. A stream cut there has to break off for the client too: one
+  // that ends normally without its [DONE] (`stream-truncated`) looks like a whole answer.
+  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-broken-off)$/ },
   // Requests in flight while a peer restarts may fail; none outside that window.
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },

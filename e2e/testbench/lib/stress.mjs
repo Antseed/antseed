@@ -26,7 +26,7 @@ export const LOAD_DEFAULTS = {
  */
 export const GATES = {
   default: { minOk: 0.99 },
-  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated)$/ },
+  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-broken-off)$/ },
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },
   'restart-seller-topup': { minOk: 0.75, restart: true },
@@ -174,7 +174,7 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
       try { const parsed = JSON.parse(text); record.usage = parsed.usage; if (!parsed.choices) record.error = classifyError(200, text); } catch { record.error = '200:non-json'; }
     }
   } catch (error) {
-    if (!record.clientAborted) record.error = `fetch:${error.cause?.code ?? error.name ?? error.message}`;
+    if (!record.clientAborted) record.error = stream && record.status === 200 ? 'stream-broken-off' : `fetch:${error.cause?.code ?? error.name ?? error.message}`;
   }
   record.ms = Date.now() - started;
   return record;

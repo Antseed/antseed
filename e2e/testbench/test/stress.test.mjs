@@ -223,6 +223,29 @@ describe('stress load and gates', () => {
     assert.deepEqual(gateProblems({ total: 10, ok: 10, clientAborted: 0, failures: {}, failedOutsideRestartWindow: 1 }, GATES['restart-buyer']), ['1 failures outside the restart window']);
   });
 
+  it('allows a stream that breaks off under the faults gate, but not one that ends normally without its [DONE], or a connection lost before the reply', async () => {
+    for (const [label, answer, kind, allowed] of [
+      ['broken off', (res) => res.write('data: {"choices":[]}\n\n', () => res.destroy()), 'stream-broken-off', true],
+      ['ended early', (res) => res.end('data: {"choices":[]}\n\n'), 'stream-truncated', false],
+      ['no reply', (res) => res.destroy(), 'fetch:UND_ERR_SOCKET', false],
+    ]) {
+      const server = createServer((req, res) => {
+        req.resume().on('end', () => {
+          res.setHeader('content-type', 'text/event-stream');
+          answer(res);
+        });
+      });
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        const { client } = await runLoad({ proxyUrl: `http://127.0.0.1:${server.address().port}`, model: 'm', load: { concurrency: 1, requests: 1, streamRatio: 1, minInTokens: 1, maxInTokens: 2 } });
+        assert.deepEqual(client.failures, { [kind]: 1 }, label);
+        assert.deepEqual(gateProblems(client, { ...GATES.faults, minOk: 0 }), allowed ? [] : [`unexpected failure kind: ${kind} (1)`], label);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }
+  });
+
   it('takes nearest-rank percentiles, null with no samples', () => {
     const hundred = Array.from({ length: 100 }, (_, index) => 100 - index);
     assert.deepEqual(latencyPercentiles(hundred), { p50Ms: 51, p95Ms: 96, p99Ms: 100, maxMs: 100 });
