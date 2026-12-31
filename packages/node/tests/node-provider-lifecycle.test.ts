@@ -395,11 +395,13 @@ describe('seller providers', () => {
         const [dear, cheap] = [upstream('beta', 50), upstream('alpha', 1)];
         const { node, names: [beta, alpha], ask } = await run(dear, cheap);
         expect([ask(alpha), ask(beta)]).toEqual([cheap, dear]);
-        cheap.name = 'beta';
-        // At once and after the refresh.
-        expect([ask(alpha), ask(beta), ask()]).toEqual([undefined, undefined, undefined]);
-        await node.refreshSellerMetadata();
-        expect([ask(alpha), ask(beta), ask()]).toEqual([undefined, undefined, undefined]);
+        for (const name of ['beta', 'BETA']) {
+          cheap.name = name;
+          // At once and after the refresh.
+          expect([ask(alpha), ask(beta), ask()]).toEqual([undefined, undefined, undefined]);
+          await node.refreshSellerMetadata();
+          expect([ask(alpha), ask(beta), ask()]).toEqual([undefined, undefined, undefined]);
+        }
         cheap.name = 'alpha';
         expect([ask(alpha), ask(beta)]).toEqual([cheap, dear]);
       });
@@ -409,7 +411,12 @@ describe('seller providers', () => {
         const { names: [gamma, alpha, beta], ask } = await run(third, first, second);
         second.name = 'alpha';
         expect([ask(alpha), ask(beta), ask(gamma), ask()]).toEqual([undefined, undefined, third, third]);
-        // Two of one name that come to differ in price.
+        // Two of one name are served while they agree on the price, and refused once they differ again.
+        const { defaults } = second.pricing;
+        second.pricing.defaults = first.pricing.defaults;
+        expect([ask(alpha), ask(beta), ask(gamma)]).toEqual([first, undefined, third]);
+        second.pricing.defaults = defaults;
+        expect([ask(alpha), ask(gamma)]).toEqual([undefined, third]);
         second.name = 'beta';
         first.name = 'BAD,name';
         expect([ask(alpha), ask(beta), ask(gamma)]).toEqual([undefined, second, third]);
