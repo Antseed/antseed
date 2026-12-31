@@ -538,6 +538,7 @@ test('a file stored at a seller\'s upstream is never asked for with a key, wheth
     'a file of a tool output': toolSays('function_call_output', [{ type: 'input_file', file_id: 'file-1' }]),
     'an image of a tool output': toolSays('custom_tool_call_output', [{ type: 'input_text', text: 'ok' }, { type: 'input_image', file_id: 'file-1' }]),
     'a screenshot': toolSays('computer_call_output', { type: 'computer_screenshot', file_id: 'file-1' }),
+    'a container of an earlier call': [{ role: 'user', content: 'Sum it up.' }, { type: 'code_interpreter_call', id: 'ci_1', status: 'completed', code: 'print(1)', outputs: null, container_id: 'cntr_1' }],
   }
   const routes: Array<[model: string, headers: Record<string, string>]> = [['gpt-5', {}], ['gpt-5', { 'x-antseed-pin-peer': first.peerId }], [ROUTER_MODEL, {}]]
   for (const [name, input] of Object.entries(inputs)) {

@@ -1140,7 +1140,7 @@ function unownedReference(body: Record<string, unknown> | null, owner: StoredOwn
   const [code, message] = {
     body: ['invalid_json', 'The request body could not be read. Send it as an uncompressed JSON object.'],
     conversation: ['unsupported_parameter', 'An API key of this gateway can\'t continue a stored conversation. Send the whole conversation in "input" instead.'],
-    input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item or file (an item_reference, an image_generation_call without its result, or a file_id). Send every item of "input" whole instead, and a file as its data or URL.'],
+    input: ['unsupported_parameter', 'An API key of this gateway can\'t name a stored item, file or container (an item_reference, an image_generation_call without its result, a file_id or a container_id). Send every item of "input" whole instead, a file as its data or URL, and a code_interpreter_call as text.'],
     tools: ['unsupported_parameter', 'An API key of this gateway can\'t use a file, vector store, container or skill stored at a provider in "tools". Send a file in "input" as its data or URL instead, and let a tool make its own container.'],
     prompt: ['unsupported_parameter', 'An API key of this gateway can\'t use a stored prompt. Send its text in "instructions" or "input" instead.'],
     previous_response_id: ['previous_response_not_found', 'No response with this id is remembered for this API key. Send the whole conversation in "input" instead.'],

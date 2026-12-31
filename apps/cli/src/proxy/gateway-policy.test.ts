@@ -2171,6 +2171,32 @@ test('a restarted buyer still knows which key got a stored response, and from wh
   }
 })
 
+test('a container that an earlier call names is never asked for with a gateway key, and one a tool makes is', async (t) => {
+  const seller = sellerOf('a', { openai: { 'gpt-5': { usd: 5 } } })
+  const h = await startHarness(t, [seller], { routingPreferences: prefs60 })
+  const send = storeResponses(h)
+  const call = { type: 'code_interpreter_call', id: 'ci_1', status: 'completed', code: 'print(1)', outputs: null }
+  const ask = (item?: object) => ({ input: [{ role: 'user', content: 'Count.' }, ...(item ? [item] : []), { role: 'user', content: 'Again.' }], tools: [{ type: 'code_interpreter', container: { type: 'auto' } }] })
+  for (const named of [{ ...call, container_id: 'cntr_1' }, { ...call, container_id: 'cntr_1', container: { type: 'auto' } }]) {
+    for (const headers of [{}, { 'x-antseed-pin-peer': seller.peerId }, { session_id: 'chat-1' }] as Array<Record<string, string>>) {
+      const before = h.dispatched.length
+      const refused = await send(ask(named), { ...headers, ...ofKey('key-1') })
+      const { error } = await refused.json() as { error?: Record<string, unknown> }
+      assert.deepEqual([refused.status, error?.['code'], error?.['param'], h.dispatched.length], [400, 'unsupported_parameter', 'input', before], JSON.stringify(headers))
+      // A direct call has no key to keep apart.
+      const direct = await send(ask(named), headers)
+      await direct.text()
+      assert.deepEqual([direct.status, h.dispatched.length], [200, before + 1], JSON.stringify(headers))
+    }
+  }
+  for (const item of [undefined, call]) {
+    const before = h.dispatched.length
+    const sent = await send(ask(item), ofKey('key-1'))
+    await sent.text()
+    assert.deepEqual([sent.status, h.dispatched.length], [200, before + 1])
+  }
+})
+
 test('a stored response with nothing in it goes on for the key that got it, and still counts as no answer', async (t) => {
   const response = { id: 'resp_1', object: 'response', status: 'completed', store: true, output: [] }
   for (const stream of [false, true]) {

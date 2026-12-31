@@ -390,6 +390,7 @@ test('an input names something stored when a file id is anywhere in an item, how
   const file = { type: 'input_file', file_id: 'file-1' }
   const output = (value: unknown) => ({ type: 'function_call_output', call_id: 'call_1', output: value })
   const nested = (levels: number): unknown => Array.from({ length: levels }).reduce<unknown>((inner) => ({ inner }), 'text')
+  const ran = (more: object) => ({ type: 'code_interpreter_call', id: 'ci_1', status: 'completed', code: 'print(1)', outputs: [{ type: 'logs', logs: '1' }], ...more })
   const searched = (result: unknown, more = {}) => ({ type: 'file_search_call', id: 'fs_1', status: 'completed', queries: ['title'], results: [result], ...more })
   const found = { file_id: 'file-1', filename: 'a.txt', score: 1, text: 'Title', attributes: { page: 1 } }
   const schema = (properties: unknown) => ({ type: 'tool_search_output', tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties } }] })
@@ -410,6 +411,10 @@ test('an input names something stored when a file id is anywhere in an item, how
     searched({ ...found, extra: [file] }), searched({ ...found, text: undefined }), searched({ ...found, type: 'input_file' }), searched([found]),
     searched(found, { status: 'in_progress' }), searched(found, { type: 'web_search_call' }), searched(found, { file_id: 'file-1' }), output(searched(found)),
     schema({ file_id: 'file-1' }), schema({ file: { default: file } }), output({ file_id: true }),
+    // A container of an earlier call, which a tool that makes its own may go on in.
+    ran({ container_id: 'cntr_1' }), ran({ container_id: 'cntr_1', container: { type: 'auto' } }), ran({ container_id: ['cntr_1'] }),
+    { type: 'shell_call', call_id: 'call_1', action: { commands: ['ls'] }, environment: { type: 'container_reference', container_id: 'cntr_1' } },
+    cite({ type: 'container_file_citation', container_id: 'cntr_1', extra: ran({ container_id: 'cntr_1' }) }), schema({ container_id: 'cntr_1' }),
   ]) assert.equal(named(item), 'input', JSON.stringify(item).slice(0, 200))
   // Too deep for `JSON.stringify` on a small stack, so it is not in the list above.
   assert.equal(named(output(nested(5_000))), 'input', 'nested too deep to read')
@@ -422,6 +427,7 @@ test('an input names something stored when a file id is anywhere in an item, how
     cite({ type: 'file_citation', file_id: 'file-1', filename: 'plan.md', index: 3 }), cite({ type: 'container_file_citation', container_id: 'cntr_1', file_id: 'cfile_1' }), cite({ type: 'file_path', file_id: 'file-1', index: 0 }),
     { type: 'tool_search_output', tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties: { file_id: { type: 'string' } }, required: ['file_id'] } }] },
     output([{ type: 'input_text', text: 'ok', extra: nested(20) }]),
+    ran({}), ran({ container_id: null }), ran({ container_id: '', container: { type: 'auto' } }), schema({ container_id: true }), schema({ container_id: { type: 'string' } }),
     searched(found), searched(found, { results: [found, { ...found, file_id: 'file-2' }] }), searched(found, { results: null }), schema({ file_id: true }), schema({ file_id: false, path: { type: 'object', properties: { file_id: true } } }),
   ]) assert.equal(named(item), null, JSON.stringify(item))
 })

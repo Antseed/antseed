@@ -367,8 +367,8 @@ export function storedContinuation(body: Record<string, unknown> | null): Stored
 /**
  * Whether an item of a Responses `input` names something stored instead of being
  * sent whole: an `item_reference`, whose type may be left out, a generated
- * image without its data, an item with a stored file in it, or a list of tools
- * found by a search with one that uses something stored. The only other
+ * image without its data, an item with a stored file or container in it, or a
+ * list of tools found by a search with one that uses something stored. The only other
  * item that may leave out its type is a message, which has a role and content.
  * What is no item at all counts too: nothing tells what an upstream makes of it.
  */
@@ -387,8 +387,11 @@ const MAX_ITEM_DEPTH = 100
 /** Annotations that say which file an answer cites; the text itself is sent whole, and nothing is read from the file. */
 const FILE_CITATIONS = new Set<unknown>(['file_citation', 'container_file_citation', 'file_path'])
 
+/** A tool that makes its own container may go on in the one an earlier call names, so that is no less stored than a file. */
+const ITEM_ID_FIELDS = new Set(['file_id', 'container_id'])
+
 /**
- * What the `file_id` of an object is: a `file` to read; the `source` of a text
+ * What the `file_id` or `container_id` of an object is: a `file` to read; the `source` of a text
  * that is sent whole, from which nothing is read; or one of the `fields` a JSON
  * Schema describes.
  */
@@ -406,17 +409,19 @@ function isSource(entry: unknown, list: string): boolean {
 }
 
 /**
- * Whether `value` names a file an upstream stored: a `file_id` at any depth, as
- * in a file or image of a message's content or of a tool's output. What is
- * nested too deep to read counts too.
+ * Whether `value` names a file or container an upstream stored: a `file_id` at
+ * any depth, as in a file or image of a message's content or of a tool's
+ * output, or a `container_id`, as in a code interpreter's call. What is nested
+ * too deep to read counts too.
  */
 function namesFile(value: unknown, depth = 0, fileId: FileIdMeaning = 'file'): boolean {
   if (!value || typeof value !== 'object') return false
   if (depth > MAX_ITEM_DEPTH) return true
   if (Array.isArray(value)) return value.some((entry) => namesFile(entry, depth + 1))
   return Object.entries(value).some(([name, field]: [string, unknown]) => {
-    if (name === 'file_id' && Array.isArray(field)) return true
-    if (name === 'file_id' && typeof field !== 'object') return field !== '' && fileId !== 'source' && !(fileId === 'fields' && typeof field === 'boolean')
+    const isId = ITEM_ID_FIELDS.has(name)
+    if (isId && Array.isArray(field)) return true
+    if (isId && typeof field !== 'object') return field !== '' && fileId !== 'source' && !(fileId === 'fields' && typeof field === 'boolean')
     if (Array.isArray(field) && listsSources(value as Record<string, unknown>, name, depth)) {
       return field.some((entry) => namesFile(entry, depth + 2, isSource(entry, name) ? 'source' : 'file'))
     }
