@@ -126,6 +126,7 @@ export {
   peerFault,
   faultAttributionOf,
   faultCodeOf,
+  mayStillBeCharged,
   type FaultAttribution,
   type AntseedErrorCode,
 } from './errors.js';

@@ -142,6 +142,36 @@ test('after a ping, familiar lines with no blank line between them amount to wha
   }
 })
 
+test('an answer that began in lines has still begun once a blank line closes them', () => {
+  const chunk = (delta: object, finish_reason: string | null = null) => ({ choices: [{ index: 0, delta, finish_reason }] })
+  const [role, text, failed] = [chunk({ role: 'assistant', content: '' }), chunk({ content: 'hi' }), { error: { message: 'failed' } }]
+  const group = (...lines: unknown[]) => `${lines.map((line) => `data: ${typeof line === 'string' ? line : JSON.stringify(line)}\n`).join('')}\n`
+  const created = { type: 'response.created', response: {} }
+  const completed = (output: unknown[]) => ({ type: 'response.completed', response: { status: 'completed', output } })
+  for (const [name, stream, began] of [
+    ['text', group(role, text), true],
+    ['text, then the end', group(text, chunk({}, 'stop'), '[DONE]'), true],
+    ['a whole answer in the last line', group(created, completed([{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }])), true],
+    ['an unknown object', group({ type: 'vendor.custom' }, role), true],
+    ['a line too large to read', group(role, 'x'.repeat(4 * 1024 * 1024 + 1)), true],
+    ['nothing but opening lines', group(role, role), false],
+    ['nothing but the end', group(role, chunk({}, 'stop'), '[DONE]'), false],
+    ['an empty answer that ended', group(created, completed([])), false],
+    ['a ping over several lines', `event: ping\n${group({ at: 1 }, { at: 2 })}`, false],
+    ['no JSON', group('one', 'two'), false],
+    ['an error before text', group(failed, text), false],
+    ['text in lines after an error event', `${group(failed)}${group(role, text)}`, false],
+    ['text in lines named as an error', `event: error\n${group(role, text)}`, false],
+  ] as const) {
+    const tracker = new SseStreamTracker('text/event-stream')
+    tracker.feed(Buffer.from(stream))
+    assert.equal(tracker.answerBegan, began, name)
+    // What follows changes nothing.
+    tracker.feed(Buffer.from(group(role)))
+    assert.equal(tracker.answerBegan, began, name)
+  }
+})
+
 test('OpenAI Responses', () => {
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', output: [{ type: 'reasoning' }] })), true)
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hi' }] }] })), false)

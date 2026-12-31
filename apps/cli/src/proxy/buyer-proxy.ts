@@ -38,6 +38,7 @@ import {
   decodeTransferRequest,
   faultAttributionOf,
   faultCodeOf,
+  mayStillBeCharged,
   isModelRouteCoolingDown,
   isModelRouteEligible,
   modelRouteReputationScore,
@@ -999,6 +1000,8 @@ type PeerDispatchResult =
     modelNotFound?: boolean
     /** A 2xx answer with no text and no tool call, held back so another seller can be asked. */
     emptyAnswer?: boolean
+    /** Its answer held something, such as a hosted tool call, that the client's format can't carry: not the seller's failure. */
+    untranslatable?: boolean
     /** A seller asked before this one sent a 2xx that said it failed, and may have charged for it. */
     mayBeCharged?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
@@ -2295,8 +2298,9 @@ export class BuyerProxy {
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
     const streamed = shape.streamed === true
-    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed)
-      ?? (streamed && othersFirstTokenMs ? adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed, othersFirstTokenMs()) : null)
+    const ownMs = adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed)
+    if (ownMs !== null || !streamed || !othersFirstTokenMs) return ownMs
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, streamed, othersFirstTokenMs())
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -6050,6 +6054,7 @@ export class BuyerProxy {
       // A seller tried early may have charged for what it sent. Its error is never the client's to get, but the
       // client must not repeat the request by itself when the others fail too.
       let probeMayBeCharged = false
+      let probeFailed = false
       // A priced model with its own free allowance may still serve a buyer
       // without deposits: the seller answers 402 only when the allowance is out.
       const servesUnfunded = (candidate: (typeof candidates)[number]): boolean =>
@@ -6120,7 +6125,7 @@ export class BuyerProxy {
             rank: index + 1,
             of: candidates.length,
             attempt: index,
-            pick: index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
+            pick: index === 0 ? firstPick : failedSellers.size > 0 || probeFailed || lastRetry !== null ? 'failover' : 'order',
           }))
         }
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
@@ -6213,10 +6218,12 @@ export class BuyerProxy {
           }
           if (selected !== probe && (result.emptyAnswer || result.mayBeCharged) && result.statusCode >= 400) failedReply = result
           else if (failedReply || probeMayBeCharged) result.mayBeCharged = true
-          lastRetry = result
+          if (selected === probe) probeFailed = true
+          else lastRetry = result
           // A reserve 429 to an early retry is about the buyer's own unpaid work, and nothing was retried: no failure.
-          const ownWork = selected === probe && result.reserveInFlight
-          if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402 && !ownWork) {
+          // Nor is an answer that only the translation leaves empty.
+          const notItsFault = selected === probe && (result.reserveInFlight || result.untranslatable)
+          if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402 && !notItsFault) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
@@ -6265,13 +6272,15 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+      if (lastRetry) return lastRetry
+      const unverified = dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
           code: 'peer_verification_failed',
           message: lastVerificationError ?? `No verified peer currently serves model "${requestedService}".`,
         },
       }))
+      return probeMayBeCharged ? { ...unverified, mayBeCharged: true } : unverified
     }
 
     const pinnedPeerId = explicitPeerId!
@@ -6779,10 +6788,10 @@ export class BuyerProxy {
       )
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
-      // A reply with no body is no answer for the client either. Only a seller tried early is held to that: otherwise
-      // it is neither retried nor counted against the seller, as before.
+      // A reply with no body, or with nothing the client's format can carry, is no answer for the client either. Only
+      // a seller tried early is held to that: otherwise it is neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
-      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer || probe && bodiless
+      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer || probe && (bodiless || untranslatedClientEmpty)
       // The seller may have charged for a 2xx that said it failed: only an empty one is asked of another seller, once,
       // and any of a seller tried early, whose error is not the client's to get.
       if (probe && response.statusCode >= 400 || retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
@@ -6796,6 +6805,7 @@ export class BuyerProxy {
           ...dispatchFailure(response.statusCode, responseHeaders, response.body, { slow: sellerMs !== null && sellerMs > PROBE_MAX_FAILURE_MS }),
           modelNotFound,
           emptyAnswer: retryEmptyAnswer,
+          ...(untranslatedClientEmpty ? { untranslatable: true } : {}),
           ...(failedAnswer || probe && response.statusCode < 300 && telemetry.estimatedCostUsd !== 0 ? { mayBeCharged: true } : {}),
           ...(reserveInFlight ? { reserveInFlight: true } : {}),
         }
@@ -7240,7 +7250,10 @@ export class BuyerProxy {
           // A stream that came to its end says what it cost. After an error or a cut-off, whatever arrived may be charged.
           const charged = answerBytes && (interruptionReason !== null || readFullTelemetry().estimatedCostUsd !== 0)
           const mayCost = charged ? { mayBeCharged: true } : {}
-          if (interruptionReason === null) return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...mayCost }
+          if (interruptionReason === null) {
+            const untranslatable = adapterOutcome === 'no_answer' && sellerStream === 'other'
+            return { ...dispatchFailure(responseForClient.statusCode, {}, ''), emptyAnswer: true, ...(untranslatable ? { untranslatable } : {}), ...mayCost }
+          }
           // The seller said it failed, or cut its stream off: that is its own failure, like a dropped connection.
           const message = streamFailureDescription(interruptionReason)
           const failed = adaptPeerResponse({ requestId: requestForPeer.requestId, statusCode: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from(message) })
@@ -7534,7 +7547,7 @@ export class BuyerProxy {
       )
 
       // The usual seller of a request that tried one early is still to be asked: the client got nothing yet.
-      if (probe) return { ...failureResult, ...(streamStarted ? { streamBegan: true } : {}), ...(answerBytes ? { mayBeCharged: true } : {}) }
+      if (probe) return { ...failureResult, ...(streamStarted ? { streamBegan: true } : {}), ...(answerBytes || mayStillBeCharged(err) ? { mayBeCharged: true } : {}) }
 
       // Once the seller started streaming, never fall back to another seller even if native
       // HTTP headers were still staged waiting for the first payload byte.

@@ -8,7 +8,7 @@ import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClien
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
-import { faultCodeOf } from './errors.js';
+import { faultCodeOf, mayStillBeCharged } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
@@ -73,7 +73,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false), holdTopUps: vi.fn(() => () => {}), refuseTopUp: vi.fn() },
+    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false), isRequestCovered: vi.fn(() => false), holdTopUps: vi.fn(() => () => {}), refuseTopUp: vi.fn() },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -897,6 +897,33 @@ describe('BuyerRequestHandler seller timing', () => {
     // The payment took too long, not the seller.
     expect(await failed).toBe('buyer payment-wait-timeout after 5000');
     expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+
+  it('says when a request that failed may still be charged for: only a paid one that went out unanswered', async () => {
+    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const cases: Array<[string, boolean, { pricing?: typeof free; answers?: SerializedHttpResponse; throws?: boolean; covered?: boolean; controlPlane?: boolean }]> = [
+      ['paid', true, {}],
+      ['free', false, { pricing: free }],
+      ['covered by a free allowance', false, { covered: true }],
+      ['control plane', false, { controlPlane: true }],
+      ['never sent', false, { throws: true }],
+      ['answered with a 402 whose payment is not acknowledged', false, { answers: sellerWantsPayment }],
+    ];
+    for (const [name, charged, { pricing, answers, throws, covered, controlPlane }] of cases) {
+      const { handler, handle402, negotiator, sendProxyRequest } = makeHandler([]);
+      negotiator.bpm.isRequestCovered.mockReturnValue(covered === true);
+      sendProxyRequest.mockImplementation((request, onResponse) => {
+        if (throws) throw new Error('connection closed');
+        if (answers) after(50, answers)(request, onResponse);
+      });
+      handle402.mockImplementation(() => new Promise(() => {}));
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new Error('no answer in time')), 5_000);
+      const failed = handler.sendRequest(chatPeer(pricing), chatRequest(), undefined, { signal: controller.signal, noNewReserve: true, ...(controlPlane ? { controlPlane } : {}) })
+        .catch((error: unknown) => mayStillBeCharged(error));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await failed, name).toBe(charged);
+    }
   });
 
   it('returns a reserve 429 at once to a request that may not open a reserve', async () => {

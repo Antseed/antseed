@@ -5,6 +5,7 @@ import { ConnectionState } from '@antseed/protocol/connection-state';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { mayStillBeCharged } from './errors.js';
 import { BuyerRequestHandler } from './buyer-request-handler.js';
 import { CHANNEL_STATUS, type BuyerChannelStore, type StoredChannel } from './channel-store-types.js';
 import type { BuyerConnection } from './interfaces.js';
@@ -104,9 +105,10 @@ describe('BuyerPaymentManager top-up hold', () => {
     const { manager, mux, sent } = await sessionSignedUpTo(1_000n);
     const channelId = manager.getActiveSession(SELLER)!.sessionId;
     let signed = 1_000n;
-    /** Without a `requestId` the seller asks for headroom and names no request. */
-    const deliver = async (cost: bigint, requestId?: string): Promise<void> => {
-      if (requestId) manager.recordDeliveredResponse(SELLER, requestId, { costUsdc: cost });
+    let failure: unknown;
+    /** Without a `requestId` the seller asks for headroom and names no request. Not `received`: the buyer got no answer. */
+    const deliver = async (cost: bigint, requestId?: string, received = true): Promise<void> => {
+      if (requestId && received) manager.recordDeliveredResponse(SELLER, requestId, { costUsdc: cost });
       const accepted = signed;
       signed += cost;
       await manager.handleNeedAuth(SELLER, {
@@ -145,7 +147,7 @@ describe('BuyerPaymentManager top-up hold', () => {
         { peerId: SELLER, providers: ['openai'], providerPricing: { openai: { defaults: pricing } } } as never,
         { requestId: 'early', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"model":"k3","stream":true}') },
         { onResponseStart: () => {}, onResponseChunk: () => {} }, options,
-      ).then(({ statusCode }) => statusCode, (error: Error) => error.message);
+      ).then(({ statusCode }) => statusCode, (error: Error) => { failure = error; return error.message; });
       while (!wire) await new Promise((resolve) => setTimeout(resolve, 0));
       const [, respond, chunk] = wire;
       return {
@@ -156,7 +158,7 @@ describe('BuyerPaymentManager top-up hold', () => {
         end: () => chunk({ requestId: 'early', data: new TextEncoder().encode('data: [DONE]\n\n'), done: true }),
       };
     };
-    return { manager, deliver, topUps, send };
+    return { manager, deliver, topUps, send, failure: () => failure };
   };
 
   it('never tops up for a request that may lock nothing more, also after it was answered or given up', async () => {
@@ -180,6 +182,17 @@ describe('BuyerPaymentManager top-up hold', () => {
       await deliver(1_000n, 'early');
       expect(topUps(), ending).toBe(1);
     }
+  });
+
+  it('says that a request given up before its answer may still be charged for, as the seller\'s later NeedAuth is paid', async () => {
+    const { deliver, topUps, send, failure } = await payingSession();
+    const controller = new AbortController();
+    const early = await send({ noNewReserve: true, signal: controller.signal });
+    controller.abort(new Error('no answer in time'));
+    expect(await early.answer).toBe('Request early aborted');
+    expect(mayStillBeCharged(failure())).toBe(true);
+    await deliver(5_000n, 'early', false);
+    expect(topUps()).toBe(0);
   });
 
   it('tops up for other requests while one that may lock nothing more waits', async () => {

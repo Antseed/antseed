@@ -37,7 +37,7 @@ import {
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
-import { buyerFault, newReserveRefused, peerFault } from './errors.js';
+import { buyerFault, markMayStillBeCharged, newReserveRefused, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 import {
   WORKER_ASSIGN_PATH,
@@ -911,6 +911,8 @@ export class BuyerRequestHandler {
           return { answer: await executeRequest(), session };
         } catch (error) {
           if (session) this._deps.negotiator?.bpm?.recordWorkerDelivery(peer.peerId, plainReq.requestId, null);
+          // The seller's claim for it can still be paid (see endPaidRequest), so the caller must know.
+          if (negotiator && bpm && attemptSent && !bpm.isRequestCovered(peer.peerId, req.requestId)) markMayStillBeCharged(error);
           throw error;
         }
       };

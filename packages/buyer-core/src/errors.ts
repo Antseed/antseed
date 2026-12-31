@@ -80,4 +80,14 @@ export function faultCodeOf(err: unknown, depth = 0): AntseedErrorCode | null {
   return null;
 }
 
+/** Marks the error of a paid request that reached the seller and got no whole answer. */
+export function markMayStillBeCharged(err: unknown): void {
+  if (err instanceof Error) (err as Error & { mayStillBeCharged?: boolean }).mayStillBeCharged = true;
+}
+
+/** Whether the seller may still charge for the request that failed with this error: it can finish the answer all the same. */
+export function mayStillBeCharged(err: unknown): boolean {
+  return (err as { mayStillBeCharged?: unknown } | null)?.mayStillBeCharged === true;
+}
+
 const ANTSEED_ERROR_CODES: ReadonlySet<AntseedErrorCode> = new Set(ERROR_CODES);

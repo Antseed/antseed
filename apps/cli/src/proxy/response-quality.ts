@@ -264,8 +264,12 @@ function carriesNoAnswer(event: Json): boolean {
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
 
+function isAnthropicStreamType(type: unknown): boolean {
+  return typeof type === 'string' && ANTHROPIC_STREAM_EVENTS.has(type)
+}
+
 function isAnthropicStreamEvent(event: Json): boolean {
-  return typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])
+  return isAnthropicStreamType(event['type'])
 }
 
 /**
@@ -274,7 +278,7 @@ function isAnthropicStreamEvent(event: Json): boolean {
  * the name every SSE event has by default, says nothing of its data.
  */
 function typeFromEventName(name: string): string | null {
-  return name === 'ping' || name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || isStreamErrorType(name) ? name : null
+  return name === 'ping' || name.startsWith('response.') || isAnthropicStreamType(name) || isStreamErrorType(name) ? name : null
 }
 
 /** Maps one provider reason onto the fixed set. */
@@ -450,6 +454,8 @@ type LineReading = {
   unread: boolean
   /** One of them does more than frame the stream, or is no JSON object at all. */
   beyondFraming: boolean
+  /** One of them is an event that begins the answer, as `feedEvent` judges one sent on its own. */
+  answerEvent: boolean
   /** One of them is an event of an Anthropic message stream. */
   anthropicStream: boolean
   choices: ChatChoices
@@ -616,6 +622,7 @@ export class SseStreamTracker {
           error: false,
           unread: false,
           beyondFraming: false,
+          answerEvent: false,
           anthropicStream: false,
           choices,
           content: new AnswerContent(choices),
@@ -703,6 +710,8 @@ export class SseStreamTracker {
       this.choices.merge(lines.choices)
       this.anthropicStream ||= lines.anthropicStream
       this.ended ||= lines.ended || lines.unread
+      // The lines are gone now: an answer that began in them, with no error in them or before, has begun for good.
+      if (!this.hasError && (lines.content.answered || lines.unread || (lines.answerEvent && !FRAMING_EVENTS.has(name)))) this.sawAnswerEvent = true
       return
     }
     if (pending?.kind === 'overflow') {
@@ -774,6 +783,7 @@ export class SseStreamTracker {
       return false
     }
     lines.parsedAny = true
+    if (!carriesNoAnswer(event) && !endsStream(event)) lines.answerEvent = true
     if (isStreamError(event)) lines.error = true
     if (isAnthropicStreamEvent(event)) lines.anthropicStream = true
     if (endsStream(event)) lines.ended = true
@@ -839,7 +849,7 @@ export class SseStreamTracker {
       return
     }
     if (type !== null) {
-      if (ANTHROPIC_STREAM_EVENTS.has(type)) this.anthropicStream = true
+      if (isAnthropicStreamType(type)) this.anthropicStream = true
       if (type.startsWith('response.')) this.content.recognised = true
       if (type !== 'response.created' && type !== 'response.in_progress' && type !== 'message_start') {
         this.content.answered = true
