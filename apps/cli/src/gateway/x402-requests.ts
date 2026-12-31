@@ -8,6 +8,7 @@ import { effectiveKeyLimits } from './accounting.js'
 import { errorMessage } from './errors.js'
 import { hasSpendLimits } from './limits.js'
 import { parseUsdToUsdc } from './money.js'
+import { resolvePolicy } from './policy-resolver.js'
 import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import type { GatewayServerOptions } from './server.js'
@@ -198,6 +199,12 @@ export class X402Requests {
     if (!buysAnswers(this._store, this._config.keyId)) throw new Error('the key that requests are sold with is not active, or has no spend limit')
   }
 
+  /** What an answer is for sale under: this file, and the routing policy that its key has now. Throws when the key can't buy answers. */
+  private _terms(): string {
+    this._checkKey()
+    return canonicalHash([this._config, resolvePolicy(this._store, { keyId: this._config.keyId }).policy])
+  }
+
   /** The price of a request, or why it is not sold. */
   private _quote(headers: http.IncomingHttpHeaders, body: unknown): Quote | NotSold {
     // These would have no effect: a sold request goes on without its client's headers.
@@ -257,11 +264,13 @@ export class X402Requests {
     // Without it, one payer could leave any number of answers unpaid.
     if (!payer) throw new Error('Facilitator /verify names no payer')
     sale.payer = payer
-    const answerId = this._store.findUnpaidAnswer(payer, requestHash) ?? await this._makeAnswer(sale, quote.body, res, gateway)
+    const answerId = await this._getAnswer(sale, quote.body, res, gateway)
     if (answerId === null) return null
     // Its answer waits for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
-    return this._settleAndRespond(sale, this._store.startAnswerPayment(answerId, paymentId, requestBytes, this._config.facilitator, requirements), res, gateway)
+    // The key and its routing policy can have changed while a seller worked.
+    const sold = this._store.startAnswerPayment(answerId, this._terms(), paymentId, requestBytes, this._config.facilitator, requirements)
+    return this._settleAndRespond(sale, sold, res, gateway)
   }
 
   /** Settles the payment of a sale, if it has not settled yet, and sends the answer that is kept for it. Returns what `_deliver` does. */
@@ -282,14 +291,16 @@ export class X402Requests {
     return null
   }
 
-  /** Gets the answer to a sold request, and returns its ID in the store. Null once the client is told why there is none. */
-  private async _makeAnswer(sale: Sale, request: Buffer, res: http.ServerResponse, gateway: Gateway): Promise<number | null> {
+  /** Gets the answer to a sold request, unless one waits for its payer, and returns its ID in the store. Null once the client is told why there is none. */
+  private async _getAnswer(sale: Sale, request: Buffer, res: http.ServerResponse, gateway: Gateway): Promise<number | null> {
     const { payer, requestHash } = sale
     // Nobody would pay for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
-    this._checkKey()
+    const terms = this._terms()
+    const waiting = this._store.findUnpaidAnswer(payer, requestHash, terms)
+    if (waiting !== null) return waiting
     const others = [...this._sales.values()].filter((other) => other.answering && other.payer === payer)
-    if (others.length + this._store.countUnpaidAnswers(payer) >= MAX_UNPAID_ANSWERS) {
+    if (others.length + this._store.countUnpaidAnswers(payer, terms) >= MAX_UNPAID_ANSWERS) {
       sendError(res, 429, 'rate_limit_error', 'too_many_unpaid_requests', `This payer has ${MAX_UNPAID_ANSWERS} other requests that are not paid for. Wait for them, or send one again to pay for it.`)
       return null
     }
@@ -302,7 +313,7 @@ export class X402Requests {
       res.writeHead(status, { 'content-type': headers['content-type'] ?? 'application/json' }).end(body)
       return null
     }
-    const answerId = this._store.insertUnpaidAnswer(payer, requestHash, body)
+    const answerId = this._store.insertUnpaidAnswer(payer, requestHash, terms, body)
     sale.answering = false
     return answerId
   }

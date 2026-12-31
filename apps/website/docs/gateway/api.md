@@ -369,9 +369,9 @@ Allow only sellers you trust, because a seller reports the tokens it bills.
 
 The key needs a spend limit, because a seller is paid before you are. Without an active key that has one, clients get a `503` and are not asked to pay.
 
-If the first attempt to settle a payment is refused, its client doesn't get the answer. For a day, the same payer can still buy it with another payment. If the outcome of an attempt is unknown, the answer stays with that payment, even if the payment is refused later. Another payment then buys a new answer, which costs you again.
+If the first attempt to settle a payment is refused, its client doesn't get the answer. For a day, the same payer can still buy it with another payment, as long as the file below and the key's routing policy stay the same. If the outcome of an attempt is unknown, the answer stays with that payment, even if the payment is refused later. Another payment then buys a new answer, which costs you again.
 
-A payer with four unpaid answers gets no more. Each counts for a day, or for ten minutes if the outcome of its payment is unknown. But one client can have many Canton parties, so only the key's limit bounds what unpaid and failed answers can cost you.
+A payer with four unpaid answers gets no more. Each counts for as long as it can still be bought, or for ten minutes if the outcome of its payment is unknown. But one client can have many Canton parties, so only the key's limit bounds what unpaid and failed answers can cost you.
 
 Leave room in that limit. Each request [holds](/docs/gateway/budgets#how-spend-is-counted) the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) until a minute after it ends, so a limit of $5 is enough for about 16 at once.
 

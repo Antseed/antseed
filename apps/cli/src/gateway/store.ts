@@ -836,31 +836,31 @@ export class GatewayStore {
   }
 
   /** The ID of an answer from the last day that waits for its payer to pay for it. */
-  findUnpaidAnswer(payer: string, requestHash: string): number | null {
-    const id = this._stmt('SELECT id FROM sold_answers WHERE payer = ? AND request_hash = ? AND created_at >= ? AND payment_id IS NULL LIMIT 1')
-      .pluck().get(payer, requestHash, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
+  findUnpaidAnswer(payer: string, requestHash: string, termsHash: string): number | null {
+    const id = this._stmt('SELECT id FROM sold_answers WHERE payer = ? AND request_hash = ? AND terms_hash = ? AND created_at >= ? AND payment_id IS NULL LIMIT 1')
+      .pluck().get(payer, requestHash, termsHash, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
     return id ?? null
   }
 
   /** How many answers of the last day a payer has not paid for, as far as the gateway knows. */
-  countUnpaidAnswers(payer: string): number {
+  countUnpaidAnswers(payer: string, termsHash: string): number {
     return this._count(`
       SELECT COUNT(*) AS count FROM sold_answers
-      WHERE payer = ? AND created_at >= ? AND transaction_id IS NULL AND (payment_id IS NULL OR sent_at >= ?)
-    `, payer, this._now() - SOLD_REQUEST_TTL_MS, this._now() - PAYMENT_OPEN_MS)
+      WHERE payer = ? AND terms_hash = ? AND created_at >= ? AND transaction_id IS NULL AND (payment_id IS NULL OR sent_at >= ?)
+    `, payer, termsHash, this._now() - SOLD_REQUEST_TTL_MS, this._now() - PAYMENT_OPEN_MS)
   }
 
-  insertUnpaidAnswer(payer: string, requestHash: string, answer: Buffer): number {
-    return Number(this._stmt('INSERT INTO sold_answers (payer, request_hash, created_at, answer) VALUES (?, ?, ?, ?)')
-      .run(payer, requestHash, this._now(), answer).lastInsertRowid)
+  insertUnpaidAnswer(payer: string, requestHash: string, termsHash: string, answer: Buffer): number {
+    return Number(this._stmt('INSERT INTO sold_answers (payer, request_hash, terms_hash, created_at, answer) VALUES (?, ?, ?, ?, ?)')
+      .run(payer, requestHash, termsHash, this._now(), answer).lastInsertRowid)
   }
 
-  /** Keeps an unpaid answer for this payment alone, before that is sent to be settled. */
-  startAnswerPayment(answerId: number, paymentId: string, requestBytes: number, facilitator: string, requirements: PaymentRequirements): SoldRequestRecord {
-    this._stmt('UPDATE sold_answers SET payment_id = ?, request_bytes = ?, facilitator = ?, requirements = ?, sent_at = ? WHERE id = ? AND payment_id IS NULL')
-      .run(paymentId, requestBytes, facilitator, JSON.stringify(requirements), this._now(), answerId)
+  /** Keeps an unpaid answer for this payment alone, before that is sent to be settled. Throws if it is no longer for sale under these terms. */
+  startAnswerPayment(answerId: number, termsHash: string, paymentId: string, requestBytes: number, facilitator: string, requirements: PaymentRequirements): SoldRequestRecord {
+    this._stmt('UPDATE sold_answers SET payment_id = ?, request_bytes = ?, facilitator = ?, requirements = ?, sent_at = ? WHERE id = ? AND terms_hash = ? AND payment_id IS NULL')
+      .run(paymentId, requestBytes, facilitator, JSON.stringify(requirements), this._now(), answerId, termsHash)
     const sold = this.getSoldRequest(paymentId)
-    if (!sold) throw new Error('another payment buys this answer')
+    if (!sold) throw new Error('another payment buys this answer, or the routing policy has changed since it was made')
     return sold
   }
 

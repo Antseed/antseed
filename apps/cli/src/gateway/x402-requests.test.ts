@@ -448,6 +448,50 @@ test('an answer that is not paid for is not sent, and waits a day for another pa
   assert.equal(logged.at(-1), 'gateway got no payment for an answer: payer=carol first second')
 })
 
+test('an answer is sold only under the file and routing policy that it was made under', async (t) => {
+  const { store, key, answers, logged, served, settled, restart, ask } = await sell(t)
+  const { settle } = answers
+  const refuse: Answer = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_insufficient_funds', transaction: '' })
+  answers.settle = refuse
+  for (const index of [1, 2, 3, 4]) assert.equal((await ask(`alice-${index}`, request(index))).status, 402)
+  // Nobody knows whether this one settled.
+  answers.settle = (res) => res.destroy()
+  assert.equal((await ask('bob-1')).status, 503)
+  answers.settle = settle
+  store.updateKey(key.id, { routingPolicy: { allowedModels: ['glm-5'] } })
+  assert.equal((await ask('alice-5', request(1))).status, 503)
+  assert.match(logged.at(-1)!, /not allowed/)
+  store.updateKey(key.id, { routingPolicy: null, expiresAt: 1 })
+  assert.equal((await ask('alice-5', request(1))).status, 503)
+  assert.match(logged.at(-1)!, /not active/)
+  assert.deepEqual([served.length, settled.length], [5, 5])
+  // A payment that was sent before is no new sale.
+  assert.equal((await ask('bob-1')).answer.id, 5)
+  // The four that wait are not for sale now, so they do not keep their payer from another one.
+  store.updateKey(key.id, { routingPolicy: { allowedModels: ['glm-5', 'deepseek-v4-flash'] }, expiresAt: null })
+  assert.equal((await ask('alice-5', request(1))).answer.id, 6)
+  store.updateKey(key.id, { routingPolicy: null })
+  await restart({ maxOutputTokens: 1999 })
+  assert.equal((await ask('alice-6', request(1))).answer.id, 7)
+  await restart()
+  assert.equal((await ask('alice-7', request(1))).answer.id, 1)
+  assert.equal(served.length, 7)
+  // The policy or the key changes while a seller works on the answer.
+  const { buyer } = answers
+  for (const change of [{ routingPolicy: { allowedModels: ['deepseek-v4-flash'] } }, { limits: NO_LIMITS }]) {
+    const sent = settled.length
+    answers.buyer = (...args) => {
+      store.updateKey(key.id, change)
+      return buyer(...args)
+    }
+    assert.equal((await ask('carol-1', request(9))).status, 503)
+    assert.equal(settled.length, sent)
+    answers.buyer = buyer
+    store.updateKey(key.id, { limits: LIMITS })
+  }
+  assert.equal((await ask('carol-1', request(9))).answer.id, 9)
+})
+
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
   const { facilitatorUrl, paid, answers, served, restart, ask } = await sell(t)
   const { settle } = answers
@@ -583,15 +627,15 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   assert.equal((await first).status, 200)
   // Nor do two payments share an answer, whichever gateway process sends them.
   const [requirements] = (await ask(null)).required!.accepts
-  const answerId = store.insertUnpaidAnswer('dave', 'request', Buffer.from('{}'))
-  store.startAnswerPayment(answerId, 'dave-1', 2, facilitatorUrl, requirements!)
-  assert.throws(() => store.startAnswerPayment(answerId, 'dave-2', 2, facilitatorUrl, requirements!), /another payment buys this answer/)
+  const answerId = store.insertUnpaidAnswer('dave', 'request', 'terms', Buffer.from('{}'))
+  store.startAnswerPayment(answerId, 'terms', 'dave-1', 2, facilitatorUrl, requirements!)
+  assert.throws(() => store.startAnswerPayment(answerId, 'terms', 'dave-2', 2, facilitatorUrl, requirements!), /another payment buys this answer/)
   // A payment that has settled stays, also when the ledger refuses it once more.
   store.settleAnswerPayment('dave-1', 'update-of-dave-1')
   store.cancelAnswerPayment('dave-1')
   assert.equal(store.getSoldRequest('dave-1')!.transaction, 'update-of-dave-1')
   // A payment is not sent once another gateway has freed its answer.
-  store.startAnswerPayment(store.insertUnpaidAnswer('erin', 'request', Buffer.from('{}')), 'erin-1', 2, facilitatorUrl, requirements!)
+  store.startAnswerPayment(store.insertUnpaidAnswer('erin', 'request', 'terms', Buffer.from('{}')), 'terms', 'erin-1', 2, facilitatorUrl, requirements!)
   store.incrementAnswerPaymentAttempts('erin-1')
   assert.equal(store.cancelAnswerPayment('erin-1'), true)
   assert.throws(() => store.incrementAnswerPaymentAttempts('erin-1'), /buys no answer any more/)
