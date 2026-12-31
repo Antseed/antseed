@@ -188,6 +188,7 @@ import {
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict, type SseStreamSummary } from './response-quality.js'
+import { SseStart } from './sse-start.js'
 import { HELD_STREAM_LIMIT, StreamEndHold } from './stream-end-hold.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -6734,6 +6735,8 @@ export class BuyerProxy {
     // Holds back the end of a completion stream until it is known how it ended: apps stop reading there. Set for any
     // stream when the client asked for it (`ANTSEED_HOLD_STREAM_END_HEADER`).
     let endHold = null as StreamEndHold | null
+    // Set while a native completion stream sent with another content type has had no event: apps read it as SSE all the same.
+    let sseStart = null as SseStart | null
     let holdKeepalive: ReturnType<typeof setInterval> | undefined
     // Asked once the seller's stream has ended, before the adapter ends the client's; answered once.
     let droppedAnswer: boolean | undefined
@@ -6784,6 +6787,19 @@ export class BuyerProxy {
       res.write(Buffer.from(endHold ? endHold.push(bytes, holdAsked ? failure : undefined) : bytes))
       clientTracker?.feed(bytes)
     }
+    // What a seller sent in its client's own protocol. From its first event on, a stream with another content type is
+    // judged, and its end held back, like any other.
+    const passNative = (bytes: Uint8Array): void => {
+      const found = sseStart?.push(bytes)
+      if (!found) return writeToClient(bytes)
+      writeToClient(found.before)
+      if (!found.events || !stream.start || !requestProtocol) return
+      sseStart = null
+      stream.start.tracker = new SseStreamTracker(streamContentType(undefined), requestProtocol)
+      stream.start.tracker.feed(found.events)
+      endHold = new StreamEndHold(requestProtocol, undefined, false, false)
+      writeToClient(found.events)
+    }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
@@ -6833,6 +6849,7 @@ export class BuyerProxy {
                 ? new StreamEndHold(requestProtocol)
                 : new StreamEndHold(requestProtocol, undefined, false, streamResponseAdapter !== null)
             }
+            else if (requestProtocol && streamsAnswer && isCompletion) sseStart = new SseStart()
             if (holdAsked && endHold) {
               const hold = endHold
               // Only whole events are passed on, so a comment never lands inside one.
@@ -6848,7 +6865,8 @@ export class BuyerProxy {
             } else {
               pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             }
-            writeToClient(adaptedStartResponse.body, unexplainedFailure())
+            if (streamResponseAdapter) writeToClient(adaptedStartResponse.body, unexplainedFailure())
+            else passNative(adaptedStartResponse.body)
             if (dropped) for (const chunk of failDroppedAnswer(startResponse.body)) writeToClient(chunk.data, unexplainedFailure())
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
@@ -6858,7 +6876,7 @@ export class BuyerProxy {
             // Read first: the adapter writes the client's end on the last chunk.
             started.tracker.feed(chunk.data)
             if (!streamResponseAdapter) {
-              writeToClient(chunk.data)
+              passNative(chunk.data)
             } else {
               // Asked before the adapter reads the chunk: the seller's end in it would end the client's stream too.
               const dropped = chunk.done ? adapterDroppedAnswer() : started.tracker.droppedSoFar()
@@ -6868,6 +6886,7 @@ export class BuyerProxy {
           },
         }, nodeRequestOptions)
 
+        if (sseStart) writeToClient(sseStart.flush())
         const started = stream.start
         const streamed = started !== null
 
@@ -7158,6 +7177,7 @@ export class BuyerProxy {
       const hadSentHeaders = res.headersSent
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
+        if (sseStart) writeToClient(sseStart.flush())
         const hitBufferLimit = faultCode === 'buyer-stream-limit'
         // A connection lost after the client had a terminal answer (from the adapter: `completed`,
         // `incomplete` or `no_answer`; from the seller itself: its protocol's last frame) did not

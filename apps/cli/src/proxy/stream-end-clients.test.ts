@@ -80,15 +80,23 @@ test('an app that stops reading at the last event sees a stream that failed afte
   const dir = await mkdtemp(join(tmpdir(), 'antseed-stream-end-'))
   let seller: Protocol = 'openai-chat-completions'
   let after: string | null = null
+  let contentType = 'text/event-stream'
+  // Sent in place of the answer, one event per chunk.
+  let events: string[] | null = null
   const proxy = new BuyerProxy({
     port: 0,
     dataDir: join(dir, 'buyer'),
     node: {
       router: { allowsPeerForPolicy: () => true, onResult: () => {} },
       sendRequestStream: async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
-        const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+        const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': contentType }, body: new Uint8Array() }
         const { text, end } = PROTOCOLS[seller]
         callbacks.onResponseStart?.(head, { streaming: true })
+        if (events) {
+          for (const data of events) callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(data), done: false })
+          callbacks.onResponseChunk?.({ requestId: sent.requestId, data: new Uint8Array(), done: true })
+          return { ...head, body: Buffer.from(events.join('')) }
+        }
         callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(text), done: false })
         callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(end), done: false })
         if (after !== null) {
@@ -135,7 +143,8 @@ test('an app that stops reading at the last event sees a stream that failed afte
   await systemProxy.start()
 
   type Send = (path: string, length: number, onResponse: (res: http.IncomingMessage) => void) => http.ClientRequest
-  const headers = (length: number) => ({ 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': length })
+  let hold = false
+  const headers = (length: number) => ({ 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': length, ...(hold ? { 'x-antseed-hold-stream-end': '1' } : {}) })
   const ways: Record<string, Send> = {
     'the buyer proxy': (path, length, onResponse) => http.request({ host: '127.0.0.1', port: buyerPort, path, method: 'POST', headers: headers(length) }, onResponse),
     'the gateway': (path, length, onResponse) => http.request({ host: '127.0.0.1', port: gatewayPort, path, method: 'POST', headers: { ...headers(length), authorization: `Bearer ${secret}` } }, onResponse),
@@ -160,7 +169,39 @@ test('an app that stops reading at the last event sees a stream that failed afte
             })
           }
         }
+        for (contentType of ['text/plain', 'application/json']) {
+          for (const then of [null, '']) {
+            await t.test(`${way}: ${from} sent as ${contentType} by a seller that ${then === null ? 'closes' : 'stalls until the timeout'}`, async () => {
+              seller = from
+              after = then
+              const { path, last } = PROTOCOLS[from]
+              const body = JSON.stringify(from === 'openai-responses'
+                ? { model: 'open-model', stream: true, input: 'hi' }
+                : { model: 'open-model', stream: true, max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] })
+              const { finished, text } = await readToTheEnd((onResponse) => send(path, Buffer.byteLength(body), onResponse), last, body)
+              assert.match(text, /an answer/)
+              assert.equal(finished, then === null)
+            })
+          }
+        }
+        contentType = 'text/event-stream'
       }
+      for (hold of [false, true]) {
+        await t.test(`${way}: two choices, one of which ends while the other goes on${hold ? ', held' : ''}`, async () => {
+          const choices = (...parts: Array<[index: number, content: string, finish: string | null]>) =>
+            `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'open-model', choices: parts.map(([index, content, finish]) => ({ index, delta: { content }, finish_reason: finish })) })}\n\n`
+          seller = 'openai-chat-completions'
+          events = [choices([0, 'a', null], [1, 'A', null]), choices([0, '', 'stop'], [1, 'B', null]), choices([1, 'C', null]), choices([1, '', 'stop']), 'data: [DONE]\n\n']
+          const { path, last } = PROTOCOLS[seller]
+          const body = JSON.stringify({ model: 'open-model', stream: true, n: 2, messages: [{ role: 'user', content: 'hi' }] })
+          const { finished, text } = await readToTheEnd((onResponse) => send(path, Buffer.byteLength(body), onResponse), last, body)
+          events = null
+          assert.equal(finished, true)
+          const parts = [...text.matchAll(/"index":(\d),"delta":\{"content":"(\w*)"/g)]
+          assert.deepEqual([0, 1].map((index) => parts.filter((part) => part[1] === String(index)).map((part) => part[2]).join('')), ['a', 'ABC'])
+        })
+      }
+      hold = false
     }
   } finally {
     await systemProxy.stop()

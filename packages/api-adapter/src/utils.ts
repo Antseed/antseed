@@ -986,10 +986,14 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
 /** The message of an error that says nothing itself. */
 export const UPSTREAM_ERROR = 'Upstream error';
 
-/** What an error body in any of the standards says in words, also in a list of errors; null when it says nothing. */
+/**
+ * What an error body in any of the standards says in words; null when it says nothing. The places the standards give
+ * a message come first, then any text in a list or an error within the error.
+ */
 export function errorText(parsed: Record<string, unknown>): string | null {
   const { error, message } = parsed;
-  return typeof error === 'string' ? textOf(message) ?? textOf(error) : textOf(error) ?? textOf(message);
+  const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
+  return textOf(direct, 0) ?? textOf(message, 0) ?? textOf(error) ?? textOf(message);
 }
 
 /** A text, the `message` of an object or of the `error` it wraps, or those of a list, up to three levels down. */

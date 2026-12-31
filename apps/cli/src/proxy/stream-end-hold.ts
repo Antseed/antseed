@@ -44,8 +44,8 @@ function isFinished(choice: Json): boolean {
 
 /**
  * Passes a stream on to a client of `protocol` event by event, and holds back its end, with all that comes after,
- * until its reader knows how the stream went on. Of a chat answer with several choices, those that go on pass while
- * the end of another is held. The client is told of one failure at most, and nothing after it. Line breaks come out as
+ * until its reader knows how the stream went on. Of a chat answer with several choices, those of which nothing is held
+ * go on passing while the end of another is. The client is told of one failure at most, and nothing after it. Line breaks come out as
  * LF; `rewrite` gives each event as the client gets it, from its text and its fields as they were read (`whole`: its
  * data as one object). An event whose JSON is broken is a failure, unless the client skips it or `failsOnBroken` is
  * false: it then passes on as it is. With `tellsFailures` false, only the seller's own error events tell the client of
@@ -68,8 +68,8 @@ export class StreamEndHold {
   private readonly decoder = new TextDecoder()
   /** The end of the whole stream is held back. */
   private ended = false
-  /** The choices of a chat answer whose end is held back, by their index. */
-  private readonly endedChoices = new Set<unknown>()
+  /** The choices of a chat answer in an event that is held back, by their index: all that follows of them waits too. */
+  private readonly heldChoices = new Set<unknown>()
   private held = ''
 
   constructor(
@@ -97,20 +97,22 @@ export class StreamEndHold {
         return out + this.fail(SELLER_DID_NOT_FINISH)
       }
       if (ending === 'end') this.ended = true
-      if (ending === 'choices') for (const choice of choicesOf(whole!).filter(isFinished)) this.endedChoices.add(choice['index'] ?? 0)
-      const holding = this.scanner.dropComments = this.ended || this.endedChoices.size > 0
+      const holding = this.scanner.dropComments ||= ending === 'end' || ending === 'choices'
       if (!holding || (ending === null && whole && this.goesOn(whole))) out += this.rewrite(block, event, whole)
-      else if (event) this.held += this.rewrite(block, event, whole)
+      else if (event) {
+        this.held += this.rewrite(block, event, whole)
+        for (const choice of whole ? choicesOf(whole) : []) this.heldChoices.add(choice['index'] ?? 0)
+      }
     }
     if (this.held.length + this.scanner.pendingLength <= MAX_HELD_CHARS) return out
     this.overflowed = true
     return out + this.fail(HELD_STREAM_LIMIT)
   }
 
-  /** Whether an event is only of choices whose end is not held back. */
+  /** Whether an event is only of choices of which nothing is held back. */
   private goesOn(event: Json): boolean {
     const choices = choicesOf(event)
-    return !this.ended && choices.length > 0 && choices.every((choice) => !this.endedChoices.has(choice['index'] ?? 0))
+    return !this.ended && choices.length > 0 && choices.every((choice) => !this.heldChoices.has(choice['index'] ?? 0))
   }
 
   /** The stream ended well: what was held back, and a last event that was not complete. */

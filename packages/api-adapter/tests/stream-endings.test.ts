@@ -295,6 +295,21 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     expect(adapter.failedUnexplained()).toBe(false);
   });
 
+  // The places the standards give a message come before any text found deeper in an error.
+  it.each([
+    { error: ['server_error'], message: 'invalid input' },
+    { error: { error: 'server_error' }, message: 'invalid input' },
+    { error: { message: ['server_error'] }, message: 'invalid input' },
+    { error: { message: 'invalid input', error: 'server_error' }, message: 'server_error' },
+    { error: 'server_error', message: 'invalid input' },
+  ])('tells the message of %j', (error) => {
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
+    const text = adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame(error)), done: false }).map((chunk) => decoder.decode(chunk.data)).join('');
+    expect(text).toContain('"message":"invalid input"');
+    expect(text).not.toContain('"message":"server_error');
+    expect(adapter.failedUnexplained()).toBe(false);
+  });
+
   it('reports a failure before any output', () => {
     EXPECT_FAILED[to](translate(from, to, [RELAY_ERROR_FRAME]), 'terminated');
   });

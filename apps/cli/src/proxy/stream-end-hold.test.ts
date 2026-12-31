@@ -67,6 +67,29 @@ test('a chat answer with several choices goes on while the end of one is held', 
   assert.equal(hold.release(), choice(1, '', 'stop') + choice(1, 'late') + choice(0, '', 'stop') + 'data: [DONE]\n\n' + choice(2, 'e'))
 })
 
+test('no choice of a chat answer changes its order when one event ends a choice and carries another on', () => {
+  const chunk = (...choices: Array<[index: number, content: string, finish?: string]>) =>
+    `data: ${JSON.stringify({ choices: choices.map(([index, content, finish = null]) => ({ index, delta: { content }, finish_reason: finish })) })}\n\n`
+  const first = chunk([0, 'a'], [1, 'A'])
+  const mixed = chunk([0, '', 'stop'], [1, 'B'])
+  const rest = chunk([1, 'C']) + chunk([1, '', 'stop']) + 'data: [DONE]\n\n'
+  for (const size of [1, 10_000]) {
+    const push = (hold: StreamEndHold, text: string): string => {
+      let out = ''
+      for (let at = 0; at < text.length; at += size) out += hold.push(Buffer.from(text.slice(at, at + size)))
+      return out
+    }
+    const whole = new StreamEndHold('openai-chat-completions')
+    // A choice of which nothing is held goes on; once an event that waits has a part of it, so does all that follows.
+    assert.equal(push(whole, first + mixed + chunk([2, 'x'])), first + chunk([2, 'x']))
+    assert.equal(push(whole, chunk([1, 'C'], [2, 'y']) + chunk([2, 'z']) + rest), '')
+    assert.equal(whole.release(), mixed + chunk([1, 'C'], [2, 'y']) + chunk([2, 'z']) + rest)
+    const failed = new StreamEndHold('openai-chat-completions', undefined, false, false)
+    assert.equal(push(failed, first + mixed + chunk([1, 'C'])), first)
+    assert.equal(failed.fail({ code: 'c', message: 'it failed' }), '')
+  }
+})
+
 test('a hold that tells of no failure itself passes on only what the seller says of one', () => {
   const error = 'data: {"error":{"message":"refused"}}\n\n'
   const plain = 'event: error\ndata: terminated\n\n'

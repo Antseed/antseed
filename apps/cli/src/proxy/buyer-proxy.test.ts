@@ -11206,6 +11206,54 @@ test('a native stream that finished ends normally, also when the connection is l
   }
 })
 
+test('a native completion sent with another content type is read as the event stream it is, and any other body passes on as it is', async (t) => {
+  type Options = Parameters<typeof streamOverHttp>[0]
+  const native: Array<[label: string, options: Partial<Options>, half: string, end: string]> = [
+    ['Chat', {}, CHAT_HALF, CHAT_STOP + DONE],
+    ['Messages', NATIVE_MESSAGES, MESSAGES_HALF, messagesStop('end_turn') + namedEvent('message_stop')],
+    ['Responses', NATIVE_RESPONSES, RESPONSES_HALF, namedEvent('response.completed', { response: { status: 'completed', output: [] } })],
+  ]
+  for (const type of ['text/plain', 'application/json']) {
+    const sellerHeaders = { 'content-type': type }
+    for (const [label, options, half, end] of native) {
+      for (const chunks of ['one', 'bytes'] as const) {
+        await t.test(`${label} as ${type}, seller chunks: ${chunks}`, async () => {
+          for (const [frames, how, ended, gets] of [
+            [half + end, 'closes', 'whole', half + end],
+            [half + end, LOST, 'whole', half + end],
+            [half + end, 'timeout', 'broken off', half],
+            [half, 'closes', 'broken off', half],
+            [half, LOST, 'broken off', half],
+          ] as const) {
+            const run = await streamOverHttp({ ...options, frames, chunks, sellerHeaders, end: how })
+            assert.equal(run.ended, ended, `${frames.length}, ${how}`)
+            assert.equal(run.outcome.body, gets, `${frames.length}, ${how}`)
+            assert.equal(run.outcome.headers['content-type'], type)
+            assert.equal(run.telemetry, ended === 'whole' ? 'success' : 'failed', `${frames.length}, ${how}`)
+          }
+        })
+      }
+    }
+    const json = '{\r\n  "data": "event: x",\r\n  "choices": [{"index":0,"message":{"role":"assistant","content":"half"},"finish_reason":"stop"}]\r\n}\r\n\r\nda'
+    await t.test(`no event stream, as ${type}`, async () => {
+      for (const chunks of ['one', 'bytes', 'last'] as const) {
+        const run = await streamOverHttp({ frames: json, chunks, sellerHeaders })
+        assert.equal(run.ended, 'whole')
+        assert.equal(run.outcome.body, json)
+        assert.equal(run.telemetry, 'success')
+      }
+      const lost = await streamOverHttp({ frames: json, sellerHeaders, end: LOST })
+      assert.equal(lost.outcome.body, json)
+    })
+    await t.test(`no completion, as ${type}`, async () => {
+      const frames = CHAT_HALF + CHAT_STOP + DONE + CHAT_HALF
+      const run = await streamOverHttp({ path: '/v1/images/generations', seller: 'openai-images', frames, sellerHeaders })
+      assert.equal(run.outcome.body, frames)
+      assert.equal(run.ended, 'whole')
+    })
+  }
+})
+
 test('an answer after a [DONE] fails for a client that stops reading there, and only for that one', async (t) => {
   type Options = Parameters<typeof streamOverHttp>[0]
   const created = namedEvent('response.created', { response: { id: 'r1', status: 'in_progress', output: [] } })
