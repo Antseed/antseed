@@ -1,3 +1,4 @@
+import { SIGNATURE_RULE, type SignatureV1 } from './methods/signature/signature.js'
 import assert from 'node:assert/strict'
 import { writeJsonAtomic } from './atomic-files.js'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -450,6 +451,23 @@ test('check pipeline: a diagnostic FLIPS stops nothing: a failed checkpoint writ
   const damaged = await audit({ usage: MODEL_TOKENIZER, flips: probing, resume: resume({ rule: 'flips-v1' } as never) })
   assert.deepEqual(asked, ['flips', 'flips', 'flips'])
   assert.equal(damaged.evidence.flips?.draw.probe, true)
+})
+
+test('check pipeline: a failed checkpoint write made only for the signature check stops nothing', async () => {
+  let checked = false
+  const writeCheckpoint = async (path: string, value: unknown) => {
+    if (checked) throw new Error('disk full')
+    await writeJsonAtomic(path, value)
+  }
+  const record: SignatureV1 = { rule: SIGNATURE_RULE, lab: 'anthropic', labModel: MODEL, outcome: 'inconclusive', reason: 'none', asks: [] }
+  const done = await pipeline({
+    usage: MODEL_TOKENIZER, cap: capRecord('pass'), echo: echoRecord('pass'), writeCheckpoint,
+    signature: { check: async () => { checked = true; return record } },
+  })
+  assert.equal(done.result.status, 'SAME')
+  assert.equal(done.evidence.signature?.reason, 'none')
+  // The summary carries it, which is what the report shows.
+  assert.equal(done.result.signature?.reason, 'none')
 })
 
 test('check pipeline: a carried FLIPS of another rule is asked again; a FLIPS reference that is not whole leaves FLIPS out and the audit runs', async () => {
