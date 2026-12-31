@@ -237,6 +237,19 @@ function renderSkillMarkdown(): string {
   out.push('> It tells any AI agent (Claude, Codex, OpenClaw, Hermes, custom) exactly');
   out.push('> how to wire its tool of choice up to the Antseed peer-to-peer inference network.');
   out.push('');
+  out.push('## Fastest setup');
+  out.push('');
+  out.push('Paste this line into your agent (Claude Code, Codex, Cursor, OpenClaw, Hermes, …):');
+  out.push('');
+  out.push('```text');
+  out.push('Set up Antseed for me: https://antseed.com/skill.md');
+  out.push('```');
+  out.push('');
+  out.push('The setup skill at https://antseed.com/skill.md walks the agent through every step:');
+  out.push('it installs the CLI, starts a gateway, creates an API key, connects your tool and');
+  out.push('funds it. Agents setting up from scratch should follow it first. The rest of this');
+  out.push('file is the manual reference for each tool and endpoint.');
+  out.push('');
 
   out.push('## What is Antseed?');
   out.push('');
@@ -312,6 +325,9 @@ function renderSkillMarkdown(): string {
   out.push('');
 
   out.push('## Universal setup (do this once)');
+  out.push('');
+  out.push('The setup skill (https://antseed.com/skill.md) does all of this for you. Use the');
+  out.push('options below only to set things up by hand.');
   out.push('');
   out.push('### Option A — a gateway on a server (recommended)');
   out.push('');
