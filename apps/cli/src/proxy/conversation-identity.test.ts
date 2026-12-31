@@ -44,6 +44,7 @@ test('claude code identity comes from x-claude-code-session-id', () => {
     tool: 'claude-code',
     sessionKey: '43ddc5e7-0b8e-491f-a5d1-f2a6854f689d',
     parentSessionKey: null,
+    namedByClient: true,
     isUserThread: true,
   })
 })
@@ -58,6 +59,7 @@ test('system proxy source profile wins over SDK client identity for intercepted 
     tool: 'custom-api-anthropic-com',
     sessionKey: '43ddc5e7-0b8e-491f-a5d1-f2a6854f689d',
     parentSessionKey: null,
+    namedByClient: true,
     isUserThread: true,
   })
 })
@@ -118,7 +120,7 @@ test('opencode identity uses x-session-id and carries the parent session', () =>
     'x-session-affinity': 'ses_abc',
     'x-parent-session-id': 'ses_parent',
   }, null)
-  assert.deepEqual(identity, { tool: 'opencode', sessionKey: 'ses_abc', parentSessionKey: 'ses_parent', isUserThread: true })
+  assert.deepEqual(identity, { tool: 'opencode', sessionKey: 'ses_abc', namedByClient: true, parentSessionKey: 'ses_parent', isUserThread: true })
 })
 
 test('any x-<tool>-session-id header identifies the tool generically', () => {
@@ -126,7 +128,7 @@ test('any x-<tool>-session-id header identifies the tool generically', () => {
     'user-agent': 'SomeNewTool/0.1',
     'x-cursor-session-id': 'sess-42',
   }, null)
-  assert.deepEqual(identity, { tool: 'cursor', sessionKey: 'sess-42', parentSessionKey: null, isUserThread: true })
+  assert.deepEqual(identity, { tool: 'cursor', sessionKey: 'sess-42', namedByClient: true, parentSessionKey: null, isUserThread: true })
 })
 
 test('x-parent-session-id is never mistaken for a tool session header', () => {
@@ -135,7 +137,7 @@ test('x-parent-session-id is never mistaken for a tool session header', () => {
     'x-session-id': 'ses_child',
     'x-parent-session-id': 'ses_parent',
   }, null)
-  assert.deepEqual(identity, { tool: 'opencode', sessionKey: 'ses_child', parentSessionKey: 'ses_parent', isUserThread: true })
+  assert.deepEqual(identity, { tool: 'opencode', sessionKey: 'ses_child', namedByClient: true, parentSessionKey: 'ses_parent', isUserThread: true })
 })
 
 test('requests without any identity return null', () => {
@@ -164,6 +166,16 @@ test('identified clients without a session id get a stable synthetic conversatio
   assert.equal(first?.tool, 'hermes')
   assert.match(first?.sessionKey ?? '', /^synthetic-[0-9a-f]{32}$/)
   assert.equal(later?.sessionKey, first?.sessionKey)
+})
+
+test('whether the client named its session is told by where the key came from, not by how it looks', () => {
+  const body = { messages: [{ role: 'user', content: 'Refactor the payment service.' }] }
+  const named = (headers: Record<string, string>, extra: Record<string, unknown> = {}) => extractConversationIdentity({ originator: 'some-tool', ...headers }, { ...body, ...extra })?.namedByClient
+  assert.equal(named({}), false)
+  for (const headers of [{ 'x-session-id': 'synthetic-job-1' }, { 'x-tool-session-id': 'synthetic-job-1' }, { session_id: 'synthetic-job-1' }] as Array<Record<string, string>>) {
+    assert.equal(named(headers), true, JSON.stringify(headers))
+  }
+  assert.equal(named({}, { prompt_cache_key: 'synthetic-job-1' }), true)
 })
 
 test('cursor synthetic conversation keys use the prompt after the environment preamble', () => {

@@ -293,6 +293,21 @@ test('of two session headers the one that names the chat decides whose dropped s
   })
 })
 
+test('a retry sent as another media type, which the buyer reads otherwise, gets its own answer', async () => {
+  await withGateway({}, async ({ port, secret, buyer, logs }) => {
+    // Read as JSON the body names the chat; the buyer reads no other type, and takes the header's.
+    const body = JSON.stringify({ ...JSON.parse(BODY), prompt_cache_key: 'one' })
+    const as = (type: string) => ({ body, headers: { session_id: 'two', 'content-type': type } })
+    await chat(port, secret, { ...as('application/json'), dropAfterBytes: 1_000 })
+    await waitFor(() => logs.some((line) => line.includes('kept for its retry')))
+    assert.equal((await chat(port, secret, as('application/vnd.test+json'))).body, FULL_ANSWER)
+    assert.equal(buyer.requests, 2)
+    // The same type, written otherwise.
+    assert.equal((await chat(port, secret, as('Application/JSON; charset=utf-8'))).body, FULL_ANSWER)
+    assert.equal(buyer.requests, 2)
+  })
+})
+
 test('stopping the gateway lets a client reading a stream finish it, and cancels one waiting for a retry', async () => {
   await withGateway({}, async ({ port, secret, buyer, logs, resume, stopGateway }) => {
     // One stream waits for a retry that a stopping gateway can no longer take.

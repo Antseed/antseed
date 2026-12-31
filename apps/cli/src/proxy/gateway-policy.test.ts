@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest, type ServiceApiProtocol, type UnitBillingComponentV1 } from '@antseed/node'
+import { BuyerPaymentManager, ChannelStore } from '@antseed/node/payments'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import localPlugin from '@antseed/router-local'
+import { Wallet } from 'ethers'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
@@ -51,7 +53,7 @@ interface SellerStub {
   router: object
   buyerIdentities(): Array<{ name: string; address: string }>
   sendRequest: SendRequest
-  sendRequestStream?: SendRequest
+  sendRequestStream?: (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options?: Parameters<SendRequest>[2]) => ReturnType<SendRequest>
   findPeer?: (peerId: string) => Promise<PeerInfo | null>
 }
 
@@ -1817,15 +1819,17 @@ test('a buyer without deposits is served by its seller\'s usual provider when th
     { base: { maxRequestsPerAddress: 5, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 1_000_000, multiplier: 1 }] },
     'gpt-5',
   )
-  const cases: Array<{ name: string; refusal?: typeof buyers402 | typeof sellers402; more: NonNullable<Parameters<typeof refusedByHolder>[2]>; next: boolean }> = [
+  const cases: Array<{ name: string; refusal?: typeof buyers402 | typeof sellers402; more: NonNullable<Parameters<typeof refusedByHolder>[2]>; next: boolean | 'unpinned' }> = [
     { name: 'a free one', more: { otherUsd: 0 }, next: true },
-    { name: 'one with a free allowance', more: { capabilities: allowance }, next: true },
+    // It may be used up: a pinned seller could then charge for it, on a channel another request opened.
+    { name: 'one with a free allowance', more: { capabilities: allowance }, next: 'unpinned' },
     { name: 'one that is paid', more: {}, next: false },
     { name: 'the seller\'s own 402', refusal: sellers402, more: { otherUsd: 0 }, next: false },
     { name: 'a stored response', more: { otherUsd: 0, stored: true }, next: false },
   ]
   for (const pin of [{ 'x-antseed-pin-peer': 'a'.repeat(40) }, {}] as Array<Record<string, string>>) {
-    for (const { name, refusal = buyers402, more, next } of cases) {
+    for (const { name, refusal = buyers402, more, next: when } of cases) {
+      const next = when === 'unpinned' ? !('x-antseed-pin-peer' in pin) : when
       const { response, asked, requestIds } = await refusedByHolder(t, () => refusal, { headers: pin, ...more })
       assert.deepEqual([response.status, asked], next ? [200, ['a/openai', 'a/other']] : [402, ['a/openai']], `${name}, ${JSON.stringify(pin)}`)
       assert.equal(new Set(requestIds).size, asked.length, name)
@@ -1881,37 +1885,42 @@ test('a response id that a plain call and a named chat both got goes on at the s
   }
 })
 
-test('a response id several chats got goes on only in the chat that got it, whichever seller answered it last', async (t) => {
+/** Sellers a and b, who both call every response they give `resp_1`; `ask` returns the providers asked, or the code of the refusal. */
+async function sameIds(t: TestContext) {
   const one = { openai: { 'gpt-5': { usd: 1 } } }
-  const start = async () => {
-    const h = await startHarness(t, [sellerOf('a', one), sellerOf('b', one)], { routingPreferences: prefs60 })
-    const dispatch = h.node.sendRequest
-    h.node.sendRequest = async (...args) => ({ ...await dispatch(...args), body: Buffer.from(JSON.stringify({
-      id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
-    })) })
-    /** The sellers asked, or the code of the refusal. */
-    return async (body: Record<string, unknown>, headers: Record<string, string>, seed?: string) => {
-      const sent = h.dispatched.length
-      const response = await fetch(`${h.url}/v1/responses`, { method: 'POST',
-        headers: { 'content-type': 'application/json', ...headers, ...(seed ? { 'x-antseed-pin-peer': seed.repeat(40) } : {}) }, body: JSON.stringify({ model: 'gpt-5', ...body }) })
-      return response.status === 200 ? servedBy(h).slice(sent).join() : ((await response.json()) as { error: { code: string } }).error.code
-    }
+  const h = await startHarness(t, [sellerOf('a', one), sellerOf('b', one)], { routingPreferences: prefs60 })
+  const dispatch = h.node.sendRequest
+  h.node.sendRequest = async (...args) => ({ ...await dispatch(...args), body: Buffer.from(JSON.stringify({
+    id: 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
+  })) })
+  const ask = async (body: Record<string, unknown>, headers: Record<string, string>, seed?: string) => {
+    const sent = h.dispatched.length
+    const response = await fetch(`${h.url}/v1/responses`, { method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers, ...(seed ? { 'x-antseed-pin-peer': seed.repeat(40) } : {}) }, body: JSON.stringify({ model: 'gpt-5', ...body }) })
+    return response.status === 200 ? servedBy(h).slice(sent).join() : ((await response.json()) as { error: { code: string } }).error.code
   }
+  return { h, ask }
+}
+
+test('a response id several chats got goes on only in the chat that got it, whichever seller answered it last', async (t) => {
   const goOn = { input: 'Go on.', previous_response_id: 'resp_1', store: false }
   const side = { input: 'A side task.', store: false }
 
   // Subagents of one parent chat: each has its own responses.
   const subagent = (id: string) => ({ 'x-session-id': id, 'x-parent-session-id': 'parent' })
-  const siblings = await start()
-  await siblings({ input: 'Task one.' }, subagent('one'), 'a')
-  await siblings({ input: 'Task two.' }, subagent('two'), 'b')
-  await siblings(side, subagent('one'), 'b')
-  assert.equal(await siblings(goOn, subagent('one')), 'a/openai')
-  assert.equal(await siblings(goOn, subagent('two')), 'b/openai')
-  assert.equal(await siblings(goOn, subagent('three')), 'previous_response_not_found')
+  // Whatever they are called: only a key the buyer made itself is no name.
+  for (const [one, two, three] of [['one', 'two', 'three'], ['synthetic-one', 'synthetic-two', 'synthetic-three']] as const) {
+    const { ask: siblings } = await sameIds(t)
+    await siblings({ input: 'Task one.' }, subagent(one), 'a')
+    await siblings({ input: 'Task two.' }, subagent(two), 'b')
+    await siblings(side, subagent(one), 'b')
+    assert.equal(await siblings(goOn, subagent(one)), 'a/openai', one)
+    assert.equal(await siblings(goOn, subagent(two)), 'b/openai', two)
+    assert.equal(await siblings(goOn, subagent(three)), 'previous_response_not_found', three)
+  }
 
   // A chat that got neither: its last answer says nothing about whose response is meant.
-  const elsewhere = await start()
+  const { ask: elsewhere } = await sameIds(t)
   await elsewhere({ input: 'Task one.' }, {}, 'a')
   await elsewhere({ input: 'Task two.' }, { 'x-session-id': 'two' }, 'b')
   await elsewhere(side, { 'x-session-id': 'three' }, 'b')
@@ -1920,11 +1929,48 @@ test('a response id several chats got goes on only in the chat that got it, whic
 
   // Nor does a key made from the opening messages: a continuation opens with its next message.
   const cursor = { originator: 'some-tool' }
-  const unnamed = await start()
+  const { ask: unnamed } = await sameIds(t)
   const asks = (content: string) => ({ input: [{ role: 'user', content }] })
   await unnamed(asks('Go on.'), cursor, 'a')
   await unnamed(asks('Another chat.'), cursor, 'b')
   assert.equal(await unnamed({ ...goOn, ...asks('Go on.') }, cursor), 'previous_response_not_found')
+})
+
+test('the route a chat or the buyer is set to does not tell whose response an id means', async (t) => {
+  const goOn = { model: 'antseed', input: 'Go on.', previous_response_id: 'resp_1', store: false }
+  const at = (seed: string) => `${seed.repeat(40)}@gpt-5`
+  const refused = 'previous_response_not_found'
+
+  // Subagents share their parent's route: the one whose seller was set last.
+  const subagent = (id: string) => ({ 'x-session-id': id, 'x-parent-session-id': 'main' })
+  const { h, ask } = await sameIds(t)
+  await ask({ model: at('a'), input: 'Task one.' }, subagent('job-1'))
+  await ask({ model: at('b'), input: 'Task two.' }, subagent('job-2'))
+  await ask({ model: at('b'), input: 'A side task.', store: false }, subagent('job-3'))
+  const sent = h.dispatched.length
+  // The first one's seller is not the one its chat is set to, and the third one got no response.
+  assert.equal(await ask(goOn, subagent('job-1')), refused)
+  assert.equal(await ask(goOn, subagent('job-3')), refused)
+  assert.equal(h.dispatched.length, sent)
+  assert.equal(await ask(goOn, subagent('job-2')), 'b/openai')
+  assert.equal(await ask({ ...goOn, model: 'gpt-5' }, subagent('job-1')), 'a/openai')
+  await ask({ model: at('a'), input: 'Another side task.', store: false }, subagent('job-1'))
+  assert.equal(await ask(goOn, subagent('job-1')), 'a/openai')
+  assert.equal(await ask(goOn, subagent('job-2')), refused)
+
+  // Nor does the buyer's default route, for a client that names no session.
+  const anonymous = await sameIds(t)
+  await anonymous.ask({ input: 'Task one.' }, {}, 'a')
+  const setDefault = (seed: string) => { (anonymous.h.proxy as any)._defaultRoutedModel = at(seed) }
+  setDefault('a')
+  assert.equal(await anonymous.ask(goOn, {}), 'a/openai')
+  await anonymous.ask({ input: 'Task two.' }, {}, 'b')
+  for (const seed of ['a', 'b']) {
+    setDefault(seed)
+    assert.equal(await anonymous.ask(goOn, {}), refused, seed)
+    // The request itself may still say it.
+    assert.equal(await anonymous.ask({ ...goOn, model: at('a') }, {}), 'a/openai', seed)
+  }
 })
 
 test('the seller of a stored response is remembered when it streams the answer as one JSON body', async (t) => {
@@ -1957,7 +2003,10 @@ test('the seller of a stored response is remembered when it streams the answer a
   }
 })
 
-test('a pinned seller\'s provider asked for its free allowance is never paid', async (t) => {
+const PINNED_TURN = { input: [{ role: 'user', content: 'Refactor the payment service.' }, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Go on.' }] }
+const BUYERS_402 = { statusCode: 402, headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': 'buyer' }, body: Buffer.from('{"error":"payment_required","code":"insufficient_deposits"}') }
+
+test('a pinned seller\'s provider with a free allowance is not asked for a buyer that could not pay, so nothing is signed for it', async (t) => {
   const allowance = encodeFreeTierCapabilities(
     { base: { maxRequestsPerAddress: 5, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 1_000_000, multiplier: 1 }] },
     'gpt-5',
@@ -1965,28 +2014,78 @@ test('a pinned seller\'s provider asked for its free allowance is never paid', a
   const { h, send } = await storedOnA(t, (peers) => {
     peers[0] = { ...sellerOf('a', { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 4 } } }), capabilities: allowance }
   })
+  // The buyer's real payment manager: what it signs is what the seller could collect.
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-free-fallback-'))
+  const store = new ChannelStore(dataDir)
+  t.after(async () => { store.close(); await rm(dataDir, { recursive: true, force: true }) })
+  const wallet = Wallet.createRandom()
+  const manager = new BuyerPaymentManager({ peerId: wallet.address.slice(2).toLowerCase() as PeerInfo['peerId'], wallet: new Wallet(wallet.privateKey) }, {
+    rpcUrl: 'http://127.0.0.1:1', depositsContractAddress: `0x${'d'.repeat(40)}`, channelsContractAddress: `0x${'c'.repeat(40)}`,
+    usdcAddress: `0x${'e'.repeat(40)}`, identityRegistryAddress: `0x${'f'.repeat(40)}`, chainId: 31_337,
+    defaultAuthDurationSecs: 3_600, maxPerRequestUsdc: 500_000n, maxReserveAmountUsdc: 1_000_000n, dataDir,
+  }, store)
+  manager.getBalance = async () => ({ available: 10_000_000n, reserved: 0n })
+  manager.setChannelDepositReader(async () => 1_000_000n)
+  const signed: string[] = []
+  const mux = { sendSpendingAuth: (auth: { cumulativeAmount: string }) => { signed.push(auth.cumulativeAmount) } } as unknown as Parameters<typeof manager.authorizeSpending>[1]
   const answer = h.node.sendRequest
-  const negotiated: string[] = []
-  let funded = false
-  // Both providers want to be paid: the allowance is used up. Funds arrive between the two.
+  let channelId: string | null = null
   h.node.sendRequest = async (peer, request, options) => {
     const sent = await answer(peer, request, options)
-    options?.onPaymentWait?.()
-    if (funded) {
-      negotiated.push(upstreamOf(peer.peerId, request.headers['x-antseed-provider']))
-      return sent
+    if (!channelId) {
+      // Right after this refusal another request opens a channel to the seller.
+      channelId = await manager.authorizeSpending(peer.peerId, mux, 10_000n, 1_000_000n, { inputUsdPerMillion: 4, outputUsdPerMillion: 4 })
+      await manager.handleAuthAck(peer.peerId, { channelId })
+      signed.length = 0
+      return { ...sent, ...BUYERS_402 }
     }
-    funded = true
-    return { ...sent, statusCode: 402, headers: { 'content-type': 'application/json', 'x-antseed-fault-attribution': 'buyer' }, body: Buffer.from('{"error":"payment_required","code":"insufficient_deposits"}') }
+    // The allowance is used up: the seller serves the request on that channel and bills it, without a 402.
+    manager.beginPaidRequest(peer.peerId)
+    manager.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc: 200n })
+    manager.endPaidRequest(peer.peerId, request.requestId)
+    await manager.handleNeedAuth(peer.peerId, {
+      channelId, requestId: request.requestId, lastRequestCost: '200', inputTokens: '30', outputTokens: '20',
+      requiredCumulativeAmount: '200', currentAcceptedCumulative: '0', deposit: '1000000',
+    }, mux)
+    return sent
   }
   const pin = { 'x-antseed-pin-peer': 'a'.repeat(40) }
-  const turn = { input: [{ role: 'user', content: 'Refactor the payment service.' }, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Go on.' }] }
-  const refused = await send(turn, pin)
-  assert.deepEqual([refused.status, negotiated, servedBy(h).slice(1)], [402, [], ['a/openai', 'a/other']])
+  const refused = await send(PINNED_TURN, pin)
+  assert.deepEqual([refused.status, signed, servedBy(h).slice(1)], [402, [], ['a/openai']])
   assert.match(await refused.text(), /insufficient_deposits/)
-  assert.equal(sellerStats(h.proxy, 'a'.repeat(40), 'gpt-5')?.failures ?? 0, 0)
-  // The next request may be paid for as usual.
-  assert.deepEqual([(await send(turn, pin)).status, negotiated], [200, ['a/openai']])
+  // The client's next request is an ordinary paid one.
+  assert.deepEqual([(await send(PINNED_TURN, pin)).status, signed], [200, ['200']])
+})
+
+test('when a pinned seller\'s free provider asks for a payment too, the client gets the buyer\'s first 402', async (t) => {
+  // How the buyer refuses to pay for what is announced as free, in its own shape and in the client's.
+  const refusals = {
+    flat: { error: 'payment_negotiation_failed', reason: 'price_mismatch', message: 'Nothing was paid.' },
+    shaped: { error: { type: 'payment_negotiation_failed', code: 'payment_negotiation_failed', message: 'Nothing was paid.' } },
+  }
+  for (const stream of [false, true]) {
+    for (const [name, refusal] of Object.entries({ ...refusals, asked: null })) {
+      const { h, send } = await storedOnA(t, (peers) => {
+        peers[0] = sellerOf('a', { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 0 } } })
+      })
+      const answer = h.node.sendRequest
+      let negotiated = 0
+      h.node.sendRequest = async (peer, request, options) => {
+        const sent = await answer(peer, request, options)
+        if (request.headers['x-antseed-provider'] === 'openai') return { ...sent, ...BUYERS_402 }
+        if (refusal) return { ...sent, statusCode: 409, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(refusal)) }
+        options?.onPaymentWait?.()
+        negotiated += 1
+        return sent
+      }
+      h.node.sendRequestStream = (peer, request, _callbacks, options) => h.node.sendRequest(peer, request, options)
+      const response = await send({ ...PINNED_TURN, stream }, { 'x-antseed-pin-peer': 'a'.repeat(40) })
+      const label = `${name}, stream ${stream}`
+      assert.deepEqual([response.status, servedBy(h).slice(1), negotiated], [402, ['a/openai', 'a/other'], 0], label)
+      assert.match(await response.text(), /insufficient_deposits/, label)
+      assert.equal(sellerStats(h.proxy, 'a'.repeat(40), 'gpt-5')?.failures ?? 0, 0, label)
+    }
+  }
 })
 
 test('a chat is kept under its gateway key only when the gateway says so, and no seller sees which', async (t) => {

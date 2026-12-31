@@ -441,3 +441,30 @@ test('a buyer that can\'t check which key a chat came with gets none, and direct
     assert.equal(ctx.sent.length, 2)
   }
 })
+
+test('a routing service ranks only the seller a request pins, also to tell two responses with one id apart', async (t) => {
+  const ctx = await setup(t, { native: true })
+  const { secret } = ctx.store.createKey({ label: 'one', limits: NO_LIMITS, expiresAt: null, routingPolicy: null })
+  const pin = (peer: PeerInfo) => ({ 'x-antseed-pin-peer': peer.peerId })
+  /** The sellers ranked, and the one that answered or the code of the refusal. */
+  const send = async (body: Record<string, unknown>, headers: Record<string, string> = {}, path = '/v1/responses') => {
+    const ranked = ctx.rankedCandidates.length
+    const sent = ctx.sent.length
+    const res = await ctx.call(secret, path, { model: ROUTER_MODEL, ...body }, headers)
+    return [ctx.rankedCandidates.slice(ranked).flat(), res.status === 200 ? ctx.sent.at(-1)!.peerId : ctx.sent.length === sent && res.json.error.code]
+  }
+  // A plain request: the ranking alone would pick the other one.
+  assert.deepEqual(await send({ messages: [{ role: 'user', content: 'Hello' }] }, pin(first), '/v1/chat/completions'), [[first.peerId], first.peerId])
+
+  const job = (id: string) => ({ session_id: id })
+  await send({ model: `${first.peerId}@gpt-5`, input: 'Task one.' }, job('synthetic-job-1'))
+  const goOn = { input: 'Go on.', previous_response_id: 'resp_1', store: false }
+  // Only one seller has it, and the request pins another: no ranking is bought.
+  assert.deepEqual(await send(goOn, pin(second)), [[], 'previous_response_not_found'])
+
+  await send({ model: `${second.peerId}@gpt-5`, input: 'Task two.' }, job('job-2'))
+  assert.deepEqual(await send(goOn, job('synthetic-job-1')), [[first.peerId], first.peerId])
+  assert.deepEqual(await send(goOn, { ...job('synthetic-job-1'), ...pin(second) }), [[second.peerId], second.peerId])
+  assert.deepEqual(await send(goOn, pin(first)), [[first.peerId], first.peerId])
+  assert.deepEqual(await send(goOn), [[], 'previous_response_not_found'])
+})

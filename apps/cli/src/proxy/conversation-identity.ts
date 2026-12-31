@@ -37,6 +37,8 @@ export type ConversationIdentity = {
   tool: string
   /** Stable per-conversation key as sent by the tool. */
   sessionKey: string
+  /** False when the tool named no session, and the key is made from the conversation's opening messages. */
+  namedByClient: boolean
   /** Parent session for subagent traffic (OpenCode), when advertised. */
   parentSessionKey: string | null
   /** False when the tool declares this thread as its own housekeeping rather
@@ -274,17 +276,17 @@ export function extractConversationIdentity(
   parsedBody: Record<string, unknown> | null,
 ): ConversationIdentity | null {
   const { tool, namesClient, sessionKey: toolSessionKey } = resolveClientTool(headers)
-  const sessionKey = toolSessionKey
+  const namedKey = toolSessionKey
     || SESSION_HEADERS.map((name) => getHeader(headers, name)).find((value) => value)
     || sessionKeyFromBody(parsedBody)
     || getHeader(headers, UPSTREAM_SESSION_HEADER).trim()
-    || (namesClient ? syntheticSessionKeyFromBody(parsedBody) : '')
-  const trimmed = sessionKey.trim()
+  const trimmed = (namedKey || (namesClient ? syntheticSessionKeyFromBody(parsedBody) : '')).trim()
   if (!trimmed) return null
   const parent = getHeader(headers, 'x-parent-session-id').trim()
   return {
     tool,
     sessionKey: trimmed,
+    namedByClient: Boolean(namedKey),
     parentSessionKey: parent.length > 0 ? parent : null,
     isUserThread: isUserThread(headers),
   }
