@@ -11,7 +11,7 @@ type Limit = 'reserve' | 'spend';
 export type BudgetChannelReader = Pick<ChannelsClient, 'getSession' | 'getFinalizedBlock'>;
 
 /** Gives back what was claimed. Calling it again does nothing. */
-export type ReleaseClaim = () => void;
+type ReleaseClaim = () => void;
 
 /**
  * `channel` as it is to be stored over `stored`: with the highest reserve and
@@ -44,8 +44,6 @@ export class TotalBudget {
   /** What is being signed and not stored yet. */
   private readonly _claims = new Set<{ readonly limit: Limit; readonly channelId: string; readonly amount: bigint }>();
   private _reader: BudgetChannelReader | null = null;
-  /** Set once closed: runs when nothing is being signed any more. */
-  private _onIdle: (() => void) | null = null;
 
   constructor(
     private readonly _cap: bigint,
@@ -56,12 +54,6 @@ export class TotalBudget {
 
   setChannelReader(reader: BudgetChannelReader): void {
     this._reader = reader;
-  }
-
-  /** Refuse every further claim, and call `onIdle` once those under way are released. */
-  close(onIdle: () => void): void {
-    this._onIdle = onIdle;
-    if (this._claims.size === 0) onIdle();
   }
 
   /**
@@ -106,7 +98,6 @@ export class TotalBudget {
    * always be signed again.
    */
   claim(limit: Limit, channelId: string, amount: bigint): ReleaseClaim {
-    if (this._onIdle) throw buyerFault('This buyer is closed and signs no more payments', 'buyer-session-state');
     const resigned = limit === 'spend' && this._channels().some((row) => row.sessionId === channelId && amount <= BigInt(row.authMax || '0'));
     const room = this.room(limit, channelId);
     if (!resigned && amount > room) {
@@ -117,10 +108,7 @@ export class TotalBudget {
     }
     const claim = { limit, channelId, amount };
     this._claims.add(claim);
-    return () => {
-      this._claims.delete(claim);
-      if (this._claims.size === 0) this._onIdle?.();
-    };
+    return () => { this._claims.delete(claim); };
   }
 
   private _costOf(row: StoredChannel, limit: Limit): bigint {

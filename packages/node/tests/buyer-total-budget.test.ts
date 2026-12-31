@@ -10,7 +10,7 @@ import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/bu
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import type { ChannelInfo, ChannelsClient } from '../src/payments/evm/channels-client.js';
 import type { DepositsClient } from '../src/payments/evm/deposits-client.js';
-import { CHANNEL_STATUS, ChannelStore } from '../src/payments/channel-store.js';
+import { CHANNEL_STATUS, ChannelStore, type StoredChannel } from '../src/payments/channel-store.js';
 import { toPeerId } from '../src/types/peer.js';
 
 /** The buyer's cap on what all its channels may cost in total ($0.50), and its reserve step ($0.30). */
@@ -62,10 +62,10 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
   });
 
   /** A buyer process on the same store: calling it again is a restart. */
-  function startBuyer(overrides: Partial<BuyerPaymentConfig> = {}): void {
+  function startBuyer(overrides: Partial<BuyerPaymentConfig> = {}, buyer: unknown = identity): void {
     // Optional, so that these tests run (and fail) on a buyer without the setting.
     manager?.close?.();
-    manager = new BuyerPaymentManager(identity as never, configOf(overrides), store);
+    manager = new BuyerPaymentManager(buyer as never, configOf(overrides), store);
     vi.spyOn(manager, 'getBalance').mockImplementation(() => deposits());
     manager.setChannelReader?.(chainReader(async (channelId, blockNumber) => {
       await beforeRead(channelId);
@@ -111,6 +111,28 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     return { opened, open };
   }
 
+  /** From now on the store shows a write only once `land` was called, in the order they were made, as an asynchronous one may. */
+  function delayWrites(): { begun: () => Promise<void>; land: () => void } {
+    const { opened, open: land } = gate();
+    const real = store;
+    let last: Promise<unknown> = opened;
+    let writes = 0;
+    const queued = (write: () => void): Promise<void> => {
+      writes += 1;
+      const landed = last.then(write);
+      last = landed;
+      return landed;
+    };
+    store = Object.create(real, {
+      commitAuthorization: { value: (...args: Parameters<ChannelStore['commitAuthorization']>) => queued(() => real.commitAuthorization(...args)) },
+      upsertChannel: { value: (channel: StoredChannel) => { void queued(() => real.upsertChannel(channel)); } },
+    }) as ChannelStore;
+    return { begun: () => vi.waitFor(() => expect(writes).toBeGreaterThan(0)), land };
+  }
+
+  /** Lets everything that waits for nothing outside go on. */
+  const settle = (): Promise<void> => new Promise((resolve) => { setTimeout(resolve, 20); });
+
   /** Runs `attempt`, which must be refused for the budget with nothing sent. */
   async function expectRefused(attempt: () => Promise<unknown>, code = 'buyer-budget-too-low'): Promise<void> {
     const before = sent.length;
@@ -126,6 +148,93 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
     await expectRefused(() => open(SELLER_B, 200_001n));
     await open(SELLER_B, 200_000n);
     expect(sent.map((auth) => auth.reserveMaxAmount)).toEqual(['300000', '200000']);
+  });
+
+  it('counts what its wallet signed under another spelling of the address', async () => {
+    const a = await open(SELLER_A);
+    await prompt(SELLER_A, a, STEP);
+    manager.close?.();
+    store.close();
+    store = new ChannelStore(dir);
+    const lowercase = { address: wallet.address.toLowerCase(), signTypedData: wallet.signTypedData.bind(wallet) };
+    startBuyer({}, { ...identity, wallet: lowercase });
+    expect(manager.getActiveSession(SELLER_A)?.sessionId).toBe(a);
+    expect(await manager.reserveBudgetLeft()).toBe(200_000n);
+    await expectRefused(() => open(SELLER_B));
+  });
+
+  describe('on a store that shows a write only once it has landed', () => {
+    it('keeps a spend that was signed while a chain read of the channel is stored', async () => {
+      startBuyer({ maxTotalBudgetUsdc: undefined });
+      const [a, b] = [await open(SELLER_A), await open(SELLER_B)];
+      const { begun, land } = delayWrites();
+      startBuyer();
+      const spend = prompt(SELLER_A, a, STEP);
+      await begun();
+      const read = manager.reconcileReserveAmount(SELLER_A, STEP);
+      await settle();
+      land();
+      await Promise.all([spend, read]);
+      expect(store.getChannel(a)).toMatchObject({ authMax: '300000', latestSpendingAuthSig: sent.at(-1)!.spendingAuthSig });
+      await prompt(SELLER_B, b, STEP);
+      expect(manager.getCumulativeAmount(SELLER_B)).toBe(200_000n);
+    });
+
+    it('keeps a spend that was signed while the tokens of a response are stored', async () => {
+      const a = await open(SELLER_A);
+      const { begun, land } = delayWrites();
+      startBuyer();
+      const spend = prompt(SELLER_A, a, 10_000n);
+      await begun();
+      manager.recordAndPersistTokens(SELLER_A, 10, 5);
+      land();
+      await spend;
+      await vi.waitFor(() => expect(store.getChannel(a)).toMatchObject({ tokensDelivered: '10' }));
+      expect(store.getChannel(a)).toMatchObject({ authMax: '10000', latestSpendingAuthSig: sent.at(-1)!.spendingAuthSig });
+    });
+
+    it.each(['spend', 'top-up'])('keeps counting a top-up that overlaps a spend, the %s first', async (first) => {
+      const config = { maxReserveAmountUsdc: 200_000n };
+      startBuyer(config);
+      const a = await open(SELLER_A, 200_000n);
+      const { begun, land } = delayWrites();
+      startBuyer(config);
+      const steps = [() => prompt(SELLER_A, a, 10_000n), () => manager.topUpReserve(SELLER_A, mux)];
+      if (first === 'top-up') steps.reverse();
+      const running = [steps[0]!()];
+      await begun();
+      running.push(steps[1]!());
+      await settle();
+      land();
+      await Promise.all(running);
+      expect(store.getChannel(a)).toMatchObject({ authMax: '10000', reserveMaxAmount: '400000' });
+      startBuyer(config);
+      await expectRefused(() => open(SELLER_B, 200_000n));
+    });
+  });
+
+  it('signs no more than the opening when it is replayed over a pending top-up during a deposit read', async () => {
+    startBuyer({ maxReserveAmountUsdc: 200_000n });
+    const a = await open(SELLER_A, 200_000n);
+    await manager.topUpReserve(SELLER_A, mux);
+    manager.setChannelDepositReader(async () => {
+      await manager.resendReserveAuth(SELLER_A, mux);
+      await manager.handleAuthAck(SELLER_A, { channelId: a });
+      return 200_000n;
+    });
+    await prompt(SELLER_A, a, 300_000n);
+    expect(manager.getCumulativeAmount(SELLER_A)).toBe(200_000n);
+  });
+
+  it('keeps the seller\'s confirmation when a replay of the opening is refused', async () => {
+    await open(SELLER_A);
+    deposits = async () => { throw new Error('RPC unavailable'); };
+    await expectRefused(() => manager.resendReserveAuth(SELLER_A, mux), 'chain-rpc-unavailable');
+    expect(manager.isAuthorized(SELLER_A)).toBe(true);
+
+    deposits = async () => ({ available: 100_000_000n, reserved: 0n });
+    await manager.resendReserveAuth(SELLER_A, mux);
+    expect(manager.isAuthorized(SELLER_A)).toBe(false);
   });
 
   it('refuses a top-up that would pass the cap and signs one that fits', async () => {
@@ -423,6 +532,21 @@ describe('total budget of a buyer (maxTotalBudgetUsdc)', () => {
       failStore();
       await expect(manager.topUpReserve(SELLER_A, mux)).rejects.toThrow('disk full');
       expect(await manager.reserveBudgetLeft()).toBe(2n * STEP);
+    });
+
+    it('for a top-up whose channel cannot be read once it is signed', async () => {
+      startBuyer({ maxTotalBudgetUsdc: 3n * STEP });
+      await open(SELLER_A);
+      const sign = wallet.signTypedData.bind(wallet);
+      vi.spyOn(wallet, 'signTypedData').mockImplementationOnce(async (...args) => {
+        const signature = await sign(...args);
+        vi.spyOn(store, 'getActiveChannelByPeerAndBuyer').mockImplementationOnce(() => { throw new Error('disk error'); });
+        return signature;
+      });
+      await expect(manager.topUpReserve(SELLER_A, mux)).rejects.toThrow('disk error');
+      expect(await manager.reserveBudgetLeft()).toBe(2n * STEP);
+      // Nor does it keep the next buyer of this wallet from starting.
+      startBuyer();
     });
 
     // The top-up reads the balance once to size itself and once for the budget.

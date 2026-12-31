@@ -8,4 +8,5 @@
 ### Fixed
 
 - Node: adding two buyer identities at once with the same wallet, or the same name, now adds only the first.
+- Node: a buyer identity added while the node stops is refused, and a start that fails in a `started` listener releases what it opened.
 - buyer-core and Node: `BuyerPaymentManager.openOneOffChannel` refuses a plan whose opening reserve is above the price of the video.

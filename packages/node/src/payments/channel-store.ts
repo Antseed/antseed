@@ -243,7 +243,7 @@ export class ChannelStore {
         'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND channel_kind = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
       ),
       getActiveByPeerAndBuyer: this._db.prepare(
-        'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? AND channel_kind = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
+        'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ? AND status = ? ORDER BY created_at DESC LIMIT 1',
       ),
       getLatestByPeer: this._db.prepare(
         'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND channel_kind = ? ORDER BY created_at DESC LIMIT 1',
@@ -252,7 +252,7 @@ export class ChannelStore {
         'SELECT MIN(created_at) AS first FROM payment_channels WHERE peer_id = ? AND role = ?',
       ),
       getLatestByPeerAndBuyer: this._db.prepare(
-        'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? AND channel_kind = ? ORDER BY created_at DESC LIMIT 1',
+        'SELECT * FROM payment_channels WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ? ORDER BY created_at DESC LIMIT 1',
       ),
       updateStatusWithAmount: this._db.prepare(
         'UPDATE payment_channels SET status = ?, settled_at = ?, settled_amount = ?, updated_at = ? WHERE session_id = ?',
@@ -317,10 +317,10 @@ export class ChannelStore {
         'SELECT DISTINCT peer_id FROM payment_channels WHERE role = ? AND (status = ? OR (status = ? AND settled_at IS NULL))',
       ),
       getBuyerPaymentChannelsByStatus: this._db.prepare(
-        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND status = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
+        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND status = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
       ),
       getActiveChannelsByBuyer: this._db.prepare(
-        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND channel_kind = ? AND status = ? ORDER BY created_at DESC',
+        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ? AND status = ? ORDER BY created_at DESC',
       ),
       getTotalsByPeerAndBuyer: this._db.prepare(`
         SELECT
@@ -332,7 +332,7 @@ export class ChannelStore {
           MIN(reserved_at) as first_session_at,
           MAX(updated_at) as last_session_at
         FROM payment_channels
-        WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? AND channel_kind = ?
+        WHERE peer_id = ? AND role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ?
       `),
       deleteServiceTotals: this._db.prepare(
         'DELETE FROM payment_channel_service_totals WHERE session_id = ?',
@@ -524,7 +524,7 @@ export class ChannelStore {
   getAllChannelsByBuyer(role: ChannelRole, buyerEvmAddr: string, channelKind: ChannelKind = CHANNEL_KIND.PAID): StoredChannel[] {
     const rows = this._db
       .prepare(
-        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND channel_kind = ? ORDER BY created_at DESC',
+        'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind = ? ORDER BY created_at DESC',
       )
       .all(role, buyerEvmAddr, channelKind) as ChannelRow[];
     return rows.map(rowToChannel);
@@ -532,7 +532,7 @@ export class ChannelStore {
 
   getBuyerPaymentChannels(buyerEvmAddr: string): StoredChannel[] {
     const rows = this._db.prepare(
-      'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? AND channel_kind IN (?, ?) ORDER BY created_at DESC',
+      'SELECT * FROM payment_channels WHERE role = ? AND buyer_evm_addr = ? COLLATE NOCASE AND channel_kind IN (?, ?) ORDER BY created_at DESC',
     ).all(CHANNEL_ROLE.BUYER, buyerEvmAddr, CHANNEL_KIND.PAID, CHANNEL_KIND.ONE_OFF) as ChannelRow[];
     return rows.map(rowToChannel);
   }
@@ -789,7 +789,7 @@ export class ChannelStore {
                t.cumulative_input_characters
         FROM payment_channel_service_totals t
         JOIN payment_channels c ON c.session_id = t.session_id
-        WHERE c.role = ? AND c.buyer_evm_addr = ?
+        WHERE c.role = ? AND c.buyer_evm_addr = ? COLLATE NOCASE
       `)
       .all(CHANNEL_ROLE.BUYER, buyerEvmAddr) as Array<{
         service_id: string;
@@ -910,15 +910,23 @@ export class ChannelStore {
    * ones. The lock is an open transaction on a file of its own (as in
    * `withFileLock`), so commands that only open the store never wait for it,
    * and the operating system drops it when its holder exits or crashes.
+   *
+   * The process that holds it must not open `buyer.lock` itself, not even to
+   * read or copy it: on macOS and Linux, closing any handle on a file drops
+   * every lock the process has on it, and another buyer could then start.
    */
   lockForBuyer(capped: boolean): void {
     if (this._buyerLock && (this._buyerLock.capped || !capped)) return;
+    // The own shared lock would block the exclusive one. It is taken again when that is refused.
+    const shared = this._buyerLock !== null;
+    this._releaseBuyerLock();
     // The wait lets two buyers that start at once settle who is first.
     const db = new Database(join(this._dataDir, 'buyer.lock'), { timeout: 250 });
     try {
       db.exec(capped ? 'BEGIN EXCLUSIVE' : 'BEGIN; SELECT * FROM sqlite_master');
     } catch (err) {
       db.close();
+      if (shared) this.lockForBuyer(false);
       if (!String((err as { code?: string }).code).startsWith('SQLITE_BUSY')) throw err;
       throw buyerFault(
         `Another buyer is running on ${this._dataDir}. With maxTotalBudgetUsdc set for either, only one may run per data directory: stop the other one, or start this one with a separate --data-dir`,
@@ -928,9 +936,18 @@ export class ChannelStore {
     this._buyerLock = { db, capped };
   }
 
+  /** Throws while a statement still runs on the database: call it again then. The buyer lock is given back either way. */
   close(): void {
-    this._db.close();
+    try {
+      this._db.close();
+    } finally {
+      this._releaseBuyerLock();
+    }
+  }
+
+  private _releaseBuyerLock(): void {
     this._buyerLock?.db.close();
+    this._buyerLock = null;
   }
 }
 

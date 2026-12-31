@@ -29,7 +29,7 @@ import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { openBuyer } from './buyer-store-guard.js';
-import { TotalBudget, withHighestReserve, type BudgetChannelReader, type ReleaseClaim } from './total-budget.js';
+import { TotalBudget, withHighestReserve, type BudgetChannelReader } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
@@ -421,6 +421,11 @@ export class BuyerPaymentManager {
   /** Set only with `maxTotalBudgetUsdc`. */
   private readonly _budget: TotalBudget | null = null;
   private readonly _releaseStore: () => void;
+  private _closed = false;
+  /** Signatures and commits under way: `close` waits for them. */
+  private _underWay = 0;
+  /** With a total budget: channelId -> its commits, one at a time. */
+  private readonly _commitQueues = new Map<string, Promise<unknown>>();
   /** In-memory map of active confirmed sessions by seller peerId for fast lookups. */
   private readonly _confirmedPeers = new Set<string>();
   /** Peers that explicitly rejected our spending auth. */
@@ -570,13 +575,25 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * Let another manager of this wallet open on the same store. Under a total
-   * budget nothing more is signed from now on, and the other one may open once
-   * what is being signed is stored. A lock on the store's data goes with the store.
+   * Sign nothing more, and let another manager of this wallet open on the same
+   * store once what is being signed is stored. A lock on the store's data goes
+   * with the store.
    */
   close(): void {
-    if (this._budget) this._budget.close(this._releaseStore);
-    else this._releaseStore();
+    this._closed = true;
+    if (this._underWay === 0) this._releaseStore();
+  }
+
+  /** Run something `close` waits for. New work is refused once closed; what was under way then may finish. */
+  private async _untilDone<T>(run: () => Promise<T>): Promise<T> {
+    if (this._closed && this._underWay === 0) throw closedFault();
+    this._underWay += 1;
+    try {
+      return await run();
+    } finally {
+      this._underWay -= 1;
+      if (this._closed) this.close();
+    }
   }
 
   /** Hydrate cumulative tracking maps from persisted active buyer sessions. */
@@ -1096,10 +1113,15 @@ export class BuyerPaymentManager {
   }
 
   /** Commit a SpendingAuth to a live channel, unless a higher one was committed while it was signed. */
-  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<CommitOutcome> {
+  private async _commitLive(
+    channel: StoredChannel,
+    signed: Partial<StoredChannel> & Pick<StoredChannel, 'authMax'>,
+    metadata: SpendingAuthMetadata,
+  ): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
-    if (BigInt(channel.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
-    await this._commitAuthorization(channel, metadata);
+    if (BigInt(signed.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
+    await this._commitAuthorization(channel, signed, metadata);
+    if (BigInt(signed.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
     return this._isLive(channel) ? 'committed' : 'retired';
   }
 
@@ -1341,8 +1363,7 @@ export class BuyerPaymentManager {
     // the persisted latest authorization consistent with authMax.
     const { spendingAuthSig, outcome } = await this._signSpendingAuth(metadataMsg, async (signature) => {
       if (capped) return this._isLive(session) ? 'committed' : 'retired';
-      return this._commitLive({
-        ...session,
+      return this._commitLive(session, {
         authMax: cumulativeAmount.toString(),
         latestBuyerSig: signature,
         latestSpendingAuthSig: signature,
@@ -1406,23 +1427,19 @@ export class BuyerPaymentManager {
       throw buyerFault(`[BuyerPayment] No replayable reserve for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
     }
 
-    // Force a fresh AuthAck after replaying the reserve path.
-    this._confirmedPeers.delete(sellerPeerId);
-
     const maxAmount = this.replayReserveAmount(sellerPeerId);
     const deadline = this._authDeadline();
-    const release = await this._claimReserveBudget(session.sessionId, maxAmount);
-    const reserveAuthSig = await this._signClaimedReserveAuth(session.sessionId, maxAmount, deadline).catch(releaseAndThrow(release));
-
-    const pending: PendingReserveAuthorization = {
-      signature: reserveAuthSig,
-      salt,
-      maxAmount,
-      deadline,
-      confirmedAmount: 0n,
-    };
-    const live = await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, release, {
-      initialReserveAmount: maxAmount.toString(),
+    const live = await this._withReserveClaim(session.sessionId, maxAmount, 0n, async () => {
+      const pending: PendingReserveAuthorization = {
+        signature: await this._signClaimedReserveAuth(session.sessionId, maxAmount, deadline),
+        salt,
+        maxAmount,
+        deadline,
+        confirmedAmount: 0n,
+      };
+      return this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, {
+        initialReserveAmount: maxAmount.toString(),
+      });
     });
     if (!live) throw writeDropped(sellerPeerId);
 
@@ -1441,28 +1458,19 @@ export class BuyerPaymentManager {
     }
 
     // Replayed without a new signature while its deadline holds, so claimed before that is decided.
-    const release = await this._claimReserveBudget(session.sessionId, existing.maxAmount);
-    // It may have landed or been replaced during the chain reads.
-    if (this._pendingReserveAuth.get(sellerPeerId) !== existing) {
-      release();
-      throw writeDropped(sellerPeerId);
-    }
-
-    // Replaying an initial reserve requires a fresh AuthAck. A top-up does not:
-    // current sellers only acknowledge the initial/recovered channel, while
-    // top-up confirmation comes from the authoritative on-chain read.
-    if (existing.confirmedAmount === 0n) {
-      this._confirmedPeers.delete(sellerPeerId);
-    }
-    let pending = existing;
-    const now = Math.floor(Date.now() / 1000);
-    if (pending.deadline <= now + 30) {
-      const deadline = now + this._config.defaultAuthDurationSecs;
-      const signature = await this._signClaimedReserveAuth(session.sessionId, pending.maxAmount, deadline).catch(releaseAndThrow(release));
-      pending = { ...pending, signature, deadline };
-    }
-
-    if (!await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, release)) throw writeDropped(sellerPeerId);
+    const live = await this._withReserveClaim(session.sessionId, existing.maxAmount, 0n, async () => {
+      // It may have landed or been replaced during the chain reads.
+      if (this._pendingReserveAuth.get(sellerPeerId) !== existing) return false;
+      let pending = existing;
+      const now = Math.floor(Date.now() / 1000);
+      if (pending.deadline <= now + 30) {
+        const deadline = now + this._config.defaultAuthDurationSecs;
+        const signature = await this._signClaimedReserveAuth(session.sessionId, pending.maxAmount, deadline);
+        pending = { ...pending, signature, deadline };
+      }
+      return this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux);
+    });
+    if (!live) throw writeDropped(sellerPeerId);
     return session.sessionId;
   }
 
@@ -1494,13 +1502,11 @@ export class BuyerPaymentManager {
       if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
     }
 
-    const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-    await this._commitAuthorization({
-      ...session,
+    await this._commitAuthorization(session, {
       reserveAuthPending: pending != null && !applied,
       confirmedReserveAmount: deposit.toString(),
       updatedAt: Date.now(),
-    }, metadata);
+    });
   }
 
   private _reopenOverdraftWindowIfCollapsed(
@@ -1607,15 +1613,49 @@ export class BuyerPaymentManager {
     this._channelStore.replaceMetadataServiceTotals(sessionId, this._sanitizeMetadata(metadata).services);
   }
 
-  private async _commitAuthorization(
+  /**
+   * Store `channel` with `fields`, and `metadata` when a spend signs it. Under
+   * a total budget the fields go over the row as it is stored by then, one
+   * commit at a time: a store may show a commit only once it resolves, and a
+   * copy read before that would undo a signed spend or reserve.
+   */
+  private _commitAuthorization(
     channel: StoredChannel,
-    metadata: SpendingAuthMetadata,
+    fields: Partial<StoredChannel>,
+    metadata?: SpendingAuthMetadata,
   ): Promise<void> {
+    return this._untilDone(async () => {
+      const inMemory = (): SpendingAuthMetadata | undefined => metadata ?? this._metadata.get(channel.peerId);
+      if (!this._budget) return this._writeAuthorization({ ...channel, ...fields }, inMemory());
+      return runQueued(this._commitQueues, channel.sessionId, async () => {
+        const stored = this._channelStore.getChannel(channel.sessionId);
+        // A higher spend was stored first: it stays, with its own signature.
+        if (stored && fields.authMax !== undefined && BigInt(fields.authMax) < BigInt(stored.authMax)) return;
+        await this._writeAuthorization(
+          withHighestReserve({ ...(stored ?? channel), ...fields }, stored),
+          metadata ?? (stored ? this._channelStore.getChannelMetadata(stored) : inMemory()),
+        );
+      });
+    });
+  }
+
+  /** Write fields nothing signs. Behind a commit under way they wait for it, or one would undo the other. */
+  private _updateChannel(channel: StoredChannel, fields: Partial<StoredChannel>): Promise<void> | null {
+    const write = (row: StoredChannel): void => { this._channelStore.upsertChannel({ ...row, ...fields, updatedAt: Date.now() }); };
+    if (this._commitQueues.has(channel.sessionId)) {
+      return this._untilDone(() => runQueued(this._commitQueues, channel.sessionId, async () => {
+        write(this._channelStore.getChannel(channel.sessionId) ?? channel);
+      }));
+    }
+    write(channel);
+    return null;
+  }
+
+  private async _writeAuthorization(channel: StoredChannel, metadata: SpendingAuthMetadata | undefined): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
     const snapshot: StoredChannel = {
-      // A stale copy or a replay must not hide a reserve signed before.
-      ...(this._budget ? withHighestReserve(channel, this._channelStore.getChannel(channel.sessionId)) : channel),
+      ...channel,
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
@@ -1634,30 +1674,23 @@ export class BuyerPaymentManager {
    * Durably persist a pending ReserveAuth, then transmit it and adopt the new
    * ceiling in memory. Shared by reserve replay, pending-reserve replay, and
    * reserve top-ups. The reserve fields go over the stored row, not `session`:
-   * a SpendingAuth committed while the ReserveAuth was signed keeps its higher
-   * cumulative, which is also the one sent. False, with nothing sent or
-   * adopted, once the session is no longer live.
+   * a SpendingAuth committed while the ReserveAuth was signed or stored keeps
+   * its higher cumulative, which is also the one sent. False, with nothing sent
+   * or adopted, once the session is no longer live.
    */
   private async _commitAndSendReserveAuth(
     session: StoredChannel,
     sellerPeerId: string,
     pending: PendingReserveAuthorization,
     paymentMux: PaymentMux,
-    release: ReleaseClaim,
     options: { initialReserveAmount?: string } = {},
   ): Promise<boolean> {
     const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
-    if (!current) {
-      release();
-      return false;
-    }
+    if (!current) return false;
     const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-    const encodedMetadata = encodeMetadata(metadata);
-    await this._commitClaimed(release, {
-      ...current,
+    await this._commitAuthorization(current, {
       deadline: pending.deadline,
       latestBuyerSig: pending.signature,
-      latestMetadata: encodedMetadata,
       reserveSalt: pending.salt,
       ...(options.initialReserveAmount !== undefined
         ? { initialReserveAmount: options.initialReserveAmount }
@@ -1668,15 +1701,19 @@ export class BuyerPaymentManager {
       reserveAuthPending: true,
       confirmedReserveAmount: pending.confirmedAmount.toString(),
       updatedAt: Date.now(),
-    }, metadata);
+    });
     if (!this._isLive(session)) return false;
     this._pendingReserveAuth.set(sellerPeerId, pending);
+    // Replaying an initial reserve requires a fresh AuthAck. A top-up does not:
+    // current sellers only acknowledge the initial/recovered channel, while
+    // top-up confirmation comes from the authoritative on-chain read.
+    if (pending.confirmedAmount === 0n) this._confirmedPeers.delete(sellerPeerId);
 
     paymentMux.sendSpendingAuth({
       channelId: session.sessionId,
-      cumulativeAmount: current.authMax,
+      cumulativeAmount: (this._channelStore.getChannel(session.sessionId) ?? current).authMax,
       metadataHash: computeMetadataHash(metadata),
-      metadata: encodedMetadata,
+      metadata: encodeMetadata(metadata),
       spendingAuthSig: pending.signature,
       reserveSalt: pending.salt,
       reserveMaxAmount: pending.maxAmount.toString(),
@@ -1724,8 +1761,7 @@ export class BuyerPaymentManager {
       channelId: channel.sessionId,
       cumulativeAmount,
       metadataHash,
-    }, (signature) => this._commitLive({
-      ...channel,
+    }, (signature) => this._commitLive(channel, {
       authMax: cumulativeAmount.toString(),
       latestBuyerSig: signature,
       latestSpendingAuthSig: signature,
@@ -1816,30 +1852,31 @@ export class BuyerPaymentManager {
     debugLog(`[BuyerPayment] authorizeSpending: channel=${channelId.slice(0, 18)}... seller=${sellerPeerId.slice(0, 12)}... amount=${minBudgetPerRequest}`);
 
     const maxAmount = reserveAmount;
-    const release = await this._claimReserveBudget(channelId, maxAmount);
-    const reserveAuthSig = await this._signClaimedReserveAuth(channelId, maxAmount, deadline).catch(releaseAndThrow(release));
-    const initialMetadata = this._sanitizeMetadata({ ...ZERO_METADATA });
+    return this._withReserveClaim(channelId, maxAmount, 0n, async () => {
+      const reserveAuthSig = await this._signClaimedReserveAuth(channelId, maxAmount, deadline);
+      const initialMetadata = this._sanitizeMetadata({ ...ZERO_METADATA });
 
-    this._cumulativeAmount.set(sellerPeerId, 0n);
-    this._metadata.set(sellerPeerId, initialMetadata);
-    this._verifiedCost.set(sellerPeerId, 0n);
-    this._dropRequestRecords(sellerPeerId);
-    this._currentReserveCeiling.set(sellerPeerId, 0n);
-    this._initialReserveAmount.set(sellerPeerId, maxAmount);
-    this._reserveSalt.set(sellerPeerId, salt);
-    this._pendingReserveAuth.set(sellerPeerId, {
-      signature: reserveAuthSig,
-      salt,
-      maxAmount,
-      deadline,
-      confirmedAmount: 0n,
+      this._cumulativeAmount.set(sellerPeerId, 0n);
+      this._metadata.set(sellerPeerId, initialMetadata);
+      this._verifiedCost.set(sellerPeerId, 0n);
+      this._dropRequestRecords(sellerPeerId);
+      this._currentReserveCeiling.set(sellerPeerId, 0n);
+      this._initialReserveAmount.set(sellerPeerId, maxAmount);
+      this._reserveSalt.set(sellerPeerId, salt);
+      this._pendingReserveAuth.set(sellerPeerId, {
+        signature: reserveAuthSig,
+        salt,
+        maxAmount,
+        deadline,
+        confirmedAmount: 0n,
+      });
+
+      await this._commitAuthorization(this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata), {}, initialMetadata);
+      this._sendOpeningReserveAuth(paymentMux, terms, maxAmount, reserveAuthSig, initialMetadata);
+      this._currentReserveCeiling.set(sellerPeerId, maxAmount);
+
+      return channelId;
     });
-
-    await this._commitClaimed(release, this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata), initialMetadata);
-    this._sendOpeningReserveAuth(paymentMux, terms, maxAmount, reserveAuthSig, initialMetadata);
-    this._currentReserveCeiling.set(sellerPeerId, maxAmount);
-
-    return channelId;
   }
 
   private async _newChannelTerms(sellerPeerId: string, metadata?: PeerMetadata): Promise<NewChannelTerms> {
@@ -1945,28 +1982,31 @@ export class BuyerPaymentManager {
     return Math.floor(Date.now() / 1000) + this._config.defaultAuthDurationSecs;
   }
 
-  /** The only place a ReserveAuth is signed. Its amount is claimed before (see `_claimReserveBudget`). */
+  /** The only place a ReserveAuth is signed. Its amount is claimed before (see `_withReserveClaim`). */
   private _signClaimedReserveAuth(channelId: string, maxAmount: bigint, deadline: number): Promise<string> {
     return signReserveAuth(this._signer, this._channelsDomain, { channelId, maxAmount, deadline: BigInt(deadline) });
   }
 
-  /** `_commitAuthorization` of what was signed under a budget claim: from then on the stored row counts. */
-  private async _commitClaimed(release: ReleaseClaim, channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<void> {
-    await this._commitAuthorization(channel, metadata).finally(release);
-  }
-
   /** The only place a SpendingAuth is signed, except in an opening's batch: refused when it does not fit the total budget. `commit` stores it. */
-  private async _signSpendingAuth(
+  private _signSpendingAuth(
     message: SpendingAuthMessage,
     commit: (signature: string) => Promise<CommitOutcome>,
   ): Promise<{ spendingAuthSig: string; outcome: CommitOutcome }> {
-    const release = this._budget?.claim('spend', message.channelId, message.cumulativeAmount);
-    try {
-      const spendingAuthSig = await signSpendingAuth(this._signer, this._channelsDomain, message);
-      return { spendingAuthSig, outcome: await commit(spendingAuthSig) };
-    } finally {
-      release?.();
-    }
+    return this.whileOpen(async () => {
+      const release = this._budget?.claim('spend', message.channelId, message.cumulativeAmount);
+      try {
+        const spendingAuthSig = await signSpendingAuth(this._signer, this._channelsDomain, message);
+        return { spendingAuthSig, outcome: await commit(spendingAuthSig) };
+      } finally {
+        release?.();
+      }
+    });
+  }
+
+  /** `_untilDone` for a signature: refused once closed, also while others finish. */
+  async whileOpen<T>(run: () => Promise<T>): Promise<T> {
+    if (this._closed) throw closedFault();
+    return this._untilDone(run);
   }
 
   /** Before a SpendingAuth is capped: read how retired channels ended when the budget leaves less than the reserve. */
@@ -1975,25 +2015,31 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * With a total budget, claim room for a ReserveAuth of `amount`, and for
-   * `spend` signed with it (see TotalBudget.claim). Refuses when the buyer's deposits cannot be read.
+   * Sign, store and send a ReserveAuth of `amount` in `run`. With a total
+   * budget, claim room for it, and for `spend` signed with it, until `run` ends
+   * (see TotalBudget.claim). Refuses when the buyer's deposits cannot be read.
    */
-  private async _claimReserveBudget(channelId: string, amount: bigint, spend = 0n): Promise<ReleaseClaim> {
-    if (!this._budget) return () => {};
-    try {
-      await this.getBalance();
-    } catch (cause) {
-      throw depositsUnreadable(cause);
-    }
-    await this._budget.refresh();
-    const releaseReserve = this._budget.claim('reserve', channelId, amount);
-    try {
-      const releaseSpend = this._budget.claim('spend', channelId, spend);
-      return () => { releaseReserve(); releaseSpend(); };
-    } catch (err) {
-      releaseReserve();
-      throw err;
-    }
+  private _withReserveClaim<T>(channelId: string, amount: bigint, spend: bigint, run: () => Promise<T>): Promise<T> {
+    return this.whileOpen(async () => {
+      if (!this._budget) return run();
+      try {
+        await this.getBalance();
+      } catch (cause) {
+        throw depositsUnreadable(cause);
+      }
+      await this._budget.refresh();
+      const releaseReserve = this._budget.claim('reserve', channelId, amount);
+      try {
+        const releaseSpend = this._budget.claim('spend', channelId, spend);
+        try {
+          return await run();
+        } finally {
+          releaseSpend();
+        }
+      } finally {
+        releaseReserve();
+      }
+    });
   }
 
   /** Report a unit-billed charge that carries no token usage. */
@@ -2036,13 +2082,11 @@ export class BuyerPaymentManager {
     if (pending?.confirmedAmount === 0n) {
       this._currentReserveCeiling.set(sellerPeerId, pending.maxAmount);
       this._pendingReserveAuth.delete(sellerPeerId);
-      const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-      await this._commitAuthorization({
-        ...session,
+      await this._commitAuthorization(session, {
         reserveAuthPending: false,
         confirmedReserveAmount: pending.maxAmount.toString(),
         updatedAt: Date.now(),
-      }, metadata);
+      });
     }
     debugLog(`[BuyerPayment] AuthAck confirmed: channel=${session.sessionId.slice(0, 18)}...`);
   }
@@ -2536,8 +2580,7 @@ export class BuyerPaymentManager {
       metadataHash: metadataHashHex,
     };
     // Sign EIP-712 SpendingAuth and persist updated cumulative values to BuyerChannelStore
-    const { spendingAuthSig, outcome } = await this._signSpendingAuth(metadataMsg, (signature) => this._commitLive({
-      ...session,
+    const { spendingAuthSig, outcome } = await this._signSpendingAuth(metadataMsg, (signature) => this._commitLive(session, {
       authMax: newAmount.toString(),
       requestCount: Number(newMeta.cumulativeRequestCount),
       latestBuyerSig: signature,
@@ -2970,8 +3013,8 @@ export class BuyerPaymentManager {
           const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
           if (!stored) return;
           await this._commitAuthorization(
-            { ...stored, workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
-            this._sanitizeMetadata(this._metadata.get(sellerPeerId)),
+            stored,
+            { workerCreditDue: this._encodeWorkerCredit(sellerPeerId, workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
           );
           if (!this._isLive(session!)) return;
         }
@@ -3028,14 +3071,16 @@ export class BuyerPaymentManager {
       // for it answered before this request crossed the old deposit: no prompt
       // would come for the rest. Read the deposit first and cap at what is
       // locked on-chain now; a top-up that fully landed leaves no cap.
-      const ceiling = this._getCeiling(sellerPeerId);
-      const outstanding = await this._outstandingTopUp(sellerPeerId, session.sessionId, ceiling);
+      const outstanding = await this._outstandingTopUp(sellerPeerId, session.sessionId, this._getCeiling(sellerPeerId));
       if (outstanding === null) return false;
       // A landed top-up was reconciled and stored during the read: sign onto
       // that row, or the commit below writes the pending reserve back.
       const current = this.getActiveSession(sellerPeerId);
       if (current?.sessionId !== session.sessionId) return false;
       session = current;
+      // Or the opening was replayed instead, which lowers the ceiling again.
+      const ceiling = this._getCeiling(sellerPeerId);
+      if (effectiveAmount > ceiling) effectiveAmount = ceiling;
       if (!this._pendingReserveAuth.has(sellerPeerId)) confirmedDeposit = 0n;
       else if (ceiling - outstanding > confirmedDeposit) confirmedDeposit = ceiling - outstanding;
     }
@@ -3264,23 +3309,22 @@ export class BuyerPaymentManager {
     const newCeiling = prevCeiling + additionalReserve;
     debugLog(`[BuyerPayment] topUpReserve: channel=${session.sessionId.slice(0, 18)}... ceiling ${prevCeiling} → ${newCeiling}`);
 
-    const release = await this._claimReserveBudget(session.sessionId, newCeiling);
-    const reserveAuthSig = await this._signClaimedReserveAuth(session.sessionId, newCeiling, deadline).catch(releaseAndThrow(release));
+    const sent = await this._withReserveClaim(session.sessionId, newCeiling, 0n, async () => {
+      const reserveAuthSig = await this._signClaimedReserveAuth(session.sessionId, newCeiling, deadline);
+      const pending: PendingReserveAuthorization = {
+        signature: reserveAuthSig,
+        salt: this._reserveSalt.get(sellerPeerId) ?? '0x' + '00'.repeat(32),
+        maxAmount: newCeiling,
+        deadline,
+        // Stacked on a top-up still pending: the chain has confirmed only what that one had.
+        confirmedAmount: prevCeiling - outstanding,
+      };
 
-    const salt = this._reserveSalt.get(sellerPeerId) ?? '0x' + '00'.repeat(32);
-    const pending: PendingReserveAuthorization = {
-      signature: reserveAuthSig,
-      salt,
-      maxAmount: newCeiling,
-      deadline,
-      // Stacked on a top-up still pending: the chain has confirmed only what that one had.
-      confirmedAmount: prevCeiling - outstanding,
-    };
-
-    // Send ReserveAuth sig with reserve fields (same pattern as initial authorizeSpending).
-    // The seller uses this to call topUp() on-chain with the new maxAmount.
-    const sent = await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, release, {
-      initialReserveAmount: session.initialReserveAmount ?? prevCeiling.toString(),
+      // Send ReserveAuth sig with reserve fields (same pattern as initial authorizeSpending).
+      // The seller uses this to call topUp() on-chain with the new maxAmount.
+      return this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, {
+        initialReserveAmount: session.initialReserveAmount ?? prevCeiling.toString(),
+      });
     });
     if (sent) debugLog(`[BuyerPayment] topUpReserve sent: newCeiling=${newCeiling}`);
   }
@@ -3356,23 +3400,24 @@ export class BuyerPaymentManager {
     const { channelId, deadline } = terms;
     const metadata = this._sanitizeMetadata({ ...ZERO_METADATA });
     // The price is this channel's whole reserve: claim it, and what is signed as spent, before signing any part.
-    const release = await this._claimReserveBudget(channelId, price, requiredCumulative);
-    const openingReserveSig = await this._signClaimedReserveAuth(channelId, openingReserve, deadline).catch(releaseAndThrow(release));
-    const reserveBatch = requiredCumulative > 0n
-      ? await this._signReserveBatch(channelId, requiredCumulative, metadata, price, deadline).catch(releaseAndThrow(release))
-      : undefined;
-
-    await this._commitClaimed(release, this._newBuyerChannel(terms, openingReserve, openingReserveSig, metadata, {
-      channelKind: CHANNEL_KIND.ONE_OFF,
-      oneOffRequestId: requestId,
-      reserveMaxAmount: price.toString(),
-      ...(reserveBatch ? {
-        authMax: reserveBatch.cumulativeAmount,
-        latestBuyerSig: reserveBatch.spendingAuthSig,
-        latestSpendingAuthSig: reserveBatch.spendingAuthSig,
-        latestReserveAuthSig: reserveBatch.reserveAuthSig,
-      } : {}),
-    }), metadata);
+    const { openingReserveSig, reserveBatch } = await this._withReserveClaim(channelId, price, requiredCumulative, async () => {
+      const openingSig = await this._signClaimedReserveAuth(channelId, openingReserve, deadline);
+      const batch = requiredCumulative > 0n
+        ? await this._signReserveBatch(channelId, requiredCumulative, metadata, price, deadline)
+        : undefined;
+      await this._commitAuthorization(this._newBuyerChannel(terms, openingReserve, openingSig, metadata, {
+        channelKind: CHANNEL_KIND.ONE_OFF,
+        oneOffRequestId: requestId,
+        reserveMaxAmount: price.toString(),
+        ...(batch ? {
+          authMax: batch.cumulativeAmount,
+          latestBuyerSig: batch.spendingAuthSig,
+          latestSpendingAuthSig: batch.spendingAuthSig,
+          latestReserveAuthSig: batch.reserveAuthSig,
+        } : {}),
+      }), {}, metadata);
+      return { openingReserveSig: openingSig, reserveBatch: batch };
+    });
     this._oneOffChannels.set(channelId, {
       sellerPeerId,
       requestId,
@@ -3536,11 +3581,9 @@ export class BuyerPaymentManager {
     if (!state.confirmed) {
       const channel = this._channelStore.getChannel(channelId);
       if (channel) {
-        this._channelStore.upsertChannel({
-          ...channel,
+        await this._updateChannel(channel, {
           reserveAuthPending: false,
           confirmedReserveAmount: channel.reserveMaxAmount ?? state.price.toString(),
-          updatedAt: Date.now(),
         });
         await this._channelStore.flush?.();
       }
@@ -3676,12 +3719,12 @@ export class BuyerPaymentManager {
     };
     this._responseTokenTotals.set(sellerPeerId, totals);
 
-    this._channelStore.upsertChannel({
-      ...session,
+    this._updateChannel(session, {
       tokensDelivered: String(totals.input),
       previousConsumption: String(totals.output),
       requestCount: totals.requests,
-      updatedAt: Date.now(),
+    })?.catch((err: unknown) => {
+      debugWarn(`[BuyerPayment] Failed to persist token counts: ${err instanceof Error ? err.message : err}`);
     });
   }
 
@@ -3869,17 +3912,18 @@ export class BuyerPaymentManager {
   /** Store (or clear) the undelivered job on its one-off channel row. */
   /** Whether the job is stored as given (true too when its channel is gone: nothing can restore the job). */
   private _persistVideoJob(channelId: string, job: PersistedVideoJob | null): boolean {
+    const failed = (err: unknown): void => {
+      debugWarn(`[BuyerPayment] Failed to persist video job for ${channelId.slice(0, 18)}...: ${err instanceof Error ? err.message : String(err)}`);
+    };
     try {
       const channel = this._channelStore.getChannel(channelId);
       if (!channel) return true;
-      this._channelStore.upsertChannel({
-        ...channel,
+      this._updateChannel(channel, {
         oneOffVideoJob: job ? JSON.stringify(job, (_key, value) => typeof value === 'bigint' ? { $bigint: value.toString() } : value) : null,
-        updatedAt: Date.now(),
-      });
+      })?.catch(failed);
       return true;
     } catch (err) {
-      debugWarn(`[BuyerPayment] Failed to persist video job for ${channelId.slice(0, 18)}...: ${err instanceof Error ? err.message : String(err)}`);
+      failed(err);
       return false;
     }
   }
@@ -4036,12 +4080,8 @@ function writeDropped(sellerPeerId: string): Error {
   );
 }
 
-/** For `.catch()` after a budget claim: give the claimed budget back, then fail as before. */
-function releaseAndThrow(release: ReleaseClaim): (err: unknown) => never {
-  return (err) => {
-    release();
-    throw err;
-  };
+function closedFault(): Error {
+  return buyerFault('This buyer is closed and signs no more payments', 'buyer-session-state');
 }
 
 function depositsUnreadable(cause: unknown): Error {

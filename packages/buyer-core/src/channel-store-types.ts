@@ -140,12 +140,16 @@ export interface BuyerChannelStore {
    * under a total budget, takes the data for this store alone; otherwise it is
    * shared with other uncapped buyers. Held until the store closes. Throws when
    * another store on the same data holds what this one may not share. A store
-   * must have it when other processes can open its data.
+   * must have it when other processes can open its data. A program that embeds
+   * one with a file lock must not open the lock's file itself (see node's
+   * `ChannelStore.lockForBuyer`).
    */
   lockForBuyer?(capped: boolean): void;
   /**
    * Every paid and one-off channel of this buyer, in any status. Needed only
-   * for a total budget (`BuyerPaymentConfig.maxTotalBudgetUsdc`).
+   * for a total budget (`BuyerPaymentConfig.maxTotalBudgetUsdc`). Like every
+   * lookup by `buyerEvmAddr`, it must match the address in any casing: a
+   * channel it leaves out is not counted.
    */
   getBuyerPaymentChannels?(buyerEvmAddr: string): StoredChannel[];
   /** The one-off channel opened for this request, in any status. */

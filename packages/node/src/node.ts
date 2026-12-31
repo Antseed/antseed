@@ -721,6 +721,7 @@ export class AntseedNode extends EventEmitter {
   private _buyerIdentities = new Map<string, BuyerIdentityContext>();
   /** Name -> lower-case wallet address of the buyer identities being added. */
   private readonly _addingBuyerIdentities = new Map<string, string>();
+  private readonly _buyerIdentityAdditions = new Set<Promise<unknown>>();
   /** Seller-side deposit-sweep relayer (initialized when configured + enabled). */
   private _depositRelayer: DepositRelayer | null = null;
   /** Settles or closes a buyer's channel when its metering session goes idle; removed on stop. */
@@ -991,24 +992,25 @@ export class AntseedNode extends EventEmitter {
       } else {
         await this._startBuyer(bootstrapNodes);
       }
+      this._started = true;
+      debugLog(`[Node] Started successfully`);
+      this.emit("started");
     } catch (error) {
       // A start that fails partway (say the DHT after the payment store and
-      // RPC monitor) releases what it opened, so a retry starts clean. That
-      // stops its providers too: a seller retries with a new node and providers.
+      // RPC monitor, or in a "started" listener) releases what it opened, so a
+      // retry starts clean. That stops its providers too: a seller retries with
+      // a new node and providers.
       this._started = true;
       await this.stop().catch((err: unknown) => {
         debugWarn(`[Node] Cleanup after a failed start failed: ${err instanceof Error ? err.message : err}`);
       });
       throw error;
     }
-
-    this._started = true;
-    debugLog(`[Node] Started successfully`);
-    this.emit("started");
   }
 
   async stop(): Promise<void> {
     if (!this._started) {
+      this._closeChannelStore();
       return;
     }
 
@@ -1022,6 +1024,8 @@ export class AntseedNode extends EventEmitter {
     // First, so no prune pass starts while the rest shuts down.
     await this._stopMeteringRetention();
 
+    // One still being added closes itself once it sees `_stopping`.
+    await Promise.allSettled(this._buyerIdentityAdditions);
     const extraIdentities = [...this._buyerIdentities.values()];
     this._buyerIdentities.clear();
     await Promise.all(extraIdentities.map((context) => context.stop().catch((err: unknown) => {
@@ -1169,14 +1173,8 @@ export class AntseedNode extends EventEmitter {
     }
     this._inboundIdle = null;
 
-    if (this._channelStore) {
-      try {
-        this._channelStore.close();
-      } catch {
-        // ignore close errors
-      }
-      this._channelStore = null;
-    }
+    this._buyerPaymentManager?.close();
+    this._closeChannelStore();
 
     this._peerLookup = null;
     this._receiptGenerator = null;
@@ -1209,6 +1207,16 @@ export class AntseedNode extends EventEmitter {
     this._sessionTracker = null;
     this._started = false;
     this.emit("stopped");
+  }
+
+  /** A store that cannot close yet is kept, so that another `stop()` can close it. */
+  private _closeChannelStore(): void {
+    try {
+      this._channelStore?.close();
+      this._channelStore = null;
+    } catch (err) {
+      debugWarn(`[Node] Failed to close the channel store: ${err instanceof Error ? err.message : err}`);
+    }
   }
 
   async discoverPeers(service?: string): Promise<PeerInfo[]> {
@@ -2224,8 +2232,14 @@ export class AntseedNode extends EventEmitter {
    * buyer with its own connections, channels and deposits. Select it per
    * request with `buyerIdentity`.
    */
-  async addBuyerIdentity(name: string, identity: Identity): Promise<BuyerIdentitySummary> {
-    if (!this._started || !this._buyerHandler || !this._identity) {
+  addBuyerIdentity(name: string, identity: Identity): Promise<BuyerIdentitySummary> {
+    const added = this._addBuyerIdentity(name, identity).finally(() => { this._buyerIdentityAdditions.delete(added); });
+    this._buyerIdentityAdditions.add(added);
+    return added;
+  }
+
+  private async _addBuyerIdentity(name: string, identity: Identity): Promise<BuyerIdentitySummary> {
+    if (!this._started || this._stopping || !this._buyerHandler || !this._identity) {
       throw new Error("Buyer identities can only be added to a started buyer node");
     }
     if (!isValidBuyerIdentityName(name) || name === DEFAULT_BUYER_IDENTITY) {
@@ -2281,8 +2295,12 @@ export class AntseedNode extends EventEmitter {
       this._addingBuyerIdentities.delete(name);
       throw err;
     });
-    this._buyerIdentities.set(name, context);
     this._addingBuyerIdentities.delete(name);
+    if (this._stopping) {
+      await context.stop();
+      throw new Error("Buyer identities can only be added to a started buyer node");
+    }
+    this._buyerIdentities.set(name, context);
     if (this._config.autoReconcileBuyerChannels !== false) void this.reconcileBuyerChannels();
     debugLog(`[Node] Buyer identity "${name}" loaded (wallet=${identity.wallet.address.slice(0, 10)}...)`);
     return { name, address: identity.wallet.address };

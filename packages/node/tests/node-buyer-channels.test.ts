@@ -352,6 +352,44 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
     await startPayingBuyer({});
   }, 60_000);
 
+  it('keeps no buyer identity that is added while it stops', async () => {
+    await startPayingBuyer({});
+    const create = BuyerIdentityContext.create.bind(BuyerIdentityContext);
+    let stopping: Promise<void> | undefined;
+    const created = vi.spyOn(BuyerIdentityContext, 'create').mockImplementationOnce(async (options) => {
+      stopping = node!.stop();
+      return create(options);
+    });
+    await expect(node!.addBuyerIdentity('early', buyerIdentity())).rejects.toThrow('started buyer node');
+    await expect(node!.addBuyerIdentity('late', buyerIdentity())).rejects.toThrow('started buyer node');
+    await stopping;
+    expect(created).toHaveBeenCalledTimes(1);
+    expect([node!.hasBuyerIdentity('early'), node!.hasBuyerIdentity('late')]).toEqual([false, false]);
+  });
+
+  it('gives its data directory back when a listener for its start throws', async () => {
+    const { payments } = await startPayingBuyer({}).then(() => node!['_config']);
+    await node!.stop();
+    const capped = { ...node!['_config'], payments: { ...payments, maxTotalBudgetUsdc: '500000' } };
+    const failing = new AntseedNode(capped);
+    failing.on('started', () => { throw new Error('listener failed'); });
+    try {
+      await expect(failing.start()).rejects.toThrow('listener failed');
+      await startPayingBuyer(capped);
+    } finally {
+      await failing.stop();
+    }
+  });
+
+  it('closes a channel store that could not close at first when it is stopped again', async () => {
+    await startPayingBuyer({});
+    const close = vi.spyOn(ChannelStore.prototype, 'close').mockImplementationOnce(() => { throw new Error('busy'); });
+    await node!.stop();
+    await node!.stop();
+    await node!.stop();
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
   it('applies the node\'s colony pool trust policy to every buyer identity', async () => {
     await startPayingBuyer({ requireAppleVerifiedBoundMacs: true });
     await node!.addBuyerIdentity('alt', buyerIdentity());

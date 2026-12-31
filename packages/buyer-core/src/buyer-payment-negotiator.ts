@@ -1545,12 +1545,15 @@ export class BuyerPaymentNegotiator {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
-      if (this._channelStore.commitAuthorization) {
-        await this._channelStore.commitAuthorization(externalChannel);
-      } else {
-        this._channelStore.upsertChannel(externalChannel);
-        await this._channelStore.flush?.();
-      }
+      const store = this._channelStore;
+      await this._bpm.whileOpen(async () => {
+        if (store.commitAuthorization) {
+          await store.commitAuthorization(externalChannel);
+        } else {
+          store.upsertChannel(externalChannel);
+          await store.flush?.();
+        }
+      });
       this._bpm.adoptPersistedAuthorization(externalChannel);
     }
 

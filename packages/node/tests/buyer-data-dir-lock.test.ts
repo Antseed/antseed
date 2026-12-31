@@ -177,6 +177,33 @@ describe('one buyer per data directory while maxTotalBudgetUsdc is set', () => {
     startBuyer(openStore(), CAP);
   });
 
+  it('takes the directory alone for a buyer that gets the cap on a store it used without', () => {
+    const [store, other] = [openStore(), openStore()];
+    startBuyer(store, undefined).close();
+    startBuyer(other, undefined);
+    expect(() => startBuyer(store, CAP)).toThrow(expect.objectContaining(REFUSED));
+    // Refused, it still shares the directory.
+    other.close();
+    expect(() => startBuyer(openStore(), CAP)).toThrow(expect.objectContaining(REFUSED));
+    const uncapped = startBuyer(store, undefined);
+    expect(() => startBuyer(store, CAP, Wallet.createRandom())).toThrow(expect.objectContaining(REFUSED));
+    uncapped.close();
+    startBuyer(store, CAP);
+    expect(() => startBuyer(openStore(), undefined)).toThrow(expect.objectContaining(REFUSED));
+  });
+
+  it('gives the directory back when the store cannot close yet, and closes it on a second try', () => {
+    const store = openStore();
+    startBuyer(store, CAP).close();
+    const rows = store['_db'].prepare('SELECT 1 UNION ALL SELECT 2').iterate();
+    rows.next();
+    expect(() => store.close()).toThrow();
+    startBuyer(openStore(), CAP);
+    rows.return!();
+    store.close();
+    expect(store['_db'].open).toBe(false);
+  });
+
   describe.each([
     { name: 'the SQLite store', of: (store: ChannelStore): BuyerChannelStore => store },
     // One without a lock of its own, as another environment may supply.
@@ -198,11 +225,11 @@ describe('one buyer per data directory while maxTotalBudgetUsdc is set', () => {
       startBuyer(store, CAP);
     });
 
-    it('waits for what a closed manager is still signing, and has it sign nothing more', async () => {
+    it.each([CAP, undefined])('waits for what a closed manager with cap %s is still signing, and has it sign nothing more', async (cap) => {
       const buyer = Wallet.createRandom();
       const sent: unknown[] = [];
       const mux = { sendSpendingAuth: (auth: unknown) => { sent.push(auth); } } as unknown as PaymentMux;
-      const manager = startBuyer(store, CAP, buyer);
+      const manager = startBuyer(store, cap, buyer);
       const sign = buyer.signTypedData.bind(buyer);
       let finish = (): void => {};
       const signing = new Promise<void>((started) => {
@@ -216,6 +243,7 @@ describe('one buyer per data directory while maxTotalBudgetUsdc is set', () => {
       await signing;
       manager.close();
       expect(() => startBuyer(store, CAP, buyer)).toThrow(expect.objectContaining(REFUSED));
+      await expect(manager.authorizeSpending(SELLER_B, mux, 10_000n, 100_000n)).rejects.toMatchObject({ code: 'buyer-session-state' });
       finish();
       await opening;
       expect(sent).toHaveLength(1);
