@@ -45,6 +45,11 @@ export type ChatModel = {
   freeSellerId: string | null;
   /** Every such seller (lowercase, no 0x), so a pin to any of them reads as free. Absent when there are none. */
   freeSellerIds?: string[];
+  /**
+   * An image model's sellers (lowercase, no 0x) with $0 token prices and no known price per image: not shown
+   * as free, though the buyer counts them so and may use one without funds. Absent when there are none.
+   */
+  unpricedSellerIds?: string[];
   /** Some seller's free tier is for its stakers only. */
   freeForStakers: boolean;
   /** Sellers (lowercase, no 0x) whose $0 offer is for their stakers only: not free to anyone else. */

@@ -279,9 +279,13 @@ test('a dated variant is another model', () => {
 
 test('the seller picker prices an image model\'s sellers per image', () => {
   const prices = { ab12cd34: 0.04, '12ab34cd': 0 };
-  assert.equal(sellerImagePriceLabel(prices, '0xAB12CD34'), '$0.04 per image');
-  assert.equal(sellerImagePriceLabel(prices, '12ab34cd'), 'Free');
-  assert.equal(sellerImagePriceLabel(prices, 'ef56ab78'), null);
+  const label = (peerId: string, free: string[] = [], stakersOnly: string[] = []) => sellerImagePriceLabel(prices, peerId, { free, stakersOnly });
+  assert.equal(label('0xAB12CD34'), '$0.04 per image');
+  assert.equal(label('12ab34cd', ['12ab34cd']), 'Free');
+  assert.equal(label('0x12AB34CD', [], ['12ab34cd']), 'Free for stakers');
+  // $0 per image, but the catalog doesn't count it as free: it can charge for tokens too.
+  assert.equal(label('12ab34cd'), null);
+  assert.equal(label('ef56ab78'), null);
 });
 
 test('a price under retail shows its saving on input and output together, as the old VPN did', () => {

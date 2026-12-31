@@ -18,6 +18,8 @@ type ChatSellerPickerProps = {
   onOpenChange?: (open: boolean) => void;
   /** The chat's model, `peer@model` when a seller is pinned. */
   modelId: string;
+  /** The model makes images, also when the list has no entry for it to say so. */
+  imageModel?: boolean;
   /** The seller that answered the open chat last: Auto asks for it again while the policy allows it. */
   lastSellerId?: string | null;
   disabled: boolean;
@@ -71,20 +73,25 @@ function stats(candidate: ChatRouteCandidate): string {
  * `freeSellerIds`: for a user without funds, the sellers the catalog lists as free to everyone; null
  * with funds. The buyer then falls through to its first free seller in the policy's order. A seller
  * is expected only when the preview prices it at $0 too; null when none is known to be free.
+ * `unpricedSellerIds`: the ones the buyer counts as free but the catalog doesn't (`ChatModel`). Where one
+ * of them would answer, no seller is expected: naming the next would be wrong.
  */
 export function expectedAutoSeller(
   candidates: readonly ChatRouteCandidate[],
-  { lastSellerId, freeSellerIds, modelRoute = false }: { lastSellerId?: string | null | undefined; freeSellerIds: readonly string[] | null; modelRoute?: boolean | undefined },
+  { lastSellerId, freeSellerIds, unpricedSellerIds = [], modelRoute = false }: { lastSellerId?: string | null | undefined; freeSellerIds: readonly string[] | null; unpricedSellerIds?: readonly string[] | undefined; modelRoute?: boolean | undefined },
 ): ChatRouteCandidate | null {
   const eligible = candidates.filter((candidate) => candidate.eligible);
+  const listedIn = (ids: readonly string[], candidate: ChatRouteCandidate) => ids.includes(normalizeSellerId(candidate.peerId));
   const usable = freeSellerIds
-    ? eligible.filter((candidate) => isFreeOffer(candidate) && freeSellerIds.includes(normalizeSellerId(candidate.peerId)))
+    ? eligible.filter((candidate) => isFreeOffer(candidate) && (listedIn(freeSellerIds, candidate) || listedIn(unpricedSellerIds, candidate)))
     : eligible;
   const last = lastSellerId
     ? usable.find((candidate) => normalizeSellerId(candidate.peerId) === normalizeSellerId(lastSellerId))
     : undefined;
-  if (last && !modelRoute && !last.failing && !last.coolingDown && !eligible.some((candidate) => candidate.routeChain)) return last;
-  return usable[0] ?? null;
+  const pick = last && !modelRoute && !last.failing && !last.coolingDown && !eligible.some((candidate) => candidate.routeChain)
+    ? last
+    : usable[0];
+  return pick && (!freeSellerIds || listedIn(freeSellerIds, pick)) ? pick : null;
 }
 
 /** The line under Auto. */
@@ -120,7 +127,7 @@ const SORT_LABELS: Record<string, string> = {
  * key's policy allows can be pinned — the route preview says which, and the
  * gateway refuses any other pin.
  */
-export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, onOpenChange, menuMaxHeight, compact = false, menuAnchor = 'trigger', menuPlacement = 'below', onTeeGap, onSwitchToSealed, onBrowseTeeModels }: ChatSellerPickerProps) {
+export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, disabled, onChange, onOpenChange, menuMaxHeight, compact = false, menuAnchor = 'trigger', menuPlacement = 'below', onTeeGap, onSwitchToSealed, onBrowseTeeModels }: ChatSellerPickerProps) {
   const { modelId: listedId, peerId: pinnedPeerId } = splitPinnedModel(modelId);
   const [open, setOpen] = useState(false);
   useEffect(() => onOpenChange?.(open), [open, onOpenChange]);
@@ -137,11 +144,13 @@ export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, on
 
   // One lookup for the pricing fields; field-level comparison keeps re-renders to real changes.
   // An image model charges per image (its token prices read $0); the retail reference price gives each seller's saving.
-  const { freeSellerId, freeSellerIds, stakersOnlyFreeIds, imagePrices, referencePrice } = useUiSelector((state) => {
+  const { isImage, freeSellerId, freeSellerIds, unpricedSellerIds, stakersOnlyFreeIds, imagePrices, referencePrice } = useUiSelector((state) => {
     const model = findChatModel(state.chatModels, listedId);
     return {
+      isImage: imageModel || model?.type === 'image',
       freeSellerId: model?.freeSellerId ?? null,
       freeSellerIds: model?.freeSellerIds,
+      unpricedSellerIds: model?.unpricedSellerIds,
       stakersOnlyFreeIds: model?.stakersOnlyFreeSellerIds,
       imagePrices: model?.imageUsdBySeller,
       referencePrice: model?.referencePrice,
@@ -149,12 +158,15 @@ export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, on
   }, shallowEqual);
   const modelLabel = useUiSelector((state) => findChatModel(state.chatModels, listedId)?.label ?? listedId);
   const priceTag = (offer: ChatRouteCandidate) => {
-    const label = imagePrices
-      ? sellerImagePriceLabel(imagePrices, offer.peerId)
+    const label = isImage
+      ? sellerImagePriceLabel(imagePrices, offer.peerId, {
+        free: catalogStale ? [] : freeSellersOf({ freeSellerId, freeSellerIds }),
+        stakersOnly: catalogStale ? [] : stakersOnlyFreeIds ?? [],
+      })
       : offerPriceLabel(offer, stakersOnlyFreeIds?.includes(offer.peerId) ?? false);
     if (label === 'Free') return <span className={`${styles.tag} ${styles.tagFree}`}>Free</span>;
     if (label === 'Free for stakers') return <span className={styles.tag}>{label}</span>;
-    const saving = imagePrices ? null : sellerSaving(offer, referencePrice);
+    const saving = isImage ? null : sellerSaving(offer, referencePrice);
     return saving ? <>{label}<span className={styles.itemSaving} title="Cheaper than the retail reference price, input and output together">{saving}</span></> : label;
   };
 
@@ -218,6 +230,7 @@ export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, on
   const autoPick = expectedAutoSeller(candidates, {
     lastSellerId,
     freeSellerIds: hasFunds ? null : catalogStale ? [] : freeSellersOf({ freeSellerId, freeSellerIds }),
+    unpricedSellerIds,
     modelRoute: preview?.modelRoute,
   });
   const pinned = pinnedPeerId ? candidates.find((candidate) => candidate.peerId === pinnedPeerId) ?? null : null;

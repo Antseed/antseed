@@ -85,3 +85,23 @@ test('without funds Auto names no seller when none is known to be free', () => {
   assert.equal(autoSummary(preview(true), null, null), 'Your gateway\'s routing policy picks the seller.');
   assert.equal(autoSummary(preview(false), null, null), 'No seller passes your routing policy for this model right now.');
 });
+
+test('without funds Auto names no seller where one without a known price per image would answer', () => {
+  const unpriced = candidate('aa', free);
+  const known = candidate('bb', free);
+  const paid = candidate('dd', free);
+  const pick = (sellers: ChatRouteCandidate[], options: { lastSellerId?: string; modelRoute?: boolean } = {}) =>
+    expectedAutoSeller(sellers, { freeSellerIds: ['bb'], unpricedSellerIds: ['aa'], ...options });
+
+  assert.equal(pick([unpriced, known]), null);
+  assert.equal(pick([unpriced, known], { lastSellerId: 'bb' }), known);
+  assert.equal(pick([known, unpriced]), known);
+  // The one that answered last would answer again, except where the buyer doesn't ask for it.
+  assert.equal(pick([known, unpriced], { lastSellerId: 'aa' }), null);
+  assert.equal(pick([known, unpriced], { lastSellerId: 'aa', modelRoute: true }), known);
+  assert.equal(pick([known, { ...unpriced, failing: true }], { lastSellerId: 'aa' }), known);
+  // Known to charge per image: the buyer skips it.
+  assert.equal(pick([paid, known]), known);
+  // With funds nothing is withheld.
+  assert.equal(expectedAutoSeller([unpriced, known], { freeSellerIds: null, unpricedSellerIds: ['aa'] }), unpriced);
+});

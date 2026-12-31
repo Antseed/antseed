@@ -538,7 +538,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   // An image model picked in the dropdown makes Send generate an image until
   // the user picks a text model again; the conversation keeps its text model.
   // One the list leaves out stays only while its refused request can be tried again.
-  const imageMode = snap.chatImageModelId !== null && (!imageModel || imageModel.type === 'image');
+  const imageMode = imageModel ? imageModel.type === 'image' : snap.chatImageModelId !== null && (teeNotice !== null || snap.chatFundsNotice !== null);
   // The seller picker follows the model Send uses: the image model in image mode.
   const pickerModelId = imageMode ? snap.chatImageModelId ?? '' : snap.chatSelectedModelId;
   const pickerModelLabel = findChatModel(snap.chatModels, pickerModelId)?.label ?? splitPinnedModel(pickerModelId).modelId;
@@ -1559,6 +1559,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                     <ChatSellerPicker
                       onOpenChange={setSellerMenuOpen}
                       modelId={pickerModelId}
+                      imageModel={imageMode}
                       // Only text sends ask for the last seller again.
                       lastSellerId={imageMode ? null : lastSellerId}
                       disabled={snap.chatInputDisabled || snap.chatSending}

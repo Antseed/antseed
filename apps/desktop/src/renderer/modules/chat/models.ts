@@ -84,7 +84,7 @@ export function catalogIsStale(catalogMode: GatewayPrivacyMode | null, shownMode
 
 /** The model without what only its sellers say about cost, for a stale list (see `catalogIsStale`). */
 export function withoutPrices(model: ChatModel): ChatModel {
-  const { videoPrice: _video, referencePrice: _reference, imageUsdBySeller: _images, stakersOnlyFreeSellerIds: _stakers, freeSellerIds: _free, ...rest } = model;
+  const { videoPrice: _video, referencePrice: _reference, imageUsdBySeller: _images, stakersOnlyFreeSellerIds: _stakers, freeSellerIds: _free, unpricedSellerIds: _unpriced, ...rest } = model;
   return {
     ...rest,
     free: false, freeSellerId: null, freeForStakers: false, minImageUsd: null, inputUsdPerMillion: null, outputUsdPerMillion: null,
@@ -299,14 +299,23 @@ export function retailSavingsPct(
   return pct >= 1 ? pct : null;
 }
 
-/** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
-/** A seller's price per image ("$0.04 per image", "Free"), or null when the listing has none for it. */
-export function sellerImagePriceLabel(prices: Record<string, number>, peerId: string): string | null {
-  const price = prices[normalizeSellerId(peerId)];
-  if (price === undefined) return null;
-  return price === 0 ? 'Free' : `$${price} per image`;
+/**
+ * A seller's price per image ("$0.04 per image"), "Free" or "Free for stakers" where the catalog counts it
+ * so, or null: $0 per image alone doesn't make it free, as it can charge for tokens too.
+ */
+export function sellerImagePriceLabel(
+  prices: Record<string, number> | undefined,
+  peerId: string,
+  { free, stakersOnly }: { free: readonly string[]; stakersOnly: readonly string[] },
+): string | null {
+  const id = normalizeSellerId(peerId);
+  const price = prices?.[id];
+  if (price) return `$${price} per image`;
+  if (free.includes(id)) return 'Free';
+  return stakersOnly.includes(id) ? 'Free for stakers' : null;
 }
 
+/** "Free", "Free for stakers" for a $0 offer only a seller's stakers get, or the price range. */
 export function offerPriceLabel(
   offer: OfferPrices,
   stakersOnly: boolean,

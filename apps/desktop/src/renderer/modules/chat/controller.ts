@@ -276,6 +276,17 @@ export function initChatModule({
   function forgetStopNotice(convId: string): void {
     stopNoticeByConversation.delete(convId);
     imageRetryByConversation.delete(convId);
+    clearUnlistedImageModel();
+  }
+
+  /**
+   * An image model the list leaves out stays the chat's only while Try again would use it: one refused for
+   * its TEE level often isn't listed in that mode. Otherwise the next prompt would go to it.
+   */
+  function clearUnlistedImageModel(): void {
+    const id = uiState.chatImageModelId;
+    if (!id || findChatModel(uiState.chatModels, id)) return;
+    if (imageRetryByConversation.get(uiState.chatActiveConversation ?? '')?.model !== id) uiState.chatImageModelId = null;
   }
 
   /** `notice` as it reads with the chat on model `id`. */
@@ -548,11 +559,7 @@ export function initChatModule({
             if (restoreForSealed()) judgeForTeeMode(uiState.chatSelectedModelId);
             markDueMoves();
           } else restoreDueMoves();
-          // One refused for its TEE level often isn't listed in that mode, and stays shown while Try again would use it.
-          if (uiState.chatImageModelId && !findChatModel(uiState.chatModels, uiState.chatImageModelId)
-            && imageRetryByConversation.get(uiState.chatActiveConversation ?? '')?.model !== uiState.chatImageModelId) {
-            uiState.chatImageModelId = null;
-          }
+          clearUnlistedImageModel();
           if (!firstModelShownRecorded && uiState.chatSelectedModelId) {
             firstModelShownRecorded = true;
             recordFirstModelShown({ service: uiState.chatSelectedModelId });
@@ -1250,6 +1257,7 @@ export function initChatModule({
     uiState.chatOpeningConversationId = convId;
     clearChatNotices();
     showImageTarget(convId);
+    clearUnlistedImageModel();
     displayStopNotice(stopNoticeByConversation.get(convId));
     // Its sending state shows while it loads: a prompt already on its way to
     // it (a new chat's first) keeps the composer busy.
@@ -1335,6 +1343,7 @@ export function initChatModule({
     setStreamingMessage(null);
     activeConversation = null;
     clearChatNotices();
+    clearUnlistedImageModel();
     // Re-derive sending flags from the (now null) active conversation so the
     // thinking indicator doesn't leak in from a chat still streaming elsewhere.
     syncActiveConversationSendingState();
@@ -1998,6 +2007,8 @@ export function initChatModule({
       // abort arrives starts a reply of its own instead of continuing this one.
       keepStreamedPart(convId);
       sendOwners.delete(convId);
+      // A held Try again shows its model again as it comes back.
+      clearUnlistedImageModel();
       setConversationSending(convId, false);
       putBackImageRetry(convId);
     }
@@ -2079,6 +2090,7 @@ export function initChatModule({
     } finally {
       // Stopped: the flag now belongs to whatever was sent after it.
       if (imageRuns.get(convId) === run) imageRuns.delete(convId);
+      if (ownsSend(convId, token) && convId === uiState.chatActiveConversation) clearUnlistedImageModel();
       endSend(convId, token);
       restoreDueMoves();
     }

@@ -4,6 +4,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { clearRoutePreviewCache, fetchRoutePreview, parseRoutePreview } from './route-preview.js';
 import type { GatewayEndpoint } from './service.js';
+import { splitPinnedModel } from '../../shared/pinned-model.js';
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
@@ -112,4 +113,14 @@ test('parseRoutePreview says that the policy routes the model, by any of its ids
   assert.equal(parse('glm-5.3-flash', 'glm-5.3-flash', 'buyer').modelRoute, true);
   assert.equal('modelRoute' in parse('glm-5.3-flash', 'kimi-k2'), false);
   assert.equal('modelRoute' in parseRoutePreview({ model: 'glm-5.3-flash', candidates }), false);
+});
+
+test('parseRoutePreview reads a policy\'s model key as the buyer does, whatever stands before its first @', () => {
+  const parse = (routed: string, model = 'gpt-5') => parseRoutePreview({
+    model, policy: { modelRoutes: { [routed]: { peerIds: [C] } } }, candidates: [{ peerId: A, rank: 1, eligible: true, selection: {} }],
+  });
+  for (const routed of [`0X${'C'.repeat(40)}@gpt-5`, 'peer@gpt-5', ' peer@GPT-5 ', 'peer@openai/gpt-5', '@gpt-5']) assert.equal(parse(routed).modelRoute, true, routed);
+  for (const routed of ['peer@gpt-4', 'peer@', 'peer@other@gpt-5']) assert.equal('modelRoute' in parse(routed), false, routed);
+  // A pin still needs a seller id.
+  assert.deepEqual(splitPinnedModel('peer@gpt-5'), { modelId: 'peer@gpt-5', peerId: null });
 });

@@ -1,8 +1,18 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../core/state';
+import { initStore } from '../../core/store';
+import { ChatView } from '../../ui/components/views/ChatView';
+import { VprHomeView } from '../../ui/components/views/VprHomeView';
 import { privacyResource, requestPrivacyMode } from '../app/vpr-resources';
 import { initChatModule } from './controller';
 import { openChatLoaded } from './private-history';
+
+vi.mock('../../ui/hooks/useActions', () => ({ useActions: () => ({}) }));
+vi.mock('../../ui/hooks/useFundingStatus', () => ({
+  useFundingStatus: () => ({ kind: 'ok', tone: 'ok', title: '', body: '', sendMoreBaseUnits: null, actions: [], sessions: [] }),
+}));
 
 const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
 function deferred<T>() {
@@ -51,7 +61,7 @@ function setup(options: { lastModel?: string; listModels?: () => Promise<unknown
   };
   (globalThis as unknown as { __lastBridge?: unknown }).__lastBridge = bridge;
   const api = initChatModule({ bridge: bridge as never, uiState, appendSystemLog: () => undefined });
-  return { api, uiState, bridge, chatAiSendStream, chatGenerateImage, chatAiCreateConversation, chatAiSetModel: bridge.chatAiSetModel };
+  return { api, uiState, bridge, conversations, chatAiSendStream, chatGenerateImage, chatAiCreateConversation, chatAiSetModel: bridge.chatAiSetModel };
 }
 
 describe('privacy at the moment a request leaves', () => {
@@ -611,6 +621,77 @@ describe('Sealed and Private', () => {
     api.dismissFundsNotice();
     await api.refreshChatModels({ force: true });
     expect(uiState.chatImageModelId).toBeNull();
+  });
+
+  /** A refused image whose model the list has left out since. */
+  async function refusedUnlisted() {
+    const context = await refusedImage();
+    (context.bridge as { chatListModels?: unknown }).chatListModels = async () => ({ ok: true, privacy: 'private', data: [model('model-a'), model('model-b')] });
+    await context.api.refreshChatModels({ force: true });
+    initStore(context.uiState);
+    return context;
+  }
+  /** The composer's button, which decides where a prompt goes. */
+  const composer = () => {
+    const html = renderToStaticMarkup(createElement(ChatView));
+    return ['Generate image', 'Send message'].filter((label) => html.includes(`aria-label="${label}"`)).join();
+  };
+
+  for (const [way, chat] of [['Dismiss', 'conv-1'], ['deleting the chat', 'conv-2'], ['New chat', 'conv-2'], ['opening another chat', 'conv-0']] as const) {
+    it(`after ${way} a prompt goes to the text model, not to an image model that is no longer listed`, async () => {
+      const { api, uiState, bridge, conversations, chatGenerateImage, chatAiSendStream } = await refusedUnlisted();
+      expect(composer()).toBe('Generate image');
+      if (way === 'Dismiss') api.dismissFundsNotice();
+      else if (way === 'New chat') api.startNewChat();
+      else if (way === 'opening another chat') {
+        conversations.push(conv('conv-0', 'model-a'));
+        void api.openConversation('conv-0');
+      } else {
+        (bridge as { chatAiDeleteConversation?: unknown }).chatAiDeleteConversation = async () => ({ ok: true });
+        await api.deleteConversation('conv-1');
+      }
+      expect(uiState.chatImageModelId).toBeNull();
+      await tick(20);
+      expect(composer()).toBe('Send message');
+      api.sendMessage('follow up');
+      await tick(20);
+      expect(chatAiSendStream).toHaveBeenCalledTimes(1);
+      expect((chatAiSendStream.mock.calls as unknown[][])[0]!.slice(0, 2)).toEqual([chat, 'follow up']);
+      expect(chatGenerateImage).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  it('an unlisted image model is gone once its Try again was answered or stopped', async () => {
+    for (const stop of [false, true]) {
+      const { api, uiState, chatGenerateImage } = await refusedUnlisted();
+      const reply = deferred<unknown>();
+      chatGenerateImage.mockImplementation((() => reply.promise) as never);
+      api.retryAfterPayment();
+      await tick(20);
+      expect(chatGenerateImage).toHaveBeenCalledTimes(2);
+      if (stop) await api.abortChat();
+      else reply.resolve({ ok: true, user: { role: 'user', content: 'x' }, assistant: { role: 'assistant', content: 'done' } });
+      await tick(20);
+      expect(uiState.chatImageModelId).toBeNull();
+      expect(composer()).toBe('Send message');
+    }
+  });
+
+  it('Home, which starts a new chat, shows the text model beside a chat whose Try again uses an unlisted image model', async () => {
+    const { uiState } = await refusedUnlisted();
+    expect(uiState.chatImageModelId).toBe('image-model');
+    const html = renderToStaticMarkup(createElement(VprHomeView));
+    expect(html).toContain('model-b');
+    expect(html).not.toContain('image-model');
+  });
+
+  it('the composer makes images on an unlisted model only while its stop shows', () => {
+    const state = createInitialUiState();
+    state.chatImageModelId = 'image-model';
+    initStore(state);
+    expect(composer()).toBe('Send message');
+    state.chatTeeNotice = { model: 'image-model', block } as never;
+    expect(composer()).toBe('Generate image');
   });
 
   it('Dismiss also clears why Try again did not send an edit', async () => {

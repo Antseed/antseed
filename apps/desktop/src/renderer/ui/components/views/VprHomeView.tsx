@@ -52,7 +52,9 @@ export function VprHomeView({ onSelectView }: Props) {
     setPrivacySwitches((count) => count + 1);
   });
   const models = pickerChatModels(modelsForPrivacy(snap.chatModels, privacyMode), [snap.chatSelectedModelId, snap.chatImageModelId]);
-  const homePickerModelId = snap.chatImageModelId ?? snap.chatSelectedModelId;
+  // Home starts a new chat, so an image model that only the open chat's Try again still uses doesn't count here.
+  const imageModelId = findChatModel(snap.chatModels, snap.chatImageModelId) ? snap.chatImageModelId : null;
+  const homePickerModelId = imageModelId ?? snap.chatSelectedModelId;
   const homePickerModelLabel = findChatModel(snap.chatModels, homePickerModelId)?.label ?? splitPinnedModel(homePickerModelId).modelId;
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -80,7 +82,7 @@ export function VprHomeView({ onSelectView }: Props) {
     if (!canSend) return;
     // Home always starts a new chat rather than continuing the open one.
     if (snap.chatActiveConversation) actions.startNewChatOnModel(snap.chatSelectedModelId);
-    if (snap.chatImageModelId) {
+    if (imageModelId) {
       actions.generateImage(text);
     } else {
       actions.sendMessage(text);
@@ -129,7 +131,7 @@ export function VprHomeView({ onSelectView }: Props) {
                   <ChatModelDropdown
                     models={models}
                     pricesStale={catalogStale}
-                    selectedModelId={snap.chatImageModelId ?? snap.chatSelectedModelId}
+                    selectedModelId={homePickerModelId}
                     loading={snap.chatModelsLoading}
                     error={snap.chatModelsError}
                     disabled={false}
@@ -148,7 +150,7 @@ export function VprHomeView({ onSelectView }: Props) {
                     onSwitchToSealed={switchToSealed(privacyControl)}
                     onUsePrompt={(prompt) => {
                       // The chat model runs it: leave image mode, or Send would make an image.
-                      if (snap.chatImageModelId) actions.selectChatModel(snap.chatSelectedModelId);
+                      if (imageModelId) actions.selectChatModel(snap.chatSelectedModelId);
                       setDraft(prompt);
                       requestAnimationFrame(() => {
                         const input = inputRef.current;

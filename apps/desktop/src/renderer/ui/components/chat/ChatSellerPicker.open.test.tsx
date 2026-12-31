@@ -30,18 +30,18 @@ const sealed = seller('aa', 'Sealed Seller', { rank: 1, teeTier: 'sealed', teeUp
 const secret = seller('bb', 'Private Seller', { rank: 2, teeTier: 'private', teeUpstreams: ['tee.example'] });
 
 /** The open menu on Auto for a user without funds. */
-function menu({ freeSellerIds, listMode, preview = {}, lastSellerId = null }: { freeSellerIds: string[]; listMode: 'sealed' | 'private'; preview?: Partial<ChatRoutePreview>; lastSellerId?: string | null }): string {
+function menu({ freeSellerIds = [], listMode = 'sealed', preview = {}, lastSellerId = null, model = {}, imageModel = false }: { freeSellerIds?: string[]; listMode?: 'sealed' | 'private'; preview?: Partial<ChatRoutePreview>; lastSellerId?: string | null; model?: Record<string, unknown> | null; imageModel?: boolean }): string {
   const state = createInitialUiState();
   state.creditsBalanceKnown = true;
   state.creditsTotalOwnedUsdc = '0';
-  state.chatModels = [{ id: 'm', label: 'Example Model', type: 'text', free: true, freeSellerId: freeSellerIds[0], freeSellerIds }] as never;
+  state.chatModels = (model ? [{ id: 'm', label: 'Example Model', type: 'text', free: freeSellerIds.length > 0, freeSellerId: freeSellerIds[0] ?? null, freeSellerIds, ...model }] : []) as never;
   state.chatModelsPrivacyMode = listMode;
   initStore(state);
   privacyResource.setData({ mode: 'sealed', editable: true, requiredAbove: false });
   const data: ChatRoutePreview = { model: 'm', modelAllowed: true, sort: null, candidates: [sealed, secret], ...preview };
   const settled = { then: (done: (result: unknown) => void) => { done({ ok: true, data }); return settled; }, catch: () => settled, finally: (done: () => void) => { done(); return settled; } };
   vi.stubGlobal('window', { antseedDesktop: { chatRoutePreview: () => settled } });
-  return renderToStaticMarkup(<ChatSellerPicker modelId="m" lastSellerId={lastSellerId} disabled={false} onChange={() => {}} />);
+  return renderToStaticMarkup(<ChatSellerPicker modelId="m" {...(imageModel ? { imageModel } : {})} lastSellerId={lastSellerId} disabled={false} onChange={() => {}} />);
 }
 const expected = (html: string): string | null => /Auto\u2019s expected seller, not pinned: ([^·<]*?) ·/.exec(html)?.[1] ?? null;
 
@@ -70,4 +70,41 @@ it('the seller that answered last is expected first, but not where the policy ro
   const routed = menu({ ...free, preview: { modelRoute: true } });
   expect(expected(routed)).toBe('Sealed Seller');
   expect(routed).toContain('now Sealed Seller');
+});
+
+/** The price on a seller's row: what follows its name there. */
+const rowPrice = (html: string, name: string): string => {
+  const rows = html.split('Pin a seller')[1]!.split('<button').filter((row) => row.includes(`>${name}<`));
+  expect(rows).toHaveLength(1);
+  return /itemPrice[^>]*>(.*?)<\/span><\/span>/.exec(`${rows[0]}</span>`)![1]!.replace(/<[^>]*>/g, '');
+};
+const imageMenu = (model: Record<string, unknown> | null, candidate: Partial<ChatRouteCandidate> = {}, extra: Partial<Parameters<typeof menu>[0]> = {}) => {
+  const html = menu({ model: model && { type: 'image', ...model }, preview: { candidates: [seller('aa', 'Image Seller', candidate)] }, ...extra });
+  return { price: rowPrice(html, 'Image Seller'), expected: expected(html), auto: html.split('Pin a seller')[0]!, html };
+};
+
+it('an image seller\'s row says Free only where the catalog counts it as free', () => {
+  // $0 per image and $5 per million tokens.
+  expect(imageMenu({ imageUsdBySeller: { aa: 0 } }, { inputUsdPerMillion: 5, outputUsdPerMillion: 5 }).price).toBe('');
+  // $0 tokens and no price per image, known to the list or not listed at all.
+  const unpriced = imageMenu({ unpricedSellerIds: ['aa'] });
+  expect(unpriced.price).toBe('');
+  expect(unpriced.auto).toContain('routing policy picks the seller.');
+  expect(unpriced.html).not.toContain('>Free<');
+  expect(imageMenu(null, {}, { imageModel: true }).price).toBe('');
+
+  const free = { imageUsdBySeller: { aa: 0 }, freeSellerIds: ['aa'] };
+  expect(imageMenu(free).price).toBe('Free');
+  expect(imageMenu(free).auto).toContain('>Free<');
+  expect(imageMenu(free, {}, { listMode: 'private' }).price).toBe('');
+  expect(imageMenu({ imageUsdBySeller: { aa: 0.04 } }).price).toBe('$0.04 per image');
+  expect(imageMenu({ imageUsdBySeller: { aa: 0 }, stakersOnlyFreeSellerIds: ['aa'] }).price).toBe('Free for stakers');
+});
+
+it('without funds Auto names no image seller while an unpriced one would answer first', () => {
+  const candidates = [seller('aa', 'Unpriced Seller', { teeTier: 'sealed' }), seller('bb', 'Free Seller', { rank: 2, teeTier: 'sealed' })];
+  const html = menu({ model: { type: 'image', imageUsdBySeller: { bb: 0 }, unpricedSellerIds: ['aa'] }, freeSellerIds: ['bb'], preview: { candidates } });
+  expect(expected(html)).toBeNull();
+  expect(html).toContain('routing policy picks the seller.');
+  expect(rowPrice(html, 'Free Seller')).toBe('Free');
 });

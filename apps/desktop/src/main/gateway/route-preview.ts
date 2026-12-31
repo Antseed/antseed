@@ -6,7 +6,7 @@
  * (the gateway refuses a pinned seller the policy excludes anyway).
  */
 import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
-import { sameCanonicalModel } from '@antseed/node/model-identity';
+import { canonicalModelKey } from '@antseed/node/model-identity';
 import { parseTeeResponseFields } from '@antseed/node/tee-status';
 import { finiteNumber, record } from './response-fields.js';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../shared/chat-gateway-types.js';
@@ -57,13 +57,18 @@ function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
+/** The key the buyer compares a policy's models by (`policyModelKey`): anything before the first `@` is left out, a seller id or not. */
+function policyModelKey(model: string): string {
+  const trimmed = model.trim();
+  const at = trimmed.indexOf('@');
+  const service = at > 0 ? trimmed.slice(at + 1) : trimmed;
+  return canonicalModelKey(service) || service.toLowerCase();
+}
+
 /** Whether a policy routes the model itself, matched as the buyer does (`findModelRoute`): the same model by any of its ids. */
 function routesModel(policy: Record<string, unknown>, model: string): boolean {
-  const { modelId } = splitPinnedModel(model);
-  return Object.keys(record(policy['modelRoutes'])).some((key) => {
-    const routed = splitPinnedModel(key).modelId;
-    return routed.trim().toLowerCase() === modelId.trim().toLowerCase() || sameCanonicalModel(routed, modelId);
-  });
+  const wanted = policyModelKey(model);
+  return wanted !== '' && Object.keys(record(policy['modelRoutes'])).some((key) => policyModelKey(key) === wanted);
 }
 
 export function parseRoutePreview(body: unknown): RoutePreview {
