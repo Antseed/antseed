@@ -341,9 +341,9 @@ export function withProviderHeader(request: SerializedHttpRequest, provider: str
 }
 
 /**
- * `request` as the buyer's router must read it to price it: the router takes the service from the
- * `model` of a JSON body alone, while billing takes it from `service` first, and from forms. It names
- * the service billing reads, else `serviceId`. Only for that check, never to be sent.
+ * `request` for readers that take the service from the `model` of a JSON body alone: the buyer's
+ * router when it prices the request, and the protocol adapter. Billing takes it from `service` first,
+ * and from forms. `model` names the service billing reads, else `serviceId`. Never sent as it is.
  */
 export function withBilledService(request: SerializedHttpRequest, serviceId: string | null): SerializedHttpRequest {
   const service = requestService(request) ?? serviceId

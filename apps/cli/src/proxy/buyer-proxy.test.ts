@@ -594,6 +594,55 @@ test('a request naming its router only in `service` is ranked over sellers withi
   }
 })
 
+const NAMING_REPLIES = {
+  'openai-chat-completions': ['/v1/chat/completions', '{"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}'],
+  'anthropic-messages': ['/v1/messages', '{"id":"msg_1","type":"message","role":"assistant","model":"model-a","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}'],
+  'openai-responses': ['/v1/responses', '{"id":"resp_1","object":"response","model":"model-a","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}'],
+} as const
+
+for (const protocol of ['openai-chat-completions', 'anthropic-messages', 'openai-responses'] as const) {
+  for (const route of ['a routed', 'a pinned', 'an automatic'] as const) for (const field of ['service', 'model'] as const) {
+    test(`${route} chat request naming its model in \`${field}\` names it to an ${protocol} seller`, async () => {
+      const [path, reply] = NAMING_REPLIES[protocol]
+      const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a', peerId: 'a'.repeat(40) }])
+      peers.length = 1
+      peers[0]!.providerServiceApiProtocols = { openai: { services: { 'model-a': [protocol] } } }
+      if (route !== 'a routed') setDefaultModel(proxy, null)
+      // Refuses what a seller cannot match to a service, by the seller's own reader.
+      const answer = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        calls.requests.push({ peer, request })
+        return requestBodyService(request) === 'model-a'
+          ? { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(reply) }
+          : { requestId: request.requestId, statusCode: 400, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"code":"model_required"}}') }
+      }
+      ;(proxy as any)._node.sendRequest = answer
+      ;(proxy as any)._node.sendRequestStream = answer
+      const body = { [field]: route === 'a routed' ? 'antseed' : 'model-a', messages: [{ role: 'user', content: 'Hello' }] }
+      const response = await invokeProxy(proxy, makeProxyRequest({ headers: route === 'a pinned' ? { 'x-antseed-pin-peer': peers[0]!.peerId } : {}, body }))
+      assert.equal(response.statusCode, 200, response.body)
+      assert.equal(calls.routing, route === 'a routed' ? 1 : 0)
+      assert.deepEqual(calls.requests.map(({ request }) => request.path), [path])
+      const sent = JSON.parse(Buffer.from(calls.requests[0]!.request.body).toString())
+      if (protocol === 'openai-chat-completions') assert.deepEqual(sent, { ...body, [field]: 'model-a' })
+      else assert.deepEqual([sent.model, sent.service], ['model-a', undefined])
+      assert.equal(JSON.parse(response.body).choices[0].message.content, 'hi')
+    })
+  }
+}
+
+test('a router may pick a service that has the very name the request used', async () => {
+  for (const field of ['service', 'model']) {
+    const { proxy, peers, calls, client } = makeRankedRoutingFixture([], [{ serviceId: 'antseed', peerId: 'a'.repeat(40) }])
+    client.listModels = listModelsWith(['antseed'])
+    peers[0]!.providerServiceApiProtocols = { openai: { services: { antseed: ['openai-chat-completions'] } } }
+    const body = { [field]: 'antseed', messages: [{ role: 'user', content: 'Hello' }] }
+    const response = await invokeProxy(proxy, makeProxyRequest({ body }))
+    assert.equal(response.statusCode, 200, response.body)
+    assert.equal(calls.routing, 1)
+    assert.deepEqual(calls.requests.map(({ peer, request }) => [peer.peerId, JSON.parse(Buffer.from(request.body).toString())]), [[peers[0]!.peerId, body]])
+  }
+})
+
 test('the body routing object sets the tradeoff for a pinned router and never reaches a seller', async () => {
   const { proxy, calls, captured, model } = makePinnedRouterFixture()
   const response = await invokeProxy(proxy, makeProxyRequest({ body: {

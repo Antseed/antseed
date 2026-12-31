@@ -6876,7 +6876,8 @@ export class BuyerProxy {
       }
 
       log(`Applying protocol adapter ${transformKey} via provider "${selectedRoutePlan.provider}"`)
-      const transformed = transformRequest(requestForPeer, {
+      // The adapter reads the model from `model` alone; a request can name it only in `service`.
+      const transformed = transformRequest(withBilledService(requestForPeer, latencyServiceId), {
         from: strategy.from,
         to: strategy.to,
         streamRequested: clientWantsStreaming,

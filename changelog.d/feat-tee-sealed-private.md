@@ -21,6 +21,7 @@
 - CLI: a seller that serves a model through several providers is judged, and used, by the one that meets the level asked for. A router's pick, a pinned seller and a seller checked for the first time follow the same rule.
 - CLI: a request is held to the buyer's price limit by the model's own price at the provider it is sent through, whether its seller is pinned or routed automatically. Before, a request naming its model in `service` or in a form (such as an image edit) was compared with the provider's default price, and a cheaper provider of a pinned seller could let a dearer one through.
 - CLI: a request that names `antseed` or a routing service in `service` instead of `model` reaches the model the router picks. Before, the ranking was bought and the request then failed.
+- CLI: a chat request that names its model in `service` instead of `model` keeps it when it is translated for a seller of another API format. Before, the seller got no model and refused it.
 - CLI: a seller whose attestation could not be checked because of an outage is not held to have failed it, and is checked again.
 - CLI: a model whose sellers could take a request in another API format, but are ruled out by a price limit, is reported as `model_not_found`, not `unsupported_protocol`.
 - CLI: right after start, a request whose TEE checks rule out every seller found so far waits for more to be found, as one those sellers were already ruled out for does. `503 discovery_in_progress` says with `prompt_sent: false` that no part of the request was passed on.

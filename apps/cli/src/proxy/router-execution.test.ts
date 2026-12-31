@@ -52,6 +52,20 @@ test('a recommendation becomes an ordinary inference request with its own ID', (
   assert.equal(JSON.parse(Buffer.from(request.body).toString()).model, 'antseed')
 })
 
+test('a recommendation of the name the request already uses is kept as sent, and a body that names no service is refused', () => {
+  const named = (fields: Record<string, unknown>, headers = request.headers) => ({ ...request, headers, body: Buffer.from(JSON.stringify({ ...fields, messages: [] })) })
+  const route = { serviceId: 'antseed', peerId: peer.peerId, provider: 'openai' }
+  for (const fields of [{ service: 'antseed' }, { model: 'antseed' }, { service: 'antseed', model: 'antseed' }]) {
+    const sent = requestForRecommendation(named(fields), route, 'attempt')
+    assert.deepEqual(JSON.parse(Buffer.from(sent.body).toString()), { ...fields, messages: [] })
+    assert.deepEqual([sent.requestId, sent.headers['x-antseed-pin-peer'], sent.headers['x-antseed-provider']], ['attempt', peer.peerId, 'openai'])
+  }
+  const refused = /Could not apply router recommendation/
+  assert.throws(() => requestForRecommendation(named({}), route, 'attempt'), refused)
+  assert.throws(() => requestForRecommendation(named({ service: 'antseed' }, { 'content-type': 'text/plain' }), { ...route, serviceId: 'model-a' }, 'attempt'), refused)
+  assert.throws(() => requestForRecommendation({ ...request, body: Buffer.from('not json') }, route, 'attempt'), refused)
+})
+
 test('router model lists restrict candidates, are cached, and refresh once after a 422', async () => {
   let models = ['model-a']
   let listCalls = 0

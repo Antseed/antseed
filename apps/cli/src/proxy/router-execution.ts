@@ -2,7 +2,7 @@ import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan, type RoutePlanOptions } from './routing.js'
-import { rewriteRoutedServiceInBody, withProviderHeader } from './request-utils.js'
+import { extractRequestedService, rewriteRoutedServiceInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 
@@ -163,7 +163,8 @@ export function resolveRouterRecommendations(routes: readonly RouteRecommendatio
  */
 export function requestForRecommendation(request: SerializedHttpRequest, route: RouteRecommendation, requestId: string): SerializedHttpRequest {
   const rewritten = rewriteRoutedServiceInBody(request.body, request.headers, route.serviceId)
-  if (!rewritten.overridden) throw new Error('Could not apply router recommendation')
+  // A seller's service can have the very name the buyer sent: then there is nothing to rewrite.
+  if (!rewritten.overridden && extractRequestedService(request) !== route.serviceId) throw new Error('Could not apply router recommendation')
   const headers = { ...rewritten.headers }
   delete headers['x-antseed-pin-peer']
   delete headers['x-antseed-prefer-peer']
