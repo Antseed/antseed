@@ -1,5 +1,5 @@
 {
-  "contract": "AntseedBillingAudits",
+  "contract": "AntseedIntegrityAudits",
   "abi": [
     {
       "type": "constructor",
@@ -34,7 +34,7 @@
     },
     {
       "type": "function",
-      "name": "BILLING_AUDIT_TYPEHASH",
+      "name": "INTEGRITY_AUDIT_TYPEHASH",
       "inputs": [],
       "outputs": [
         {
@@ -144,7 +144,7 @@
         {
           "name": "",
           "type": "tuple",
-          "internalType": "struct AntseedBillingAudits.CheckConfig",
+          "internalType": "struct AntseedIntegrityAudits.CheckConfig",
           "components": [
             {
               "name": "enabled",
@@ -168,7 +168,7 @@
     },
     {
       "type": "function",
-      "name": "clearBillingServiceStatuses",
+      "name": "clearIntegrityServiceStatuses",
       "inputs": [
         {
           "name": "agentId",
@@ -548,7 +548,7 @@
         {
           "name": "verdict",
           "type": "uint8",
-          "internalType": "enum AntseedBillingAudits.BillingVerdict"
+          "internalType": "enum AntseedIntegrityAudits.IntegrityVerdict"
         },
         {
           "name": "faultFlags",
@@ -666,7 +666,7 @@
         {
           "name": "",
           "type": "tuple",
-          "internalType": "struct AntseedBillingAudits.BillingServiceStatus",
+          "internalType": "struct AntseedIntegrityAudits.IntegrityServiceStatus",
           "components": [
             {
               "name": "modelHash",
@@ -676,7 +676,7 @@
             {
               "name": "verdict",
               "type": "uint8",
-              "internalType": "enum AntseedBillingAudits.BillingVerdict"
+              "internalType": "enum AntseedIntegrityAudits.IntegrityVerdict"
             },
             {
               "name": "penaltyBps",
@@ -738,7 +738,7 @@
         {
           "name": "config",
           "type": "tuple",
-          "internalType": "struct AntseedBillingAudits.CheckConfig",
+          "internalType": "struct AntseedIntegrityAudits.CheckConfig",
           "components": [
             {
               "name": "enabled",
@@ -848,12 +848,12 @@
     },
     {
       "type": "function",
-      "name": "submitBillingAudits",
+      "name": "submitIntegrityAudits",
       "inputs": [
         {
           "name": "audits",
           "type": "tuple[]",
-          "internalType": "struct AntseedBillingAudits.BillingAudit[]",
+          "internalType": "struct AntseedIntegrityAudits.IntegrityAudit[]",
           "components": [
             {
               "name": "auditor",
@@ -883,7 +883,7 @@
             {
               "name": "serviceResults",
               "type": "tuple[]",
-              "internalType": "struct AntseedBillingAudits.ServiceBillingResult[]",
+              "internalType": "struct AntseedIntegrityAudits.ServiceIntegrityResult[]",
               "components": [
                 {
                   "name": "agentId",
@@ -898,7 +898,7 @@
                 {
                   "name": "verdict",
                   "type": "uint8",
-                  "internalType": "enum AntseedBillingAudits.BillingVerdict"
+                  "internalType": "enum AntseedIntegrityAudits.IntegrityVerdict"
                 },
                 {
                   "name": "faultFlags",
@@ -959,172 +959,6 @@
     },
     {
       "type": "event",
-      "name": "BillingCheckObserved",
-      "inputs": [
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": false,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "observedFlags",
-          "type": "uint16",
-          "indexed": false,
-          "internalType": "uint16"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "BillingModelAudited",
-      "inputs": [
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "auditor",
-          "type": "address",
-          "indexed": true,
-          "internalType": "address"
-        },
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "evidenceHash",
-          "type": "bytes32",
-          "indexed": false,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "evidenceUri",
-          "type": "string",
-          "indexed": false,
-          "internalType": "string"
-        },
-        {
-          "name": "resultCount",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "BillingServiceCleared",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "epoch",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        },
-        {
-          "name": "roundNonce",
-          "type": "uint256",
-          "indexed": false,
-          "internalType": "uint256"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
-      "name": "BillingServiceStatusChanged",
-      "inputs": [
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "indexed": true,
-          "internalType": "uint256"
-        },
-        {
-          "name": "serviceHash",
-          "type": "bytes32",
-          "indexed": true,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "indexed": false,
-          "internalType": "bytes32"
-        },
-        {
-          "name": "verdict",
-          "type": "uint8",
-          "indexed": false,
-          "internalType": "enum AntseedBillingAudits.BillingVerdict"
-        },
-        {
-          "name": "previous",
-          "type": "uint8",
-          "indexed": false,
-          "internalType": "enum AntseedBillingAudits.BillingVerdict"
-        },
-        {
-          "name": "penaltyBps",
-          "type": "uint16",
-          "indexed": false,
-          "internalType": "uint16"
-        },
-        {
-          "name": "faultFlags",
-          "type": "uint16",
-          "indexed": false,
-          "internalType": "uint16"
-        },
-        {
-          "name": "validUntilEpoch",
-          "type": "uint64",
-          "indexed": false,
-          "internalType": "uint64"
-        }
-      ],
-      "anonymous": false
-    },
-    {
-      "type": "event",
       "name": "CheckConfigSet",
       "inputs": [
         {
@@ -1137,7 +971,7 @@
           "name": "config",
           "type": "tuple",
           "indexed": false,
-          "internalType": "struct AntseedBillingAudits.CheckConfig",
+          "internalType": "struct AntseedIntegrityAudits.CheckConfig",
           "components": [
             {
               "name": "enabled",
@@ -1182,6 +1016,172 @@
       "type": "event",
       "name": "EIP712DomainChanged",
       "inputs": [],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "IntegrityCheckObserved",
+      "inputs": [
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "serviceHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "indexed": false,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "observedFlags",
+          "type": "uint16",
+          "indexed": false,
+          "internalType": "uint16"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "IntegrityModelAudited",
+      "inputs": [
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "auditor",
+          "type": "address",
+          "indexed": true,
+          "internalType": "address"
+        },
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "evidenceHash",
+          "type": "bytes32",
+          "indexed": false,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "evidenceUri",
+          "type": "string",
+          "indexed": false,
+          "internalType": "string"
+        },
+        {
+          "name": "resultCount",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "IntegrityServiceCleared",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "serviceHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "epoch",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        },
+        {
+          "name": "roundNonce",
+          "type": "uint256",
+          "indexed": false,
+          "internalType": "uint256"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "IntegrityServiceStatusChanged",
+      "inputs": [
+        {
+          "name": "agentId",
+          "type": "uint256",
+          "indexed": true,
+          "internalType": "uint256"
+        },
+        {
+          "name": "serviceHash",
+          "type": "bytes32",
+          "indexed": true,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "modelHash",
+          "type": "bytes32",
+          "indexed": false,
+          "internalType": "bytes32"
+        },
+        {
+          "name": "verdict",
+          "type": "uint8",
+          "indexed": false,
+          "internalType": "enum AntseedIntegrityAudits.IntegrityVerdict"
+        },
+        {
+          "name": "previous",
+          "type": "uint8",
+          "indexed": false,
+          "internalType": "enum AntseedIntegrityAudits.IntegrityVerdict"
+        },
+        {
+          "name": "penaltyBps",
+          "type": "uint16",
+          "indexed": false,
+          "internalType": "uint16"
+        },
+        {
+          "name": "faultFlags",
+          "type": "uint16",
+          "indexed": false,
+          "internalType": "uint16"
+        },
+        {
+          "name": "validUntilEpoch",
+          "type": "uint64",
+          "indexed": false,
+          "internalType": "uint64"
+        }
+      ],
       "anonymous": false
     },
     {
@@ -1300,7 +1300,7 @@
     },
     {
       "type": "event",
-      "name": "ServiceBillingAudited",
+      "name": "ServiceIntegrityAudited",
       "inputs": [
         {
           "name": "agentId",
@@ -1336,7 +1336,7 @@
           "name": "verdict",
           "type": "uint8",
           "indexed": false,
-          "internalType": "enum AntseedBillingAudits.BillingVerdict"
+          "internalType": "enum AntseedIntegrityAudits.IntegrityVerdict"
         },
         {
           "name": "faultFlags",
