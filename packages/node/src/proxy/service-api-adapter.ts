@@ -5,6 +5,7 @@ export {
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   inferProviderDefaultServiceApiProtocols,
+  nativeVideoRoute,
   renderRequestBodyAsOpenAIChat,
   selectTargetProtocolForRequest,
   transformRequest,

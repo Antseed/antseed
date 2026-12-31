@@ -223,6 +223,7 @@ import {
   policyAllowsModel,
   policyModelKey,
   requestedPolicy,
+  withoutPriceCaps,
   type RoutingPolicy,
 } from '../routing-policy/policy.js'
 import {
@@ -1007,6 +1008,11 @@ function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted:
 
 function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
+}
+
+/** Whether a failed dispatch is the buyer's to fix, by the reply or by this proxy's own check: it never counts against the seller. */
+function isBuyerAttributed(result: DispatchFailure): boolean {
+  return isBuyerFault(result) || Boolean(result.buyerFault)
 }
 
 type RouterSelection = Extract<RoutingSelection, { kind: 'router' }>
@@ -2087,12 +2093,17 @@ export class BuyerProxy {
   private _policyFacts(
     peer: PeerInfo,
     offer: NetworkServiceOffer | null,
-    options: { includeFreeOnlyPricing?: boolean; targetProtocol?: ServiceApiProtocol | null } = {},
+    options: {
+      includeFreeOnlyPricing?: boolean
+      targetProtocol?: ServiceApiProtocol | null
+      /** The service to judge trust by when `offer` is null. */
+      serviceId?: string
+    } = {},
   ): PolicyPeerFacts {
     const score = normalizedModelReputationScore(peer)
     // Trust is judged per model on every path (automatic, pinned, offer listing): a live DIFF
     // verdict on the offer's model cuts it to 10%.
-    const modelTrust = this._modelTrust(peer, offer?.serviceId ?? null)
+    const modelTrust = this._modelTrust(peer, offer?.serviceId ?? options.serviceId ?? null)
     const includeFreeOnly = options.includeFreeOnlyPricing === true && offer !== null
     const imageOfferForRequest = offer !== null
       && (options.targetProtocol ? options.targetProtocol === 'openai-images' : offer.type === 'image')
@@ -5929,7 +5940,7 @@ export class BuyerProxy {
           if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
           else if (failedReply) result.mayBeCharged = true
           lastRetry = result
-          if (!isBuyerFault(result) && !result.buyerFault && !result.modelNotFound && result.statusCode !== 402) {
+          if (!isBuyerAttributed(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {
@@ -5999,13 +6010,28 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
-    const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
-      narrowToPinned(candidateSources),
-      requestProtocol,
-      requestedService,
-      explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
-    )
+    // A video is collected where its create was accepted, whatever that seller offers now.
+    const videoJob = nativeVideo?.action === 'retrieve' && nativeVideo.resourceId
+      ? this._resourceRoutes.resolve(nativeVideo.protocol, nativeVideo.resourceId)
+      : null
+    const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => {
+      if (!videoJob) {
+        return selectCandidatePeersForRouting(
+          narrowToPinned(candidateSources),
+          requestProtocol,
+          requestedService,
+          explicitProvider,
+          { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+        )
+      }
+      const candidatePeers = candidateSources.filter((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
+      const plan: PeerProtocolRoutePlan = {
+        provider: videoJob.provider,
+        selection: { targetProtocol: videoJob.protocol, requiresTransform: false },
+        serviceId: videoJob.service,
+      }
+      return { candidatePeers, routePlanByPeerId: new Map(candidatePeers.map((peer) => [peer.peerId, plan])) }
+    }
 
     let hasForcedRefresh = false
     const refreshPeerSelection = async (reason: string): Promise<void> => {
@@ -6107,7 +6133,7 @@ export class BuyerProxy {
         requiredParameters,
       })
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
-    const missingRequired = selectedPlan
+    const missingRequired = videoJob ? [] : selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
       : requiredParameters
     if (missingRequired.length > 0) {
@@ -6133,13 +6159,16 @@ export class BuyerProxy {
       ? findExactAdvertisedServiceOffer(selectedPeer, selectedPlan.provider, pinnedServiceId, true)
       : null
     if (requestPolicy) {
-      const freeOnly = isFreeOnlyPolicy(requestPolicy)
       const facts = this._policyFacts(selectedPeer, pinnedOffer, {
-        includeFreeOnlyPricing: freeOnly,
+        includeFreeOnlyPricing: pinnedFreeOnly,
         targetProtocol: selectedPlan?.selection?.targetProtocol ?? requestProtocol,
+        ...(videoJob ? { serviceId: videoJob.service } : {}),
       })
-      const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
-      if (freeOnly && selectedPlan) {
+      // Price caps judge what a request may cost: a video was priced by its create, so only a free-only policy still asks.
+      const reasons = pinnedPeerExclusionReasons(videoJob ? withoutPriceCaps(requestPolicy) : requestPolicy, facts, requestedService)
+      if (pinnedFreeOnly && videoJob?.priceUsdc !== undefined) {
+        if (videoJob.priceUsdc !== '0') reasons.push('this video is paid on delivery, free sellers only')
+      } else if (pinnedFreeOnly && selectedPlan) {
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
@@ -6208,7 +6237,8 @@ export class BuyerProxy {
       router,
       true,
       signal,
-      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
+      // A video job's own price was checked above.
+      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) && !videoJob },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     const interruption = result.done ? dispatchInterruption(result) : null
@@ -6222,7 +6252,7 @@ export class BuyerProxy {
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
-    if (!result.done && !isBuyerFault(result) && !result.buyerFault && this._attribution.isBuyerHealthy(this._now())) {
+    if (!result.done && !isBuyerAttributed(result) && this._attribution.isBuyerHealthy(this._now())) {
       const failure = classifyFailedAttempt(result)
       if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
     }

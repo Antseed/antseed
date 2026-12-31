@@ -44,7 +44,6 @@ import {
   type SellerContractConfig,
 } from "./discovery/announcer.js";
 import type { PeerVerifications } from "./discovery/peer-metadata.js";
-import { mergeProviderAnnouncements } from "./discovery/peer-metadata.js";
 import { verifyPeerMetadataDomains } from "./discovery/domain-verification.js";
 import { verifyPeerMetadataGithub } from "./discovery/github-verification.js";
 import { normalizePeerId } from "./discovery/verification-utils.js";
@@ -126,7 +125,7 @@ import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { formatPublicAddress, parsePublicAddress } from "./discovery/public-address.js";
 import { isBlockedHost, isPrivateDiscoveryNetwork } from "./discovery/address-guard.js";
 import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
-import { routableProviders } from "@antseed/protocol/listing";
+import { routableListing } from "@antseed/protocol/listing";
 import { announcedProvider, describeProvider } from "./discovery/provider-announcement.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
 import { BuyerPaymentManager, type BuyerPaymentConfig } from "./payments/buyer-payment-manager.js";
@@ -3564,18 +3563,7 @@ export class AntseedNode extends EventEmitter {
 
   private _lookupResultToPeerInfo(result: LookupResult): PeerInfo {
     const displayName = sanitizePeerDisplayName(result.metadata.displayName);
-    const announcements = routableProviders(result.metadata.providers);
-    const providers = announcements.map((p) => p.provider);
-    const firstProvider = announcements[0];
-    const matrices = mergeProviderAnnouncements(announcements);
-    const nonEmpty = <T extends object>(matrix: T): T | undefined => (Object.keys(matrix).length > 0 ? matrix : undefined);
-    const providerPricing = nonEmpty(matrices.providerPricing);
-    const providerServiceCategories = nonEmpty(matrices.providerServiceCategories);
-    const providerServiceApiProtocols = nonEmpty(matrices.providerServiceApiProtocols);
-    const providerServiceUnitBillingModels = nonEmpty(matrices.providerServiceUnitBillingModels);
-    const providerServiceCapabilities = nonEmpty(matrices.providerServiceCapabilities);
-    const providerServiceHealth = nonEmpty(matrices.providerServiceHealth);
-    const providerServicePerformance = nonEmpty(matrices.providerServicePerformance);
+    const { announcements, providers, firstProvider, matrices } = routableListing(result.metadata.providers);
 
     return {
       peerId: result.metadata.peerId,
@@ -3593,13 +3581,7 @@ export class AntseedNode extends EventEmitter {
         ? { capabilities: [...result.metadata.capabilities] }
         : {}),
       ...this._resolvePeerAddresses(result),
-      ...(providerPricing ? { providerPricing } : {}),
-      ...(providerServiceCategories ? { providerServiceCategories } : {}),
-      ...(providerServiceApiProtocols ? { providerServiceApiProtocols } : {}),
-      ...(providerServiceUnitBillingModels ? { providerServiceUnitBillingModels } : {}),
-      ...(providerServiceCapabilities ? { providerServiceCapabilities } : {}),
-      ...(providerServiceHealth ? { providerServiceHealth } : {}),
-      ...(providerServicePerformance ? { providerServicePerformance } : {}),
+      ...matrices,
       defaultInputUsdPerMillion: firstProvider?.defaultPricing.inputUsdPerMillion,
       defaultOutputUsdPerMillion: firstProvider?.defaultPricing.outputUsdPerMillion,
       defaultCachedInputUsdPerMillion: firstProvider?.defaultPricing.cachedInputUsdPerMillion,

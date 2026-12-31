@@ -306,8 +306,9 @@ export class BuyerRequestHandler {
     const explicitProvider = extractRequestedProvider(req);
     // Name the provider the request is billed under, so the seller serves it
     // through the same upstream instead of choosing one by itself. This also
-    // replaces a provider the peer does not announce (see selectProviderForService).
-    if (billingRoute && extractRequestedProvider(req) !== billingRoute.provider.toLowerCase()) {
+    // replaces a provider the peer does not announce (see selectProviderForService). A video retrieve keeps
+    // the one it names: its job is in that provider's account, also when the seller lists it no more.
+    if (billingRoute && explicitProvider !== billingRoute.provider.toLowerCase() && !(videoRoute?.action === 'retrieve' && explicitProvider)) {
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== "x-antseed-provider"));
       req = { ...req, headers: { ...headers, "x-antseed-provider": billingRoute.provider } };
     }
@@ -340,7 +341,8 @@ export class BuyerRequestHandler {
     }
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.
-    if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
+    // A retrieve is charged the price of its create, so it needs none advertised now.
+    if (videoRoute?.action === 'create' && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
     // The seller would pick the service, and its price.
     if (!billingRoute && routingRequestOf(req.method, req.path)?.action === 'rank') {
       throw new Error('A ranking request requires a seller whose signed listing offers exactly one service of its routing protocol');

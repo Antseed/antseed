@@ -446,6 +446,25 @@ describe('BuyerRequestHandler provider binding', () => {
   });
 });
 
+describe('BuyerRequestHandler videos of a withdrawn offer', () => {
+  const chat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+  it.each<[string, Partial<BuyerPeerView>]>([
+    ['offers nothing', { providers: [] }],
+    ['offers another model', { providers: ['openai'], providerPricing: { openai: { defaults: chat, services: { 'chat-model': chat } } } }],
+  ])('retrieves an accepted job from the provider it names when the seller %s, but creates none', async (_label, listing) => {
+    const peer = { peerId: makePeer().peerId, ...listing } as BuyerPeerView;
+    const { handler, sendProxyRequest, negotiator } = makeHandler([response(200, { status: 'PROCESSING' })]);
+    const headers = { 'x-antseed-provider': 'venice', 'x-antseed-service': 'video-model' };
+    const retrieve = { ...makeRequest(headers), path: '/api/v1/video/retrieve', body: Buffer.from('{"queue_id":"job-1"}') };
+    expect((await handler.sendRequest(peer, retrieve)).statusCode).toBe(200);
+    expect(sendProxyRequest.mock.calls[0]![0].headers['x-antseed-provider']).toBe('venice');
+    expect(negotiator.bpm.trackVideoRetrieve).toHaveBeenCalledWith(peer.peerId, 'venice-video', 'job-1', 'video-request');
+    await expect(handler.sendRequest(peer, makeRequest(headers))).rejects.toThrow('advertised unit pricing');
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+    expect(negotiator.trackRequestBillingContext).not.toHaveBeenCalled();
+  });
+});
+
 describe('BuyerRequestHandler response receipts', () => {
   it('attributes a receipt to the peer the request went to, not the peer the receipt names', async () => {
     const request = makeRequest({ 'x-antseed-provider': 'venice' });

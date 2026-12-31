@@ -1,6 +1,6 @@
 import { SERVICE_MAPS } from "@antseed/protocol/listing";
 import type { DomainVerificationMethod, PeerMetadata, ProviderAnnouncement } from "./peer-metadata.js";
-import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
+import { isRoutableName, isRoutableProviderName, isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
 import { MAX_PUBLIC_ADDRESS_LENGTH, parsePublicAddress } from "./public-address.js";
 import { isUnitBilledProtocol, validateUnitBillingModelForProtocolV1, validateUnitBillingModelV1 } from "../billing/unit.js";
@@ -98,7 +98,9 @@ export interface ValidationError {
 /** Why a seller may not announce a name: buyers could not always match or show it as it is written. Null when they can. Buyers join provider names with commas. */
 export function announcedNameProblem(kind: "Provider" | "Service", name: string): string | null {
   const provider = kind === "Provider";
-  if (/^[\x20-\x7e]+$/.test(name) && name === name.trim() && (provider ? !name.includes(",") : name.length <= MAX_SERVICE_NAME_LENGTH)) return null;
+  const routable = provider ? isRoutableProviderName(name) : isRoutableName(name) && name.length <= MAX_SERVICE_NAME_LENGTH;
+  // Older sellers sign Latin-1 names, which buyers still route to; a new name is ASCII.
+  if (routable && /^[\x20-\x7e]+$/.test(name)) return null;
   // Escaped, since the characters at fault may not show.
   const quoted = JSON.stringify(name).replace(/[^\x20-\x7e]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
   return `${kind} name ${quoted} must not be empty, ${provider ? "" : `longer than ${MAX_SERVICE_NAME_LENGTH} characters, `}start or end with whitespace, or contain ${provider ? "a comma or " : ""}anything but printable ASCII`;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { withListedProviderNames } from './listing.js';
+import { routableListing, withListedProviderNames } from './listing.js';
+import type { ProviderAnnouncement } from './peer-metadata.js';
 
 describe('withListedProviderNames', () => {
   const named = (providers: string[], ...keys: string[]) =>
@@ -25,5 +26,21 @@ describe('withListedProviderNames', () => {
 
   it('returns the same peer when there is nothing to rename', () => {
     for (const peer of [{ providers: ['a'], providerPricing: { a: 1 } }, { providers: ['a'] }, { providerPricing: { A: 1 } }]) expect(withListedProviderNames(peer)).toBe(peer);
+  });
+});
+
+describe('routableListing', () => {
+  const announce = (provider: string): ProviderAnnouncement => ({
+    provider, services: ['model'], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+    serviceApiProtocols: { model: ['openai-chat-completions'] }, maxConcurrency: 1, currentLoad: 0,
+  });
+
+  it('keeps what a buyer can route to, and only the maps that say something', () => {
+    const [first, second] = [announce('first'), announce('second')];
+    const listing = routableListing([announce('a,b'), first, second]);
+    expect(listing).toMatchObject({ announcements: [first, second], providers: ['first', 'second'], firstProvider: first });
+    expect(Object.keys(listing.matrices)).toEqual(['providerPricing', 'providerServiceApiProtocols']);
+    expect(Object.keys(listing.matrices.providerServiceApiProtocols!)).toEqual(['first', 'second']);
+    expect(routableListing([])).toEqual({ announcements: [], providers: [], firstProvider: undefined, matrices: {} });
   });
 });

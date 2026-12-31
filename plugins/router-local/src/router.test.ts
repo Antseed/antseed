@@ -48,6 +48,20 @@ function withEstablishedHistory(peer: PeerInfo): PeerInfo {
 }
 
 describe('LocalRouter', () => {
+  it('collects a video whatever its seller offers now, but holds a new one and the seller to the limits', () => {
+    const video = (action: 'queue' | 'retrieve'): SerializedHttpRequest => ({
+      ...makeRequest('video-model'), path: `/api/v1/video/${action}`, headers: { 'content-type': 'application/json', 'x-antseed-provider': 'venice' },
+    });
+    const maxPricing = { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } };
+    const router = new LocalRouter({ minReputation: 50, maxPricing });
+    for (const peer of [makePeer({ providers: [], providerPricing: undefined }), makePeer()]) {
+      expect(router.explainPolicyRejection(video('retrieve'), peer)).toBeNull();
+      expect(router.allowsPeerForPricing(video('retrieve'), peer)).toBe(true);
+      expect(router.allowsPeerForPolicy(video('queue'), peer)).toBe(false);
+      expect(router.explainPolicyRejection(video('retrieve'), { ...peer, reputationScore: 10 })).toMatch(/^reputation/);
+    }
+  });
+
   it('skips a peer whose self health check announces the requested model as failing', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
     const pricing = { anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'model-x': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } };

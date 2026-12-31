@@ -1,5 +1,5 @@
 /** What a buyer can route to in a seller's listing. */
-import { isRoutableName, isRoutableProviderName, type ProviderAnnouncement } from './peer-metadata.js';
+import { isRoutableName, isRoutableProviderName, mergeProviderAnnouncements, type ProviderAnnouncement, type ProviderServiceMatrices } from './peer-metadata.js';
 import { routingOffers } from './routing.js';
 
 /** The announced maps keyed by service. Each key is an offer to buyers, also when `services` does not list it. */
@@ -20,6 +20,17 @@ export const PEER_MAPS = {
   servicePerformance: "providerServicePerformance",
 } as const satisfies Record<ServiceMapName, string>;
 
+/** Names grouped by what they are in lowercase. */
+function byLowercase(names: readonly string[]): Map<string, string[]> {
+  const groups = new Map<string, string[]>();
+  for (const name of names) {
+    const group = groups.get(name.toLowerCase());
+    if (group) group.push(name);
+    else groups.set(name.toLowerCase(), [name]);
+  }
+  return groups;
+}
+
 /**
  * The peer with each map naming a provider as `providers` spells it, so that one lookup finds it in all
  * of them. Discovery builds them alike; a peer given or saved by other code may spell one differently.
@@ -29,14 +40,14 @@ export function withListedProviderNames<
   T extends { providers?: readonly string[] } & { [map in typeof PEER_MAPS[ServiceMapName]]?: Record<string, unknown> },
 >(peer: T): T {
   // A saved list can hold anything.
-  const listed = [...new Set(peer.providers)].filter((name) => typeof name === 'string');
+  const listed = byLowercase([...new Set(peer.providers)].filter((name) => typeof name === 'string'));
   let named = peer;
   for (const map of Object.values(PEER_MAPS)) {
     const entries = Object.entries(peer[map] ?? {});
+    const keys = byLowercase(entries.map(([key]) => key));
     const rename = (key: string): string => {
-      const same = (name: string): boolean => name.toLowerCase() === key.toLowerCase();
-      const [name, ...others] = listed.filter(same);
-      return name !== undefined && others.length === 0 && entries.filter(([other]) => same(other)).length === 1 ? name : key;
+      const names = listed.get(key.toLowerCase());
+      return names?.length === 1 && keys.get(key.toLowerCase())!.length === 1 ? names[0]! : key;
     };
     if (entries.every(([key]) => rename(key) === key)) continue;
     named = { ...named, [map]: Object.assign(Object.create(null), Object.fromEntries(entries.map(([key, entry]) => [rename(key), entry]))) };
@@ -90,4 +101,21 @@ export function routableProviders<T extends AnnouncedNames>(providers: readonly 
   return named.flatMap((announcement) =>
     spellings.get(announcement.provider.toLowerCase())!.size > 1 ? [] : keepServices(announcement, (service) =>
       isRoutableName(service) && !unaddressable.some((offer) => offer.provider === announcement && offer.serviceId === service)) ?? []);
+}
+
+/** What a buyer keeps of a seller's signed announcements: those it can route to, and what they say by provider and service. */
+export function routableListing(signed: readonly ProviderAnnouncement[]): {
+  announcements: ProviderAnnouncement[];
+  providers: string[];
+  firstProvider: ProviderAnnouncement | undefined;
+  /** Only the maps with an entry. */
+  matrices: Partial<ProviderServiceMatrices>;
+} {
+  const announcements = routableProviders(signed);
+  return {
+    announcements,
+    providers: announcements.map(({ provider }) => provider),
+    firstProvider: announcements[0],
+    matrices: Object.fromEntries(Object.entries(mergeProviderAnnouncements(announcements)).filter(([, matrix]) => Object.keys(matrix).length > 0)),
+  };
 }

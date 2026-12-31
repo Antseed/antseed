@@ -991,7 +991,7 @@ describe('native video job ownership', () => {
     } finally { store.close(); }
   });
 
-  it.each([false, true])('keeps the provider of a job made before a restart when another one returns its ID again, provider IDs: %s', async (announceProviderIds) => {
+  it.each([false, true])('refuses a create whose upstream returns the ID of an earlier job, and keeps that job with its buyer and provider, provider IDs: %s', async (announceProviderIds) => {
     const dbPath = join(mkdtempSync(join(tmpdir(), 'antseed-resources-')), 'metering.db');
     const video = (name: string) => {
       const upstream = makeProvider(0, 0, { name, services: ['video'], serviceApiProtocols: { video: ['venice-video'] }, serviceUnitBillingModels: { video: { 'venice-video': pricing } } });
@@ -1004,8 +1004,9 @@ describe('native video job ownership', () => {
     const start = () => {
       const [alpha, beta] = [video('AlPhA'), video('beta')];
       const store = new ResourceOwnershipStore(dbPath);
+      const spm = makeSpmMock();
       const handler = makeSellerRequestHandler({
-        providers: [alpha, beta], announceProviderIds, sellerPaymentManager: makeSpmMock(),
+        providers: [alpha, beta], announceProviderIds, sellerPaymentManager: spm,
         channelsClient: {} as any, sessionTracker: null, announcer: null, emit: () => false, resourceOwnershipStore: store,
       });
       const frames: Uint8Array[] = [];
@@ -1020,21 +1021,38 @@ describe('native video job ownership', () => {
         return responseFor(frames, requestId)!.statusCode;
       };
       return {
-        alpha, beta, store,
+        alpha, beta, store, spm,
         create: (peer: string, named: Provider) => send(peer, named, '/api/v1/video/queue', { duration: '8s' }),
         retrieve: (peer: string, named: Provider) => send(peer, named, '/api/v1/video/retrieve', { queue_id: 'task-1' }),
       };
     };
     const first = start();
     expect(await first.create(buyer, first.alpha)).toBe(200);
+    expect(first.spm.markOneOffCreateAccepted.mock.calls).toEqual([['one-off-r-1']]);
     first.store.close();
-    const { alpha, beta, store, create, retrieve } = start();
+    const { alpha, beta, store, spm, create, retrieve } = start();
     try {
       expect(await retrieve(buyer, alpha)).toBe(200);
-      await create(other, beta);
+      expect(await create(other, beta)).toBe(503);
+      expect(spm.markOneOffCreateAccepted).not.toHaveBeenCalled();
+      expect(spm.closeOneOffChannel.mock.calls).toEqual([['one-off-r-3', 'duplicate video job']]);
+      expect(store.getPendingCharge('venice-video', 'task-1', buyer)?.channelId).toBe('one-off-r-1');
+      expect(store.getPendingCharge('venice-video', 'task-1', other)).toBeNull();
       expect([await retrieve(buyer, alpha), await retrieve(other, beta)]).toEqual([200, 404]);
       expect(alpha.handleRequest).toHaveBeenCalledTimes(2);
       expect(beta.handleRequest).toHaveBeenCalledOnce();
+    } finally { store.close(); }
+  });
+
+  it.each(['its unit price', 'its service'])('delivers a job after the provider drops %s, and accepts no new one', async (dropped) => {
+    const { provider, send, create, store } = setup();
+    try {
+      expect((await create(buyer)).statusCode).toBe(200);
+      Object.assign(provider, { serviceUnitBillingModels: {} }, dropped === 'its service' ? { services: ['other-model'], serviceApiProtocols: { 'other-model': ['openai-chat-completions'] } } : {});
+      const retrieve = (peer: string) => send(peer, 'POST', '/api/v1/video/retrieve', { model: 'video', queue_id: 'task-1' });
+      expect([(await retrieve(buyer)).statusCode, (await retrieve(other)).statusCode]).toEqual([200, 404]);
+      expect((await create(buyer)).statusCode).toBeGreaterThanOrEqual(400);
+      expect(provider.handleRequest).toHaveBeenCalledTimes(2);
     } finally { store.close(); }
   });
 

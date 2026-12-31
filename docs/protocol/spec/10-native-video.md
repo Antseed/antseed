@@ -161,7 +161,7 @@ The binding is the `requestId`: the retry carries the same `requestId`, and the 
 A one-off channel is closed as soon as its outcome is known:
 
 - **Delivered:** the seller sends a NeedAuth for the channel with `requiredCumulativeAmount = price`. The buyer signs the price only for a delivered download of that channel's own job, and the seller calls `close(price)` right away.
-- **Not accepted, provider error, ownership store failure, or a free video:** the seller closes immediately at the amount already settled (the serious fee, or `0`).
+- **Not accepted, provider error, a duplicate job ID, ownership store failure, or a free video:** the seller closes immediately at the amount already settled (the serious fee, or `0`).
 - **Generation failed or permanently oversized:** when retrieve reports `FAILED`, `ERROR`, `CANCELLED`, or a `413 video_too_large` whose `bytes` exceed `seller_max_bytes`, the seller closes at the already-settled amount (the serious fee above the first-sign cap, otherwise `0`).
 - **Abandoned:** the seller closes a channel whose create never started after 10 minutes, and any unpaid channel after 24 hours.
 
@@ -174,6 +174,8 @@ List these channels with `antseed buyer channels list` or `antseed buyer channel
 The buyer stores each accepted-but-undelivered video job on its one-off channel record, so a buyer restart or the end of its chat session with the seller does not stop it from verifying and signing the delivery charge. Already-settled funds are **not automatically refunded**: a video that is never delivered costs at most the serious fee, which `topUp()` settles on-chain.
 
 ## Routing and ownership
+
+A retrieve goes to the seller, provider and service that accepted the job, and is charged the price of its create. This also holds after the seller stops offering the service or changes its price; a new create needs a live offer with unit pricing. The buyer's checks of the seller itself (block lists, trust, TEE attestation) still apply to every retrieve, and its token price limits do not. If an upstream returns the ID of a job the seller already accepted, the seller answers HTTP 503 `duplicate_video_job`, closes that create's channel and leaves the earlier job with its buyer.
 
 ### Streamed downloads
 

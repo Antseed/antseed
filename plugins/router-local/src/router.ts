@@ -19,8 +19,9 @@ import {
   type ScoringWeights,
 } from '@antseed/router-core';
 
-/** Missing on a CLI older than this plugin: importing it by name would keep the plugin from loading there. */
+/** Missing on a CLI older than this plugin: importing them by name would keep the plugin from loading there. */
 const requestSentBilling: typeof antseedNode.requestSentBilling | undefined = antseedNode.requestSentBilling;
+const nativeVideoRoute: typeof antseedNode.nativeVideoRoute | undefined = antseedNode.nativeVideoRoute;
 
 export interface BuyerMaxPricingConfig {
   defaults: TokenPricingUsdPerMillion;
@@ -175,6 +176,8 @@ export class LocalRouter implements Router {
 
   /** Why `allowsPeerForPricing` rejects this peer, or null when it is allowed. */
   private _pricingRejection(req: SerializedHttpRequest, listed: PeerInfo): string | null {
+    // A video's price was accepted when it was created. Its seller may offer it at another price by now, or no more.
+    if (nativeVideoRoute?.(req)?.action === 'retrieve') return null;
     const peer = withListedProviderNames(listed);
     const requestedService = this._extractRequestedService(req);
     // A request naming its provider is priced through that provider.

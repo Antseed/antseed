@@ -499,6 +499,7 @@ export {
   createStreamingAdapter,
   errorEventStreamAsJson,
   inferProviderDefaultServiceApiProtocols,
+  nativeVideoRoute,
   renderRequestBodyAsOpenAIChat,
   selectTargetProtocolForRequest,
   transformRequest,

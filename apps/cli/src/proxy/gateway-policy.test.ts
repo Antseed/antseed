@@ -1137,6 +1137,66 @@ test('hard buyer limits still apply to pins under a gateway policy and are named
   assert.deepEqual(((await preview.json()) as any).buyer, { minReputation: 80, minTrustScore: 60 })
 })
 
+test('a video is collected after its offer is withdrawn, within the seller rules and at the price of its create', async (t) => {
+  const seller = makePeer('d', { input: 1, output: 1, trust: 70 })
+  Object.assign(seller, {
+    providers: ['venice'], providerPricing: {},
+    providerServiceApiProtocols: { venice: { services: { 'video-model': ['venice-video'] } } },
+  })
+  const h = await startHarness(t, [seller])
+  const node = (h.proxy as any)._node
+  const retrieved: Array<Record<string, string>> = []
+  const json = (request: SerializedHttpRequest, body: object, headers = {}) =>
+    ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', ...headers }, body: Buffer.from(JSON.stringify(body)) })
+  let price: string | undefined
+  let created = 0
+  node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) =>
+    json(request, { queue_id: `job-${price ?? 'unknown'}-${++created}` }, price === undefined ? {} : { 'x-antseed-video-price-usdc': price })
+  node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    retrieved.push(request.headers)
+    return json(request, { status: 'PROCESSING' })
+  }
+  const post = (action: string, body: object, headers: Record<string, string> = {}) => fetch(`${h.url}/api/v1/video/${action}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'video-model', ...body }),
+  })
+  const create = async (usdc?: string): Promise<string> => {
+    price = usdc
+    const response = await post('queue', { prompt: 'cat', duration: '5s' }, { 'x-antseed-pin-peer': seller.peerId })
+    assert.equal(response.status, 200)
+    return (await response.json() as { queue_id: string }).queue_id
+  }
+  const [paid, free, unknown] = [await create('650000'), await create('0'), await create()]
+  const collect = async (job: string, policy?: RoutingPolicy, headers: Record<string, string> = {}) =>
+    (await post('retrieve', { queue_id: job }, { ...(policy ? withPolicy(policy) : {}), ...headers })).status
+
+  for (const listing of [
+    { providers: ['openai'], providerPricing: cheap.providerPricing, providerServiceApiProtocols: cheap.providerServiceApiProtocols },
+    { providers: [], providerPricing: undefined, providerServiceApiProtocols: undefined },
+  ]) {
+    Object.assign(seller, listing)
+    retrieved.length = 0
+    assert.equal(await collect(paid), 200)
+    assert.equal(await collect(paid, { maxInputUsdPerMillion: 0.5, maxOutputUsdPerMillion: 0.5 }), 200, 'token price caps say nothing about a video')
+    assert.equal(await collect(paid, undefined, { [REQUIRED_PARAMETERS_HEADER]: 'image' }), 200)
+    assert.equal(await collect(free, FREE_ONLY_PRICE_CAPS), 200)
+    assert.equal(retrieved.length, 4)
+    for (const headers of retrieved) {
+      assert.equal(headers['x-antseed-provider'], 'venice')
+      assert.equal(headers['x-antseed-service'], 'video-model')
+    }
+    assert.equal(await collect(paid, FREE_ONLY_PRICE_CAPS), 403)
+    assert.equal(await collect(unknown, FREE_ONLY_PRICE_CAPS), 403)
+    assert.equal(await collect(paid, { blockedPeerIds: [seller.peerId] }), 403)
+    assert.equal(await collect(paid, { minTrustScore: 90 }), 403)
+    assert.equal(await collect(paid, { requireTee: true }), 403)
+    assert.equal(await collect(paid, { modelRoutes: { 'video-model': { peerIds: [cheap.peerId], strict: true } } }), 403)
+    assert.equal(retrieved.length, 4)
+    const refused = await post('queue', { prompt: 'cat', duration: '5s' }, { 'x-antseed-pin-peer': seller.peerId })
+    assert.ok(refused.status >= 400)
+    assert.equal(created, 3)
+  }
+})
+
 test('router-enforced buyer limits are labelled in the preview', async (t) => {
   const h = await startHarness(t, [cheap, pricey])
   ;(h.proxy as any)._node.router = {

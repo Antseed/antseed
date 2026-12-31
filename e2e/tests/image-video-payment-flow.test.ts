@@ -8,6 +8,7 @@ import { MockOpenAIChatProvider, MockOpenAIImageProvider } from './helpers/mock-
 import type { Provider, SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
 import { usePaymentNetwork } from './helpers/payment-network.js';
 import veniceVideoPlugin from '../../plugins/provider-venice-video/src/index.js';
+import { LocalRouter } from '../../plugins/router-local/src/router.js';
 import falVideoPlugin from '../../plugins/provider-fal-video/src/index.js';
 import { readFileSync } from 'node:fs';
 
@@ -132,6 +133,78 @@ describe('OpenAI SDK integration: Images API payment flow over buyer proxy', () 
         const auths = (network.buyerNode as any)._verificationStorage.listResponseAuthsBySeller(discoveredSeller.peerId);
         expect(auths.filter((auth: any) => !auth.verified).map((auth: any) => auth.verificationError)).toEqual([]);
       });
+    } finally { vi.unstubAllGlobals(); }
+  }, 60_000);
+
+  it.each([['its only offer', false], ['one of its offers', true]] as const)('delivers a paid Venice video after the seller withdraws the model, %s', async (_label, hasOtherOffer) => {
+    await setupRpc();
+    const originalFetch = globalThis.fetch;
+    const video = mp4Video(5_000, 64 * 1024);
+    const calls: Array<{ path: string; key: string | null }> = [];
+    let ready = false;
+    vi.stubGlobal('fetch', async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (!url.startsWith('https://api.venice.ai/')) {
+        headers.set('connection', 'close');
+        return originalFetch(input, { ...init, headers });
+      }
+      const path = new URL(url).pathname;
+      calls.push({ path, key: headers.get('authorization') });
+      if (path === '/api/v1/video/queue') return Response.json({ model: 'wan-2.5', queue_id: 'queue-1' });
+      return ready ? new Response(video, { headers: { 'content-type': 'video/mp4', 'content-length': String(video.length) } }) : Response.json({ status: 'PROCESSING' });
+    });
+    try {
+      const videoProvider = (key: string, priceUsd: number) => veniceVideoPlugin.createProvider({
+        VENICE_VIDEO_API_KEY: key, ANTSEED_ALLOWED_SERVICES: 'wan-2.5',
+        ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ 'wan-2.5': { 'venice-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd }] } } }),
+      }) as Provider;
+      const maker = videoProvider('first-account', 0.01);
+      const second = Object.assign(videoProvider('second-account', 0.03), { name: 'other-video' });
+      const { port, discoveredSeller } = await setupProxyNetwork(maker, [second, ...(hasOtherOffer ? [new MockOpenAIChatProvider() as unknown as Provider] : [])]);
+      const post = (path: string, body: object) => fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const create = (headers: Record<string, string> = {}) => fetch(`http://127.0.0.1:${port}/api/v1/video/queue`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-antseed-pin-peer': discoveredSeller.peerId, ...headers }, body: JSON.stringify({ model: 'wan-2.5', prompt: 'boat', duration: '5s' }),
+      });
+      const retrieve = () => post('/api/v1/video/retrieve', { model: 'wan-2.5', queue_id: 'queue-1' });
+      network.buyerNode!.setRouter(new LocalRouter());
+      const videoChannels = () => (network.buyerNode as any)._channelStore.listAllChannels(100, 'one_off');
+
+      const created = await create({ 'x-antseed-provider': maker.name });
+      expect(created.status, await created.clone().text()).toBe(200);
+      expect(videoChannels()).toHaveLength(1);
+      const { sessionId } = videoChannels()[0];
+
+      // Two accounts with one name and model: buyers could not tell whose price they get, so neither is offered.
+      Object.assign(second, { name: maker.name });
+      await network.sellerNode!.refreshSellerMetadata();
+      const listing = await vi.waitFor(async () => {
+        await (network.proxy as any)._refreshPeersNow();
+        const peer = (network.proxy as any)._cachedPeers.find((candidate: { peerId: string }) => candidate.peerId === discoveredSeller.peerId);
+        expect(JSON.stringify(peer)).not.toContain('wan-2.5');
+        return peer;
+      }, { timeout: 15_000, interval: 500 });
+      expect(listing.providers).toHaveLength(hasOtherOffer ? 1 : 0);
+
+      const pending = await retrieve();
+      expect(pending.status, await pending.clone().text()).toBe(200);
+      ready = true;
+      const download = await retrieve();
+      expect(download.status).toBe(200);
+      expect(Buffer.from(await download.arrayBuffer())).toEqual(video);
+      expect(calls).toEqual(['/api/v1/video/queue', '/api/v1/video/retrieve', '/api/v1/video/retrieve'].map((path) => ({ path, key: 'Bearer first-account' })));
+      // Paid once, at the price of the create, from the channel opened for it.
+      await vi.waitFor(() => {
+        expect(videoChannels()).toHaveLength(1);
+        expect(videoChannels()[0]).toMatchObject({ sessionId, authMax: '50000', status: 'settled' });
+      });
+
+      for (const provider of [undefined, maker.name]) {
+        expect((await create(provider ? { 'x-antseed-provider': provider } : {})).status).toBeGreaterThanOrEqual(400);
+      }
+      expect(calls).toHaveLength(3);
+      expect(videoChannels()).toHaveLength(1);
+      expect(network.buyerNode!.buyerPaymentManager!.getVerifiedCost(discoveredSeller.peerId)).toBe(0n);
     } finally { vi.unstubAllGlobals(); }
   }, 60_000);
 

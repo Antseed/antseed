@@ -1,4 +1,5 @@
 import { nativeVideoAcceptance, type NativeVideoRoute, type SerializedHttpResponse } from '@antseed/api-adapter'
+import { VIDEO_PRICE_HEADER } from '@antseed/node'
 import type { ResourceRoute, ResourceRoutes } from './resource-routes.js'
 
 export interface VideoRequestError {
@@ -51,6 +52,10 @@ export function recordVideoAcceptance(
   if (route.action === 'retrieve') return false
   const resourceId = nativeVideoAcceptance(route.protocol, response)
   if (!resourceId || !seller.service) return false
-  routes.record({ protocol: route.protocol, resourceId, sellerPeerId: seller.peerId.toLowerCase(), provider: seller.provider, service: seller.service })
+  const priceUsdc = response.headers[VIDEO_PRICE_HEADER]
+  routes.record({
+    protocol: route.protocol, resourceId, sellerPeerId: seller.peerId.toLowerCase(), provider: seller.provider, service: seller.service,
+    ...(priceUsdc !== undefined ? { priceUsdc } : {}),
+  })
   return true
 }
