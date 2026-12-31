@@ -143,6 +143,13 @@ export function inspectResponse(
   return internalCalls.length > 0 ? { type: 'continue', internalCalls } : { type: 'done' };
 }
 
+/** The name in a tool call of chat, which is a function's or that of a custom tool. */
+export function chatCallName(call: unknown): unknown {
+  if (!isItem(call)) return undefined;
+  const { name } = isItem(call.function) ? call.function : isItem(call.custom) ? call.custom : {};
+  return name;
+}
+
 /** Whether a response calls the agent's tools and nothing else. Their arguments don't matter: they can be cut off. */
 export function callsOnlyAgentTools(responseBody: Record<string, unknown>, format: RequestFormat): boolean {
   const calls = listToolCalls(responseBody, format);
@@ -161,8 +168,11 @@ function runnableCalls(body: Record<string, unknown>, format: RequestFormat): (I
 function listToolCalls(body: Record<string, unknown>, format: RequestFormat): { id: string; name: string; input: unknown; isCut?: boolean; source: unknown }[] {
   if (format === 'openai') {
     const choices = body.choices as { message: { tool_calls?: unknown[] } }[] | undefined;
-    const toolCalls = choices?.[0]?.message?.tool_calls as ({ id: string; function?: { name: string; arguments: string } } | null)[] | undefined;
-    return (toolCalls ?? []).flatMap((tc) => (typeof tc?.function?.name === 'string' ? [{ id: tc.id, name: tc.function.name, input: tc.function.arguments, source: tc }] : []));
+    const toolCalls = choices?.[0]?.message?.tool_calls as ({ id: string; function?: { arguments: string } } | null)[] | undefined;
+    return (toolCalls ?? []).flatMap((tc) => {
+      const name = chatCallName(tc);
+      return tc && typeof name === 'string' ? [{ id: tc.id, name, input: tc.function?.arguments, source: tc }] : [];
+    });
   }
   if (format === 'openai-responses') {
     const output = body.output as { type: string; call_id?: string; name?: string; arguments?: string; status?: string }[] | undefined;
@@ -284,9 +294,9 @@ export function stripInternalToolCalls(
     const choices = responseBody.choices as ({ message?: Record<string, unknown>; finish_reason?: unknown } | null)[] | undefined;
     if (!Array.isArray(choices)) return responseBody;
     const cleaned = choices.map(choice => {
-      const calls = choice?.message?.tool_calls as ({ function?: { name?: unknown } } | null)[] | undefined;
+      const calls = choice?.message?.tool_calls as unknown[] | undefined;
       if (!Array.isArray(calls)) return choice;
-      const buyerCalls = calls.filter(tc => !isInternal(tc?.function));
+      const buyerCalls = calls.filter(tc => !isInternal({ name: chatCallName(tc) }));
       if (buyerCalls.length === calls.length) return choice;
       if (buyerCalls.length > 0) return { ...choice, message: { ...choice?.message, tool_calls: buyerCalls } };
       const message = { ...choice?.message };

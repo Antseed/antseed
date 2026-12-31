@@ -1,12 +1,12 @@
 import { eventText, isFragment, isItem, readEvent, resultOf, type Item, type ReadText, type SseEvent } from './sse-parser.js';
-import { isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
+import { chatCallName, isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 import { isFailureType, withPayload } from './usage.js';
 
 /** A tool call, or another part with a place in the answer. Whose call it is stays open until its name is known. */
 interface Part { isAgents?: boolean; place?: number }
 
-/** How an event refers to a part. `keys` are what it is known by. */
-interface Reference { keys: string[]; at?: number; name?: unknown; isCall: boolean; isOpening: boolean }
+/** How an event refers to a part. `keys` are what it is known by, `ids` what later events may call it by instead. `isBuyers` if it can't be a call of the agent's, also without a name. */
+interface Reference { keys: string[]; ids?: string[]; at?: number; name?: unknown; isCall: boolean; isOpening: boolean; isBuyers?: boolean }
 
 const isNumber = (value: unknown): value is number => typeof value === 'number';
 const idsOf = (...values: unknown[]): string[] => values.filter((value) => typeof value === 'string' && value !== '').map((value) => `id ${String(value)}`);
@@ -18,6 +18,8 @@ class AnswerParts {
   hasAgentCall = false;
   callsBuyerTool = false;
   private readonly _parts = new Map<string, Part>();
+  /** Parts by an id that they may share. */
+  private readonly _byId = new Map<string, Set<Part>>();
   private readonly _removed = new Set<number>();
   private readonly _taken = new Set<number>();
 
@@ -26,25 +28,25 @@ class AnswerParts {
   }
 
   /** The part that an event refers to. A name decides whose call it is, whatever had the same index before. */
-  find({ keys, at, name, isCall, isOpening }: Reference): Part {
-    const known = keys.map((key) => this._parts.get(key)).filter((part) => part !== undefined);
+  find({ keys, ids = [], at, name, isCall, isOpening, isBuyers }: Reference): Part {
+    const known = keys.flatMap((key) => [this._parts.get(key), ...(this._byId.get(key) ?? [])]).filter((part) => part !== undefined);
     const isAgents = isCall && typeof name === 'string' && name !== '' ? isInternal({ name }) : undefined;
-    let part = known.find((each) => each.isAgents) ?? known[0];
+    let part = known.find((each) => each.isAgents) ?? known.find((each) => each.isAgents === undefined) ?? known[0];
     const isOther = isCall ? isAgents !== undefined && part?.isAgents !== undefined && part.isAgents !== isAgents : isOpening && part?.isAgents;
     if (!part || isOther) {
       // Arguments that name no call are the agent's as soon as they can be.
       const guess = this.hasAgentCall ? true : this.callsBuyerTool ? false : undefined;
-      part = { isAgents: !isCall ? false : isOpening ? undefined : guess };
+      part = { isAgents: !isCall || isBuyers ? false : isOpening ? undefined : guess };
     }
-    if (isAgents !== undefined) {
-      part.isAgents = isAgents;
-      this.callsBuyerTool ||= !isAgents;
-    }
+    if (isAgents !== undefined) part.isAgents = isAgents;
+    else if (isBuyers) part.isAgents ??= false;
+    this.callsBuyerTool ||= part.isAgents === false && (isAgents === false || isBuyers === true);
     if (part.isAgents) {
       this.hasAgentCall = true;
       if (at !== undefined) this._removed.add(at);
     }
     for (const key of keys) this._parts.set(key, part);
+    for (const id of ids) this._byId.set(id, (this._byId.get(id) ?? new Set()).add(part));
     return part;
   }
 
@@ -120,10 +122,12 @@ export class AgentCallFilter {
         return [
           ...callsOf(delta).map((call): [Item, Part] => {
             const at = isNumber(call.index) ? call.index : undefined;
-            const name = isItem(call.function) ? call.function.name : undefined;
             // Two calls can share an id, so the index goes first.
-            const keys = at === undefined ? idsOf(call.id) : placeKey(at);
-            return [call, answer.find({ keys, at, name, isCall: true, isOpening: keys.length > 0 })];
+            const ids = idsOf(call.id);
+            const keys = at === undefined ? ids : placeKey(at);
+            // The agent's tools are functions.
+            const isBuyers = !isItem(call.function) && (isItem(call.custom) || (typeof call.type === 'string' && call.type !== '' && call.type !== 'function'));
+            return [call, answer.find({ keys, ids: at === undefined ? [] : ids, at, name: chatCallName(call), isCall: true, isOpening: keys.length > 0, isBuyers })];
           }),
           ...(older ? [[older, answer.find({ keys: ['older field'], name: older.name, isCall: true, isOpening: false })] satisfies [Item, Part]] : []),
         ];

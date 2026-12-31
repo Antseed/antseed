@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { computeCostUsdc } from './pricing.js';
-import { parseResponseUsage } from './response-usage.js';
+import { parseResponseUsage, readEventData } from './response-usage.js';
 
 const encoder = new TextEncoder();
 const stream = (...events: unknown[]): Uint8Array => encoder.encode(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')}data: [DONE]\n\n`);
@@ -78,5 +78,41 @@ describe('parseResponseUsage on a stream that reports usage more than once', () 
   it('bills an estimate marked as one when the stream reports nothing else', () => {
     const body = stream(chunk({ prompt_tokens: 2_000, completion_tokens: 9, total_tokens: 2_009, estimated: true }, 'Blue.'));
     expect(parseResponseUsage(body)).toEqual({ inputTokens: 2_000, freshInputTokens: 2_000, cachedInputTokens: 0, outputTokens: 9 });
+  });
+});
+
+describe('readEventData', () => {
+  const quotes = '\\"'.repeat(75_000);
+  it.each([
+    ['cut inside a string', `{"arguments":"${quotes}`],
+    ['cut after a backslash', `{"arguments":"${quotes}\\`],
+    ['with a line separator after a backslash', `{"arguments":"${quotes}\\\u2028${quotes}`],
+    ['with a paragraph separator after a backslash', `{"arguments":"${quotes}\\\u2029${quotes}`],
+    ['of quotes only', '{' + '"'.repeat(150_001)],
+  ])('reads a long line %s in time that grows with its length', (_case, line) => {
+    const usage = { choices: [], usage: { prompt_tokens: 5, completion_tokens: 2 } };
+    const started = Date.now();
+    expect(readEventData([line, JSON.stringify(usage)])).toEqual([{ value: usage, lines: [1] }]);
+    expect(readEventData([line])).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
+  it('parses a long line inside many brackets only a few times', () => {
+    const depth = 100;
+    const lines = [...Array<string>(depth).fill('['), `"${'a'.repeat(100_000)}`, ...Array<string>(depth).fill(']'), ...Array<string>(5_000).fill('x')];
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(readEventData(lines)).toEqual([]);
+      const parsed = parse.mock.calls.reduce((length, [text]) => length + text.length, 0);
+      expect(parsed / lines.join('\n').length).toBeLessThan(12);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('does not count brackets and quotes inside a string', () => {
+    const value = { a: '}]"\\', b: ['{"', '\u2028['], c: { d: 1 } };
+    const lines = JSON.stringify(value, null, 1).split('\n');
+    expect(readEventData(['note', ...lines, '{"a":"}'])).toEqual([{ value, lines: lines.map((_, index) => index + 1) }]);
   });
 });

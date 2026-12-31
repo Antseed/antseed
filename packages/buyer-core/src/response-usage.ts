@@ -115,14 +115,29 @@ export function sseDataOf(line: string): string | undefined {
   return trimmed.startsWith('data:') ? trimmed.slice(5).trim() : undefined;
 }
 
-/** For each line, the line where the brackets it opens are closed, or -1. A JSON string never spans lines, so each line is scanned alone. */
+/** How much deeper in brackets a line ends than it starts. A JSON string never spans lines: one that is cut off ends with its line. */
+function depthAdded(line: string): number {
+  let depth = 0;
+  let inString = false;
+  // One pass over the characters: a pattern can look for the end of a cut-off string again from each of its quotes.
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (char === '"') inString = !inString;
+    else if (inString) index += char === '\\' ? 1 : 0;
+    else if (char === '{' || char === '[') depth += 1;
+    else if (char === '}' || char === ']') depth -= 1;
+  }
+  return depth;
+}
+
+/** For each line, the line where the brackets it opens are closed, or -1. */
 function closingLines(lines: readonly string[]): number[] {
   const closing = lines.map(() => -1);
   const open: { line: number; depth: number }[] = [];
   let depth = 0;
   for (const [index, line] of lines.entries()) {
     const before = depth;
-    for (const [token] of line.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\]]/g)) depth += token === '{' || token === '[' ? 1 : token === '}' || token === ']' ? -1 : 0;
+    depth += depthAdded(line);
     while (open.length > 0 && depth <= open[open.length - 1]!.depth) closing[open.pop()!.line] = index;
     if (depth > before) open.push({ line: index, depth: before });
   }
@@ -140,8 +155,8 @@ export function readEventData(dataLines: readonly string[]): { value: unknown; l
   if (joined !== NOT_JSON) return [{ value: joined, lines: [...dataLines.keys()] }];
   const found: { value: unknown; lines: number[] }[] = [];
   let closing: number[] | undefined;
-  // Brackets that hold no JSON are joined for nothing: only so many lines of them, or a long event could take minutes.
-  let triesLeft = 8 * dataLines.length;
+  // Brackets that hold no JSON are joined for nothing: only so many characters of them, or a long event could take minutes.
+  let triesLeft = 8 * dataLines.reduce((length, line) => length + line.length + 1, 0);
   for (let start = 0; start < dataLines.length; start += 1) {
     const line = dataLines[start]!;
     let end = start;
@@ -150,8 +165,9 @@ export function readEventData(dataLines: readonly string[]): { value: unknown; l
       closing ??= closingLines(dataLines);
       if (closing[start]! > start) {
         end = closing[start]!;
-        value = parseJson(dataLines.slice(start, end + 1).join('\n'));
-        if (value === NOT_JSON) triesLeft -= end - start;
+        const lines = dataLines.slice(start, end + 1).join('\n');
+        value = parseJson(lines);
+        if (value === NOT_JSON) triesLeft -= lines.length;
       }
     }
     if (value === NOT_JSON) continue;
