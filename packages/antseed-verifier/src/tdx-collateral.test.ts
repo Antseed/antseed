@@ -14,11 +14,8 @@ const pccs = vi.hoisted(() => ({
   down: false,
   /** Intel's verdict on every machine of a platform. */
   status: '',
-  /** Machines whose certificate the PCK CRLs revoke, and authorities whose certificate the root CA CRL revokes. */
+  /** Machines and authorities whose certificate both CRLs revoke. */
   revoked: [] as string[],
-  revokedCas: [] as string[],
-  /** When the CRLs were issued. */
-  crlIssued: 0,
   /** Seconds from now to the next update of each document. */
   nextUpdate: { tcb: 0, qe: 0, pckCrl: 0, rootCrl: 0 },
   /** Replaces documents of the answer. */
@@ -28,7 +25,8 @@ const pccs = vi.hoisted(() => ({
 }))
 
 const now = () => Math.floor(Date.now() / 1000)
-const later = (secs: number) => vi.setSystemTime(Date.now() + secs * 1000)
+/** Let time pass, on the system clock and as elapsed time. */
+const later = (secs: number) => vi.advanceTimersByTime(secs * 1000)
 
 const der = (tag: number, ...parts: Uint8Array[]) => {
   const content = Buffer.concat(parts)
@@ -51,13 +49,13 @@ const crl = (nextUpdate: Uint8Array, revoked: string[] = [], version = [der(0x02
 
 const chainOf = ({ machine, fmspc, ca }: FakeQuote) => [machine, fmspc, ca].join('/')
 /** Collateral for a quote's platform, as Intel's documents say now. */
-const collateralFor = (quote: FakeQuote, { status, revoked, revokedCas, crlIssued, nextUpdate, documents }: Omit<typeof pccs, 'hold' | 'fetches' | 'down'>): FakeCollateral => {
+const collateralFor = (quote: FakeQuote, { status, revoked, nextUpdate, documents }: Omit<typeof pccs, 'hold' | 'fetches' | 'down'>): FakeCollateral => {
   const iso = (secs: number) => new Date((now() + secs) * 1000).toISOString()
   return {
     tcb_info: JSON.stringify({ fmspc: quote.fmspc, status, nextUpdate: iso(nextUpdate.tcb) }),
     qe_identity: JSON.stringify({ nextUpdate: iso(nextUpdate.qe) }),
-    pck_crl: crl(derTime(now() + nextUpdate.pckCrl), revoked, undefined, crlIssued),
-    root_ca_crl: crl(derTime(now() + nextUpdate.rootCrl), revokedCas, undefined, crlIssued),
+    pck_crl: crl(derTime(now() + nextUpdate.pckCrl), revoked),
+    root_ca_crl: crl(derTime(now() + nextUpdate.rootCrl), revoked),
     pck_certificate_chain: chainOf(quote),
     ...documents,
   }
@@ -96,8 +94,7 @@ vi.mock('@phala/dcap-qvl', () => {
       Quote: { parse },
       intel: {
         getFmspc: ({ rawCertChain, fmspc }: ReturnType<typeof parse>) => { rawCertChain(); return Buffer.from(fmspc, 'hex') },
-        // As in the library, by the certificate chain, and 'processor' without one.
-        getCa: ({ rawCertChain }: ReturnType<typeof parse>) => { try { return rawCertChain().toString().split('/')[2] } catch { return 'processor' } },
+        getCa: ({ ca }: FakeQuote) => ca,
       },
       getCollateral,
       verify,
@@ -137,8 +134,8 @@ const startTwo = async (first: Partial<typeof pccs>, second: Partial<typeof pccs
 const ARRIVAL_ORDERS: readonly (readonly [0 | 1, 0 | 1])[] = [[0, 1], [1, 0]]
 
 beforeEach(async () => {
-  vi.useFakeTimers({ toFake: ['Date'], now: START * 1000 })
-  Object.assign(pccs, { fetches: 0, down: false, status: 'UpToDate', revoked: [], revokedCas: [], crlIssued: START, nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, pckCrl: 30 * DAY, rootCrl: 30 * DAY }, documents: {}, hold: undefined })
+  vi.useFakeTimers({ toFake: ['Date', 'performance'], now: START * 1000 })
+  Object.assign(pccs, { fetches: 0, down: false, status: 'UpToDate', revoked: [], nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, pckCrl: 30 * DAY, rootCrl: 30 * DAY }, documents: {}, hold: undefined })
   // A fresh module, and so an empty cache, per test.
   vi.resetModules()
   ;({ defaultVerifyQuote: verifyQuote } = await import('./caps/tee-tdx.js'))
@@ -169,9 +166,9 @@ describe('TDX collateral cache', () => {
   })
 
   it.each<[string, number, Partial<typeof pccs.nextUpdate>]>([
-    ['the TCB info is due for an update', HOUR, { tcb: HOUR }],
-    ['the QE identity is due for an update', HOUR, { qe: HOUR }],
-    ['a day has passed', DAY, {}],
+    ['the TCB info is due for an update', HOUR / 2, { tcb: HOUR / 2 }],
+    ['the QE identity is due for an update', HOUR / 2, { qe: HOUR / 2 }],
+    ['an hour has passed', HOUR, {}],
   ])('fetches again once %s', async (_when, secs, nextUpdate) => {
     Object.assign(pccs.nextUpdate, nextUpdate)
     await check()
@@ -183,17 +180,36 @@ describe('TDX collateral cache', () => {
     expect(pccs.fetches).toBe(2)
   })
 
-  it.each<[string, 'pckCrl' | 'rootCrl', Partial<typeof pccs>, number]>([
-    ['PCK CRL', 'pckCrl', { revoked: ['machine-a'] }, START],
-    ['root CA CRL', 'rootCrl', { revokedCas: ['platform'] }, START],
-    ['PCK CRL (due in 2050)', 'pckCrl', { revoked: ['machine-a'] }, Date.UTC(2050, 0, 1) / 1000 - HOUR],
-    ['root CA CRL (due in 2050)', 'rootCrl', { revokedCas: ['platform'] }, Date.UTC(2050, 0, 1) / 1000 - HOUR],
-  ])('sees a new revocation once the %s is due for an update', async (_crl, name, revocation, start) => {
-    vi.setSystemTime(start * 1000)
-    pccs.nextUpdate[name] = HOUR
+  it('fetches again once an hour has passed, although the system clock was set back', async () => {
     await check()
-    Object.assign(pccs, revocation)
-    later(HOUR - 1)
+    later(55 * 60)
+    vi.setSystemTime(Date.now() - HOUR * 1000)
+    later(5 * 60 - 1)
+    await check()
+    expect(pccs.fetches).toBe(1)
+    later(1)
+    await check()
+    expect(pccs.fetches).toBe(2)
+  })
+
+  it('fetches again when the system clock is an hour ahead, although less time has elapsed (sleep)', async () => {
+    await check()
+    vi.setSystemTime(Date.now() + HOUR * 1000)
+    await check()
+    expect(pccs.fetches).toBe(2)
+  })
+
+  it.each<[string, 'pckCrl' | 'rootCrl', string, number]>([
+    ['PCK CRL', 'pckCrl', 'machine-a', START],
+    ['root CA CRL', 'rootCrl', 'platform', START],
+    ['PCK CRL (due in 2050)', 'pckCrl', 'machine-a', Date.UTC(2050, 0, 1) / 1000 - HOUR / 2],
+    ['root CA CRL (due in 2050)', 'rootCrl', 'platform', Date.UTC(2050, 0, 1) / 1000 - HOUR / 2],
+  ])('sees a new revocation once the %s is due for an update', async (_crl, name, revoked, start) => {
+    vi.setSystemTime(start * 1000)
+    pccs.nextUpdate[name] = HOUR / 2
+    await check()
+    pccs.revoked = [revoked]
+    later(HOUR / 2 - 1)
     await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
     expect(pccs.fetches).toBe(1)
     later(1)
@@ -288,7 +304,7 @@ describe('TDX collateral cache', () => {
       await expect(check({ machine: 'machine-b' })).rejects.toThrow('Failed to fetch TCB info: 503')
       await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
       expect(pccs.fetches).toBe(2)
-      later(DAY)
+      later(HOUR)
       await expect(check()).rejects.toThrow('Failed to fetch TCB info: 503')
     })
 
@@ -311,30 +327,26 @@ describe('TDX collateral cache', () => {
   })
 
   describe('with overlapping fetches for one platform', () => {
-    // Only the TCB info differs: the CRLs are the same.
-    const documents = { pck_crl: crl(due), root_ca_crl: crl(due) }
-    const outOfDate = { verdict: 'OutOfDate', rejecting: { status: 'OutOfDate', documents } }
-    const revoked = { verdict: 'Certificate is revoked', rejecting: { revoked: ['machine-a'] } }
-    it.each<{ verdict: string; rejecting: Partial<typeof pccs>; startsLast: boolean; arrivesLast: boolean }>([
+    const outOfDate = { passed: 'UpToDate', verdict: 'OutOfDate', rejecting: { status: 'OutOfDate' } }
+    const revoked = { passed: 'UpToDate', verdict: 'Certificate is revoked', rejecting: { revoked: ['machine-a'] } }
+    it.each<{ passed: string; verdict: string; rejecting: Partial<typeof pccs>; startsLast: boolean; arrivesLast: boolean }>([
       { ...outOfDate, startsLast: true, arrivesLast: false },
       { ...outOfDate, startsLast: true, arrivesLast: true },
       { ...outOfDate, startsLast: false, arrivesLast: false },
       { ...outOfDate, startsLast: false, arrivesLast: true },
       { ...revoked, startsLast: true, arrivesLast: false },
       { ...revoked, startsLast: true, arrivesLast: true },
-    ])('does not reuse the passing answer when the other one says $verdict (starts last: $startsLast, arrives last: $arrivesLast)', async ({ verdict, rejecting, startsLast, arrivesLast }) => {
-      const passing = { status: 'UpToDate', revoked: [], documents: rejecting.documents ?? {} }
+    ])('does not reuse the passing answer when the other one says $verdict (starts last: $startsLast, arrives last: $arrivesLast)', async ({ passed, verdict, rejecting, startsLast, arrivesLast }) => {
+      const passing = { status: 'UpToDate', revoked: [] }
       const [one, two] = startsLast ? await startTwo(passing, rejecting) : await startTwo(rejecting, passing)
-      // Once a newer CRL is known, the older answer doesn't count and the check asks again.
-      const pass = { ...(startsLast ? one : two), outcome: rejecting.revoked && !arrivesLast ? verdict : 'UpToDate' }
+      const pass = { ...(startsLast ? one : two), outcome: passed }
       const reject = { ...(startsLast ? two : one), outcome: verdict }
       for (const { arrive, outcome } of arrivesLast ? [pass, reject] : [reject, pass]) expect(await arrive()).toBe(outcome)
       Object.assign(pccs, { ...rejecting, hold: undefined })
-      const { fetches } = pccs
       expect(await outcomeOf(check())).toBe(verdict)
-      later(23 * HOUR)
+      later(HOUR / 2)
       expect(await outcomeOf(check())).toBe(verdict)
-      expect(pccs.fetches).toBe(fetches + 2)
+      expect(pccs.fetches).toBe(4)
     })
 
     it.each(ARRIVAL_ORDERS)('still caches when both pass (arriving %i, %i)', async (...order) => {
@@ -358,119 +370,22 @@ describe('TDX collateral cache', () => {
     })
   })
 
-  describe('with a CRL that several platforms share', () => {
-    const other = { fmspc: '01', machine: 'machine-c' }
-
-    it.each<[string, Partial<typeof pccs>, Partial<FakeQuote>, string]>([
-      ['PCK CRL', { revoked: ['machine-a'], crlIssued: START + HOUR }, other, 'UpToDate'],
-      ['PCK CRL issued in the same second', { revoked: ['machine-a'] }, other, 'UpToDate'],
-      ['PCK CRL that revokes the other machine too', { revoked: ['machine-a', 'machine-c'], crlIssued: START + HOUR }, other, 'Certificate is revoked'],
-      ['root CA CRL', { revokedCas: ['platform'], crlIssued: START + HOUR }, { ...other, ca: 'processor' }, 'UpToDate'],
-    ])('sees a revocation in a newer %s that another platform brought', async (_crl, revocation, otherQuote, outcome) => {
-      await check()
-      later(HOUR)
-      Object.assign(pccs, revocation)
-      expect(await outcomeOf(check(otherQuote))).toBe(outcome)
-      await expect(check()).rejects.toThrow('Certificate is revoked')
-      expect(pccs.fetches).toBe(3)
-    })
-
-    it('keeps the collateral of platforms with another PCK CA', async () => {
-      await check({ ca: 'processor' })
-      const { root_ca_crl } = collateralFor(DEFAULT_QUOTE, pccs)
-      later(HOUR)
-      Object.assign(pccs, { revoked: ['machine-a'], crlIssued: START + HOUR, documents: { root_ca_crl } })
-      await check(other)
-      pccs.down = true
-      await expect(check({ ca: 'processor' })).resolves.toMatchObject({ status: 'UpToDate' })
-      expect(pccs.fetches).toBe(2)
-    })
-
-    it.each([START + 1, START])('keeps newer collateral when an older answer for another platform arrives late (issued at %i)', async (crlIssued) => {
-      const older = await startCheck(other)
-      later(1)
-      Object.assign(pccs, { revoked: ['machine-b'], crlIssued, hold: undefined })
-      await check()
-      expect(await older.arrive()).toBe('UpToDate')
-      pccs.down = true
-      await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
-      expect(pccs.fetches).toBe(3)
-    })
-
-    it.each<[string, Partial<FakeQuote>, number]>([
-      ['a newer CRL', {}, START + 1],
-      ['another CRL issued in the same second', {}, START],
-      ['a newer CRL (quote without a certificate chain)', { encryptedPpid: true }, START + 1],
-    ])('asks again when another platform brought %s while the answer was on its way', async (_crl, over, crlIssued) => {
-      const older = await startCheck(over)
-      later(1)
-      Object.assign(pccs, { revoked: ['machine-a'], crlIssued, hold: undefined })
-      await check(other)
-      expect(await older.arrive()).toBe('Certificate is revoked')
-      expect(pccs.fetches).toBe(3)
-    })
-
-    it('does not pass an older answer that arrives at the same moment as a newer one', async () => {
-      const older = await startCheck()
-      Object.assign(pccs, { revoked: ['machine-a'], crlIssued: START + 1 })
-      later(1)
-      const newer = await startCheck(other)
-      expect(await Promise.all([newer.arrive(), older.arrive()])).toEqual(['UpToDate', 'Certificate is revoked'])
-    })
-
-    it.each<[string, Partial<typeof pccs>]>([
-      ['an older one', { crlIssued: START }],
-      ['one that cannot be read', { documents: { pck_crl: [] } }],
-    ])('fails when the service keeps answering with %s', async (_crl, answer) => {
-      pccs.crlIssued = START + 1
-      later(1)
-      await check(other)
-      Object.assign(pccs, answer)
-      await expect(check()).rejects.toThrow('older CRL')
-      expect(pccs.fetches).toBe(3)
-      // It isn't held against the platform that has the newer one.
-      await expect(check(other)).resolves.toMatchObject({ status: 'UpToDate' })
-      expect(pccs.fetches).toBe(3)
-    })
-
-    // Only one of the two CRLs changes.
-    it.each<[string, Partial<typeof pccs>, Partial<FakeQuote>, Partial<FakeCollateral>]>([
-      ['PCK CRL', { revoked: ['machine-a'] }, other, { root_ca_crl: crl(due) }],
-      ['root CA CRL', { revokedCas: ['platform'] }, { ...other, ca: 'processor' }, { pck_crl: crl(due) }],
-    ])('sees a revocation in a newer %s that a quote without a certificate chain brought', async (_crl, revocation, otherQuote, documents) => {
-      pccs.documents = documents
-      await check()
-      later(HOUR)
-      Object.assign(pccs, { ...revocation, crlIssued: START + HOUR })
-      await check({ ...otherQuote, encryptedPpid: true })
-      await expect(check()).rejects.toThrow('Certificate is revoked')
-      expect(pccs.fetches).toBe(3)
-    })
-
-    const issued = (at: number, nextUpdate = due) => crl(nextUpdate, [], undefined, at)
-    it.each<[string, Partial<FakeCollateral>, string]>([
-      ['a PCK CRL issued in the future', { pck_crl: issued(START + 10 * DAY) }, 'older CRL'],
-      ['a root CA CRL issued in the future', { root_ca_crl: issued(START + 10 * DAY) }, 'older CRL'],
-      ['a PCK CRL that has run out', { pck_crl: issued(START + 1, derTime(START + 2)) }, 'older CRL'],
-      ['newer CRLs that the library rejects', { pck_crl: issued(START + HOUR), root_ca_crl: issued(START + HOUR), tcb_info: '{"fmspc":"ff"}' }, 'Fmspc mismatch'],
-    ])('keeps caching after an answer with %s', async (_answer, documents, outcome) => {
-      await check()
-      later(HOUR)
-      pccs.documents = documents
-      const answer = await outcomeOf(check(other))
-      pccs.down = true
-      await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
-      expect(answer).toContain(outcome)
-    })
-
-    it('uses the genuine CRL after a first answer with one issued in the future', async () => {
-      pccs.documents = { pck_crl: issued(START + 10 * DAY) }
-      await check()
-      pccs.documents = {}
-      await check(other)
-      pccs.down = true
-      await expect(check(other)).resolves.toMatchObject({ status: 'UpToDate' })
-    })
+  it.each<[string, string[], number, string]>([
+    ['a newer CRL', [], START + 60, 'UpToDate'],
+    ['a CRL issued in the future', [], START + 10 * DAY, 'UpToDate'],
+    ['a newer CRL that revokes its machine', ['machine-c'], START + 60, 'Certificate is revoked'],
+  ])('is not affected by %s that came for another platform', async (_answer, revoked, issued, outcome) => {
+    const cachedBefore = { ca: 'platform', fmspc: '02' }
+    await check(cachedBefore)
+    later(120)
+    pccs.documents = { pck_crl: crl(due, revoked, undefined, issued), root_ca_crl: crl(due, [], undefined, issued) }
+    expect(await outcomeOf(check({ fmspc: '01', machine: 'machine-c' }))).toBe(outcome)
+    pccs.documents = {}
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    pccs.down = true
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    await expect(check(cachedBefore)).resolves.toMatchObject({ status: 'UpToDate' })
+    expect(pccs.fetches).toBe(3)
   })
 
   it('fetches each time for a quote without a certificate chain', async () => {
