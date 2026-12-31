@@ -1579,11 +1579,11 @@ describe('SellerRequestHandler payment pricing selection', () => {
     });
   });
 
-  it('marks a free request whose answer has an error status as failed when reporting its usage', async () => {
+  it.each([500, 200])('marks a free request with a buffered HTTP %i JSON error as failed when reporting usage', async (statusCode) => {
     const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
     provider.handleRequest = vi.fn(async (req) => ({
       requestId: req.requestId,
-      statusCode: 500,
+      statusCode,
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({ error: { message: 'upstream down' } })),
     }));

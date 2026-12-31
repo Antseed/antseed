@@ -1703,10 +1703,10 @@ export class SellerRequestHandler {
             inputTokens: responseUsage.inputTokens,
             outputTokens: responseUsage.outputTokens,
             service: this._extractRequestedService(request) ?? undefined,
-            // A stream keeps its 200 when it errors later; one that errored before any output and
-            // reported no tokens served nothing worth a channel on-chain until a later request does.
+            // A buffered reply or stream can report an error under HTTP 200.
+            // Keep counting partial output or reported token usage as served.
             failed: statusCode >= 400 || (
-              (failureMessage !== null || streamOutcome.failed)
+              (failureMessage !== null || chatFailed || streamOutcome.failed)
               && streamOutcome.firstTokenAt === null
               && responseUsage.inputTokens === 0 && responseUsage.outputTokens === 0
             ),
