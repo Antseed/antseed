@@ -47,6 +47,16 @@ describe('seller-node TEE evidence', () => {
     const upstreams = (detail: string) => [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }, { claim: TEE_UPSTREAMS_CLAIM, ok: true, detail }];
     expect(teeScope({ claims: upstreams('https://provider.example') })).toBe('end-to-end');
     expect(teeScope({ claims: upstreams('https://api.openai.com, https://provider.example') })).toBe('seller-node');
+    // A list that leaves an upstream of the returned config out, says nothing or failed is not a single upstream.
+    const config = (...urls: string[]) => ({
+      platform: 'dstack' as const,
+      configJson: JSON.stringify({ seller: { providers: Object.fromEntries(urls.map((baseUrl) => [baseUrl, { plugin: 'openai', baseUrl, services: {} }])) } }),
+    });
+    expect(teeScope({ claims: upstreams('https://provider.example'), sellerConfig: config('https://provider.example') })).toBe('end-to-end');
+    expect(teeScope({ claims: upstreams('https://provider.example'), sellerConfig: config('https://provider.example', 'https://api.openai.com') })).toBe('seller-node');
+    expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }], sellerConfig: config('https://provider.example') })).toBe('seller-node');
+    expect(teeScope({ claims: upstreams('') })).toBe('seller-node');
+    expect(teeScope({ claims: upstreams('https://provider.example').map((claim) => (claim.claim === TEE_UPSTREAMS_CLAIM ? { ...claim, ok: false } : claim)) })).toBe('seller-node');
   });
   it('reads the attested upstream hosts of a passing seller node', () => {
     const upstreams = { claim: TEE_UPSTREAMS_CLAIM, ok: true, detail: 'https://api.example.com, https://backup.example:8443, nonsense' };

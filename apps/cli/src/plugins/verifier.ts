@@ -2,7 +2,7 @@ import { ANTSEED_ATTEST_PATH, type SellerRequest, type SellerResponse } from '@a
 import { loadVerifierPlugin } from './loader.js'
 import { TRUSTED_VERIFIER_PLUGINS } from './registry.js'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
-import { parseAttestedSellerConfig, parseAttestedTeeFacts, passedSellerNodeClaims, TEE_VERIFIER_ID, type AttestedSellerConfig, type AttestedTeeFacts, type TeeClaim } from '@antseed/node/tee-status'
+import { claimsEveryUpstream, MAX_ATTESTED_CONFIG_JSON_LENGTH, parseAttestedSellerConfig, parseAttestedTeeFacts, passedSellerNodeClaims, TEE_UPSTREAMS_CLAIM, TEE_VERIFIER_ID, type AttestedSellerConfig, type AttestedTeeFacts, type TeeClaim } from '@antseed/node/tee-status'
 export { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 
 export const ANTSEED_VERIFIER_SDKS_ENV = 'ANTSEED_VERIFIER_SDKS'
@@ -175,10 +175,12 @@ export async function runVerifier(
       && result.claims.every((claim) => claim && typeof claim.claim === 'string'
         && claim.claim.length <= 256 && typeof claim.ok === 'boolean'
         && (claim.detail === undefined || typeof claim.detail === 'string'))
-    const claims: TeeClaim[] = valid ? result.claims.map((claim) => ({
-      claim: claim.claim, ok: claim.ok,
-      ...(claim.detail ? { detail: claim.detail.slice(0, 1024) } : {}),
-    })) : []
+    const claims: TeeClaim[] = valid ? result.claims.map(({ claim, ok, detail }) => {
+      // The upstreams are compared as a whole list, so theirs is kept as long as a config may be. Cut short, it proves nothing.
+      const upstreams = claim === TEE_UPSTREAMS_CLAIM
+      const kept = detail?.slice(0, upstreams ? MAX_ATTESTED_CONFIG_JSON_LENGTH : 1024)
+      return { claim, ok: ok && !(upstreams && kept !== detail), ...(kept ? { detail: kept } : {}) }
+    }) : []
     const verified = result.ok === true
     const sellerNodeVerified = verified && valid && chosen === TEE_VERIFIER_ID && passedSellerNodeClaims(claims)
     let sellerConfig: AttestedSellerConfig | undefined
@@ -187,6 +189,10 @@ export async function runVerifier(
         sellerConfig = parseAttestedSellerConfig(result.metadata?.['sellerConfig'])
       } catch {
         sellerConfig = undefined
+      }
+      // Readers of the claims alone must not take a list that leaves an upstream out for the whole one.
+      if (sellerConfig && !claimsEveryUpstream({ claims, sellerConfig })) {
+        for (const claim of claims) if (claim.claim === TEE_UPSTREAMS_CLAIM) claim.ok = false
       }
     }
     // Not tied to a passing node: a malformed measurement policy is reported whatever the seller proved.

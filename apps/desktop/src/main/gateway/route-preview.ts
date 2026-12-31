@@ -21,6 +21,8 @@ const CACHE_TTL_MS = 30_000;
 
 let session: { key: string; cookie: string } | null = null;
 const cache = new Map<string, { at: number; preview: RoutePreview }>();
+/** Bumped by `clearRoutePreviewCache`, so a read that began before a clear can't refill the cache. */
+let cacheGeneration = 0;
 
 /** The `name=value` pairs of every Set-Cookie header, joined for a Cookie header. */
 function cookieHeader(response: Response): string {
@@ -111,6 +113,7 @@ export async function fetchRoutePreview(endpoint: GatewayEndpoint, model: string
   const cacheKey = `${endpoint.origin}\u0000${endpoint.apiKey}\u0000${modelId}`;
   const cached = cache.get(cacheKey);
   if (!options.force && cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.preview;
+  const generation = cacheGeneration;
 
   const request = async (renew: boolean): Promise<Response> => fetch(
     `${endpoint.origin}/console/api/route-preview?model=${encodeURIComponent(modelId)}`,
@@ -128,11 +131,12 @@ export async function fetchRoutePreview(endpoint: GatewayEndpoint, model: string
     throw new Error(`The gateway's route preview failed (HTTP ${response.status})${text ? `: ${text.slice(0, 200)}` : ''}`);
   }
   const preview = parseRoutePreview(await response.json());
-  cache.set(cacheKey, { at: Date.now(), preview });
+  if (generation === cacheGeneration) cache.set(cacheKey, { at: Date.now(), preview });
   return preview;
 }
 
 export function clearRoutePreviewCache(): void {
   cache.clear();
+  cacheGeneration += 1;
   session = null;
 }

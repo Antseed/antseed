@@ -26,5 +26,6 @@
 - CLI: a seller whose attestation could not be checked because of an outage is not held to have failed it, and is checked again.
 - CLI: a model whose sellers could take a request in another API format, but are ruled out by a price limit, is reported as `model_not_found`, not `unsupported_protocol`.
 - CLI: right after start, a request whose TEE checks rule out every seller found so far waits for more to be found, as one those sellers were already ruled out for does. `503 discovery_in_progress` says with `prompt_sent: false` that no part of the request was passed on.
-- Desktop: while a privacy switch loads the new model list, prices and Free badges from the old one are hidden and don't choose a model.
+- CLI: a verified TEE seller's list of upstreams is no longer cut off at 1,024 characters. A list that differs from the seller's attested configuration earns no TEE level.
+- Desktop: while a privacy switch loads the new model list, prices and Free badges from the old one are hidden and don't choose a model. A seller list still loading when the switch starts no longer comes back when the seller menu is opened again.
 - Desktop: an image seller that charges by the token shows that price in the seller list, also where the model's other sellers charge per image.

@@ -103,9 +103,18 @@ export function passedSellerNodeClaims(claims: readonly TeeClaim[]): boolean {
   return TEE_REQUIRED_CLAIMS.every((required) => passedClaim(claims, required))
 }
 
-export function teeScope(evidence: Pick<TeeEvidence, 'claims'>): TeeScope {
+export function teeScope({ claims, sellerConfig }: Pick<TeeEvidence, 'claims' | 'sellerConfig'>): TeeScope {
+  if (!passedClaim(claims, TEE_PROVIDER_CLAIM)) return 'seller-node'
+  // A verifier from before the upstreams claim lists none, and its provider claim is taken as it was then.
+  if (!sellerConfig && !claims.some((claim) => claim.claim === TEE_UPSTREAMS_CLAIM)) return 'end-to-end'
   // The provider's claim covers one origin, so a seller with more upstreams is not end-to-end as a whole.
-  return passedClaim(evidence.claims, TEE_PROVIDER_CLAIM) && claimedOrigins(evidence.claims).length <= 1 ? 'end-to-end' : 'seller-node'
+  const [origin, ...more] = claimedOrigins(claims)
+  return origin && more.length === 0 && (!sellerConfig || claimsEveryUpstream({ claims, sellerConfig })) ? 'end-to-end' : 'seller-node'
+}
+
+/** Whether the upstreams claim names exactly the origins of the returned config: a shortened list proves nothing about the rest. */
+export function claimsEveryUpstream({ claims, sellerConfig }: { claims: readonly TeeClaim[]; sellerConfig: AttestedSellerConfig }): boolean {
+  return sameOrigins(claimedOrigins(claims), configOrigins(attestedProviders(sellerConfig, DEFAULT_TEE_UPSTREAM_POLICY)))
 }
 
 /** The hosts a verified seller node forwards prompts to, as its attested config names them. */
@@ -662,6 +671,14 @@ export interface ClassifyTeeOptions extends TeeServiceRef {
   ignoreExpiry?: boolean
 }
 
+function configOrigins(providers: readonly AttestedProvider[]): Set<string> {
+  return new Set(reachableUpstreams(providers, {}).map(({ destination }) => destination.origin))
+}
+
+function sameOrigins(claimed: readonly string[], configured: ReadonlySet<string>): boolean {
+  return claimed.length > 0 && new Set(claimed).size === configured.size && claimed.every((origin) => configured.has(origin))
+}
+
 /** The https origins the upstreams claim lists, as written. */
 function claimedOrigins(claims: readonly TeeClaim[]): string[] {
   if (!passedClaim(claims, TEE_UPSTREAMS_CLAIM)) return []
@@ -679,7 +696,7 @@ function claimedOrigins(claims: readonly TeeClaim[]): string[] {
  * (`nodeVerified: false`) fail closed whatever the claims say.
  *
  * Both tiers look at every upstream the service's requests can reach, and need the upstreams claim to
- * name exactly the origins of the returned config.
+ * name them and no origin the returned config lacks. `private` needs it to name that config's every origin.
  */
 export function classifyTeeEvidence(evidence: TeeEvidence | null | undefined, options: ClassifyTeeOptions = {}): TeeClassification {
   return prepareTeeEvidence(evidence, options)(options, options.now)
@@ -732,7 +749,7 @@ export function prepareTeeEvidence(
       providers,
       inject,
       injectedModels: inject?.ok ? injectedModelsOf(inject.injected) : [],
-      everywhere: new Set(reachableUpstreams(providers, {}).map(({ destination }) => destination.origin)),
+      everywhere: configOrigins(providers),
     }
   }
   let config: ReturnType<typeof readConfig> | undefined
@@ -776,7 +793,8 @@ export function prepareTeeEvidence(
     // The claim lists every upstream of the measured config, so one it leaves out means the returned
     // config is not the measured one, and so does one the whole returned config doesn't name.
     const confirmed = claimed.length > 0 && origins.every((item) => claimed.includes(item)) && claimed.every((item) => everywhere.has(item))
-    if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins && confirmed
+    // `private` also takes a list that leaves out an upstream of the seller's other services for a cut one.
+    if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins && sameOrigins(claimed, everywhere)
       && origins.length === 1 && origin !== '' && origin === facts?.providerOrigin) {
       return result('private', destinations.map((destination) => ({ ...destination, destinationClass: 'tee_provider', approved: true })), [])
     }

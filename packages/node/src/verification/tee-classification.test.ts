@@ -486,6 +486,8 @@ describe('private', () => {
     expect(tier('claude')).toBe('sealed');
     // The claim leaves an upstream out that the service can reach, or names one the returned config doesn't.
     expect(tier('own', { claims: claimed(LAB) })).toBe('none');
+    // Nor is a list proof when it leaves out one that only the seller's other services reach.
+    for (const partial of [PROVIDER, `${LAB}, ${PROVIDER}`]) expect(tier('own', { claims: claimed(partial) })).toBe('none');
     expect(tier('own', { claims: claimed(`https://other.example, ${PROVIDER}`) })).toBe('none');
     expect(tier('own', { teeFacts: { ...privateFacts, providerOrigin: LAB } })).toBe('none');
     // What the attested provider lacks is no word on a service that never goes there.

@@ -240,7 +240,7 @@ export class TeeVerification {
     // A check being re-run keeps its last verdict, so the badge doesn't flicker.
     const verdict = this.record(peer)?.verdict
     if (verdict?.outcome?.sellerNodeVerified !== true || this.cacheExpiry(verdict, TEE_BADGE_MAX_AGE_MS) <= this.now()) return null
-    return teeScope({ claims: verdict.outcome.claims ?? [] }) === 'end-to-end' ? 'end-to-end' : 'seller-node'
+    return teeScope({ claims: verdict.outcome.claims ?? [], sellerConfig: verdict.outcome.sellerConfig })
   }
 
   /**
