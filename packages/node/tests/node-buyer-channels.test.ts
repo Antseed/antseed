@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Wallet } from 'ethers';
+import { BuyerIdentityContext } from '../src/buyer-identity-context.js';
 import { AntseedNode, type NodeConfig } from '../src/node.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-store.js';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
@@ -312,6 +313,25 @@ describe('the buyer channel reconcile pass a node runs on its own', () => {
     await node!.addBuyerIdentity('alt', buyerIdentity());
 
     expect(passes()).toBe(0);
+  });
+
+  it('adds one buyer identity of a wallet, or of a name, when two are added at once', async () => {
+    await startPayingBuyer({});
+    const [same, other] = [buyerIdentity(), buyerIdentity()];
+    const names = (): string[] => node!.buyerIdentities().slice(1).map((entry) => entry.name);
+
+    const oneWallet = await Promise.allSettled([node!.addBuyerIdentity('first', same), node!.addBuyerIdentity('second', same)]);
+    expect(oneWallet.map((outcome) => outcome.status)).toEqual(['fulfilled', 'rejected']);
+    expect(names()).toEqual(['first']);
+    const oneName = await Promise.allSettled([node!.addBuyerIdentity('third', other), node!.addBuyerIdentity('third', buyerIdentity())]);
+    expect(oneName.map((outcome) => outcome.status)).toEqual(['fulfilled', 'rejected']);
+
+    // One that failed, or was removed, can be added again.
+    await node!.removeBuyerIdentity('first');
+    vi.spyOn(BuyerIdentityContext, 'create').mockRejectedValueOnce(new Error('no port'));
+    await expect(node!.addBuyerIdentity('second', same)).rejects.toThrow('no port');
+    await node!.addBuyerIdentity('second', same);
+    expect(names()).toEqual(['third', 'second']);
   });
 
   it('applies the node\'s colony pool trust policy to every buyer identity', async () => {

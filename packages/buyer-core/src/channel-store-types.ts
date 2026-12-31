@@ -151,10 +151,15 @@ export interface BuyerChannelStore {
   /**
    * Atomically persist a signed authorization and its service totals. Stores
    * without an asynchronous durability boundary may omit this method.
+   *
+   * `admit`, given under a total budget, returns the channel to store instead,
+   * or throws. It reads this store, so it runs inside the transaction that
+   * writes, with no other writer of the same data in between.
    */
   commitAuthorization?(
     channel: StoredChannel,
     services?: readonly SpendingAuthServiceMetadata[],
+    admit?: (channel: StoredChannel) => StoredChannel,
   ): void | Promise<void>;
   /**
    * Durability barrier, awaited after a signed authorization is persisted and

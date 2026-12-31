@@ -89,7 +89,7 @@ export class ChannelStore {
     receipt: Omit<StoredReceipt, 'id'>,
   ) => void;
   private readonly _replaceServiceTotalsTxn: (sessionId: string, totals: StoredChannelServiceTotal[]) => void;
-  private readonly _commitAuthorizationTxn: (channel: StoredChannel, totals: StoredChannelServiceTotal[]) => void;
+  private readonly _commitAuthorizationTxn: Database.Transaction<(channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel) => void>;
   private readonly _endChannelWithNoticeTxn: (
     sessionId: string,
     status: ChannelStatus,
@@ -169,8 +169,8 @@ export class ChannelStore {
     };
     this._replaceServiceTotalsTxn = this._db.transaction(replaceServiceTotals);
     this._commitAuthorizationTxn = this._db.transaction(
-      (channel: StoredChannel, totals: StoredChannelServiceTotal[]) => {
-        this.upsertChannel(channel);
+      (channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel) => {
+        this.upsertChannel(admit ? admit(channel) : channel);
         replaceServiceTotals(channel.sessionId, totals);
       },
     );
@@ -752,10 +752,11 @@ export class ChannelStore {
     this.replaceServiceTotals(sessionId, this._metadataTotals(services));
   }
 
-  /** Persist the signed channel snapshot and its exact service totals atomically. */
+  /** Persist the signed channel snapshot, as `admit` returns it, and its exact service totals atomically. */
   commitAuthorization(
     channel: StoredChannel,
     services: readonly SpendingAuthServiceMetadata[] = [],
+    admit?: (channel: StoredChannel) => StoredChannel,
   ): void {
     const updatedAt = Date.now();
     const totals = this._metadataTotals(services).map((total) => ({
@@ -763,7 +764,8 @@ export class ChannelStore {
       ...total,
       updatedAt,
     }));
-    this._commitAuthorizationTxn(channel, totals);
+    // Immediate: no other process can write between what `admit` reads and the write.
+    this._commitAuthorizationTxn.immediate(channel, totals, admit);
   }
 
   getServiceTotals(sessionId: string): StoredChannelServiceTotal[] {

@@ -28,7 +28,7 @@ import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
-import { TotalBudget, withHighestReserve, type BudgetChannelReader, type ReleaseClaim } from './total-budget.js';
+import { TotalBudget, type BudgetChannelReader, type ReleaseClaim } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
@@ -1594,19 +1594,20 @@ export class BuyerPaymentManager {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
     const snapshot: StoredChannel = {
-      // A stale copy or a replay must not hide a reserve signed before.
-      ...(this._budget ? withHighestReserve(channel, this._channelStore.getChannel(channel.sessionId)) : channel),
+      ...channel,
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
     };
+    const budget = this._budget;
     if (this._channelStore.commitAuthorization) {
-      await this._channelStore.commitAuthorization(snapshot, services);
+      await this._channelStore.commitAuthorization(snapshot, services, budget ? (row) => budget.admit(row) : undefined);
       return;
     }
+    const admitted = budget ? budget.admit(snapshot) : snapshot;
     this._channelStore.replaceMetadataServiceTotals(snapshot.sessionId, services);
-    this._channelStore.upsertChannel(snapshot);
+    this._channelStore.upsertChannel(admitted);
     await this._channelStore.flush?.();
   }
 
@@ -1815,7 +1816,11 @@ export class BuyerPaymentManager {
       confirmedAmount: 0n,
     });
 
-    await this._commitClaimed(release, this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata), initialMetadata);
+    await this._commitClaimed(release, this._newBuyerChannel(terms, maxAmount, reserveAuthSig, initialMetadata), initialMetadata).catch((err: unknown) => {
+      // Refused for the total budget: there is no channel whose reserve would have to be recovered.
+      if (this._budget) this._pendingReserveAuth.delete(sellerPeerId);
+      throw err;
+    });
     this._sendOpeningReserveAuth(paymentMux, terms, maxAmount, reserveAuthSig, initialMetadata);
     this._currentReserveCeiling.set(sellerPeerId, maxAmount);
 
@@ -3327,8 +3332,8 @@ export class BuyerPaymentManager {
     ) {
       throw buyerFault(`[BuyerPayment] One-off channel requires a tracked video create (${requestId})`, 'buyer-session-state');
     }
-    if (price > this.maxVideoRequestUsdc || requiredCumulative >= price) {
-      throw buyerFault(`[BuyerPayment] Refusing one-off channel: price=${price} fee=${requiredCumulative}`, 'buyer-session-state');
+    if (price > this.maxVideoRequestUsdc || requiredCumulative >= price || openingReserve > price) {
+      throw buyerFault(`[BuyerPayment] Refusing one-off channel: price=${price} opening=${openingReserve} fee=${requiredCumulative}`, 'buyer-session-state');
     }
     const existing = this.getOneOffChannelForRequest(sellerPeerId, requestId);
     if (existing) return existing;

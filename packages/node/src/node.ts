@@ -719,6 +719,8 @@ export class AntseedNode extends EventEmitter {
   private _peerCapabilities = new Map<PeerId, Set<string>>();
   /** Buyer identities beyond the default one, by name. */
   private _buyerIdentities = new Map<string, BuyerIdentityContext>();
+  /** Name -> lower-case wallet address of the buyer identities being added. */
+  private readonly _addingBuyerIdentities = new Map<string, string>();
   /** Seller-side deposit-sweep relayer (initialized when configured + enabled). */
   private _depositRelayer: DepositRelayer | null = null;
   /** Settles or closes a buyer's channel when its metering session goes idle; removed on stop. */
@@ -2229,16 +2231,17 @@ export class AntseedNode extends EventEmitter {
     if (!isValidBuyerIdentityName(name) || name === DEFAULT_BUYER_IDENTITY) {
       throw new Error(`Invalid buyer identity name "${name}"`);
     }
-    if (this._buyerIdentities.has(name)) {
+    if (this._buyerIdentities.has(name) || this._addingBuyerIdentities.has(name)) {
       throw new Error(`Buyer identity "${name}" is already loaded`);
     }
     const address = identity.wallet.address.toLowerCase();
-    if (this.buyerIdentities().some((entry) => entry.address.toLowerCase() === address)) {
+    if ([...this.buyerIdentities().map((entry) => entry.address.toLowerCase()), ...this._addingBuyerIdentities.values()].includes(address)) {
       throw new Error(`Wallet ${identity.wallet.address} is already loaded as another buyer identity`);
     }
 
     const payments = this._config.payments;
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
+    this._addingBuyerIdentities.set(name, address);
     const context = await BuyerIdentityContext.create({
       name,
       identity,
@@ -2274,8 +2277,12 @@ export class AntseedNode extends EventEmitter {
         onChainReadFailure: () => this._rpcHealth?.reportFailure(),
       },
       emit: (event, payload) => { this.emit(event, payload); },
+    }).catch((err: unknown) => {
+      this._addingBuyerIdentities.delete(name);
+      throw err;
     });
     this._buyerIdentities.set(name, context);
+    this._addingBuyerIdentities.delete(name);
     if (this._config.autoReconcileBuyerChannels !== false) void this.reconcileBuyerChannels();
     debugLog(`[Node] Buyer identity "${name}" loaded (wallet=${identity.wallet.address.slice(0, 10)}...)`);
     return { name, address: identity.wallet.address };

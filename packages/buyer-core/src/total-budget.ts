@@ -14,11 +14,12 @@ export type BudgetChannelReader = Pick<ChannelsClient, 'getSession' | 'getFinali
 export type ReleaseClaim = () => void;
 
 /**
- * `channel` as it is to be stored over `stored`: with the highest reserve and
+ * `channel` as it is to be stored over `stored`, so that a stale copy or a
+ * replay hides no reserve signed before: with the highest reserve and
  * the last deadline either of them knows of. The other reserve fields are what
  * can be replayed, and a replay of the opening lowers them on purpose.
  */
-export function withHighestReserve(channel: StoredChannel, stored: StoredChannel | null): StoredChannel {
+function withHighestReserve(channel: StoredChannel, stored: StoredChannel | null): StoredChannel {
   const highest = maxOf([channel, stored].flatMap((row) => (row ? reservesOf(row) : [])));
   return {
     ...channel,
@@ -103,16 +104,35 @@ export class TotalBudget {
    */
   claim(limit: Limit, channelId: string, amount: bigint): ReleaseClaim {
     const resigned = limit === 'spend' && this._channels().some((row) => row.sessionId === channelId && amount <= BigInt(row.authMax || '0'));
-    const room = this.room(limit, channelId);
-    if (!resigned && amount > room) {
-      throw buyerFault(
-        `Signing a ${limit} of ${amount} on channel ${channelId.slice(0, 18)}... would exceed the total budget of ${this._cap} USDC base units: ${room} left for it`,
-        'buyer-budget-too-low',
-      );
-    }
+    if (!resigned) this._assertFits(limit, channelId, amount);
     const claim = { limit, channelId, amount };
     this._claims.add(claim);
     return () => { this._claims.delete(claim); };
+  }
+
+  /**
+   * `channel` as it is to be stored, once what it holds is signed and before
+   * that is sent. Claims are known to this buyer only: another one with this
+   * wallet on the same store may have stored a channel since. Throws when an
+   * amount signed for the first time no longer fits. What the chain says was
+   * reserved is stored whatever it is.
+   */
+  admit(channel: StoredChannel): StoredChannel {
+    const stored = this._channels().find((row) => row.sessionId === channel.sessionId) ?? null;
+    const signed = { reserve: BigInt(channel.reserveMaxAmount ?? '0'), spend: BigInt(channel.authMax || '0') };
+    for (const limit of ['reserve', 'spend'] as const) {
+      if (!stored || signed[limit] > this._costOf(stored, limit)) this._assertFits(limit, channel.sessionId, signed[limit]);
+    }
+    return withHighestReserve(channel, stored);
+  }
+
+  private _assertFits(limit: Limit, channelId: string, amount: bigint): void {
+    const room = this.room(limit, channelId);
+    if (amount <= room) return;
+    throw buyerFault(
+      `A ${limit} of ${amount} on channel ${channelId.slice(0, 18)}... would exceed the total budget of ${this._cap} USDC base units: ${room} left for it`,
+      'buyer-budget-too-low',
+    );
   }
 
   private _costOf(row: StoredChannel, limit: Limit): bigint {
