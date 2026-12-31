@@ -224,11 +224,43 @@ export function trustedChannelVerifier(
   };
 }
 
+/** What the worker reads of the local model's answer, whether it came over HTTP or an engine's socket. */
+export interface LocalResponse {
+  status: number;
+  contentType: string;
+  body: AsyncIterable<Uint8Array> | null;
+}
+
+/** Sends one chat request to the local model. It refuses a redirect and stops, mid-answer too, once `signal` aborts. */
+export type LocalChat = (request: { body: string; accept: string; signal: AbortSignal }) => Promise<LocalResponse>;
+
+/** The transport to a model server at `url`. */
+function httpChat(url: URL): LocalChat {
+  return async ({ body, accept, signal }) => {
+    // A redirect would take the decrypted prompt off the configured server.
+    const res = await fetch(url, {
+      method: WORKER_CHAT_ROUTE.method,
+      redirect: 'error',
+      headers: { 'content-type': 'application/json', accept },
+      body,
+      signal,
+    });
+    return { status: res.status, contentType: res.headers.get('content-type') ?? '', body: res.body };
+  };
+}
+
 export interface PoolWorkerOptions {
   /** Pool WebSocket URL, e.g. wss://pool.example.com. */
   poolUrl: string;
   /** Local OpenAI-compatible server, e.g. http://127.0.0.1:8080 (mlx_lm.server) or http://127.0.0.1:11434 (Ollama). */
-  baseUrl: string;
+  baseUrl?: string;
+  /** How to reach the local model instead of `baseUrl`, for an engine that listens on no HTTP address. */
+  chat?: LocalChat;
+  /**
+   * Called before the worker decides whether it is paused, so a schedule can
+   * pause it first: its own timer may lag a clock that was changed.
+   */
+  refreshSchedule?: () => void;
   /** Announced service → local model name. */
   services: Record<string, string>;
   /** Worker identity and payout address. */
@@ -293,6 +325,13 @@ export interface PoolWorkerOptions {
    * pool, which then never routes its free services to a worker that refuses them.
    */
   serveFree?: boolean;
+  /**
+   * Accepts paid, channel-bound buyer requests (default true). A worker
+   * started without a channel verifier already refuses one of those on its
+   * own; this additionally tells the pool so, which then never routes a
+   * paid service to a worker that would only refuse it.
+   */
+  servePaid?: boolean;
   /** Most free requests served an hour (default: no cap). */
   freePerHour?: number;
   agent?: string;
@@ -409,12 +448,12 @@ export class PoolWorker {
   private readonly otherChannelsCloses = new Set<string>();
   /** When each watched channel was last read (ms). */
   private readonly lastCloseRead = new Map<string, number>();
-  private readonly upstreamUrl: URL;
+  private readonly chat: LocalChat;
   private readonly poolUrl: string;
 
   constructor(opts: PoolWorkerOptions) {
     this.opts = opts;
-    this.upstreamUrl = upstreamChatUrl(opts.baseUrl);
+    this.chat = opts.chat ?? httpChat(upstreamChatUrl(opts.baseUrl ?? ''));
     this.poolUrl = poolSocketUrl(opts.poolUrl);
     this.wallet = new Wallet(opts.privateKey);
     this.payments = new WorkerPaymentLedger(opts.ledgerStore, opts.now);
@@ -444,7 +483,7 @@ export class PoolWorker {
     this.stopped = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    for (const controller of this.active.values()) controller.abort();
+    this.cancelActiveWork();
     if (this.closeTimer) clearInterval(this.closeTimer);
     this.closeTimer = null;
     this.ws?.close(1000, 'worker stopping');
@@ -453,7 +492,47 @@ export class PoolWorker {
   /** Stop taking new requests (owner is using the machine) without leaving the pool. */
   setPaused(paused: boolean): void {
     this.paused = paused;
-    this.send({ t: 'services', services: paused ? [] : Object.keys(this.opts.services), ...this.modelsField() });
+    this.sendServices();
+  }
+
+  private isPaused(): boolean {
+    this.opts.refreshSchedule?.();
+    return this.paused;
+  }
+
+  private sendServices(): void {
+    this.send({ t: 'services', services: this.offeredServices(), ...this.modelsField() });
+  }
+
+  /**
+   * Services to announce right now: every configured one, unless paused (none) or ram-only.
+   * A ram-only worker (`servePaid === false`) never relies on the pool to keep paid work off
+   * it: an older pool that does not yet understand `servePaid` ignores the hello field
+   * entirely and would route paid work anyway, which this worker would then only refuse. It
+   * offers nothing until its own welcome tells it which of its services the pool prices at
+   * zero (`isFree`), then offers only those; an unexpected reconnect clears `welcome` (see the
+   * `close` handler below), so it goes back to offering nothing until the new one arrives,
+   * rather than briefly reusing stale pricing from before.
+   */
+  private offeredServices(): string[] {
+    if (this.paused) return [];
+    const all = Object.keys(this.opts.services);
+    if (this.opts.servePaid !== false) return all;
+    if (!this.welcome) return [];
+    return all.filter((service) => this.isFree(service));
+  }
+
+  /**
+   * Abort every request in flight right now, the same way the pool's own
+   * per-request `cancel` already does. Shared by every place that needs this
+   * on its own, with no other side effect: a compute window's drain deadline
+   * (work still running when a window closes must stop, not merely go
+   * unrenewed, without leaving the pool or refusing new work by itself),
+   * `stop()` (which does both of those too, separately) and a dropped pool
+   * connection (whose in-flight requests can never reach it either way).
+   */
+  cancelActiveWork(): void {
+    for (const controller of this.active.values()) controller.abort();
   }
 
   private connect(): void {
@@ -484,7 +563,7 @@ export class PoolWorker {
       clearInterval(watchdog);
       this.welcome = null;
       // Requests release their slots as they unwind; their answers can't reach the next connection.
-      for (const controller of this.active.values()) controller.abort();
+      this.cancelActiveWork();
       // Nor can the pool say any more whether the buyer took an answer it holds: cut off, not owed.
       for (const [id, pending] of this.undelivered) if (pending.ws === ws) this.settleDelivery(id, false);
       if (this.stopped) return;
@@ -512,9 +591,10 @@ export class PoolWorker {
           t: 'hello',
           address: this.wallet.address,
           signature,
-          services: this.paused ? [] : Object.keys(this.opts.services),
+          services: this.offeredServices(),
           maxConcurrency: this.opts.maxConcurrency ?? 1,
           serveFree: this.opts.serveFree !== false,
+          servePaid: this.opts.servePaid !== false,
           encryption: { key, expires, certificate, ...(attester ? { attestationKey: attester.publicKey } : {}) },
           ...(attestation ? { attestation } : {}),
           agent: this.opts.agent ?? 'antseed-pool-worker/0.1.0',
@@ -525,6 +605,11 @@ export class PoolWorker {
       case 'welcome':
         this.welcome = frame;
         this.backoffMs = 1_000;
+        // A ram-only worker's hello offered nothing (pricing was still unknown): now that this
+        // welcome says which configured services the pool actually prices at zero, offer those,
+        // rather than trust an older pool (one that ignores `servePaid` and already answered
+        // `accepted` for all of them regardless) to have kept paid work off it.
+        if (this.opts.servePaid === false) this.sendServices();
         this.log(`joined pool as ${frame.workerId}: serving ${frame.accepted.join(', ') || 'nothing'}${frame.rejected.length ? ` (not routed: ${frame.rejected.join(', ')})` : ''}, ${frame.workerShareBps / 100}% share`);
         return;
       case 'request':
@@ -872,13 +957,14 @@ export class PoolWorker {
         : 'Buyer requests must be signed by the buyer and bound to a payment channel');
     }
     if (free) {
-      if (!this.opts.services[inspected.model] || this.paused) throw new Error(`Not serving ${inspected.model}`);
+      if (!this.opts.services[inspected.model] || this.isPaused()) throw new Error(`Not serving ${inspected.model}`);
       if (this.opts.serveFree === false) throw new Error('This worker does not serve free requests');
     }
     // The channel and price this request's answer is owed on, once admitted.
     let owed: { channel: string; price: ServicePrice } | null = null;
     if (bound) {
-      if (!this.opts.services[inspected.model] || this.paused) throw new Error(`Not serving ${inspected.model}`);
+      if (!this.opts.services[inspected.model] || this.isPaused()) throw new Error(`Not serving ${inspected.model}`);
+      if (this.opts.servePaid === false) throw new Error('This worker does not serve paid requests');
       const verdict = await abortable(this.channelVerdict(bound.channel.toLowerCase(), bound.buyer), signal);
       if (verdict === UNVERIFIABLE) throw new Error('This worker has no channel verifier, so it refuses buyer requests; start it with an RPC endpoint');
       if (verdict === false) throw new Error('Request channel does not belong to a buyer of this pool');
@@ -1040,7 +1126,7 @@ export class PoolWorker {
       throw new Error('Request could not be decrypted for this worker');
     }
     const localModel = this.opts.services[opened.model];
-    if (!localModel || this.paused) throw new Error(`Not serving ${opened.model}`);
+    if (!localModel || this.isPaused()) throw new Error(`Not serving ${opened.model}`);
 
     if (!bound) {
       // No buyer binding: a pool check. Keep it small so it cannot buy real work, prompt processing included.
@@ -1126,25 +1212,21 @@ export class PoolWorker {
     arm(this.opts.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
     let oversize = false;
     try {
-      // A redirect would take the decrypted prompt off the configured server.
       // The body goes as the buyer sent it, reasoning fields (`reasoning_effort`,
       // `reasoning`, `thinking`, ...) included: the local server decides whether
       // the model reasons, so this worker neither honors nor drops them.
-      const upstream = await fetch(this.upstreamUrl, {
-        method: WORKER_CHAT_ROUTE.method,
-        redirect: 'error',
-        headers: { 'content-type': 'application/json', accept: headers['accept'] ?? 'application/json' },
+      const upstream = await this.chat({
         body: JSON.stringify(body),
+        accept: headers['accept'] ?? 'application/json',
         signal: upstreamAbort.signal,
       });
-      const { status } = upstream;
-      const contentType = upstream.headers.get('content-type') ?? '';
+      const { status, contentType } = upstream;
       if (contentType.includes('text/event-stream') && upstream.body) {
         send({ t: 'response-start', id, status, headers: { 'content-type': contentType } });
         arm(idleMs);
         for await (const chunk of upstream.body) {
           arm(idleMs);
-          sendChunks(sealer.pushStream(chunk as Uint8Array, status));
+          sendChunks(sealer.pushStream(chunk, status));
         }
         sendChunks(sealer.finishStream(status));
       } else {
@@ -1196,7 +1278,7 @@ interface ServeProgress {
 }
 
 /** The whole of `body`, or null once it passes `maxBytes` (and no more of it is read). */
-async function readCapped(body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<Uint8Array | null> {
+async function readCapped(body: AsyncIterable<Uint8Array> | null, maxBytes: number): Promise<Uint8Array | null> {
   if (!body) return new Uint8Array(0);
   const chunks: Uint8Array[] = [];
   let total = 0;
