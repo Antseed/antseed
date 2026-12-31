@@ -151,6 +151,20 @@ describe('readStreamEvents', () => {
     expect(read('data: {"a":1}\ndata: {"b":2}\n')).toEqual([{ names: [], values: [{ a: 1 }, { b: 2 }], data: '{"a":1}\n{"b":2}', closed: false }]);
   });
 
+  it.each([['\n\n', true], ['\r\n\r\n', true], ['\r\r: more\n', true], ['\n \n', false], ['\n\t\n', false], ['\r\n \r\n', false], ['\r\n\r', false], ['\n ', false]])('takes an event followed by %j as closed: %s', (end, closed) => {
+    expect(read(`data: {"a":1}${end}`)).toEqual([{ names: [], values: [{ a: 1 }], data: '{"a":1}', closed }]);
+  });
+
+  it('takes events with only a line of spaces between them as one, and still reads the usage in it', () => {
+    const sse = 'data: {"a":1}\n \ndata: {"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\n';
+    expect(read(sse)).toHaveLength(1);
+    expect(parseResponseUsage(new TextEncoder().encode(sse))).toMatchObject({ inputTokens: 3, outputTokens: 2 });
+  });
+
+  it('leaves out a [DONE] with spaces around it', () => {
+    expect(read('data: {"a":1}\n\ndata:  [DONE] \n')).toEqual([{ names: [], values: [{ a: 1 }], data: '{"a":1}', closed: true }]);
+  });
+
   it('keeps an error event whose data is not JSON', () => {
     expect(read('data: {"a":1}\n\nevent: error\ndata: upstream dropped\n\n')).toEqual([
       { names: [], values: [{ a: 1 }], data: '{"a":1}', closed: true },

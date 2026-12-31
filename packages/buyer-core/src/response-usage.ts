@@ -127,16 +127,18 @@ export function* readStreamEvents(text: string): Generator<StreamEvent> {
     allDataLines = [];
     return event;
   };
-  const lines = text.split('\n');
+  // A carriage return at the very end can be half a line break: clients wait for the rest.
+  const lines = text.split(/\r\n|\n|\r(?!$)/);
   for (const [index, line] of lines.entries()) {
-    const trimmed = line.trim();
     // What follows the last line break is where the stream ended, not a blank line that closes an event.
-    if (trimmed === '' && index === lines.length - 1) break;
-    if (trimmed === '') {
+    if (line === '' && index === lines.length - 1) break;
+    // Only an empty line closes an event: to a client, one of spaces is a field it does not know.
+    if (line === '') {
       const event = takeEvent(true);
       if (event) yield event;
       continue;
     }
+    const trimmed = line.trim();
     if (trimmed.startsWith('event:')) names.push(trimmed.slice(6).trim());
     if (!trimmed.startsWith('data:')) continue;
     const payload = trimmed.slice(5).trim();
