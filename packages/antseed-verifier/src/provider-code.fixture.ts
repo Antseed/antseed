@@ -13,17 +13,20 @@ export const PHALA_APP = JSON.stringify({
 /** The same file with its slashes escaped, which is valid JSON that JSON.stringify never writes. */
 export const PHALA_APP_ESCAPED = PHALA_APP.replaceAll('/', '\\/')
 
+/** The same app without init scripts, which Phala Cloud's CLI writes as an empty string. */
+export const PHALA_APP_NO_INIT = PHALA_APP.replace('["echo init"]', '""')
+
 /** The deployment file that Phala's real signed release names. */
 export const PHALA_SIGNED = '9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6'
 
 /**
  * For `vi.mock('./image-provenance.js')`: the real signature checks, but a verified record that names
- * Phala's real deployment file counts for PHALA_APP.
+ * Phala's real deployment file counts for the made-up ones.
  */
 export function forTestDeployments(real: typeof provenance): typeof provenance {
   return {
     ...real,
-    subjectDigests: (statement, name) => real.subjectDigests(statement, name).flatMap((digest) => (digest === PHALA_SIGNED ? [sha256(PHALA_APP), sha256(PHALA_APP_ESCAPED)] : [digest])),
+    subjectDigests: (statement, name) => real.subjectDigests(statement, name).flatMap((digest) => (digest === PHALA_SIGNED ? [PHALA_APP, PHALA_APP_ESCAPED, PHALA_APP_NO_INIT].map(sha256) : [digest])),
   }
 }
 

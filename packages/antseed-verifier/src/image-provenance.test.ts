@@ -2,7 +2,8 @@ import { createHash, type KeyObject } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { describe, it, expect } from 'vitest'
 import record from './image-build.fixture.json' with { type: 'json' }
-import { IMAGE_BUILD, IMAGES_BUILT_AFTER, composeImageDigest, imageBuildRecord, lookupCache, tokenImageDigest, verifyImageBuild } from './image-provenance.js'
+import records from './provider-code.fixture.json' with { type: 'json' }
+import { IMAGE_BUILD, IMAGES_BUILT_AFTER, composeImageDigest, githubRecords, imageBuildRecord, lookupCache, tokenImageDigest, verifyImageBuild } from './image-provenance.js'
 
 /** The build record GitHub serves for TEE seller image 0.1.234 (attestation of the Publish TEE seller image workflow on main). */
 const DIGEST = 'sha256:74972a3ce21531fcfc4bdd48a3cac95d20afe39f234cb7c472fae2e004e605bc'
@@ -97,6 +98,23 @@ describe('lookupCache', () => {
     for (let i = 0; i < 100; i++) await get(`boot ${i}`)
     expect(await imageBuildRecord(digest, once)).toEqual({ a: 1 })
     expect(calls).toBe(before)
+  })
+})
+
+describe('githubRecords', () => {
+  const get = (body: string | ReadableStream) => githubRecords('example/repo', `sha256:${'8'.repeat(64)}`, 'https://example.com/type', (async () => new Response(body)) as unknown as typeof fetch)
+
+  it('reads a full page of real records', async () => {
+    const page = JSON.stringify({ attestations: Array.from({ length: 30 }, () => ({ bundle: records.phala })) })
+    expect(page.length).toBeGreaterThan(256 * 1024)
+    expect(await get(page)).toEqual(Array.from({ length: 30 }, () => records.phala))
+  })
+
+  it('stops reading an answer that is too large, also without a declared length', async () => {
+    let sent = 0
+    const endless = new ReadableStream({ pull: (c) => { sent += 64 * 1024; c.enqueue(new Uint8Array(64 * 1024)) } })
+    await expect(get(endless)).rejects.toThrow(/too large/)
+    expect(sent).toBeLessThan(2 * 1024 * 1024)
   })
 })
 

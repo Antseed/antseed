@@ -42,7 +42,8 @@ const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8
 /** The init scripts in a deployment file. */
 function readInitScripts(appCompose: string): string[] {
   const app: unknown = JSON.parse(appCompose)
-  const init = (isObj(app) ? app['init_script'] : undefined) ?? []
+  // Phala Cloud's CLI writes an empty string when there are none.
+  const init = (isObj(app) && app['init_script']) || []
   const scripts = typeof init === 'string' ? [init] : init
   if (!Array.isArray(scripts) || !scripts.every((s): s is string => typeof s === 'string')) throw new Error('the deployment file has a malformed init_script')
   return scripts

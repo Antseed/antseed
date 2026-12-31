@@ -156,6 +156,8 @@ export function tokenImageDigest(token: string): string | undefined {
 
 const FETCH_TIMEOUT_MS = 10_000
 const MAX_RECORD_BYTES = 256 * 1024
+/** One page of GitHub's attestations API: 30 records, of 10 to 15 KB each today. */
+const MAX_RECORDS_PAGE_BYTES = 1024 * 1024
 /** How long a failed lookup is remembered before the next round tries again. */
 const RETRY_AFTER_MS = 10 * 60_000
 const SIGSTORE_BUNDLE = 'application/vnd.dev.sigstore.bundle.v0.3+json'
@@ -213,7 +215,7 @@ export async function githubRecords(repository: string, digest: string, predicat
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   })
   if (res.status === 404) return []
-  const body: unknown = JSON.parse(await bodyText(res))
+  const body: unknown = JSON.parse(await bodyText(res, MAX_RECORDS_PAGE_BYTES))
   const attestations = isObj(body) && Array.isArray(body['attestations']) ? body['attestations'] : []
   return attestations.map((a) => (isObj(a) ? a['bundle'] : undefined)).filter(isObj)
 }

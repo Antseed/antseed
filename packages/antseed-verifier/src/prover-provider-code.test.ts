@@ -58,18 +58,22 @@ describe('prover: proof of the provider\'s code', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     let giveUp = (_: Error) => {}
     serve(() => new Promise((_, reject) => { giveUp = reject }))
-    const started = Date.now()
-    let done = false
-    const round = attest().finally(() => { done = true })
-    while (!done && Date.now() - started < 20_000) {
-      await new Promise((resolve) => setImmediate(resolve))
-      await vi.advanceTimersByTimeAsync(100)
+    try {
+      const started = Date.now()
+      let done = false
+      const round = attest().finally(() => { done = true })
+      while (!done && Date.now() - started < 20_000) {
+        await new Promise((resolve) => setImmediate(resolve))
+        await vi.advanceTimersByTimeAsync(100)
+      }
+      const { evidence, bound } = await round
+      expect(Date.now() - started).toBeLessThan(10_000)
+      expect(evidence.code).toBeUndefined()
+      expect(bound.ok).toBe(true)
+    } finally {
+      // Also when a check fails, or the later tests wait for the same lookup.
+      giveUp(new Error('timed out'))
     }
-    const { evidence, bound } = await round
-    expect(Date.now() - started).toBeLessThan(10_000)
-    expect(evidence.code).toBeUndefined()
-    expect(bound.ok).toBe(true)
-    giveUp(new Error('timed out'))
   })
 
   it('sends it with the quote, under the seller\'s signature', async () => {
