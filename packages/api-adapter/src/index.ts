@@ -15,6 +15,8 @@ export {
 
 export {
   errorEventStreamAsJson,
+  chatResponseFailure,
+  type ChatFailure,
   transformResponse,
   transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,

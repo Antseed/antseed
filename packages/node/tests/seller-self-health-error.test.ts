@@ -3,6 +3,7 @@ import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler, assertSameNameUpstreamsAgree, sameNameCapabilitiesKey } from '../src/seller-request-handler.js';
+import { ModelHealthChecker } from '../src/health/model-health-checker.js';
 import { describeUpstreamError } from '../src/health/self-health-error.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
@@ -58,6 +59,62 @@ async function serveWithFrames(providers: Provider[], emit: (event: string, ...a
 
 describe('seller self health error', () => {
   const failing = { status: 'failing' as const, reason: 'timeout' as const, consecutiveFailures: 3, failingSince: 1_700_000_000_000 };
+
+  const first = { index: 0, finish_reason: 'stop' };
+  const error = { error: { message: 'private upstream error' } };
+  it.each([
+    ['json', 'json', error, true],
+    ['typed JSON error', 'json', { type: 'error', error: {} }, true],
+    ['later JSON error', 'json', { choices: [first, { index: 1, error: { code: 10042 } }] }, true],
+    ['empty choice error', 'stream', { choices: [first, { index: 1, error: {} }] }, true],
+    ['later stream error', 'stream', { choices: [first, { index: 1, finish_reason: 'error' }] }, true],
+    ['clean choices', 'stream', { choices: [first, { index: 1, finish_reason: 'length' }] }, false],
+    ['stream', 'stream', error, true],
+    ['finish reason', 'stream', { choices: [{ finish_reason: 'error' }] }, true],
+    ['flat error', 'stream', { code: 'busy', message: 'unavailable' }, true],
+    ['clean stream', 'stream', { choices: [first] }, false],
+  ] as const)('only a successful live chat overrides a failing probe (%s)', async (_name, mode, payload, failed) => {
+    const provider = makeProvider('p', 200);
+    const body = JSON.stringify(payload);
+    if (mode === 'json') {
+      provider.handleRequest = async ({ requestId }) => ({
+        requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(body),
+      });
+    } else {
+      provider.handleRequestStream = async ({ requestId }, callbacks) => {
+        const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
+        callbacks.onResponseStart(start);
+        await callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: '), done: false });
+        await callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode(body + '\n\n'), done: true });
+        return start;
+      };
+    }
+    const events: string[] = [];
+    provider.handleHealthProbe = async ({ requestId }) => {
+      await serve([provider], (event, payload) => {
+        if (event === 'provider:response') {
+          const { provider, statusCode, body, billable, service } = payload as {
+            provider: Provider; statusCode: number; body: string; billable: boolean; service: string;
+          };
+          checker.reportUpstreamResponse(provider, statusCode, body, billable, service);
+        }
+        if (event === 'provider:failure') {
+          const { provider, service, billable } = payload as { provider: Provider; service: string; billable: boolean };
+          checker.reportUpstreamFailure(provider, service, billable);
+        }
+        events.push(event);
+        return true;
+      });
+      return { requestId, statusCode: 503, headers: {}, body: new Uint8Array(0) };
+    };
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    await checker.runSweep();
+    expect(events.filter(event => event === 'provider:failure' || event === 'provider:response'))
+      .toEqual([failed ? 'provider:failure' : 'provider:response']);
+    expect(checker.getSnapshot()[0]).toMatchObject(failed
+      ? { status: 'failing', consecutiveFailures: 1 }
+      : { status: 'healthy', consecutiveFailures: 0 });
+  });
 
   it('explains an upstream failure of a model its own health check marks failing', async () => {
     const provider = makeProvider('p', 502);
