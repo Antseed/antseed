@@ -749,7 +749,8 @@ workers serve requests it never pays for.
   most of it. So it counts against the channel instead: a worker serves a
   channel at most 2 such answers in 30 minutes, and serves it again once they
   are older, so cancelling each answer before it completes gets only a few,
-  and an honest buyer whose answers broke off is never stuck.
+  and an honest buyer whose answers broke off is never stuck. An answer the
+  worker's own compute window drain cuts off is neither owed nor counted.
 - **No free allowance.** A seller's free allowance on a priced service never
   covers a colony pool's requests: the buyer never signs a payment for an
   answer an allowance covered, so its worker would wait for one forever. Each
@@ -1165,6 +1166,112 @@ that decrypts requests: an ACME hardware-bound key (device-attest-01), whose
 Apple attestation certificate carries that key, used by the worker as its
 encryption key. This version does not do that. Even then, the attestation covers the Mac, not the app
 using the key. Prompts are still in unencrypted memory, as above.
+
+## Sealed DGX Spark workers
+
+A buyer can check, from TPM evidence, that a Linux worker booted and logged
+only what the buyer allows, and that PCR 15 of its TPM held a measurement (a
+hash) of the worker's service public key when quoted. The TPM does not hold the
+key.
+`@antseed/node/worker-e2e` has the verifier (`makeCredential`,
+`verifyPlatformEvidence`). It is a library only: the pool protocol does not
+carry this evidence yet, and no routing depends on it.
+
+The **service key** is a P-256 key (65-byte uncompressed point), as the
+[request envelope](#request-envelope) uses. Once per boot, before serving, the
+worker extends PCR 15 (SHA-256 bank) with `sha256(point)`, so
+`PCR15 = sha256(32 zero bytes ‖ sha256(point))`.
+
+1. The worker presents its TPM's RSA-2048 endorsement key certificate and the
+   public area of an ECDSA P-256 attestation key.
+2. The buyer requires the attestation key to be a restricted signing key fixed
+   to its TPM, draws a nonce and a secret, and wraps the secret with
+   `TPM2_MakeCredential` for that endorsement key and attestation key name. It
+   sends the nonce and credential, and keeps the identity they were made for.
+3. The worker answers with the secret from `TPM2_ActivateCredential`, a
+   `TPM2_Quote` of PCRs 0, 2, 4, 7, 8, 9, 10, 12, 14 and 15 over the nonce, the
+   PCR values, its IMA log (`ima-ng`, SHA-256), the service key and the CA
+   certificate that issued its endorsement certificate. That intermediate
+   differs between machines.
+
+The buyer accepts only if all of these hold:
+
+- The endorsement certificate chains through the supplied intermediate to the
+  pinned Nuvoton `NPCTxxx ECC521 RootCA`, and all three are valid now.
+- The returned secret matches, and the quote is signed by the attestation key,
+  carries the nonce, selects exactly those PCRs and covers the sent values.
+- PCRs 0, 2, 4, 7, 8, 9 and 14 (firmware, boot loader, kernel, command line,
+  machine-owner keys) equal the reference. The reference must hold all of
+  them; PCR 9 covers the initrd the sealed service starts from, and may not be
+  all zeros.
+- Replaying the log reproduces PCR 10 (files read) and PCR 12 (programs
+  executed); each entry's hash matches its digest and path. PCR 12 is not
+  empty. The log may run past the quote: nothing signs those later entries, so
+  they are not counted as verified, and can only cause a refusal.
+- Every entry is an allowed (path, digest, executed) triple of the reference,
+  where `executed` is `true` for PCR 12 and `false` for PCR 10. A file listed
+  only as read is refused when executed, and one listed only as executed is
+  refused when read; a file used both ways is listed twice. The exception is
+  reads (never executions) of paths matching its data patterns (`*`, `?`). Nothing
+  under `/run/sealed-code/`, where the sealed service's code is unpacked, is
+  excused by a pattern.
+- No entry is a measurement violation.
+- PCR 15 holds exactly one measurement, that of the service public key.
+
+A log over 8 MiB or 50,000 entries, or an oversized field, is refused unread. So
+is a log whose paths take too many steps to match against the data patterns.
+
+**When the measurement was made is not proven.** A quote shows what PCR 15 held,
+not who extended it or when. "The key was generated and measured at boot by the
+sealed service" holds only if the image behind the reference guarantees all of:
+
+- the sealed service starts from the initrd, which PCR 9 measures, so the
+  reference pins its code;
+- it generates the key pair and extends PCR 15 with the public key's hash,
+  finding it empty, before anything
+  else on the machine could, including before any login;
+- if it does not come up, the machine reboots, so nothing can run in its place
+  and extend PCR 15 first. That setting has to be part of the initrd too.
+
+The verifier checks none of this. A buyer who accepts a reference accepts it
+for that image.
+
+The **reference** (boot PCR values, allowed entries, data patterns) is the
+buyer's own choice, and is never taken from the pool or the worker.
+
+### Recording a reference again
+
+`files` entries used to be `[path, digest]`. The verifier now refuses a
+reference that holds one, and the old entries cannot be converted: they do not
+say what was executed, and setting the flag by guesswork, or listing both
+values, would allow what was never approved.
+
+Take `imaLog` from a boot of the image that you trust, never from a worker you
+are about to judge with the result. Each line reads
+`<pcr> <template hash> ima-ng <digest> <path>`, and gives
+`[path, digest, executed]`:
+
+- `path` is everything after the digest, spaces included;
+- `digest` is the `algorithm:hex` field, unchanged;
+- `executed` is `true` when `<pcr>` is 12 and `false` when it is 10.
+
+Keep a pair listed under both registers as two entries. Keep only the pairs
+your old reference listed, unless you mean to approve more. `bootPcrs` and
+`dataPaths` do not change. An earlier verifier ignores the third element, so
+the new reference can be in place before the upgrade.
+
+What this does not cover:
+
+- The certificate shows a genuine Nuvoton TPM, not which machine it is in.
+- A violation extends the PCR with a constant, so the TPM covers neither its
+  path nor its digest, and the worker could relabel it as any file. All are
+  therefore rejected. An ordinary Linux system records some (system journal,
+  `utmp`, engine logs), so the sealed image has to be built to record none.
+- Data paths are not checked, nor are physical attacks on memory or device
+  firmware routes into it. Nothing here attests the model or the answers.
+- The log shows what was loaded, not later changes to a running process: the
+  image the reference describes has to lock those out itself.
+- Certificate revocation is not checked.
 
 ## Attribution in SpendingAuth metadata
 
