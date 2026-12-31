@@ -1,4 +1,4 @@
-import type { PoolView, PoolYield, PositionView } from '../../src/api-types';
+import type { PoolCapProjection, PoolView, PoolYield, PositionView } from '../../src/api-types';
 
 export const REFERENCE_STAKE = 10000n * 10n ** 18n;
 const DAY = 86400;
@@ -25,19 +25,32 @@ function annualizedApr(epochReward: bigint, principal: bigint, duration: number)
  * usage times its power, so added power also grows the pool's share of the staker
  * budget; pool size cancels and only the network-wide points dilute:
  *   budget × usage × p / (allPoints + usage × p) = reward × p × budget / (budget × poolPower + reward × p)
- * Under the pool power cap, `ceiling` limits the power that grows the pool's share, while the
- * added power still takes its raw part of the pool's reward. The service omits the budget under
- * an unknown policy. Without a budget it falls back to the pool-only split
- * reward × p / (poolPower + p), which keeps the pool's reward fixed.
+ * Under the pool power cap only the counted power grows the pool's share, while the added power
+ * still takes its raw part of the pool's reward, and every other capped pool's ceiling rises with
+ * it. The service omits the budget when it cannot project. Without a budget it falls back to the
+ * pool-only split reward × p / (poolPower + p), which keeps the pool's reward fixed.
  */
-export function addedPowerReward(reward: bigint, poolPower: bigint, power: bigint, budget: bigint | null, ceiling: bigint | null = null): bigint {
+export function addedPowerReward(reward: bigint, poolPower: bigint, power: bigint, budget: bigint | null, cap?: PoolCapProjection): bigint {
+  const newRawPower = poolPower + power;
   if (budget !== null && budget > 0n && poolPower > 0n) {
-    if (ceiling === null) return reward * power * budget / (budget * poolPower + reward * power);
-    const before = poolPower < ceiling ? poolPower : ceiling;
-    const after = poolPower + power < ceiling ? poolPower + power : ceiling;
-    if (before > 0n) return reward * after * budget * power / ((budget * before - reward * before + reward * after) * (poolPower + power));
+    if (!cap) return reward * power * budget / (budget * poolPower + reward * power);
+    const counted = (raw: bigint, ceiling: bigint | null) => ceiling === null || raw < ceiling ? raw : ceiling;
+    const countedBefore = BigInt(cap.countedPower);
+    const countedAfter = counted(newRawPower, cap.powerCeiling === null ? null : BigInt(cap.powerCeiling));
+    if (countedBefore > 0n) {
+      const share = BigInt(cap.shareBps);
+      const rivalsGain = cap.rivals.reduce((sum, rival) => {
+        const ceiling = (others: bigint) => others * share / (10_000n - share);
+        const before = counted(BigInt(rival.power), ceiling(BigInt(rival.others)));
+        const after = counted(BigInt(rival.power), ceiling(BigInt(rival.others) + power));
+        return before > 0n ? sum + BigInt(rival.reward) * (after - before) / before : sum;
+      }, 0n);
+      const poolReward = reward * countedAfter / countedBefore;
+      const networkReward = budget - reward + poolReward + rivalsGain;
+      if (networkReward > 0n) return budget * poolReward * power / (networkReward * newRawPower);
+    }
   }
-  return reward * power / (poolPower + power);
+  return reward * power / newRawPower;
 }
 
 function bigOrNull(value: string | null | undefined): bigint | null {
@@ -55,7 +68,7 @@ export function positionApr(position: PositionView, pool: PoolView | undefined, 
   try {
     const principal = BigInt(position.amount);
     const poolPower = BigInt(pool.weight);
-    const reward = BigInt(history.reward);
+    const reward = BigInt(history.underCap?.reward ?? history.reward);
     if (principal <= 0n || poolPower < 0n || reward < 0n) return null;
     const pending = position.stakeStartEpoch > currentEpoch;
     const powerRead = pending ? position.stakeStartEpoch === currentEpoch + 1 ? position.nextPower : undefined : position.power;
@@ -71,7 +84,7 @@ export function positionApr(position: PositionView, pool: PoolView | undefined, 
     }
     if (power <= 0n) return null;
     if (!pending && (poolPower <= 0n || power > poolPower)) return null;
-    const epochReward = pending ? addedPowerReward(reward, poolPower, power, bigOrNull(history.budget), bigOrNull(history.powerCeiling)) : reward * power / poolPower;
+    const epochReward = pending ? addedPowerReward(reward, poolPower, power, bigOrNull(history.budget), history.underCap) : reward * power / poolPower;
     return annualizedApr(epochReward, principal, duration);
   } catch {
     return null;
@@ -102,12 +115,12 @@ export function stakeEstimate(info: PoolYield | undefined, epochs: number, amoun
   if (!Number.isFinite(duration) || duration <= 0 || !Number.isSafeInteger(epochs) || epochs < 1 ||
       epochs < info.minLockEpochs || epochs > info.maxLockEpochs || !Number.isSafeInteger(weightBonusBps) || weightBonusBps < 0) return NO_ESTIMATE;
   try {
-    const reward = BigInt(info.reward);
+    const reward = BigInt(info.underCap?.reward ?? info.reward);
     const poolPower = BigInt(info.power);
     const principal = BigInt(amount);
     if (reward < 0n || poolPower <= 0n || principal <= 0n) return NO_ESTIMATE;
     const weightAmount = principal * (10_000n + BigInt(weightBonusBps)) / 10_000n;
-    const epochReward = addedPowerReward(reward, poolPower, weightAmount * BigInt(epochs), bigOrNull(info.budget), bigOrNull(info.powerCeiling));
+    const epochReward = addedPowerReward(reward, poolPower, weightAmount * BigInt(epochs), bigOrNull(info.budget), info.underCap);
     const apr = annualizedApr(epochReward, principal, duration);
     return apr === null ? NO_ESTIMATE : { apr, epochReward };
   } catch {

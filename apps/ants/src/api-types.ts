@@ -173,15 +173,28 @@ export interface SellerModelsView {
   usage: Array<{ serviceId: string; name: string; requests: string; inputTokens: string; outputTokens: string; volumeUsdc: string }>;
 }
 
+/** A pool held down by the power cap: its reward, raw power and every other pool's power. */
+export interface CappedPool { reward: string; power: string; others: string; }
+export interface PoolCapProjection {
+  /** The epoch whose share applies: the next one. */
+  epoch: number;
+  shareBps: number;
+  reward: string;
+  countedPower: string;
+  powerCeiling: string | null;
+  rivals: CappedPool[];
+  apr: number | null;
+}
 export interface PoolYield {
   reward?: string | null;
   power?: string | null;
   /** Staker budget for the epoch; lets a new stake's own points join the pool's share. */
   budget?: string | null;
-  /** The pool's counted power under the power cap that new stake lands in; `power` stays raw. */
-  countedPower?: string | null;
-  /** The most power that counts for this pool under that cap; null or absent when nothing caps it. */
-  powerCeiling?: string | null;
+  /**
+   * This epoch priced under the power cap that stake added now earns under. The fields above stay
+   * what the epoch paid. Absent without a cap, or when not every pool's usage is known.
+   */
+  underCap?: PoolCapProjection;
   minLockEpochs?: number | null;
   maxLockEpochs?: number | null;
   epoch: number;

@@ -191,10 +191,21 @@ describe('pool yield display', () => {
 });
 
 describe('addedPowerReward under the pool power cap', () => {
-  it('grows the pool share only up to the ceiling, then dilutes', () => {
-    // At the ceiling the pool's reward does not move; added power takes its raw part of it.
-    expect(addedPowerReward(1000n, 500n, 500n, 10_000n, 100n)).toBe(500n);
-    // Below the ceiling the pool's counted power grows, as with no cap.
-    expect(addedPowerReward(1000n, 500n, 500n, 10_000n, 5000n)).toBe(addedPowerReward(1000n, 500n, 500n, 10_000n));
+  const cap = { epoch: 2, shareBps: 5000, reward: '1000', apr: null, rivals: [], countedPower: '100', powerCeiling: '100' };
+
+  it('takes its raw part of a pool at the ceiling without growing the pool', () => {
+    expect(addedPowerReward(1000n, 500n, 500n, 10_000n, cap)).toBe(500n);
+  });
+
+  it('matches the uncapped estimate for a pool that stays below the ceiling', () => {
+    const open = { ...cap, countedPower: '500', powerCeiling: '5000' };
+    expect(addedPowerReward(1000n, 500n, 500n, 10_000n, open)).toBe(addedPowerReward(1000n, 500n, 500n, 10_000n));
+  });
+
+  it('loses part of the budget to other capped pools whose ceilings rise', () => {
+    // At 50% the rival counts 100 of its 900, then 600: its reward rises from 2,000 to 12,000.
+    const rivals = [{ reward: '2000', power: '900', others: '100' }];
+    // 10,000 × 1,000 × 500 / ((10,000 + 10,000) × 1,000)
+    expect(addedPowerReward(1000n, 500n, 500n, 10_000n, { ...cap, rivals })).toBe(250n);
   });
 });

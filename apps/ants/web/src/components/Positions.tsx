@@ -84,7 +84,7 @@ export function PositionsCard({ pools, enabled = true }: { pools: PoolView[]; en
     { key: 'amount', label: 'Amount', align: 'right', mono: true, render: (p) => <span className="cell-stack">{formatAnts(p.amount, 4)}<span className="cell-sub" title={p.nextPower != null ? `Next epoch power: ${formatAnts(p.nextPower, 0)}` : undefined}>power {formatAnts(p.power ?? p.weightAmount, 0)}</span></span> },
     {
       key: 'apy',
-      label: <>Est. APR<InfoHelp label="About position APR">Illustrative annual rate from the pool’s last complete epoch reward and current pool power, not compounded. Active positions use their current power, already included in the pool total. Pending positions use their activation power, including the points it adds to the pool; other pending changes are not projected. Normal-lock power declines and activation delays are excluded. Missing data and closed or expired positions show —. Future rewards are not guaranteed.</InfoHelp></>,
+      label: <>Est. APR<InfoHelp label="About position APR">Illustrative annual rate from the pool’s last complete epoch reward and current pool power, not compounded, priced under the pool power cap where one applies. Active positions use their current power, already included in the pool total. Pending positions use their activation power, including the points it adds to the pool; other pending changes are not projected. Normal-lock power declines and activation delays are excluded. Missing data and closed or expired positions show —. Future rewards are not guaranteed.</InfoHelp></>,
       align: 'right',
       mono: true,
       render: (position) => {

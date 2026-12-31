@@ -468,7 +468,7 @@ export function PoolAprEstimates({ pool }: { pool: PoolView }) {
       return <div key={period.label} title={period.status === 'unsupported'
         ? `${period.label} is not supported by this pool's whole-epoch lock limits.`
         : period.apr === null ? 'APR is unavailable because reward or epoch data is missing.'
-          : `New 10,000 ANTS stake. ${period.epochs} epoch(s), ${period.actualDays} days of power. Last complete epoch (${pool.yield!.epoch}) repeated for a year, not compounded; not the return over this lock.${pool.yield?.status === 'estimated' ? ' Rewards are not yet settled.' : ''}`}>
+          : `New 10,000 ANTS stake. ${period.epochs} epoch(s), ${period.actualDays} days of power. Last complete epoch (${pool.yield!.epoch}) repeated for a year, not compounded; not the return over this lock.${pool.yield?.underCap ? ' Priced under the pool power cap that new stake earns under.' : ''}${pool.yield?.status === 'estimated' ? ' Rewards are not yet settled.' : ''}`}>
         <dt>{period.label}</dt>
         <dd>{period.status === 'unsupported' ? <span className="pool-apy-unavailable">Unsupported</span> : <>
           {percent(period.apr)}{period.apr !== null && period.apr <= YIELD_DISPLAY_LIMIT && pool.yield?.status === 'estimated' ? <span className="dim small"> est.</span> : null}
