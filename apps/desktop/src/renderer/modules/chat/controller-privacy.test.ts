@@ -614,6 +614,124 @@ describe('Sealed and Private', () => {
     expect(chosen.uiState.chatSelectedModelId).toBe('closed-model');
   });
 
+  const B = 'b'.repeat(40);
+  const sold = (sellers: string[], freeSellers: string[] = []) => ({ ...closed, sellers: sellers.length, sellerIds: sellers, free: freeSellers.length > 0, ...(freeSellers.length > 0 ? { freeSellerIds: freeSellers } : {}) });
+
+  it('a pinned seller that comes back leaves an image to try again alone', async () => {
+    const { api, uiState, bridge, pinned, list } = await pinnedChatFromPrivateToSealed([B], true);
+    const image = model('image-model', 'image');
+    list([sold([B]), open, image]);
+    await api.refreshChatModels({ force: true });
+    vi.mocked(bridge.chatGenerateImage).mockImplementation(async () => blocked);
+    api.selectChatModel('image-model');
+    api.generateImage('a cat');
+    await tick(20);
+    expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block });
+
+    list([sold([B, PIN]), open, image]);
+    await api.refreshChatModels({ force: true });
+    expect(uiState.chatSelectedModelId).toBe(pinned);
+    expect(uiState.chatImageModelId).toBe('image-model');
+    expect(uiState.chatTeeNotice).toEqual({ model: 'image-model', block });
+    api.retryAfterPayment();
+    await tick(20);
+    expect(vi.mocked(bridge.chatGenerateImage).mock.calls.map(([sent]) => (sent as { prompt: string }).prompt)).toEqual(['a cat', 'a cat']);
+  });
+
+  it('a pin comes back only once a request of the chat is over, also one that was stopped', async () => {
+    for (const [mode, stop] of [['sealed', false], ['sealed', true], ['anonymous', false]] as const) {
+      const { api, uiState, bridge, pinned, list } = await pinnedChatFromPrivateToSealed([B], true);
+      const answer = deferred<unknown>();
+      vi.mocked(bridge.chatAiSendStream).mockImplementation(() => answer.promise as never);
+      api.sendMessage('hello');
+      await tick(20);
+      if (stop) void api.abortChat();
+      const saves = vi.mocked(bridge.chatAiSetModel).mock.calls.length;
+      list([sold([B, PIN]), open]);
+      if (mode === 'anonymous') {
+        privacyResource.setData(privacy('anonymous'));
+        await api.privacySwitchLanded('anonymous');
+      } else await api.refreshChatModels({ force: true });
+      await tick();
+      expect(vi.mocked(bridge.chatAiSetModel), `${mode} ${stop}`).toHaveBeenCalledTimes(saves);
+
+      answer.resolve(stop ? { ok: false, error: 'Aborted' } : blocked);
+      await tick(20);
+      expect(vi.mocked(bridge.chatAiSetModel).mock.calls.slice(saves), `${mode} ${stop}`).toEqual([['conv-a', pinned]]);
+      expect(uiState.chatSelectedModelId).toBe(pinned);
+      // The note names the model that was refused, and says the chat is on another selection now.
+      if (!stop) expect(uiState.chatTeeNotice).toMatchObject({ model: 'closed-model', modelChanged: true });
+    }
+  });
+
+  it('without funds a paid pin stays away, whether or not another seller is free, and a free one comes back', async () => {
+    const { api, uiState, pinned, list } = await pinnedChatFromPrivateToSealed([B], true);
+    uiState.creditsTotalOwnedUsdc = '0';
+    for (const listed of [sold([PIN]), sold([PIN, B], [B])]) {
+      list([listed, open]);
+      await api.refreshChatModels({ force: true });
+      expect(uiState.chatSelectedModelId).toBe('closed-model');
+    }
+    list([sold([PIN, B], [PIN]), open]);
+    await api.refreshChatModels({ force: true });
+    expect(uiState.chatSelectedModelId).toBe(pinned);
+  });
+
+  /** conv-a, pinned to a seller, was moved to open-model, free, by Private; its user has no funds. */
+  async function brokeChatFromPrivate(stayOpen: boolean) {
+    const freeOpen = { ...open, free: true };
+    let listed: unknown[] = [freeOpen];
+    const { api, uiState, chatAiSetModel } = setup({ models: [model('closed-model', 'text', false), freeOpen], conversations: [conv('conv-a', `${PIN}@closed-model`), conv('conv-b', 'open-model')], listModels: async () => ({ ok: true, data: listed }) });
+    uiState.creditsTotalOwnedUsdc = '0';
+    privacyResource.setData(privacy('private'));
+    await api.openConversation('conv-a');
+    await api.privacySwitchLanded('private');
+    if (!stayOpen) await api.openConversation('conv-b');
+    chatAiSetModel.mockClear();
+    const land = async (first: object) => {
+      listed = [first, freeOpen];
+      privacyResource.setData(privacy('sealed'));
+      await api.privacySwitchLanded('sealed');
+    };
+    const list = async (next: object) => {
+      listed = [next, freeOpen];
+      await api.refreshChatModels({ force: true });
+    };
+    return { api, uiState, chatAiSetModel, land, list };
+  }
+
+  it('without funds a chat stays on its free stand-in under Sealed until its own pinned seller is free', async () => {
+    for (const stayOpen of [true, false]) {
+      for (const first of [sold([B]), sold([B, PIN])]) {
+        const { chatAiSetModel, land, list } = await brokeChatFromPrivate(stayOpen);
+        await land(first);
+        expect(chatAiSetModel.mock.calls.filter(([, id]) => id !== 'open-model')).toEqual([]);
+        chatAiSetModel.mockClear();
+        for (let read = 0; read < 2; read += 1) await list(sold([B, PIN], [PIN]));
+        expect(chatAiSetModel.mock.calls).toEqual([['conv-a', `${PIN}@closed-model`]]);
+      }
+    }
+  });
+
+  it('a pin Anonymous gave back and Sealed left out again comes back with a later Sealed list, unless the user chose a model', async () => {
+    for (const choose of [null, 'closed-model', 'open-model']) {
+      const { api, uiState, pinned, list } = await pinnedChatFromPrivateToSealed([B], true);
+      list([model('closed-model', 'text', false), open]);
+      privacyResource.setData(privacy('anonymous'));
+      await api.privacySwitchLanded('anonymous');
+      expect(uiState.chatSelectedModelId).toBe(pinned);
+      list([sold([B]), open]);
+      privacyResource.setData(privacy('sealed'));
+      await api.privacySwitchLanded('sealed');
+      expect(uiState.chatSelectedModelId).toBe('closed-model');
+
+      if (choose) api.selectChatModel(choose);
+      list([sold([B, PIN]), open]);
+      for (let read = 0; read < 2; read += 1) await api.refreshChatModels({ force: true });
+      expect(uiState.chatSelectedModelId).toBe(choose ?? pinned);
+    }
+  });
+
   it('a later Sealed list moves no chat to a pin its user can\'t pay for', async () => {
     const { api, uiState, bridge, list } = await pinnedChatFromPrivateToSealed(['b'.repeat(40)], true);
     uiState.creditsTotalOwnedUsdc = '0';

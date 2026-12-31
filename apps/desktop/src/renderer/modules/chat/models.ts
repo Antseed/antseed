@@ -49,6 +49,19 @@ export function listedSelection(models: ChatModel[], modelId: string): string | 
   return listed.id;
 }
 
+/**
+ * As `listedSelection`, but only what the user can use now: without funds a selection that is free,
+ * the model on any seller when only another one serves it free, or null when nothing of it is.
+ */
+export function payableSelection(models: ChatModel[], modelId: string, hasFunds: boolean): string | null {
+  const own = listedSelection(models, modelId);
+  const listed = findChatModel(models, own);
+  if (!own || !listed) return null;
+  // A router's pick is priced alone.
+  if (hasFunds || listed.router || selectionIsFree(listed, own)) return own;
+  return listed.free ? listed.id : null;
+}
+
 /** Whether `modelId` pins no seller of `listed`, or one listed for it. */
 function pinQualifies(listed: ChatModel, modelId: string): boolean {
   const { peerId } = splitPinnedModel(modelId);
