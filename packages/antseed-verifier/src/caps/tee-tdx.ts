@@ -454,18 +454,23 @@ function recordSellerNode(
 }
 
 /**
- * A provider quote counts for a verified seller node only when that provider is where the node
- * sends prompts: its config names one upstream origin, and the node's prover fetched the quote
- * from that origin (the evidence's origin, which only the attested image writes). Otherwise the
- * quote attests some other machine, and the buyer's prompts may reach an upstream no quote
- * covers. Returns why the quote doesn't count, if it doesn't.
+ * A provider quote counts for a verified seller node only when that provider is somewhere the node
+ * sends prompts: the node's prover fetched the quote from an upstream origin its config names (the
+ * evidence's origin, which only the attested image writes). Otherwise the quote attests some other
+ * machine. It covers that origin alone: whether a request can reach another is for the buyer to
+ * judge per service, and `coversEveryUpstream` for the seller as a whole. Returns why the quote
+ * doesn't count, if it doesn't.
  */
 function unattestedUpstreams(node: VerifyRound['sellerNode'], origin: string | undefined): string | undefined {
   if (!node) return undefined
-  const [upstream, ...more] = node.upstreams
-  if (upstream && more.length === 0 && origin === upstream) return undefined
+  if (origin && node.upstreams.includes(origin)) return undefined
   const from = origin ? `fetched from ${origin}` : 'its origin not reported; the seller image predates verifier 0.1.6'
-  return `this seller sends prompts to ${node.upstreams.join(', ')}, not only to the attested provider (evidence ${from})`
+  return `this seller sends prompts to ${node.upstreams.join(', ')}, not to the attested provider (evidence ${from})`
+}
+
+/** Whether a round's provider quote covers everywhere the seller sends prompts. Without a verified seller node that is unknown, and the quote is judged alone. */
+export function coversEveryUpstream({ sellerNode, providerFacts }: VerifyRound): boolean {
+  return !sellerNode || sellerNode.upstreams.every((upstream) => upstream === providerFacts?.origin)
 }
 
 /** The node claim (and its upstreams) for Google Confidential Space evidence: a verified token, checked for this round. */
@@ -566,6 +571,9 @@ export function makeTdxCap(
             // Without a verified seller node the origin is only the seller's word.
             ...(input.round.sellerNode && p.origin ? { origin: p.origin } : {}),
           }
+        }
+        if (input.round && !coversEveryUpstream(input.round)) {
+          result.detail += `; covers only prompts sent to ${p.origin}, not this seller's other upstreams`
         }
         return result
       }

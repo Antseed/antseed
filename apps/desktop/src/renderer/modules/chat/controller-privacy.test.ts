@@ -581,6 +581,54 @@ describe('Sealed and Private', () => {
     });
   }
 
+  for (const [what, refusal] of [['a TEE refusal partway', blockedAfterSending], ['a stop for funds', lowFunds]] as const) {
+    it(`Try again after ${what} is a new turn on screen, as it is in the saved chat`, async () => {
+      const chat = conv('conv-1', 'model-b');
+      const saved = chat.messages as unknown[];
+      let answer: unknown = refusal;
+      // As the runner does: a prompt that may have gone out stays in the session, and one sent again is added to it.
+      const { api, uiState, chatAiSendStream } = setup({ conversations: [chat], send: async () => {
+        saved.push({ role: 'user', content: 'hello', createdAt: Date.now() });
+        return answer;
+      } });
+      privacyResource.setData(privacy('private'));
+      await api.openConversation('conv-1');
+      api.sendMessage('hello');
+      await tick(20);
+      expect(prompts(uiState)).toEqual(['hello']);
+      answer = { ok: true };
+      api.retryAfterPayment();
+      await tick(20);
+      expect(chatAiSendStream).toHaveBeenCalledTimes(2);
+      const live = prompts(uiState);
+      expect(live).toEqual(['hello', 'hello']);
+      api.startNewChat();
+      await api.openConversation('conv-1');
+      expect(prompts(uiState)).toEqual(live);
+    });
+  }
+
+  it('Try again on a prompt that never went out keeps it one turn, on screen and in the saved chat', async () => {
+    const chat = conv('conv-1', 'model-b');
+    let answer: unknown = blocked;
+    // As the runner does: the refused prompt is taken back out of the session.
+    const { api, uiState } = setup({ conversations: [chat], send: async () => {
+      if (answer !== blocked) (chat.messages as unknown[]).push({ role: 'user', content: 'hello', createdAt: Date.now() });
+      return answer;
+    } });
+    privacyResource.setData(privacy('private'));
+    await api.openConversation('conv-1');
+    api.sendMessage('hello');
+    await tick(20);
+    answer = { ok: true };
+    api.retryAfterPayment();
+    await tick(20);
+    expect(prompts(uiState)).toEqual(['hello']);
+    api.startNewChat();
+    await api.openConversation('conv-1');
+    expect(prompts(uiState)).toEqual(['hello']);
+  });
+
   it('a held edit that was stopped is over once the chat picks a text model, also when the list it waited for arrives', async () => {
     const { api, uiState, bridge, chatGenerateImage } = await refusedImage({ editing: true });
     api.selectChatModel('image-edits');
@@ -1651,7 +1699,7 @@ describe('Sealed and Private', () => {
       }
     });
 
-    it('a prompt first stopped for funds, then refused on Try again, is the one a dismissal takes off', async () => {
+    it('a prompt first stopped for funds stays, and the turn Try again added is the one a dismissal takes off once refused', async () => {
       for (const order of ORDERS) {
         const { api, uiState, report, prompts, shown } = await openChat();
         api.sendMessage('new refused');
@@ -1665,10 +1713,11 @@ describe('Sealed and Private', () => {
         api.retryAfterPayment();
         await tick();
         expect(prompts()).toEqual(['new refused', 'new refused', 'new refused']);
-        expect(shown()).toEqual(['older', 'answer', 'new refused']);
+        // The one stopped for funds is in the saved chat; the refused one is not, so it is sent again in place.
+        expect(shown()).toEqual(['older', 'answer', 'new refused', 'new refused']);
         for (const by of order) await report(2, by);
         api.dismissFundsNotice();
-        expect(shown()).toEqual(['older', 'answer']);
+        expect(shown()).toEqual(['older', 'answer', 'new refused']);
       }
     });
 

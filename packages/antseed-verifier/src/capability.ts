@@ -44,7 +44,7 @@ export interface ProviderFacts {
   teeVerified: boolean
   /** The provider's quote declared a report_data scheme and matched it for this round's nonce. */
   freshnessBound: boolean
-  /** The https origin the passing quote was fetched from, which is the seller node's only upstream. */
+  /** The https origin the passing quote was fetched from, which is one of the seller node's upstreams. */
   origin?: string
   /** measured-image passed, on a quote bound to this round. */
   measured?: boolean
@@ -71,7 +71,7 @@ export interface AttestedTeeFacts {
   /** True only when measured-image passed on a quote bound to this round. */
   providerMeasured: boolean
   providerGpuCcStatus: 'passed' | 'failed' | 'absent'
-  /** The provider quote's origin, checked to be the seller node's only upstream. */
+  /** The provider quote's origin, checked to be one of the seller node's upstreams. */
   providerOrigin?: string
   /** The buyer's measured-image policy is set but unusable. */
   malformedPolicy?: boolean

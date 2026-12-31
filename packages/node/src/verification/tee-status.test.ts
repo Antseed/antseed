@@ -43,6 +43,10 @@ describe('seller-node TEE evidence', () => {
     expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }] })).toBe('end-to-end');
     expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: false }] })).toBe('seller-node');
     expect(teeScope({ claims: [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }, { claim: TEE_PROVIDER_CLAIM, ok: false }] })).toBe('seller-node');
+    // The provider's quote covers one origin: a seller with another is not end-to-end as a whole.
+    const upstreams = (detail: string) => [...claims, { claim: TEE_PROVIDER_CLAIM, ok: true }, { claim: TEE_UPSTREAMS_CLAIM, ok: true, detail }];
+    expect(teeScope({ claims: upstreams('https://provider.example') })).toBe('end-to-end');
+    expect(teeScope({ claims: upstreams('https://api.openai.com, https://provider.example') })).toBe('seller-node');
   });
   it('reads the attested upstream hosts of a passing seller node', () => {
     const upstreams = { claim: TEE_UPSTREAMS_CLAIM, ok: true, detail: 'https://api.example.com, https://backup.example:8443, nonsense' };

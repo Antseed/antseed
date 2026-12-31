@@ -339,11 +339,15 @@ describe('seller-provider-tee-genuine for a verified seller node', () => {
     return Array.isArray(out) ? out[0]! : out
   }
 
-  it('passes only when the seller fetched the quote from the one upstream it sends prompts to', async () => {
+  it('passes only when the seller fetched the quote from an upstream it sends prompts to, and says when it has others', async () => {
     expect(await verifyFor(['https://p.example'], 'https://p.example')).toMatchObject({ ok: true })
-    expect(await verifyFor(['https://p.example'], 'https://q.example')).toMatchObject({ ok: false, detail: expect.stringMatching(/not only to the attested provider \(evidence fetched from https:\/\/q\.example\)/) })
-    // A second upstream (e.g. a non-TEE fallback) may receive prompts no provider quote covers.
-    expect(await verifyFor(['https://other.example', 'https://p.example'], 'https://p.example')).toMatchObject({ ok: false })
+    expect(await verifyFor(['https://p.example'], 'https://q.example')).toMatchObject({ ok: false, detail: expect.stringMatching(/not to the attested provider \(evidence fetched from https:\/\/q\.example\)/) })
+    // Another upstream (e.g. a non-TEE API for another model) may receive prompts no provider quote covers.
+    const others = /covers only prompts sent to https:\/\/p\.example, not this seller's other upstreams/
+    expect(await verifyFor(['https://other.example', 'https://p.example'], 'https://p.example')).toMatchObject({ ok: true, detail: expect.stringMatching(others) })
+    expect((await verifyFor(['https://p.example'], 'https://p.example')).detail).not.toMatch(others)
+    expect(await verifyFor(['https://other.example', 'https://p.example'], 'https://q.example')).toMatchObject({ ok: false })
+    expect(await verifyFor(['https://other.example', 'https://p.example'])).toMatchObject({ ok: false })
     // An image whose prover doesn't report the origin may have followed a redirect elsewhere.
     expect(await verifyFor(['https://p.example'])).toMatchObject({ ok: false, detail: expect.stringMatching(/predates verifier 0\.1\.6/) })
   })

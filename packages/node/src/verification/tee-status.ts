@@ -52,7 +52,7 @@ export interface AttestedTeeFacts {
   /** True only when the provider's image matched the buyer's approved list, on a quote bound to this round. */
   providerMeasured: boolean
   providerGpuCcStatus: 'passed' | 'failed' | 'absent'
-  /** The provider quote's origin, checked to be the seller node's only upstream. */
+  /** The provider quote's origin, checked to be one of the seller node's upstreams. */
   providerOrigin?: string
   /** The buyer's measured-image policy is set but unusable. */
   malformedPolicy?: boolean
@@ -104,7 +104,8 @@ export function passedSellerNodeClaims(claims: readonly TeeClaim[]): boolean {
 }
 
 export function teeScope(evidence: Pick<TeeEvidence, 'claims'>): TeeScope {
-  return passedClaim(evidence.claims, TEE_PROVIDER_CLAIM) ? 'end-to-end' : 'seller-node'
+  // The provider's claim covers one origin, so a seller with more upstreams is not end-to-end as a whole.
+  return passedClaim(evidence.claims, TEE_PROVIDER_CLAIM) && claimedOrigins(evidence.claims).length <= 1 ? 'end-to-end' : 'seller-node'
 }
 
 /** The hosts a verified seller node forwards prompts to, as its attested config names them. */
@@ -205,10 +206,9 @@ export function parseAttestedTeeFacts(raw: unknown): AttestedTeeFacts | undefine
  *   approves, which receive it in plaintext.
  * - `none`: anything else, including a genuine TEE that forwards to an unapproved host.
  *
- * `private` requires the seller node's attested config to forward only to that single attested
- * provider origin, whereas `sealed` evaluates each model's reachable upstreams individually. This is
- * on purpose: a buyer from before the tiers reads the provider's claim for the whole seller
- * (`teeScope`), so one more upstream would let it take that seller's plaintext models for end-to-end.
+ * Both are judged for the service asked for, by every upstream its requests can reach, fallbacks
+ * included: `private` needs each of them to be the attested provider's origin. Without a service that
+ * is every upstream of the seller. `teeScope` speaks for the whole seller instead.
  */
 export type TeeTier = 'private' | 'sealed' | 'none'
 /** The least a request accepts, ordered `none` < `sealed` < `private`. */
@@ -678,8 +678,8 @@ function claimedOrigins(claims: readonly TeeClaim[]): string[] {
  * update. `private` always needs the facts. Facts that are present and deny the node
  * (`nodeVerified: false`) fail closed whatever the claims say.
  *
- * `Private (TEE)` requires the seller node's attested config to forward only to that single attested
- * provider origin, whereas `Sealed (TEE)` evaluates each model's reachable upstreams individually.
+ * Both tiers look at every upstream the service's requests can reach, and need the upstreams claim to
+ * name exactly the origins of the returned config.
  */
 export function classifyTeeEvidence(evidence: TeeEvidence | null | undefined, options: ClassifyTeeOptions = {}): TeeClassification {
   return prepareTeeEvidence(evidence, options)(options, options.now)
@@ -773,28 +773,30 @@ export function prepareTeeEvidence(
     const origins = [...new Set(destinations.map((destination) => destination.origin))]
     const [origin] = origins
     const knownPlugins = destinations.every((destination) => Object.hasOwn(TEE_PLUGIN_DEFAULT_URLS, destination.plugin))
-    if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins
-      && origins.length === 1 && origin !== '' && origin === facts?.providerOrigin
-      && claimed.length > 0 && claimed.every((item) => item === origin)) {
+    // The claim lists every upstream of the measured config, so one it leaves out means the returned
+    // config is not the measured one, and so does one the whole returned config doesn't name.
+    const confirmed = claimed.length > 0 && origins.every((item) => claimed.includes(item)) && claimed.every((item) => everywhere.has(item))
+    if (technicalProof.providerTeeVerified && shortfalls.length === 0 && knownPlugins && confirmed
+      && origins.length === 1 && origin !== '' && origin === facts?.providerOrigin) {
       return result('private', destinations.map((destination) => ({ ...destination, destinationClass: 'tee_provider', approved: true })), [])
     }
     const multiple: TeeDisclosure[] = origins.length > 1 ? ['multiple_upstreams'] : []
+    // What the attested provider lacks says nothing of a service that goes elsewhere.
+    const missing = facts?.providerOrigin !== undefined && origins.some((item) => item !== facts.providerOrigin) ? [] : shortfalls
     if (destinations.every((destination) => destination.approved)) {
-      // The claim lists every upstream of the measured config, so one it leaves out means the returned
-      // config is not the measured one, and so does one the whole returned config doesn't name.
-      if (claimed.length === 0 || !origins.every((item) => claimed.includes(item)) || !claimed.every((item) => everywhere.has(item))) {
-        return result('none', destinations, [...multiple, ...shortfalls],
+      if (!confirmed) {
+        return result('none', destinations, [...multiple, ...missing],
           'The seller\'s attestation does not confirm the upstreams its attested config names')
       }
       return result('sealed', destinations, [
         'upstream_receives_plaintext',
         ...(destinations.some((destination) => destination.destinationClass === 'managed_cloud') ? ['managed_cloud_account_logging_possible'] as const : []),
         ...multiple,
-        ...shortfalls,
+        ...missing,
       ])
     }
     const unapproved = [...new Set(destinations.filter((destination) => !destination.approved).map((destination) => destination.host))]
-    return result('none', destinations, ['unapproved_upstream', ...multiple, ...shortfalls],
+    return result('none', destinations, ['unapproved_upstream', ...multiple, ...missing],
       `The seller runs in a TEE but sends prompts to ${unapproved.join(', ')}, which is not an approved upstream`)
   }
 }

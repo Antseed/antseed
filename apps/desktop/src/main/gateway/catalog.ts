@@ -8,17 +8,13 @@ import { isFreeOffer } from '../../shared/offer-prices.js';
 import { compareDefaultModels } from '../../shared/chat-model-ranking.js';
 import { isValidTeeRequirement, teeTierSatisfies, TEE_VERIFIER_ID, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status';
 import { entryReasons, trustedAppEntries, type GatewayModelEntry } from './models.js';
-import { finiteNumber, record } from './response-fields.js';
+import { finiteNumber, record, strings } from './response-fields.js';
 import { findListedModel, normalizeSellerId } from '../../shared/pinned-model.js';
 
 export type { ChatModel };
 
 /** Preference order when a model is served over several protocols. */
 const PROTOCOL_PREFERENCE: ChatServiceProtocol[] = ['anthropic-messages', 'openai-responses', 'openai-chat-completions'];
-
-function strings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [];
-}
 
 function records(value: unknown): Array<Record<string, unknown>> {
   return Array.isArray(value)

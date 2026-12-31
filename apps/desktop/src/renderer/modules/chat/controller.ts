@@ -1751,14 +1751,13 @@ export function initChatModule({
   }
 
   /**
-   * A prompt tried again belongs to send `sendId` from here. It is on screen already: marked with
-   * the send `refusedAs` when it never went out, else the chat's last prompt.
+   * A prompt tried again belongs to send `sendId` from here. One that never went out is on screen
+   * alone, marked with the send `refusedAs`, and is taken over. Any other stays in the chat's saved
+   * history, so the prompt sent again is a new turn there, and is shown as one.
    */
   function showPromptAgain(convId: string, prompt: SentPrompt, sendId: number, refusedAs: number | undefined): void {
     const messages = messagesForConversation(convId);
-    const shown = refusedAs === undefined
-      ? messages.map((message) => message.role).lastIndexOf('user')
-      : messages.findIndex((message) => message.sendId === refusedAs);
+    const shown = refusedAs === undefined ? -1 : messages.findIndex((message) => message.sendId === refusedAs);
     if (shown < 0) showUserPrompt(convId, messages, prompt, sendId);
     else projectConversationMessages(convId, messages.map((message, index) => (index === shown ? { ...message, sendId } : message)), Date.now());
   }

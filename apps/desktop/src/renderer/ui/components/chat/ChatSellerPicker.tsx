@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, ShuffleIcon } from '@hugeicons/core-free-icons';
-import type { ChatRouteCandidate, ChatRoutePreview } from '../../../types/bridge';
+import type { ChatRouteCandidate, ChatRoutePreview, GatewayPrivacyMode } from '../../../types/bridge';
 import { findChatModel, formatPriceRange, freeSellersOf, isFreeOffer, offerPriceLabel, retailSavingsPct, sellerImagePriceLabel } from '../../../modules/chat/models';
 import { normalizeSellerId, splitPinnedModel } from '../../../../shared/pinned-model.js';
 import { useDropdownDismiss } from '../../hooks/useDropdownDismiss';
@@ -194,23 +194,18 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
       });
   }, [listedId]);
 
-  // A preview read mid-switch shows the old policy's sellers.
+  // The trigger names Auto's current pick, so the preview loads with the model. Mid-switch it could
+  // only show the old policy's sellers: none are shown until the read after the switch is in.
   const { switching: privacySwitching } = usePrivacySwitch();
-  const wasSwitching = useRef(privacySwitching);
+  const loadedFor = useRef<GatewayPrivacyMode | null>(privacySwitching ? null : privacyMode);
   useEffect(() => {
-    if (wasSwitching.current && !privacySwitching) load(true);
-    wasSwitching.current = privacySwitching;
-  }, [load, privacySwitching]);
-
-  // The trigger names Auto's current pick, so the preview loads with the model.
-  const firstPrivacy = useRef(privacyMode);
-  useEffect(() => {
+    requestRef.current += 1;
     setPreview(null);
     setError(null);
-    const changed = firstPrivacy.current !== privacyMode;
-    firstPrivacy.current = privacyMode;
-    load(changed);
-  }, [load, privacyMode]);
+    const changed = loadedFor.current !== privacyMode;
+    loadedFor.current = privacySwitching ? null : privacyMode;
+    if (!privacySwitching) load(changed);
+  }, [load, privacyMode, privacySwitching]);
 
   // A preview read mid-switch, or one a refresh failed to replace, says nothing about the mode on now.
   const teeGap = useMemo(
@@ -255,7 +250,7 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
         className={`${styles.modelDropdownTrigger} ${styles.sellerTrigger}`}
         disabled={disabled}
         onClick={() => {
-          if (!open) load();
+          if (!open && !privacySwitching) load();
           setOpen((value) => !value);
         }}
         aria-haspopup="listbox"
@@ -283,7 +278,7 @@ export function ChatSellerPicker({ modelId, imageModel = false, lastSellerId, di
               <button type="button" className={styles.modelDropdownRetry} onClick={() => load(true)}>Retry</button>
             </div>
           )}
-          {!error && !preview && loading && <div className={styles.modelDropdownStatus}>Loading sellers…</div>}
+          {!error && !preview && (loading || privacySwitching) && <div className={styles.modelDropdownStatus}>Loading sellers…</div>}
           {preview && !preview.modelAllowed && (
             <div className={styles.modelDropdownStatus}>Your gateway&apos;s routing policy does not allow this model.</div>
           )}

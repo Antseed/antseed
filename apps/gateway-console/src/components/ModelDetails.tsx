@@ -8,7 +8,7 @@ import { panelPath } from '../lib/nav'
 import { modelCallFormat, pinnedModelId } from '../lib/snippets'
 import { ApiCall } from './ApiCall'
 import { previewListsSellers } from '../lib/selection'
-import { offerKey, offersOf, onlyOfferOf } from '../lib/serving-offer'
+import { offerKey, offersBySeller, onlyOfferOf } from '../lib/serving-offer'
 import { SellerSelection, type SellerRowExtras } from './SellerSelection'
 import { ServiceHealthInfo, ServicePerformanceInfo } from './ServiceHealthInfo'
 import { PanelRow, PanelSection } from './SidePanel'
@@ -72,7 +72,9 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   }) : model.offers
   const format = modelCallFormat(model.type, pinnedOffer)
   const perImage = model.offers.some((offer) => offer.usdPerImage !== null)
-  const latencyOf = (peerId: string) => offersOf(model.offers, peerId)[0]?.firstTokenMsP50 ?? null
+  const sellerOffers = offersBySeller(model.offers)
+  const offersFrom = (peerId: string) => sellerOffers.get(peerId.toLowerCase()) ?? []
+  const latencyOf = (peerId: string) => offersFrom(peerId)[0]?.firstTokenMsP50 ?? null
   /** A seller's offers with each one's own price, checks and TEE badge, and copy and Pin, for its row. */
   const offerExtras = (offers: NetworkModelOffer[]): SellerRowExtras => {
     const first = offers[0]
@@ -114,7 +116,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
       })}</>,
     }
   }
-  const offerRow = (peerId: string) => offerExtras(offersOf(model.offers, peerId))
+  const offerRow = (peerId: string) => offerExtras(offersFrom(peerId))
 
   return (
     <>
@@ -161,7 +163,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
       <PanelSection title="API call"
         actions={model.offers.length > 0 && (
           <SelectField size="sm" aria-label="Route the call" value={route} onChange={setRoute}
-            options={[{ value: '', label: 'Best provider (automatic)' }, ...callable.map((offer) => ({ value: routeOf(offer), label: !pin && offersOf(model.offers, offer.peerId).length > 1 ? `${offerName(offer)} · ${offer.serviceId}` : offerName(offer) }))]} />
+            options={[{ value: '', label: 'Best provider (automatic)' }, ...callable.map((offer) => ({ value: routeOf(offer), label: !pin && offersFrom(offer.peerId).length > 1 ? `${offerName(offer)} · ${offer.serviceId}` : offerName(offer) }))]} />
         )}>
         <p className="gc-fineprint">
           {pinned

@@ -180,7 +180,7 @@ describe('runVerify — happy path (one claim per capability)', () => {
       // The node still passes: what the seller can see is unchanged. Only the provider claim fails.
       expect(r.ok).toBe(true)
       expect(findClaim(r, NODE)?.ok).toBe(true)
-      expect(findClaim(r, PROVIDER)).toMatchObject({ ok: false, detail: expect.stringMatching(/sends prompts to https:\/\/upstream\.example, not only to the attested provider/) })
+      expect(findClaim(r, PROVIDER)).toMatchObject({ ok: false, detail: expect.stringMatching(/sends prompts to https:\/\/upstream\.example, not to the attested provider/) })
     }
   })
 })
@@ -272,11 +272,13 @@ describe('runVerify — typed TEE facts', () => {
   afterEach(() => { delete process.env[POLICY]; delete process.env['ANTSEED_VERIFIER_GPU_MODE'] })
 
   /** A round whose provider quote is bound to it (or not), fetched from `origin`. */
-  async function round({ bound = true, wrongKey = false, origin = 'https://upstream.example', gpu = false }: { bound?: boolean; wrongKey?: boolean; origin?: string; gpu?: boolean } = {}) {
+  async function round({ bound = true, wrongKey = false, origin = 'https://upstream.example', gpu = false, app = APP }: { bound?: boolean; wrongKey?: boolean; origin?: string; gpu?: boolean; app?: string } = {}) {
+    const boot = bootEvents(app)
+    const verify: VerifyQuoteFn = async (quote) => ({ status: 'UpToDate', td: td({ rtMr3: boot.rtmr3, reportData: new Uint8Array(quote) }) })
     const { ctx } = makeCtx(async (nonce) => {
       const scheme = 'nonce-pubkey-sha256-v1'
       const bundle = {
-        'seller-node-tee-genuine': nodeQuoteEvidence(nonce),
+        'seller-node-tee-genuine': encodeTeeTdxEvidence(boundNodeQuote(nonce), undefined, undefined, { eventLog: boot.eventLog, appCompose: app }),
         'seller-provider-tee-genuine': encodeTeeTdxEvidence(
           noncePubkeySha256V1.build(nonce, { e2ePubkey: PUBKEY }), undefined,
           bound ? { scheme, ingredients: { e2ePubkey: wrongKey ? 'b3RoZXI=' : PUBKEY } } : undefined, { origin }),
@@ -284,9 +286,35 @@ describe('runVerify — typed TEE facts', () => {
       }
       return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
     })
-    const result = await runVerify(ctx, okVerify)
+    const result = await runVerify(ctx, verify)
     return { result, facts: result.metadata?.['teeFacts'] }
   }
+
+  it('proves the provider of a seller with another upstream, but never the seller as a whole', async () => {
+    process.env[POLICY] = MEASURED_POLICY
+    const provider = (baseUrl: string, service: string) => ({ plugin: 'openai', baseUrl, apiKeyEnv: 'OPENAI_API_KEY', services: { [service]: {} } })
+    const app = appCompose(withSellerConfigContent(referenceCompose(), JSON.stringify({ seller: { providers: {
+      attested: provider('https://upstream.example', 'model-a'), lab: provider('https://api.openai.com', 'model-b'),
+    } } })))
+    const { result, facts } = await round({ app })
+    expect(result.ok, JSON.stringify(result.claims)).toBe(true)
+    expect(findClaim(result, PROVIDER)).toMatchObject({ ok: true, detail: expect.stringMatching(/covers only prompts sent to https:\/\/upstream\.example/) })
+    expect(facts).toMatchObject({ providerTeeVerified: true, providerMeasured: true, providerOrigin: 'https://upstream.example' })
+    // An origin the measured config doesn't name proves nothing, however many it does name.
+    const elsewhere = await round({ app, origin: 'https://other.example' })
+    expect(findClaim(elsewhere.result, PROVIDER)?.ok).toBe(false)
+    expect(elsewhere.facts).toMatchObject({ providerTeeVerified: false, providerMeasured: false })
+    // A buyer that requires the provider's proof reads one verdict for every model of the seller.
+    try {
+      for (const cap of ['seller-provider-tee-genuine', 'seller-provider-measured-image']) {
+        process.env['ANTSEED_VERIFIER_REQUIRED_CAPS'] = `${cap},seller-bound`
+        expect((await round({ app })).result.ok, cap).toBe(false)
+        expect((await round()).result.ok, cap).toBe(true)
+      }
+    } finally {
+      delete process.env['ANTSEED_VERIFIER_REQUIRED_CAPS']
+    }
+  })
 
   it('reports a measured provider quote bound to this round, with its origin', async () => {
     process.env[POLICY] = MEASURED_POLICY

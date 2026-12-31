@@ -367,3 +367,24 @@ test('a prompt that may have gone out before its refusal stays in the chat', asy
     assert.ok((await savedTexts(id)).includes('top-secret private prompt'), what);
   }
 });
+
+test('a prompt that stays in the chat after its refusal is a turn of its own when it is sent again', async () => {
+  const lacksFunds: Answer = (response) => {
+    response.writeHead(402, { 'content-type': 'application/json', 'x-should-retry': 'false' }).end(JSON.stringify({ error: { type: 'payment_required', code: 'payment_required', message: 'You are out of Antseed credits.' } }));
+  };
+  for (const refused of ['partway', 'for funds'] as const) {
+    let id: string;
+    if (refused === 'partway') ({ id } = await refusedAfterDiscovery(discovering({})));
+    else {
+      ({ id } = await store.create(MODEL));
+      answer = lacksFunds;
+      assert.equal((await send(id, 'top-secret private prompt', MODEL, undefined, undefined, { requirePrivacy: 'private' })).stopReason?.kind, 'payment_required');
+      await piSettled();
+    }
+    const prompts = async () => (await savedTexts(id)).filter((text) => text === 'top-secret private prompt').length;
+    assert.equal(await prompts(), 1, refused);
+    answer = reply('private answer');
+    assert.deepEqual(await send(id, 'top-secret private prompt', MODEL, undefined, undefined, { requirePrivacy: 'private' }), { ok: true });
+    assert.equal(await prompts(), 2, refused);
+  }
+});

@@ -53,8 +53,11 @@ export interface InstalledVerifier {
   remove: () => void
 }
 
-/** `entry` replaces the package's own entry point, for a verifier that answers differently. */
-export async function installVerifier({ entry }: { entry?: string } = {}): Promise<InstalledVerifier> {
+/**
+ * `entry` replaces the package's own entry point, for a verifier that answers differently.
+ * `addToConfig` changes the measured seller config, whose one provider is `inference`.
+ */
+export async function installVerifier({ entry, addToConfig }: { entry?: string; addToConfig?: (providers: Record<string, any>) => void } = {}): Promise<InstalledVerifier> {
   const home = mkdtempSync(join(tmpdir(), 'antseed-installed-verifier-'))
   process.env['HOME'] = home
   process.env['USERPROFILE'] = home
@@ -100,6 +103,11 @@ export async function installVerifier({ entry }: { entry?: string } = {}): Promi
     .replace('https://<upstream host>', PROVIDER_ORIGIN)
     .replace('<service-id>', SERVICE)) as { services: { seller: { configs: Array<Record<string, string>> } }; configs: Record<string, { content: string }> }
   const [config] = Object.values(reference.configs)
+  if (addToConfig) {
+    const content = JSON.parse(config!.content)
+    addToConfig(content.seller.providers)
+    config!.content = JSON.stringify(content)
+  }
   const configName = compose.sellerConfigName(config!.content) as string
   reference.services.seller.configs[0]!['source'] = configName
   reference.configs = { [configName]: config! }

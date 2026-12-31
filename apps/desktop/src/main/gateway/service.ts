@@ -631,19 +631,31 @@ async function readKeyPolicy(id: string): Promise<KeyPolicyView> {
  * owner layer. The admin layer, where admins set policy, is never touched.
  */
 async function applyPrivacyToKey(id: string, mode: GatewayPrivacyMode): Promise<void> {
-  const { ownerRoutingPolicy } = await readKeyPolicy(id);
-  const next = ownerPolicyFor(ownerRoutingPolicy, mode);
+  const view = await readKeyPolicy(id);
+  const next = ownerPolicyFor(view.ownerRoutingPolicy, mode);
   if (!next) return;
   if (Object.keys(next).length === 0) {
     await runGatewayCli(['key', 'policy', 'clear', id, '--layer', 'owner']);
     return;
   }
+  const { floor } = keyPrivacy(view);
+  if (mode === 'anonymous' || privacyCovers(mode, floor)) {
+    await setOwnerPolicy(id, next);
+    return;
+  }
+  // The admins hold this key at a stricter level, which stays in effect. That is all the gateway may
+  // narrow: written with their level first, the policy is still refused for any other field.
+  await setOwnerPolicy(id, { ...next, teeLevel: floor });
+  await setOwnerPolicy(id, next, '--accept-narrowed');
+}
+
+async function setOwnerPolicy(id: string, policy: Record<string, unknown>, ...flags: string[]): Promise<void> {
   const dir = await mkdtemp(path.join(tmpdir(), 'antseed-policy-'));
   try {
     const file = path.join(dir, 'policy.json');
-    await writeFile(file, JSON.stringify(next), { mode: 0o600 });
+    await writeFile(file, JSON.stringify(policy), { mode: 0o600 });
     // --confirm-empty: the mode stays on even when no seller that meets it is online right now.
-    await runGatewayCli(['key', 'policy', 'set', id, '--layer', 'owner', '--file', file, '--confirm-empty']);
+    await runGatewayCli(['key', 'policy', 'set', id, '--layer', 'owner', '--file', file, '--confirm-empty', ...flags]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -470,6 +470,29 @@ describe('private', () => {
     expect(classify(confidential({ teeFacts: { ...privateFacts, providerFreshnessBound: false } })).disclosures).toContain('provider_freshness_unverified');
     expect(classify(confidential({ teeFacts: { ...privateFacts, providerMeasured: false } })).disclosures).toContain('provider_image_unmeasured');
   });
+  it('is judged by the upstreams the service itself can reach, on a seller that has others', () => {
+    const LAB = 'https://api.openai.com';
+    const seller = config({
+      attested: { plugin: 'openai', baseUrl: PROVIDER, services: { own: {}, mixed: {} }, fallbackUpstreams: [{ baseUrl: LAB, services: { mixed: {} } }] },
+      lab: { plugin: 'anthropic', services: { claude: {} } },
+    });
+    const claimed = (detail: string) => privateClaims.map((claim) => (claim.claim === TEE_UPSTREAMS_CLAIM ? { ...claim, detail } : claim));
+    const claims = claimed(`https://api.anthropic.com, ${LAB}, ${PROVIDER}`);
+    const tier = (serviceId?: string, extra: Partial<TeeEvidence> = {}) => classify(confidential({ claims, ...extra }, seller), serviceId ? { serviceId } : {}).tier;
+    expect(tier('own')).toBe('private');
+    // Its own fallback is another origin, or no service says which one is meant.
+    expect(tier('mixed')).toBe('none');
+    expect(tier()).toBe('none');
+    expect(tier('claude')).toBe('sealed');
+    // The claim leaves an upstream out that the service can reach, or names one the returned config doesn't.
+    expect(tier('own', { claims: claimed(LAB) })).toBe('none');
+    expect(tier('own', { claims: claimed(`https://other.example, ${PROVIDER}`) })).toBe('none');
+    expect(tier('own', { teeFacts: { ...privateFacts, providerOrigin: LAB } })).toBe('none');
+    // What the attested provider lacks is no word on a service that never goes there.
+    const unmeasured = { ...privateFacts, providerMeasured: false };
+    expect(classify(confidential({ claims, teeFacts: unmeasured }, seller), { serviceId: 'own' }).disclosures).toContain('provider_image_unmeasured');
+    expect(classify(confidential({ claims, teeFacts: unmeasured }, seller), { serviceId: 'claude' }).disclosures).toEqual(['upstream_receives_plaintext']);
+  });
   it('never calls a lab private on the claims alone', () => {
     const claims = [...privateClaims.filter((item) => item.claim !== TEE_UPSTREAMS_CLAIM), ...upstreamsClaim(lab)];
     expect(classify(evidence(lab, { claims })).tier).toBe('sealed');

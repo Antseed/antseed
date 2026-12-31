@@ -5,7 +5,19 @@ export function offerKey(offer: Pick<NetworkModelOffer, 'peerId' | 'serviceId'>)
   return `${offer.peerId.toLowerCase()}:${offer.serviceId}`
 }
 
-export function offersOf(offers: readonly NetworkModelOffer[], peerId: string | null | undefined): NetworkModelOffer[] {
+/** Every seller's offers, by its peer id in lower case. */
+export function offersBySeller(offers: readonly NetworkModelOffer[]): Map<string, NetworkModelOffer[]> {
+  const bySeller = new Map<string, NetworkModelOffer[]>()
+  for (const offer of offers) {
+    const peerId = offer.peerId.toLowerCase()
+    const own = bySeller.get(peerId)
+    if (own) own.push(offer)
+    else bySeller.set(peerId, [offer])
+  }
+  return bySeller
+}
+
+function offersOf(offers: readonly NetworkModelOffer[], peerId: string | null | undefined): NetworkModelOffer[] {
   return peerId ? offers.filter((offer) => offer.peerId.toLowerCase() === peerId.toLowerCase()) : []
 }
 

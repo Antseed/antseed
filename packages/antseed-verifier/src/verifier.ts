@@ -6,6 +6,7 @@ import type { VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
 import {
   NODE_TEE_CAP_ID,
   PROVIDER_TEE_CAP_ID,
+  coversEveryUpstream,
   defaultVerifyQuote,
   verifyTdxEvidence,
   type ParsedTdxQuote,
@@ -205,7 +206,9 @@ export async function runVerify(
     }
   }
 
-  const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
+  // The verdict is for the whole seller, so a required proof of its provider must cover all its upstreams.
+  const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok)
+    && ((id !== PROVIDER_TEE_CAP_ID && id !== MEASURED_IMAGE_ID) || coversEveryUpstream(round)))
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
   const malformedPolicy = measuredImagePolicy.malformedPolicy !== undefined

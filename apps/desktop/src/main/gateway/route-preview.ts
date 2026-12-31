@@ -8,7 +8,7 @@
 import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
 import { policyModelKey } from '@antseed/node/model-identity';
 import { parseTeeResponseFields } from '@antseed/node/tee-status';
-import { finiteNumber, record } from './response-fields.js';
+import { finiteNumber, record, strings } from './response-fields.js';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../shared/chat-gateway-types.js';
 import type { GatewayEndpoint } from './service.js';
 
@@ -51,10 +51,6 @@ async function sessionCookie(endpoint: GatewayEndpoint, renew: boolean): Promise
   const cookie = await signIn(endpoint);
   session = { key: id, cookie };
   return cookie;
-}
-
-function strings(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
 /** Whether a policy routes the model itself, matched as the buyer does (`findModelRoute`): the same model by any of its ids. */
