@@ -145,6 +145,11 @@ export interface WorkerE2EClient {
    * is not sent, so the pool waits for that worker's slot.
    */
   readonly reassign?: boolean;
+  /**
+   * Whether this buyer pinned workers for this seller: its requests are then
+   * sent encrypted or not at all, whatever the seller announces.
+   */
+  requiresSealing?(peerId: string): boolean;
 }
 
 /**

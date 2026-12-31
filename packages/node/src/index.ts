@@ -625,3 +625,6 @@ export {
 } from './config/plugin-loader.js'
 export { nextRotationOffset, rotateHead, tiedSellerSignature } from './routing/rotation.js'
 export { PARENT_PID_ENV, STOP_ON_STDIN_CLOSE_ENV, portInUse } from './gateway-process.js'
+
+// Colony pool pins: the CLI validates its config with the buyer's own reader.
+export { parseWorkerPins, type WorkerPins } from './colony-pool/client.js';

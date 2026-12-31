@@ -118,7 +118,7 @@ function deviceAttestation(kind: Device, subject: DeviceAttestationSubject, ca =
 }
 
 
-function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[], keys: string[]) => { allowedWorkers?: string[]; allowedKeys?: string[]; allowedTeamIds?: string[] } } = {}) {
+function fakePool(opts: { payments?: boolean; bpm?: Record<string, unknown>; negotiator?: Record<string, unknown>; failSigning?: boolean; now?: () => number; appleCa?: ReturnType<typeof createTestAppleCa>; deviceNotBefore?: Date; workers?: number; recipients?: number; certSeller?: string; unavailableOnce?: boolean; alwaysUnavailable?: boolean; tamper?: 'ciphertext' | 'usage' | 'cache' | 'seller-cost'; usage?: Record<string, unknown>; attest?: Attest | Attest[]; device?: Device; requireApple?: boolean; streamTamper?: 'no-end' | 'usage' | 'cache' | 'seller-cost' | 'not-sse' | 'padding' | 'start-body'; answerStatus?: number; relabelStatus?: number; certClock?: () => number; maxStreamBufferBytes?: number; failover?: boolean; forgeAnswer?: boolean; noHook?: boolean; assignFails?: boolean; reassignOnce?: boolean; reassign?: boolean; paymentRequiredOnce?: boolean; sellerRefusal?: { status: number; headers: Record<string, string>; body: string }; onPayment?: () => void; onAssign?: () => void; dropAttestation?: boolean; policy?: (workers: string[], keys: string[]) => { allowedWorkers?: string[]; pins?: Record<string, { workers?: string[]; keys?: string[] }>; allowedTeamIds?: string[] } } = {}) {
   const workers = Array.from({ length: opts.workers ?? 1 }, () => ({ wallet: Wallet.createRandom(), key: generateWorkerEncryptionKey() }));
   let next = 0;
   let unavailable = opts.unavailableOnce === true;
@@ -706,7 +706,7 @@ describe('buyer requests to colony pools', () => {
   });
 
   it('encrypts only to worker keys the buyer pinned, refusing the others the pool assigns', async () => {
-    const pool = fakePool({ workers: 2, policy: (_, keys) => ({ allowedKeys: [keys[1]!.toUpperCase()] }) });
+    const pool = fakePool({ workers: 2, policy: (_, keys) => ({ pins: { [peer.peerId.toUpperCase()]: { keys: [keys[1]!.toUpperCase()] } } }) });
     expect((await pool.handler.sendRequest(peer, chatRequest('k1'))).statusCode).toBe(200);
     expect((await pool.handler.sendRequest(peer, chatRequest('k2'))).statusCode).toBe(200);
     expect(pool.encryptedFor).toEqual([[pool.workers[1]!.wallet.address], [pool.workers[1]!.wallet.address]]);
@@ -714,22 +714,39 @@ describe('buyer requests to colony pools', () => {
     expect(JSON.parse(dec(pool.wire[0]!.body))).not.toHaveProperty('policy');
   });
 
-  it('sends nothing when no assigned worker has a pinned key and the allowed address, or a list is empty', async () => {
+  it('sends nothing when no assigned worker matches the seller\'s pins, or a list is empty', async () => {
     const otherKey = workerKeyHex(generateWorkerEncryptionKey().publicKey);
-    const policies: NonNullable<Parameters<typeof fakePool>[0]>['policy'][] = [
+    const pins: Array<(workers: string[], keys: string[]) => { workers?: string[]; keys?: string[] }> = [
       // A pinned worker's address under another key, as a pool substituting one would send it.
-      (workers) => ({ allowedWorkers: [workers[0]!], allowedKeys: [otherKey] }),
+      (workers) => ({ workers: [workers[0]!], keys: [otherKey] }),
       // Each list matches a different worker: neither matches both.
-      (workers, keys) => ({ allowedWorkers: [workers[0]!], allowedKeys: [keys[1]!] }),
-      () => ({ allowedKeys: [] }),
-      () => ({ allowedWorkers: [] }),
+      (workers, keys) => ({ workers: [workers[0]!], keys: [keys[1]!] }),
+      () => ({ keys: [] }),
+      () => ({ workers: [] }),
     ];
-    for (const policy of policies) {
-      const pool = fakePool({ workers: 2, ...(policy ? { policy } : {}) });
+    for (const pin of pins) {
+      const pool = fakePool({ workers: 2, policy: (workers, keys) => ({ pins: { [peer.peerId]: pin(workers, keys) } }) });
       await expect(pool.handler.sendRequest(peer, chatRequest('k3'))).rejects.toThrow(/does not allow/);
       expect(pool.wire.every((req) => req.path === WORKER_ASSIGN_PATH)).toBe(true);
     }
-    expect(() => fakePool({ policy: () => ({ allowedKeys: ['04abcd'] }) })).toThrow(/P-256 public keys/);
+  });
+
+  it('never sends a pinned seller an unencrypted request, also once it stops announcing its pool', async () => {
+    const pool = fakePool({ policy: (_, keys) => ({ pins: { [peer.peerId]: { keys: [keys[0]!] } } }) });
+    const silent = { ...peer, capabilities: [] };
+    await expect(pool.handler.sendRequest(silent, chatRequest('d1'))).rejects.toThrow(/it was not sent/);
+    expect(pool.wire).toHaveLength(0);
+    // Pins of another seller leave this one as it was.
+    const other = fakePool({ policy: (_, keys) => ({ pins: { ['ab'.repeat(20)]: { keys: [keys[0]!] } } }) });
+    expect((await other.handler.sendRequest(silent, chatRequest('d2'))).statusCode).toBe(200);
+    expect(dec(other.wire[0]!.body)).toContain(PROMPT);
+  });
+
+  it('refuses pins it does not fully understand', () => {
+    const id = peer.peerId;
+    for (const pins of [{ worker: {} }, { [id]: {} }, { [id]: { key: [] } }, { [id]: { keys: ['04abcd'] } }, { [id]: { workers: ['worker-1'] } }, { [id]: { keys: [] }, [`0x${id}`]: { keys: [] } }]) {
+      expect(() => new NodeWorkerE2EClient(Wallet.createRandom(), { pins: pins as never })).toThrow(/colonyPoolPins/);
+    }
   });
 
   it('encrypts only to workers whose attestation names a team the buyer allows', async () => {

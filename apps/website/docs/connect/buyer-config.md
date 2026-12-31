@@ -40,8 +40,7 @@ Settings resolve in this order: command-line flags, then environment variables, 
 | `buyer.disableMetadataV2Services` | `false` | `true` keeps service ids and per-service totals out of the usage metadata you sign |
 | `buyer.autoSweep` | `true` | Move USDC that arrives in the buyer wallet into your deposits automatically |
 | `buyer.verifier` | verify, not required | Seller TEE verification; see [Verify a seller's TEE](/docs/verify-tee) |
-| `buyer.colonyPoolAllowedWorkers` | unset | Worker addresses a [colony pool](/docs/local-ai) request may be encrypted for; see [Choose colony pool workers](#choose-colony-pool-workers) |
-| `buyer.colonyPoolAllowedKeys` | unset | Worker encryption keys a colony pool request may be encrypted for |
+| `buyer.colonyPoolPins` | unset | Colony pool workers your requests may be encrypted for, per pool seller; see [Pin colony pool workers](#pin-colony-pool-workers) |
 | `payments.crypto.chainId` | `base-mainnet` | Chain: `base-mainnet`, `base-sepolia` or `base-local` |
 | `payments.crypto.rpcUrl` | chain default | Base JSON-RPC URL; see [Base RPC URL](#base-rpc-url) |
 | `payments.maxPerRequestUsdc` | `300000` ($0.30) | Most the buyer authorizes beyond its own cost estimate in one request, in USDC base units |
@@ -54,25 +53,30 @@ Settings resolve in this order: command-line flags, then environment variables, 
 
 Some buyer start flags override these for one run, for example `--port`, `--max-input-usd-per-million`, `--max-output-usd-per-million` and `--metadata-fetch-timeout-ms`. See [CLI commands](/docs/commands).
 
-## Choose colony pool workers
+## Pin colony pool workers
 
-A colony pool chooses which workers it assigns to your requests. To limit which of their keys a request is encrypted for, list them:
+A [colony pool](/docs/local-ai) chooses which workers it assigns to your requests. To accept only your own, pin them under the pool seller's peer ID:
 
 ```json
 {
   "buyer": {
-    "colonyPoolAllowedWorkers": ["0x<workerAddress>"],
-    "colonyPoolAllowedKeys": ["04<128 hex characters>"]
+    "colonyPoolPins": {
+      "<peerId>": {
+        "workers": ["0x<workerAddress>"],
+        "keys": ["04<128 hex characters>"]
+      }
+    }
   }
 }
 ```
 
-- `colonyPoolAllowedKeys` holds the `key` of each worker's signed certificate: an uncompressed P-256 public key, 130 hex characters starting `04`, without `0x`. Get it from the worker machine itself, not from the pool.
-- A colony pool request is encrypted only to listed keys. When no assigned worker matches, the buyer refuses the request without sending it. An empty list refuses every worker.
-- With both lists set, a worker must match both. The pool is told the addresses but not the keys, and assigns at most 3 workers, so set the addresses too when the pool has more workers than yours.
-- These settings apply only to requests to a seller that announces a colony pool. Other sellers receive requests as usual, and so does a pool seller that stops announcing its pool.
+- `keys` holds the `key` of each worker's signed certificate: an uncompressed P-256 public key, 130 hex characters starting `04`, without `0x`. Get it from the worker machine itself, not from the pool.
+- An entry holds `workers`, `keys` or both. With both, a worker must match both. An empty list refuses every worker.
+- A request to a pinned seller is encrypted to a matching worker or not sent. That includes a seller that stops announcing its pool, and requests for that seller's other services. The buyer's own control requests (worker assignment, attestation and model listing) carry none of your request and are still sent.
+- Other sellers are unaffected. To keep a request with your pool, pin the seller for that request too, as `<peerId>@<model>`.
+- The pool is told the addresses but not the keys, and assigns at most 3 workers, so list addresses too when the pool has more workers than yours.
 
-Restart the buyer after changing either list.
+Restart the buyer after changing pins. If the config file sets pins and is not valid JSON, the buyer stops instead of using the defaults.
 
 ## Routing preferences
 

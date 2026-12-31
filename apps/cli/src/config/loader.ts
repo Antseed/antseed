@@ -731,12 +731,9 @@ function mergeBuyerConfig(
     ...(value['freeTierDelegations'] !== undefined
       ? { freeTierDelegations: value['freeTierDelegations'] as NonNullable<AntseedConfig['buyer']['freeTierDelegations']> }
       : {}),
-    // Kept as written, so validation refuses a malformed list instead of dropping the restriction.
-    ...(value['colonyPoolAllowedWorkers'] !== undefined
-      ? { colonyPoolAllowedWorkers: value['colonyPoolAllowedWorkers'] as string[] }
-      : {}),
-    ...(value['colonyPoolAllowedKeys'] !== undefined
-      ? { colonyPoolAllowedKeys: value['colonyPoolAllowedKeys'] as string[] }
+    // Kept as written, so validation refuses malformed pins instead of dropping them.
+    ...(value['colonyPoolPins'] !== undefined
+      ? { colonyPoolPins: value['colonyPoolPins'] as NonNullable<AntseedConfig['buyer']['colonyPoolPins']> }
       : {}),
   };
 }
@@ -768,6 +765,10 @@ export async function loadConfig(configPath: string): Promise<AntseedConfig> {
   try {
     parsedRaw = JSON.parse(raw);
   } catch {
+    // The defaults pin nothing, so a broken file that holds pins is an error.
+    if (raw.includes('colonyPoolPins')) {
+      throw new Error(`Could not parse config at ${resolved}. It sets buyer.colonyPoolPins, so defaults are not used: fix the file.`);
+    }
     console.warn(`Warning: Could not parse config at ${resolved}. Using defaults.`);
     return createDefaultConfig();
   }

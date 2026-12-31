@@ -330,6 +330,14 @@ export class BuyerRequestHandler {
         'invalid-request',
       );
     }
+    // A seller cannot drop a buyer's pins by no longer announcing its pool. Control requests are
+    // built by the buyer itself and carry none of the client's request.
+    if (!options?.controlPlane && !needsWorkerE2E && this._deps.workerE2E?.requiresSealing?.(peer.peerId)) {
+      throw buyerFault(
+        `Colony pool workers are pinned for ${peer.peerId.slice(0, 12)}..., and this request would not be encrypted to one, so it was not sent`,
+        'invalid-request',
+      );
+    }
     // Any other request to a pool seller: its payment claims must name it. Also once the seller
     // stops announcing its pool: the buyer still pays it only for requests it can name.
     const poolBpm = this._deps.negotiator?.bpm;

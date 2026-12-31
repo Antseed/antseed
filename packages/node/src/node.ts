@@ -118,7 +118,7 @@ import {
   type StoredChannel,
 } from "./payments/index.js";
 import { debugLog, debugWarn } from "./utils/debug.js";
-import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
+import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions, type WorkerPins } from "./colony-pool/client.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
 import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-release.js";
@@ -468,15 +468,16 @@ export interface NodeConfig {
    */
   colonyPoolAllowedWorkers?: string[];
   /**
-   * Only encrypt colony pool requests to these worker encryption keys
-   * (NodeWorkerE2EClientOptions.allowedKeys). An empty list refuses every worker.
+   * Colony pool workers pinned per pool seller peer id
+   * (NodeWorkerE2EClientOptions.pins). A request to such a seller is encrypted
+   * to a pinned worker or not sent.
    */
-  colonyPoolAllowedKeys?: string[];
+  colonyPoolPins?: Record<string, WorkerPins>;
   /**
    * Only encrypt colony pool requests to workers whose own attestation names
    * one of these Apple Developer team IDs. The team ID is self-reported, not
    * proof of who signed the worker's build: a modified worker can report any
-   * team. Use `colonyPoolAllowedWorkers` or `colonyPoolAllowedKeys` to restrict who reads a request.
+   * team. Use `colonyPoolAllowedWorkers` or `colonyPoolPins` to restrict who reads a request.
    */
   colonyPoolAllowedTeamIds?: string[];
   /** Allow private/loopback IPs in DHT lookups. Default: false. Set true for local testing. */
@@ -2214,7 +2215,7 @@ export class AntseedNode extends EventEmitter {
       ...(this._config.colonyPoolRecipients !== undefined ? { recipients: this._config.colonyPoolRecipients } : {}),
       ...(this._config.colonyPoolReassign === true ? { reassign: true } : {}),
       ...(this._config.colonyPoolAllowedWorkers ? { allowedWorkers: this._config.colonyPoolAllowedWorkers } : {}),
-      ...(this._config.colonyPoolAllowedKeys ? { allowedKeys: this._config.colonyPoolAllowedKeys } : {}),
+      ...(this._config.colonyPoolPins !== undefined ? { pins: this._config.colonyPoolPins } : {}),
       ...(this._config.colonyPoolAllowedTeamIds ? { allowedTeamIds: this._config.colonyPoolAllowedTeamIds } : {}),
     };
   }

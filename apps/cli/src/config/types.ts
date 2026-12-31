@@ -1,3 +1,4 @@
+import type { WorkerPins } from '@antseed/node';
 import type {
   FreeTierDelegation,
   SellerBuyerLimitsConfig,
@@ -430,16 +431,10 @@ export interface BuyerCLIConfig {
    */
   freeTierDelegations?: FreeTierDelegation[];
   /**
-   * Only encrypt colony pool requests to these worker addresses. Unset, any
-   * worker certified for the seller is used; an empty list refuses every one.
+   * Colony pool workers pinned per pool seller peer id. A request to such a
+   * seller is encrypted to a pinned worker or not sent; others are unaffected.
    */
-  colonyPoolAllowedWorkers?: string[];
-  /**
-   * Only encrypt colony pool requests to these worker encryption keys (the
-   * `key` of a worker's signed certificate). Unset, any certified key is used;
-   * an empty list refuses every one.
-   */
-  colonyPoolAllowedKeys?: string[];
+  colonyPoolPins?: Record<string, WorkerPins>;
 }
 
 export interface BuyerVerifierConfig {
