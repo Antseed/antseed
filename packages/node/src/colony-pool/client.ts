@@ -7,7 +7,6 @@ import type { SerializedHttpRequest, SerializedHttpResponse } from '../types/htt
 import { DEVICE_ATTESTATION_MAX_AGE_S, isDeviceAttestation, verifyDeviceAttestation } from './apple-attestation.js';
 import {
   isWorkerAttestation,
-  MAX_WORKER_POLICY_ENTRIES,
   MAX_WORKER_RECIPIENTS,
   sealRequest,
   verifyWorkerAttestation,
@@ -50,6 +49,9 @@ export interface ParsedWorkerPins {
 
 const WORKER_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 
+/** A pool refuses a longer address list in an assignment request (provider-colony-pool's MAX_POLICY_ENTRIES). */
+const MAX_PINNED_WORKERS = 1024;
+
 function pinList(value: unknown, pattern: RegExp, message: string): Set<string> | null {
   if (value === undefined) return null;
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string' || !pattern.test(entry))) throw new Error(message);
@@ -74,7 +76,7 @@ export function parseWorkerPins(value: unknown): Map<string, ParsedWorkerPins> {
       throw new Error('colonyPoolPins entries must hold `workers`, `keys` or both, and nothing else');
     }
     const workers = pinList(entry.workers, WORKER_ADDRESS_PATTERN, 'colonyPoolPins workers must be a list of worker addresses (0x and 40 hex digits)');
-    if (workers && workers.size > MAX_WORKER_POLICY_ENTRIES) throw new Error(`colonyPoolPins workers must list at most ${MAX_WORKER_POLICY_ENTRIES} addresses per seller`);
+    if (workers && workers.size > MAX_PINNED_WORKERS) throw new Error(`colonyPoolPins workers must list at most ${MAX_PINNED_WORKERS} addresses per seller`);
     pins.set(peerId, {
       workers,
       keys: pinList(entry.keys, /^04[0-9a-fA-F]{128}$/, 'colonyPoolPins keys must be a list of P-256 public keys (130 hex digits starting 04, no 0x)'),

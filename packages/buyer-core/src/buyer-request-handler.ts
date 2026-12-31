@@ -261,6 +261,14 @@ export class BuyerRequestHandler {
       req = { ...req, headers: cleanHeaders };
     }
 
+    // Refused before it is relayed: with pins, this request can still be refused later, unsent.
+    if (externalSpendingAuth && this._deps.workerE2E?.requiresSealing?.(peer.peerId)) {
+      throw buyerFault(
+        `Colony pool workers are pinned for ${peer.peerId.slice(0, 12)}..., so an external payment authorization is not relayed to it`,
+        'invalid-request',
+      );
+    }
+
     if (externalSpendingAuth && negotiator) {
       debugLog(`[BuyerRequest] Applying external spending auth for ${peer.peerId.slice(0, 12)}...`);
       await negotiator.applyExternalSpendingAuth(peer, conn, externalSpendingAuth);

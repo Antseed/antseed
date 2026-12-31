@@ -241,8 +241,14 @@ export function registerAppsCommands(program: Command): void {
     .option('--json', 'print machine-readable JSON')
     .action(async (app: string, options: { port?: number; json?: boolean }, command: Command) => {
       const ctx = context(command)
-      assertNoColonyPoolPins(await loadConfig(ctx.configPath), 'antseed apps connect')
-      emit(await connectApp(ctx, app, options.port), options.json === true || command.optsWithGlobals()['json'] === true)
+      const json = options.json === true || command.optsWithGlobals()['json'] === true
+      try {
+        assertNoColonyPoolPins(await loadConfig(ctx.configPath), 'antseed apps connect')
+      } catch (err) {
+        emit({ schemaVersion: APPS_JSON_SCHEMA_VERSION, ok: false, action: 'connect', app, error: (err as Error).message }, json)
+        return
+      }
+      emit(await connectApp(ctx, app, options.port), json)
     })
 
   apps.command('disconnect')

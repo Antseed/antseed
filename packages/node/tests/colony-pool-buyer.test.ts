@@ -742,6 +742,18 @@ describe('buyer requests to colony pools', () => {
     expect(dec(other.wire[0]!.body)).toContain(PROMPT);
   });
 
+  it('refuses a payment authorization for a pinned seller before it is relayed', async () => {
+    const otherKey = workerKeyHex(generateWorkerEncryptionKey().publicKey);
+    // Unannounced pool, and an announced one that assigns no pinned worker.
+    for (const target of [{ ...peer, capabilities: [] }, peer]) {
+      const pool = fakePool({ payments: true, policy: () => ({ pins: { [peer.peerId]: { keys: [otherKey] } } }) });
+      const request = chatRequest('e1');
+      await expect(pool.handler.sendRequest(target, { ...request, headers: { ...request.headers, 'x-antseed-spending-auth': 'signed' } })).rejects.toThrow(/pinned/);
+      expect(pool.calls.map((call) => call.method)).not.toContain('applyExternalSpendingAuth');
+      expect(pool.wire).toHaveLength(0);
+    }
+  });
+
   it('refuses more pinned worker addresses than a pool accepts in one assignment', () => {
     const addresses = Array.from({ length: 1025 }, (_, i) => `0x${i.toString(16).padStart(40, '0')}`);
     const client = (workers: string[]) => new NodeWorkerE2EClient(Wallet.createRandom(), { pins: { [peer.peerId]: { workers } } });

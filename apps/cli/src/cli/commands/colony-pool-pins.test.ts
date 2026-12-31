@@ -34,4 +34,14 @@ test('with colony pool pins, every command that would use a buyer on a port refu
     assert.notEqual(result.status, 0, args.join(' '))
     assert.match(`${result.stdout}${result.stderr}`, /can't run while buyer\.colonyPoolPins is set/, args.join(' '))
   }
+
+  const connect = spawnSync(process.execPath, [CLI_INDEX, '--data-dir', home, '--config', config, 'apps', 'connect', 'claude-code', '--json'], {
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: 'utf8',
+    timeout: 30_000,
+  })
+  assert.notEqual(connect.status, 0)
+  const report = JSON.parse(connect.stdout) as { ok: boolean; error: string }
+  assert.equal(report.ok, false)
+  assert.match(report.error, /colonyPoolPins/)
 })

@@ -73,6 +73,7 @@ A [colony pool](/docs/local-ai) chooses which workers it assigns to your request
 - `keys` holds the `key` of each worker's signed certificate: an uncompressed P-256 public key, 130 hex characters starting `04`, without `0x`. Get it from the worker machine itself, not from the pool.
 - An entry holds `workers`, `keys` or both. With both, a worker must match both. An empty list refuses every worker, and `workers` holds at most 1024 addresses.
 - A request to a pinned seller is encrypted to a matching worker or not sent. That includes a seller that stops announcing its pool, and requests for that seller's other services. The buyer's own control requests (worker assignment, attestation and model listing) carry none of your request and are still sent.
+- A request to a pinned seller that carries its own payment authorization (`x-antseed-spending-auth`) is refused.
 - Other sellers are unaffected. To keep a request with your pool, pin the seller for that request too, as `<peerId>@<model>`.
 - The pool is told the addresses but not the keys, and assigns at most 3 workers, so list addresses too when the pool has more workers than yours.
 
