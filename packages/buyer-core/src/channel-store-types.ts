@@ -116,8 +116,8 @@ export interface StoredChannelServiceTotal {
  * backing store.
  */
 export interface BuyerChannelStore {
-  /** `merge`, given under a total budget, returns the channel to store instead. It runs as `admit` of `commitAuthorization` does. */
-  upsertChannel(channel: StoredChannel, merge?: (channel: StoredChannel) => StoredChannel): void;
+  /** `admit`, given under a total budget, is as for `commitAuthorization`. */
+  upsertChannel(channel: StoredChannel, admit?: (channel: StoredChannel) => StoredChannel | null): void;
   getChannel(sessionId: string): StoredChannel | null;
   getActiveChannelByPeerAndBuyer(
     peerId: string,
@@ -154,14 +154,14 @@ export interface BuyerChannelStore {
    * without an asynchronous durability boundary may omit this method.
    *
    * `admit`, given under a total budget, returns the channel to store instead,
-   * or throws. It reads this store, so it runs inside the transaction that
-   * writes, with no other writer of the same data in between. When it returns
-   * another `authMax`, the stored service totals belong to that and stay.
+   * or null to store nothing, or throws. It reads this store, so it runs inside
+   * the transaction that writes, with no other writer of the same data in
+   * between.
    */
   commitAuthorization?(
     channel: StoredChannel,
     services?: readonly SpendingAuthServiceMetadata[],
-    admit?: (channel: StoredChannel) => StoredChannel,
+    admit?: (channel: StoredChannel) => StoredChannel | null,
   ): void | Promise<void>;
   /**
    * Durability barrier, awaited after a signed authorization is persisted and

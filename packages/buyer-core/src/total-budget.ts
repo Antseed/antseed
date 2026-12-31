@@ -13,32 +13,8 @@ export type BudgetChannelReader = Pick<ChannelsClient, 'getSession' | 'getFinali
 /** Gives back what was claimed. Calling it again does nothing. */
 export type ReleaseClaim = () => void;
 
-/**
- * `channel` as it is to be stored over `stored`, so that a stale copy or a
- * replay hides nothing signed before, and revives no retired channel: with the
- * highest reserve and the last deadline either of them knows of, and with the
- * stored spend when that is higher. The other reserve fields are what can be
- * replayed, and a replay of the opening lowers them on purpose.
- */
-function mergeOver(stored: StoredChannel | null, channel: StoredChannel): StoredChannel {
-  const highest = maxOf([channel, stored].flatMap((row) => (row ? reservesOf(row) : [])));
-  return {
-    ...channel,
-    ...(stored && BigInt(stored.authMax || '0') > BigInt(channel.authMax || '0') ? {
-      authMax: stored.authMax,
-      latestBuyerSig: stored.latestBuyerSig,
-      latestSpendingAuthSig: stored.latestSpendingAuthSig,
-      latestMetadata: stored.latestMetadata,
-      workerCreditDue: stored.workerCreditDue,
-      tokensDelivered: stored.tokensDelivered,
-      previousConsumption: stored.previousConsumption,
-      requestCount: stored.requestCount,
-    } : {}),
-    ...(stored && stored.status !== CHANNEL_STATUS.ACTIVE ? { status: stored.status, settledAt: stored.settledAt, settledAmount: stored.settledAmount } : {}),
-    deadline: Math.max(channel.deadline, stored?.deadline ?? 0),
-    ...(highest > 0n ? { highestReserveAmount: highest.toString() } : {}),
-  };
-}
+/** The fields one operation writes, from the channel as it is stored now. Null when that makes the operation stale. */
+export type ChannelUpdate = (stored: StoredChannel) => Partial<StoredChannel> | null;
 
 /**
  * The optional cap on what one buyer wallet's channels may cost in total
@@ -119,27 +95,32 @@ export class TotalBudget {
   }
 
   /**
-   * `channel` as it is to be stored, once what it holds is signed and before
-   * that is sent. Claims are known to this buyer only: another one with this
-   * wallet on the same store may have stored a channel since. Throws when an
-   * amount signed for the first time no longer fits, or when the channel was
-   * retired meanwhile. What the chain says was reserved is stored whatever it is.
+   * The row to store for `channel`: a new one as it is, a stored one with only
+   * what `update` changes, so that nothing another process stored meanwhile is
+   * undone. Claims are known to this buyer only, so an amount signed for the
+   * first time is checked again here, before it is sent. What the chain says
+   * was reserved is stored whatever it is. Null when `update` is stale. Throws
+   * when the amount no longer fits or, with `live`, the channel was retired.
    */
-  admit(channel: StoredChannel): StoredChannel {
+  admit(channel: StoredChannel, update: ChannelUpdate, live = true): StoredChannel | null {
     const stored = this._stored(channel.sessionId);
-    if (stored && stored.status !== CHANNEL_STATUS.ACTIVE) {
+    if (live && stored && stored.status !== CHANNEL_STATUS.ACTIVE) {
       throw buyerFault(`Channel ${channel.sessionId.slice(0, 18)}... was retired while a payment on it was being signed`, 'buyer-session-state');
     }
-    const signed = { reserve: BigInt(channel.reserveMaxAmount ?? '0'), spend: BigInt(channel.authMax || '0') };
+    const fields = stored ? update(stored) : null;
+    if (stored && !fields) return null;
+    const row: StoredChannel = stored ? { ...stored, ...fields } : channel;
+    const signed = { reserve: BigInt(row.reserveMaxAmount ?? '0'), spend: BigInt(row.authMax || '0') };
     for (const limit of ['reserve', 'spend'] as const) {
-      if (!stored || signed[limit] > this._costOf(stored, limit)) this._assertFits(limit, channel.sessionId, signed[limit]);
+      if (!stored || signed[limit] > this._costOf(stored, limit)) this._assertFits(limit, row.sessionId, signed[limit]);
     }
-    return mergeOver(stored, channel);
-  }
-
-  /** `channel` as it is to be stored when nothing new is signed in it. Never refused. */
-  merge(channel: StoredChannel): StoredChannel {
-    return mergeOver(this._stored(channel.sessionId), channel);
+    // A replay of the opening lowers the other reserve fields on purpose; what was signed before can still land.
+    const highest = maxOf([row, ...(stored ? [stored] : [])].flatMap(reservesOf));
+    return {
+      ...row,
+      deadline: Math.max(row.deadline, stored?.deadline ?? 0),
+      ...(highest > 0n ? { highestReserveAmount: highest.toString() } : {}),
+    };
   }
 
   private _stored(channelId: string): StoredChannel | null {

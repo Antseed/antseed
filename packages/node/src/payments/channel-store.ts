@@ -89,7 +89,7 @@ export class ChannelStore {
     receipt: Omit<StoredReceipt, 'id'>,
   ) => void;
   private readonly _replaceServiceTotalsTxn: (sessionId: string, totals: StoredChannelServiceTotal[]) => void;
-  private readonly _commitAuthorizationTxn: Database.Transaction<(channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel) => void>;
+  private readonly _commitAuthorizationTxn: Database.Transaction<(channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel | null) => void>;
   private readonly _endChannelWithNoticeTxn: (
     sessionId: string,
     status: ChannelStatus,
@@ -169,11 +169,11 @@ export class ChannelStore {
     };
     this._replaceServiceTotalsTxn = this._db.transaction(replaceServiceTotals);
     this._commitAuthorizationTxn = this._db.transaction(
-      (channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel) => {
+      (channel: StoredChannel, totals: StoredChannelServiceTotal[], admit?: (channel: StoredChannel) => StoredChannel | null) => {
         const row = admit ? admit(channel) : channel;
+        if (!row) return;
         this._writeChannel(row);
-        // Totals belong to the spend they were signed with: `admit` may have kept a higher one.
-        if (row.authMax === channel.authMax) replaceServiceTotals(channel.sessionId, totals);
+        replaceServiceTotals(channel.sessionId, totals);
       },
     );
     this._endChannelWithNoticeTxn = this._db.transaction(
@@ -359,10 +359,13 @@ export class ChannelStore {
 
   // ── Channel CRUD ──────────────────────────────────────────────
 
-  /** With `merge`, what it returns is stored. It reads this store, in the transaction that writes. */
-  upsertChannel(channel: StoredChannel, merge?: (channel: StoredChannel) => StoredChannel): void {
-    if (merge) this._db.transaction(() => { this._writeChannel(merge(channel)); }).immediate();
-    else this._writeChannel(channel);
+  /** With `admit`, what it returns is stored, if anything. It reads this store, in the transaction that writes. */
+  upsertChannel(channel: StoredChannel, admit?: (channel: StoredChannel) => StoredChannel | null): void {
+    if (!admit) return this._writeChannel(channel);
+    this._db.transaction(() => {
+      const row = admit(channel);
+      if (row) this._writeChannel(row);
+    }).immediate();
   }
 
   private _writeChannel(channel: StoredChannel): void {
@@ -764,7 +767,7 @@ export class ChannelStore {
   commitAuthorization(
     channel: StoredChannel,
     services: readonly SpendingAuthServiceMetadata[] = [],
-    admit?: (channel: StoredChannel) => StoredChannel,
+    admit?: (channel: StoredChannel) => StoredChannel | null,
   ): void {
     const updatedAt = Date.now();
     const totals = this._metadataTotals(services).map((total) => ({
