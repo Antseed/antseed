@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Wallet } from 'ethers';
 import { toPeerId } from '@antseed/protocol';
+import { ZERO_METADATA } from '@antseed/protocol/signatures';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { CHANNEL_STATUS, type BuyerChannelStore, type StoredChannel } from './channel-store-types.js';
@@ -19,6 +20,7 @@ function memoryChannelStore(): BuyerChannelStore {
         c.peerId === peerId && c.role === role && c.buyerEvmAddr === buyer && c.status === CHANNEL_STATUS.ACTIVE) ?? null,
     getActiveChannelsByBuyer: () => [],
     replaceMetadataServiceTotals: () => {},
+    getChannelMetadata: () => ({ ...ZERO_METADATA }),
   } as unknown as BuyerChannelStore;
 }
 

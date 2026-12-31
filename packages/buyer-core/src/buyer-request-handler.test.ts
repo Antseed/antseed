@@ -6,6 +6,7 @@ import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './i
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
 import { WORKER_E2E_CAPABILITY, WORKER_REASSIGN_CODE, WORKER_UNAVAILABLE_STATUS, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
+import { ZERO_METADATA } from '@antseed/protocol/signatures';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
@@ -2248,7 +2249,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         const { handler, bpm, store, sendProxyRequest } = realPayments(config, workerE2E);
         const peer = workerE2E ? { ...pricedPeer, capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('openai')] } : pricedPeer;
         let row: unknown = null;
-        Object.assign(store, { getActiveChannelByPeerAndBuyer: () => row, getChannel: () => row, upsertChannel: (next: unknown) => { row = next; }, replaceMetadataServiceTotals: vi.fn() });
+        Object.assign(store, { getActiveChannelByPeerAndBuyer: () => row, getChannel: () => row, upsertChannel: (next: unknown) => { row = next; }, replaceMetadataServiceTotals: vi.fn(), getChannelMetadata: () => ({ ...ZERO_METADATA }) });
         const mux = { sendSpendingAuth: vi.fn() } as never;
         const channelId = await bpm.authorizeSpending(pricedPeer.peerId, mux, 10_000n, tokenPrice);
         await bpm.handleAuthAck(pricedPeer.peerId, { channelId });
