@@ -953,7 +953,7 @@ type PeerDispatchResult =
      * buyer already retried it on that seller (`isChannelReserveInFlight`): never retried there again.
      */
     reserveInFlight?: boolean
-    /** With `emptyAnswer`: the buyer may pay for it, so no busy seller is asked after it. */
+    /** With `emptyAnswer`: the buyer may pay for it, so nobody is asked after it. */
     billed?: boolean
     /** The seller says it left its retries of an upstream 429 to the buyer, on that 429 or on the 503 that stands for it. */
     rateLimitRetriesSkipped?: boolean
@@ -6020,6 +6020,7 @@ export class BuyerProxy {
               mayBeCharged,
               // The 402 is kept for a seller asked again, not for one first asked after it.
               holdsReply: heldReply !== null || (fundingRefusal !== null && peerAttempt > 0),
+              keepsRefusal: fundingRefusal !== null,
               retryWaiting: queue.hasRetry(),
               handlesRateLimit,
               // With another seller to fall back on, don't wait far longer than
@@ -6570,6 +6571,7 @@ export class BuyerProxy {
       failedReply = null,
       mayBeCharged = false,
       holdsReply = false,
+      keepsRefusal = false,
       retryWaiting = false,
       handlesRateLimit = false,
       attemptTimeoutMs = null,
@@ -6585,6 +6587,8 @@ export class BuyerProxy {
       mayBeCharged?: boolean
       /** The caller has another seller's reply for the client: a buffered empty answer is returned to it, not sent, but not one that is only empty once translated. */
       holdsReply?: boolean
+      /** The caller has the buyer's own 402, or a newer error, for the client: nobody is asked after an empty answer the seller may charge for. */
+      keepsRefusal?: boolean
       /** A busy seller waits for its retry: a buffered client error, or an empty answer that costs nothing, is returned to the caller, not sent, but not one that is only empty once translated. */
       retryWaiting?: boolean
       /** Tell the seller to return an upstream 429 at once: the buyer then asks another one. */
@@ -6654,7 +6658,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       { response, modelNotFound, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty, reserveInFlight, rateLimitRetriesSkipped }: PreparedClientResponse,
-      { sellerReply, telemetry, latencyMs, sellerMs, responseFault, isVideo }: {
+      { sellerReply, telemetry, latencyMs, sellerMs, responseFault, isVideo, discardedStream = false }: {
         /** All of the seller's own reply, before any translation: what it may charge for. */
         sellerReply: SerializedHttpResponse
         telemetry: ResponseTelemetry
@@ -6663,6 +6667,8 @@ export class BuyerProxy {
         sellerMs: number | null
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
+        /** A stream without a byte that the client does not get: no success for its seller. */
+        discardedStream?: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
@@ -6686,7 +6692,7 @@ export class BuyerProxy {
       // A busy seller waiting for its retry is asked whether or not the one comparison seller was, but
       // after an empty answer only when the seller cannot charge for it.
       const anotherSeller = extraAttempt || retryWaiting
-      const billed = noAnswer && (retryWaiting || holdsReply) && mayChargeForResponse(selectedPeer, requestForPeer, sellerReply)
+      const billed = noAnswer && (retryWaiting || holdsReply || keepsRefusal) && mayChargeForResponse(selectedPeer, requestForPeer, sellerReply)
       const asksBusySeller = retryWaiting && !billed
       const retryEmptyAnswer = emptyAutoRoutedAnswer && (retryWaiting ? asksBusySeller : extraAttempt)
       // The seller may have charged for a 2xx that said it failed: only after an empty one is another seller asked.
@@ -6707,7 +6713,7 @@ export class BuyerProxy {
           ...(rateLimitRetriesSkipped ? { rateLimitRetriesSkipped: true } : {}),
         }
       }
-      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !discardedStream && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       // Nothing for the client, while a busy seller can still answer or another seller's reply is kept.
@@ -7084,7 +7090,16 @@ export class BuyerProxy {
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
-        if (router && responseFault !== 'buyer') {
+        const sellerReply = { ...response, body: fullBody() }
+        // A stream that ended before its first byte: the client has nothing of it yet, so while there is
+        // another reply or a busy seller for it, this counts as any other reply with no body.
+        const unsentBodiless = streamedOk && !res.headersSent && isBodilessCompletion(responseForClient.statusCode, sellerReply.body, requestForPeer.path)
+          && (holdsReply || retryWaiting || failedReply !== null)
+        // The client gets none of it, unless only a busy seller could answer instead and this one may charge:
+        // it then says nothing of its seller, good or bad.
+        const discardedStream = unsentBodiless
+          && (holdsReply || failedReply !== null || !mayChargeForResponse(selectedPeer, requestForPeer, sellerReply))
+        if (router && responseFault !== 'buyer' && !discardedStream) {
           router.onResult(selectedPeer, {
             success: !modelNotFound && interruptionReason === null && !noAnswerFailure && !failedAnswer
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
@@ -7097,14 +7112,10 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null || discardedStream },
           )
         }
 
-        // A stream that ended before its first byte: the client has nothing of it yet, so while there is
-        // another reply or a busy seller for it, this counts as any other reply with no body.
-        const unsentBodiless = streamedOk && !res.headersSent && isBodilessCompletion(responseForClient.statusCode, fullBody(), requestForPeer.path)
-          && (holdsReply || retryWaiting || failedReply !== null)
         if (started && !unsentBodiless) {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
@@ -7138,7 +7149,7 @@ export class BuyerProxy {
 
         // Nothing sent yet — check if retryable
         return finishBufferedResponse(prepared, {
-          sellerReply: { ...response, body: fullBody() }, telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), responseFault, isVideo: false,
+          sellerReply, telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), responseFault, isVideo: false, discardedStream,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null

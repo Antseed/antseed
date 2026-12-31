@@ -1479,18 +1479,71 @@ for (const stream of [false, true]) {
   }
 }
 
+const allowance = encodeFreeTierCapabilities(
+  { base: { maxRequestsPerAddress: 5, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 1_000_000, multiplier: 1 }] },
+  'gpt-5',
+)
+type FirstEmpty = { busyFirst?: boolean; kind?: 'chat' | 'responses' | 'failed'; price?: number; covered?: boolean; next: 'paid' | 'free down' }
+for (const stream of [false, true]) {
+  for (const [name, { busyFirst = false, kind = 'chat', price = 3, covered = false, next }, expected] of [
+    ['a busy seller and a paid one left', { busyFirst: true, next: 'paid' }, { status: 402, retry: 'false', asked: ['busy', 'unfunded', 'empty'] }],
+    ['a busy seller and a free one left that is down', { busyFirst: true, next: 'free down' }, { status: 402, retry: 'false', asked: ['busy', 'unfunded', 'empty'] }],
+    ['a paid seller left', { next: 'paid' }, { status: 402, retry: 'false', asked: ['unfunded', 'empty'] }],
+    ['a translated answer', { kind: 'responses', next: 'paid' }, { status: 402, retry: 'false', asked: ['unfunded', 'empty'] }],
+    ['a translated answer that says it failed', { kind: 'failed', next: 'paid' }, { status: 402, retry: 'false', asked: ['unfunded', 'empty'] }],
+    ['an answer its free allowance covers', { covered: true, next: 'paid' }, { status: 200, retry: null, asked: ['unfunded', 'empty', 'next'] }],
+    ['an answer from a free seller', { price: 0, next: 'paid' }, { status: 200, retry: null, asked: ['unfunded', 'empty', 'next'] }],
+  ] as [string, FirstEmpty, { status: number; retry: string | null; asked: string[] }][]) {
+    test(`gateway-policy automatic routing: after the buyer's 402, an empty answer of a seller first asked then ends the request if it may be charged for: ${name} (stream=${stream})`, async (t) => {
+      const sellers = {
+        ...(busyFirst ? { busy: makePeer('a', { input: 1, output: 1, trust: 95 }) } : {}),
+        unfunded: makePeer('b', { input: 2, output: 2, trust: 90 }),
+        empty: makePeer('c', { input: price, output: price, trust: 85, capabilities: allowance }),
+        next: next === 'paid' ? makePeer('d', { input: 3, output: 3, trust: 80, capabilities: allowance }) : makePeer('d', { input: 0, output: 0, trust: 80 }),
+      }
+      if (kind !== 'chat') sellers.empty.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-responses'] } } }
+      const h = await startHarness(t, Object.values(sellers))
+      ;(h.proxy as any)._node.getActiveBuyerChannels = () => [sellers.empty, sellers.next].map(({ peerId }) => ({ peerId, live: true }))
+      const asked: string[] = []
+      const answer = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+        const seller = Object.entries(sellers).find(([, { peerId }]) => peerId === peer.peerId)![0]
+        asked.push(seller)
+        if (seller === 'busy') return freeReply(request, 429)
+        if (seller === 'unfunded') return unfunded402(request)
+        if (seller === 'next') return freeReply(request, next === 'paid' ? 200 : 503)
+        const empty = kind === 'chat'
+          ? { choices: [{ message: { role: 'assistant', content: '' } }], usage: { prompt_tokens: 1_000, completion_tokens: 0 } }
+          : { id: 'resp_1', output: [], usage: { input_tokens: 1_000, output_tokens: 0 }, ...(kind === 'failed' ? { status: 'failed', error: { code: 'server_error', message: 'failed' } } : { status: 'completed' }) }
+        return {
+          requestId: request.requestId, statusCode: 200,
+          headers: { 'content-type': 'application/json', ...(covered ? { 'x-antseed-free-tier': 'covered' } : {}) },
+          body: Buffer.from(JSON.stringify(empty)),
+        }
+      }
+      ;(h.proxy as any)._node.sendRequest = answer
+      ;(h.proxy as any)._node.sendRequestStream = answer
+      const res = await longChat(h, { stream }, withPolicy({ sort: 'trust' }))
+      assert.deepEqual({ status: res.status, retry: res.headers.get('x-should-retry'), asked }, expected)
+    })
+  }
+}
+
 for (const [name, { first, second, body }, expected] of [
-  ['gives way to the buyer\'s 402', { first: [429, 'stream'], second: [402], body: '' }, { status: 402, asked: ['first', 'second', 'first'], routed: false }],
-  ['gives way to a busy seller\'s answer', { first: [429, 200], second: ['stream'], body: '' }, { status: 200, asked: ['first', 'second', 'first'], routed: true }],
-  ['is the answer when there is no other', { first: ['stream'], second: [], body: '' }, { status: 200, asked: ['first'], routed: true }],
-  ['is not taken back once it sent a byte', { first: [429, 'stream'], second: [402], body: 'data: {"choices":[{"delta":{}}]}\n\n' }, { status: 200, asked: ['first', 'second', 'first'], routed: true }],
-] as [string, { first: (FreeReply | 'stream')[]; second: (FreeReply | 'stream')[]; body: string }, { status: number; asked: string[]; routed: boolean }][]) {
+  ['gives way to the buyer\'s 402', { first: [429, 'stream'], second: [402], body: '' }, { status: 402, asked: ['first', 'second', 'first'], routed: false, credited: [] }],
+  ['gives way to a busy seller\'s answer', { first: [429, 200], second: ['stream'], body: '' }, { status: 200, asked: ['first', 'second', 'first'], routed: true, credited: ['first'] }],
+  ['is the answer when there is no other', { first: ['stream'], second: [], body: '' }, { status: 200, asked: ['first'], routed: true, credited: ['first'] }],
+  ['is not taken back once it sent a byte', { first: [429, 'stream'], second: [402], body: 'data: {"choices":[{"delta":{}}]}\n\n' }, { status: 200, asked: ['first', 'second', 'first'], routed: true, credited: [] }],
+] as [string, { first: (FreeReply | 'stream')[]; second: (FreeReply | 'stream')[]; body: string }, { status: number; asked: string[]; routed: boolean; credited: string[] }][]) {
   test(`gateway-policy automatic routing: a stream that ends without an answer ${name}`, async (t) => {
     const price = second[0] === 402 ? 1 : 0
     const sellers = { first: makePeer('e', { input: 0, output: 0, trust: 95 }), second: makePeer('a', { input: price, output: price, trust: 90 }) }
     const h = await startHarness(t, second.length > 0 ? Object.values(sellers) : [sellers.first])
     const left = { first: [...first], second: [...second] }
     const asked: string[] = []
+    const routerSuccesses: string[] = []
+    ;(h.proxy as any)._node.router.onResult = (peer: PeerInfo, { success }: { success: boolean }) => {
+      if (success) routerSuccesses.push(peer.peerId === sellers.first.peerId ? 'first' : 'second')
+    }
     ;(h.proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: any) => {
       const seller = peer.peerId === sellers.first.peerId ? 'first' : 'second'
       asked.push(seller)
@@ -1504,8 +1557,13 @@ for (const [name, { first, second, body }, expected] of [
       return { ...start, body: Buffer.from(body) }
     }
     const res = await longChat(h, { stream: true }, withPolicy({ sort: 'trust' }))
-    assert.deepEqual({ status: res.status, asked, routed: res.headers.has(ROUTE_SELECTION_HEADER) }, expected)
-    if (first.includes('stream') && expected.status === 200) assert.equal(await res.text(), body)
+    const text = await res.text()
+    // A success gives a seller a first-token time, too.
+    const credited = Object.entries(sellers).filter(([, { peerId }]) => (sellerStats(h.proxy, peerId, 'gpt-5')?.firstTokenMs ?? null) !== null).map(([seller]) => seller)
+    assert.deepEqual({ status: res.status, asked, routed: res.headers.has(ROUTE_SELECTION_HEADER), credited }, expected)
+    // What reached the client counts for the router as before.
+    if (body === '') assert.deepEqual(routerSuccesses, expected.credited)
+    if (first.includes('stream') && expected.status === 200) assert.equal(text, body)
   })
 }
 

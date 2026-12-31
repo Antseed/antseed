@@ -847,6 +847,59 @@ describe('HttpRelay', () => {
           expect(lastCalls).toBe(2);
         });
 
+        describe('when the last upstream sends its answer as an event stream', () => {
+          /** A first backup whose 429 ends 15 ms after `last` called `sent`, and whether the relay had closed it by then. */
+          const race = async (last: (sent: () => void) => RequestListener) => {
+            let endBackup = (): void => {};
+            let cut = false;
+            const answer = await answerFrom([
+              stalls(429),
+              (_req, res) => {
+                res.writeHead(429, { 'retry-after': '3' });
+                res.write('backup ');
+                endBackup = () => {
+                  cut = res.destroyed;
+                  res.end('limited');
+                };
+              },
+              last(() => { setTimeout(() => { endBackup(); }, 15); }),
+            ]);
+            return { answer, cut };
+          };
+          const events = { 'content-type': 'text/event-stream', 'retry-after': '12' };
+
+          it('is the first backup\'s when only the headers of a 503 came before it', async () => {
+            let calls = 0;
+            expect(await race((sent) => (_req, res) => {
+              calls += 1;
+              res.writeHead(503, events);
+              if (calls === 1) {
+                res.end();
+                return;
+              }
+              res.flushHeaders();
+              sent();
+            })).toEqual({ answer: firstBackup, cut: false });
+          });
+
+          it('is the first backup\'s when only the headers of the last upstream\'s own 429 came before it', async () => {
+            expect(await race((sent) => (_req, res) => {
+              res.writeHead(429, events).flushHeaders();
+              sent();
+            })).toEqual({ answer: firstBackup, cut: false });
+          });
+
+          it.each([[200], [400]])('gives way at once to a %i', async (status) => {
+            const { answer } = await race(() => (_req, res) => { res.writeHead(status, events).end('data: {}\n\n'); });
+            expect(answer).toMatchObject({ status, skipped: undefined, retryAfter: '12' });
+          });
+
+          it('gives way to a 503 that is whole while every held body stalls', async () => {
+            const { answer } = await race(() => (_req, res) => { res.writeHead(503, events).end('event: error\ndata: {}\n\n'); });
+            expect(answer).toMatchObject({ status: 503, skipped: undefined, retryAfter: '12' });
+          });
+        });
+
         it.each(['application/json', 'text/event-stream'])('is the first backup\'s at once when the last upstream\'s own 429 stalls (%s)', async (type) => {
           expect(await answerFrom([
             stalls(429),

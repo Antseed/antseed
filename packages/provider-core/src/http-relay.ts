@@ -382,7 +382,7 @@ export class HttpRelay {
     // The 429s whose retries were left to the buyer: the first one read whole is the answer when no other
     // upstream serves. Their bodies are read while the others are tried, within one limit, and never waited
     // for: until one is whole, the last upstream's failure goes out.
-    const held429s: UpstreamAttempt[] = [];
+    const held429s = new Set<UpstreamAttempt>();
     const heldBudget = { bytesLeft: MAX_HELD_BODY_BYTES };
     let whole429: UpstreamAttempt | undefined;
     let announceWhole429 = (): void => {};
@@ -391,14 +391,17 @@ export class HttpRelay {
       for (const held of held429s) if (held !== except) held.dispose();
     };
     const holdSkipped429 = (held: UpstreamAttempt): void => {
-      held429s.push(held);
+      held429s.add(held);
       readUpstreamBody(held, heldBudget).then((body) => {
         if (whole429) return;
         held.body = body;
         whole429 = held;
         dispose429s(held);
         announceWhole429();
-      }, () => { held.dispose(); });
+      }, () => {
+        held429s.delete(held);
+        held.dispose();
+      });
     };
     const deliverSkipped429 = async (): Promise<boolean> => {
       if (!whole429) return false;
@@ -440,7 +443,8 @@ export class HttpRelay {
           // Only the last upstream's failure gets here. Its own skipped 429 goes before a held one, if it is whole as soon.
           const failed = FAILOVER_STATUS_CODES.has(attempt.response.status);
           if (failed && !attempt.skipped429Retries && await deliverSkipped429()) return;
-          if (!isStreamingAttempt(attempt) || (attempt.skipped429Retries && whole429)) {
+          // While a held 429 may still be whole first, a failure sent as an event stream is read whole too.
+          if (!isStreamingAttempt(attempt) || (failed && held429s.size > 0)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.
             try {
