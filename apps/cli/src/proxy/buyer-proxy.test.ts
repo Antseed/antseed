@@ -8771,6 +8771,49 @@ function makeTelemetry() {
   return { events, telemetry }
 }
 
+for (const stream of [false, true]) {
+  for (const partial of [false, true]) {
+    test(`buffered chat failure telemetry keeps HTTP 200 and only times delivered output (stream=${stream}, partial=${partial})`, async () => {
+      const { events, telemetry } = makeTelemetry()
+      const { cheap } = makeModelSellers()
+      const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), undefined, priceAndTrustPreferences, undefined, { telemetry })
+      const reply = (id: string) => jsonResponse(id, 200, {
+        ...(partial
+          ? { choices: [{ message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }, { finish_reason: 'error' }] }
+          : { error: { message: 'private upstream message' } }),
+        usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
+      })
+      ;(proxy as any)._node.sendRequest = async (_: PeerInfo, req: SerializedHttpRequest) => reply(req.requestId)
+      ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_, id) => reply(id))
+      const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] }),
+        })
+        assert.equal(res.status, 200)
+        await res.text()
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+        await telemetry.close()
+      }
+      for (const name of ['buyer_seller_attempt', 'buyer_request_finished']) {
+        const props = events.find((event) => event.event === name)?.properties
+        assert.equal(props?.['outcome'], 'failed')
+        assert.equal(props?.['failure_reason'], 'upstream_error')
+        assert.equal(props?.['http_status'], 200)
+        assert.equal(props?.['seller_ttft_ms'] !== undefined, partial)
+        if (name === 'buyer_seller_attempt') assert.equal(props?.['empty_answer'], !partial)
+        else assert.equal(props?.['ttft_ms'] !== undefined, partial)
+        assert.equal(props?.['input_tokens'], undefined)
+      }
+      assert.ok(!JSON.stringify(events).includes('private upstream message'))
+    })
+  }
+}
+
 for (const extraSeller of [false, true]) {
   test(`a 200 that became an error for a streaming client gives telemetry no first token${extraSeller ? ', nor does the extra seller\'s empty 200' : ''}`, async () => {
     const { events, telemetry } = makeTelemetry()

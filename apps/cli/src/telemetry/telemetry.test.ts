@@ -1060,6 +1060,23 @@ test('an error answered straight to the client keeps what its text says, on the 
   }
 })
 
+test('a buffered chat error stays with its seller after fallback', () => {
+  const trace = new RequestTrace(0, true)
+  trace.noteAttempt(SECRET_PEER, 0)
+  trace.noteAnswered(5, 200, false, {
+    body: Buffer.from('{"error":{"message":"down"}}'),
+    buyerFault: false,
+    chat: { chatFailed: true, hasAnswer: false },
+  })
+  trace.noteAttemptResult({ done: true, outcome: 'completed' }, 200, 6)
+  trace.noteAttempt(SECRET_PEER.replace(/.$/, 'b'), 10)
+  trace.noteAnswered(15, 200)
+  const props = trace.finish(200, false, 20)!
+  assert.equal(props.outcome, 'success')
+  assert.equal(props['ttft_ms'], 15)
+  assert.deepEqual(attemptEventProperties(trace).map((attempt) => attempt['failure_reason']), ['upstream_error', 'none'])
+})
+
 test('an earlier seller\'s error text is not the next attempt\'s', () => {
   const trace = new RequestTrace(0, true)
   trace.noteAttempt(SECRET_PEER, 0)

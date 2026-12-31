@@ -6438,7 +6438,7 @@ export class BuyerProxy {
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: ReturnType<typeof createStreamingAdapter> = null
-    let nativeChatEmpty: boolean | undefined
+    let nativeChat: ReturnType<typeof readAnswerBody> | undefined
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
@@ -6464,7 +6464,7 @@ export class BuyerProxy {
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
       const recognizedEmptyAnswer = !isVideo && (
-        adaptedNoAnswer ?? nativeChatEmpty ?? (response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body))
+        adaptedNoAnswer ?? nativeChat?.isEmpty ?? (response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body))
       )
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
@@ -6666,9 +6666,8 @@ export class BuyerProxy {
       // existing empty-answer retry policy separate from whether the seller succeeded.
       if (allowTranslation && !adaptResponse && requestProtocol === 'openai-chat-completions'
         && prepared.statusCode >= 200 && prepared.statusCode < 300) {
-        const reading = readAnswerBody(prepared.headers['content-type'], prepared.body, true)
-        nativeChatEmpty = reading.isEmpty
-        failedAnswer = reading.chatFailed === true
+        nativeChat = readAnswerBody(prepared.headers['content-type'], prepared.body, true)
+        failedAnswer = nativeChat.chatFailed === true
       }
       prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
       prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
@@ -6798,6 +6797,7 @@ export class BuyerProxy {
           traceFor(res)?.noteAnswered(finishedAt, responseForClient.statusCode, freeTierRefusal !== null, {
             body: responseForClient.body,
             buyerFault: responseFaultAttribution(responseForClient) === 'buyer',
+            chat: nativeChat,
           })
         }
         const latencyMs = finishedAt - startTime
@@ -6948,6 +6948,7 @@ export class BuyerProxy {
         traceFor(res)?.noteAnswered(Date.now(), response.statusCode, freeTierRefusal !== null, {
           body: response.body,
           buyerFault: responseFaultAttribution(response) === 'buyer',
+          chat: nativeChat,
         })
 
         log(`Response: ${response.statusCode} (${latencyMs}ms, ${response.body.length} bytes)`)
