@@ -47,6 +47,14 @@ function writeCollapsedSections(keys: ReadonlySet<string>): void {
   }
 }
 
+/** What a chat used: its tokens, with its cost only when that is known. */
+function usageLabel(conv: ConvRecord): string {
+  const totalTokens = Number(conv.totalTokens) || 0;
+  if (totalTokens <= 0) return '';
+  const tokens = formatCompactTokens(totalTokens);
+  return typeof conv.totalEstimatedCostUsd === 'number' ? `$${formatUsdcAmount(conv.totalEstimatedCostUsd)}/${tokens}` : `${tokens} tokens`;
+}
+
 function formatChatTime(timestamp: unknown): string {
   const ts = Number(timestamp);
   if (!ts || ts <= 0) return 'n/a';
@@ -241,11 +249,7 @@ function ConversationRow({
   const isActive = id === activeConvId;
   const needsApproval = approvalConvIds.has(id);
   const isRunning = sendingConvIds.has(id);
-  const totalCost = Number(conv.totalEstimatedCostUsd) || 0;
-  const totalTokens = Number(conv.totalTokens) || 0;
-  const costLabel = totalTokens > 0
-    ? `$${formatUsdcAmount(totalCost)}/${formatCompactTokens(totalTokens)}`
-    : '';
+  const costLabel = usageLabel(conv);
   const modelLabel = modelName(conv.service, modelLabelById);
   const timeLabel = formatChatTime(updatedAt(conv));
   const pinned = Number(conv.pinnedAt) > 0;
@@ -311,7 +315,7 @@ function ConversationRow({
   );
 }
 
-function ChatSearchModal({
+export function ChatSearchModal({
   conversations,
   activeConvId,
   sendingConvIds,
@@ -391,11 +395,7 @@ function ChatSearchModal({
               const id = getConversationId(conv);
               const title = String(conv.title || 'Untitled chat');
               const serviceLabel = modelName(conv.service, modelLabelById);
-              const totalCost = Number(conv.totalEstimatedCostUsd) || 0;
-              const totalTokens = Number(conv.totalTokens) || 0;
-              const costLabel = totalTokens > 0
-                ? `$${formatUsdcAmount(totalCost)}/${formatCompactTokens(totalTokens)}`
-                : '';
+              const costLabel = usageLabel(conv);
               const timeLabel = formatChatTime(updatedAt(conv));
               const isActive = id === activeConvId;
               const isRunning = sendingConvIds.has(id);

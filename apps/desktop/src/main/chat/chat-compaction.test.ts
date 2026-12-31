@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { UserMessage } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
 
-import { replyLimit } from './chat-compaction.js';
+import { planSummary, replyLimit } from './chat-compaction.js';
 
 const user = (tokens: number): UserMessage => ({ role: 'user', content: 'a'.repeat(tokens * 4), timestamp: 1 });
 const reply = (stopReason: string, tokens: number) => ({ role: 'assistant', content: [{ type: 'text', text: 'a'.repeat(tokens * 4) }], stopReason });
@@ -24,4 +24,40 @@ test('after a summary, the reply is as long as what is sent leaves room for', ()
   assert.equal(replyLimit(session(summary, user(42_999), reply('toolUse', 5_000))), 64_000 - Math.ceil(53_000 * 1.05));
   // Never none, also when nothing is left.
   for (const tokens of [55_000, 90_000]) assert.equal(replyLimit(session(summary, user(tokens))), 1_024);
+});
+
+/** A chat of these messages, on a window of 32,000 tokens with replies of up to 16,000, that keeps 8,000. */
+const chat = (messages: unknown[], lastSummary?: number) => {
+  const entries = messages.map((message, n) => ({ type: 'message', id: `${n}`, message }));
+  if (lastSummary) entries.unshift({ type: 'compaction', id: 'c', summary: 'a'.repeat(lastSummary * 4), firstKeptEntryId: '0' } as never);
+  return {
+    model: { contextWindow: 32_000, maxTokens: 16_000, input: ['text'] }, messages, agent: { state: { systemPrompt: '', tools: [] } },
+    sessionManager: { getBranch: () => entries }, settingsManager: { getCompactionSettings: () => ({ keepRecentTokens: 8_000 }) },
+  } as unknown as AgentSession;
+};
+
+test('no summary is planned that the model could not read in one request', () => {
+  const next = user(10);
+  // The newest message stays. What comes before it, pi's 500 tokens around it and a summary of 4,000 have to fit.
+  assert.deepEqual(planSummary(chat([user(27_500), user(9_000)]), next), { keepRecentTokens: 9_000, maxTokens: 4_000 });
+  assert.equal(planSummary(chat([user(27_501), user(9_000)]), next), undefined);
+  // With more room, the summary may be longer.
+  assert.equal(planSummary(chat([user(19_500), user(9_000)]), next)?.maxTokens, 32_000 - 20_000 * 1.05);
+  // The last summary is read too.
+  assert.ok(planSummary(chat([user(24_500), user(9_000)], 3_000), next));
+  assert.equal(planSummary(chat([user(24_501), user(9_000)], 3_000), next), undefined);
+  // Leaving less would free room for a full reply, but could not be read: it leaves more.
+  assert.equal(planSummary(chat([user(10_000), user(18_000), user(10)]), next)?.keepRecentTokens, 18_010);
+  // pi gives it only the first 2,000 characters of what a tool answered.
+  const tools = [user(100), reply('toolUse', 10), { role: 'toolResult', content: [{ type: 'text', text: 'a'.repeat(160_000) }] }, reply('stop', 10)];
+  assert.equal(planSummary(chat([...tools, user(9_000)]), next)?.maxTokens, 16_000);
+});
+
+test('the two halves of a split summary are two requests, so each has to fit on its own', () => {
+  // The turn is split at its reply, which stays: 20,000 tokens before it, and 18,000 of its question.
+  assert.equal(planSummary(chat([user(20_000), user(18_000), reply('stop', 9_000)]), user(10))?.maxTokens, 32_000 - Math.ceil(20_500 * 1.05));
+  assert.equal(planSummary(chat([user(2_000), user(27_501), reply('stop', 9_000)]), user(10)), undefined);
+  // With nothing before its question there is one, with the last summary.
+  assert.ok(planSummary(chat([user(24_500), reply('stop', 9_000)], 3_000), user(10)));
+  assert.equal(planSummary(chat([user(24_501), reply('stop', 9_000)], 3_000), user(10)), undefined);
 });

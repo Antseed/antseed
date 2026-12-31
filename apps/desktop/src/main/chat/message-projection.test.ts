@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { Message } from '@mariozechner/pi-ai';
-import { convertPersistedAttachmentPromptToBlocks, convertPiMessagesToUi, deriveUsage, toUsage } from './message-projection.js';
+import { convertPersistedAttachmentPromptToBlocks, convertPiMessagesToUi, deriveCost, deriveUsage, toUsage } from './message-projection.js';
 
 test('uploaded image id tags are hidden from projected user text', () => {
   assert.equal(convertPersistedAttachmentPromptToBlocks('<uploaded-image id="att-2" name="a.png" mime="image/png">'), '');
@@ -45,5 +45,11 @@ test('token counts are read under the names pi gives them, and under those of th
 test('a total counts what was read from and written to the cache', () => {
   const usage = toUsage({ input: 100, output: 10, cacheRead: 600, cacheWrite: 40 });
   const reply: Message = { role: 'assistant', content: [], api: 'openai-completions', provider: 'p', model: 'm', usage, stopReason: 'stop', timestamp: 1 };
-  assert.deepEqual(deriveUsage(convertPiMessagesToUi([reply, reply])), { inputTokens: 200, outputTokens: 20, totalTokens: 1_500 });
+  assert.deepEqual(deriveUsage([reply, reply].map((message, n) => ({ type: 'message', id: `${n}`, parentId: null, timestamp: '', message }))), { inputTokens: 200, outputTokens: 20, totalTokens: 1_500 });
+});
+
+test('a chat has a cost only if one of its replies has', () => {
+  const reply = (estimatedCostUsd?: number) => ({ role: 'assistant' as const, content: '', meta: { totalTokens: 700, estimatedCostUsd } });
+  assert.equal(deriveCost([reply(), reply(0)]), undefined);
+  assert.equal(deriveCost([reply(0.25), reply(), reply(0.5)]), 0.75);
 });

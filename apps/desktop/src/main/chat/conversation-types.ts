@@ -93,7 +93,8 @@ export type AiConversationSummary = {
   updatedAt: number;
   usage: AiUsageTotals;
   totalTokens: number;
-  totalEstimatedCostUsd: number;
+  /** Absent when no reply has a cost: the gateway names none. */
+  totalEstimatedCostUsd?: number;
   workspacePath?: string;
   studioProjectId?: string;
   /** When the chat was pinned (ms); absent when it isn't. */

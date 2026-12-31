@@ -16,7 +16,6 @@ import { GATEWAY_PROVIDER_ID } from './gateway-model.js';
 import { clearLegacySellerPin, sessionServiceId } from './legacy-seller-pin.js';
 import { restoreResponseRoutes } from './response-route.js';
 import {
-  convertAssistantMessageForUi,
   convertPiMessagesToUi,
   deriveCost,
   deriveTitle,
@@ -43,6 +42,7 @@ type CachedSummary = {
 };
 
 function summarizeConversation(conversation: AiConversation): AiConversationSummary {
+  const cost = deriveCost(conversation.messages);
   return {
     id: conversation.id,
     title: conversation.title,
@@ -52,7 +52,7 @@ function summarizeConversation(conversation: AiConversation): AiConversationSumm
     updatedAt: conversation.updatedAt,
     usage: conversation.usage,
     totalTokens: conversation.usage.totalTokens,
-    totalEstimatedCostUsd: deriveCost(conversation.messages),
+    ...(cost === undefined ? {} : { totalEstimatedCostUsd: cost }),
     ...(conversation.workspacePath ? { workspacePath: conversation.workspacePath } : {}),
     ...(conversation.studioProjectId ? { studioProjectId: conversation.studioProjectId } : {}),
   };
@@ -156,7 +156,7 @@ export class PiConversationStore {
     const entries = manager.getBranch();
     const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), entries);
     // Also the replies a summary replaced and the tries that failed: they aren't shown, but their tokens were used all the same.
-    const usage = deriveUsage(entries.flatMap((entry) => (entry.type === 'message' && entry.message.role === 'assistant' ? [convertAssistantMessageForUi(entry.message)] : [])));
+    const usage = deriveUsage(entries);
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
     const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.floor(createdAtRaw) : Date.now();

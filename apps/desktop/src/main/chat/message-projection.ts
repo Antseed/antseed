@@ -11,7 +11,9 @@ import type {
   ToolResultMessage,
   Usage,
 } from '@mariozechner/pi-ai';
+import type { SessionEntry } from '@mariozechner/pi-coding-agent';
 import { isSafeId } from './attachments/store.js';
+import { SUMMARY_USAGE_ENTRY } from './chat-compaction.js';
 import { normalizeOptionalNumber, normalizeTokenCount } from './normalize.js';
 import type {
   AiChatMessage,
@@ -294,32 +296,22 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
   return converted;
 }
 
-export function deriveUsage(messages: AiChatMessage[]): AiUsageTotals {
-  let usage: AiUsageTotals = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
-  for (const message of messages) {
-    if (message.role !== 'assistant') {
-      continue;
-    }
-    usage = mergeUsage(usage, {
-      inputTokens: normalizeTokenCount(message.meta?.inputTokens),
-      outputTokens: normalizeTokenCount(message.meta?.outputTokens),
-      totalTokens: normalizeTokenCount(message.meta?.totalTokens),
-    });
+/** The tokens of every reply and every summary the chat asked for. */
+export function deriveUsage(entries: SessionEntry[]): AiUsageTotals {
+  let total: AiUsageTotals = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  for (const entry of entries) {
+    const used = entry.type === 'message' && entry.message.role === 'assistant' ? entry.message.usage
+      : entry.type === 'custom' && entry.customType === SUMMARY_USAGE_ENTRY ? entry.data : undefined;
+    const { input, output, totalTokens } = toUsage(used);
+    total = mergeUsage(total, { inputTokens: input, outputTokens: output, totalTokens });
   }
-  return usage;
+  return total;
 }
 
-export function deriveCost(messages: AiChatMessage[]): number {
-  return messages.reduce((sum, message) => {
-    if (message.role !== 'assistant') {
-      return sum;
-    }
-    const value = Number(message.meta?.estimatedCostUsd);
-    if (!Number.isFinite(value) || value <= 0) {
-      return sum;
-    }
-    return sum + value;
-  }, 0);
+/** What the replies cost, or undefined when none has a cost. */
+export function deriveCost(messages: AiChatMessage[]): number | undefined {
+  const costs = messages.map((message) => (message.role === 'assistant' ? Number(message.meta?.estimatedCostUsd) : 0)).filter((cost) => Number.isFinite(cost) && cost > 0);
+  return costs.length > 0 ? costs.reduce((sum, cost) => sum + cost, 0) : undefined;
 }
 
 export function deriveTitle(messages: AiChatMessage[]): string {

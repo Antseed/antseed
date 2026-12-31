@@ -6,4 +6,5 @@
 - Desktop: when the model refuses a chat as too long, also in the middle of a reply that uses tools, the chat is summarized and the reply goes on. Before, this happened in the background after the error was shown, and cost a reply nobody saw. If no summary would help, the chat says to choose a model with a larger context window.
 - Desktop: when summarizing fails, the next message still includes the chat's last reply.
 - Desktop: a message that fails at first, for example because the seller is overloaded, and is answered on the automatic retry now shows its reply. Before, it ended with the first error. Words from a try that broke off are gone once a later one answers.
-- Desktop: the tokens a chat has used are now counted, also those of a try that failed. Before, the total was always 0.
+- Desktop: the tokens a chat has used are now counted, also those of its summaries and of a try that failed. Before, the total was always 0. The list of chats and the search show them, and a cost only when it is known.
+- Desktop: a chat is no longer sent for a summary when the model could not read that much at once, for example after a switch to a model with a smaller context window.

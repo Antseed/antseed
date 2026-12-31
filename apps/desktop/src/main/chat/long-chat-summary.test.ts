@@ -90,6 +90,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   /** The longest reply each message asked for. */
   const replyLimits: number[] = [];
   const announced = { ...windows };
+  let reported = 0;
   let summaries = 0;
   let toolRounds = 0;
   const server = createServer(async (req, res) => {
@@ -143,6 +144,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
     if (calls) toolRounds += 1;
+    reported += input + 50;
     res.end([
       chunk({ choices: [{ index: 0, delta: calls
         ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call-${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
@@ -192,6 +194,8 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       .filter((message) => message?.role === 'toolResult').map((message) => message!.content.map((block) => block.text).join('')),
     bodies,
     replyLimits,
+    /** All tokens the seller has reported. */
+    reported: () => reported,
     engine,
     /** As the Telegram bridge sends: without the window's privacy options. */
     send: (question: string) => engine.sendMessageStream(id, question),
@@ -204,10 +208,12 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       replyShown = resolve;
       engine.sendMessageStream(id, question).catch(reject);
     }),
+    /** What the list of chats says it cost. */
+    cost: async () => (await new PiConversationStore().list()).find((chat) => chat.id === id)!.totalEstimatedCostUsd,
     /** Draws an image, then goes back to the text model. */
-    addImage: async () => {
+    addImage: async (meta?: object) => {
       const store = new PiConversationStore();
-      await store.appendImageGeneration(id, 'draw a cat', '<generated-image id="1" mime="image/png" name="cat.png">', 'an-image-model');
+      await store.appendImageGeneration(id, 'draw a cat', '<generated-image id="1" mime="image/png" name="cat.png">', 'an-image-model', meta);
       await store.setModel(id, 'm');
     },
     stop: () => engine.abort(id),
@@ -381,14 +387,51 @@ test('the tokens of a hidden try still count for the chat, also in the list of c
   assert.deepEqual(await chat.usage(), [{ inputTokens, outputTokens, totalTokens }, totalTokens]);
 });
 
-test('a chat counts all tokens it used, also those a summary replaced and cached ones', async (t) => {
+test('a chat counts all tokens it used, also those of a summary, those a summary replaced and cached ones', async (t) => {
   const chat = await longChat(t, { cached: 5_000 });
   assert.equal((await chat.send('question A')).ok, true);
   const before = 20 * 1_010 + 185_050;
   assert.equal((await chat.usage())[1], before);
   assert.equal((await chat.send('question B')).ok, true);
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question B']);
-  assert.deepEqual(await chat.usage(), [{ inputTokens: 20 * 1_000 + 180_000 + 16_000, outputTokens: 20 * 10 + 100, totalTokens: before + 21_050 }, before + 21_050]);
+  // The summary and the reply after it used 21,050 each.
+  const total = before + 2 * 21_050;
+  assert.deepEqual(await chat.usage(), [{ inputTokens: 20 * 1_000 + 180_000 + 2 * 16_000, outputTokens: 20 * 10 + 150, totalTokens: total }, total]);
+  assert.equal(total, 20 * 1_010 + chat.reported());
+});
+
+test('the list of chats names a cost only for a chat with a reply that has one', async (t) => {
+  const chat = await longChat(t, { old: 1 });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.ok((await chat.usage())[1] > 0);
+  assert.equal(await chat.cost(), undefined);
+  await chat.addImage({ estimatedCostUsd: 0.25 });
+  assert.equal(await chat.cost(), 0.25);
+});
+
+test('both halves of a split summary count in the tokens of the chat', async (t) => {
+  const { chat } = await readingChat(t, 4, 12_000, { windows: { m: 64_000 } });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.deepEqual(chat.requests, ['question A', 'question A', 'summary', 'summary', 'question A']);
+  const total = 3 * 1_010 + chat.reported();
+  assert.equal((await chat.usage())[0].totalTokens, total);
+  assert.equal((await chat.usage())[1], total);
+});
+
+test('a chat too long for the model to summarize at once is not sent for a summary', async (t) => {
+  // As after a switch from a model with a larger window: 36,000 tokens before the last question.
+  const chat = await longChat(t, { windows: { m: 32_000 }, old: 5, counted: 45_000 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, false);
+  assert.match(error!, /even with a summary\. Choose a model with a larger context window/);
+  assert.deepEqual(chat.requests, ['question A']);
+});
+
+test('a summary is asked to be short enough for a seller that counts it too', async (t) => {
+  const chat = await longChat(t, { windows: { m: 32_000 }, strict: true, old: 3, sizes: [36_000, 52_000, 36_000], counted: 32_000 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, true, error);
+  assert.deepEqual(chat.requests, ['summary', 'question A']);
 });
 
 test('the words of a try that broke off stay when no later one answers, as do those of a stopped reply', async (t) => {
@@ -563,6 +606,8 @@ test('Stop during the summary sends nothing and keeps the question in the chat',
   await sleep(500);
   assert.deepEqual(chat.requests, ['question A', 'summary']);
   assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A', 'question B']);
+  // The tokens of the stopped summary are not saved late, where they could hide a newer message.
+  assert.doesNotMatch(chat.saved(), /antseed-summary-usage/);
 
   assert.equal((await chat.send('question C')).ok, true);
   assert.deepEqual(chat.requests, ['question A', 'summary', 'summary', 'question C']);

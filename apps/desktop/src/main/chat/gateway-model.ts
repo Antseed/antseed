@@ -6,7 +6,7 @@
  */
 
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
-import type { Model } from '@mariozechner/pi-ai';
+import type { AssistantMessage, Model } from '@mariozechner/pi-ai';
 import type { AgentSession } from '@mariozechner/pi-coding-agent';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
 import type { GatewayEndpoint } from '../gateway/service.js';
@@ -120,6 +120,8 @@ export type GatewayChatModel = (
 ) & {
   /** Also ends every request made with this model (`endedBy` in `gateway-provider.ts`). */
   endedBy?: AbortSignal;
+  /** Gets each reply of this model once it has ended. */
+  replied?: (reply: AssistantMessage) => void;
 };
 
 /**

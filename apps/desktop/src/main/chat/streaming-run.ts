@@ -71,8 +71,9 @@ import {
   makeGatewayModel,
   setChatModel,
   type ChatModel,
+  type GatewayChatModel,
 } from './gateway-model.js';
-import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, planSummary, replyLimit } from './chat-compaction.js';
+import { answeredSinceSummary, justRefusedAsTooLong, needsSummary, planSummary, replyLimit, SUMMARY_USAGE_ENTRY } from './chat-compaction.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { endedBy, registerGatewayProvider } from './gateway-provider.js';
@@ -887,16 +888,28 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           }
         };
         const attempt = new AbortController();
+        const replied = ({ usage }: AssistantMessage) => {
+          // After a Stop, it could hide a newer message, or bring a deleted chat's file back.
+          if (signal.aborted) return;
+          try {
+            sessionManager.appendCustomEntry(SUMMARY_USAGE_ENTRY, usage);
+          } catch (error) {
+            appendSystemLog(`Could not save the tokens of a summary: ${asErrorMessage(error)}`);
+          }
+        };
         signal.addEventListener('abort', stop, { once: true });
         try {
-          const keepRecentTokens = planSummary(session, next?.());
-          if (keepRecentTokens === undefined) outcome = 'nothing';
+          const plan = planSummary(session, next?.());
+          if (!plan) outcome = 'nothing';
           else {
-            settingsManager.applyOverrides({ compaction: { keepRecentTokens } });
+            settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan.keepRecentTokens } });
             // On the agent only: the session's own `setModel` would save it as the chat's model.
-            session.agent.setModel(endedBy(gatewayModel, attempt.signal));
+            const writer: GatewayChatModel = { ...endedBy(gatewayModel, attempt.signal), maxTokens: plan.maxTokens, replied };
+            session.agent.setModel(writer);
             await session.compact();
             outcome = 'summarized';
+            // The summary's own limit is not the reply's.
+            session.agent.setModel(gatewayModel);
             nextModel = { ...gatewayModel, maxTokens: replyLimit(session, next?.()) };
           }
         } catch (error) {
