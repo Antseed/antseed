@@ -45,6 +45,21 @@ export const FREE_USAGE_AUTH_TYPES = {
 };
 
 // =========================================================================
+// EIP-712 Types — AntseedReferralRegistry (referral binding)
+// =========================================================================
+
+/** The buyer's consent to bind to `referrer`. Must match BIND_BUYER_TYPEHASH. */
+export const BIND_BUYER_TYPES = {
+  BindBuyer: [
+    { name: 'buyer', type: 'address' },
+    { name: 'referrer', type: 'address' },
+    { name: 'nonce', type: 'uint256' },
+    { name: 'deadline', type: 'uint256' },
+    { name: 'termsHash', type: 'bytes32' },
+  ],
+};
+
+// =========================================================================
 // EIP-712 Types — EIP-3009 (USDC)
 // =========================================================================
 
@@ -100,6 +115,15 @@ export interface FreeUsageAuthMessage {
   sequence: bigint;
   metadataHash: string;
   deadline: bigint;
+}
+
+export interface BindBuyerMessage {
+  buyer: string;
+  referrer: string;
+  /** The registry's buyerNonces(buyer). */
+  nonce: bigint;
+  deadline: bigint;
+  termsHash: string; // bytes32 hex
 }
 
 export interface ReceiveAuthorizationMessage {
@@ -591,6 +615,18 @@ export function makeFreeUsageDomain(chainId: number, contractAddress: string): T
   };
 }
 
+export const REFERRAL_REGISTRY_DOMAIN_NAME = 'AntseedReferralRegistry';
+export const REFERRAL_REGISTRY_DOMAIN_VERSION = '1';
+
+export function makeReferralRegistryDomain(chainId: number, verifyingContract: string): TypedDataDomain {
+  return {
+    name: REFERRAL_REGISTRY_DOMAIN_NAME,
+    version: REFERRAL_REGISTRY_DOMAIN_VERSION,
+    chainId,
+    verifyingContract,
+  };
+}
+
 /**
  * EIP-712 domain of Circle's USDC (FiatTokenV2). Verified against the deployed
  * Base mainnet token (0x8335...2913): name "USD Coin", version "2". MockUSDC
@@ -649,6 +685,14 @@ export async function signFreeUsageAuth(
   msg: FreeUsageAuthMessage,
 ): Promise<string> {
   return signer.signTypedData(domain, FREE_USAGE_AUTH_TYPES, msg);
+}
+
+export async function signBindBuyer(
+  signer: AbstractSigner,
+  domain: TypedDataDomain,
+  msg: BindBuyerMessage,
+): Promise<string> {
+  return signer.signTypedData(domain, BIND_BUYER_TYPES, msg);
 }
 
 export interface SignedReceiveAuthorization {
