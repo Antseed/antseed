@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { copyFile, readFile } from 'node:fs/promises'
+import { copyFile, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import type { VerifyResult } from '@antseed/node'
@@ -20,7 +20,7 @@ import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, measureTokenizerReference, runTokenizerPrecheck } from './methods/tokens/tokenizer-precheck.js'
 import { currentAttestedUpstream, dropTeeSeller, findTeeSeller, judgeTeeReference, type AttestedUpstream } from './tee-reference.js'
-import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
+import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, losingAnswer, onOtherPort, questionOf, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
 setAuditedModelsForTesting({ 'model-a': { upstreamModel: MODEL, contrastModels: [] }, 'glm-5.3': { upstreamModel: MODEL, contrastModels: [] } })
@@ -602,7 +602,6 @@ test('an answer that was paid is not bought again when its attestation cannot be
 /** `fetch` for a calibration whose seller's attestation cannot be looked up any more once it has given an answer. */
 const losingProofs = (buyer: TeeBuyer) => endpointAnswering((path) =>
   path.startsWith('/_antseed/verification') && buyer.asked.length > 0 ? new Response('busy', { status: 503 }) : null)
-const messagesOf = (body: string): string => JSON.stringify((JSON.parse(body) as { messages: unknown }).messages)
 
 test('a calibration question that was paid but whose attestation cannot be read is asked nowhere again, only the next ones go to referenceEndpoint', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
@@ -618,7 +617,7 @@ test('a calibration question that was paid but whose attestation cannot be read 
   const { calibrations, cost, exchanges } = await calibrate()
   const paid = buyer.asked.map(({ body }) => JSON.stringify(body.messages))
   assert.ok(paid.length === 1 && endpoint.asked.length > 0, `${paid.length} on the seller, ${endpoint.asked.length} at referenceEndpoint`)
-  const asked = endpoint.asked.map(messagesOf)
+  const asked = endpoint.asked.map(questionOf)
   assert.deepEqual(paid.filter((question) => asked.includes(question)), [], 'no paid question is sent again')
   assert.equal(new Set([...paid, ...asked]).size, paid.length + new Set(asked).size)
   assert.ok(calibrations[0]!.batches!.some(({ attempts }) => attempts === 1), 'the lost question is one attempt')
@@ -629,6 +628,99 @@ test('a calibration question that was paid but whose attestation cannot be read 
   const bought = [buyer.asked.length, endpoint.asked.length]
   await calibrate()
   assert.deepEqual([buyer.asked.length, endpoint.asked.length], bought)
+})
+
+/** The right answers to a calibration question of `referenceFixture`. */
+const rightAnswers = (prompt: string): string => [...prompt.matchAll(/test value (\d+) is/g)].map(([, value], index) => `(${index + 1}) ${value}`).join('\n')
+
+for (const what of ['price limit', 'buyer port']) {
+  test(`a calibration resumed with another ${what} keeps its lost question, its request limit and its costs`, async (context) => {
+    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers)
+    const long = { ...referenceFixture('model-a', 20), provenance: bank.provenance }
+    const calibrate = (change: Partial<Parameters<typeof calibrateReferenceSets>[0]>) => calibrateReferenceSets({
+      model: 'model-a', references: [long], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, requestLimiter: slots(1),
+      checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 2, ...change,
+    })
+    await assert.rejects(calibrate({ maxNewRequests: 1, fetchFn: losingAnswer(() => true).fetchFn }), /request budget exhausted for this run/)
+    assert.equal(buyer.asked.length, 1)
+    const { 'model-a': model } = config.models!
+    const dearer = { ...config, models: { 'model-a': { ...model, upstream: { ...model!.upstream!, pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 3 } } } } }
+    const other = await onOtherPort(buyer)
+    const { calibrations, cost, exchanges } = await calibrate(what === 'price limit' ? { config: dearer } : { buyerProxyPort: other.port, fetchFn: other.fetchFn })
+    assert.equal(new Set(buyer.asked.map(({ body }) => JSON.stringify(body.messages))).size, 2, 'no question is bought twice')
+    assert.equal(buyer.asked.length, 2, 'the limit of 2 requests holds')
+    assert.deepEqual([calibrations[0]!.hamming, calibrations[0]!.total], [0, 10])
+    assert.deepEqual([cost.requestCount, cost.totalUsdMicros], [2, String(2 * (7 + 2 * 2))])
+    assert.equal((await exchangesOf(exchanges)).length, 1)
+  })
+}
+
+test('a lost question that a resumed calibration does not ask again is still in its costs', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers)
+  const path = join(buyer.dataDir, 'run.json')
+  const calibrate = () => calibrateReferenceSets({
+    model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    checkpointPath: path, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+  })
+  assert.equal((await calibrate()).cost.requestCount, 1)
+  const saved = JSON.parse(await readFile(path, 'utf8')) as { responses: Record<string, Record<string, unknown>> }
+  const { content: _content, finishReason: _finishReason, ...paid } = Object.values(saved.responses)[0]!
+  saved.responses['another question'] = { ...paid, outcome: 'unproven', detail: 'not readable' }
+  await writeFile(path, JSON.stringify(saved))
+  assert.equal((await calibrate()).cost.requestCount, 2)
+  assert.equal(buyer.asked.length, 1)
+})
+
+test('a question that waits for its own earlier answer is not sent when that is lost, and is when it counts', async (context) => {
+  for (const [lose, sends, scored] of [[true, 4, 30], [false, 5, 50]] as const) {
+    for (const count of [1, 5]) {
+      const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers)
+      const asked: string[] = []
+      const plain: typeof fetch = async (url, init) => {
+        if (String(url).endsWith('/chat/completions')) asked.push(questionOf(String(init?.body)))
+        return fetch(url, init)
+      }
+      const calibrate = (fetchFn: typeof fetch, run: string) => calibrateReferenceSets({
+        model: 'model-a', references: [bank], passes: 5, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn, requestLimiter: slots(count),
+        checkpointPath: join(buyer.dataDir, `${run}.json`), exchangesPath: join(buyer.dataDir, `${run}.exchanges.json`), maxNewRequests: 100, maxRequests: 100,
+      })
+      await calibrate(plain, 'plain')
+      // Two of the five passes over these questions ask in the same words.
+      const twice = asked.find((question, index) => asked.indexOf(question) !== index)
+      assert.ok(twice !== undefined && new Set(asked).size === 4)
+      buyer.asked.length = 0
+      const losing = losingAnswer((body) => lose && questionOf(body) === twice)
+      const endpoint: string[] = []
+      const { calibrations } = await calibrate(async (url, init) => {
+        if (!String(url).startsWith('https://reference.test/')) return losing.fetchFn(url, init)
+        endpoint.push(questionOf(String(init?.body)))
+        return Response.json({ choices: [{ message: { content: rightAnswers(String(init?.body)) }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } })
+      }, 'losing')
+      const sent = [...buyer.asked.map(({ body }) => JSON.stringify(body.messages)), ...endpoint]
+      assert.equal(sent.filter((question) => question === twice).length, lose ? 1 : 2)
+      assert.equal(sent.length, sends)
+      assert.equal(calibrations[0]!.total, scored)
+    }
+  }
+})
+
+test('a refused answer that was paid is in the costs, also after a restart, although its question is asked of another source', async (context) => {
+  for (const what of ['its seller moved to another upstream', 'its attestation is not named']) {
+    const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers, { namesAttestation: what !== 'its attestation is not named' })
+    if (what === 'its seller moved to another upstream') {
+      await countTokens(oracleOn(buyer))
+      buyer.asked.length = 0
+      await buyer.reattest(attestedVerdict('glm-5.3', nonce('c'), { provider: { baseUrl: 'https://upstream.example' } }))
+    }
+    const endpoint = endpointAnswering()
+    for (let run = 0; run < 2; run += 1) {
+      const { cost, exchanges } = await calibrateOn(buyer, endpoint.fetchFn)
+      assert.equal(buyer.asked.length, 1, what)
+      const sent = buyer.asked.length + endpoint.asked.length
+      assert.deepEqual([cost.requestCount, cost.totalUsdMicros], [sent, String(sent * (7 + 2 * 2))], what)
+      assert.equal((await exchangesOf(exchanges)).length, endpoint.asked.length, 'a refused answer is no evidence')
+    }
+  }
 })
 
 test('a calibration whose seller check never ends in time stops with its checkpoint when referenceEndpoint cannot be reached either', async (context) => {

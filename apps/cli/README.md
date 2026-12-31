@@ -708,7 +708,8 @@ The log names each switch, and the question set and its raw exchanges record how
 (`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint` stays there, and so does an
 interrupted build that went on there; the
 next epoch's set starts on a seller again. A question whose paid answer's attestation cannot
-be read from the buyer stays unanswered and is not asked again anywhere. When neither a
+be read from the buyer stays unanswered and is not asked again anywhere. Only a contrast model's thinking check that
+is lost this way is made again at `referenceEndpoint`, because each source has a setting of its own. When neither a
 seller nor `referenceEndpoint` can be reached, the build stops and the next run goes on from its checkpoint, within the
 same `referenceMaxRequestsPerBuild`. Only the questions switch: for a set started on a seller, token counts and the cap,
 echo and randomness checks are never asked at `referenceEndpoint`, and decide nothing while no seller answers.

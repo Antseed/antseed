@@ -30,7 +30,7 @@ import type { VerifierModelCatalog } from './openrouter-catalog.js'
 import { setAuditedModelsForTesting } from './audited-models.js'
 import { CANONICAL_KBF_DOMAINS } from './canonical-kbf-domains.js'
 import { appendModelReferenceToBank, loadBankEnrollmentReference } from './probe-bank.js'
-import { TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer } from './tee-reference.test-support.js'
+import { TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, losingAnswer, onOtherPort, questionOf } from './tee-reference.test-support.js'
 
 const MODEL = 'gpt-test'
 
@@ -997,13 +997,17 @@ async function contrastBuild(context: TestContext, options: {
     const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
     return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
   })!
+  /** How the build reaches the buyer. */
+  const local = { fetchFn: fetch }
   return {
-    directory, buyer, endpointAsked, logs, services,
+    directory, buyer, endpointAsked, logs, services, local, config: value,
+    /** Every question sent, to either source. */
+    questions: () => [...buyer.asked.map(({ body }) => body), ...endpointAsked].map((body) => questionOf(JSON.stringify(body))),
     askedOnSeller: (model: string) => buyer.asked.filter(({ body }) => body.model === model).length,
     build: (more: Partial<Parameters<typeof buildModelReference>[0]> = {}) => buildModelReferenceWithoutDiscoveryStub({
       model: MODEL, referencesDir: directory, config: value, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, log: (line) => logs.push(line),
       fetchFn: async (url, init) => {
-        if (String(url).startsWith('http://127.0.0.1:')) return fetch(url, init)
+        if (String(url).startsWith('http://127.0.0.1:')) return local.fetchFn(url, init)
         endpointAsked.push(JSON.parse(String(init?.body)) as { model: string; max_tokens?: number })
         return endpoint(url, init)
       },
@@ -1261,27 +1265,33 @@ test('a build that stopped during thinking discovery or before its first answer 
 
 test('a question set is finished when the attestation of one paid answer cannot be read, without buying that question again', async (context) => {
   const h = await contrastBuild(context)
-  let paid: string | undefined
-  const questionOf = (init?: RequestInit) => JSON.stringify((JSON.parse(String(init?.body)) as { messages: unknown }).messages)
-  const sent: string[] = []
-  const answered = async (url: string, init?: RequestInit): Promise<Response> => {
-    if (String(init?.body).includes('"messages"')) sent.push(questionOf(init))
-    const reply = await fetch(url, init)
-    if (paid !== undefined || !url.endsWith('/chat/completions') || !String(init?.body).includes(TEE_SERVICE) || !String(init?.body).includes('domain chemistry_mp')) return reply
-    paid = questionOf(init)
-    const headers = new Headers(reply.headers)
-    headers.set('x-antseed-tee-attestation', 'e'.repeat(64))
-    return new Response(await reply.arrayBuffer(), { status: reply.status, headers })
-  }
-  const endpointFetch = answerThinkingDiscovery(async (_url, init) => {
-    const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
-    sent.push(questionOf(init))
-    return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
-  })!
-  const built = await h.build({ fetchFn: async (url, init) => String(url).startsWith('http://127.0.0.1:') ? answered(String(url), init) : endpointFetch(url, init) })
-  assert.ok(paid !== undefined && built.reference.probes.length > 0)
-  assert.equal(sent.filter((question) => question === paid).length, 1)
+  const losing = losingAnswer((body) => body.includes(TEE_SERVICE) && body.includes('domain chemistry_mp'))
+  h.local.fetchFn = losing.fetchFn
+  const built = await h.build()
+  assert.ok(losing.lost() !== undefined && built.reference.probes.length > 0)
+  assert.equal(h.questions().filter((question) => question === losing.lost()).length, 1)
 })
+
+for (const what of ['price limit', 'buyer port']) {
+  test(`a build resumed with another ${what} keeps its lost question, its request limit and its costs`, async (context) => {
+    const limit = 20
+    const h = await contrastBuild(context, { config: { referenceMaxRequestsPerBuild: limit } })
+    const losing = losingAnswer((body) => body.includes(TEE_SERVICE) && body.includes('Generate '))
+    h.local.fetchFn = losing.fetchFn
+    await assert.rejects(h.build({ maxNewRequests: 14 }), /request budget exhausted for this run/)
+    assert.ok(losing.lost() !== undefined)
+    const paid = h.questions().length
+    let port = h.buyer.port
+    if (what === 'price limit') h.config.models![MODEL]!.upstream!.pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 3 }
+    else ({ port, fetchFn: h.local.fetchFn } = await onOtherPort(h.buyer))
+    await assert.rejects(h.build({ buyerProxyPort: port }), /request budget exhausted/)
+    assert.ok(h.questions().length > paid && h.questions().length <= limit, `${h.questions().length} requests, with a limit of ${limit}`)
+    h.config.referenceMaxRequestsPerBuild = 10_000
+    const built = await h.build({ buyerProxyPort: port })
+    assert.equal(h.questions().filter((question) => question === losing.lost()).length, 1, 'the lost question is not bought again')
+    assert.equal(built.cost.requestCount, h.questions().length, 'every paid request is in the costs, of both runs')
+  })
+}
 
 test('an unfinished build says where it started only with paid answers, in its epoch, and until it is removed or replaced', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-start-'))
@@ -1296,6 +1306,8 @@ test('an unfinished build says where it started only with paid answers, in its e
     const checkpoint = await ReferenceBuildCheckpoint.open(path, 'attested', start)
     await checkpoint.reserveRequest(10)
     assert.equal(await startOf(), undefined, 'nothing was answered')
+    await checkpoint.set('lost', { outcome: 'unproven' } as unknown as Parameters<ReferenceBuildCheckpoint['set']>[1])
+    assert.equal(await startOf(), undefined, 'a lost answer ties the build to no source')
     await answered(checkpoint)
     assert.deepEqual(await startOf(), start)
     assert.equal(await startOf('8'), undefined)

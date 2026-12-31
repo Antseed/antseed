@@ -1,11 +1,11 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, mkdtemp, rm } from 'node:fs/promises'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TestContext } from 'node:test'
 import { ANTSEED_TEE_ATTESTATION_HEADER, type PeerInfo, type SerializedHttpRequest, type VerifyResult } from '@antseed/node'
-import { TEE_REQUIRED_CLAIMS } from '@antseed/node/tee-status'
+import { TEE_REQUIRED_CLAIMS, teeControlFileName } from '@antseed/node/tee-status'
 import { runVerifier, type VerifierPolicy } from '../plugins/verifier.js'
 import { BuyerProxy } from '../proxy/buyer-proxy.js'
 import type { TeeControl } from '../proxy/tee-control.js'
@@ -74,6 +74,30 @@ export interface TeeBuyer {
   reprice(defaults: OtherSeller['pricing'] & { cachedInputUsdPerMillion?: number }, service?: OtherSeller['pricing']): void
   /** The seller restarts with this verdict: the buyer has a new connection to it, not attested yet. */
   restart(verdict: VerifyResult): void
+}
+
+/** The messages of a chat request's body, to tell its question. */
+export const questionOf = (body: string): string => JSON.stringify((JSON.parse(body) as { messages: unknown }).messages)
+
+/** `fetch`, except that the first paid answer `picks` accepts names an attestation the buyer does not have: it cannot be proven. */
+export function losingAnswer(picks: (body: string) => boolean): { fetchFn: typeof fetch; lost: () => string | undefined } {
+  let lost: string | undefined
+  const fetchFn: typeof fetch = async (url, init) => {
+    const reply = await fetch(url, init)
+    if (lost !== undefined || !reply.ok || !String(url).endsWith('/chat/completions') || !picks(String(init?.body))) return reply
+    lost = questionOf(String(init?.body))
+    const headers = new Headers(reply.headers)
+    headers.set(ANTSEED_TEE_ATTESTATION_HEADER, 'e'.repeat(64))
+    return new Response(await reply.arrayBuffer(), { status: reply.status, headers })
+  }
+  return { fetchFn, lost: () => lost }
+}
+
+/** The same buyer on another port, as after a restart. */
+export async function onOtherPort(buyer: TeeBuyer): Promise<{ port: number; fetchFn: typeof fetch }> {
+  const port = buyer.port === 65_535 ? 65_534 : buyer.port + 1
+  await copyFile(join(buyer.dataDir, teeControlFileName(buyer.port)), join(buyer.dataDir, teeControlFileName(port)))
+  return { port, fetchFn: (url, init) => fetch(String(url).replace(`127.0.0.1:${port}/`, `127.0.0.1:${buyer.port}/`), init) }
 }
 
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
