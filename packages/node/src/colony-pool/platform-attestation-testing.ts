@@ -76,8 +76,8 @@ const sized = (value: Uint8Array) => Buffer.concat([be(value.length, 2), value])
 const fileDigest = (file: TestLogFile) => sha256(Buffer.from(file.content ?? file.path));
 
 /** The reference entry of a test file. */
-export function testReferenceEntry(file: TestLogFile): [string, string] {
-  return [file.path, `sha256:${fileDigest(file).toString('hex')}`];
+export function testReferenceEntry(file: TestLogFile): [string, string, boolean] {
+  return [file.path, `sha256:${fileDigest(file).toString('hex')}`, file.executed ?? false];
 }
 
 /** An ima-ng log and the PCR 10 and 12 values it leads to. */
