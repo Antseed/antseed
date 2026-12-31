@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { labAccessFrom } from './lab-access.js'
 import { classifySignature, judgeSignature, labSignature, readLabAnswer, signatureLabOf, type LabAnswer } from './signature.js'
 
 const bytes = (value: unknown) => Buffer.from(typeof value === 'string' ? value : JSON.stringify(value))
@@ -12,6 +13,21 @@ test('reads a Claude signature from each shape and drops a relay tag and our own
   assert.equal(labSignature('anthropic', bytes({ content: [{ type: 'thinking', signature: 'antseed.reasoning.v1:m#1' }] })), null)
   assert.equal(labSignature('anthropic', bytes({ content: [{ type: 'text', text: 'hi' }] })), null)
   assert.equal(labSignature('openai', bytes({ output: [{ type: 'reasoning', encrypted_content: 'gAAAAx' }] })), 'gAAAAx')
+})
+
+test('reads only the places an API puts reasoning, whatever else the answer holds', () => {
+  const planted = { type: 'thinking', signature: 'AbC=' }
+  assert.equal(labSignature('anthropic', bytes({ content: [{ type: 'tool_use', input: planted }] })), null)
+  const deep = `{"content":[],"x":${'['.repeat(100_000)}${']'.repeat(100_000)}}`
+  assert.equal(labSignature('anthropic', bytes(deep)), null)
+  assert.equal(labSignature('openai', bytes('data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"gAAAAx"}}\n')), 'gAAAAx')
+})
+
+test('takes the lab key as the reference client does, the environment first, and only on the official host', () => {
+  const upstreams = { a: { type: 'anthropic' as const, baseUrl: 'https://api.anthropic.com', apiKey: 'inline', apiKeyEnv: 'KEY' } }
+  assert.equal(labAccessFrom(upstreams, 'anthropic', { KEY: 'from-env' })?.apiKey, 'from-env')
+  assert.equal(labAccessFrom(upstreams, 'anthropic', {})?.apiKey, 'inline')
+  assert.equal(labAccessFrom({ a: { ...upstreams.a, baseUrl: 'https://relay.example.com' } }, 'anthropic', {}), null)
 })
 
 test('only the lab\'s own word about the value rejects it', () => {

@@ -81,30 +81,37 @@ function answerObjects(body: Uint8Array): unknown[] {
   return whole.length > 0 ? whole : text.split('\n').filter((line) => line.startsWith('data:')).flatMap((line) => parse(line.slice(5)))
 }
 
+type Json = Record<string, unknown>
+const object = (value: unknown): Json => (value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {})
+const list = (value: unknown): Json[] => (Array.isArray(value) ? value.map(object) : [])
+const text = (value: unknown): string => (typeof value === 'string' ? value : '')
+
+/** The reasoning blocks of one answer or stream event, from the places each API puts them and nowhere else. */
+function reasoningBlocks(lab: SignatureLab, event: Json): Json[] {
+  if (lab === 'openai') {
+    const outputs = [...list(event['output']), ...list(object(event['response'])['output']), object(event['item'])]
+    return outputs.filter((item) => item['type'] === 'reasoning')
+  }
+  const chat = list(event['choices']).flatMap((choice) => [...list(object(choice['message'])['reasoning_details']), ...list(object(choice['delta'])['reasoning_details'])])
+  return [
+    ...[...list(event['content']), object(event['content_block'])].filter((block) => block['type'] === 'thinking'),
+    ...chat.filter((detail) => detail['type'] === 'reasoning.text'),
+  ]
+}
+
 /**
  * The lab value in a seller's answer: the Messages thinking `signature` (whole or streamed), the Chat
  * `reasoning_details[].signature` some sellers pass on, or the Responses `encrypted_content`. A routing tag a relay
  * appends after a Claude signature (`.<base64>`) is not part of it. Our own adapter's tag is not a lab value.
  */
 export function labSignature(lab: SignatureLab, body: Uint8Array): string | null {
-  let streamed = ''
-  let found: string | null = null
-  const visit = (value: unknown): void => {
-    if (!value || typeof value !== 'object') return
-    const object = value as Record<string, unknown>
-    if (lab === 'openai') {
-      if (object['type'] === 'reasoning' && typeof object['encrypted_content'] === 'string') found ??= object['encrypted_content']
-    } else if (object['type'] === 'signature_delta' && typeof object['signature'] === 'string') {
-      streamed += object['signature']
-    } else if ((object['type'] === 'thinking' || object['type'] === 'reasoning.text') && typeof object['signature'] === 'string' && object['signature']) {
-      found ??= object['signature']
-    }
-    for (const child of Object.values(object)) visit(child)
-  }
-  answerObjects(body).forEach(visit)
-  const value = found ?? (streamed || null)
-  if (value === null || (value as string).startsWith('antseed.')) return null
-  return lab === 'anthropic' ? (value as string).split('.')[0] || null : value
+  const events = answerObjects(body).map(object)
+  const field = lab === 'openai' ? 'encrypted_content' : 'signature'
+  const whole = events.flatMap((event) => reasoningBlocks(lab, event)).map((block) => text(block[field])).find((value) => value !== '')
+  const streamed = lab === 'openai' ? '' : events.map((event) => object(event['delta'])).filter((delta) => delta['type'] === 'signature_delta').map((delta) => text(delta['signature'])).join('')
+  const value = whole ?? streamed
+  if (value === '' || value.startsWith('antseed.')) return null
+  return lab === 'anthropic' ? value.split('.')[0] || null : value
 }
 
 /** The value with one character changed in its middle. */
@@ -177,8 +184,7 @@ export function judgeSignature(asks: readonly Pick<SignatureAskV1, 'class'>[], r
 
 const hashOf = (value: string): string => createHash('sha256').update(value).digest('hex')
 
-function signedSignature(lab: SignatureLab, request: SignedSellerRequestV1): string | null {
-  const exchange = signedExchange(request)
+function signedSignature(lab: SignatureLab, exchange: ReturnType<typeof signedExchange>): string | null {
   return exchange && exchange.response.statusCode === 200 ? labSignature(lab, exchange.response.body) : null
 }
 
@@ -196,13 +202,17 @@ export async function runSignature(input: SignedSellerRequestInput & {
     const sent = signatureRequest(lab, input.service, prompt, input.protocols, rule)
     if (!sent) return null
     const request = await askSellerSigned({ ...input, path: sent.path }, sent.body)
-    const signature = signedSignature(lab, request)
+    const exchange = signedExchange(request)
+    const signature = signedSignature(lab, exchange)
+    // The audit's deadline and a failed buyer stop the lab requests too.
+    const stops = [input.signal, input.clock?.signal].filter((signal) => signal !== undefined)
+    const stop = stops.length > 0 ? AbortSignal.any(stops) : undefined
     const replay = signature === null ? null : {
-      intact: await replayToLab(input.lab, input.labModel, prompt, signature, input.signal),
-      changed: await replayToLab(input.lab, input.labModel, prompt, changedSignature(signature), input.signal),
+      intact: await replayToLab(input.lab, input.labModel, prompt, signature, stop),
+      changed: await replayToLab(input.lab, input.labModel, prompt, changedSignature(signature), stop),
     }
     const signatureHash = signature === null ? null : hashOf(signature)
-    const ask: SignatureAskV1 = { prompt, request, signatureHash, replay, class: signedExchange(request) ? classifySignature(signatureHash, replay) : 'unchecked' }
+    const ask: SignatureAskV1 = { prompt, request, signatureHash, replay, class: exchange ? classifySignature(signatureHash, replay) : 'unchecked' }
     asks.push(ask)
     // Only a rejection is asked again.
     if (ask.class !== 'rejected') break
@@ -228,7 +238,7 @@ export function validateSignature(record: SignatureV1): void {
   if (record.asks.slice(0, -1).some((ask) => ask.class !== 'rejected')) throw new Error('a signature check asked again without a rejection')
   for (const ask of record.asks) {
     const exchange = signedExchange(ask.request)
-    const signature = signedSignature(record.lab, ask.request)
+    const signature = signedSignature(record.lab, exchange)
     if ((signature === null ? null : hashOf(signature)) !== ask.signatureHash) throw new Error('a signature check signature differs from the signed bytes')
     if (exchange && !Buffer.from(exchange.requestBody).toString('utf8').includes(JSON.stringify(ask.prompt).slice(1, -1))) {
       throw new Error('a signature check prompt is not the one the seller signed')
