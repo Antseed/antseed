@@ -216,7 +216,7 @@ test('a request without an API key is answered, and the answer is sent once its 
 
 test('a seller gets only what was checked, and the client nothing about the seller', async (t) => {
   const { answers, served, ask } = await sell(t)
-  answers.buyer = (res) => res.writeHead(200, { 'content-type': 'application/json', 'x-antseed-peer-id': 'a'.repeat(40) }).end('{"choices":[{"message":{"content":"Hello"}}]}')
+  answers.buyer = (res) => res.writeHead(200, { 'content-type': 'application/json', 'x-antseed-peer-id': 'a'.repeat(40) }).end('{"choices":[{"message":{"content":"Hello"},"finish_reason":"stop"}]}')
   const twice = '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"Hello"}],"max_tokens":100000,"max_tokens":5}'
   const { status, headers } = await ask('alice-1', twice, { 'content-type': 'text/json', 'content-encoding': 'gzip', accept: 'text/event-stream', originator: 'codex' })
   assert.equal(status, 200)
@@ -350,8 +350,11 @@ test('nobody pays for a request that gets no answer, and only the operator learn
       { choices: [] },
       { choices: [{}] },
       { choices: [{ ...choice, error }] },
-      { choices: [{ ...choice, finish_reason: 'error' }] },
+      // It broke off, or doesn't say why it ended.
+      ...[undefined, null, '', 'error', 'abort', 'aborted', 'insufficient_system_resource', 'network_error'].map((finish_reason) => ({ choices: [{ ...choice, finish_reason }] })),
       { choices: [{ ...choice, message: {} }] },
+      // A client reads text here.
+      ...[{ text: 'Hel' }, [{ type: 'text', text: 'Hel' }], 5, false].map((content) => ({ choices: [{ ...choice, message: { content } }] })),
       { choices: [{ text: 'Hel', finish_reason: 'stop' }] },
       // Longer than anything that is sold.
       { choices: [{ ...choice, message: { content: 'x'.repeat(5_000_000) } }] },
@@ -374,8 +377,8 @@ test('nobody pays for a request that gets no answer, and only the operator learn
 
 test('an empty message is an answer', async (t) => {
   const { answers, ask } = await sell(t)
-  // Some providers leave out the content when the model used all of its tokens to reason.
-  for (const [index, [content, finish_reason]] of [['', 'stop'], [null, 'stop'], [undefined, 'length']].entries()) {
+  // Some providers leave out the content when the model used all of its tokens to reason, and some have their own word for its end.
+  for (const [index, [content, finish_reason]] of [['', 'stop'], [null, 'stop'], [undefined, 'length'], ['', 'eos']].entries()) {
     answers.buyer = (res) => json(res, 200, { choices: [{ message: { role: 'assistant', content }, finish_reason }] })
     assert.equal((await ask(`alice-${index}`)).status, 200)
   }

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
+import { chatResponseFailure } from '@antseed/api-adapter'
 import { canonicalHash, sha256Hex } from '@antseed/fingerprints'
 import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
 import { z } from 'zod'
@@ -37,6 +38,8 @@ const CLIENT_LEFT = 'the client has left before it paid'
 const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
 /** The refusal of a payment that was sent to be settled for another request, or that has bought another answer. */
 const DUPLICATE = 'duplicate_settlement'
+/** What providers say in `finish_reason`, besides `error`, when an answer with status 200 broke off: not `length`, the limit that the client set. */
+const INTERRUPTED = ['', 'abort', 'aborted', 'insufficient_system_resource', 'network_error']
 
 /** Where a gateway that sells can listen, and where it reaches itself then. */
 export const LOOPBACK_ADDRESSES: ReadonlyMap<string, string> = new Map([
@@ -362,17 +365,19 @@ function facilitatorAt(url: string): X402Facilitator {
 
 /** Why a sold request has no answer that its client could use. */
 function failureOf({ status, body }: GatewayAnswer): Error {
-  return new Error(parseErrorBody(body, status).message ?? `the answer (HTTP ${status}) is no chat completion`)
+  return new Error(parseErrorBody(body, status).message ?? `the answer (HTTP ${status}) is no whole chat completion`)
 }
 
-/** Whether a body is a chat completion with a message, which may be empty: a provider can fail with status 200. */
+/** Whether a body is a whole chat completion: a provider can fail with status 200. Its text may be empty, or null as in a refusal. */
 function isChatAnswer(body: Buffer): boolean {
   const answer = parseJsonBody(body, undefined)
   const choices: unknown = answer?.['choices']
   const choice = jsonObject(Array.isArray(choices) ? choices[0] : null)
   const message = jsonObject(choice?.['message'])
-  if (!answer || !choice || !message || answer['error'] || choice['error']) return false
+  if (!answer || !choice || !message || chatResponseFailure(answer)) return false
   const finishReason = choice['finish_reason']
+  const content = message['content']
+  if (typeof finishReason !== 'string' || INTERRUPTED.includes(finishReason)) return false
   // Some providers leave out the content of a message when the model used all of its tokens to reason.
-  return finishReason !== 'error' && ('content' in message || finishReason === 'length')
+  return typeof content === 'string' || content === null || (content === undefined && finishReason === 'length')
 }
