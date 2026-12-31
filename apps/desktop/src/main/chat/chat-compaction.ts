@@ -49,7 +49,7 @@ const IMAGE_TOKENS = 1_200;
 /** The images a person attached, if `model` gets them: pi's estimate counts only a tool's, with this many tokens each. */
 const imageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]) => (
   model.input.includes('image') && message.role === 'user' && Array.isArray(message.content) ? IMAGE_TOKENS * message.content.filter((block) => block.type === 'image').length : 0);
-const messageTokens = (...args: Parameters<typeof imageTokens>) => estimateTokens(args[1]) + imageTokens(...args);
+const messageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]) => estimateTokens(message) + imageTokens(model, message);
 
 /** Whether the chat is summarized before `question` is sent. It is pi's own check, except that it counts the question too, and that the length comes from `lastCountedReply`, or without one from the messages. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2], question: UserMessage): boolean {

@@ -353,7 +353,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       // A Stop before pi's summary can be aborted, which is a moment after it starts.
-      pi.on('session_before_compact', () => (signal.aborted ? { cancel: true } : undefined));
+      pi.on('session_before_compact', ({ preparation }) => {
+        if (signal.aborted) return { cancel: true };
+        // With nothing new before the split turn, pi writes 'No prior history' over the last summary: update that one with the turn's start instead.
+        if (preparation.isSplitTurn && preparation.previousSummary && preparation.messagesToSummarize.length === 0) {
+          Object.assign(preparation, { isSplitTurn: false, messagesToSummarize: preparation.turnPrefixMessages, turnPrefixMessages: [] });
+        }
+        return undefined;
+      });
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
       });

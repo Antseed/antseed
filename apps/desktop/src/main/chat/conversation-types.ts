@@ -68,6 +68,8 @@ export type AiChatMessage = {
 export type AiUsageTotals = {
   inputTokens: number;
   outputTokens: number;
+  /** Also the cached ones, which `inputTokens` leaves out. */
+  totalTokens: number;
 };
 
 export type AiConversation = {

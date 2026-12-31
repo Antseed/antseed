@@ -113,10 +113,14 @@ export async function setChatModel(session: AgentSession, model: GatewayChatMode
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */
 export const DESKTOP_SESSION_HEADER = 'x-vpr-session-id';
 
-export type GatewayChatModel =
+export type GatewayChatModel = (
   | Model<'openai-completions'>
   | Model<'openai-responses'>
-  | AnthropicGatewayModel;
+  | AnthropicGatewayModel
+) & {
+  /** Also ends every request made with this model (`endedBy` in `gateway-provider.ts`). */
+  endedBy?: AbortSignal;
+};
 
 /**
  * pi-ai model definition aimed at the gateway. The key goes in as the runtime

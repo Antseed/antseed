@@ -43,8 +43,6 @@ type CachedSummary = {
 };
 
 function summarizeConversation(conversation: AiConversation): AiConversationSummary {
-  const totalTokens = normalizeTokenCount(conversation.usage.inputTokens)
-    + normalizeTokenCount(conversation.usage.outputTokens);
   return {
     id: conversation.id,
     title: conversation.title,
@@ -53,7 +51,7 @@ function summarizeConversation(conversation: AiConversation): AiConversationSumm
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
     usage: conversation.usage,
-    totalTokens,
+    totalTokens: conversation.usage.totalTokens,
     totalEstimatedCostUsd: deriveCost(conversation.messages),
     ...(conversation.workspacePath ? { workspacePath: conversation.workspacePath } : {}),
     ...(conversation.studioProjectId ? { studioProjectId: conversation.studioProjectId } : {}),
@@ -155,9 +153,10 @@ export class PiConversationStore {
     const context = manager.buildSessionContext();
     // Sessions written before the gateway name each reply's model and seller in
     // `antseed-response-route` custom entries.
-    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), manager.getBranch());
-    // Also the tries that failed and aren't shown: their tokens were used all the same.
-    const usage = deriveUsage((context.messages as Message[]).flatMap((message) => (message.role === 'assistant' ? [convertAssistantMessageForUi(message)] : [])));
+    const entries = manager.getBranch();
+    const messages = restoreResponseRoutes(convertPiMessagesToUi(context.messages as Message[]), entries);
+    // Also the replies a summary replaced and the tries that failed: they aren't shown, but their tokens were used all the same.
+    const usage = deriveUsage(entries.flatMap((entry) => (entry.type === 'message' && entry.message.role === 'assistant' ? [convertAssistantMessageForUi(entry.message)] : [])));
     const header = manager.getHeader();
     const createdAtRaw = header ? Date.parse(header.timestamp) : Date.now();
     const createdAt = Number.isFinite(createdAtRaw) && createdAtRaw > 0 ? Math.floor(createdAtRaw) : Date.now();

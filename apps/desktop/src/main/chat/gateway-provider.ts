@@ -93,7 +93,7 @@ function incompleteAsPiReadsIt(response: Record<string, unknown>): Record<string
  * fails, no longer stops the other. On the model, as pi registers one provider per API for all chats.
  */
 export function endedBy(model: GatewayChatModel, signal: AbortSignal): GatewayChatModel {
-  return Object.assign({ ...model }, { endedBy: signal });
+  return { ...model, endedBy: signal };
 }
 
 /**
@@ -111,7 +111,7 @@ export function registerGatewayProvider(modelRegistry: ModelRegistry, api: Gatew
   modelRegistry.registerProvider(GATEWAY_PROVIDER_ID, {
     api,
     streamSimple: (model, context, options) => {
-      const signals = [options?.signal, (model as { endedBy?: AbortSignal }).endedBy].filter((signal) => signal !== undefined);
+      const signals = [options?.signal, (model as GatewayChatModel).endedBy].filter((signal) => signal !== undefined);
       return stream(model, context, {
         ...options,
         maxTokens: Math.min(options?.maxTokens ?? model.maxTokens, model.maxTokens),

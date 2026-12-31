@@ -65,6 +65,7 @@ export function mergeUsage(base: AiUsageTotals, delta: AiUsageTotals): AiUsageTo
   return {
     inputTokens: normalizeTokenCount(base.inputTokens) + normalizeTokenCount(delta.inputTokens),
     outputTokens: normalizeTokenCount(base.outputTokens) + normalizeTokenCount(delta.outputTokens),
+    totalTokens: normalizeTokenCount(base.totalTokens) + normalizeTokenCount(delta.totalTokens),
   };
 }
 
@@ -294,7 +295,7 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
 }
 
 export function deriveUsage(messages: AiChatMessage[]): AiUsageTotals {
-  let usage: AiUsageTotals = { inputTokens: 0, outputTokens: 0 };
+  let usage: AiUsageTotals = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   for (const message of messages) {
     if (message.role !== 'assistant') {
       continue;
@@ -302,6 +303,7 @@ export function deriveUsage(messages: AiChatMessage[]): AiUsageTotals {
     usage = mergeUsage(usage, {
       inputTokens: normalizeTokenCount(message.meta?.inputTokens),
       outputTokens: normalizeTokenCount(message.meta?.outputTokens),
+      totalTokens: normalizeTokenCount(message.meta?.totalTokens),
     });
   }
   return usage;
