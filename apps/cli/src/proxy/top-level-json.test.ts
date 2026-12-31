@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { topLevelResponse } from './top-level-json.js'
+import { LongReplyReader, topLevelResponse } from './top-level-json.js'
 
 const read = (text: string) => topLevelResponse(Buffer.from(text))
 
@@ -39,4 +39,26 @@ test('a response with very many fields leaves next to nothing behind', () => {
   const wide = Buffer.from(`{"id":"resp_1",${Array.from({ length: 350_000 }, (_, n) => `"k${n}":[]`).join()},"output":[]}`)
   assert.ok(wide.length > 4 * 1024 * 1024)
   assert.deepEqual(topLevelResponse(wide), { id: 'resp_1', output: [] })
+})
+
+test('an event is read the same however it is cut into parts, and nothing of its answer is kept', () => {
+  const response = { id: 'resp_"1\\', output: [{ text: 'a "quoted" \\ word', store: false }, 1.5], usage: { id: 'no' }, store: true }
+  const kept = { type: 'response.completed', response: { id: 'resp_"1\\', output: [], store: true } }
+  const cases: Array<[text: string, read: unknown]> = [
+    [JSON.stringify({ type: 'response.completed', response }), kept],
+    [JSON.stringify({ response, n: 1, type: 'response.completed' }, null, 2), kept],
+    // As in `JSON.parse`, the last of two fields with one name counts, whole.
+    [`{"type":"response.completed","response":{"store":false},"response":${JSON.stringify(response)}}`, kept],
+    ['{"response":{"id":"resp_1"},"response":7}', { response: 7 }],
+    ['{"type":"response.completed","response":{"id":"resp_1","output":[}]}}', null],
+    ['{"type":"response.completed","response":{"id":"resp_1"}', null],
+    ['{"type":"response.completed","response":{"id":"resp_1",}}', null],
+  ]
+  for (const [text, read] of cases) {
+    for (const size of [1, 2, 3, 7, text.length]) {
+      const reader = new LongReplyReader()
+      for (let at = 0; at < text.length; at += size) reader.push(text.slice(at, at + size))
+      assert.deepEqual(reader.finish(), read, `${text}, ${size} at a time`)
+    }
+  }
 })

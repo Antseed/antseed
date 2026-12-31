@@ -7,6 +7,7 @@ import { DEFAULT_MAX_PER_REQUEST_USDC, GatewayAccounting } from './accounting.js
 import { loadOrCreateControlSecret, recordGatewayBuyerPort } from './buyer-control.js'
 import { createKeyWalletReader } from './key-wallet.js'
 import { fetchComparableRetailPrices } from '../retail-prices.js'
+import { requireKeyScopeSupport } from './buyer-capability-probe.js'
 import { BuyerPolicyProbe } from './buyer-policy-probe.js'
 import { parseBaseUnits, parseUsdToUsdc } from './money.js'
 import { GatewayServer, type GatewayServerOptions, type GatewayTopupOptions } from './server.js'
@@ -158,6 +159,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   const config = await loadConfig(options.configPath)
   const buyerPort = options.buyerPort ?? config.buyer.proxyPort
   const store = new GatewayStore(options.dataDir)
+  const controlSecret = loadOrCreateControlSecret(options.dataDir)
 
   try {
     if (options.environmentApiKey) {
@@ -169,12 +171,12 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     if (store.countActiveKeys() === 0 && !options.createConsole) {
       throw new Error('No active API keys. Create one with `antseed gateway key create --label <name>`.')
     }
+    await requireKeyScopeSupport({ port: buyerPort, controlSecret })
   } catch (error) {
     store.close()
     throw error
   }
 
-  const controlSecret = loadOrCreateControlSecret(options.dataDir)
   // Confirm the buyer applies routing policies before trusting it with them;
   // an older buyer would ignore the header and route unrestricted.
   const policyProbe = new BuyerPolicyProbe({ buyerPort, secret: controlSecret, onLog: options.onLog })

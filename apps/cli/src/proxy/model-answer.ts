@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { asObject, MAX_INSPECTED_ANSWER_BYTES } from './response-quality.js'
 
 type Json = Record<string, unknown>
@@ -9,21 +10,13 @@ const ITEM_BYTES = 128
 export const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : []
 export const asText = (value: unknown): string => typeof value === 'string' ? value : ''
 
-/** JSON that is the same whatever the order of the keys. Throws when nested too deep. */
-export function canonicalJson(value: unknown): string {
-  return JSON.stringify(value ?? null, (_key, part: unknown) => {
-    const object = asObject(part)
-    return object ? Object.fromEntries(Object.entries(object).sort(([a], [b]) => a < b ? -1 : 1)) : part
-  })
-}
-
-/** A tool call's input by value: clients may send its JSON back with other spacing or key order. */
+/** A tool call's input by value: clients may send its JSON back with other spacing or key order. Throws when nested too deep. */
 function inputJson(input: unknown): string {
   let value = input
   if (typeof input === 'string') {
     try { value = JSON.parse(input || '{}') } catch { /* a custom tool's plain text */ }
   }
-  return canonicalJson(value)
+  return canonicalJsonStringify(value ?? null)
 }
 
 /** How much may still be read, in UTF-8 bytes: as much as the quality check reads of a body. Answers that share one share the limit. */

@@ -2245,6 +2245,116 @@ test('a stored response longer than 4 MiB, sent as one JSON body, goes on for th
   }
 })
 
+/** Seller a, dearer than b, streams `events` and keeps the connection open until `finish`; `next` returns who a key's next turn went to, or the code of the refusal. */
+async function openStream(t: TestContext, events: string[], { headers = {} as Record<string, string>, peers = [sellerOf('a', { openai: { 'gpt-5': { usd: 5 } } })], statusCode = 200 } = {}) {
+  let finish = (): void => {}
+  const finished = new Promise<void>((resolve) => { finish = resolve })
+  // Before the harness closes its server, which waits for the stream.
+  t.after(() => finish())
+  const h = await startHarness(t, peers, { routingPreferences: prefs60 })
+  h.node.sendRequestStream = async (peer, request, callbacks) => {
+    h.dispatched.push({ peerId: peer.peerId, headers: request.headers, body: request.body })
+    const start = { requestId: request.requestId, statusCode, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) }
+    callbacks.onResponseStart!(start, { streaming: true })
+    for (const event of events) callbacks.onResponseChunk!({ requestId: request.requestId, data: Buffer.from(event), done: false })
+    await finished
+    callbacks.onResponseChunk!({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+    return { ...start, body: Buffer.from(events.join('')) }
+  }
+  const send = (key: string, body: Record<string, unknown>, more: Record<string, string> = {}) => fetch(`${h.url}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...ofKey(key), ...more }, body: JSON.stringify({ model: 'gpt-5', ...body }),
+  })
+  const reader = (await send('key-1', { input: 'Draft the notes.', stream: true }, headers)).body!.getReader()
+  for (let left = Buffer.byteLength(events.join('')); left > 0;) left -= (await reader.read()).value!.length
+  // A cheaper seller, which a free choice would now pick.
+  peers.push(sellerOf('b', { openai: { 'gpt-5': { usd: 1 } } }))
+  const next = async (key: string) => {
+    const sent = h.dispatched.length
+    const response = await send(key, { input: 'Go on.', previous_response_id: 'resp_1' })
+    const text = await response.text()
+    return response.status === 200 ? servedBy(h).slice(sent).join() : (JSON.parse(text) as { error: { code: string } }).error.code
+  }
+  const end = async () => {
+    finish()
+    while (!(await reader.read()).done);
+  }
+  return { h, next, end }
+}
+
+const eventOf = (type: string, response: Record<string, unknown>, named = true) => `${named ? `event: ${type}\n` : ''}data: ${JSON.stringify({ type, response: { id: 'resp_1', object: 'response', ...response } })}\n\n`
+const UNKNOWN_RESPONSE = 'previous_response_not_found'
+
+test('a streamed response can be continued as soon as the client sees it end, before the seller closes the stream', async (t) => {
+  const created = eventOf('response.created', { status: 'in_progress', output: [] })
+  const failure = 'event: error\ndata: {"type":"error","error":{"message":"boom"}}\n\n'
+  const cases: Array<[name: string, events: string[], continued: boolean]> = [
+    ['completed', [created, eventOf('response.completed', { output: [] })], true],
+    ['completed, in one part', [created + eventOf('response.completed', { output: [] })], true],
+    ['completed, in small parts', [created, ...eventOf('response.completed', { output: [] }).split(/(?<=,|\n)/)], true],
+    ['incomplete', [created, eventOf('response.incomplete', { output: [] })], true],
+    ['not stored', [created, eventOf('response.completed', { output: [], store: false })], false],
+    ['not ended', [created], false],
+    ['failed', [created, eventOf('response.failed', { output: [] })], false],
+    ['ended after an error', [created, failure, eventOf('response.completed', { output: [] })], false],
+  ]
+  for (const [name, events, continued] of cases) {
+    for (const pin of [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
+      const label = `${name}, ${JSON.stringify(pin)}`
+      const { h, next, end } = await openStream(t, events, { headers: pin })
+      const record = t.mock.method((h.proxy as any)._storedResponses, 'record')
+      assert.equal(await next('key-2'), UNKNOWN_RESPONSE, label)
+      assert.equal(await next('key-1'), continued ? 'a/openai' : UNKNOWN_RESPONSE, label)
+      assert.equal(await next('key-2'), UNKNOWN_RESPONSE, label)
+      await end()
+      // What was remembered early is not written again.
+      if (continued) assert.equal(record.mock.calls.filter((call: { arguments: unknown[] }) => call.arguments[2] === 'resp_1').length, 0, label)
+    }
+  }
+})
+
+test('the provider that stored a response is known before its stream closes, and a refused stream stores none', async (t) => {
+  const events = [eventOf('response.created', { output: [] }), eventOf('response.completed', { output: [] })]
+  const both = { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 1 } } }
+  for (const pin of [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
+    const { next, end } = await openStream(t, events, { peers: [sellerOf('a', both)], headers: { 'x-antseed-provider': 'openai', ...pin } })
+    assert.equal(await next('key-1'), 'a/openai', JSON.stringify(pin))
+    await end()
+  }
+  const { next, end } = await openStream(t, events, { statusCode: 400, headers: { 'x-antseed-pin-peer': 'a'.repeat(40) } })
+  assert.equal(await next('key-1'), UNKNOWN_RESPONSE)
+  await end()
+  assert.equal(await next('key-1'), UNKNOWN_RESPONSE)
+})
+
+test('a streamed response whose last event is longer than 4 MiB goes on for the key that got it', async (t) => {
+  const image = { type: 'image_generation_call', id: 'ig_1', status: 'completed', store: false, result: 'A'.repeat(5 * 1024 * 1024) }
+  const output = [image, { type: 'message', id: 'resp_of_no_one', role: 'assistant', content: [{ type: 'output_text', text: '"store":false}]}' }] }]
+  for (const named of [true, false]) {
+    const created = eventOf('response.created', { status: 'in_progress', output: [] }, named)
+    const long = eventOf('response.completed', { output, store: true }, named)
+    const cases: Array<[name: string, end: string, continued: boolean]> = [
+      ['stored', long, true],
+      ['storage not said', eventOf('response.completed', { output }, named), true],
+      ['incomplete', eventOf('response.incomplete', { output, store: true }, named), true],
+      ['not stored', eventOf('response.completed', { output, store: false }, named), false],
+      ['stored, then not', long.replace(/"store":true\}\}/, '"store":true,"store":false}}'), false],
+      ['cut off', long.replace(/\}\n\n$/, '\n\n'), false],
+      ['brackets that don\'t match', long.replace('}],"store"', '}},"store"'), false],
+      ['no response in it', long.replace('"response":{', '"other":{'), false],
+    ]
+    for (const [name, last, continued] of cases) {
+      const label = `${name}, ${named ? 'named' : 'unnamed'}`
+      assert.ok(last !== long || name === 'stored', label)
+      const { next, end } = await openStream(t, [created, last])
+      const expected = continued ? 'a/openai' : UNKNOWN_RESPONSE
+      assert.equal(await next('key-1'), expected, `${label}, before the stream closes`)
+      await end()
+      assert.equal(await next('key-1'), expected, label)
+      assert.equal(await next('key-2'), UNKNOWN_RESPONSE, label)
+    }
+  }
+})
+
 test('a stored response id that several providers gave goes to the one the request names, and to none when it names no single one', async (t) => {
   const both = { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 1 } } }
   const h = await startHarness(t, [sellerOf('a', both), sellerOf('b', both)], { routingPreferences: prefs60 })

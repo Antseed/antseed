@@ -1825,6 +1825,15 @@ function forwardedHeaders(incoming: http.IncomingHttpHeaders): http.OutgoingHttp
   return headers
 }
 
+/** `forwardedHeaders` as text; a header sent several times is one list. */
+function forwardedHeaderText(incoming: http.IncomingHttpHeaders): Record<string, string> {
+  const headers: Record<string, string> = {}
+  for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
+    if (value !== undefined) headers[name.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value)
+  }
+  return headers
+}
+
 /**
  * What decides which seller generates a request and how, besides its body: the
  * effective routing policy sent to the buyer, the forwarded headers that pick
@@ -1841,21 +1850,15 @@ function generationRequirements(incoming: http.IncomingHttpHeaders, policyHeader
   const requirements = [`source:${tunnelRequestSource(incoming)}`, `type:${mediaType}`, `chat:${JSON.stringify(chat && [chat.tool, chat.sessionKey, chat.parentSessionKey])}`]
   const policy = policyHeaders[ROUTING_POLICY_HEADER]
   if (policy) requirements.push(`policy:${policy}`)
-  for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
-    const normalized = name.toLowerCase()
-    if (value === undefined || !(normalized.startsWith('x-antseed-') || normalized.startsWith('anthropic-') || isSessionHeader(normalized))) continue
-    requirements.push(`${normalized}:${Array.isArray(value) ? value.join(',') : String(value)}`)
+  for (const [name, value] of Object.entries(forwardedHeaderText(incoming))) {
+    if (name.startsWith('x-antseed-') || name.startsWith('anthropic-') || isSessionHeader(name)) requirements.push(`${name}:${value}`)
   }
   return requirements
 }
 
 /** The chat the buyer will take a request for, read as it reads it; null when it names none. */
 function requestChat(incoming: http.IncomingHttpHeaders, parsed: Record<string, unknown> | null): ConversationIdentity | null {
-  const headers: Record<string, string> = {}
-  for (const [name, value] of Object.entries(forwardedHeaders(incoming))) {
-    if (value !== undefined) headers[name] = Array.isArray(value) ? value.join(', ') : String(value)
-  }
-  headers[SYSTEM_PROXY_SOURCE_HEADER] = tunnelRequestSource(incoming)
+  const headers = { ...forwardedHeaderText(incoming), [SYSTEM_PROXY_SOURCE_HEADER]: tunnelRequestSource(incoming) }
   return extractConversationIdentity(headers, isJsonRequest(headers) ? parsed : null)
 }
 

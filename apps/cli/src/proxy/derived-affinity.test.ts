@@ -289,7 +289,7 @@ test('an answer of more than 4 MiB is not read for affinity, however it comes; t
   assert.equal(responses.ownersOf(holder, 'resp_1')[0]?.peerId, 'seller')
 })
 
-test('a stored response is not remembered when the event that says whether it was is too long to read', () => {
+test('whether a stored response is remembered is read from events of any length', () => {
   const long = 'x'.repeat(5 * 1024 * 1024)
   const response = (type: string, more: Body = {}) => ({ type, response: { id: 'resp_1', output: [], ...more } })
   const item = { type: 'response.output_item.done', item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: long }] } }
@@ -297,6 +297,7 @@ test('a stored response is not remembered when the event that says whether it wa
   const cases: Array<[string, Body[], boolean]> = [
     ['a long completion', [response('response.created'), response('response.completed', { ...whole, store: false })], false],
     ['a long incomplete end', [response('response.created'), response('response.incomplete', { ...whole, store: false })], false],
+    ['a long completion that stores', [response('response.created'), response('response.completed', { ...whole, store: true })], true],
     ['a long item, no end', [response('response.created'), item], true],
     ['a long item, then a readable end', [response('response.created'), item, response('response.completed')], true],
     ['a long item, then a readable veto', [response('response.created'), item, response('response.completed', { store: false })], false],
@@ -304,8 +305,6 @@ test('a stored response is not remembered when the event that says whether it wa
   ]
   for (const [name, events, stored] of cases) {
     for (const named of [true, false]) {
-      // With no event name nothing tells a long item from a long end; a readable end after it does.
-      if (!named && name === 'a long item, no end') continue
       const reply = new ReplyReader()
       readAnswerBody('text/event-stream', Buffer.from(events.map(event => `${named ? `event: ${event['type']}\n` : ''}data: ${JSON.stringify(event)}\n\n`).join('')), reply)
       const responses = new StoredResponses()

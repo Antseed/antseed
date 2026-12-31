@@ -6243,6 +6243,7 @@ export class BuyerProxy {
             trace.rank = index + 1
           }
           const reply = this._replyReaderFor(context)
+          const replyRoute: SellerRoute = { peerId: selected.peer.peerId, provider: selected.offer.provider, serviceId: selected.serviceId }
           const result = await this._dispatchToPeer(
             res,
             request,
@@ -6271,6 +6272,7 @@ export class BuyerProxy {
                 : null,
               teeBinding,
               reply,
+              onReplyEnded: () => this._recordStoredResponse(context, reply, replyRoute),
             },
           )
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
@@ -6300,7 +6302,7 @@ export class BuyerProxy {
               this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
             if (reply && isDeliveredReply(result, res.statusCode)) {
-              this._recordReply(context, reply, answered, { peerId: selected.peer.peerId, provider: selected.offer.provider, serviceId: selected.serviceId })
+              this._recordReply(context, reply, answered, replyRoute)
             }
             return result
           }
@@ -6615,6 +6617,7 @@ export class BuyerProxy {
       plan && serviceId ? findExactAdvertisedServiceOffer(selectedPeer, plan.provider, serviceId, true) : null
     let attempt = { request: pinnedRequest, plan: selectedPlan, serviceId: pinnedServiceId }
     let reply: ReplyReader | null
+    let replyRoute: SellerRoute | null
     let result: PeerDispatchResult
     // The buyer could not pay the provider before: the next one is asked only for a free answer.
     let unpaid: DispatchFailure | null = null
@@ -6628,7 +6631,10 @@ export class BuyerProxy {
       const usualOffer = advertised(usualPlan, usualPlan?.serviceId ?? requestedService)
       // Free by price: a free allowance may be used up, and on a channel another request opened meanwhile the seller then charges without asking.
       const otherProvider = usualPlan ? { isFree: usualOffer !== null && modelRouteTotalPrice(usualOffer) === 0 } : null
-      reply = this._replyReaderFor(context)
+      const reader = this._replyReaderFor(context)
+      const route = attempt.plan && { peerId: selectedPeer.peerId, provider: attempt.plan.provider, serviceId: attempt.serviceId }
+      reply = reader
+      replyRoute = route
       result = await this._dispatchToPeer(
         res,
         attempt.request,
@@ -6640,7 +6646,10 @@ export class BuyerProxy {
         router,
         true,
         signal,
-        { routingConversationKey, teeBinding, reply, freeOnly: isFreeOnlyPolicy(pinnedPolicy), otherProvider, unpaid, returnModelNotFound: source === 'recommendation' && isBoundToHolder(context) },
+        {
+          routingConversationKey, teeBinding, reply, freeOnly: isFreeOnlyPolicy(pinnedPolicy), otherProvider, unpaid, returnModelNotFound: source === 'recommendation' && isBoundToHolder(context),
+          onReplyEnded: () => this._recordStoredResponse(context, reader, route),
+        },
       )
       trace?.noteAttemptResult(result, res.statusCode, Date.now())
       if (!result.done && !isBuyerFault(result)) failures.push({ serviceId: attempt.serviceId, failure: classifyFailedAttempt(result) })
@@ -6665,8 +6674,8 @@ export class BuyerProxy {
     if (result.done && trackedConversationId && attempt.serviceId && (source === 'direct' || answered)) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${attempt.serviceId}`, conversationPinAtRouting, result)
     }
-    if (reply && attempt.plan && result.done && isDeliveredReply(result, res.statusCode)) {
-      this._recordReply(context, reply, answered, { peerId: selectedPeer.peerId, provider: attempt.plan.provider, serviceId: attempt.serviceId })
+    if (reply && replyRoute && result.done && isDeliveredReply(result, res.statusCode)) {
+      this._recordReply(context, reply, answered, replyRoute)
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it,
@@ -6685,9 +6694,17 @@ export class BuyerProxy {
   }
 
   /** Remembers who gave a reply the client got: the response it stored, and, when it `answered` a client that named no session, the answer. */
-  private _recordReply({ request, keyScope, namedSession, derivedSession, storesResponse }: BuyerDispatchContext, reply: ReplyReader, answered: boolean, route: SellerRoute): void {
-    if (storesResponse) this._storedResponses.record({ buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] ?? null, keyScope }, namedSession, reply.responseId, route)
+  private _recordReply(context: BuyerDispatchContext, reply: ReplyReader, answered: boolean, route: SellerRoute): void {
+    this._recordStoredResponse(context, reply, route)
+    const { derivedSession } = context
     if (derivedSession && answered) this._derivedAffinity.record(derivedSession, reply.answerDigests(), route)
+  }
+
+  /** Remembers who stored the response of a reply, once. */
+  private _recordStoredResponse({ request, keyScope, namedSession, storesResponse }: BuyerDispatchContext, reply: ReplyReader | null, route: SellerRoute | null): void {
+    if (!storesResponse || !reply || !route || reply.responseId === reply.recordedId) return
+    this._storedResponses.record({ buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] ?? null, keyScope }, namedSession, reply.responseId, route)
+    reply.recordedId = reply.responseId
   }
 
   /** The same request under its own billing id, for a purchase of its own. */
@@ -6846,6 +6863,7 @@ export class BuyerProxy {
       attemptTimeoutMs = null,
       teeBinding = null,
       reply = null,
+      onReplyEnded,
       otherProvider = null,
       unpaid = null,
       returnModelNotFound = false,
@@ -6862,6 +6880,8 @@ export class BuyerProxy {
       teeBinding?: string | null
       /** Reads the answer the client gets. */
       reply?: ReplyReader | null
+      /** Called when the seller's own Responses stream has ended well, before the client sees that: it may go on from the response at once. */
+      onReplyEnded?: () => void
       /** The one the caller can ask this pinned seller through next. */
       otherProvider?: OtherProvider | null
       /** Set for an attempt that may only be free: when its price is not, or the seller asks for a payment, nothing is paid and this is the result. */
@@ -7200,6 +7220,11 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
+    /** Reads what a seller streamed; always before the client gets it. */
+    const readStreamed = (tracker: SseStreamTracker, bytes: Uint8Array): void => {
+      tracker.feed(bytes)
+      if (reply?.ended && !streamResponseAdapter && !tracker.reportedError && streamedStatusCode >= 200 && streamedStatusCode < 300) onReplyEnded?.()
+    }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       flushStreamHead()
@@ -7259,13 +7284,14 @@ export class BuyerProxy {
             } else {
               pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             }
+            readStreamed(tracker, startResponse.body)
             writeToClient(adaptedStartResponse.body)
-            tracker.feed(startResponse.body)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
             if (!started) return
             this._markModelActivity()
+            readStreamed(started.tracker, chunk.data)
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
             } else {
@@ -7273,7 +7299,6 @@ export class BuyerProxy {
                 writeToClient(adaptedChunk.data)
               }
             }
-            started.tracker.feed(chunk.data)
           },
         }, nodeRequestOptions)
 

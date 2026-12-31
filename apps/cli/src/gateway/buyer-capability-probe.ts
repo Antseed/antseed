@@ -1,10 +1,13 @@
 import * as http from 'node:http'
 import type { Socket } from 'node:net'
-import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM } from '../proxy/spend-attribution.js'
+import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, GATEWAY_KEY_SCOPE_CAPABILITY } from '../proxy/spend-attribution.js'
 import { GATEWAY_CONTROL_HEADER } from '../routing-policy/policy.js'
 
 const PROBE_DEADLINE_MS = 3_000
 const MAX_PROBE_BODY_BYTES = 64 * 1024
+/** How long a buyer that answers may take to confirm: it looks for a new control secret only once a second, and one that is being replaced still answers. */
+const CONFIRM_WAIT_MS = 5_000
+const CONFIRM_RETRY_MS = 250
 
 export interface BuyerCapabilityProbeOptions {
   port: number
@@ -121,4 +124,24 @@ export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOption
     agent.destroy()
     return 'unreachable'
   }
+}
+
+/**
+ * For the start of a gateway: throws when the buyer that runs on `port` does
+ * not keep the gateway's API keys apart, so every chat request would be
+ * refused. A buyer that can't be reached is no reason: it may start later, and
+ * each request asks it again.
+ */
+export async function requireKeyScopeSupport({ port, controlSecret, waitMs = CONFIRM_WAIT_MS }: { port: number; controlSecret: string; waitMs?: number }): Promise<void> {
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    const buyer = await probeBuyerCapabilities({ port, controlSecret })
+    if (buyer === 'unreachable') return
+    buyer?.agent.destroy()
+    if (buyer?.capabilities.includes(GATEWAY_KEY_SCOPE_CAPABILITY)) return
+    if (Date.now() >= deadline) break
+    await new Promise((resolve) => setTimeout(resolve, CONFIRM_RETRY_MS))
+  }
+  throw new Error(`The buyer on port ${port} can't serve this gateway: it did not confirm that it keeps the chats and stored responses of the gateway's API keys apart (${GATEWAY_KEY_SCOPE_CAPABILITY}). `
+    + 'It is older than the gateway, or has another control secret. First upgrade the buyer and restart it with the same --data-dir as the gateway, then start the gateway.')
 }

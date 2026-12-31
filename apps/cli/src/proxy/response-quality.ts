@@ -11,7 +11,7 @@
  */
 import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
-import { topLevelResponse } from './top-level-json.js'
+import { LongReplyReader, topLevelResponse } from './top-level-json.js'
 
 type Json = Record<string, unknown>
 
@@ -439,15 +439,22 @@ export class SseStreamTracker {
   private dataLineCount = 0
   /** Their text, joined. */
   private readonly data = new BoundedText()
+  /** Reads that text once it is too long to buffer, when anyone is told of it. */
+  private longData: LongReplyReader | null = null
   /** The current `data:` line after the first, while it is read on its own. */
   private readonly line = new BoundedText()
   private readingLine = false
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  /** `onEvent` gets each complete event it could parse, with its type, and for one too long to read null and the type its `event:` line gives it, if any. */
-  constructor(contentType: string | undefined, private readonly onEvent?: (event: Json | null, unreadType?: string | null) => void) {
+  /** `onEvent` gets each complete event it could parse, with its type. Of one too long to buffer it gets what `LongReplyReader` keeps, or the type its `event:` line gives it, if any. */
+  constructor(contentType: string | undefined, private readonly onEvent?: AnswerListener['readEvent']) {
     this.sse = isSseContentType(contentType)
+  }
+
+  /** Whether the stream has reported a failure so far. */
+  get reportedError(): boolean {
+    return this.hasError
   }
 
   feed(chunk: Uint8Array): void {
@@ -468,6 +475,7 @@ export class SseStreamTracker {
     this.finishCurrentDataLine(false)
     this.consumePendingEvent(name, false)
     this.data.reset()
+    this.longData = null
     this.line.reset()
     this.lines = null
     const all = new AnswerContent()
@@ -530,10 +538,21 @@ export class SseStreamTracker {
         if (room > 0 && i < end) this.eventName += detachSlice(text, i, Math.min(end, i + room))
         return
       }
-      this.data.append(text, i, end)
+      this.appendData(text, i, end)
       if (this.readingLine) this.line.append(text, i, end)
       return
     }
+  }
+
+  private appendData(source: string, start = 0, end = source.length): void {
+    const { text, overflowed } = this.data
+    this.data.append(source, start, end)
+    if (!this.data.overflowed || !this.onEvent) return
+    if (!overflowed) {
+      this.longData = new LongReplyReader()
+      this.longData.push(text)
+    }
+    this.longData?.push(source.slice(start, end))
   }
 
   private startField(): void {
@@ -554,7 +573,7 @@ export class SseStreamTracker {
         }
         this.readFirstLine(this.data)
       }
-      if (this.dataLineCount > 0) this.data.append('\n')
+      if (this.dataLineCount > 0) this.appendData('\n')
       this.dataLineCount += 1
       this.readingLine = this.lines !== null
     } else if (this.fieldName === 'event') {
@@ -594,6 +613,7 @@ export class SseStreamTracker {
     this.readingLine = false
     this.lines = null
     this.data.reset()
+    this.longData = null
     this.line.reset()
   }
 
@@ -727,7 +747,7 @@ export class SseStreamTracker {
    * never falsely blames its seller.
    */
   private dispatchOverflow(eventName: string): void {
-    this.onEvent?.(null, typeFromEventName(eventName))
+    this.onEvent?.(typedEvent(this.longData?.finish() ?? {}, eventName), true)
     if (isStreamErrorType(eventName)) {
       this.hasError = true
       this.sawEvent = true
@@ -780,8 +800,8 @@ function typedEvent(data: Json, eventName: string): Json {
 
 /** Is given what a whole body holds as it is read, so nothing has to read it again. */
 export interface AnswerListener {
-  /** One event of a body that is a stream (`SseStreamTracker`'s `onEvent`). */
-  readEvent(event: Json | null, unreadType?: string | null): void
+  /** One event of a body that is a stream (`SseStreamTracker`'s `onEvent`); `tooLong` when only what `LongReplyReader` keeps of it was read, if that. */
+  readEvent(event: Json, tooLong?: boolean): void
   /** A body that is one JSON object. Of one longer than is read, only a Responses reply is given, without its answer (`topLevelResponse`). */
   readJson(body: Json): void
 }

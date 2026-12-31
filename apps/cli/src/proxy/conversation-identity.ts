@@ -1,6 +1,7 @@
 import { parseJsonObject } from '@antseed/api-adapter'
+import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { createHash, createHmac } from 'node:crypto'
-import { Answer, canonicalJson } from './model-answer.js'
+import { Answer } from './model-answer.js'
 import { SYSTEM_PROXY_SOURCE_HEADER, UNNAMED_CLIENT_SOURCE } from './request-utils.js'
 
 /**
@@ -420,10 +421,10 @@ export function deriveSession(body: Record<string, unknown>, scope: SessionHashS
     const history: string[] = []
     let digest = ''
     for (const [index, item] of messages.entries()) {
-      digest = createHash('sha256').update(digest).update(canonicalJson(messageItem(item))).digest('base64')
+      digest = createHash('sha256').update(digest).update(canonicalJsonStringify(messageItem(item))).digest('base64')
       if (index >= start) history.push(digest)
     }
-    const opening = canonicalJson([scope.buyerIdentity ?? '', scope.keyScope, body['instructions'] ?? null, messageContent(body['system']), history[0]])
+    const opening = canonicalJsonStringify([scope.buyerIdentity ?? '', scope.keyScope, body['instructions'] ?? null, messageContent(body['system']), history[0]])
     return {
       id: `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`,
       history,

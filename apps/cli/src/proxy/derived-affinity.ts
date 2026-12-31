@@ -49,7 +49,8 @@ export class DerivedAffinity {
   record(session: DerivedSession, answers: readonly string[], route: SellerRoute): void {
     if (answers.length === 0) return
     const { id, history } = session
-    const request = history.at(-1)!
+    const request = history.at(-1)
+    if (request === undefined) return
     const known = this.sessions.get(id) ?? []
     const first = history.slice(1).find((entry) => known.some((earlier) => earlier.first === entry)) ?? request
     // A turn takes the place of the one it continues, so a long conversation
@@ -106,8 +107,12 @@ export class ReplyReader implements AnswerListener {
   private id: string | null = null
   /** The seller said it did not store the response. */
   private notStored = false
-  /** It may have said so in an event too long to read. The last event says it again. */
+  /** It may have said so in an event that could not be read. The last event says it again. */
   private storageUnread = false
+  /** A Responses stream has ended: nothing of the response comes after that. */
+  ended = false
+  /** The response already remembered for this reply. */
+  recordedId: string | null = null
   /** Reading it failed, so nothing it said is used. */
   private failed = false
   private sawOutputItem = false
@@ -134,9 +139,9 @@ export class ReplyReader implements AnswerListener {
     this.guarded(() => this.inspectReply(body))
   }
 
-  /** One event of a streamed reply; null for one too long to read, with its type when known. */
-  readonly readEvent = (event: Json | null, unreadType: string | null = null): void => {
-    this.guarded(() => this.inspectEvent(event, unreadType))
+  /** One event of a streamed reply. */
+  readonly readEvent = (event: Json, tooLong = false): void => {
+    this.guarded(() => this.inspectEvent(event, tooLong))
   }
 
   /** The reply is only read for affinity: whatever is in it, the client still gets it. */
@@ -156,21 +161,27 @@ export class ReplyReader implements AnswerListener {
     } else this.choice(0)?.add({ role: 'assistant', content: reply['content'] })
   }
 
-  private inspectEvent(event: Json | null, unreadType: string | null): void {
-    if (!event) {
-      this.limit.exceeded = true
-      if (!PART_EVENT.test(unreadType ?? '')) this.storageUnread = true
-      return
-    }
+  private inspectEvent(event: Json, tooLong: boolean): void {
     const type = asText(event['type'])
+    const ended = type === 'response.completed' || type === 'response.incomplete'
+    if (tooLong) {
+      this.limit.exceeded = true
+      if (PART_EVENT.test(type)) return
+      if (!ended || !asObject(event['response'])) {
+        this.storageUnread = true
+        return
+      }
+    }
     if (type.startsWith('response.')) {
       if (type === 'response.output_item.done') {
         this.sawOutputItem = true
         this.choice(0)?.add(event['item'])
       }
       // The last event repeats the items, for a seller that sent no event for each.
-      const ended = type === 'response.completed' || type === 'response.incomplete'
-      if (ended) this.storageUnread = false
+      if (ended) {
+        this.ended = true
+        this.storageUnread = false
+      }
       this.readResponse(asObject(event['response']), ended && !this.sawOutputItem)
     } else if (type === 'content_block_start') {
       const block = asObject(event['content_block'])

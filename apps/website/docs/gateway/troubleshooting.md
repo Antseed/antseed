@@ -39,7 +39,7 @@ Find the error code or symptom, then apply the fix. API errors from the gateway 
 | `503 routing_policy_unavailable`, `503 buyer_policy_unsupported` | The key has a policy that restricts sellers, and the buyer can't apply it. | Upgrade the buyer to the gateway's version, and run both with the same data dir. |
 | `400 previous_response_not_found` | The buyer doesn't know a response with this `previous_response_id` that this API key got: another key got it, it is no longer among the newest 10,000, or its seller can't continue it now. | Send the whole conversation in `input`. |
 | `400 unsupported_parameter` on `conversation` or `input` | An API key can't use a conversation or an item stored at a provider (an `item_reference`, or an `image_generation_call` without its `result`). | Send the whole conversation in `input`, every item in full. |
-| `503 chat_isolation_unavailable` | The buyer did not confirm that it keeps the chats and stored responses of this gateway's API keys apart: it is older than the gateway, or has another control secret. | Upgrade the buyer to the gateway's version, and run both with the same data dir. |
+| `503 chat_isolation_unavailable` | The buyer did not confirm that it keeps the chats and stored responses of this gateway's API keys apart: it is older than the gateway, or has another control secret. A gateway that finds such a buyer running does not start, and prints the same reason (`gateway-key-scope`). | Upgrade the buyer to the gateway's version and restart it with the gateway's data dir, then start the gateway. |
 
 Requests the gateway refuses itself (an invalid key, a disallowed model, a spent budget) are not added to the request log.
 

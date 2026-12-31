@@ -1,4 +1,4 @@
-import { parseJsonObject } from '@antseed/api-adapter'
+type Json = Record<string, unknown>
 
 const QUOTE = 0x22
 const COMMA = 0x2c
@@ -9,92 +9,189 @@ const CLOSE_BRACKET = 0x5d
 const OPEN_BRACE = 0x7b
 const CLOSE_BRACE = 0x7d
 
-/** The longest a kept field's name can be: `"output"` with every letter escaped. */
-const MAX_NAME_BYTES = 38
-/** The brackets that close the open ones. Deeper than any reply goes; one that goes deeper is refused. */
-const closers = new Uint8Array(1_000)
-/** What the name of a kept field can start with: an escape, or its first letter. */
-const NAME_STARTS = Buffer.from('\\iso')
+const FIELDS = new Set(['id', 'store', 'output', 'type', 'response'])
+/** What one of these names can start with: an escape, or its first letter. */
+const NAME_STARTS = '\\isotr'
+/** The longest one of these names can be: `"response"` with every letter escaped. */
+const MAX_NAME_CHARS = 50
+/** The longest value of one of them, and the longest number. A longer one is refused. */
+const MAX_VALUE_CHARS = 64 * 1024
+/** Deeper than any reply goes; one that goes deeper is refused. */
+const MAX_DEPTH = 1_000
 const SCALAR = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/
+/** How much of a body is decoded at a time. */
+const SLICE_BYTES = 64 * 1024
 
 /**
- * The `id` and `store` of a Responses reply too long to parse whole, with its
- * `output` left empty. Every other field is passed over and never copied. Null
- * when it is no such reply (it has no `output` array), was cut off, or has a
- * bracket that doesn't match. Any other error inside a nested value goes unseen.
+ * Reads a Responses reply, or an event with one in it, that is too long to
+ * buffer, as it arrives. Kept are the `id`, `store`, `output`, `type` and
+ * `response` of the object, and the same fields of that `response`; an array,
+ * and any other object, is left empty. Everything else is passed over and
+ * never copied: an error there goes unseen, unless a bracket doesn't match.
  */
-export function topLevelResponse(body: Uint8Array): Record<string, unknown> | null {
-  const bytes = Buffer.from(body.buffer, body.byteOffset, body.byteLength)
-  /** The JSON of the fields that count; of two with one name the last, as in `JSON.parse`. */
-  const kept = new Map<string, string>()
-  let at = afterSpace(bytes, 0)
-  if (bytes[at] !== OPEN_BRACE) return null
-  do {
-    const name = afterSpace(bytes, at + 1)
-    const nameEnd = bytes[name] === QUOTE ? stringEnd(bytes, name) : 0
-    if (!nameEnd) return null
-    const colon = afterSpace(bytes, nameEnd)
-    if (bytes[colon] !== COLON) return null
-    const value = afterSpace(bytes, colon + 1)
-    const end = valueEnd(bytes, value)
-    if (!end) return null
-    const field = keptField(bytes, name, nameEnd)
-    if (field) kept.set(field, bytes[value] === OPEN_BRACKET ? '[]' : bytes[value] === OPEN_BRACE ? '{}' : bytes.toString('utf8', value, end))
-    at = afterSpace(bytes, end)
-  } while (bytes[at] === COMMA)
-  if (bytes[at] !== CLOSE_BRACE || afterSpace(bytes, at + 1) !== bytes.length || kept.get('output') !== '[]') return null
-  return parseJsonObject(`{${[...kept].map(([field, value]) => `"${field}":${value}`).join()}}`)
-}
+export class LongReplyReader {
+  private readonly reply: Json = {}
+  /** The reply's `response`, while that is read. */
+  private response: Json | null = null
+  /** The brackets that close the open ones, and how many are open. */
+  private readonly closers = new Uint8Array(MAX_DEPTH)
+  private depth = 0
+  /** What comes next in the object whose fields are read; `first` is a name or its end. */
+  private expects: 'start' | 'first' | 'name' | 'colon' | 'value' | 'next' | 'end' = 'start'
+  /** The field being read. */
+  private name = ''
+  /** The JSON of the name or value being read; null for one that doesn't count. */
+  private token: string | null = null
+  private inString = false
+  /** The next character of the string is escaped. */
+  private escaped = false
+  private failed = false
 
-/** The name at `start` when it is one that counts. */
-function keptField(bytes: Buffer, start: number, end: number): string | null {
-  if (end - start > MAX_NAME_BYTES || !NAME_STARTS.includes(bytes[start + 1]!)) return null
-  const name = bytes.toString('latin1', start + 1, end - 1).replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
-  return name === 'id' || name === 'store' || name === 'output' ? name : null
-}
-
-function afterSpace(bytes: Buffer, start: number): number {
-  let at = start
-  while (bytes[at] === 0x20 || bytes[at] === 0x0a || bytes[at] === 0x0d || bytes[at] === 0x09) at += 1
-  return at
-}
-
-/** Where the value at `start` ends (the byte after it); 0 when it doesn't, as in the two below. */
-function valueEnd(bytes: Buffer, start: number): number {
-  const first = bytes[start]
-  if (first === QUOTE) return stringEnd(bytes, start)
-  if (first === OPEN_BRACKET || first === OPEN_BRACE) return nestedEnd(bytes, start)
-  let end = start
-  while (end < bytes.length && bytes[end]! > 0x20 && bytes[end] !== COMMA && bytes[end] !== CLOSE_BRACE) end += 1
-  return SCALAR.test(bytes.toString('latin1', start, end)) ? end : 0
-}
-
-function stringEnd(bytes: Buffer, start: number): number {
-  for (let quote = bytes.indexOf(QUOTE, start + 1); quote >= 0; quote = bytes.indexOf(QUOTE, quote + 1)) {
-    let before = quote - 1
-    while (before > start && bytes[before] === BACKSLASH) before -= 1
-    if ((quote - before) % 2 === 1) return quote + 1
-  }
-  return 0
-}
-
-function nestedEnd(bytes: Buffer, start: number): number {
-  let depth = 0
-  for (let at = start; at < bytes.length; at += 1) {
-    const byte = bytes[at]
-    if (byte === QUOTE) {
-      const end = stringEnd(bytes, at)
-      if (!end) return 0
-      at = end - 1
-    } else if (byte === OPEN_BRACKET || byte === OPEN_BRACE) {
-      if (depth === closers.length) return 0
-      closers[depth] = byte === OPEN_BRACKET ? CLOSE_BRACKET : CLOSE_BRACE
-      depth += 1
-    } else if (byte === CLOSE_BRACKET || byte === CLOSE_BRACE) {
-      depth -= 1
-      if (closers[depth] !== byte) return 0
-      if (depth === 0) return at + 1
+  push(text: string): void {
+    let at = 0
+    while (at < text.length && !this.failed) {
+      if (this.inString) at = this.readString(text, at)
+      else this.readOutsideString(text.charCodeAt(at), text, at++)
     }
   }
-  return 0
+
+  /** The fields; null when what came is no whole JSON object. */
+  finish(): Json | null {
+    return !this.failed && this.expects === 'end' ? this.reply : null
+  }
+
+  /** Whether what is read is in a value that is passed over. */
+  private get passing(): boolean {
+    return this.depth > (this.response ? 2 : 1)
+  }
+
+  /** Reads to the end of the string, or of `text`, and returns where that is. */
+  private readString(text: string, start: number): number {
+    const quote = text.indexOf('"', start)
+    const end = quote < 0 ? text.length : quote
+    let slashes = end
+    while (slashes > start && text.charCodeAt(slashes - 1) === BACKSLASH) slashes -= 1
+    this.escaped = (end - slashes + (slashes === start && this.escaped ? 1 : 0)) % 2 === 1
+    if (quote < 0) {
+      this.keep(text, start, end)
+      return end
+    }
+    this.keep(text, start, quote + 1)
+    if (this.escaped) this.escaped = false
+    else {
+      this.inString = false
+      if (!this.passing) this.endString()
+    }
+    return quote + 1
+  }
+
+  private readOutsideString(code: number, text: string, at: number): void {
+    if (code === QUOTE) this.startString()
+    else if (code === OPEN_BRACE || code === OPEN_BRACKET) this.open(code)
+    else if (code === CLOSE_BRACE || code === CLOSE_BRACKET) this.close(code)
+    else if (this.passing) return
+    else if (code === 0x20 || code === 0x0a || code === 0x0d || code === 0x09) this.endScalar()
+    else if (code === COLON) this.step('colon', 'value')
+    else if (code === COMMA) {
+      this.endScalar()
+      this.step('next', 'name')
+    } else if (this.expects === 'value') {
+      this.token ??= ''
+      this.keep(text, at, at + 1)
+    } else this.failed = true
+  }
+
+  private step(from: 'colon' | 'next', to: 'value' | 'name'): void {
+    if (this.expects === from) this.expects = to
+    else this.failed = true
+  }
+
+  private startString(): void {
+    this.inString = true
+    if (this.passing) return
+    if (this.token !== null || !['first', 'name', 'value'].includes(this.expects)) this.failed = true
+    if (this.expects !== 'value' || FIELDS.has(this.name)) this.token = '"'
+  }
+
+  /** A string of the object whose fields are read has ended: a name, or a value. */
+  private endString(): void {
+    const text = this.token === null ? null : this.parse(this.token)
+    this.token = null
+    if (this.expects === 'value') this.set(text)
+    else {
+      this.name = typeof text === 'string' ? text : ''
+      this.expects = 'colon'
+    }
+  }
+
+  private endScalar(): void {
+    if (this.token === null) return
+    if (SCALAR.test(this.token)) this.set(this.parse(this.token))
+    else this.failed = true
+    this.token = null
+  }
+
+  private open(code: number): void {
+    if (!this.passing) {
+      if (this.expects === 'start' && code === OPEN_BRACE) this.expects = 'first'
+      else if (this.expects === 'value' && this.token === null) {
+        const value = code === OPEN_BRACE ? {} : []
+        this.set(value)
+        if (this.name === 'response' && !this.response && !Array.isArray(value)) {
+          this.response = value
+          this.expects = 'first'
+        }
+      } else this.failed = true
+    }
+    if (this.depth === MAX_DEPTH) this.failed = true
+    this.closers[this.depth] = code === OPEN_BRACE ? CLOSE_BRACE : CLOSE_BRACKET
+    this.depth += 1
+  }
+
+  private close(code: number): void {
+    if (!this.passing) {
+      this.endScalar()
+      if (this.expects !== 'first' && this.expects !== 'next') this.failed = true
+      this.expects = this.response ? 'next' : 'end'
+      this.response = null
+    }
+    if (this.depth === 0 || this.closers[this.depth - 1] !== code) this.failed = true
+    this.depth -= 1
+  }
+
+  /** Of two fields with one name the last counts, as in `JSON.parse`. */
+  private set(value: unknown): void {
+    if (FIELDS.has(this.name)) (this.response ?? this.reply)[this.name] = value
+    this.expects = 'next'
+  }
+
+  private keep(text: string, start: number, end: number): void {
+    if (this.token === null) return
+    const isValue = this.expects === 'value'
+    if (!isValue && this.token === '"' && !NAME_STARTS.includes(text.charAt(start))) this.token = null
+    else if (this.token.length + end - start <= (isValue ? MAX_VALUE_CHARS : MAX_NAME_CHARS)) this.token += text.slice(start, end)
+    else {
+      this.token = null
+      if (isValue) this.failed = true
+    }
+  }
+
+  private parse(token: string): unknown {
+    try {
+      return JSON.parse(token)
+    } catch {
+      this.failed = true
+      return null
+    }
+  }
+}
+
+/** What `LongReplyReader` keeps of a body too long to parse whole; null when that is no Responses reply (it has no `output` array). */
+export function topLevelResponse(body: Uint8Array): Json | null {
+  const reader = new LongReplyReader()
+  const decoder = new TextDecoder()
+  for (let at = 0; at < body.length; at += SLICE_BYTES) reader.push(decoder.decode(body.subarray(at, at + SLICE_BYTES), { stream: true }))
+  reader.push(decoder.decode())
+  const reply = reader.finish()
+  return Array.isArray(reply?.['output']) ? reply : null
 }
