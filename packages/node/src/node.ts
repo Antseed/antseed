@@ -43,8 +43,8 @@ import {
   type AnnouncerConfig,
   type SellerContractConfig,
 } from "./discovery/announcer.js";
-import type { PeerVerifications, ServiceHealth } from "./discovery/peer-metadata.js";
-import { mergeProviderAnnouncements, serviceHealthOf } from "./discovery/peer-metadata.js";
+import type { PeerVerifications } from "./discovery/peer-metadata.js";
+import { mergeProviderAnnouncements } from "./discovery/peer-metadata.js";
 import { verifyPeerMetadataDomains } from "./discovery/domain-verification.js";
 import { verifyPeerMetadataGithub } from "./discovery/github-verification.js";
 import { normalizePeerId } from "./discovery/verification-utils.js";
@@ -127,7 +127,7 @@ import { formatPublicAddress, parsePublicAddress } from "./discovery/public-addr
 import { isBlockedHost, isPrivateDiscoveryNetwork } from "./discovery/address-guard.js";
 import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { routableProviders } from "@antseed/protocol/listing";
-import { describeProvider } from "./discovery/provider-announcement.js";
+import { announcedProvider, describeProvider } from "./discovery/provider-announcement.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
 import { BuyerPaymentManager, type BuyerPaymentConfig } from "./payments/buyer-payment-manager.js";
 import { BuyerPaymentNegotiator } from "./payments/buyer-payment-negotiator.js";
@@ -141,7 +141,7 @@ import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig }
 import { IdentityClient } from "./payments/evm/identity-client.js";
 import { SellerOffers, SellerRequestHandler, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
-import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
+import { announcedProviderName } from "./discovery/provider-id.js";
 import {
   BuyerRequestHandler,
   type RequestStreamCallbacks,
@@ -2505,35 +2505,15 @@ export class AntseedNode extends EventEmitter {
     const announcedProviders = (
       problems = offers.problems(),
     ): AnnouncerConfig["providers"] => providers.map((p, i) => {
-      // With provider IDs, buyers get the protocols they used to infer from the provider's name.
-      const serviceApiProtocols = this._config.announceProviderIds
-        ? withDefaultServiceApiProtocols(p)
-        : p.serviceApiProtocols;
-      const isColonyPool = p.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
       const { name } = p;
+      const announced = announcedProvider(p, announcedName(name), this._config.announceProviderIds === true);
       return {
-        provider: announcedName(name),
-        services: p.services,
+        ...announced,
         problems: problems[i]!,
-        ...(p.serviceCategories ? { serviceCategories: { ...p.serviceCategories } } : {}),
-        ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
-        ...(p.serviceUnitBillingModels ? { serviceUnitBillingModels: { ...p.serviceUnitBillingModels } } : {}),
-        ...(p.serviceCapabilities ? { serviceCapabilities: { ...p.serviceCapabilities } } : {}),
-        // Read live: the model health checker updates it between refreshes.
-        serviceHealth: () => announcedServiceHealth(p),
         servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
         offersRouting: (service, protocol) => offers.offersRouting(p, service, protocol),
         onListed: (services) => offers.recordOffered(name, services),
-        maxConcurrency: p.maxConcurrency,
-        // A colony pool offers only the services its connected workers serve: with none it
-        // leaves the snapshot, since its configured protocols alone would still read as offers.
-        isAvailable: () => this._advertisingPausedReason === null && !(isColonyPool && p.services.length === 0),
-        pricing: {
-          // Announce every default price, the cached-input one included: a default the seller bills by but does not
-          // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
-          defaults: { ...p.pricing.defaults },
-          ...(p.pricing.services ? { services: { ...p.pricing.services } } : {}),
-        },
+        isAvailable: () => this._advertisingPausedReason === null && announced.isAvailable(),
       };
     });
     // The announcer only logs a listing it cannot sign and retries, as it does when the DHT fails. A name
@@ -3766,16 +3746,5 @@ function peerOffersService(peer: PeerInfo, service: string): boolean {
   return false;
 }
 
-/**
- * A provider that failed to initialize is announced as failing from the
- * first announcement, before the model health checker has published anything.
- */
 /** @internal Exported for tests. */
-export function announcedServiceHealth(provider: Provider): Record<string, ServiceHealth> | undefined {
-  if (provider.healthCheckAvailable !== false) return provider.serviceHealth;
-  const health = Object.create(null) as Record<string, ServiceHealth>;
-  for (const service of provider.services) {
-    health[service] = serviceHealthOf(provider.serviceHealth, service) ?? { status: 'failing', reason: 'init_failed' };
-  }
-  return health;
-}
+export { announcedServiceHealth } from "./discovery/provider-announcement.js";

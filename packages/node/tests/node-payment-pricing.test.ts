@@ -1650,6 +1650,33 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(payment.sendPaymentRequired).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true].flatMap((announceProviderIds) => [false, true].flatMap((session) => [
+    { how: 'failed to initialize', extra: { services: ['w'], healthCheckAvailable: false }, announceProviderIds, session },
+    { how: 'is a pool without workers', extra: { services: [], peerCapabilities: [WORKER_E2E_CAPABILITY] }, announceProviderIds, session },
+  ])))('refuses unpaid what a provider described at the start when the first one of its name $how, provider IDs: $announceProviderIds, session: $session', async ({ extra, announceProviderIds, session }) => {
+    const first = Object.assign(makeProvider(1, 1, { name: 'AlPhA', services: [] }), extra, { services: [...extra.services] });
+    const cheap = makeProvider(1, 1, { name: 'AlPhA', services: [], serviceApiProtocols: { m: ['openai-chat-completions'] } });
+    const dear = makeProvider(50, 50, { name: 'beta', services: ['m'] });
+    for (const upstream of [first, cheap, dear]) upstream.handleRequest = vi.fn(upstream.handleRequest);
+    const sellerPaymentManager = makeSpmMock({ hasSession: () => session });
+    const handler = makeSellerRequestHandler({ providers: [first, cheap, dear], announceProviderIds, sellerPaymentManager, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const frames: Uint8Array[] = [];
+    const payment = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), payment);
+    if (first.services.length === 0) first.services.push('w');
+    (cheap as { serviceApiProtocols: object }).serviceApiProtocols = {};
+    cheap.services.push('q');
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+      requestId: 'pinned', method: 'POST', path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': handler.announcedProviderName('AlPhA').toUpperCase() }, body: Buffer.from('{"model":"m","messages":[]}'),
+    }) });
+    expect([first, cheap, dear].map(({ handleRequest }) => vi.mocked(handleRequest).mock.calls.length)).toEqual([0, 0, 0]);
+    expect(sellerPaymentManager.recordSpend).not.toHaveBeenCalled();
+    expect(payment.sendPaymentRequired).not.toHaveBeenCalled();
+    const refused = responseFor(frames, 'pinned')!;
+    expect([refused.statusCode, JSON.parse(Buffer.from(refused.body).toString() || '{}').error?.code]).toEqual([400, 'model_not_found']);
+  });
+
   it.each([false, true])('remembers a service it never listed once a request for it was sent upstream, not when it was refused, provider IDs: %s', async (announceProviderIds) => {
     const upstream = (name: string, services: string[]) => {
       const provider = makeProvider(0, 0, { name, services });

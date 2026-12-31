@@ -535,6 +535,53 @@ describe('seller providers', () => {
         } finally { read.mockRestore(); }
       });
 
+      it.each<[string, Partial<Provider>, number[]]>([
+        ['failed to initialize', { services: ['model-w'], healthCheckAvailable: false }, [12]],
+        ['is a pool without workers', { services: [], peerCapabilities: [WORKER_E2E_CAPABILITY] }, [12, METADATA_VERSION]],
+      ])('when what it described at the start goes before the first listing is out, and the first one of its name %s', async (_how, extra, sees) => {
+        const sellers = () => {
+          const first = provider('AlPhA', { ...extra, services: [...extra.services!] });
+          const cheap = upstream('AlPhA', 1, []);
+          cheap.serviceApiProtocols = { 'model-a': ['openai-chat-completions'] };
+          return [first, cheap, upstream('beta', 50)] as const;
+        };
+        // The previous run: what its buyers still hold.
+        const { names, billed } = await run(...sellers());
+        for (const version of sees) expect((await billed(names[0]!.toUpperCase(), version))!.tokenPricing.inputUsdPerMillion, `v${version}`).toBe(1);
+        let answer = (_stats: object) => {};
+        const read = vi.spyOn(PeerAnnouncer.prototype as unknown as { _onChainReputation(): Promise<object> }, '_onChainReputation')
+          .mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+        try {
+          const [first, cheap, dear] = sellers();
+          const node = await startSeller([first, cheap, dear], useIds);
+          const { _announcer, _sellerHandler } = node as unknown as { _announcer: PeerAnnouncer; _sellerHandler: SellerRequestHandler };
+          expect(_announcer.getLatestMetadata()).toBeNull();
+          const ask = (model: string) => _sellerHandler.matchProvider({
+            requestId: 'r', method: 'POST', path: '/v1/chat/completions',
+            headers: { 'content-type': 'application/json', 'x-antseed-provider': _sellerHandler.announcedProviderName('AlPhA').toUpperCase() },
+            body: new TextEncoder().encode(JSON.stringify({ model })),
+          });
+          if (first.services.length === 0) first.services.push('model-w');
+          cheap.serviceApiProtocols = {};
+          cheap.services.push('model-q');
+          expect([ask('model-a'), ask('model-q')]).toEqual([undefined, cheap]);
+          answer({});
+          await published(node);
+          expect([ask('model-a'), ask('model-q')]).toEqual([undefined, cheap]);
+        } finally { read.mockRestore(); }
+      });
+
+      it('but not for a pool that has no workers at the start', async () => {
+        const pool = provider('AlPhA', { services: [], serviceApiProtocols: { 'model-a': ['openai-chat-completions'] }, peerCapabilities: [WORKER_E2E_CAPABILITY] });
+        const dear = upstream('beta', 50);
+        const { _sellerHandler } = await startSeller([pool, dear], useIds) as unknown as { _sellerHandler: SellerRequestHandler };
+        expect(_sellerHandler.matchProvider({
+          requestId: 'r', method: 'POST', path: '/v1/chat/completions',
+          headers: { 'content-type': 'application/json', 'x-antseed-provider': _sellerHandler.announcedProviderName('AlPhA').toUpperCase() },
+          body: new TextEncoder().encode('{"model":"model-a"}'),
+        })).toBe(dear);
+      });
+
       it.each<[string, () => { cheap: ReturnType<typeof upstream>; sellers: Provider[]; sees: number[]; blind: number[] }]>([
         ['a protocol of the first one of its name', () => {
           const [speech, cheap] = [upstream('AlPhA', 1, ['model-q']), upstream('AlPhA', 1, [])];

@@ -1,13 +1,56 @@
+import { WORKER_E2E_CAPABILITY } from "@antseed/buyer-core/worker-e2e";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { PEER_MAPS, routableProviders, SERVICE_MAPS, withListedProviderNames, type AnnouncedNames } from "@antseed/protocol/listing";
+import type { Provider } from "../interfaces/seller-provider.js";
 import { isKnownServiceApiProtocol } from "../types/service-api.js";
 import type { AnnouncerConfig } from "./announcer.js";
 import { getMetadataCodec, SERVED_METADATA_VERSIONS } from "./metadata-codec.js";
 import { serviceMap } from "./metadata/wire.js";
-import { mergeProviderAnnouncements, METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from "./peer-metadata.js";
+import { mergeProviderAnnouncements, METADATA_VERSION, serviceHealthOf, type PeerMetadata, type ProviderAnnouncement, type ServiceHealth } from "./peer-metadata.js";
+import { withDefaultServiceApiProtocols } from "./provider-id.js";
 import type { PeerInfo } from "../types/peer.js";
 
 const UNPRICED: ProviderPricingMatrixEntry = { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } };
+
+/**
+ * A provider that failed to initialize is announced as failing from the
+ * first announcement, before the model health checker has published anything.
+ */
+export function announcedServiceHealth(provider: Provider): Record<string, ServiceHealth> | undefined {
+  if (provider.healthCheckAvailable !== false) return provider.serviceHealth;
+  const health = Object.create(null) as Record<string, ServiceHealth>;
+  for (const service of provider.services) {
+    health[service] = serviceHealthOf(provider.serviceHealth, service) ?? { status: 'failing', reason: 'init_failed' };
+  }
+  return health;
+}
+
+/** What the announcer reads of a seller's provider, which it announces as `name`. */
+export function announcedProvider(provider: Provider, name: string, useIds: boolean) {
+  // With provider IDs, buyers get the protocols they used to infer from the provider's name.
+  const serviceApiProtocols = useIds ? withDefaultServiceApiProtocols(provider) : provider.serviceApiProtocols;
+  const isColonyPool = provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY) === true;
+  return {
+    provider: name,
+    services: provider.services,
+    ...(provider.serviceCategories ? { serviceCategories: { ...provider.serviceCategories } } : {}),
+    ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
+    ...(provider.serviceUnitBillingModels ? { serviceUnitBillingModels: { ...provider.serviceUnitBillingModels } } : {}),
+    ...(provider.serviceCapabilities ? { serviceCapabilities: { ...provider.serviceCapabilities } } : {}),
+    // Read live: the model health checker updates it between refreshes.
+    serviceHealth: () => announcedServiceHealth(provider),
+    maxConcurrency: provider.maxConcurrency,
+    // A colony pool offers only the services its connected workers serve: with none it
+    // leaves the snapshot, since its configured protocols alone would still read as offers.
+    isAvailable: () => !(isColonyPool && provider.services.length === 0),
+    pricing: {
+      // Announce every default price, the cached-input one included: a default the seller bills by but does not
+      // announce is a cost buyers cannot see. A cached-input price of 0 is signed as free from metadata v20 on.
+      defaults: { ...provider.pricing.defaults },
+      ...(provider.pricing.services ? { services: { ...provider.pricing.services } } : {}),
+    },
+  } satisfies AnnouncerConfig["providers"][number];
+}
 
 /**
  * What a provider announces: its service list, and what its maps say about the services in it (or

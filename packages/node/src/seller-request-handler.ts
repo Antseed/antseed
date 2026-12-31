@@ -78,8 +78,8 @@ import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestS
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
-import { announcedProviderId, serviceProtocolsOf, withDefaultServiceApiProtocols } from './discovery/provider-id.js';
-import { billableServices, describeProvider, listingVersions } from './discovery/provider-announcement.js';
+import { announcedProviderId, serviceProtocolsOf } from './discovery/provider-id.js';
+import { announcedProvider, billableServices, describeProvider, listingVersions } from './discovery/provider-announcement.js';
 import { isNativeVideoProtocol, serviceApiProtocolsOf, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
@@ -137,14 +137,10 @@ export class SellerOffers {
   constructor(private readonly _providers: readonly Provider[], private readonly _useIds = false) {
     this._started = new Map(ROUTING_PROTOCOLS.map((protocol) => [protocol, this._read(protocol)]));
     // Buyers may still hold the listing of the previous run, and the first of this one can take a while.
-    const listing = this.providers().map((provider) => {
-      const { name, services, serviceCategories, serviceUnitBillingModels, serviceHealth, pricing, maxConcurrency } = provider;
-      const announced = { provider: _useIds ? name.toLowerCase() : name, services, maxConcurrency };
-      // A colony pool without workers offers nothing yet.
-      if (services.length === 0 && provider.peerCapabilities?.includes(WORKER_E2E_CAPABILITY)) return describeProvider({ ...announced, pricing: { defaults: pricing.defaults } });
-      const serviceApiProtocols = _useIds ? withDefaultServiceApiProtocols(provider) : provider.serviceApiProtocols;
-      return describeProvider({ ...announced, pricing, serviceCategories, serviceApiProtocols, serviceUnitBillingModels, serviceHealth: () => serviceHealth });
-    });
+    const listing = this.providers()
+      .map((provider) => announcedProvider(provider, _useIds ? provider.name.toLowerCase() : provider.name, _useIds))
+      .filter((provider) => provider.isAvailable())
+      .map((provider) => describeProvider(provider));
     for (const [name, services] of billableServices(listingVersions(listing))) this.recordOffered(name, services);
   }
 
