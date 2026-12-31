@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -10,6 +11,9 @@ import { chatOnPaidModel } from '../scenarios/mainnet/mainnet-smoke.mjs';
 import { parseArgs } from '../lib/options.mjs';
 
 const KEY = 'ab'.repeat(32);
+const { Wallet } = createRequire(import.meta.url)('ethers');
+const sdk = await import('../../../packages/node/dist/index.js');
+const { BuyerPaymentNegotiator } = await import('../../../packages/node/dist/payments/buyer-payment-negotiator.js');
 const repo = fileURLToPath(new URL('../../..', import.meta.url));
 
 describe('mainnet wallet and cap', () => {
@@ -47,15 +51,71 @@ describe('mainnet profile', () => {
     assert.equal((await stat(paths.identityKey)).mode & 0o777, 0o600);
   });
 
-  it('bounds all channels by the cap and each reserve step by half of it, so a second seller still fits', async () => {
+  const seededPayments = async (reserveCapMicros) => {
+    const paths = profilePaths(await mkdtemp(join(tmpdir(), 'tb-mainnet-')));
+    return (await seedProfile(paths, { walletHex: KEY, buyerProxyPort: 18999, reserveCapMicros })).payments;
+  };
+
+  it('bounds all channels by the cap and each reserve step by half of it, but not below what sellers ask for by default', async () => {
     const limits = async (reserveCapMicros) => {
-      const paths = profilePaths(await mkdtemp(join(tmpdir(), 'tb-mainnet-')));
-      const { payments } = await seedProfile(paths, { walletHex: KEY, buyerProxyPort: 18999, reserveCapMicros });
+      const payments = await seededPayments(reserveCapMicros);
       return [payments.maxTotalBudgetUsdc, payments.maxReserveAmountUsdc, payments.maxPerRequestUsdc];
     };
-    assert.deepEqual(await limits(resolveReserveCap({ env: {} }).micros), ['500000', '250000', '250000']);
-    assert.deepEqual(await limits(3n), ['3', '1', '1'], 'an odd cap rounds the step down: two steps never pass the cap');
+    assert.deepEqual(await limits(resolveReserveCap({ env: {} }).micros), ['500000', '500000', '500000']);
+    assert.deepEqual(await limits(800_000n), ['800000', '500000', '500000'], 'half would be less than sellers ask for');
+    assert.deepEqual(await limits(1_000_000n), ['1000000', '500000', '500000']);
+    assert.deepEqual(await limits(3_000_001n), ['3000001', '1500000', '1500000'], 'an odd cap rounds the step down: two steps never pass the cap');
     assert.deepEqual(await limits(1n), ['1', '1', '1'], 'the smallest cap still leaves a step above 0');
+  });
+
+  it('opens a channel with a seller that asks for the default minimum, and with a second one from a cap of 1.00', async () => {
+    const open = async (reserveCapMicros, sellerCount) => {
+      const payments = await seededPayments(reserveCapMicros);
+      const chain = { rpcUrl: 'http://127.0.0.1:1', channelsContractAddress: `0x${'cc'.repeat(20)}`, chainId: 31337 };
+      const dirs = await Promise.all(Array.from({ length: sellerCount + 1 }, () => mkdtemp(join(tmpdir(), 'tb-mainnet-store-'))));
+      const stores = dirs.map((dir) => new sdk.ChannelStore(dir));
+      const identity = (hex) => {
+        const wallet = new Wallet(`0x${hex}`);
+        return { peerId: wallet.address.slice(2).toLowerCase(), wallet };
+      };
+      const buyer = identity(KEY);
+      const bpm = new sdk.BuyerPaymentManager(buyer, {
+        ...chain,
+        depositsContractAddress: `0x${'dd'.repeat(20)}`, usdcAddress: `0x${'ee'.repeat(20)}`, identityRegistryAddress: `0x${'ff'.repeat(20)}`,
+        defaultAuthDurationSecs: 900, dataDir: dirs[0],
+        maxPerRequestUsdc: BigInt(payments.maxPerRequestUsdc), maxReserveAmountUsdc: BigInt(payments.maxReserveAmountUsdc), maxTotalBudgetUsdc: BigInt(payments.maxTotalBudgetUsdc),
+      }, stores[0]);
+      const balance = async () => ({ available: 10_000_000n, reserved: 0n });
+      bpm.getBalance = balance;
+      const negotiator = new BuyerPaymentNegotiator(buyer, bpm, { getBuyerBalance: balance }, null, stores[0], {}, { emit: () => true });
+      const reserved = [];
+      const outcomes = [];
+      try {
+        for (let i = 1; i <= sellerCount; i++) {
+          const seller = identity(`0${i}`.repeat(32));
+          const mux = { sendAuthAck: (payload) => { void bpm.handleAuthAck(seller.peerId, payload); }, sendNeedAuth() {} };
+          // No minBudgetPerRequest: what a seller built on the SDK asks for unless it is set.
+          const spm = new sdk.SellerPaymentManager(seller, { ...chain, dataDir: dirs[i] }, stores[i], () => mux);
+          spm.channelsClient.resolveReadAddress = async () => ({ address: chain.channelsContractAddress, resolved: true });
+          spm.channelsClient.reserve = async (_signer, _buyer, _salt, maxAmount) => { reserved.push(maxAmount); return '0xreserve'; };
+          const requirements = spm.getPaymentRequirements('r', buyer.peerId);
+          assert.equal(requirements.minBudgetPerRequest, '500000');
+          negotiator.getOrCreatePaymentMux = () => ({ sendSpendingAuth: (payload) => { void spm.handleSpendingAuth(buyer.peerId, payload, mux); } });
+          outcomes.push(await negotiator.handle402(
+            { requestId: 'r', statusCode: 402, headers: {}, body: new TextEncoder().encode(JSON.stringify({ error: 'payment_required', ...requirements })) },
+            { peerId: seller.peerId, lastSeen: 0, providers: ['openai'] },
+            {},
+            { requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: {}, body: new Uint8Array() },
+          ).then(({ action }) => action, (error) => error.code));
+        }
+      } finally {
+        for (const store of stores) store.close();
+      }
+      return { outcomes, reserved };
+    };
+    assert.deepEqual(await open(resolveReserveCap({ env: {} }).micros, 1), { outcomes: ['retry'], reserved: [500_000n] });
+    assert.deepEqual(await open(resolveReserveCap({ env: {} }).micros, 2), { outcomes: ['retry', 'buyer-budget-too-low'], reserved: [500_000n] });
+    assert.deepEqual(await open(1_000_000n, 2), { outcomes: ['retry', 'retry'], reserved: [500_000n, 500_000n] });
   });
 
   it('gives the desktop its own HOME and the isolated-profile flag, without secrets', () => {

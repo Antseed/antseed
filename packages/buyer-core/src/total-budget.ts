@@ -1,7 +1,7 @@
 import { CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
-import { closedOnChain, reserveCanNeverLand } from './channel-reconcile.js';
+import { closureFromChain, type ChainReading } from './channel-reconcile.js';
 import { classifyOnChainChannel } from './channel-session-state.js';
-import type { ChannelInfo } from './channels-client.js';
+import type { ChannelsClient } from './channels-client.js';
 import { debugWarn } from './debug.js';
 import { buyerFault } from './errors.js';
 
@@ -57,22 +57,25 @@ export function withReserveOf(channel: StoredChannel, stored: StoredChannel): St
   };
 }
 
-/** The settlement deployment a buyer signs for, as its channels store it. */
-export type ChannelsDeployment = Required<Pick<StoredChannel, 'channelsAddress' | 'channelsChainId'>>;
-
-/**
- * Whether the channel is, or may be, on this deployment. The chain read here
- * says nothing about one of another contract or chain. A channel stored before
- * the deployment was recorded may be on this one, so it is taken as such.
- */
-export function mayBeOnDeployment(row: StoredChannel, deployment: ChannelsDeployment): boolean {
-  return (row.channelsAddress ?? deployment.channelsAddress)?.toLowerCase() === deployment.channelsAddress?.toLowerCase()
-    && (row.channelsChainId ?? deployment.channelsChainId) === deployment.channelsChainId;
-}
-
 /** Whether nothing stored says what was reserved for the channel, so that it counts with a whole reserve step. No channel reserves zero. */
 export function hasUnknownReserve(row: StoredChannel): boolean {
   return [row.reserveMaxAmount, row.confirmedReserveAmount, row.highestReserveAmount].every((amount) => BigInt(amount ?? '0') === 0n);
+}
+
+/** The chain reads a total budget needs to see how a channel ended. */
+export type BudgetChannelReader = Pick<ChannelsClient, 'getSession' | 'getSessionWithBlockTime'>;
+
+/**
+ * Read `row`'s channel for `closureFromChain`. That the chain does not know it
+ * counts only as of a block past its last deadline, by that block's own time:
+ * the contract checks no other clock, and this machine's may run ahead.
+ */
+async function readForClosure(reader: BudgetChannelReader, row: StoredChannel): Promise<ChainReading> {
+  const latest: ChainReading = { state: classifyOnChainChannel(await reader.getSession(row.sessionId)), readAtSec: 0 };
+  // Known to the chain, or not to be given up at any time.
+  if (latest.state.exists || !closureFromChain(row, { ...latest, readAtSec: Infinity })) return latest;
+  const { channel, blockTimeSec } = await reader.getSessionWithBlockTime(row.sessionId);
+  return { state: classifyOnChainChannel(channel), readAtSec: blockTimeSec };
 }
 
 /** One channel's claims: those still open, and the highest amount and number of those committed. */
@@ -93,7 +96,7 @@ export class TotalBudget {
   /** channelId -> what a channel that can never move money again cost. */
   private readonly _final = new Map<string, bigint>();
   private readonly _claims: Record<Limit, Map<string, ChannelClaims>> = { reserve: new Map(), spend: new Map() };
-  private _readChannel: ((channelId: string) => Promise<ChannelInfo>) | null = null;
+  private _reader: BudgetChannelReader | null = null;
 
   constructor(
     private readonly _cap: bigint,
@@ -103,31 +106,26 @@ export class TotalBudget {
     private readonly _defaultReserve: bigint,
   ) {}
 
-  setChannelReader(reader: (channelId: string) => Promise<ChannelInfo>): void {
-    this._readChannel = reader;
+  setChannelReader(reader: BudgetChannelReader): void {
+    this._reader = reader;
   }
 
   /** Read how retired channels ended. One that cannot be read keeps counting with its whole reserve. */
   async refresh(): Promise<void> {
-    if (!this._readChannel) return;
-    for (const { sessionId, status } of this._channels()) {
+    if (!this._reader) return;
+    for (const channel of this._channels()) {
+      const { sessionId, status } = channel;
       if (status === CHANNEL_STATUS.ACTIVE || this._final.has(sessionId)) continue;
-      const readAtSec = Math.floor(Date.now() / 1000);
       const commits = this._claims.reserve.get(sessionId)?.commits ?? 0;
       try {
-        const state = classifyOnChainChannel(await this._readChannel(sessionId));
+        const reading = await readForClosure(this._reader, channel);
         // Signed for again, now or during the read: what was read does not end it.
         const row = this._channel(sessionId);
         const claims = this._claims.reserve.get(sessionId);
         if (!row || row.status === CHANNEL_STATUS.ACTIVE || claims?.open.size || (claims?.commits ?? 0) !== commits) continue;
-        if (!state.exists) {
-          if (reserveCanNeverLand(row, readAtSec)) this._final.set(sessionId, 0n);
-          continue;
-        }
-        const closure = closedOnChain(state);
-        if (closure && state.channel.buyer.toLowerCase() === row.buyerEvmAddr.toLowerCase()) {
-          this._final.set(sessionId, closure.settledAmount);
-        }
+        const closure = closureFromChain(row, reading);
+        if (!closure || (reading.state.exists && reading.state.channel.buyer.toLowerCase() !== row.buyerEvmAddr.toLowerCase())) continue;
+        this._final.set(sessionId, closure.status === CHANNEL_STATUS.GHOST ? 0n : closure.settledAmount);
       } catch (err) {
         debugWarn(`[TotalBudget] Could not read channel ${sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
         return;

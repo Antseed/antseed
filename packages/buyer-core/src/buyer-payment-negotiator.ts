@@ -34,6 +34,7 @@ import {
 } from './channel-store-types.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
 import { closedOnChain, reconcileStoredChannels, type ChannelReconcileResult } from './channel-reconcile.js';
+import { mayBeOnDeployment } from './channels-deployment.js';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
@@ -413,7 +414,7 @@ export class BuyerPaymentNegotiator {
     this._onChainReadFailure = _config.onChainReadFailure ?? null;
     if (channelsClient) {
       bpm.setChannelDepositReader(async (channelId) => (await channelsClient.getSession(channelId)).deposit);
-      if (bpm.hasTotalBudget) bpm.setChannelReader((channelId) => channelsClient.getSession(channelId));
+      if (bpm.hasTotalBudget) bpm.setChannelReader(channelsClient);
     }
   }
 
@@ -1609,6 +1610,14 @@ export class BuyerPaymentNegotiator {
     debugLog(`[BuyerNegotiator] External SpendingAuth: channel=${payload.channelId.slice(0, 18)}... amount=${payload.cumulativeAmount}`);
 
     const sellerEvmAddrExternal = await this._resolveSellerAddr(peer);
+    const known = this._channelStore?.getChannel(payload.channelId);
+    if (known && !mayBeOnDeployment(known, this._bpm.deployment)) {
+      // Stored under the same id, it would replace what the other channel holds.
+      throw buyerFault(
+        'Invalid x-antseed-spending-auth header: its channel is stored as one of another Channels contract or chain',
+        'invalid-spending-auth-header',
+      );
+    }
     const signed = this._signedBatch(payload);
 
     if (this._bpm.hasTotalBudget) {
@@ -1783,7 +1792,10 @@ export class BuyerPaymentNegotiator {
               confirmedReserveAmount: '0',
             }
           : {}),
-        ...this._bpm.deployment,
+        // Not recorded for a channel stored before it was: that one may be on another deployment.
+        ...(existing
+          ? { channelsAddress: existing.channelsAddress, channelsChainId: existing.channelsChainId }
+          : this._bpm.deployment),
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
@@ -1846,6 +1858,7 @@ export class BuyerPaymentNegotiator {
       store: this._channelStore,
       channels: chainReadable ? this._channelsClient : null,
       buyerEvmAddr: this._identity.wallet.address,
+      deployment: this._bpm.deployment,
       sessions: {
         mayEndSession: (peerId, closure) =>
           !this._paymentWork.has(peerId)

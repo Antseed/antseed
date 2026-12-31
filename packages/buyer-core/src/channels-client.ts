@@ -206,9 +206,10 @@ export class ChannelsClient extends BaseEvmClient {
     return this._execWrite(signer, CHANNELS_ABI, 'withdraw', channelId);
   }
 
-  async getSession(channelId: string): Promise<ChannelInfo> {
+  /** The channel as of the latest block, or as of `blockNumber`. */
+  async getSession(channelId: string, blockNumber?: number): Promise<ChannelInfo> {
     const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
-    const result = await contract.getFunction('channels')(channelId);
+    const result = await contract.getFunction('channels')(channelId, ...(blockNumber === undefined ? [] : [{ blockTag: blockNumber }]));
     return {
       buyer: result[0],
       seller: result[1],
@@ -220,6 +221,13 @@ export class ChannelsClient extends BaseEvmClient {
       closeRequestedAt: result[7],
       status: Number(result[8]),
     };
+  }
+
+  /** The channel as of one block, the latest, with that block's own time: the clock the contract checks deadlines against. */
+  async getSessionWithBlockTime(channelId: string): Promise<{ channel: ChannelInfo; blockTimeSec: number }> {
+    const block = await this._provider.getBlock('latest');
+    if (!block) throw new Error('The latest block could not be read');
+    return { channel: await this.getSession(channelId, block.number), blockTimeSec: block.timestamp };
   }
 
   async domainSeparator(): Promise<string> {

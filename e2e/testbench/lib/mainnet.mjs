@@ -10,11 +10,14 @@ import { saveJson } from './manifest.mjs';
 export const MAINNET_WALLET_ENV = 'ANTSEED_TESTBENCH_MAINNET_IDENTITY_HEX';
 /**
  * Cap in USDC on what all of the profile's payment channels may cost in total (payments.maxTotalBudgetUsdc). Each
- * reserve step and each request's overdraft (maxReserveAmountUsdc and maxPerRequestUsdc) get half of it.
+ * reserve step and each request's overdraft (maxReserveAmountUsdc and maxPerRequestUsdc) get half of it, but not less
+ * than SELLER_MINIMUM_MICROS while the cap has that much.
  */
 export const MAINNET_RESERVE_CAP_ENV = 'ANTSEED_TESTBENCH_MAINNET_MAX_RESERVE_USDC';
 export const DEFAULT_RESERVE_CAP_USDC = '0.50';
 export const MAINNET_PROFILE = 'mainnet';
+/** What a seller built on the SDK asks for per request unless it is set: DEFAULT_MIN_BUDGET_PER_REQUEST in packages/node/src/payments/seller-payment-manager.ts. */
+const SELLER_MINIMUM_MICROS = 500_000n;
 
 export function resolveMainnetWallet({ env = process.env, fileValues = {}, envFile = '.env.local' } = {}) {
   const fromShell = env[MAINNET_WALLET_ENV]?.trim();
@@ -63,8 +66,11 @@ export async function seedProfile(paths, { walletHex, buyerProxyPort, reserveCap
   try { existing = JSON.parse(await readFile(paths.config, 'utf8')); } catch { /* first launch */ }
   const buyer = { ...(existing.buyer ?? {}), proxyPort: buyerProxyPort };
   const crypto = { ...(existing.payments?.crypto ?? {}), chainId: 'base-mainnet' };
-  // Half the cap, so a second seller can still be paid when the first one takes a reserve and fails.
-  const reserveStepMicros = reserveCapMicros > 1n ? reserveCapMicros / 2n : reserveCapMicros;
+  // Half the cap, so a second seller can still be paid when the first one takes a reserve and fails. When half is less
+  // than sellers ask for by default, one seller that can be paid comes first: up to the whole cap.
+  const half = reserveCapMicros / 2n;
+  const least = reserveCapMicros < SELLER_MINIMUM_MICROS ? reserveCapMicros : SELLER_MINIMUM_MICROS;
+  const reserveStepMicros = half > least ? half : least;
   const config = {
     ...existing,
     buyer,

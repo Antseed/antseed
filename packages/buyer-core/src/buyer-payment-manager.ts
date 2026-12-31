@@ -29,9 +29,9 @@ import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
-import type { ChannelInfo } from './channels-client.js';
 import { runQueued } from './run-queued.js';
-import { mayBeOnDeployment, NO_CLAIM, TotalBudget, withHighestReserve, withReserveOf, type BudgetClaim, type ChannelsDeployment } from './total-budget.js';
+import { activeChannelOnDeployment, mayBeOnDeployment, type ChannelsDeployment } from './channels-deployment.js';
+import { NO_CLAIM, TotalBudget, withHighestReserve, withReserveOf, type BudgetChannelReader, type BudgetClaim } from './total-budget.js';
 import type { PeerMetadata } from '@antseed/protocol/peer-metadata';
 import { BuyerChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store-types.js';
 import {
@@ -549,12 +549,12 @@ export class BuyerPaymentManager {
     this._hydrateFromStore();
   }
 
-  /** Hydrate cumulative tracking maps from persisted active buyer sessions. */
+  /** Hydrate cumulative tracking maps from persisted active buyer sessions on this deployment. */
   private _hydrateFromStore(): void {
     const activeChannels = this._channelStore.getActiveChannelsByBuyer(
       CHANNEL_ROLE.BUYER,
       this._identity.wallet.address,
-    );
+    ).filter((channel) => mayBeOnDeployment(channel, this.deployment));
     const latestByPeer = new Map<string, StoredChannel>();
     for (const channel of activeChannels) {
       const existing = latestByPeer.get(channel.peerId);
@@ -576,7 +576,7 @@ export class BuyerPaymentManager {
       this._identity.wallet.address,
       CHANNEL_KIND.ONE_OFF,
     )) {
-      if (!channel.oneOffRequestId) continue;
+      if (!channel.oneOffRequestId || !mayBeOnDeployment(channel, this.deployment)) continue;
       const confirmed = channel.reserveAuthPending !== true;
       const cumulative = BigInt(channel.authMax || '0');
       this._oneOffChannels.set(channel.sessionId, {
@@ -1049,8 +1049,13 @@ export class BuyerPaymentManager {
     this._workerDeliveries.retireAnswered(sellerPeerId);
   }
 
+  /**
+   * The channel with this seller that is signed for. Never one on another
+   * deployment: signing for it here would open a second channel under its id,
+   * and storing that would lose what the first one holds.
+   */
   getActiveSession(sellerPeerId: string): StoredChannel | null {
-    return this._channelStore.getActiveChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, this._identity.wallet.address);
+    return activeChannelOnDeployment(this._channelStore, sellerPeerId, this._identity.wallet.address, this.deployment);
   }
 
   /**
@@ -1377,7 +1382,7 @@ export class BuyerPaymentManager {
     }
   }
 
-  /** The contract and chain this buyer signs for, stored with each channel whose reserve it signs. */
+  /** The contract and chain this buyer signs for, stored with each channel it opens. */
   get deployment(): ChannelsDeployment {
     return { channelsAddress: this._config.channelsContractAddress, channelsChainId: this._config.chainId };
   }
@@ -1662,7 +1667,6 @@ export class BuyerPaymentManager {
       latestReserveDeadline: pending.deadline,
       reserveAuthPending: true,
       confirmedReserveAmount: pending.confirmedAmount.toString(),
-      ...this.deployment,
       updatedAt: Date.now(),
     }, metadata);
     // Retired while it was stored: not sent, but counted until the channel closes, as the row may hold more by now.
@@ -1988,16 +1992,17 @@ export class BuyerPaymentManager {
       throw depositsUnreadable(cause);
     }
     await this._budget.refresh();
-    const claims = [this._budget.claim('reserve', channelId, amount)];
+    const reserveClaim = this._budget.claim('reserve', channelId, amount);
+    let spendClaim: BudgetClaim;
     try {
-      claims.push(this._budget.claim('spend', channelId, spend));
+      spendClaim = this._budget.claim('spend', channelId, spend);
     } catch (err) {
-      claims[0]!.release();
+      reserveClaim.release();
       throw err;
     }
     return {
-      commit: () => { for (const claim of claims) claim.commit(); },
-      release: () => { for (const claim of claims) claim.release(); },
+      commit: () => { reserveClaim.commit(); spendClaim.commit(); },
+      release: () => { reserveClaim.release(); spendClaim.release(); },
     };
   }
 
@@ -2149,7 +2154,7 @@ export class BuyerPaymentManager {
   }
 
   /** Lets a total budget see how retired channels ended. Without it they keep counting with their whole reserve. */
-  setChannelReader(reader: (channelId: string) => Promise<ChannelInfo>): void {
+  setChannelReader(reader: BudgetChannelReader): void {
     this._budget?.setChannelReader(reader);
   }
 

@@ -538,8 +538,10 @@ export async function reconcileLocalBuyerChannels(store: ChannelStore, config: A
   let problem: string | undefined;
   try {
     const channels = createChannelsClient(config);
+    const { channelsContractAddress, evmChainId } = requireCryptoConfig(config);
+    const deployment = { channelsAddress: channelsContractAddress, channelsChainId: evmChainId };
     for (const buyerEvmAddr of buyers) {
-      const { readError } = await reconcileStoredChannels({ store, channels, buyerEvmAddr, sessions });
+      const { readError } = await reconcileStoredChannels({ store, channels, buyerEvmAddr, deployment, sessions });
       if (readError !== undefined) {
         problem = readError;
         break;

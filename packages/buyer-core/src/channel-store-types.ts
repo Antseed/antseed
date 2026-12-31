@@ -85,7 +85,7 @@ export interface StoredChannel {
    * still credits them and uses the headroom it had signed ahead.
    */
   workerCreditDue?: string | null;
-  /** The AntseedChannels contract the channel was reserved on, or, on the buyer side, its reserve was last signed for. */
+  /** The AntseedChannels contract the channel was reserved on, or, on the buyer side, its reserve was signed for. Unset on buyer channels stored before it was recorded. */
   channelsAddress?: string | null;
   /** Buyer side: the chain of `channelsAddress`. */
   channelsChainId?: number | null;

@@ -7,6 +7,7 @@ import {
 } from './channel-store-types.js';
 import type { ChannelsClient } from './channels-client.js';
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
+import { activeChannelOnDeployment, mayBeOnDeployment, type ChannelsDeployment } from './channels-deployment.js';
 import { debugWarn } from './debug.js';
 
 /**
@@ -24,8 +25,12 @@ export type ChannelClosure =
   | { status: typeof CHANNEL_STATUS.SETTLED | typeof CHANNEL_STATUS.TIMEOUT; settledAmount: bigint }
   | { status: typeof CHANNEL_STATUS.GHOST };
 
-/** One chain read and when it was taken. A read from before a deadline proves nothing, however late it is applied. */
-interface ChainReading {
+/**
+ * One chain read and when it was taken: by this machine's clock, or by the time
+ * of the block that was read. A read from before a deadline proves nothing,
+ * however late it is applied.
+ */
+export interface ChainReading {
   state: OnChainChannelState;
   readAtSec: number;
 }
@@ -48,6 +53,8 @@ export interface ReconcileStoredChannelsOptions {
   /** Null when the chain cannot be read now: nothing is read or retired, and every row counts as unchecked. */
   channels: Pick<ChannelsClient, 'getSession'> | null;
   buyerEvmAddr: string;
+  /** What `channels` reads. Rows known to be on another deployment are left alone. Without it every row is read. */
+  deployment?: ChannelsDeployment;
   sessions?: LivePaymentSessions;
 }
 
@@ -72,7 +79,9 @@ export async function reconcileStoredChannels(options: ReconcileStoredChannelsOp
 }
 
 function activeRows(o: ReconcileStoredChannelsOptions, kind: typeof CHANNEL_KIND.PAID | typeof CHANNEL_KIND.ONE_OFF): StoredChannel[] {
-  return o.store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, o.buyerEvmAddr, kind);
+  const { deployment } = o;
+  const rows = o.store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, o.buyerEvmAddr, kind);
+  return deployment ? rows.filter((row) => mayBeOnDeployment(row, deployment)) : rows;
 }
 
 async function readChain(o: ReconcileStoredChannelsOptions): Promise<{ readings: Map<string, ChainReading>; readError?: string }> {
@@ -133,7 +142,9 @@ function applyReadings(o: ReconcileStoredChannelsOptions, readings: Map<string, 
     else paidByPeer.set(row.peerId, [row]);
   }
   for (const [peerId, rows] of paidByPeer) {
-    const currentId = o.store.getActiveChannelByPeerAndBuyer(peerId, CHANNEL_ROLE.BUYER, o.buyerEvmAddr)?.sessionId;
+    const currentId = (o.deployment
+      ? activeChannelOnDeployment(o.store, peerId, o.buyerEvmAddr, o.deployment)
+      : o.store.getActiveChannelByPeerAndBuyer(peerId, CHANNEL_ROLE.BUYER, o.buyerEvmAddr))?.sessionId;
     let current: StoredChannel | null = null;
     let olderSurvives = false;
     for (const row of rows) {
@@ -164,7 +175,7 @@ function applyReadings(o: ReconcileStoredChannelsOptions, readings: Map<string, 
  * contract mutator reverts on Settled and TimedOut. A channel the chain does
  * not know is dead only once no ReserveAuth the buyer signed can open it.
  */
-function closureFromChain(row: StoredChannel, reading: ChainReading): ChannelClosure | null {
+export function closureFromChain(row: StoredChannel, reading: ChainReading): ChannelClosure | null {
   const { state } = reading;
   switch (state.status) {
     case CHANNEL_STATUS.SETTLED:
@@ -192,7 +203,7 @@ export function closedOnChain(state: OnChainChannelState): Extract<ChannelClosur
  * buyer never signed a SpendingAuth on it: nothing was ever spent there, so
  * even a wrong read hides nothing the buyer would have to recover.
  */
-export function reserveCanNeverLand(row: StoredChannel, readAtSec: number): boolean {
+function reserveCanNeverLand(row: StoredChannel, readAtSec: number): boolean {
   const lastDeadline = Math.max(row.deadline, row.latestReserveDeadline ?? 0);
   if (readAtSec <= lastDeadline + RESERVE_LANDING_GRACE_SECS) return false;
   if (row.reserveAuthPending === undefined) return BigInt(row.authMax || '0') === 0n;
