@@ -987,15 +987,23 @@ export function encodeSseEvents(events: Array<{ event?: string; data: unknown | 
 export const UPSTREAM_ERROR = 'Upstream error';
 
 /**
- * What an error body in any of the standards says in words; null when it says nothing. The places the standards give
- * a message come first, then any text in a list or an error within the error. An `error` that is a text is often only a
- * code, so all that `message` says comes before it.
+ * What an error body in any of the standards says in words; null when it says nothing. The `message` of its `error`
+ * comes first, then all that its own `message` says, and only then any other text in `error`, which is often only a code.
  */
 export function errorText(parsed: Record<string, unknown>): string | null {
   const { error, message } = parsed;
-  if (typeof error === 'string') return textOf(message) ?? textOf(error);
   const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
-  return textOf(direct, 0) ?? textOf(message, 0) ?? textOf(error) ?? textOf(message);
+  return textOf(direct, 0) ?? textOf(message) ?? textOf(error);
+}
+
+/**
+ * Whether `text`, the `errorText` of `parsed`, explains nothing: only one or more codes, such as `server_error`, in a
+ * list or an error within the error. In a place where the standards put a text, it is what the vendor says.
+ */
+export function isBareErrorCode(parsed: Record<string, unknown>, text: string): boolean {
+  const { error, message } = parsed;
+  const direct = error !== null && typeof error === 'object' ? (error as Record<string, unknown>).message : null;
+  return ![direct, message, error].includes(text) && /^[\w.:-]+(?:; [\w.:-]+)*$/.test(text);
 }
 
 /** A text, the `message` of an object or of the `error` it wraps, or those of a list, up to three levels down. */

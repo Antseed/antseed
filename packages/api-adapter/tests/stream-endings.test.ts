@@ -305,12 +305,29 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     // Beside an error that is a text, also those found deeper in the message.
     { error: 'server_error', message: ['invalid input'] },
     { error: 'server_error', message: { message: 'invalid input' } },
+    { error: ['server_error'], message: ['invalid input'] },
+    { error: { error: 'server_error' }, message: { message: 'invalid input' } },
   ])('tells the message of %j', (error) => {
     const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
     const text = adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame(error)), done: false }).map((chunk) => decoder.decode(chunk.data)).join('');
     expect(text).toContain('"message":"invalid input"');
     expect(text).not.toContain('"message":"server_error');
     expect(adapter.failedUnexplained()).toBe(false);
+  });
+
+  it('takes a code in a list or an error within the error for no explanation', () => {
+    const unexplained = (error: object): boolean => {
+      const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' })!;
+      const text = decoder.decode(adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame(error)), done: false })[0]!.data);
+      expect(text).toContain('server_error');
+      return adapter.failedUnexplained();
+    };
+    for (const error of [['server_error'], [{ message: 'server_error' }, '500'], { error: 'server_error' }, { message: ['server_error'] }, { code: 'invalid_prompt', error: 'server_error' }]) {
+      expect(unexplained({ error }), JSON.stringify(error)).toBe(true);
+    }
+    for (const error of ['server_error', { message: 'server_error' }, ['server_error', 'the input is too long']]) {
+      expect(unexplained({ error }), JSON.stringify(error)).toBe(false);
+    }
   });
 
   it('tells an error that is a text when its message says nothing', () => {

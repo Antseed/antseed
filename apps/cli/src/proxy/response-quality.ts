@@ -426,10 +426,14 @@ type PendingData = { kind: 'json'; event: Json } | { kind: 'done' } | { kind: 'o
 /** The fields of an SSE stream. */
 const SSE_FIELDS = ['data', 'event', 'id', 'retry']
 
+const DONE_MARKER = '[DONE]'
+
 /** Text of one SSE event or `data:` line, capped at `MAX_SSE_EVENT_CHARS` and freed immediately on overflow. */
 class BoundedText {
   text = ''
   overflowed = false
+  /** It is too long to keep, and begins with `[DONE]`. */
+  longDone = false
 
   append(source: string, start = 0, end = source.length): void {
     if (this.overflowed || start >= end) return
@@ -440,6 +444,7 @@ class BoundedText {
       if (from === end) return
     }
     if (this.text.length + (end - from) > MAX_SSE_EVENT_CHARS) {
+      this.longDone = (this.text.slice(0, DONE_MARKER.length) + source.slice(from, from + DONE_MARKER.length)).startsWith(DONE_MARKER)
       this.text = ''
       this.overflowed = true
       return
@@ -450,6 +455,7 @@ class BoundedText {
   reset(): void {
     this.text = ''
     this.overflowed = false
+    this.longDone = false
   }
 }
 
@@ -596,6 +602,13 @@ export class SseStreamTracker {
     // A stream too large to read, or sent in lines, does not say what it is.
     return this.protocol === null && (this.client === 'openai-chat-completions' || this.client === 'openai-responses')
       && !this.answeredBeforeDone && (this.content.output || this.loose.output)
+  }
+
+  /** An event before all that it was fed was too large to be looked at: it may have been of the answer. */
+  noteUnreadEvent(): void {
+    this.sawEvent = true
+    this.content.output = true
+    this.unread = true
   }
 
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
@@ -793,7 +806,7 @@ export class SseStreamTracker {
   /** The data of the event being read, decoded. */
   private readPendingData(): PendingData {
     if (this.dataLineCount === 0) return null
-    if (this.data.overflowed) return { kind: 'overflow' }
+    if (this.data.overflowed) return { kind: this.data.longDone && clientStopsAtDone(this.client) ? 'done' : 'overflow' }
     const payload = this.data.text.trim()
     if (payload === '[DONE]' || isDoneMarker(this.client, payload)) return { kind: 'done' }
     const event = payload.startsWith('{') ? parseJsonObject(payload) : null
@@ -870,8 +883,10 @@ export class SseStreamTracker {
       return
     }
     if (pending?.kind === 'overflow') {
-      if (closed) this.dispatchOverflow(name)
-      else this.lostEvent = this.trailing.output = true
+      if (closed) {
+        this.dispatchOverflow(name)
+        this.doneInLines ||= this.lines?.done === true
+      } else this.lostEvent = this.trailing.output = true
     }
   }
 
@@ -887,7 +902,8 @@ export class SseStreamTracker {
     if (lines.outputAfterDone || (this.doneInLines && lines.content.output)) this.lostEvent = true
     this.doneInLines ||= lines.done
     this.loose.merge(lines.content)
-    if (lines.unread) this.loose.output = true
+    // After a `[DONE]` it may be anything.
+    if (lines.unread && pending?.kind !== 'done') this.loose.output = true
     this.finishReason = lines.finishReason ?? this.finishReason
   }
 
@@ -936,7 +952,7 @@ export class SseStreamTracker {
   private readFirstLine(line: BoundedText): void {
     const lines = this.lines
     if (!lines) return
-    if (line.overflowed) {
+    if (line.overflowed && !line.longDone) {
       lines.firstLineStatus = 'overflowed'
       lines.unread = true
       return
@@ -954,7 +970,8 @@ export class SseStreamTracker {
     const lines = this.lines
     if (!lines) return false
     if (line.overflowed) {
-      lines.unread = true
+      if (line.longDone && clientStopsAtDone(this.client)) lines.done = true
+      else lines.unread = true
       return false
     }
     const text = line.text.trim()
@@ -1083,7 +1100,7 @@ function clientStopsAtDone(protocol: ServiceApiProtocol | null): boolean {
  * stop at data that begins with `[DONE]`, whatever follows it, and clients that read line by line at such a line.
  */
 export function isDoneMarker(protocol: ServiceApiProtocol | null, text: string): boolean {
-  return clientStopsAtDone(protocol) && text.trimStart().startsWith('[DONE]')
+  return clientStopsAtDone(protocol) && text.trimStart().startsWith(DONE_MARKER)
 }
 
 /** The Messages API's `ping`, named by its type or, without one, by its `event:` line, with no part of an answer and no error in it. */
@@ -1098,12 +1115,13 @@ function typedEvent(data: Json, eventName: string): Json {
   return type === null ? data : { ...data, type }
 }
 
-/** Whether an event can only be one of a completion stream, in any protocol: `[DONE]`, or JSON with a part of an answer, an error or a ping. */
+/** Whether an event can only be one of a completion stream, in any protocol: `[DONE]`, or JSON with a part of an answer, an error (also by its name alone) or a ping. */
 export function isCompletionEvent({ event, data }: ParsedSseEvent): boolean {
   if (isDoneMarker(null, data)) return true
   const parsed = parseJsonObject(data)
   if (!parsed) return false
   const name = event?.trim() ?? ''
+  if (isStreamErrorType(name)) return true
   const typed = typedEvent(parsed, name)
   return protocolOf(typed) !== null || Array.isArray(typed['choices']) || isStreamError(typed) || isHeartbeat(parsed, name)
 }

@@ -5,6 +5,7 @@ import {
   createChatStreamParser,
   encodeSseEvents,
   errorText,
+  isBareErrorCode,
   extractReportedUsage,
   hasReasoningText,
   isSseFailure,
@@ -1294,11 +1295,14 @@ function responseError(failure: unknown): CanonicalStreamEvent {
   const error = objectValue(body.error);
   const code = [error.code, error.type, body.code].find((value) => typeof value === 'string' && value.trim().length > 0);
   const message = errorText(body);
+  let vendorSays: 'message' | 'code' | null = null;
+  if (message !== null) vendorSays = isBareErrorCode(body, message) ? null : 'message';
+  else if (typeof code === 'string') vendorSays = 'code';
   return {
     type: 'response_error',
     message: message ?? UPSTREAM_ERROR,
     code: typeof code === 'string' ? code : null,
-    vendorSays: message !== null ? 'message' : typeof code === 'string' ? 'code' : null,
+    vendorSays,
   };
 }
 

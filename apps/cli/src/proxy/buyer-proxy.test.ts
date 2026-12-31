@@ -11292,6 +11292,43 @@ test('a native completion sent with another content type is read alike when its 
   }
 })
 
+test('a first event of a native completion sent with another content type fails it when it is named error', async (t) => {
+  for (const [label, frames] of [
+    ['data with a type of its own', 'event: error\ndata: {"type":"invalid_request_error","message":"invalid input"}\n\n'],
+    ['a field that no client reads', 'event: error\nx-id: 12\ndata: {"message":"invalid input"}\n\n'],
+  ] as const) {
+    for (const chunks of ['one', 'bytes'] as const) {
+      await t.test(`${label}, seller chunks: ${chunks}`, async () => {
+        const run = await streamOverHttp({ ...NATIVE_MESSAGES, frames, chunks, sellerHeaders: { 'content-type': 'text/plain' } })
+        assert.equal(run.ended, 'broken off')
+        assert.equal(run.telemetry, 'failed')
+        assert.deepEqual(run.routerResults, [false])
+      })
+    }
+  }
+})
+
+test('a first event of over 4 MiB in a native completion sent with another content type leaves the rest judged as a stream', async (t) => {
+  const frames = chatEvent({ content: 'x'.repeat(TOO_LARGE + 65_536) }) + CHAT_STOP + DONE
+  const parts = (text: string): string[] => Array.from({ length: Math.ceil(text.length / 65_536) }, (_, index) => text.slice(index * 65_536, (index + 1) * 65_536))
+  const options = { frames: '', sellerHeaders: { 'content-type': 'text/plain' } }
+  for (const [label, run, ended] of [
+    ['whole', { then: parts(frames) }, 'whole'],
+    ['a timeout', { then: parts(frames), end: 'timeout' }, 'broken off'],
+    ['an error after the end', { then: parts(frames + ERROR_EVENT) }, 'told'],
+  ] as const) {
+    await t.test(label, async () => {
+      const { ended: how, outcome, telemetry, routerResults } = await streamOverHttp({ ...options, ...run })
+      assert.equal(how, ended)
+      assert.equal(outcome.body.includes('[DONE]'), ended === 'whole')
+      assert.equal(telemetry, ended === 'whole' ? 'success' : 'failed')
+      if (ended !== 'broken off') assert.deepEqual(routerResults, [ended === 'whole'])
+    })
+  }
+  const whole = await streamOverHttp({ ...options, then: parts(frames) })
+  assert.equal(whole.outcome.body === frames, true)
+})
+
 test('a native completion that is no event stream keeps every byte, also where a line looks like a field', async (t) => {
   for (const [type, body] of [
     ['text/plain', Buffer.from('summary\nevent: tomorrow\n')],

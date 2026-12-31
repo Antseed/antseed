@@ -81,8 +81,9 @@ test('an app that stops reading at the last event sees a stream that failed afte
   let seller: Protocol = 'openai-chat-completions'
   let after: string | null = null
   let contentType = 'text/event-stream'
-  // Sent in place of the answer, one event per chunk.
+  // Sent in place of the answer, one chunk each, before the seller closes or, with `eventsStall`, times out.
   let events: string[] | null = null
+  let eventsStall = false
   const proxy = new BuyerProxy({
     port: 0,
     dataDir: join(dir, 'buyer'),
@@ -94,6 +95,10 @@ test('an app that stops reading at the last event sees a stream that failed afte
         callbacks.onResponseStart?.(head, { streaming: true })
         if (events) {
           for (const data of events) callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(data), done: false })
+          if (eventsStall) {
+            await new Promise((resolve) => setTimeout(resolve, 30))
+            throw new AntseedRequestError('Request timed out', 'request-timeout', 'unknown')
+          }
           callbacks.onResponseChunk?.({ requestId: sent.requestId, data: new Uint8Array(), done: true })
           return { ...head, body: Buffer.from(events.join('')) }
         }
@@ -185,6 +190,30 @@ test('an app that stops reading at the last event sees a stream that failed afte
           }
         }
         contentType = 'text/event-stream'
+      }
+      const large = chunk({ role: 'assistant', content: `an answer${'x'.repeat(4 * 1024 * 1024 + 65_536)}` })
+      const { text: answer, end } = PROTOCOLS['openai-chat-completions']
+      const LARGE: Array<[label: string, type: string, frames: string, stalls: boolean, finishes: boolean]> = [
+        ['a first event of over 4 MiB, and the end', 'text/plain', large + end, false, true],
+        ['a first event of over 4 MiB, the end, and a stall until the timeout', 'text/plain', large + end, true, false],
+        ['a first event of over 4 MiB, the end, and an error', 'text/plain', `${large}${end}data: {"error":{"message":"refused"}}\n\n`, false, false],
+        ['a [DONE] of over 4 MiB before the answer', 'text/event-stream', `data: [DONE]\ndata: ${'x'.repeat(4 * 1024 * 1024)}\n\n${answer}${end}`, false, false],
+      ]
+      for (const [label, type, frames, stalls, finishes] of LARGE) {
+        await t.test(`${way}: ${label}, sent as ${type} in chunks of 64 KiB`, async () => {
+          seller = 'openai-chat-completions'
+          contentType = type
+          eventsStall = stalls
+          events = Array.from({ length: Math.ceil(frames.length / 65_536) }, (_, index) => frames.slice(index * 65_536, (index + 1) * 65_536))
+          const { path, last } = PROTOCOLS[seller]
+          const body = JSON.stringify({ model: 'open-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+          const { finished, text } = await readToTheEnd((onResponse) => send(path, Buffer.byteLength(body), onResponse), last, body)
+          events = null
+          eventsStall = false
+          contentType = 'text/event-stream'
+          assert.equal(finished, finishes)
+          assert.equal(/^data: \[DONE\]/m.test(text), finishes)
+        })
       }
       for (hold of [false, true]) {
         await t.test(`${way}: two choices, one of which ends while the other goes on${hold ? ', held' : ''}`, async () => {

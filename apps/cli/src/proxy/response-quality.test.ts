@@ -710,6 +710,13 @@ test('how a stream ended for its client', () => {
     ['chat, [DONE] first, then only a stop', done + stop, 'cut_off'],
     ['chat, [DONE] and more in its event first', 'data: [DONE]\ndata: garbage\n\n' + half + stop + done, 'cut_off'],
     ['chat, [DONE] and more on its line first', 'data: [DONE] garbage\n\n' + half + stop + done, 'cut_off'],
+    ...([['with 4 MiB on its next line', `data: [DONE]\ndata: ${'x'.repeat(4 * 1024 * 1024)}\n\n`], ['with 4 MiB of spaces before it', `data: ${' '.repeat(4 * 1024 * 1024)}[DONE]\n\n`],
+      ['with 4 MiB of spaces after it', `data: [DONE]${' '.repeat(4 * 1024 * 1024)}\n\n`]] as const).flatMap(([label, long]): Array<[string, string, string]> => [
+      [`chat, [DONE] ${label} first`, long + half + stop + done, 'cut_off'],
+      [`chat, whole, and [DONE] ${label}`, half + stop + long, 'finished'],
+      [`chat, half, [DONE] ${label}, and more`, half + long + half + stop + done, 'cut_off'],
+    ]),
+    ['chat, an event too large to read that only has a [DONE] further on', `data: ${'x'.repeat(4 * 1024 * 1024)} [DONE]\n\n` + half + stop + done, 'unknown'],
     ['Messages, [DONE] and more in its event first', 'data: [DONE]\ndata: garbage\n\n' + messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],
     ['chat, a usage chunk and [DONE] first', usage + done + half + stop + done, 'cut_off'],
     ['Messages, whole after a [DONE]', done + messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }), 'finished'],

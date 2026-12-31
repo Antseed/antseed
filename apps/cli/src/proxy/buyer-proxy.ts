@@ -6804,8 +6804,10 @@ export class BuyerProxy {
       const found = bytes ? sseStart.push(bytes) : sseStart.flush()
       writeToClient(found.before)
       if (!found.events || !stream.start || !requestProtocol) return
+      const { skippedEvent } = sseStart
       sseStart = null
       stream.start.tracker = new SseStreamTracker(streamContentType(undefined), requestProtocol)
+      if (skippedEvent) stream.start.tracker.noteUnreadEvent()
       stream.start.tracker.feed(found.events)
       endHold = new StreamEndHold(requestProtocol, undefined, false, false)
       writeToClient(found.events)

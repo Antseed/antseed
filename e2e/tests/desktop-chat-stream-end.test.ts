@@ -405,6 +405,8 @@ describe('Desktop chat: how a streamed answer ended', () => {
     { error: 'server_error', message: 'invalid input' },
     { error: 'server_error', message: ['invalid input'] },
     { error: 'server_error', message: { message: 'invalid input' } },
+    { error: ['server_error'], message: ['invalid input'] },
+    { error: { error: 'server_error' }, message: { message: 'invalid input' } },
   ]) {
     it(`anthropic-messages, translated from openai-chat-completions: half, then ${JSON.stringify(failure)}: one request, and the message`, async () => {
       const { text } = ANSWERS['openai-chat-completions'];
@@ -414,6 +416,18 @@ describe('Desktop chat: how a streamed answer ended', () => {
       expect(reply.errorMessage).toContain('invalid input');
       expect(later().sellerCalls).toBe(1);
     });
+  }
+
+  for (const client of ['anthropic-messages', 'openai-responses'] as const) {
+    for (const error of [['server_error'], { error: 'server_error' }]) {
+      it(`${client}, translated from openai-chat-completions: half, then only a code in ${JSON.stringify(error)}: one request, and an error`, async () => {
+        const { text } = ANSWERS['openai-chat-completions'];
+        const { reply, later } = await chat(client, `${text}data: ${JSON.stringify({ error })}\n\n`, undefined, { seller: 'openai-chat-completions' });
+        expect(reply.stopReason).toBe('error');
+        expect(reply.errorMessage).toContain('The seller did not finish the answer');
+        expect(later().sellerCalls).toBe(1);
+      });
+    }
   }
 
   for (const [label, failure] of [['response.failed with empty data', 'event: response.failed\ndata: {}\n\n'], ['an error with no type', 'event: error\ndata: {"message":"x"}\n\n']] as const) {

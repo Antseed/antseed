@@ -25,6 +25,9 @@ test('an event stream starts at its first event of a completion, however the bod
     ['', 'event: ping\ndata: {"type":"ping"}\n\n'], ['', 'data: {"type":"message_start","message":{}}\n\n'], ['', 'event: response.created\ndata: {"type":"response.created"}\n\n'],
     // Its name says what it is, or its data takes several lines.
     ['', 'event: content_block_delta\nid: 1\ndata: {"delta":{"text":"hi"}}\n\n'], ['', 'event: error\ndata: {"message":"refused"}\n\n'], ['', 'data: {"choices":\ndata: []}\n\n'],
+    // Its name alone says that it failed, whatever type its data has; also beside fields that no client reads.
+    ['', 'event: error\ndata: {"type":"invalid_request_error","message":"invalid input"}\n\n'], ['', 'event: error\nx-id: 12\ndata: {"message":"invalid input"}\n\n'],
+    ['', 'event: error\r\nx-a-rather-long-field-name: 12\r\n: hi\r\ndata: {"message":"invalid input"}\r\n\r\n'],
     // Lines that end in CRLF.
     ['', 'event: error\r\ndata: {"error":{"type":"api_error","message":"busy"}}\r\n\r\n'], ['', 'event: content_block_delta\r\nid: 1\r\ndata: {"delta":{"text":"hi"}}\r\n\r\n'],
     ['', 'event: error\r\ndata: {"message":"refused"}\r\n\r\n'], ['', 'event: ping\r\ndata: {}\r\n\r\n'], ['', 'data: {"choices":\r\ndata: []}\r\n\r\n'],
@@ -50,7 +53,7 @@ test('a body with no event of a completion passes on byte for byte', () => {
     Buffer.from([0x49, 0x44, 0x33, 0xff, 0x00, 0x0a, 0xef, 0xbb, 0x80, 0x0d, 0xc3]),
     Buffer.from('summary\nevent: tomorrow\n'), Buffer.from('event: tomorrow\ndata: at noon\n\nevent: later\r\ndata: {"a":1}\r\n\r\ndata: ['), Buffer.from('data: 1\rdata: null\r\r'),
     Buffer.from('event: tomorrow\r\ndata: at noon\r\n\r\n'), Buffer.from('event: tomorrow\r\ndata: at noon'), Buffer.from('ff0d0a646174613a20fe0d0a0d0a00', 'hex'),
-    Buffer.from('ff000a646174613a20fe0d0a', 'hex'), Buffer.from('data: {"choices":'), Buffer.from('event: message_stop\ndata: tomorrow\n\n'),
+    Buffer.from('ff000a646174613a20fe0d0a', 'hex'), Buffer.from('event: error\nx-id: 12\ndata: at noon\n\n'), Buffer.from('event: error\nat noon: later\ndata: {"a":1}\n\n'), Buffer.from('data: {"choices":'), Buffer.from('event: message_stop\ndata: tomorrow\n\n'),
   ]) {
     for (const size of [1, 3, body.length]) {
       const found = read(body, size)
@@ -86,7 +89,40 @@ test('only what may still be an event waits, up to a limit', () => {
   const half = Buffer.from(`data: ${'x'.repeat(3 * 1024 * 1024)}`)
   assert.equal(start.push(half).before.length, 0)
   assert.equal(start.push(half).before.length, 2 * half.length)
+  assert.equal(start.skippedEvent, true)
+  // What follows it in the same event passes too, and an event after its blank line is found again.
+  const more = `more\n${CHAT}\nmore`
+  assert.equal(Buffer.from(start.push(Buffer.from(more)).before).toString(), more)
   const rest = start.push(Buffer.from(`\n\n${CHAT}\n\n`))
-  assert.equal(Buffer.from(rest.before).toString(), `\n\n${CHAT}\n\n`)
-  assert.equal(rest.events, null)
+  assert.equal(Buffer.from(rest.before).toString(), '\n\n')
+  assert.equal(rest.events && Buffer.from(rest.events).toString(), `${CHAT}\n\n`)
+})
+
+test('after an event that is too long to keep, a stream is found at the next one, however the body is split', () => {
+  const long = `data: {"choices":[{"index":0,"delta":{"content":"${'x'.repeat(4 * 1024 * 1024 + 65_536)}"}}]}`
+  for (const lineBreak of ['\n', '\r\n', '\r']) {
+    const before = `${long}${lineBreak}${lineBreak}`
+    const events = `${CHAT}${lineBreak}${lineBreak}`
+    for (const size of [65_536, 65_537, long.length]) {
+      const found = read(Buffer.from(before + events), size)
+      assert.equal(found.before.toString() === before, true, `${JSON.stringify(lineBreak)}, ${size}`)
+      assert.equal(found.events, events)
+    }
+    // The end of its line comes in the same chunk: it is the first event itself.
+    const whole = read(Buffer.from(before + events), before.length)
+    assert.equal(whole.before.length, 0)
+    assert.equal(whole.events === before + events, true)
+    // A chunk ends at each place within the line breaks.
+    for (let cut = long.length; cut <= before.length; cut += 1) {
+      const start = new SseStart()
+      const body = Buffer.from(before + events)
+      const pieces = [body.subarray(0, long.length - 1), body.subarray(long.length - 1, cut), body.subarray(cut)].filter((piece) => piece.length > 0).map((piece) => start.push(piece))
+      assert.equal(Buffer.concat(pieces.map((piece) => piece.before)).toString() === before, true, `${JSON.stringify(lineBreak)}, ${cut}`)
+      assert.equal(Buffer.from(pieces.at(-1)?.events ?? '').toString(), events)
+    }
+  }
+  const text = Buffer.from(`event: ${'x'.repeat(5 * 1024 * 1024)}\n\nevent: tomorrow\n\n`)
+  const passed = read(text, 65_536)
+  assert.equal(passed.before.equals(text), true)
+  assert.equal(passed.events, null)
 })
