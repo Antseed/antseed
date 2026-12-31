@@ -72,12 +72,22 @@ export function buysAnswers(key: ApiKeyRecord | null): boolean {
   return key?.status === 'active' && (key.expiresAt ?? Infinity) > Date.now() && hasSpendLimits(key.limits)
 }
 
+/** A list, checked up to its first wrong entry: anyone can send one with thousands of them. */
+function listOf(entry: z.ZodType) {
+  return z.array(z.unknown()).min(1).check(({ value, issues }) => {
+    for (const [index, input] of value.entries()) {
+      const { error } = entry.safeParse(input)
+      if (error) return error.issues.forEach(({ path, message }) => issues.push({ code: 'custom', input, path: [index, ...path], message }))
+    }
+  })
+}
+
 /** What a fixed price covers: text and a limited answer. Other fields can cost more (`n`, web search, files). */
 function soldRequest({ prices, maxOutputTokens }: X402RequestsConfig) {
-  const text = z.union([z.string(), z.array(z.strictObject({ type: z.literal('text'), text: z.string() }))])
+  const text = z.union([z.string(), listOf(z.strictObject({ type: z.literal('text'), text: z.string() }))])
   return z.strictObject({
     model: z.enum(Object.keys(prices)),
-    messages: z.array(z.strictObject({ role: z.enum(['system', 'developer', 'user', 'assistant']), content: text })).min(1),
+    messages: listOf(z.strictObject({ role: z.enum(['system', 'developer', 'user', 'assistant']), content: text })),
     max_tokens: z.int().positive().max(maxOutputTokens),
     temperature: z.number().min(0).max(2).optional(),
     top_p: z.number().min(0).max(1).optional(),

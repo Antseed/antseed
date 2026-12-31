@@ -247,6 +247,8 @@ test('a request that can cost more than its price, or that no seller would answe
     const { status, error } = await ask('alice-1', body, headers)
     assert.deepEqual([status, error.code], [400, 'request_not_sold'])
   }
+  // One wrong message is enough: a check of all of them would keep other clients waiting, for a large answer.
+  assert.equal((await ask('alice-1', { messages: Array(1000).fill({}) })).error.message.match(/messages: \d+: role/g)!.length, 1)
   assert.equal((await ask('alice-1', { messages: [{ role: 'user', content: 'x'.repeat(4000) }] })).status, 413)
   assert.equal(served.length, 0)
   assert.equal((await ask('alice-1', { stream: false })).status, 200)
