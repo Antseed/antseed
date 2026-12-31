@@ -21,6 +21,7 @@ import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   AntseedNode,
+  TrustSignalsClient,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
@@ -7859,6 +7860,176 @@ test('a wash verdict confirmed by a read that otherwise failed scores the seller
       assert.ok(trust()! > 0)
       assert.equal(seller().onChainWashFetchedAt, undefined)
     }
+  }
+})
+
+test('a confirmed wash verdict scores a seller 0 when the second round trip of a read with other sellers fails, also after a restart', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  for (const missing of ['agent id', 'wash share', 'nothing: it has no agent id'] as const) {
+    t.mock.timers.setTime(NOW)
+    const node = new AntseedNode({ role: 'buyer' }) as any
+    const client = new TrustSignalsClient({} as any, { sellerRegistry: '0x1', channels: '0x2', sellerPools: '0x3', usageAccounting: '0x4', washTradingRegistry: '0x5' }) as any
+    const rpc = { fails: false }
+    const flagged = (seller: unknown): boolean => rpc.fails && String(seller).toLowerCase().endsWith('a'.repeat(40))
+    client._read = async (requests: Array<{ method: string; args: unknown[] }>) => {
+      if (rpc.fails && requests.some(({ method }) => method === 'getAgentStats')) throw new Error('HTTP 429')
+      return requests.map(({ method, args: [seller] }) => {
+        if (method === 'getAgentId') return flagged(seller) ? (missing === 'agent id' ? null : [missing === 'wash share' ? 7n : 0n]) : [8n]
+        if (method === 'isProvenWashTrader') return [flagged(seller)]
+        if (method === 'provenWashShareBps') return flagged(seller) && missing === 'wash share' ? null : [flagged(seller) ? 4_000n : 0n]
+        if (method === 'getAgentStats') return [20n, 0n, 100_000_000n, 1n]
+        return [method === 'currentEpoch' ? 22n : method.startsWith('total') ? 10_000n : 300n]
+      })
+    }
+    node._trustSignalsClient = client
+    const live = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+    live._mergeStateFile = async () => true
+    const report = async (): Promise<PeerInfo[]> => {
+      const peers = [announcedSeller(1_000, {}), { ...announcedSeller(1_000, {}), peerId: 'b'.repeat(40) as PeerInfo['peerId'] }].map((peer) => ({ ...peer, lastSeen: Date.now() }))
+      await node._enrichPeersWithOnChainStats(peers)
+      live._replacePeers(peers)
+      return peers
+    }
+    await report()
+    const [, { onChainReputationScore: clean }] = live._cachedPeers
+    assert.ok(clean > 0)
+    t.mock.timers.setTime(NOW + 121_000)
+    rpc.fails = true
+    const reported = await report()
+    const { proxy } = await restartedFrom(...live._cachedPeers)
+    for (const [first, second] of [reported, live._cachedPeers, proxy._cachedPeers]) {
+      assert.deepEqual([first.onChainWashFlagged, first.onChainReputationScore, second.onChainWashFlagged, second.onChainReputationScore], [true, 0, false, clean], missing)
+    }
+  }
+})
+
+/** A buyer proxy started from the state file of another one that knew `peers`. */
+async function restartedFrom(...peers: PeerInfo[]) {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-restart-'))
+  try {
+    const before = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+    before._cachedPeers = peers
+    await writeFile(join(dir, 'buyer.state.json'), JSON.stringify(before._peersStatePatch()))
+    const proxy = new BuyerProxy({ port: 0, dataDir: dir, node: { router: permissiveRouter(), on: () => {} } as any }) as any
+    proxy._mergeStateFile = async () => true
+    await proxy._hydratePeersFromStateFile()
+    return { proxy, discovered: (peer: PeerInfo): void => { proxy._replacePeers([peer]) }, seller: (): PeerInfo => proxy._cachedPeers[0] }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+for (const back of [1, 1_000, 299_999, 300_000, 300_001]) {
+  test(`what a buyer reads after a restart counts over what it saved before the clock was set back by ${back} ms`, async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const claims = { verifications: portfolioClaim, ...offers('gpt-4o') }
+    const saved = chainScored(announcedSeller(1_000, claims, verifiedIdentity(NOW)), verdicts(12_000, NOW))
+    t.mock.timers.setTime(NOW - back)
+    const { discovered, seller } = await restartedFrom({ ...saved, lastSeen: Date.now() })
+    assert.ok(seller().onChainReputationScore! > 0)
+
+    const node = new AntseedNode({ role: 'buyer' }) as any
+    let fails = false
+    node._trustSignalsClient = { readWithMisses: async ([address]: string[]) => {
+      if (fails) throw new Error('RPC unavailable')
+      return { signals: new Map(), unregistered: new Set<string>(), washOnly: new Map([[address, {}]]) }
+    } }
+    const enriched = async () => { const peer = announcedSeller(1_000, claims); await node._enrichPeersWithOnChainStats([peer]); return peer }
+    // The first read confirms the verdict; every later one fails.
+    for (const later of [0, 100, 60 * 60_000]) {
+      t.mock.timers.setTime(NOW - back + later)
+      discovered(await enriched())
+      fails = true
+      assert.deepEqual([seller().onChainWashFlagged, seller().onChainReputationScore], [true, 0], `${later} ms later`)
+    }
+    t.mock.timers.setTime(NOW - back)
+
+    // The other way round, a clean complete read ends a wash verdict saved before, whichever kind of read confirmed it.
+    for (const times of [{ onChainStatsFetchedAt: NOW }, { onChainStatsFetchedAt: NOW - 60_000, onChainWashFetchedAt: NOW }]) {
+      const cleared = await restartedFrom({ ...chainScored(announcedSeller(1_000, claims), { onChainWashFlagged: true, ...times }), lastSeen: Date.now() })
+      assert.equal(cleared.seller().onChainReputationScore, 0)
+      cleared.discovered(chainScored(announcedSeller(1_000, claims)))
+      assert.equal(cleared.seller().onChainWashFlagged, false)
+      assert.ok(cleared.seller().onChainReputationScore! > 0)
+    }
+
+    // The same for a DIFF verdict and a failed proof check.
+    const other = await restartedFrom({ ...saved, lastSeen: Date.now() })
+    other.discovered(announcedSeller(1_000, claims, { onChainAgentId: 7, ...verdicts(9_000, NOW - back, ['gpt-4o']), ...failedIdentity(NOW - back) }))
+    assert.equal(hasLiveDiffVerdict(other.seller(), 'gpt-4o'), true)
+    assert.equal(other.seller().verificationResults?.verified, false)
+    assert.equal(other.seller().trust?.identity, null)
+
+    // Within one run an older read that arrives late still changes nothing.
+    discovered(chainScored(announcedSeller(1_000, claims), { onChainStatsFetchedAt: NOW - back - 1_000 }))
+    assert.equal(seller().onChainReputationScore, 0)
+  })
+}
+
+for (const [back, step] of [[299_999, 'almost'], [300_000, 'exactly'], [300_001, 'just over']] as const) {
+  test(`a complete read clears a wash verdict, and a later one sets it, after the clock was set back by ${step} 5 minutes`, async (t) => {
+    for (const washFirst of [true, false]) {
+      t.mock.timers.reset()
+      t.mock.timers.enable({ apis: ['Date'], now: NOW })
+      const node = new AntseedNode({ role: 'buyer' }) as any
+      let wash = washFirst
+      node._trustSignalsClient = { readWithMisses: async ([address]: string[]) => ({ signals: new Map(wash ? [] : [[address, goodSignals]]), unregistered: new Set<string>(),
+        ...(wash ? { washOnly: new Map([[address, {}]]) } : {}) }) }
+      const enriched = async () => { const peer = announcedSeller(1_000, {}); await node._enrichPeersWithOnChainStats([peer]); return peer }
+      const { discovered, seller } = discoveringProxy()
+      discovered(await enriched())
+      wash = !washFirst
+      t.mock.timers.setTime(NOW - back)
+      // The node would use its complete read for two minutes: a wash verdict with the time of its next read.
+      const report = washFirst ? await enriched() : { ...announcedSeller(1_000, {}), onChainWashFlagged: true, onChainWashFetchedAt: node._chainReadClock.start(), onChainReputationScore: 0 }
+      discovered(report)
+      for (const peer of [seller(), reloaded(seller())[0]!]) {
+        assert.deepEqual([peer.onChainWashFlagged, peer.onChainReputationScore! > 0], [!washFirst, washFirst], `wash first: ${washFirst}`)
+      }
+    }
+  })
+}
+
+test('a saved seller with identity evidence of the wrong type does not cost the other saved sellers', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const claims = { verifications: portfolioClaim }
+  const { verificationResults } = verifiedIdentity(NOW - 1_000)
+  const [history] = verificationResults!.identityHistory!.identities
+  const other = { ...chainScored(announcedSeller(1_000, {})), peerId: 'b'.repeat(40) as PeerInfo['peerId'], lastSeen: NOW }
+  const odd = { toString: 1 }
+  for (const identity of [{ ...history, identityId: odd }, { ...history, createdAtMs: odd }, { ...history, projects: [{ ...history!.projects![0], createdAtMs: odd }] }]) {
+    const saved = { ...chainScored(announcedSeller(1_000, claims)), lastSeen: NOW,
+      verificationResults: { ...verificationResults!, identityHistory: { version: 1, identities: [identity] } } as unknown as PeerInfo['verificationResults'] }
+    const { proxy, seller, discovered } = await restartedFrom(saved, other)
+    assert.equal(proxy._cachedPeers.length, 2)
+    assert.ok(!(seller().trust?.identity?.score))
+    // The proof check itself is fine.
+    assert.equal(seller().verificationResults?.github[0]?.verified, true)
+    discovered(chainScored(announcedSeller(1_000, claims, verifiedIdentity(NOW))))
+    assert.ok(seller().trust!.identity!.score > 0)
+  }
+})
+
+test('a saved proof check that names no peer or another one does not displace the good one', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const good = domainChecked(NOW - 2_000, { 'dns-txt': true }).verificationResults!
+  const github = verifiedIdentity(NOW - 2_000).verificationResults!.github
+  const both = { verifications: { ...domainClaim().verifications, ...portfolioClaim } }
+  for (const peerId of [undefined, null, 7, 'b'.repeat(40)]) {
+    const row = persisted(chainScored(announcedSeller(1_000, both, { verificationResults: { ...good, github } })))
+    row.verificationResults.domains.push({ ...good.domains[0], peerId, checkedAtMs: NOW - 1_000 })
+    row.verificationResults.github.push({ ...github[0], peerId, verified: false, checkedAtMs: NOW - 1_000 })
+    const { discovered, seller } = discoveringProxy(parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [{ ...row, lastSeen: NOW }] }))))
+    const points = seller().trust!.identity!.score
+    assert.ok(points > 0)
+    // The seller withdraws one identity, which merges the checks of the other.
+    discovered(announcedSeller(2_000, domainClaim()))
+    for (const peer of [seller(), reloaded(seller())[0]!]) {
+      assert.equal(peer.trust?.identity?.score, points, String(peerId))
+      assert.equal(peer.verificationResults!.domains[0]!.peerId, 'a'.repeat(40))
+    }
+    discovered(announcedSeller(3_000, { verifications: portfolioClaim }))
+    assert.equal(seller().verificationResults, undefined)
   }
 })
 

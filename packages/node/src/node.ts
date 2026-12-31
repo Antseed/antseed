@@ -250,8 +250,10 @@ class ReadStartClock {
     const now = Date.now();
     const limit = now + MAX_CLOCK_AHEAD_MS;
     if (this.last < now) this.last = now;
-    // Set back further than a time can be ahead: later than every read that still counts, with room for the next ones.
-    else this.last = this.last + 0.001 <= limit ? this.last + 0.001 : limit - 1;
+    else if (this.last + 0.001 <= limit) this.last += 0.001;
+    // Set back as far as a time can be ahead: the last read still counts, and a reader takes the later report of two with
+    // one time. Set back further: later than every read that still counts, with room for the next ones.
+    else this.last = this.last <= limit ? limit : limit - 1;
     return this.last;
   }
 

@@ -54,13 +54,14 @@ function answer(target: string, data: string): string {
   }
 }
 
-/** `failing` names calls that fail inside a batch that succeeds. */
-function fakeProvider(multicall: boolean, failing: ReadonlySet<string> = new Set()) {
+/** `failing` names calls that fail inside a batch that succeeds, `fails` picks single ones. */
+function fakeProvider(multicall: boolean, failing: ReadonlySet<string> = new Set(), fails: (name: string, data: string) => boolean = () => false) {
   const calls = vi.fn(async (tx: { to?: string; data?: string }): Promise<string> => {
     if (tx.to?.toLowerCase() === MULTICALL3_ADDRESS.toLowerCase()) {
       const [requests] = MULTICALL_IFACE.decodeFunctionData('aggregate3', tx.data!) as unknown as [Array<{ target: string; callData: string }>];
       const results = requests.map((request) => {
-        if (failing.has(IFACE.parseTransaction({ data: request.callData })!.name)) return { success: false, returnData: '0x' };
+        const { name } = IFACE.parseTransaction({ data: request.callData })!;
+        if (failing.has(name) || fails(name, request.callData.toLowerCase())) return { success: false, returnData: '0x' };
         try { return { success: true, returnData: answer(request.target, request.callData) }; }
         catch { return { success: false, returnData: '0x' }; }
       });
@@ -164,6 +165,21 @@ describe('TrustSignalsClient', () => {
     await expect(client.readWithMisses([SELLER_A])).rejects.toThrow('HTTP 429');
     // Nothing is apart from a complete read, or without a confirmed verdict.
     expect('washOnly' in await client.readWithMisses([SELLER_A, SELLER_B, SELLER_C, SELLER_D])).toBe(false);
+  });
+
+  it.each([
+    ['its agent id call failed', SELLER_B, 'getAgentId', { washShareBps: 4_000 }],
+    ['its wash share call failed', SELLER_B, 'provenWashShareBps', {}],
+    ['it has no agent id', SELLER_D, '', undefined],
+  ] as const)('keeps a confirmed wash verdict when the second round trip fails for another seller and %s', async (_, flagged, method, washOnly) => {
+    const { provider, calls } = fakeProvider(true, new Set(), (name, data) => name === method && data.includes(flagged.slice(2)));
+    const answer = calls.getMockImplementation()!;
+    calls.mockImplementationOnce(answer).mockRejectedValueOnce(new Error('HTTP 429'));
+    const read = await new TrustSignalsClient(provider, addresses).readWithMisses([flagged, SELLER_A]);
+    expect(calls).toHaveBeenCalledTimes(2);
+    expect(read.signals.has(SELLER_A)).toBe(false);
+    if (washOnly) expect([...read.washOnly ?? []]).toEqual([[flagged, washOnly]]);
+    else expect(read.signals.get(flagged)).toEqual({ agentId: 0, washFlagged: true, washShareBps: 0 });
   });
 
   it('still answers for sellers without an agent id when the epoch call fails', async () => {

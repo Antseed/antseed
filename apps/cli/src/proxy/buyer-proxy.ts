@@ -934,11 +934,12 @@ function parseVerifications(value: unknown): PeerMetadata['verifications'] {
 
 /**
  * The proof checks in `value` that can be read, or undefined when there are none. One saved entry that cannot must not
- * cost the others. A list that is not there stays absent: the results then score nothing until the next check of the seller.
+ * cost the others, and a check of another peer says nothing about `peerId`. A list that is not there stays absent: the
+ * results then score nothing until the next check of the seller.
  */
-function parseVerificationResults(value: unknown): VerificationResults | undefined {
+function parseVerificationResults(value: unknown, peerId: string): VerificationResults | undefined {
   if (!isRecord(value)) return undefined
-  const isCheck = (check: Record<string, unknown>): boolean => typeof check.verified === 'boolean' && isTime(check.checkedAtMs)
+  const isCheck = (check: Record<string, unknown>): boolean => check.peerId === peerId && typeof check.verified === 'boolean' && isTime(check.checkedAtMs)
   const github = listOf(value.github).filter((check) => typeof check.username === 'string' && (check.repository === undefined || typeof check.repository === 'string') && isCheck(check)) as unknown as VerificationResults['github']
   const methods = domainVerificationMethods({ domain: '' })
   const isMethod = (method: unknown): boolean => methods.includes(method as DomainVerificationMethod)
@@ -948,7 +949,8 @@ function parseVerificationResults(value: unknown): VerificationResults | undefin
   const checks = [...github, ...domains]
   if (checks.length === 0) return undefined
   const { identityHistory: history, github: _github, domains: _domains, ...results } = value
-  const identities = isRecord(history) ? listOf(history.identities).filter((entry) => typeof entry.kind === 'string' && typeof entry.claim === 'string' && isTime(entry.fetchedAtMs)) : []
+  const identities = isRecord(history) ? listOf(history.identities).filter((entry) => typeof entry.kind === 'string' && typeof entry.claim === 'string' && isTime(entry.fetchedAtMs)
+    && (entry.identityId === undefined || typeof entry.identityId === 'string') && (entry.createdAtMs === undefined || isTime(entry.createdAtMs))) : []
   return {
     ...results,
     verified: value.verified === true,
@@ -995,9 +997,9 @@ function mergeDomainChecks(known: DomainCheck | undefined, reported: DomainCheck
  * The latest proof check of each of `claims`, from what is known and a new report, or undefined when there is none.
  * Claim by claim: a check started for other claims still says something about those it has in common with them.
  */
-function mergeResults(known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: IdentityClaims, now: number): VerificationResults | undefined {
+function mergeResults(peerId: string, known: VerificationResults | undefined, reported: VerificationResults | undefined, claims: IdentityClaims, now: number): VerificationResults | undefined {
   // Results saved by an older version can lack one of the lists.
-  const sources = [known, reported].flatMap((results) => parseVerificationResults(results) ?? [])
+  const sources = [known, reported].flatMap((results) => parseVerificationResults(results, peerId) ?? [])
   const githubByClaim = new Map<string, VerificationResults['github'][number]>()
   for (const check of sources.flatMap((results) => results.github ?? [])) {
     const key = githubClaimKey(check)
@@ -1206,7 +1208,9 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
   }
   // A read that failed otherwise can still have confirmed a wash verdict. It counts until a later complete read.
   for (const source of [...(contractChanged ? [] : [prev]), ...(readForAddress ? [peer] : [])]) {
-    if (!replacesKnown(source.onChainWashFetchedAt, merged.onChainWashFetchedAt ?? merged.onChainStatsFetchedAt, now)) continue
+    const knownAt = merged.onChainWashFetchedAt ?? merged.onChainStatsFetchedAt
+    // Of two reads with one time the report is the later one.
+    if (!replacesKnown(source.onChainWashFetchedAt, knownAt, now) || (source === prev && source.onChainWashFetchedAt === knownAt)) continue
     delete merged.onChainWashShareBps
     Object.assign(merged, pickFields(source, WASH_FIELDS))
   }
@@ -1219,7 +1223,7 @@ function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
     // Nothing says which claims the seller makes: the later check counts as a whole.
     if (replacesKnown(results?.checkedAtMs, prev.verificationResults?.checkedAtMs, now)) merged.verificationResults = results
   } else if (results || claims.size === 0 || !sameClaims(claims, identityClaims(prev.metadata))) {
-    const latest = mergeResults(prev.verificationResults, results, claims, now)
+    const latest = mergeResults(merged.peerId, prev.verificationResults, results, claims, now)
     if (latest) merged.verificationResults = latest
     else delete merged.verificationResults
   }
@@ -1667,6 +1671,29 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
   },
 }
 
+/** The times in a saved seller that the buyer's own clock gave: of chain and verdict reads and of proof checks. */
+const SAVED_READ_FIELDS = ['onChainStatsFetchedAt', 'onChainWashFetchedAt', 'onChainVerificationFetchedAt', 'onChainAgentVerdicts', 'verificationResults'] as const
+const READ_TIME_KEYS: ReadonlySet<string> = new Set([...SAVED_READ_FIELDS.slice(0, 3), 'fetchedAt', 'multiplierFetchedAt', 'checkedAtMs', 'fetchedAtMs'])
+
+/**
+ * A saved state with every read in it dated before this process started. When the clock was set back since, a saved read
+ * is ahead of it and would look newer than what this process reads first. One further ahead than counts stays as it is.
+ */
+function withSavedReadsBeforeStart(state: unknown): unknown {
+  if (!isRecord(state) || !Array.isArray(state.discoveredPeers)) return state
+  const now = Date.now()
+  // The node starts to read before this runs.
+  const before = Math.min(now, performance.timeOrigin) - 1
+  const dated = (key: string, value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map((item) => dated('', item))
+    if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, dated(name, item)]))
+    return READ_TIME_KEYS.has(key) && isTime(value) && value > now && value <= now + MAX_CLOCK_AHEAD_MS ? before : value
+  }
+  return { ...state, discoveredPeers: state.discoveredPeers.map((entry: unknown) => isRecord(entry)
+    ? { ...entry, ...Object.fromEntries(SAVED_READ_FIELDS.filter((field) => field in entry).map((field) => [field, dated(field, entry[field])])) }
+    : entry) }
+}
+
 /**
  * Parses a buyer.state.json blob into PeerInfo[], dropping entries with
  * missing/invalid peerIds, non-array providers, or lastSeen timestamps older
@@ -1831,7 +1858,7 @@ export function parsePersistedPeers(
     }
     const verifications = parseVerifications(entry.verifications)
     if (verifications) peer.metadata = { ...(peer.metadata ?? {}), verifications } as PeerMetadata
-    const verificationResults = parseVerificationResults(entry.verificationResults)
+    const verificationResults = parseVerificationResults(entry.verificationResults, peerId)
     if (verificationResults) peer.verificationResults = verificationResults
     // When the seller signed what is saved here, so an earlier announcement
     // cannot undo it after a restart. `lastSeen` is the buyer's own clock.
@@ -3497,7 +3524,7 @@ export class BuyerProxy {
       // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
-      const peers = parsePersistedPeers(parsed)
+      const peers = parsePersistedPeers(withSavedReadsBeforeStart(parsed))
       if (peers.length === 0) {
         return
       }

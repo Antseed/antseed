@@ -209,8 +209,9 @@ export class TrustSignalsClient {
     try {
       await round2.run((requests) => this._read(requests));
     } catch (error) {
-      // What round 1 confirmed still counts. Every registered seller is left out below.
-      if (![...agentIds.keys()].some((seller) => washVerdicts.has(seller))) throw error;
+      // A wash verdict round 1 confirmed still counts, also of a seller this round did not ask about. Every registered
+      // seller is left out below.
+      if (washVerdicts.size === 0) throw error;
       debugWarn(`[TrustSignals] Second read failed: ${error instanceof Error ? error.message : error}`);
     }
 
