@@ -266,17 +266,17 @@ interface Fragment { call: ChatCall; text: string; choice: unknown; spot: string
  * the spots of those that could be the agent's too, `isDoubtful` if one came while such a call was begun, and `isUnsure`
  * if one came while it was open. `hasOthers` if some have an id that no call has, and `lacksPart` if one that could go on
  * here was hidden: one from `around` that came after the part `readAt`. `isRivaled` if one could go on here without those
- * that are `loose`: these can be the agent's then. `joined` are the calls, with their arguments, that
- * are more of this one only with `more`.
+ * that are `loose`, which can be the agent's then, and `lacksNeeded` if that one has an id. `joined` are the calls, with
+ * their arguments, that are more of this one only with `more`.
  */
-interface Sum { own: Arguments; needed: Arguments; all: Arguments; more: Set<ChatCall>; loose: Set<ChatCall>; choices: Set<unknown>; shared: Set<string>; isDoubtful: boolean; isUnsure: boolean; hasOthers: boolean; lacksPart: boolean; isRivaled: boolean; joined: Map<ChatCall, string>; around: string[]; readAt: number }
+interface Sum { own: Arguments; needed: Arguments; all: Arguments; more: Set<ChatCall>; loose: Set<ChatCall>; choices: Set<unknown>; shared: Set<string>; isDoubtful: boolean; isUnsure: boolean; hasOthers: boolean; lacksPart: boolean; isRivaled: boolean; lacksNeeded: boolean; joined: Map<ChatCall, string>; around: string[]; readAt: number }
 
 /** `spot` is the first of the call, and `readAt` where it came. A part can leave out its index, its choice, or both. */
 function newSum(spot: string, readAt: number): Sum {
   const [choice, at] = JSON.parse(spot) as unknown[];
   const isPlaced = Number.isInteger(choice) && (choice as number) >= 0;
   const around = [choice, 'none', ...(isPlaced ? [] : ['each'])].flatMap((inChoice) => [at, 'any', ...(at === 'any' ? ['each'] : [])].map((each) => JSON.stringify([inChoice, each])));
-  return { own: new Arguments(), needed: new Arguments(), all: new Arguments(), more: new Set(), loose: new Set(), choices: new Set(), shared: new Set(), isDoubtful: false, isUnsure: false, hasOthers: false, lacksPart: false, isRivaled: false, joined: new Map(), around, readAt };
+  return { own: new Arguments(), needed: new Arguments(), all: new Arguments(), more: new Set(), loose: new Set(), choices: new Set(), shared: new Set(), isDoubtful: false, isUnsure: false, hasOthers: false, lacksPart: false, isRivaled: false, lacksNeeded: false, joined: new Map(), around, readAt };
 }
 
 /**
@@ -394,6 +394,7 @@ class ChatCalls {
     const readHidden = (sum: Sum): void => {
       sum.lacksPart ||= cameAfter(lost, sum, sum.all);
       sum.isRivaled ||= cameAfter(passed, sum, sum.needed);
+      sum.lacksNeeded ||= cameAfter(lost, sum, sum.needed);
     };
     for (const [index, { call, text, choice, spot, isPlaced, hasId }] of this._fragments.entries()) {
       const spots = this._spotsAround({ choice, spot, isPlaced });
@@ -450,7 +451,7 @@ class ChatCalls {
       if (call.isAgents) continue;
       readHidden(sum);
       const { own, needed, all, more, loose, choices, shared, joined } = sum;
-      const isOwn = [...more].some((each) => hidden.has(each)) || (shared.size > 0 && (sum.isDoubtful || (loose.size > 0 && sum.isRivaled) || (own.isWhole && sum.isUnsure) || agents.isBegun(shared) || !(all.isWhole || needed.isWhole)));
+      const isOwn = [...more].some((each) => hidden.has(each)) || (shared.size > 0 && (sum.isDoubtful || (loose.size > 0 && (needed.isWhole ? sum.lacksNeeded : sum.isRivaled)) || (own.isWhole && sum.isUnsure) || agents.isBegun(shared) || !(all.isWhole || needed.isWhole)));
       const args = isOwn ? own : shared.size > 0 && needed.isWhole ? needed : all;
       for (const each of more) {
         if (args === all || (args === needed && !loose.has(each))) Object.assign(each, { isAgents: false, of: call });
