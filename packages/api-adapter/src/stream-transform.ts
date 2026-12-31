@@ -207,17 +207,21 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const thinkCloser = createLeakedThinkCloserFilter();
+  // The blanks a refusal begins with, behind a held tag: they do not tell whether the tag goes, and content that
+  // still comes belongs before them. They wait for the refusal's words, a tool call or the end.
+  let heldBlanks = '';
   const emitText = (delta: string, failing?: true): void => {
     if (delta.length === 0) return;
     emitStart(parser.getId(), parser.getModel());
     emitted.push({ type: 'text_delta', delta, ...(failing ? { failing } : {}) });
   };
   const releaseHeld = (hasMore: boolean, failing?: true): void => {
-    emitText(thinkCloser.flush(hasMore), failing);
+    emitText(thinkCloser.flush(hasMore) + heldBlanks, failing);
+    heldBlanks = '';
   };
   // What is held comes before the call that follows it, except a whole tag: the text after the call decides on it.
   const releaseBeforeCall = (): void => {
-    if (thinkCloser.held() === 'part') releaseHeld(true);
+    if (heldBlanks.length > 0 || thinkCloser.held() === 'part') releaseHeld(true);
   };
 
   const parser = createChatStreamParser({
@@ -226,7 +230,12 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     },
     // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
     onRefusal(delta) {
-      emitText(thinkCloser.flush(true) + delta);
+      if (delta.trim().length === 0 && (heldBlanks.length > 0 || thinkCloser.held() === 'tag')) {
+        heldBlanks += delta;
+        return;
+      }
+      releaseHeld(true);
+      emitText(delta);
     },
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());

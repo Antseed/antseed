@@ -189,6 +189,25 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
     }
   });
 
+  it.each([
+    ['Done.', 'Done.'], ['{"ok":true}', '{"ok":true}'], [' closes a block.', '</think> closes a block.'], ['', ''],
+  ])('is judged by the content around the blank that a refusal begins with, which never lands inside it: %j', (content, said) => {
+    const whole = { role: 'assistant', reasoning_content: 'Hm.', content: `</think>${content}` };
+    // With nothing but blanks refused, a tag that stands alone is still the whole answer.
+    for (const [word, text] of [['No.', `${said} No.`], ['', `${said || '</think>'} `]] as const) {
+      expect(JSON.parse(buffered(RESPONSES, { ...whole, refusal: ` ${word}` }))).toMatchObject({ status: 'completed', output_text: text });
+      expect(JSON.parse(buffered(MESSAGES, { ...whole, refusal: ` ${word}` })).content).toEqual([{ type: 'text', text }]);
+      for (let cut = 0; cut <= content.length; cut++) {
+        const [head, tail] = [chunk({ content: content.slice(0, cut) }), chunk({ content: content.slice(cut) })];
+        const frames = [thoughts, chunk({ content: '</think>' }), chunk({ refusal: ' ' }), head, tail, chunk({ refusal: word }), chunk({}, 'stop')];
+        for (const sent of [frames, [frames.join('')]]) {
+          expect(stream(RESPONSES, sent).at(-1)).toMatchObject({ type: 'response.completed', response: { output_text: text } });
+          expect(streamedText(stream(MESSAGES, sent))).toBe(text);
+        }
+      }
+    }
+  });
+
   it('stays in a refusal that is the content or a part of it', () => {
     const refusal = { type: 'refusal', refusal: '</think>Cannot comply.' };
     for (const [content, said] of [
@@ -246,6 +265,14 @@ describe('a closing think tag a chat seller leaks at the start of its answer', (
         const out = stream(to, [thoughts, chunk({ content: '</thi' }), chunk({ tool_calls: [{ index: 0, ...run, function: { name: 'run', arguments: '{"a"' } }] })], { end });
         const started = out.flatMap((event) => event.item?.type ?? event.content_block?.type ?? []);
         expect([streamedText(out), started, out.at(-1)!.type]).toEqual(['</thi', to === RESPONSES ? ['message', 'function_call'] : ['text', 'tool_use'], failures[to]]);
+      }
+    });
+
+    it.each(ways)('a blank refusal behind the tag never stops a tool call that is not whole: %s', (_case, end) => {
+      const [tag, call] = [chunk({ content: '</think>' }), chunk({ tool_calls: [{ index: 0, ...run, function: { name: 'run', arguments: '{' } }] })];
+      for (const frames of [[tag, call], [call, tag]]) {
+        const out = stream(MESSAGES, [thoughts, ...frames, chunk({ refusal: ' ' })], { end });
+        expect(out.map((event) => event.type)).toEqual(['message_start', 'content_block_start', 'content_block_delta', 'error']);
       }
     });
 

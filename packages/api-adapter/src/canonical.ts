@@ -1092,7 +1092,7 @@ export function normalizeOpenAIChatResponseBody(
   const said = toStringContent(refusedAt < 0 ? message.content : parts.slice(0, refusedAt));
   const refused = refusedAt < 0 ? '' : toStringContent(parts.slice(refusedAt));
   const opening = thinkCloser.push(said, carriesChatReasoning(message))
-    + thinkCloser.flush(toolCalls.length > 0 || (refused + refusal).length > 0);
+    + thinkCloser.flush(toolCalls.length > 0 || (refused + refusal).trim().length > 0);
   const text = [opening, refused].filter((part) => part.length > 0).join('\n') + refusal;
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
