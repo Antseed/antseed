@@ -362,9 +362,26 @@ interface PendingReserveAuthorization {
 type CommitOutcome = 'committed' | 'superseded' | 'retired' | 'refused';
 type DroppedCommit = Exclude<CommitOutcome, 'committed'>;
 
-/** The fields of a stored channel that hold its latest signed authorization. */
-type SignedFields = Pick<StoredChannel, 'authMax' | 'latestBuyerSig' | 'latestSpendingAuthSig' | 'latestMetadata'>;
-const NOTHING_SIGNED: SignedFields = { authMax: '0', latestBuyerSig: null, latestSpendingAuthSig: null, latestMetadata: null };
+/** The fields of a stored channel that hold its latest signed authorization, and the credit counted against it. */
+type SignedFields = Pick<StoredChannel, 'authMax' | 'latestBuyerSig' | 'latestSpendingAuthSig' | 'latestMetadata' | 'workerCreditDue'>;
+
+function signedFields({ authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata, workerCreditDue }: StoredChannel): SignedFields {
+  return { authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata, workerCreditDue };
+}
+const NOTHING_SIGNED: SignedFields = {
+  authMax: '0', latestBuyerSig: null, latestSpendingAuthSig: null, latestMetadata: null, workerCreditDue: null,
+};
+
+/** An authorization that is stored but not decided on yet (see `_unapproved`). */
+interface UnapprovedAuth {
+  signature: string | null;
+  /** What was approved before it. */
+  approved: SignedFields;
+  /** The buyer refused an answer on its channel since. */
+  refused: boolean;
+  /** Something else was written to its channel since, with the approved authorization. */
+  overwritten: boolean;
+}
 
 /** requestId -> a verified worker answer's counted cost not yet credited to its worker, oldest first. */
 type WorkerCreditDue = Map<string, { worker: string; owed: bigint }>;
@@ -668,11 +685,14 @@ export class BuyerPaymentManager {
   /** sellerPeerId -> an external authorization being stored (see `commitExternalAuthorization`). */
   private readonly _adopting = new Map<string, StoredChannel>();
   /**
-   * channelId -> a SpendingAuth whose write has not come through, and what was saved before it. A store can show it from
-   * the start of that write. It is not sent then: a crash could still lose it, or a refusal withdraw it. One whose write
-   * failed stays here.
+   * channelId -> an authorization that is being stored. A store can show it from the start of that write, but it counts,
+   * and is sent, only once it is approved: after the write, when no answer refused meanwhile leaves it past verified cost.
+   * Until then every read here gives the approved one before it (see `_approved`), and so does every other write to the
+   * channel: a refusal takes it back in the same write that records the refusal. One whose write failed stays here.
    */
-  private readonly _unsavedAuths = new Map<string, { signature: string; saved: SignedFields }>();
+  private readonly _unapproved = new Map<string, UnapprovedAuth>();
+  /** channelId -> the tail of the queue of durable writes to it (see `_withWriteLock`). */
+  private readonly _channelWrites = new Map<string, Promise<unknown>>();
   private readonly _observedUsageWaiters = new Map<string, Array<(usage: UnitBillingUsage | undefined) => void>>();
 
   /** sellerPeerId -> full pricing map (defaults + per-service overrides from peer metadata / 402) */
@@ -791,35 +811,41 @@ export class BuyerPaymentManager {
   ): Promise<void> {
     this._assertOwnAuthorization(external);
     const { peerId } = external;
-    await this._withSellerLock(peerId, async () => {
+    await this._withSellerLock(peerId, () => {
       const sessionId = this.storedChannelId(peerId, external.sessionId);
-      const stored = this._channelStore.getChannel(sessionId);
-      if (this._isStaleExternal({ ...external, sessionId }, stored, activeBefore)) throw writeDropped(peerId);
-      const signsMore = stored !== null
-        && (BigInt(external.authMax) > BigInt(stored.authMax) || countsMoreThan(external.latestMetadata, stored.latestMetadata));
-      if (signsMore && this._hasUnsignedAnswers(peerId)) {
-        throw buyerFault(
-          `[BuyerPayment] Refusing a newer external authorization for seller ${peerId.slice(0, 12)}...: answers received on its channel are still `
-          + 'to be counted, and it does not tell whether it counts them',
-          'buyer-session-state',
-        );
-      }
-      const channel = this._withKnownChannelState({ ...external, sessionId }, stored);
-      const before = this._stateChannel.get(peerId);
-      this._adopting.set(peerId, channel);
-      try {
-        await this._storeAuthorization(channel, this._signedMetadata(channel).services);
-      } finally {
-        this._adopting.delete(peerId);
-      }
-      const now = this._stateChannel.get(peerId);
-      const replaced = now !== undefined && now !== before && now !== channel.sessionId;
-      if (replaced || !this._isLive(channel)) throw writeDropped(peerId);
-      this._adopt(channel, external.reserveSalt == null);
-      if (!signsMore) return;
-      const ledger = this._requestLedgers.get(peerId);
-      for (const [requestId, record] of ledger ?? []) if (record.sellerBilledNothing) ledger!.delete(requestId);
+      return this._withWriteLock(sessionId, () => this._commitExternal(external, sessionId, activeBefore));
     });
+  }
+
+  private async _commitExternal(external: StoredChannel, sessionId: string, activeBefore: string | null): Promise<void> {
+    const { peerId } = external;
+    const stored = this._storedChannel(sessionId);
+    if (this._isStaleExternal({ ...external, sessionId }, stored, activeBefore)) throw writeDropped(peerId);
+    const signsMore = stored !== null
+      && (BigInt(external.authMax) > BigInt(stored.authMax) || countsMoreThan(external.latestMetadata, stored.latestMetadata));
+    if (signsMore && this._hasUnsignedAnswers(peerId)) {
+      throw buyerFault(
+        `[BuyerPayment] Refusing a newer external authorization for seller ${peerId.slice(0, 12)}...: answers received on its channel are still `
+        + 'to be counted, and it does not tell whether it counts them',
+        'buyer-session-state',
+      );
+    }
+    const channel = this._withKnownChannelState({ ...external, sessionId }, stored);
+    const before = this._stateChannel.get(peerId);
+    this._adopting.set(peerId, channel);
+    try {
+      await this._storeUnapproved(channel, this._signedMetadata(channel).services, this._holdBack(channel, stored));
+    } finally {
+      this._adopting.delete(peerId);
+    }
+    const now = this._stateChannel.get(peerId);
+    const replaced = now !== undefined && now !== before && now !== channel.sessionId;
+    this._unapproved.delete(sessionId);
+    if (replaced || !this._isLive(channel)) throw writeDropped(peerId);
+    this._adopt(channel, external.reserveSalt == null);
+    if (!signsMore) return;
+    const ledger = this._requestLedgers.get(peerId);
+    for (const [requestId, record] of ledger ?? []) if (record.sellerBilledNothing) ledger!.delete(requestId);
   }
 
   /**
@@ -1207,33 +1233,54 @@ export class BuyerPaymentManager {
     // Without a channel, no total can hold the charge.
     if (this._disputedChannels.has(sellerPeerId) || !this.getActiveSession(sellerPeerId)) return;
     this._disputedChannels.add(sellerPeerId);
+    const unapproved = this._unapproved.get(this.getActiveSession(sellerPeerId)!.sessionId);
+    if (unapproved) unapproved.refused = true;
     this._storeVerifiedCost(sellerPeerId);
+  }
+
+  /** Whether the buyer refused an answer on `channel`, whose seller can have another live channel by now. */
+  private _isDisputed({ sessionId, peerId, channelKind }: StoredChannel): boolean {
+    return channelKind !== CHANNEL_KIND.ONE_OFF && (this._unapproved.get(sessionId)?.refused === true
+      || ((this._stateChannel.get(peerId) ?? sessionId) === sessionId && this._disputedChannels.has(peerId)));
   }
 
   private _storeVerifiedCost(sellerPeerId: string): void {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) return;
     const next = withVerifiedCost(session, this._disputedChannels.has(sellerPeerId), this.getVerifiedCost(sellerPeerId));
-    if (next.workerCreditDue !== (session.workerCreditDue ?? null)) this._channelStore.upsertChannel({ ...next, updatedAt: Date.now() });
+    if (next.workerCreditDue !== (session.workerCreditDue ?? null)) this._updateChannel({ ...next, updatedAt: Date.now() });
   }
 
-  /** Send `saved` in place of the SpendingAuth in `channel` (see `_unsavedAuths`). */
-  private _holdBack(channel: StoredChannel, saved: SignedFields): void {
-    if (!channel.latestSpendingAuthSig) return;
-    const { authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata } = saved;
-    this._unsavedAuths.set(channel.sessionId, {
-      signature: channel.latestSpendingAuthSig,
-      saved: { authMax, latestBuyerSig, latestSpendingAuthSig, latestMetadata },
-    });
-  }
-
-  /** `channel` with the latest authorization that is saved for certain, in place of one still being stored. */
-  private _withSavedAuth(channel: StoredChannel): StoredChannel {
-    const unsaved = this._unsavedAuths.get(channel.sessionId);
-    if (!unsaved || channel.latestSpendingAuthSig !== unsaved.signature) return channel;
-    const { latestBuyerSig, ...saved } = unsaved.saved;
+  /** `channel` as stored, with its latest approved authorization in place of one still being decided on. */
+  private _approved(channel: StoredChannel): StoredChannel {
+    const unapproved = this._unapproved.get(channel.sessionId);
+    if (!unapproved?.signature || channel.latestSpendingAuthSig !== unapproved.signature) return channel;
+    const { latestBuyerSig, ...approved } = unapproved.approved;
     // A reserve signed since then is the latest signature.
-    return { ...channel, ...saved, ...(channel.latestBuyerSig === unsaved.signature ? { latestBuyerSig } : {}) };
+    return { ...channel, ...approved, ...(channel.latestBuyerSig === unapproved.signature ? { latestBuyerSig } : {}) };
+  }
+
+  private _storedChannel(channelId: string): StoredChannel | null {
+    const row = this._channelStore.getChannel(channelId);
+    return row && this._approved(row);
+  }
+
+  /**
+   * Write a change to a channel that signs nothing, at once: `channel` holds its approved authorization. One that is being
+   * stored for it is stored again after (see `_storeUnapproved`).
+   */
+  private _updateChannel(channel: StoredChannel): void {
+    const unapproved = this._unapproved.get(channel.sessionId);
+    if (unapproved) unapproved.overwritten = true;
+    this._channelStore.upsertChannel(channel);
+  }
+
+  /**
+   * Durable writes to one channel run one at a time, each from what it reads once its turn comes. An authorization keeps
+   * its turn until it is approved or withdrawn: a reserve written from a copy taken before that would bring it back.
+   */
+  private _withWriteLock<T>(channelId: string, run: () => Promise<T>): Promise<T> {
+    return runQueued(this._channelWrites, channelId, run);
   }
 
   /** Verified cost advances with what is stored of it, also when nothing new is signed. */
@@ -1243,13 +1290,12 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * The latest SpendingAuth signed and saved on the seller's active channel, with
+   * The latest SpendingAuth approved on the seller's active channel, with
    * its metadata (worker attribution included): a colony-pool request carries it
    * so its worker can check its earlier answers were paid. Null before any.
    */
   latestSpendingAuth(sellerPeerId: string): (WorkerPaymentProof & { channelId: string }) | null {
-    const active = this.getActiveSession(sellerPeerId);
-    const session = active && this._withSavedAuth(active);
+    const session = this.getActiveSession(sellerPeerId);
     if (!session?.latestSpendingAuthSig || !session.latestMetadata) return null;
     return { channelId: session.sessionId, cumulativeAmount: session.authMax, metadata: session.latestMetadata, signature: session.latestSpendingAuthSig };
   }
@@ -1454,8 +1500,10 @@ export class BuyerPaymentManager {
     this._workerDeliveries.retireAnswered(sellerPeerId);
   }
 
+  /** The seller's live channel, with its latest approved authorization. */
   getActiveSession(sellerPeerId: string): StoredChannel | null {
-    return this._channelStore.getActiveChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, this._identity.wallet.address);
+    const row = this._channelStore.getActiveChannelByPeerAndBuyer(sellerPeerId, CHANNEL_ROLE.BUYER, this._identity.wallet.address);
+    return row && this._approved(row);
   }
 
   /**
@@ -1474,41 +1522,50 @@ export class BuyerPaymentManager {
    * Commit a SpendingAuth to a live channel, unless a higher one was committed while it was signed, or an answer
    * refused before it is stored leaves it past `verifiedCost`, the verified cost once this step is counted.
    */
-  private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata, verifiedCost = this.getVerifiedCost(channel.peerId)): Promise<CommitOutcome> {
+  private _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata, verifiedCost = this.getVerifiedCost(channel.peerId)): Promise<CommitOutcome> {
+    return this._withWriteLock(channel.sessionId, () => this._commitLiveInTurn(channel, metadata, verifiedCost));
+  }
+
+  private async _commitLiveInTurn(channel: StoredChannel, metadata: SpendingAuthMetadata, verifiedCost: bigint): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     const amount = BigInt(channel.authMax);
     const signed = this.getHighestSignedAmount(channel);
     if (amount < signed) return 'superseded';
-    const refused = (): boolean => channel.channelKind !== CHANNEL_KIND.ONE_OFF && this._disputedChannels.has(channel.peerId)
-      && amount > signed && amount > verifiedCost;
+    const refused = (): boolean => amount > signed && amount > verifiedCost && this._isDisputed(channel);
     if (refused()) return 'refused';
+    const before = this._storedChannel(channel.sessionId);
     // A pool's seller would not keep it, so it is not made the latest here either.
-    if (losesWorkerCredit(this._channelStore.getChannel(channel.sessionId)?.latestMetadata ?? null, channel.latestMetadata, amount)) {
+    if (losesWorkerCredit(before?.latestMetadata ?? null, channel.latestMetadata, amount)) {
       throw buyerFault(`[BuyerPayment] Authorization for seller ${channel.peerId.slice(0, 12)}... does not cover the worker credit it carries`, 'buyer-session-state');
     }
-    const before = this._channelStore.getChannel(channel.sessionId);
-    await this._commitAuthorization(channel, metadata, verifiedCost);
+    const services = before ? this._storedServices(before) : [];
+    await this._storeSigned(channel, metadata, verifiedCost, before, refused);
+    // Decided here, in the same step as the write's end: nothing was sent, and nothing can read it before.
+    const withdrawn = before !== null && refused();
+    if (withdrawn) await this._withdrawAuthorization(before, services);
+    else this._unapproved.delete(channel.sessionId);
     if (!this._isLive(channel)) return 'retired';
-    if (!before || !refused()) return 'committed';
-    await this._withdrawAuthorization(channel, this._withSavedAuth(before));
-    return this._isLive(channel) ? 'refused' : 'retired';
+    return withdrawn ? 'refused' : 'committed';
   }
 
-  /** Store `before` as the channel's latest authorization again, in place of `withdrawn`, which was never sent. */
-  private async _withdrawAuthorization(withdrawn: StoredChannel, before: SignedFields): Promise<void> {
-    const { peerId, sessionId } = withdrawn;
-    this._holdBack(withdrawn, before);
-    const due = this._workerCreditDue.get(peerId) ?? new Map();
-    const workerCreditDue = encodeWorkerCredit({ due, verifiedCost: this.getVerifiedCost(peerId) }, BigInt(before.authMax));
-    // What else changed on the channel meanwhile stays: its reserve, its response counters, the refusal.
-    const current = this._channelStore.getChannel(sessionId) ?? withdrawn;
-    await this._storeUnsigned({ ...this._withSavedAuth(current), workerCreditDue, updatedAt: Date.now() });
-    this._unsavedAuths.delete(sessionId);
+  /**
+   * Store the channel with its approved authorization (`before`) again, in place of the one refused, which was never sent.
+   * The refusal did that already in most cases; this makes it certain, whatever order the store wrote in.
+   */
+  private async _withdrawAuthorization(before: StoredChannel, services: SpendingAuthMetadata['services']): Promise<void> {
+    // What else changed on the channel meanwhile stays: its status, its response counters, the refusal.
+    const channel = this._storedChannel(before.sessionId) ?? before;
+    await this._writeChannel({
+      ...withVerifiedCost(channel, true, storedCreditState(channel).verifiedCost),
+      ...this._responseCounters(channel),
+      updatedAt: Date.now(),
+    }, services);
+    this._unapproved.delete(before.sessionId);
   }
 
-  /** The highest cumulative signed on a live channel: in memory, or committed to the store. */
+  /** The highest cumulative signed on a live channel: in memory, or approved in the store. */
   getHighestSignedAmount(channel: StoredChannel): bigint {
-    const committed = BigInt(this._channelStore.getChannel(channel.sessionId)?.authMax ?? '0');
+    const committed = BigInt(this._storedChannel(channel.sessionId)?.authMax ?? '0');
     const inMemory = (channel.channelKind === CHANNEL_KIND.ONE_OFF
       ? this._oneOffChannels.get(channel.sessionId)?.cumulative
       : this._cumulativeAmount.get(channel.peerId)) ?? 0n;
@@ -1517,18 +1574,17 @@ export class BuyerPaymentManager {
 
   /** The channel `channel` was opened to replace, while its row says it can still hold its reserve. */
   getReplacedChannel(channel: StoredChannel): StoredChannel | null {
-    const replaced = this._channelStore.getChannel(channel.previousSessionId);
+    const replaced = this._storedChannel(channel.previousSessionId);
     return replaced?.status === CHANNEL_STATUS.ACTIVE ? replaced : null;
   }
 
   /**
-   * Send the latest SpendingAuth saved for `channel` again, unchanged, unless the seller is known to have accepted it.
-   * Saved is not sent: the connection can have dropped in between, and the seller closes the channel at the latest one
+   * Send the latest SpendingAuth approved for `channel` again, unchanged, unless the seller is known to have accepted it.
+   * Approved is not sent: the connection can have dropped in between, and the seller closes the channel at the latest one
    * it got. One still being stored is not sent here.
    */
   resendStoredSpendingAuth(channel: StoredChannel, paymentMux: PaymentMux): void {
-    const row = this._channelStore.getChannel(channel.sessionId);
-    const stored = row && this._withSavedAuth(row);
+    const stored = this._storedChannel(channel.sessionId);
     if (!stored?.latestSpendingAuthSig || !stored.latestMetadata) return;
     const accepted = this._sellerAccepted.get(stored.peerId);
     if (BigInt(stored.authMax) <= (accepted?.channelId === stored.sessionId ? accepted.amount : 0n)) return;
@@ -1543,10 +1599,13 @@ export class BuyerPaymentManager {
 
   /**
    * `resendStoredSpendingAuth` once the signing steps under way for the seller are done, so that it is the latest one:
-   * one that is being stored for the channel is lost to the seller when the channel is given up first.
+   * one that is being stored for the channel is lost to the seller when the channel is given up first. Nothing is sent
+   * once `channel` is not the seller's live one any more: whoever ended it settled what goes to the seller for it.
    */
   resendSpendingAuthOnceStored(channel: StoredChannel, paymentMux: PaymentMux): Promise<void> {
-    return this._withSellerLock(channel.peerId, async () => this.resendStoredSpendingAuth(channel, paymentMux));
+    return this._withSellerLock(channel.peerId, async () => {
+      if (this._isLive(channel)) this.resendStoredSpendingAuth(channel, paymentMux);
+    });
   }
 
   /** End the seller's live channel. One it was to replace, still open, is the live one again. */
@@ -1562,6 +1621,9 @@ export class BuyerPaymentManager {
         status,
         settledAmount !== undefined ? settledAmount.toString() : undefined,
       );
+      // The store's own copy can hold one that is still being decided on.
+      const ended = this._unapproved.has(session.sessionId) ? this._storedChannel(session.sessionId) : null;
+      if (ended) this._updateChannel(ended);
     }
     this.cleanupSession(sellerPeerId);
     const replaced = session && this.getReplacedChannel(session);
@@ -1617,13 +1679,15 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative?: bigint,
     requestId?: string,
+    /** Told why the top-up that should follow failed: that alone does not fail this. */
+    onTopUpFailure?: (err: unknown) => void,
   ): Promise<string> {
     const { sessionId, topUp } = await this._withSellerLock(sellerPeerId, () => this._extendCurrentSpendingAuth(
       sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId,
     ));
     // Sent after the SpendingAuth so the seller processes the higher cumulative
     // first, meeting the on-chain settle threshold for topUp.
-    if (topUp) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'extendCurrentSpendingAuth');
+    if (topUp) await this._topUpAfterSpendAuthBestEffort(sellerPeerId, paymentMux, 'extendCurrentSpendingAuth', onTopUpFailure);
     return sessionId;
   }
 
@@ -1914,6 +1978,18 @@ export class BuyerPaymentManager {
   async reconcileReserveAmount(sellerPeerId: string, onChainAmount: bigint): Promise<void> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) return;
+    const { sessionId, confirmedReserveAmount } = session;
+    // Most reads show what is on record already: no reason to wait for an authorization that is being stored.
+    if (
+      confirmedReserveAmount != null && BigInt(confirmedReserveAmount) >= onChainAmount && session.reserveAuthPending !== true
+      && !this._pendingReserveAuth.has(sellerPeerId) && this._currentReserveCeiling.get(sellerPeerId) === BigInt(confirmedReserveAmount)
+    ) return;
+    await this._withWriteLock(sessionId, () => this._reconcileReserveAmount(sellerPeerId, sessionId, onChainAmount));
+  }
+
+  private async _reconcileReserveAmount(sellerPeerId: string, channelId: string, onChainAmount: bigint): Promise<void> {
+    const session = this.getActiveSession(sellerPeerId);
+    if (session?.sessionId !== channelId) return;
 
     const pending = this._pendingReserveAuth.get(sellerPeerId);
     // A channel's deposit only grows: a read below the deposit already
@@ -1938,11 +2014,9 @@ export class BuyerPaymentManager {
       if (pending.confirmedAmount === 0n) this._confirmedPeers.add(sellerPeerId);
     }
 
-    await this._storeUnsigned({
-      ...session,
+    await this._storeReserve(session, {
       reserveAuthPending: pending != null && !applied,
       confirmedReserveAmount: deposit.toString(),
-      updatedAt: Date.now(),
     });
   }
 
@@ -2067,10 +2141,21 @@ export class BuyerPaymentManager {
     this._channelStore.replaceMetadataServiceTotals(sessionId, this._sanitizeMetadata(metadata).services);
   }
 
-  private async _commitAuthorization(
+  /** Durably store a new channel. */
+  private _commitNewChannel(channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<void> {
+    return this._withWriteLock(channel.sessionId, async () => {
+      await this._storeSigned(channel, metadata, this.getVerifiedCost(channel.peerId), null);
+      this._unapproved.delete(channel.sessionId);
+    });
+  }
+
+  /** Store `channel`, signed for `metadata`, for its writer to decide on (see `_storeUnapproved`). */
+  private async _storeSigned(
     channel: StoredChannel,
     metadata: SpendingAuthMetadata,
-    verifiedCost = this.getVerifiedCost(channel.peerId),
+    verifiedCost: bigint,
+    before: StoredChannel | null,
+    refused?: () => boolean,
   ): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const snapshot: StoredChannel = {
@@ -2082,12 +2167,12 @@ export class BuyerPaymentManager {
         previousConsumption: sanitized.cumulativeOutputTokens.toString(),
         requestCount: Number(sanitized.cumulativeRequestCount),
       } : {
-        ...withVerifiedCost(channel, this._disputedChannels.has(channel.peerId), verifiedCost),
+        ...withVerifiedCost(channel, this._isDisputed(channel), verifiedCost),
         ...this._responseCounters(channel),
       }),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
     };
-    await this._storeAuthorization(snapshot, sanitized.services);
+    await this._storeUnapproved(snapshot, sanitized.services, this._holdBack(snapshot, before), refused);
   }
 
   /** A channel's response counters as they are now: `channel` may be older than an answer that came while it was signed for. */
@@ -2098,32 +2183,73 @@ export class BuyerPaymentManager {
     return { tokensDelivered, previousConsumption, requestCount };
   }
 
-  /**
-   * Store a change to the seller's channel that signs no usage, such as one to its reserve: the row keeps its response
-   * counters, which can hold answers no signed metadata counts yet.
-   */
-  private _storeUnsigned(channel: StoredChannel, verifiedCost = this.getVerifiedCost(channel.peerId)): Promise<void> {
-    return this._storeAuthorization(
-      withVerifiedCost(channel, this._disputedChannels.has(channel.peerId), verifiedCost),
-      this._sanitizeMetadata(this._metadata.get(channel.peerId)).services,
-    );
+  /** The per-service totals stored for `channel`. */
+  private _storedServices(channel: StoredChannel): SpendingAuthMetadata['services'] {
+    return this._sanitizeMetadata(this._channelStore.getChannelMetadata(channel)).services;
   }
 
-  /** Durably write a channel's row and its per-service totals, as they are. A SpendingAuth new in it counts as saved once that is done. */
-  private async _storeAuthorization(channel: StoredChannel, services: SpendingAuthMetadata['services']): Promise<void> {
-    const { sessionId, latestSpendingAuthSig: signature } = channel;
-    const row = this._channelStore.getChannel(sessionId);
-    const saved = row ? this._withSavedAuth(row) : NOTHING_SIGNED;
-    if (signature !== row?.latestSpendingAuthSig && signature !== saved.latestSpendingAuthSig) this._holdBack(channel, saved);
-    const unsaved = this._unsavedAuths.get(sessionId);
+  /** From here on, reads give `before` in place of the authorization in `channel`, until its writer approves it. */
+  private _holdBack(channel: StoredChannel, before: StoredChannel | null): UnapprovedAuth {
+    const unapproved: UnapprovedAuth = {
+      signature: channel.latestSpendingAuthSig ?? null,
+      approved: before ? signedFields(before) : NOTHING_SIGNED,
+      refused: false,
+      overwritten: false,
+    };
+    this._unapproved.set(channel.sessionId, unapproved);
+    return unapproved;
+  }
+
+  /**
+   * Durably write `channel`, held back as `unapproved`. Another write to it meanwhile keeps the approved authorization, so
+   * this one is stored again then, with what that one changed, unless it is `refused` or its channel ended.
+   */
+  private async _storeUnapproved(
+    channel: StoredChannel,
+    services: SpendingAuthMetadata['services'],
+    unapproved: UnapprovedAuth,
+    refused: () => boolean = () => false,
+  ): Promise<void> {
+    await this._writeChannel(channel, services);
+    while (unapproved.overwritten && !refused() && this._isLive(channel)) {
+      unapproved.overwritten = false;
+      const { tokensDelivered, previousConsumption, requestCount } = channel;
+      await this._writeChannel(channel.channelKind === CHANNEL_KIND.ONE_OFF ? {
+        ...this._channelStore.getChannel(channel.sessionId) ?? channel,
+        ...signedFields(channel),
+        tokensDelivered, previousConsumption, requestCount,
+      } : {
+        ...withVerifiedCost(channel, this._isDisputed(channel), storedCreditState(channel).verifiedCost),
+        ...this._responseCounters(channel),
+      }, services);
+    }
+  }
+
+  /**
+   * Store a change to the reserve of `session`, in its turn: all else stays as stored. A refusal that comes meanwhile
+   * stays on record, whatever order the store wrote in.
+   */
+  private async _storeReserve(session: StoredChannel, reserve: Partial<StoredChannel>): Promise<void> {
+    const stored = this._storedChannel(session.sessionId) ?? session;
+    await this._writeUnsigned({ ...stored, ...reserve }, storedCreditState(stored).verifiedCost, this._storedServices(stored));
+  }
+
+  /** Durably write a change to the seller's channel that signs nothing, in its turn. */
+  private async _writeUnsigned(channel: StoredChannel, verifiedCost: bigint, services: SpendingAuthMetadata['services']): Promise<void> {
+    await this._writeChannel({ ...withVerifiedCost(channel, this._isDisputed(channel), verifiedCost), updatedAt: Date.now() }, services);
+    const stored = this._isDisputed(channel) ? this._storedChannel(channel.sessionId) : null;
+    if (stored && !storedCreditState(stored).refused) this._updateChannel(withVerifiedCost(stored, true, storedCreditState(stored).verifiedCost));
+  }
+
+  /** Durably write a channel's row and its per-service totals, as they are. */
+  private async _writeChannel(channel: StoredChannel, services: SpendingAuthMetadata['services']): Promise<void> {
     if (this._channelStore.commitAuthorization) {
       await this._channelStore.commitAuthorization(channel, services);
-    } else {
-      this._channelStore.replaceMetadataServiceTotals(sessionId, services);
-      this._channelStore.upsertChannel(channel);
-      await this._channelStore.flush?.();
+      return;
     }
-    if (unsaved?.signature === signature && this._unsavedAuths.get(sessionId) === unsaved) this._unsavedAuths.delete(sessionId);
+    this._channelStore.replaceMetadataServiceTotals(channel.sessionId, services);
+    this._channelStore.upsertChannel(channel);
+    await this._channelStore.flush?.();
   }
 
   /**
@@ -2134,23 +2260,31 @@ export class BuyerPaymentManager {
    * cumulative, which is also the one sent. False, with nothing sent or
    * adopted, once the session is no longer live.
    */
-  private async _commitAndSendReserveAuth(
+  private _commitAndSendReserveAuth(
     session: StoredChannel,
     sellerPeerId: string,
     pending: PendingReserveAuthorization,
     paymentMux: PaymentMux,
     options: { initialReserveAmount?: string } = {},
   ): Promise<boolean> {
-    const current = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
+    return this._withWriteLock(session.sessionId, () => this._commitAndSendReserveAuthInTurn(session, sellerPeerId, pending, paymentMux, options));
+  }
+
+  private async _commitAndSendReserveAuthInTurn(
+    session: StoredChannel,
+    sellerPeerId: string,
+    pending: PendingReserveAuthorization,
+    paymentMux: PaymentMux,
+    options: { initialReserveAmount?: string },
+  ): Promise<boolean> {
+    const current = this._isLive(session) ? this._storedChannel(session.sessionId) : null;
     if (!current) return false;
-    const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-    const encodedMetadata = encodeMetadata(metadata);
-    await this._storeUnsigned({
-      ...current,
+    // The bytes the latest SpendingAuth signs: another encoding of them would not go with that signature.
+    const metadata = current.latestMetadata ?? encodeMetadata(this._sanitizeMetadata(this._metadata.get(sellerPeerId)));
+    await this._storeReserve(current, {
       deadline: pending.deadline,
       latestBuyerSig: pending.signature,
-      // The bytes its SpendingAuth signs: another encoding of them would not go with that signature.
-      latestMetadata: current.latestMetadata ?? encodedMetadata,
+      latestMetadata: metadata,
       reserveSalt: pending.salt,
       ...(options.initialReserveAmount !== undefined
         ? { initialReserveAmount: options.initialReserveAmount }
@@ -2160,17 +2294,15 @@ export class BuyerPaymentManager {
       latestReserveDeadline: pending.deadline,
       reserveAuthPending: true,
       confirmedReserveAmount: pending.confirmedAmount.toString(),
-      updatedAt: Date.now(),
     });
-    const stored = this._isLive(session) ? this._channelStore.getChannel(session.sessionId) : null;
-    if (!stored) return false;
+    if (!this._isLive(session)) return false;
     this._pendingReserveAuth.set(sellerPeerId, pending);
 
     paymentMux.sendSpendingAuth({
       channelId: session.sessionId,
-      cumulativeAmount: this._withSavedAuth(stored).authMax,
-      metadataHash: computeMetadataHash(metadata),
-      metadata: encodedMetadata,
+      cumulativeAmount: current.authMax,
+      metadataHash: keccak256(metadata),
+      metadata,
       spendingAuthSig: pending.signature,
       reserveSalt: pending.salt,
       reserveMaxAmount: pending.maxAmount.toString(),
@@ -2244,10 +2376,12 @@ export class BuyerPaymentManager {
     sellerPeerId: string,
     paymentMux: PaymentMux,
     context: 'extendCurrentSpendingAuth' | 'handleNeedAuth',
+    onFailure?: (err: unknown) => void,
   ): Promise<void> {
     try {
       await this.topUpReserve(sellerPeerId, paymentMux);
     } catch (err) {
+      onFailure?.(err);
       debugWarn(`[BuyerPayment] ${context}: topUpReserve failed: ${err instanceof Error ? err.message : err}`);
     }
   }
@@ -2382,7 +2516,7 @@ export class BuyerPaymentManager {
       channel.createdAt = Math.max(channel.createdAt, replaced.createdAt + 1);
     }
     try {
-      await this._commitAuthorization(channel, initialMetadata);
+      await this._commitNewChannel(channel, initialMetadata);
     } catch (err) {
       // Not stored: the channel it was to replace is still the live one, with all that is still to be paid on it.
       if (replaced && this._isLive(replaced)) restoreReplaced();
@@ -2542,12 +2676,10 @@ export class BuyerPaymentManager {
     if (pending?.confirmedAmount === 0n) {
       this._currentReserveCeiling.set(sellerPeerId, pending.maxAmount);
       this._pendingReserveAuth.delete(sellerPeerId);
-      await this._storeUnsigned({
-        ...session,
+      await this._withWriteLock(session.sessionId, () => this._storeReserve(session, {
         reserveAuthPending: false,
         confirmedReserveAmount: pending.maxAmount.toString(),
-        updatedAt: Date.now(),
-      });
+      }));
     }
     debugLog(`[BuyerPayment] AuthAck confirmed: channel=${session.sessionId.slice(0, 18)}...`);
   }
@@ -2711,6 +2843,11 @@ export class BuyerPaymentManager {
     for (const requestId of this._inFlightRequestIds.get(sellerPeerId) ?? []) if (sentBefore.has(requestId)) return true;
     for (const [, { costUsdc }] of this._payableAnswers(sellerPeerId)) if (costUsdc > 0n) return true;
     return false;
+  }
+
+  /** Whether that is so on a channel on which the buyer refused an answer (see `hasUnclaimableCost`). */
+  owesOnDisputedChannel(sellerPeerId: string): boolean {
+    return this._disputedChannels.has(sellerPeerId) && this.hasUnclaimableCost(sellerPeerId);
   }
 
   /**
@@ -3625,12 +3762,16 @@ export class BuyerPaymentManager {
         // its usage. Worker credit it leaves owed, and a pool's verified cost, are stored with the
         // channel, so a restart still pays it and knows the headroom left.
         if (credit.due.size > 0 || this._workerCreditDue.has(sellerPeerId) || this.isWorkerSeller(sellerPeerId)) {
-          const stored = this._isLive(session!) ? this._channelStore.getChannel(session!.sessionId) : null;
-          if (!stored) return;
-          await this._storeUnsigned(
-            { ...stored, workerCreditDue: encodeWorkerCredit(workerCredit, BigInt(stored.authMax)), updatedAt: Date.now() },
-            nextVerifiedCost,
-          );
+          const { sessionId } = session!;
+          await this._withWriteLock(sessionId, async () => {
+            const stored = this._isLive(session!) ? this._storedChannel(sessionId) : null;
+            if (!stored) return;
+            await this._writeUnsigned(
+              { ...stored, workerCreditDue: encodeWorkerCredit(workerCredit, BigInt(stored.authMax)) },
+              nextVerifiedCost,
+              this._sanitizeMetadata(this._metadata.get(sellerPeerId)).services,
+            );
+          });
           if (!this._isLive(session!)) return;
         }
         // The seller bills it after all, so a zero-cost frame that came first no
@@ -4008,7 +4149,7 @@ export class BuyerPaymentManager {
       ? await this._signReserveBatch(channelId, requiredCumulative, metadata, price, deadline)
       : undefined;
 
-    await this._commitAuthorization(this._newBuyerChannel(terms, openingReserve, openingReserveSig, metadata, {
+    await this._commitNewChannel(this._newBuyerChannel(terms, openingReserve, openingReserveSig, metadata, {
       channelKind: CHANNEL_KIND.ONE_OFF,
       oneOffRequestId: requestId,
       reserveMaxAmount: price.toString(),
@@ -4180,9 +4321,9 @@ export class BuyerPaymentManager {
 
   private async _confirmOneOffChannel(channelId: string, state: OneOffChannelState): Promise<void> {
     if (!state.confirmed) {
-      const channel = this._channelStore.getChannel(channelId);
+      const channel = this._storedChannel(channelId);
       if (channel) {
-        this._channelStore.upsertChannel({
+        this._updateChannel({
           ...channel,
           reserveAuthPending: false,
           confirmedReserveAmount: channel.reserveMaxAmount ?? state.price.toString(),
@@ -4214,7 +4355,7 @@ export class BuyerPaymentManager {
   ): Promise<void> {
     const { channelId, requestId } = payload;
     const state = this._oneOffChannels.get(channelId);
-    const channel = this._channelStore.getChannel(channelId);
+    const channel = this._storedChannel(channelId);
     if (!state || !channel || state.sellerPeerId !== sellerPeerId) return;
     const required = BigInt(payload.requiredCumulativeAmount);
     if (required <= state.cumulative) return;
@@ -4317,7 +4458,7 @@ export class BuyerPaymentManager {
     };
     this._responseTokenTotals.set(sellerPeerId, totals);
 
-    this._channelStore.upsertChannel({
+    this._updateChannel({
       ...session,
       tokensDelivered: String(totals.input),
       previousConsumption: String(totals.output),
@@ -4511,9 +4652,9 @@ export class BuyerPaymentManager {
   /** Whether the job is stored as given (true too when its channel is gone: nothing can restore the job). */
   private _persistVideoJob(channelId: string, job: PersistedVideoJob | null): boolean {
     try {
-      const channel = this._channelStore.getChannel(channelId);
+      const channel = this._storedChannel(channelId);
       if (!channel) return true;
-      this._channelStore.upsertChannel({
+      this._updateChannel({
         ...channel,
         oneOffVideoJob: job ? JSON.stringify(job, (_key, value) => typeof value === 'bigint' ? { $bigint: value.toString() } : value) : null,
         updatedAt: Date.now(),
@@ -4645,7 +4786,7 @@ export class BuyerPaymentManager {
       'buyer',
       this._identity.wallet.address,
     );
-    return session ? [session] : [];
+    return session ? [this._approved(session)] : [];
   }
 
   // ── Deposit operations ──────────────────────────────────────────

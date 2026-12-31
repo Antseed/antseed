@@ -1134,7 +1134,14 @@ export class BuyerPaymentNegotiator {
     const hasActiveSession = hadLockedSession || session != null;
     let replacing: string | null = null;
 
-    if (channelExhausted && hasActiveSession && !aboutOtherChannel) {
+    const usedUp = channelExhausted && hasActiveSession && !aboutOtherChannel;
+    if (usedUp && session && await this._canStillPayOn(peer.peerId, session.sessionId)) {
+      debugLog(
+        `[BuyerNegotiator] Channel ${session.sessionId.slice(0, 18)}... is used up for ${peer.peerId.slice(0, 12)}..., with verified cost `
+        + 'still to be paid on it — replacing it once that is paid',
+      );
+      replacing = session.sessionId;
+    } else if (usedUp) {
       debugLog(
         `[BuyerNegotiator] Channel exhausted for ${peer.peerId.slice(0, 12)}... ` +
         `(required=${requiredCumulativeTarget ?? 'n/a'} > reserveMax=${sellerReserveMax ?? 'n/a'}) — ` +
@@ -2274,7 +2281,7 @@ export class BuyerPaymentNegotiator {
   /**
    * Before `channelId` is replaced, pay the answers received on it, and wait for the requests `sentBefore` that still run
    * there: once it is replaced the seller can bill neither. What its reserve does not hold needs a top-up first.
-   * `pending`: something is still to come or to be paid at `deadline`. `unfunded`: no top-up could be made for it.
+   * `pending`: something is still to come or to be paid at `deadline`. `unfunded`: the deposits do not cover that top-up.
    */
   private async _payAnswersOn(
     channelId: string,
@@ -2285,18 +2292,26 @@ export class BuyerPaymentNegotiator {
   ): Promise<'paid' | 'pending' | 'unfunded'> {
     let depositCheckAt = 0;
     while (this._isLiveChannel(peerId, channelId)) {
-      const payment = await this._bpm.signUnpaidAnswers(peerId);
-      if (payment) this.getOrCreatePaymentMux(peerId, conn).sendSpendingAuth(payment);
-      if (!this._bpm.hasAnswersToPay(peerId, sentBefore)) return 'paid';
-      if (this._bpm.getVerifiedCost(peerId) > this._bpm.getCumulativeAmount(peerId)) {
-        if (!await this._signVerifiedCost(peerId, conn)) return 'unfunded';
-      } else if (this._bpm.hasUnclaimableCost(peerId) && Date.now() >= depositCheckAt) {
-        // All is signed: the seller can claim it once its top-up is locked.
-        const onChain = await this._getOnChainSessionState(channelId);
-        if (onChain?.exists && this._isLiveChannel(peerId, channelId) && !this._retireIfNotOpenOnChain(peerId, onChain)) {
-          await this._bpm.reconcileReserveAmount(peerId, onChain.channel.deposit);
+      try {
+        const payment = await this._bpm.signUnpaidAnswers(peerId);
+        if (payment) this.getOrCreatePaymentMux(peerId, conn).sendSpendingAuth(payment);
+        if (!this._bpm.hasAnswersToPay(peerId, sentBefore)) return 'paid';
+        if (this._bpm.hasUnclaimableCost(peerId) && Date.now() >= depositCheckAt) {
+          // What is signed past the deposit can be claimed once its top-up is locked. A seller that closed the channel
+          // meanwhile can be paid nothing more on it.
+          const onChain = await this._getOnChainSessionState(channelId);
+          if (onChain?.exists && this._isLiveChannel(peerId, channelId)) {
+            if (this._retireIfNotOpenOnChain(peerId, onChain)) continue;
+            await this._bpm.reconcileReserveAmount(peerId, onChain.channel.deposit);
+          }
+          depositCheckAt = Date.now() + DEPOSIT_CHECK_MS;
         }
-        depositCheckAt = Date.now() + DEPOSIT_CHECK_MS;
+        if (this._bpm.getVerifiedCost(peerId) > this._bpm.getCumulativeAmount(peerId) && !await this._signVerifiedCost(peerId, conn)) {
+          return 'unfunded';
+        }
+      } catch (err) {
+        // Such as a store that is locked for a moment: no reason to tell the caller to add deposits.
+        debugWarn(`[BuyerNegotiator] Could not pay what is owed to ${peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
       }
       if (Date.now() >= deadline) return 'pending';
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2306,13 +2321,28 @@ export class BuyerPaymentNegotiator {
 
   /**
    * Sign for cost already verified on the seller's live channel that did not fit its reserve, as far as the reserve goes
-   * now, and top that up for the rest. Returns whether there was progress.
+   * now, and top that up for the rest. False when the deposits do not cover a top-up and there was no progress without it:
+   * one that failed for another reason can be tried again.
    */
   private async _signVerifiedCost(peerId: PeerId, conn: BuyerConnection): Promise<boolean> {
     const progress = (): bigint => this._bpm.getCumulativeAmount(peerId) + this._bpm.getReserveCeiling(peerId);
     const before = progress();
-    await this._bpm.extendCurrentSpendingAuth(peerId, 0n, this.getOrCreatePaymentMux(peerId, conn), this._bpm.getVerifiedCost(peerId));
-    return progress() > before;
+    let unfunded = false;
+    await this._bpm.extendCurrentSpendingAuth(
+      peerId, 0n, this.getOrCreatePaymentMux(peerId, conn), this._bpm.getVerifiedCost(peerId), undefined,
+      (err) => { unfunded = faultCodeOf(err) === 'buyer-deposits-insufficient'; },
+    );
+    return !unfunded || progress() > before;
+  }
+
+  /**
+   * Whether the seller can still be paid what the buyer owes on the disputed channel it calls used up: unless the chain
+   * shows that channel closed, a top-up can make room for it.
+   */
+  private async _canStillPayOn(peerId: PeerId, channelId: string): Promise<boolean> {
+    if (!this._bpm.owesOnDisputedChannel(peerId)) return false;
+    const onChain = await this._getOnChainSessionState(channelId);
+    return (onChain === null || (onChain.exists && onChain.status === CHANNEL_STATUS.ACTIVE)) && this._isLiveChannel(peerId, channelId);
   }
 
   /**

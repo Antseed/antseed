@@ -150,7 +150,8 @@ export interface BuyerChannelStore {
    * Atomically persist a signed authorization and its service totals. Stores
    * without an asynchronous durability boundary may omit this method. Reads may
    * show the authorization before it is durable: the payment manager sends it
-   * only once this resolves. When this rejects, reads show what was stored before.
+   * only once this resolves. When this rejects, reads show what was stored before,
+   * or a later write to the same channel.
    */
   commitAuthorization?(
     channel: StoredChannel,

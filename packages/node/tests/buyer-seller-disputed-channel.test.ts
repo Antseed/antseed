@@ -689,6 +689,99 @@ describe('a channel whose seller charges for a refused image', () => {
       await stays('later');
     }, 60_000);
 
+    /** More is verified than the reserve holds, all answers are in, and the seller closes nothing by itself. */
+    const owing = async (outside: bigint) => {
+      const { stack, first, running } = await pastTheReserve(outside);
+      vi.spyOn(stack.seller, 'closeSessionWhenIdle').mockResolvedValue(undefined as never);
+      for (const answer of running) expect((await answer).statusCode).toBe(200);
+      await stack.settle();
+      expect(stack.buyer.getVerifiedCost(stack.sellerPeerId)).toBe(VERIFIED);
+      expect(stack.buyer.getCumulativeAmount(stack.sellerPeerId)).toBe(RESERVE);
+      return { stack, first };
+    };
+    const callsItUsedUp = (stack: BuyerSellerStack): void => {
+      stack.onAnswer = (response, send) => send(response.statusCode === 402 ? unnamed(response) : undefined);
+    };
+
+    it('is topped up and signed before it is replaced also when the seller calls it used up without naming it', async () => {
+      const { stack, first } = await owing(0n);
+      callsItUsedUp(stack);
+      stack.addDeposit(2n * DEPOSIT);
+      expect(await next(stack, 'right')).toBe(200);
+      expect(stack.chain.get(first)).toEqual({ deposit: 2n * RESERVE, settled: VERIFIED, status: 2 });
+      expect(stack.chain.size).toBe(2);
+    }, 60_000);
+
+    it('is replaced at once when the seller calls it used up and has closed it', async () => {
+      const { stack, first } = await owing(0n);
+      callsItUsedUp(stack);
+      stack.addDeposit(2n * DEPOSIT);
+      await stack.seller.settleSession(stack.buyerPeerId);
+      expect(stack.chain.get(first)?.status).toBe(2);
+      expect(await next(stack, 'right')).toBe(200);
+      expect(stack.chain.get(first)).toEqual({ deposit: RESERVE, settled: RESERVE, status: 2 });
+      expect(stack.chain.size).toBe(2);
+    }, 60_000);
+
+    it('answers 503, not 402, when the deposits cover its top-up and the store is locked', async () => {
+      const locked = vi.fn();
+      const { stack, first, running } = await pastTheReserve(2n * DEPOSIT);
+      vi.spyOn(stack.seller, 'closeSessionWhenIdle').mockResolvedValue(undefined as never);
+      const commit = stack.buyerStore.commitAuthorization.bind(stack.buyerStore);
+      const failing = vi.spyOn(stack.buyerStore, 'commitAuthorization').mockImplementation((channel, services) => {
+        if (channel.sessionId === first && channel.reserveAuthPending) {
+          locked();
+          throw new Error('database is locked');
+        }
+        commit(channel, services);
+      });
+      for (const answer of running) expect((await answer).statusCode).toBe(200);
+      await stack.settle();
+      // The seller does not say what its reserve holds.
+      stack.onAnswer = (response, send) => {
+        if (response.statusCode !== 402) return send();
+        const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
+        send({ ...response, body: Buffer.from(JSON.stringify({ ...body, code: undefined, reserveMaxAmount: undefined })) });
+      };
+      expect(await next(stack, 'while locked')).toBe(503);
+      expect(locked).toHaveBeenCalled();
+      expect(stack.buyer.getActiveSession(stack.sellerPeerId)?.sessionId).toBe(first);
+      failing.mockRestore();
+      expect(await next(stack, 'right')).toBe(200);
+      expect(stack.chain.get(first)).toEqual({ deposit: 2n * RESERVE, settled: VERIFIED, status: 2 });
+    }, 60_000);
+
+    it('is replaced with all it releases while an authorization from outside is being stored for it, and fails', async () => {
+      const { stack, first } = await disputed(0n, { takesNoClose: true });
+      const commit = stack.buyerStore.commitAuthorization.bind(stack.buyerStore);
+      let fail = (): void => {};
+      let external: Promise<unknown> | null = null;
+      vi.spyOn(stack.buyerStore, 'commitAuthorization').mockImplementation((async (channel: StoredChannel, services: never) => {
+        commit(channel, services);
+        if (channel.latestSpendingAuthSig !== '0xexternal') return;
+        await new Promise<void>((_resolve, reject) => { fail = () => reject(new Error('disk full')); });
+      }) as never);
+      const answersToPay = stack.buyer.hasAnswersToPay.bind(stack.buyer);
+      vi.spyOn(stack.buyer, 'hasAnswersToPay').mockImplementation((...args) => {
+        const left = answersToPay(...args);
+        if (!left && !external) {
+          external = stack.buyer.commitExternalAuthorization({
+            ...stack.buyerStore.getChannel(first)!, authMax: '6000', latestBuyerSig: '0xexternal', latestSpendingAuthSig: '0xexternal',
+          }).catch((err: unknown) => err);
+        }
+        return left;
+      });
+      const read = vi.mocked(stack.seller.channelsClient.getSession).getMockImplementation()!;
+      vi.spyOn(stack.seller.channelsClient, 'getSession').mockImplementation(async (id) => {
+        const state = await read(id);
+        if (external) fail();
+        return state;
+      });
+      expect(await next(stack, 'right')).toBe(200);
+      expect(await external).toMatchObject({ message: 'disk full' });
+      expect(stack.chain.get(first)).toEqual({ deposit: RESERVE, settled: 0n, status: 2 });
+    }, 60_000);
+
     it('is replaced without waiting for requests sent after the seller refused one', async () => {
       const { stack } = await disputed(0n, { takesNoClose: true });
       const pay = stack.buyer.signUnpaidAnswers.bind(stack.buyer);
