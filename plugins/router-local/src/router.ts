@@ -1,5 +1,6 @@
 import {
   detectRequestServiceApiProtocol,
+  headerValue,
   isNativeVideoProtocol,
   isServiceHealthFailing,
   providerServiceHealthFor,
@@ -182,7 +183,7 @@ export class LocalRouter implements Router {
   }
 
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
-    const named = headerOf(req, 'x-antseed-provider').trim().toLowerCase();
+    const named = (headerValue(req.headers, 'x-antseed-provider') ?? '').trim().toLowerCase();
     if (!named) return null;
     return peer.providers.map((provider) => provider.trim()).find((provider) => provider.toLowerCase() === named) ?? null;
   }
@@ -193,7 +194,7 @@ export class LocalRouter implements Router {
 
   /** The service a JSON or multipart body names, read as billing reads it, so the price judged is the price billed. */
   private _extractRequestedService(req: SerializedHttpRequest): string | null {
-    const contentType = headerOf(req, 'content-type');
+    const contentType = headerValue(req.headers, 'content-type') ?? '';
     const known = this._requestedServices.get(req.body);
     if (known?.requestId === req.requestId && known.contentType === contentType) return known.service;
     const fields = requestBodyFields(req);
@@ -339,10 +340,6 @@ export class LocalRouter implements Router {
     }
     return null;
   }
-}
-
-function headerOf(req: SerializedHttpRequest, name: string): string {
-  return Object.entries(req.headers).find(([key]) => key.toLowerCase() === name)?.[1] ?? '';
 }
 
 /** Up to 4 decimals; a sub-cent price keeps two significant digits so it never reads $0. */

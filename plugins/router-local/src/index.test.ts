@@ -36,7 +36,18 @@ describe('ANTSEED_MAX_PRICING_JSON', () => {
     expect(router.explainPolicyRejection(request, seller(1))).toBeNull();
   });
 
-  it('refuses an invalid cached input cap', async () => {
-    await expect(createRouter({ defaults: { ...loose, cachedInputUsdPerMillion: -1 } })).rejects.toThrow('cachedInputUsdPerMillion');
+  it.each([
+    ['defaults', (level: unknown) => ({ defaults: level })],
+    ['providers.anthropic.defaults', (level: unknown) => ({ defaults: loose, providers: { anthropic: { defaults: level } } })],
+    ['providers.anthropic.services.model-x', (level: unknown) => ({ defaults: loose, providers: { anthropic: { services: { 'model-x': level } } } })],
+  ])('names what is wrong in %s', async (path, maxPricing) => {
+    const problem = (level: unknown) => createRouter(maxPricing(level)).then(() => null, (error: Error) => error.message);
+    const prefix = `ANTSEED_MAX_PRICING_JSON.${path}`;
+    for (const level of [null, [], 5]) expect(await problem(level)).toBe(`${prefix} must be an object`);
+    for (const level of [{}, { inputUsdPerMillion: 1 }, { inputUsdPerMillion: -1, outputUsdPerMillion: 1 }]) {
+      expect(await problem(level)).toBe(`${prefix} must include non-negative inputUsdPerMillion/outputUsdPerMillion`);
+    }
+    expect(await problem({ ...loose, cachedInputUsdPerMillion: -1 })).toBe(`${prefix}.cachedInputUsdPerMillion must be a non-negative number`);
+    expect(await problem({ ...loose, cachedInputUsdPerMillion: null })).toBeNull();
   });
 });

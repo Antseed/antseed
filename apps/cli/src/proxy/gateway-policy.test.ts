@@ -3081,6 +3081,82 @@ test('a router that fails on one seller\'s sample request leaves the other model
   }
 })
 
+for (const hook of ['allowsPeerForPolicy', 'allowsPeerForPricing']) {
+  // The router fails on one of the seller's two providers: the dearer one, then the cheaper one.
+  for (const [failing, working] of [['spare', 'openai'], ['cheaper', 'openai']] as const) {
+    test(`a router whose ${hook} fails on a seller's ${failing} provider still routes through its other one`, async (t) => {
+      const price = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } })
+      const services = { services: { 'gpt-5': ['openai-chat-completions'] } }
+      const seller = {
+        ...makePeer('a', { input: 2, output: 2, trust: 80 }),
+        providers: [failing, working],
+        providerPricing: { [failing]: price(failing === 'spare' ? 3 : 1), [working]: price(2) },
+        providerServiceApiProtocols: { [failing]: services, [working]: services },
+      } as PeerInfo
+      const router = makeRoutingPeer('d')
+      const h = await startHarness(t, [seller, router], { modelRoutingClient: routerClient(seller) as any })
+      h.node.router = {
+        [hook]: (req: SerializedHttpRequest) => {
+          if (req.headers['x-antseed-provider'] === failing) throw new Error('missing provider options')
+          return true
+        },
+        onResult: () => {},
+      }
+      const pinned = { 'x-antseed-pin-peer': seller.peerId }
+      for (const [headers, model] of [[{}, 'gpt-5'], [pinned, 'gpt-5'], [{}, `${router.peerId}@alpha-route`]] as Array<[Record<string, string>, string]>) {
+        const res = await chat(h, headers, model)
+        assert.equal(res.status, 200, `${model}: ${await res.text()}`)
+        const last = h.dispatched.at(-1)
+        assert.deepEqual([last?.peerId, last?.headers['x-antseed-provider']], [seller.peerId, working])
+      }
+
+      // A provider the router fails on is refused, never allowed and never swapped.
+      const sent = h.dispatched.length
+      const named = await chat(h, { ...pinned, 'x-antseed-provider': failing })
+      assert.equal(named.status, 502)
+      assert.match(await named.text(), /outside your buyer routing policy/)
+      assert.notEqual((await chat(h, { 'x-antseed-provider': failing })).status, 200)
+      assert.equal(h.dispatched.length, sent)
+    })
+  }
+}
+
+test('a speech model is listed and previewed when the buyer\'s router allows any of its voices', async (t) => {
+  const listing = (voices: unknown) => ({
+    ...makeSpeechPeer('a', 0.00001, 80),
+    providerServiceCapabilities: { openai: { services: { 'tts-model': { speech: { voices } } } } },
+  }) as PeerInfo
+  const chatSeller = makePeer('c', { input: 1, output: 1, trust: 80 })
+  for (const [voices, allowed, listed] of [
+    [['alloy', 'nova'], 'nova', true],
+    [['alloy', 'nova'], 'alloy', true],
+    [['alloy', 'nova'], 'echo', false],
+    // What is no voice, which a saved peer may hold, is skipped; without any, the default is asked about.
+    [['', 'nova'], 'nova', true],
+    ['nova', 'alloy', true],
+  ] as Array<[unknown, string, boolean]>) {
+    const seller = listing(voices)
+    const h = await startHarness(t, [seller, chatSeller])
+    h.node.router = {
+      allowsPeerForPolicy: (req: SerializedHttpRequest) =>
+        req.path !== '/v1/audio/speech' || JSON.parse(Buffer.from(req.body).toString('utf8')).voice === allowed,
+      onResult: () => {},
+    }
+    const { data } = await (await fetch(`${h.url}/v1/models`)).json() as { data: Array<{ id: string }> }
+    assert.deepEqual(data.map((entry) => entry.id).sort(), listed ? ['gpt-5', 'tts-model'] : ['gpt-5'], `${voices} ${allowed}`)
+    assert.deepEqual(await previewed(h, 'tts-model'), [listed], `${voices} ${allowed}`)
+    if (allowed !== 'nova') continue
+    const speakAs = (voice: string) => fetch(`${h.url}/v1/audio/speech`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'tts-model', input: 'Hello there.', voice }),
+    })
+    assert.equal((await speakAs('nova')).status, 200)
+    assert.notEqual((await speakAs('alloy')).status, 200)
+    assert.equal(h.dispatched.length, 1)
+  }
+})
+
 test('a router that judges requests by path is asked about each kind of model at its own path, and about chat models at the chat one', async (t) => {
   for (const [protocol, path] of [
     ['openai-images', '/v1/images/generations'],

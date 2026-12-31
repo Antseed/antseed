@@ -749,11 +749,11 @@ function offerPriceFacts(offer: NetworkServiceOffer | null, targetProtocol: Serv
  * sellers differently, or be refused by the buyer's router. It has the fields such
  * a request needs, since a router may read any, with values the offer lists.
  */
-function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null, capabilities?: NetworkServiceOffer['capabilities']): SerializedHttpRequest {
+function sampleRequest(model: string, protocol: ServiceApiProtocol | null = null, capabilities?: NetworkServiceOffer['capabilities'], voice = 'alloy'): SerializedHttpRequest {
   const isChat = protocol === null || CHAT_REQUEST_PROTOCOLS.includes(protocol)
   const seconds = capabilities?.video?.durationsSeconds?.[0] ?? 5
   const fields = isChat ? { messages: [{ role: 'user', content: 'Hi' }], stream: true }
-    : protocol === 'openai-audio-speech' ? { input: 'Hi', voice: capabilities?.speech?.voices?.[0] ?? 'alloy' }
+    : protocol === 'openai-audio-speech' ? { input: 'Hi', voice }
       : protocol === 'typesafe-systemone' ? { state: 'Hi', questions: { ok: { type: 'noul', instructions: 'Is this a greeting?' } } }
         : protocol === 'venice-video' ? { prompt: 'Hi', duration: `${seconds}s`, ...sampleVideoInputs(capabilities, seconds) }
           : protocol === 'fal-video' ? { prompt: 'Hi', duration: seconds, ...sampleVideoInputs(capabilities, seconds) }
@@ -784,14 +784,14 @@ function sampleImageEdit(model: string): SerializedHttpRequest {
   }
 }
 
-/** Whether the buyer's router allows this seller for a request naming its service and provider: every check it has must pass. */
+/** Whether the buyer's router allows this seller for a request naming its service and provider: every check it has must pass, and one that throws refuses it. */
 function peerAllowedByPolicy(
   policyRouter: BuyerPolicyRouter | null | undefined,
   request: SerializedHttpRequest,
   peer: PeerInfo,
 ): boolean {
-  return (policyRouter?.allowsPeerForPolicy?.(request, peer) ?? true)
-    && (policyRouter?.allowsPeerForPricing?.(request, peer) ?? true)
+  return guardedRouterCheck(request, peer, () => (policyRouter?.allowsPeerForPolicy?.(request, peer) ?? true)
+    && (policyRouter?.allowsPeerForPricing?.(request, peer) ?? true), false)
 }
 
 /** Asks a check of the buyer's router; one that throws is logged and answers `fallback`. */
@@ -2205,21 +2205,28 @@ export class BuyerProxy {
   /**
    * The buyer's router's answer with no request to judge, for a list or a preview: it is asked about a sample
    * one, of the offer's own kind unless `protocol` names it. An image model that takes an input image is usable
-   * when either image request is. An offer no sample can be made for, or whose sample the router fails on, is
-   * refused, so one can't fail a whole list.
+   * when either image request is, and a speech model when any voice it lists is. An offer no sample can be made
+   * for, or whose sample the router fails on, is refused, so one can't fail a whole list.
    */
   private _sampleCheck(protocol: ServiceApiProtocol | null = null): OfferCheck {
     const router = this._node.router as BuyerPolicyRouter | null
     return (peer, offer) => {
       const ask = (sample: SerializedHttpRequest) => {
         const request = withProviderHeader(sample, offer.provider)
-        return { request, allowed: guardedRouterCheck(request, peer, () => peerAllowedByPolicy(router, request, peer), false) }
+        return { request, allowed: peerAllowedByPolicy(router, request, peer) }
       }
       const kind = protocol ?? offer.protocol
       const plain = withProviderHeader(sampleRequest(offer.serviceId, kind), offer.provider)
       return guardedRouterCheck(plain, peer, () => {
-        const first = ask(sampleRequest(offer.serviceId, kind, offer.capabilities))
-        if (first.allowed || kind !== 'openai-images'
+        const listed: unknown = kind === 'openai-audio-speech' ? offer.capabilities?.speech?.voices : undefined
+        const voices = Array.isArray(listed) ? [...new Set(listed.filter((voice): voice is string => typeof voice === 'string' && voice.trim() !== ''))] : []
+        const first = ask(sampleRequest(offer.serviceId, kind, offer.capabilities, voices[0]))
+        if (first.allowed) return first
+        for (const voice of voices.slice(1)) {
+          const next = ask(sampleRequest(offer.serviceId, kind, offer.capabilities, voice))
+          if (next.allowed) return next
+        }
+        if (kind !== 'openai-images'
           || findMissingRequiredParameters(peer, offer.provider, offer.serviceId, ['image'], true).length > 0) return first
         const edit = ask(sampleImageEdit(offer.serviceId))
         return edit.allowed ? edit : first

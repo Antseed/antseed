@@ -1,4 +1,4 @@
-import type { AntseedRouterPlugin } from '@antseed/node';
+import type { AntseedRouterPlugin, TokenPricingUsdPerMillion } from '@antseed/node';
 import { WELL_KNOWN_TOOL_HINTS, formatToolHints } from '@antseed/router-core';
 import { LocalRouter, type BuyerMaxPricingConfig } from './router.js';
 
@@ -6,14 +6,23 @@ function isNonNegativeFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-/** The optional cached-input cap of one pricing level; without it, the router caps cached input at the input cap. */
-function cachedInputCap(pricing: object, path: string): { cachedInputUsdPerMillion?: number } {
-  const cached = (pricing as Record<string, unknown>)['cachedInputUsdPerMillion'];
-  if (cached === undefined || cached === null) return {};
+/** One level of the buyer's price caps. Without a cached-input cap, the router caps cached input at the input cap. */
+function parsePricingLevel(raw: unknown, path: string): TokenPricingUsdPerMillion {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`ANTSEED_MAX_PRICING_JSON.${path} must be an object`);
+  }
+  const level = raw as Record<string, unknown>;
+  const input = level['inputUsdPerMillion'];
+  const output = level['outputUsdPerMillion'];
+  if (!isNonNegativeFinite(input) || !isNonNegativeFinite(output)) {
+    throw new Error(`ANTSEED_MAX_PRICING_JSON.${path} must include non-negative inputUsdPerMillion/outputUsdPerMillion`);
+  }
+  const cached = level['cachedInputUsdPerMillion'];
+  if (cached === undefined || cached === null) return { inputUsdPerMillion: input, outputUsdPerMillion: output };
   if (!isNonNegativeFinite(cached)) {
     throw new Error(`ANTSEED_MAX_PRICING_JSON.${path}.cachedInputUsdPerMillion must be a non-negative number`);
   }
-  return { cachedInputUsdPerMillion: cached };
+  return { inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: cached };
 }
 
 function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | undefined {
@@ -31,24 +40,7 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
   }
 
   const root = parsed as Record<string, unknown>;
-  const defaults = root['defaults'];
-  if (!defaults || typeof defaults !== 'object' || Array.isArray(defaults)) {
-    throw new Error('ANTSEED_MAX_PRICING_JSON.defaults must be an object');
-  }
-
-  const input = (defaults as Record<string, unknown>)['inputUsdPerMillion'];
-  const output = (defaults as Record<string, unknown>)['outputUsdPerMillion'];
-  if (!isNonNegativeFinite(input) || !isNonNegativeFinite(output)) {
-    throw new Error('ANTSEED_MAX_PRICING_JSON.defaults must include non-negative inputUsdPerMillion/outputUsdPerMillion');
-  }
-
-  const result: BuyerMaxPricingConfig = {
-    defaults: {
-      inputUsdPerMillion: input,
-      outputUsdPerMillion: output,
-      ...cachedInputCap(defaults, 'defaults'),
-    },
-  };
+  const result: BuyerMaxPricingConfig = { defaults: parsePricingLevel(root['defaults'], 'defaults') };
 
   const providersRaw = root['providers'];
   if (providersRaw !== undefined) {
@@ -67,19 +59,7 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
 
       const providerDefaults = providerObj['defaults'];
       if (providerDefaults !== undefined) {
-        if (!providerDefaults || typeof providerDefaults !== 'object' || Array.isArray(providerDefaults)) {
-          throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider}.defaults must be an object`);
-        }
-        const providerInput = (providerDefaults as Record<string, unknown>)['inputUsdPerMillion'];
-        const providerOutput = (providerDefaults as Record<string, unknown>)['outputUsdPerMillion'];
-        if (!isNonNegativeFinite(providerInput) || !isNonNegativeFinite(providerOutput)) {
-          throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider}.defaults must include non-negative inputUsdPerMillion/outputUsdPerMillion`);
-        }
-        providerOut.defaults = {
-          inputUsdPerMillion: providerInput,
-          outputUsdPerMillion: providerOutput,
-          ...cachedInputCap(providerDefaults, `providers.${provider}.defaults`),
-        };
+        providerOut.defaults = parsePricingLevel(providerDefaults, `providers.${provider}.defaults`);
       }
 
       const servicePricing = providerObj['services'];
@@ -90,19 +70,7 @@ function parseMaxPricingJson(raw: string | undefined): BuyerMaxPricingConfig | u
 
         const servicesOut: NonNullable<BuyerMaxPricingConfig['providers']>[string]['services'] = {};
         for (const [service, servicePricingRaw] of Object.entries(servicePricing as Record<string, unknown>)) {
-          if (!servicePricingRaw || typeof servicePricingRaw !== 'object' || Array.isArray(servicePricingRaw)) {
-            throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider}.services.${service} must be an object`);
-          }
-          const serviceInput = (servicePricingRaw as Record<string, unknown>)['inputUsdPerMillion'];
-          const serviceOutput = (servicePricingRaw as Record<string, unknown>)['outputUsdPerMillion'];
-          if (!isNonNegativeFinite(serviceInput) || !isNonNegativeFinite(serviceOutput)) {
-            throw new Error(`ANTSEED_MAX_PRICING_JSON.providers.${provider}.services.${service} must include non-negative inputUsdPerMillion/outputUsdPerMillion`);
-          }
-          servicesOut[service] = {
-            inputUsdPerMillion: serviceInput,
-            outputUsdPerMillion: serviceOutput,
-            ...cachedInputCap(servicePricingRaw, `providers.${provider}.services.${service}`),
-          };
+          servicesOut[service] = parsePricingLevel(servicePricingRaw, `providers.${provider}.services.${service}`);
         }
 
         if (Object.keys(servicesOut).length > 0) {
