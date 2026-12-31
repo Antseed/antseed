@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -69,14 +69,26 @@ async function sha256File(path: string): Promise<string> {
   return createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-/** Whether a process with this ID is still there. */
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
+/**
+ * Whether the process with this ID can still run. A zombie cannot, though its
+ * ID stays taken until whoever adopted it reaps it, so `kill(pid, 0)` alone
+ * would not do. Linux is read from `/proc`, since `ps` may not be installed.
+ */
+function running(pid: number): boolean {
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8');
+      // The state follows the command name, which is in parentheses and may hold any character.
+      return stat.charAt(stat.lastIndexOf(')') + 2) !== 'Z';
+    } catch (err) {
+      if (['ENOENT', 'ESRCH'].includes((err as NodeJS.ErrnoException).code ?? '')) return false;
+      throw err;
+    }
   }
+  const ps = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf-8' });
+  if (ps.error) throw ps.error;
+  const state = ps.stdout.trim();
+  return state !== '' && !state.startsWith('Z');
 }
 
 /** A stand-in engine that writes its process ID to `pidPath` and then never creates its socket. */
@@ -176,12 +188,31 @@ void TensorFoldEngine.start({ binaryPath: ${JSON.stringify(binaryPath)}, expecte
     expect(crashed.stderr).toContain('boom');
     const pid = Number(readFileSync(pidPath, 'utf-8'));
     try {
-      await waitUntil(() => !alive(pid));
+      await waitUntil(() => !running(pid));
     } finally {
-      if (alive(pid)) process.kill(pid, 'SIGKILL');
+      if (running(pid)) process.kill(pid, 'SIGKILL');
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('counts a zombie as no longer running', async () => {
+    // A parent that reaps nothing while it blocks reading its input, then reaps its child and exits.
+    const parent = spawn(process.execPath, ['-e', `const fs = require('node:fs');
+const child = require('node:child_process').spawn('sleep', ['30'], { stdio: 'ignore' });
+fs.writeSync(1, String(child.pid));
+fs.readFileSync(0);`], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const reaped = new Promise((resolve) => parent.once('exit', resolve));
+    const pid = Number(await new Promise((resolve) => parent.stdout.once('data', resolve)));
+    try {
+      process.kill(pid, 'SIGKILL');
+      await waitUntil(() => !running(pid));
+      expect(() => process.kill(pid, 0)).not.toThrow();
+    } finally {
+      parent.stdin.end();
+      await reaped;
+    }
+    expect(running(pid)).toBe(false);
+  });
 
   it('reports capabilities probed over the engine\'s own Unix socket', async () => {
     const binaryPath = writeFakeBinary(dir);
@@ -297,7 +328,7 @@ void TensorFoldEngine.start({ binaryPath: ${JSON.stringify(binaryPath)}, expecte
     await waitUntil(() => existsSync(pidPath) && readFileSync(pidPath, 'utf-8') !== '');
     controller.abort();
     await rejected;
-    expect(alive(Number(readFileSync(pidPath, 'utf-8')))).toBe(false);
+    expect(running(Number(readFileSync(pidPath, 'utf-8')))).toBe(false);
     expect(runtimeDirs()).toEqual(before);
   });
 

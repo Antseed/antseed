@@ -57,9 +57,14 @@ function num(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-/** A small JSON reply from one of the engine's own routes, given `timeoutMs` for all of it. */
+/** A small JSON reply (2xx only) from one of the engine's own routes, given `timeoutMs` for all of it. */
 async function getJson(socketPath: string, path: string, timeoutMs = 10_000): Promise<unknown> {
   const res = await requestOverUnixSocket(socketPath, { path, signal: AbortSignal.timeout(timeoutMs) });
+  const status = res.statusCode ?? 0;
+  if (status < 200 || status >= 300) {
+    res.destroy();
+    throw new Error(`The engine answered ${path} with HTTP ${status}`);
+  }
   const chunks: Buffer[] = [];
   for await (const chunk of res) chunks.push(chunk as Buffer);
   return JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
