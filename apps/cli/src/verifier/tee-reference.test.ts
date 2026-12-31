@@ -19,8 +19,8 @@ import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { REFERENCE_ROUTE_AMBIGUOUS, measureTokenizerReference, runTokenizerPrecheck } from './methods/tokens/tokenizer-precheck.js'
-import { currentAttestedUpstream, dropTeeSeller, findTeeSeller, judgeTeeReference, type AttestedUpstream } from './tee-reference.js'
-import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, losingAnswer, onOtherPort, questionOf, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
+import { assertAttestedAnswer, currentAttestedUpstream, dropTeeSeller, findTeeSeller, judgeTeeReference, type AttestedUpstream } from './tee-reference.js'
+import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, countingCharges, losingAnswer, onOtherPort, questionOf, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
 setAuditedModelsForTesting({ 'model-a': { upstreamModel: MODEL, contrastModels: [] }, 'glm-5.3': { upstreamModel: MODEL, contrastModels: [] } })
@@ -871,6 +871,41 @@ test('a calibration question that was paid but whose attestation cannot be read 
 /** The right answers to a calibration question of `referenceFixture`. */
 const rightAnswers = (prompt: string): string => [...prompt.matchAll(/test value (\d+) is/g)].map(([, value], index) => `(${index + 1}) ${value}`).join('\n')
 
+test('a calibration counts a paid answer without token usage, with what it cost, and asks its question nowhere again', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), (prompt) => ({ content: rightAnswers(prompt), omitsUsage: true }), { others: [
+    { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+  ] })
+  const { fetchFn: paying, charges } = countingCharges()
+  const endpoint = endpointAnswering()
+  const calibrate = () => calibrateReferenceSets({
+    model: 'model-a', references: [{ ...referenceFixture('model-a', 40), provenance: bank.provenance }], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+    fetchFn: (url, init) => String(url).startsWith('https://reference.test/') ? endpoint.fetchFn(url, init) : paying(url, init),
+    checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+  })
+  const { calibrations, cost } = await calibrate()
+  assert.equal(endpoint.asked.length, 0, 'referenceEndpoint is asked nothing')
+  assert.ok(buyer.asked.length > 1 && calibrations[0]!.batches!.every(({ attempts }) => attempts === 1))
+  assert.equal(new Set(buyer.asked.map(({ body }) => JSON.stringify(body.messages))).size, buyer.asked.length)
+  assert.deepEqual([...new Set(buyer.asked.map(({ peerId }) => peerId))], [TEE_PEER])
+  assert.ok(charges.every((charge) => charge > 0))
+  assert.deepEqual([cost.requestCount, Number(cost.totalUsdMicros)], [buyer.asked.length, charges.reduce((total, charge) => total + charge, 0)])
+  assert.ok(cost.models[0]!.inputTokens > 0 && cost.models[0]!.outputTokens > 0, 'the tokens it was billed by')
+  const asked = buyer.asked.length
+  await calibrate()
+  assert.deepEqual([buyer.asked.length, endpoint.asked.length], [asked, 0])
+})
+
+test('a check that needs the token usage of an answer does not buy a paid one again that has none', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => ({ content: 'answer', omitsUsage: true }))
+  const [counted] = await countTokens(oracleOn(buyer))
+  assert.equal(counted!.inputTokens, null)
+  assert.equal(buyer.asked.length, 1)
+  const { results: [replied] } = await oracleOn(buyer).replies(bank, { contents: ['three'], maxTokens: 16 }, { limiter: createReferenceRequestLimiter(config) })
+  assert.deepEqual([replied!.response, replied!.tries], [null, 1])
+  assert.match(replied!.failure!, /omitted token usage/)
+  assert.equal(buyer.asked.length, 2)
+})
+
 for (const what of ['price limit', 'buyer port']) {
   test(`a calibration resumed with another ${what} keeps its lost question, its request limit and its costs`, async (context) => {
     const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), rightAnswers)
@@ -1034,6 +1069,19 @@ test('when the seller in use moves to another upstream, another one takes over, 
   assert.ok(buyer.asked.some(({ peerId }) => peerId === next))
   const kept = await readFile(join(buyer.dataDir, 'run.exchanges.json'), 'utf8').catch(() => JSON.stringify(exchanges))
   assert.ok(kept.includes(nonce('b')) && !kept.includes(nonce('c')))
+})
+
+test('an answer under way does not count once another one has made its attestation round unusable', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  const { protocol } = chatEndpoint(VENICE)
+  const route = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, peerId: TEE_PEER, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir }
+  const routes = [route, { ...route, upstream: attestedOn(VENICE, 'glm-5.3') }]
+  // The buyer keeps the round, because a question was sent on it.
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.attestation, nonce('a'))
+  for (const on of routes) assert.equal(await assertAttestedAnswer(on, { nonce: nonce('a'), protocol }, fetch), nonce('a'))
+  await assert.rejects(assertAttestedAnswer(route, { nonce: nonce('a'), protocol: 'anthropic-messages' }, fetch), /but was asked in anthropic-messages/)
+  // Also for a bank of the same seller that names its upstream.
+  for (const on of routes) await assert.rejects(assertAttestedAnswer(on, { nonce: nonce('a'), protocol }, fetch), /but was asked in anthropic-messages/)
 })
 
 test('a seller asked in another protocol than it is attested for loses that answer and is asked nothing more', async (context) => {

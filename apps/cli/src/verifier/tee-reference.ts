@@ -329,6 +329,9 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, pr
     gate.accepted.clear()
     refuse(route, gate, reason)
   }
+  // Another answer on this round may have been refused since it passed.
+  const misasked = gate.misasked.get(nonce)
+  if (misasked) refuse(route, gate, misasked)
   if (gate.accepted.get(nonce) === protocol) return nonce
   const evidence = await readEvidence(route, fetchFn, signal, nonce)
   if (evidence?.attestation?.nonce !== nonce) {
@@ -339,6 +342,7 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, pr
   if (attested.protocol !== protocol) {
     const reason = `it is attested for ${attested.protocol}, but was asked in ${protocol ?? 'an unknown protocol'}`
     gate.misasked.set(nonce, reason)
+    gate.accepted.delete(nonce)
     refuse(route, gate, reason)
   }
   return nonce

@@ -32,7 +32,7 @@ import type { VerifierModelCatalog } from './openrouter-catalog.js'
 import { setAuditedModelsForTesting } from './audited-models.js'
 import { CANONICAL_KBF_DOMAINS } from './canonical-kbf-domains.js'
 import { appendModelReferenceToBank, loadBankEnrollmentReference, loadBankReferenceExchanges } from './probe-bank.js'
-import { TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, losingAnswer, onOtherPort, questionOf } from './tee-reference.test-support.js'
+import { TEE_SERVICE, attestedVerdict, chatEndpoint, countingCharges, startTeeBuyer, losingAnswer, onOtherPort, questionOf, type SellerReply } from './tee-reference.test-support.js'
 
 const MODEL = 'gpt-test'
 
@@ -980,7 +980,7 @@ test('a question set is built on an attested seller, and every one of its answer
 const CONTRAST = 'contrast-test'
 /** A buyer whose attested seller also serves the contrast model, and a build on it that counts what `referenceEndpoint` is asked. */
 async function contrastBuild(context: TestContext, options: {
-  answer?: (prompt: string, model: string, body: Record<string, unknown>) => { statusCode: number } | string | undefined
+  answer?: (prompt: string, model: string, body: Record<string, unknown>) => SellerReply | undefined
   verdict?: VerifyResult
   others?: NonNullable<Parameters<typeof startTeeBuyer>[3]>['others']
   config?: Partial<VerifierCLIConfig>
@@ -1244,6 +1244,25 @@ test('a new question set whose attested seller never answers is asked at referen
   assert.deepEqual(sourceOf(more), ['test-source', false])
   await appendModelReferenceToBank({ banksDir, model: MODEL, epoch: '7', reference: more.reference, cost: more.cost })
   assert.equal(h.askedOnSeller(TEE_SERVICE), asked)
+})
+
+test('a build counts paid answers without token usage, with what they cost, and asks their questions nowhere again', async (context) => {
+  const h = await contrastBuild(context, { answer: (prompt, model) => ({
+    content: prompt.includes(DISCOVERY_MARKER) ? DISCOVERY_ANSWERS : successfulContent(model === CONTRAST ? CONTRAST : 'upstream-test', prompt), omitsUsage: true,
+  }) })
+  const { fetchFn, charges } = countingCharges()
+  h.local.fetchFn = fetchFn
+  const built = await h.build()
+  assert.deepEqual(h.endpointAsked, [], 'referenceEndpoint is asked nothing')
+  assert.deepEqual(sourceOf(built), [ON_VENICE, false])
+  assert.ok(['thinking-discovery', 'candidate-generation', 'target-model', 'contrast-model', 'self-test'].every((purpose) => built.cost.purposes.some((entry) => entry.purpose === purpose)))
+  assert.ok(charges.every((charge) => charge > 0))
+  assert.deepEqual([built.cost.requestCount, Number(built.cost.totalUsdMicros)], [h.buyer.asked.length, charges.reduce((total, charge) => total + charge, 0)])
+  await assertAllPaidFor(h, built.cost)
+  // As many as with token usage.
+  const usual = await contrastBuild(context)
+  await usual.build()
+  assert.equal(h.buyer.asked.length, usual.buyer.asked.length)
 })
 
 test('a build that may move to referenceEndpoint asks nothing before that has a price of its own', async (context) => {

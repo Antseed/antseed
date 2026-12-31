@@ -1,5 +1,5 @@
 import { ANTSEED_SERVICE_PROTOCOL_HEADER, ANTSEED_TEE_ATTESTATION_HEADER, computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { CACHED_INPUT_PRICE_HEADER, ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, OUTPUT_PRICE_HEADER } from './pricing-headers.js'
+import { CACHED_INPUT_PRICE_HEADER, ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, INPUT_TOKENS_HEADER, OUTPUT_PRICE_HEADER, OUTPUT_TOKENS_HEADER } from './pricing-headers.js'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -210,9 +210,9 @@ export function attachAntseedTelemetryHeaders(
   setPricingHeaders(headers, telemetry.pricing)
   setUnitPricedHeader(headers, selectedPeer, telemetry.pricing.provider, telemetry.pricing.service)
   headers['x-antseed-token-source'] = telemetry.usage.source
-  headers['x-antseed-input-tokens'] = String(telemetry.usage.inputTokens)
+  headers[INPUT_TOKENS_HEADER] = String(telemetry.usage.inputTokens)
   headers['x-antseed-cached-input-tokens'] = String(telemetry.usage.cachedInputTokens)
-  headers['x-antseed-output-tokens'] = String(telemetry.usage.outputTokens)
+  headers[OUTPUT_TOKENS_HEADER] = String(telemetry.usage.outputTokens)
   headers['x-antseed-total-tokens'] = String(telemetry.usage.totalTokens)
   if (telemetry.estimatedCostUsd !== null && Number.isFinite(telemetry.estimatedCostUsd)) {
     headers[ESTIMATED_COST_HEADER] = telemetry.estimatedCostUsd.toFixed(6)

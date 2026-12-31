@@ -68,7 +68,7 @@ import {
   findTeeSeller,
   type TeeReferenceSearch,
 } from './tee-reference.js'
-import { ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, OUTPUT_PRICE_HEADER } from '../proxy/pricing-headers.js'
+import { ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, INPUT_TOKENS_HEADER, OUTPUT_PRICE_HEADER, OUTPUT_TOKENS_HEADER } from '../proxy/pricing-headers.js'
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
 import {
@@ -1388,7 +1388,7 @@ export interface ReferenceInputTokensV1 {
 
 const REFERENCE_INPUT_TOKENS_TRIES = 3
 
-/** `ask` for one question. `isPaid` once an answer came that is not proven (`paid`): the question is not asked again then. */
+/** `ask` for one question. `isPaid` once an attested seller's answer came that is no use (`paid`): the question is not asked again then. */
 function paidOnce<T>(ask: (paid: () => void) => Promise<T>): { ask: () => Promise<T>; isPaid: () => boolean } {
   let isPaid = false
   return { ask: () => ask(() => { isPaid = true }), isPaid: () => isPaid }
@@ -1427,6 +1427,7 @@ export async function askReferenceInputTokens(input: {
     // Anthropic shape reports fresh input apart from its cache counts, and a seller's count is the whole input.
     const read = (exchange: ReferenceRawExchange): ReferenceInputTokensV1 => {
       const usage = responseBodyInputUsage(new TextEncoder().encode(exchange.responseBody))
+      if (route.tee && usage.inputTokens === null) paid()
       return {
         ...usage,
         provider: answeringProvider(exchange.responseBody),
@@ -1442,6 +1443,7 @@ export async function askReferenceInputTokens(input: {
     } catch (error) {
       // An answer without text still counted its input.
       if (error instanceof EmptyReferenceResponseError && error.exchange) return read(error.exchange)
+      if (error instanceof ReferenceUsageMissingError && error.isPaid) return read(error.completion.exchange)
       if (isPaidUnproven(error)) paid()
       return { inputTokens: null, cachedInput: false, provider: null, failure: asError(error).message.slice(0, 300) }
     }
@@ -1606,9 +1608,9 @@ export async function askReferenceReplies(input: {
     } catch (error) {
       if (error instanceof EmptyReferenceResponseError && error.exchange) return read(error.exchange)
       // On the plain route (FLIPS) an answer without usage is still an answer: its bytes are read, never its billing.
-      // The cap and echo checks need the count, so for them it is a failed request, asked again.
-      if (input.plainRoute && error instanceof ReferenceUsageMissingError) return read(error.exchange)
-      if (isPaidUnproven(error)) paid()
+      // The cap and echo checks need the count, so for them it is a failed request, asked again unless an attested seller was paid for it.
+      if (input.plainRoute && error instanceof ReferenceUsageMissingError) return read(error.completion.exchange)
+      if (isPaidUnproven(error) || (error instanceof ReferenceUsageMissingError && error.isPaid)) paid()
       const asked = encoder.encode(JSON.stringify(applyReferenceRouteToBody(route, body)))
       return {
         rateLimited: error instanceof ReferenceEndpointError && error.status === 429,
@@ -2597,7 +2599,7 @@ function createReferenceQuery(input: {
             route.tee ? reserveOnRoute : undefined,
           ).catch((error: unknown) => {
             if (error instanceof RouteLeftError) return null
-            throw error
+            return paidAnswerOf(error)
           })
         })
         if (!response) {
@@ -2673,7 +2675,7 @@ function createReferenceQuery(input: {
       if (!route.tee) await reserve()
       try {
         const response = await input.limiter.run(model, () => (
-          postChatCompletion(route, body, input.timeoutMs, input.fetchFn, undefined, route.tee ? reserve : undefined)
+          postChatCompletion(route, body, input.timeoutMs, input.fetchFn, undefined, route.tee ? reserve : undefined).catch(paidAnswerOf)
         ))
         await keepAnswer({ cacheKey, model, purpose: 'thinking-discovery', unattested }, response)
         return {
@@ -3390,19 +3392,20 @@ async function postChatCompletion(
         tee ? chargedPrice(response.headers) : undefined,
       )
     }
-    if (parsed.inputTokens === null || parsed.outputTokens === null) {
-      throw new ReferenceUsageMissingError(route.model, exchange)
-    }
-    return {
+    const completion: ReferenceCompletion = {
       content: parsed.content,
-      inputTokens: parsed.inputTokens,
-      outputTokens: parsed.outputTokens,
+      inputTokens: parsed.inputTokens ?? billedTokens(response.headers, INPUT_TOKENS_HEADER),
+      outputTokens: parsed.outputTokens ?? billedTokens(response.headers, OUTPUT_TOKENS_HEADER),
       reasoningTokens: parsed.reasoningTokens,
       provider: parsed.provider,
       finishReason: parsed.finishReason,
       ...(tee ? { charged: chargedPrice(response.headers) } : {}),
       exchange,
     }
+    if (parsed.inputTokens === null || parsed.outputTokens === null) {
+      throw new ReferenceUsageMissingError(route.model, completion, tee !== null)
+    }
+    return completion
   } catch (error) {
     if (error instanceof UnprovenAnswerError && paidAnswer) error.usage = paidUsage(anthropic, paidAnswer.body, paidAnswer.headers)
     // A caller that stopped says nothing about the seller.
@@ -3425,6 +3428,11 @@ function chargedPrice(headers: Headers): ChargedReply | undefined {
     inputUsdPerMillion: input, outputUsdPerMillion: output,
     ...(cost >= 0 ? { costUsdMicros: String(Math.round(cost * 1_000_000)) } : {}),
   } : undefined
+}
+
+/** The tokens the buyer proxy billed an answer by: an estimate when the answer reports none; 0 when no buyer proxy names them. */
+function billedTokens(headers: Headers, name: string): number {
+  return nonNegativeInteger(Number(headers.get(name))) ?? 0
 }
 
 /** What an attested seller's answer used and cost, whether or not it counts. */
@@ -3601,11 +3609,18 @@ function isContentFilterRefusal(error: unknown): boolean {
  * Asked again it often answers, so it's retried; once the retries are spent the batch goes
  * unanswered, as in the KBF reference code (`query_api` returns None), instead of ending the build.
  */
-/** An answer without token usage: no count for billing, but its bytes stay readable (`askReferenceReplies`). */
+/** An answer without token usage: no count of its own (`completion` has the billed one, if any), but it stays readable (`askReferenceReplies`). */
 class ReferenceUsageMissingError extends Error {
-  constructor(model: string, readonly exchange: ReferenceRawExchange) {
+  /** `isPaid`: an attested seller gave it, and the buyer paid for it by an estimate. */
+  constructor(model: string, readonly completion: ReferenceCompletion, readonly isPaid: boolean) {
     super(`reference endpoint omitted token usage for ${model}`)
   }
+}
+
+/** For a question of which only the answer's text counts: one an attested seller was paid for counts without token usage too. */
+function paidAnswerOf(error: unknown): ReferenceCompletion {
+  if (error instanceof ReferenceUsageMissingError && error.isPaid) return error.completion
+  throw error
 }
 
 export class ReferenceTimeoutError extends Error {

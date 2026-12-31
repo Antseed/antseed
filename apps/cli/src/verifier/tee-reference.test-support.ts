@@ -93,6 +93,17 @@ export function losingAnswer(picks: (body: string) => boolean): { fetchFn: typeo
   return { fetchFn, lost: () => lost }
 }
 
+/** `fetch`, and what the buyer proxy says each answer cost, in USD micros. */
+export function countingCharges(): { fetchFn: typeof fetch; charges: number[] } {
+  const charges: number[] = []
+  const fetchFn: typeof fetch = async (url, init) => {
+    const reply = await fetch(url, init)
+    if (reply.ok && String(url).endsWith('/chat/completions')) charges.push(Math.round(Number(reply.headers.get('x-antseed-estimated-cost-usd')) * 1_000_000))
+    return reply
+  }
+  return { fetchFn, charges }
+}
+
 /** The same buyer on another port, as after a restart. */
 export async function onOtherPort(buyer: TeeBuyer): Promise<{ port: number; fetchFn: typeof fetch }> {
   const port = buyer.port === 65_535 ? 65_534 : buyer.port + 1
@@ -100,7 +111,7 @@ export async function onOtherPort(buyer: TeeBuyer): Promise<{ port: number; fetc
   return { port, fetchFn: (url, init) => fetch(String(url).replace(`127.0.0.1:${port}/`, `127.0.0.1:${buyer.port}/`), init) }
 }
 
-type SellerReply = string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { statusCode: number }
+export type SellerReply = string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string } | { content: string; omitsUsage: true } | { statusCode: number }
 
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
 export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number, model: string, body: Record<string, unknown>) => SellerReply | Promise<SellerReply>, options: { others?: OtherSeller[]; namesAttestation?: boolean; services?: string[] } = {}): Promise<TeeBuyer> {
@@ -127,10 +138,11 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
       if (statusCode) return { requestId: request.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(statusCode === 400 ? `{"error":{"message":"${'unknown model '.repeat(12)}","code":"model_not_found"}}` : '{"error":{"message":"overloaded"}}') }
       const reply = await answer(body.messages.at(-1)!.content, body.max_tokens ?? 0, body.model, body)
       if (typeof reply === 'object' && 'statusCode' in reply) return { requestId: request.requestId, statusCode: reply.statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"overloaded"}}') }
-      const { content, provider, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2, provider: undefined } : reply
+      const { content, provider, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2, provider: undefined }
+        : 'omitsUsage' in reply ? { ...reply, provider: undefined } : reply
       return {
         requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
-        body: Buffer.from(JSON.stringify({ provider, choices: [{ message: { content }, finish_reason: 'stop' }], usage })),
+        body: Buffer.from(JSON.stringify({ provider, choices: [{ message: { content }, finish_reason: 'stop' }], ...('omitsUsage' in usage ? {} : { usage }) })),
       }
     },
   }
