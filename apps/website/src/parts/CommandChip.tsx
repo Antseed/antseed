@@ -14,11 +14,11 @@ type Props = {
   shell?: boolean;
 };
 
-/** A shell command on one line, copied (without the `$`) by a click; "Copied" shows for a moment. */
+/** Copies a shell command or agent prompt. The shell-only `$` prefix is display-only. A prompt wraps instead of being cut off. */
 export function CommandChip({command, className, shell = true}: Props): JSX.Element {
   const {copied, copy} = useCopy();
   return (
-    <button type="button" className={clsx(styles.chip, className)} onClick={() => copy(command)} aria-label={`Copy ${shell ? 'command' : 'prompt'}: ${command}`} title="Copy to clipboard">
+    <button type="button" className={clsx(styles.chip, !shell && styles.wrap, className)} onClick={() => copy(command)} aria-label={`Copy ${shell ? 'command' : 'prompt'}: ${command}`} title="Copy to clipboard">
       {shell && <span className={styles.prompt} aria-hidden="true">$</span>}
       <code className={styles.command}>{command}</code>
       <CopyMark done={copied} size={16} className={styles.mark} />
