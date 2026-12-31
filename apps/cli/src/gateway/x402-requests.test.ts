@@ -10,6 +10,7 @@ import { x402RequestsConfig } from '../cli/commands/gateway/shared.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
 import { sendJson as json } from './request-http.js'
+import { startGatewayRuntime } from './runtime.js'
 import { GatewayServer } from './server.js'
 import type { SpendFeedState } from './spend-feed.js'
 import { GatewayStore } from './store.js'
@@ -589,6 +590,11 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   store.settleAnswerPayment('dave-1', 'update-of-dave-1')
   store.cancelAnswerPayment('dave-1')
   assert.equal(store.getSoldRequest('dave-1')!.transaction, 'update-of-dave-1')
+  // A payment is not sent once another gateway has freed its answer.
+  store.startAnswerPayment(store.insertUnpaidAnswer('erin', 'request', Buffer.from('{}')), 'erin-1', 2, facilitatorUrl, requirements!)
+  store.incrementAnswerPaymentAttempts('erin-1')
+  assert.equal(store.cancelAnswerPayment('erin-1'), true)
+  assert.throws(() => store.incrementAnswerPaymentAttempts('erin-1'), /buys no answer any more/)
 })
 
 test('an answer is kept for a day after its payment, so that a client that lost it gets it again', async (t) => {
@@ -637,7 +643,7 @@ test('a request that was paid for gets its answer also when the file sells less 
   answers.settle = (res) => res.destroy()
   assert.equal((await ask('bob-1')).status, 503)
   answers.settle = settle
-  for (const [change, refused] of [[{ prices: { 'glm-5': '0.05' } }, 400], [{ maxOutputTokens: 1 }, 400], [{ maxInputBytes: 1 }, 413]] as const) {
+  for (const [change, refused] of [[{ prices: {} }, 400], [{ prices: { 'glm-5': '0.05' } }, 400], [{ maxOutputTokens: 1 }, 400], [{ maxInputBytes: 1 }, 413]] as const) {
     await restart(change)
     for (const [index, payment] of ['alice-1', 'bob-1'].entries()) {
       // The same request, however it is written.
@@ -767,6 +773,28 @@ test('a gateway that listens on an IPv6 address sells too', { skip: !Object.valu
   for (const listenHost of ['::1', '::']) {
     const { ask } = await sell(t, { listenHost })
     assert.equal((await ask('alice-1')).status, 200, listenHost)
+  }
+})
+
+test('a gateway sells only when it is started with a file', async () => {
+  const { dir, store, cleanup } = tempDataDir()
+  store.createKey({ label: 'Other requests', buyerIdentity: 'team-b', limits: NO_LIMITS, expiresAt: null })
+  const file = join(dir, 'x402-requests.json')
+  writeFileSync(file, JSON.stringify(FILE))
+  try {
+    for (const [value, code] of [['', 'invalid_api_key'], [file, 'request_not_sold']]) {
+      process.env['ANTSEED_X402_REQUESTS'] = value
+      const runtime = await startGatewayRuntime({ dataDir: dir, configPath: join(dir, 'config.json'), listenPort: 0, buyerPort: 1, x402Requests: x402RequestsConfig() })
+      try {
+        const response = await fetch(`http://127.0.0.1:${runtime.port}/v1/chat/completions`, { method: 'POST' })
+        assert.equal((await response.json() as { error: { code: string } }).error.code, code)
+      } finally {
+        await runtime.stop()
+      }
+    }
+  } finally {
+    delete process.env['ANTSEED_X402_REQUESTS']
+    cleanup()
   }
 })
 
