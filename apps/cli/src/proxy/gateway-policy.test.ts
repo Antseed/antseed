@@ -735,9 +735,25 @@ test('balances reads chain state per identity and caches it', async (t) => {
     walletUsdc: '3.000000',
     creditLimit: '10.000000',
     operator: null,
+    sweep: null,
   })
   await fetch(`${h.url}/_antseed/balances`, { headers })
   assert.equal(reads, 1)
+})
+
+test('balances report the sweep terms of the wallet\'s own watcher', async (t) => {
+  const reader: BuyerBalanceReader = {
+    getBuyerBalance: async () => ({ available: 0n, reserved: 0n }),
+    getUSDCBalance: async () => 0n,
+    getBuyerCreditLimit: async () => 10_000_000n,
+    getOperator: async () => '0x0000000000000000000000000000000000000000',
+  }
+  const h = await startHarness(t, [cheap], { balanceReader: reader })
+  const read = async () => (await (await fetch(`${h.url}/_antseed/balances`, { headers: { [GATEWAY_CONTROL_HEADER]: SECRET } })).json() as any).sweep
+  h.proxy.setDepositWatcher({ sweepTerms: async () => ({ fee: 50_000n, minimum: 2_050_000n }) } as any)
+  assert.deepEqual(await read(), { fee: '0.050000', minimum: '2.050000' })
+  h.proxy.setDepositWatcher({ sweepTerms: async () => null } as any)
+  assert.equal(await read(), null)
 })
 
 test('peers endpoint exposes the extra picker fields', async (t) => {

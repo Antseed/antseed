@@ -17,6 +17,7 @@ const DEPOSITS_ABI = [
   'function getBuyerBalance(address buyer) view returns (uint256 available, uint256 reserved, uint256 lastActivityAt)',
   'function getBuyerCreditLimit(address buyer) view returns (uint256)',
   'function getOperator(address buyer) view returns (address)',
+  'function MIN_BUYER_DEPOSIT() view returns (uint256)',
 ]
 const ERC20_ABI = ['function balanceOf(address owner) view returns (uint256)']
 
@@ -48,6 +49,10 @@ export class BuyerChainReads {
 
   async getOperator(address: string): Promise<string> {
     return await this.deposits.getFunction('getOperator').staticCall(address) as string
+  }
+
+  async getMinBuyerDeposit(): Promise<bigint> {
+    return await this.deposits.getFunction('MIN_BUYER_DEPOSIT').staticCall() as bigint
   }
 
   async getUSDCBalance(address: string): Promise<bigint> {

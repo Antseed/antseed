@@ -51,7 +51,8 @@ function makeAlerts(overrides: Partial<ConstructorParameters<typeof GatewayAlert
   return new GatewayAlerts({
     store,
     transport,
-    balance: async () => balance,
+    // No fee and no minimum, unless a test sets them: the amounts here are the shortfall itself.
+    balance: async () => balance && { address: `0x${'11'.repeat(20)}`, sweep: { fee: '0.000000', minimum: '0.000000' }, ...balance },
     walletAddress: async () => `0x${'11'.repeat(20)}`,
     spendFeedState: () => feed,
     consoleUrl: () => 'https://gateway.example.test',
@@ -569,7 +570,7 @@ test('A6: a refused request with the wallet unread alerts at once, without an am
   assert.equal(event.data['suggested_topup_usd'], null)
   assert.equal(event.data['wallet_address'], `0x${'11'.repeat(20)}`)
   assert.doesNotMatch(event.message, /Top up/)
-  assert.match(event.message, /wallet couldn't be read/)
+  assert.match(event.message, /can't say how much to add/)
 })
 
 test('A7: a refused request with nothing read alerts at once, without a credits amount either', async () => {
@@ -581,7 +582,7 @@ test('A7: a refused request with nothing read alerts at once, without a credits 
   for (const field of ['available_usd', 'wallet_usd', 'funds_usd', 'suggested_topup_usd']) assert.equal(event.data[field], null, field)
   assert.equal(event.data['wallet_address'], `0x${'11'.repeat(20)}`, 'the deposit address is read separately')
   assert.doesNotMatch(event.message, /Top up/)
-  assert.match(event.message, /credits and the wallet couldn't be read/)
+  assert.match(event.message, /can't say how much to add/)
 })
 
 for (const [row, first] of [['A6', '0.010000'], ['A7', null]] as const) {

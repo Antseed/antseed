@@ -188,6 +188,8 @@ interface ForwardedRequest {
 
 /** A buyer wallet's deposits, as decimal USDC strings. */
 export interface KeyWalletBalance {
+  /** The wallet address these balances were read for; null when absent. */
+  address?: string | null
   available: string
   reserved: string
   /** Signed to sellers but not settled on-chain yet: still in `reserved`, no longer the buyer's to spend. */
@@ -198,6 +200,8 @@ export interface KeyWalletBalance {
   creditLimit: string | null
   /** The wallet's AntseedDeposits operator (withdrawals and rewards go there); null when none. */
   operator: string | null
+  /** The buyer's active sweep fee and minimum wallet balance; null when unavailable. */
+  sweep?: { fee: string; minimum: string } | null
   /** The buyer couldn't reach the chain; these are its last known values. */
   stale: boolean
 }

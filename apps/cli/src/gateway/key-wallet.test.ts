@@ -54,3 +54,27 @@ test('a failed channel read keeps the last pending spend, marked stale, instead 
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
+
+test('the wallet balance carries the address it was read for and the buyer\'s sweep terms', async () => {
+  const address = '0x00000000000000000000000000000000000000aa'
+  let sweep: unknown = { fee: '0.050000', minimum: '1.050000' }
+  const server = createServer((req, res) => {
+    const balances = new URL(req.url ?? '/', 'http://x').pathname === '/_antseed/balances'
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(balances ? { address, available: '5.000000', reserved: '0.000000', walletUsdc: '0.000000', ...(sweep === undefined ? {} : { sweep }) } : { channels: [] }))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const reader = createKeyWalletReader({
+    buyerPort: (server.address() as AddressInfo).port, secret: 's', configPath: '/nonexistent',
+    fetchRetailPrices: async () => null, readStates: async () => new Map(),
+  })
+  try {
+    const read = await reader.balance('team-a')
+    assert.equal(read?.address, address)
+    assert.deepEqual(read?.sweep, { fee: '0.050000', minimum: '1.050000' })
+    // An older buyer, and one that could not read them.
+    for (sweep of [undefined, null]) assert.equal((await reader.balance('team-a'))?.sweep, null)
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})

@@ -552,3 +552,25 @@ test('a top-up whose balance read is slow still counts one admitted, landed and 
   assert.deepEqual(await second, { refused: 'credit-limit', maxBaseUnits: 4_050_000n })
   assert.deepEqual(await third, { attempted: 1, accepted: true })
 })
+
+test('sweep terms are the fee and floor a sweep applies, read once, and null while either is unread', async (t) => {
+  const chain: FakeChain = { walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false }
+  let up = false
+  let reads = 0
+  const { watcher, cleanup } = await makeWatcher(chain, {
+    depositsClient: {
+      ...makeDepositsReader(chain),
+      getMinBuyerDeposit: async () => {
+        reads += 1
+        if (!up) throw new Error('rpc down')
+        return 2_000_000n
+      },
+    },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+  assert.equal(await watcher.sweepTerms(), null, 'never the assumed $1')
+  up = true
+  assert.deepEqual(await watcher.sweepTerms(), { fee: FEE, minimum: 2_000_000n + FEE })
+  await watcher.sweepTerms()
+  assert.equal(reads, 2)
+})

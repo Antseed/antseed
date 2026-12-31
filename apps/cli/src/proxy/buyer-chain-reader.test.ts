@@ -111,3 +111,9 @@ test('the watchers reuse a balance read a moment ago and batch the rest', async 
   await reader.usdcBalancesForWatch([BUYER, other], 2_000)
   assert.equal(rpc.requests, 0)
 })
+
+test('the shared reads give the watchers the contract\'s deposit minimum', async (t) => {
+  const { rpc, reader } = await setup(t)
+  rpc.minBuyerDeposit = 2_000_000n
+  assert.equal(await reader.reads.getMinBuyerDeposit(), 2_000_000n)
+})

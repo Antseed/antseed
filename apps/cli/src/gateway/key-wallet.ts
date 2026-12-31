@@ -124,7 +124,10 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
         pendingStale = true
       }
       const raw = record(body)
+      const sweep = record(raw['sweep'])
+      const [fee, minimum] = [text(sweep['fee']), text(sweep['minimum'])]
       return {
+        address: balances.address || null,
         available: balances.available,
         reserved: balances.reserved,
         pending: baseUnitsToUsdc(pending),
@@ -132,6 +135,7 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
         wallet: raw['walletUsdc'] === null || raw['walletUsdc'] === undefined ? null : balances.walletUsdc,
         creditLimit: balances.creditLimit,
         operator: balances.operator,
+        sweep: fee && minimum ? { fee, minimum } : null,
         stale: raw['stale'] === true || pendingStale,
       }
     },
