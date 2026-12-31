@@ -599,6 +599,65 @@ test('an answer that was paid is not bought again when its attestation cannot be
   assert.equal(buyer.asked.length, 1, 'asked once, not once per try or seller')
 })
 
+/** `fetch` for a calibration whose seller's attestation cannot be looked up any more once it has given an answer. */
+const losingProofs = (buyer: TeeBuyer) => endpointAnswering((path) =>
+  path.startsWith('/_antseed/verification') && buyer.asked.length > 0 ? new Response('busy', { status: 503 }) : null)
+const messagesOf = (body: string): string => JSON.stringify((JSON.parse(body) as { messages: unknown }).messages)
+
+test('a calibration question that was paid but whose attestation cannot be read is asked nowhere again, only the next ones go to referenceEndpoint', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  await countTokens(oracleOn(buyer))
+  buyer.asked.length = 0
+  await buyer.reattest(attestedVerdict('glm-5.3', nonce('c')))
+  const endpoint = losingProofs(buyer)
+  const long = { ...referenceFixture('model-a', 40), provenance: bank.provenance }
+  const calibrate = () => calibrateReferenceSets({
+    model: 'model-a', references: [long], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn: endpoint.fetchFn,
+    requestLimiter: slots(1), checkpointPath: join(buyer.dataDir, 'run.json'), exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests: 100, maxRequests: 100,
+  })
+  const { calibrations, cost, exchanges } = await calibrate()
+  const paid = buyer.asked.map(({ body }) => JSON.stringify(body.messages))
+  assert.ok(paid.length === 1 && endpoint.asked.length > 0, `${paid.length} on the seller, ${endpoint.asked.length} at referenceEndpoint`)
+  const asked = endpoint.asked.map(messagesOf)
+  assert.deepEqual(paid.filter((question) => asked.includes(question)), [], 'no paid question is sent again')
+  assert.equal(new Set([...paid, ...asked]).size, paid.length + new Set(asked).size)
+  assert.ok(calibrations[0]!.batches!.some(({ attempts }) => attempts === 1), 'the lost question is one attempt')
+  assert.equal(cost.requestCount, paid.length + endpoint.asked.length, 'what the lost answer cost is counted')
+  assert.equal(exchanges.upstream.unattested!.answers, endpoint.asked.length)
+  assert.equal((await exchangesOf(exchanges)).length, endpoint.asked.length, 'an answer without a proof is no evidence')
+  // The next run finds the lost question in the checkpoint.
+  const bought = [buyer.asked.length, endpoint.asked.length]
+  await calibrate()
+  assert.deepEqual([buyer.asked.length, endpoint.asked.length], bought)
+})
+
+test('a calibration whose seller check never ends in time stops with its checkpoint when referenceEndpoint cannot be reached either', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
+  const quick = { ...bank, queryProfile: { ...bank.queryProfile, requestTimeoutMs: 100 } }
+  const checkpointPath = join(buyer.dataDir, 'run.json')
+  const saved = async () => JSON.parse(await readFile(checkpointPath, 'utf8')) as { requestsUsed: number; responses: Record<string, unknown> }
+  const calibrate = (fetchFn: typeof fetch, maxNewRequests = 100, references = [quick]) => calibrateReferenceSets({
+    model: 'model-a', references, passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir, fetchFn, requestLimiter: slots(1),
+    checkpointPath, exchangesPath: join(buyer.dataDir, 'run.exchanges.json'), maxNewRequests, maxRequests: 100,
+  })
+  await assert.rejects(calibrate(fetch, 1), /request budget exhausted for this run/)
+  const before = await saved()
+  assert.equal(Object.keys(before.responses).length, 1)
+  // The attestation is due again, and its check hangs.
+  const now = performance.now.bind(performance)
+  context.mock.method(performance, 'now', () => now() + 61_000)
+  const stalled = holdingControl(() => true)
+  const unreachable: typeof fetch = async (url, init) => {
+    if (String(url).startsWith('https://reference.test/')) throw Object.assign(new Error('no connection'), { code: 'ECONNREFUSED' })
+    return stalled.fetchFn(url, init)
+  }
+  await assert.rejects(calibrate(unreachable), /choosing and checking the reference seller timed out after 100ms/)
+  assert.ok(stalled.calls() > 0)
+  assert.equal(buyer.asked.length, 1, 'no question was sent')
+  assert.deepEqual((await saved()).responses, before.responses, 'the paid answer is kept, and no question is recorded as unanswered')
+  stalled.release()
+})
+
 test('a calibration records what the seller charged, not the maximum price', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer')
   buyer.reprice({ inputUsdPerMillion: 0.5, outputUsdPerMillion: 1 })

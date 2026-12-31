@@ -707,7 +707,10 @@ built and calibrated at `referenceEndpoint` instead, so that is still needed. On
 The log names each switch, and the question set and its raw exchanges record how many answers `referenceEndpoint` gave
 (`provenance.upstream.unattested`); these have no attestation. A set that was started at `referenceEndpoint` stays there, and so does an
 interrupted build that went on there; the
-next epoch's set starts on a seller again. Only the questions switch: for a set started on a seller, token counts and the cap,
+next epoch's set starts on a seller again. A question whose paid answer's attestation cannot
+be read from the buyer stays unanswered and is not asked again anywhere. When neither a
+seller nor `referenceEndpoint` can be reached, the build stops and the next run goes on from its checkpoint, within the
+same `referenceMaxRequestsPerBuild`. Only the questions switch: for a set started on a seller, token counts and the cap,
 echo and randomness checks are never asked at `referenceEndpoint`, and decide nothing while no seller answers.
 
 With `requireTee`, an answer of a seller counts only when it is covered by a passing seller-node attestation whose config sends the model,

@@ -1240,6 +1240,49 @@ test('a build that stopped before its first answer starts on the seller there is
   assert.equal(unattested, false)
 })
 
+test('a build that stopped during thinking discovery or before its first answer keeps its request limit when its seller moves', async (context) => {
+  for (const [what, answer, maxNewRequests] of [
+    ['during thinking discovery', (_prompt: string, model: string) => model === CONTRAST ? { statusCode: 422 } : undefined, 3],
+    ['before its first answer', (_prompt: string, model: string) => model === TEE_SERVICE ? { statusCode: 402 } : undefined, 3],
+  ] as const) {
+    const limit = 6
+    const h = await contrastBuild(context, { answer, config: { referenceMaxRequestsPerBuild: limit, referenceBatchRetryCount: 0 } })
+    const asked = () => h.buyer.asked.length + h.endpointAsked.length
+    for (let run = 0; run < 4; run += 1) {
+      const baseUrl = run % 2 ? 'https://api.venice.ai' : 'https://api.venice.ai/api'
+      h.buyer.restart(attestedVerdict('upstream-test', String(run).repeat(64), { provider: { baseUrl, services: h.services } }))
+      const before = asked()
+      await assert.rejects(h.build({ maxNewRequests }), /request budget exhausted/)
+      if (run === 0) assert.ok(asked() > before, what)
+    }
+    assert.ok(asked() <= limit, `${what}: ${asked()} requests, over the limit of ${limit}`)
+  }
+})
+
+test('a question set is finished when the attestation of one paid answer cannot be read, without buying that question again', async (context) => {
+  const h = await contrastBuild(context)
+  let paid: string | undefined
+  const questionOf = (init?: RequestInit) => JSON.stringify((JSON.parse(String(init?.body)) as { messages: unknown }).messages)
+  const sent: string[] = []
+  const answered = async (url: string, init?: RequestInit): Promise<Response> => {
+    if (String(init?.body).includes('"messages"')) sent.push(questionOf(init))
+    const reply = await fetch(url, init)
+    if (paid !== undefined || !url.endsWith('/chat/completions') || !String(init?.body).includes(TEE_SERVICE) || !String(init?.body).includes('domain chemistry_mp')) return reply
+    paid = questionOf(init)
+    const headers = new Headers(reply.headers)
+    headers.set('x-antseed-tee-attestation', 'e'.repeat(64))
+    return new Response(await reply.arrayBuffer(), { status: reply.status, headers })
+  }
+  const endpointFetch = answerThinkingDiscovery(async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> }
+    sent.push(questionOf(init))
+    return response(successfulContent(body.model, body.messages.at(-1)?.content ?? ''))
+  })!
+  const built = await h.build({ fetchFn: async (url, init) => String(url).startsWith('http://127.0.0.1:') ? answered(String(url), init) : endpointFetch(url, init) })
+  assert.ok(paid !== undefined && built.reference.probes.length > 0)
+  assert.equal(sent.filter((question) => question === paid).length, 1)
+})
+
 test('an unfinished build says where it started only with paid answers, in its epoch, and until it is removed or replaced', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-reference-start-'))
   try {

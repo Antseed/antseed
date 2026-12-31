@@ -68,6 +68,7 @@ import {
   findTeeSeller,
   type TeeReferenceSearch,
 } from './tee-reference.js'
+import { ESTIMATED_COST_HEADER, INPUT_PRICE_HEADER, OUTPUT_PRICE_HEADER } from '../proxy/pricing-headers.js'
 import { probeBankCompatibilityHash } from './probe-bank.js'
 import { safeServiceSlug } from './slug.js'
 import {
@@ -177,6 +178,8 @@ interface ReferenceBuildCheckpointV1 {
   version: 1
   kind: 'antseed-reference-build-checkpoint'
   compatibilityHash: string
+  /** The build itself, whichever source answers it: `requestsUsed` goes on when only the source changed. Absent when that cannot happen. */
+  buildHash?: string
   requestsUsed: number
   /** Where a new bank of a model with an attested reference is built; null is `referenceEndpoint`. */
   start?: ReferenceBuildStart
@@ -218,7 +221,13 @@ interface ReferenceCachedTerminalEmptyV1 extends ReferenceCachedResponseBaseV1 {
   detail: string
 }
 
-type ReferenceCachedResponseV1 = ReferenceCachedSuccessV1 | ReferenceCachedTerminalEmptyV1
+/** A paid answer whose attestation could not be read: its question stays unanswered, and is bought from no source again. */
+interface ReferenceCachedUnprovenV1 extends ReferenceCachedResponseBaseV1 {
+  outcome: 'unproven'
+  detail: string
+}
+
+type ReferenceCachedResponseV1 = ReferenceCachedSuccessV1 | ReferenceCachedTerminalEmptyV1 | ReferenceCachedUnprovenV1
 
 export interface ReferenceBuildCostModelV1 {
   model: string
@@ -643,13 +652,46 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     if (route) routesByModel.set(key, routeWithThinkingStrategy(route, moved ? 'bare-expanded' : entry.strategy))
   }
   const maxBuildRequests = input.config?.referenceMaxRequestsPerBuild ?? DEFAULT_MAX_REQUESTS_PER_BUILD
+  assertPositiveInteger(maxBuildRequests, 'referenceMaxRequestsPerBuild')
+  /** What the build is, without the sources that answer it. */
+  const build = {
+    version: 5,
+    model: normalized(input.model),
+    endpoint: {
+      baseUrl: endpoint.baseUrl.replace(/\/+$/, ''),
+      sourceId: endpoint.sourceId,
+      trust: endpoint.trust,
+      antseedPeerId: endpoint.antseedPeerId ?? null,
+    },
+    modelConfig: {
+      service: modelConfig.service,
+      upstreamModel: modelConfig.upstreamModel,
+      contrastModels: modelConfig.contrastModels,
+    },
+    sizing,
+    minimumMismatchDelta: REFERENCE_MINIMUM_MISMATCH_DELTA,
+    sizingAlgorithmVersion: REFERENCE_SIZING_ALGORITHM_VERSION,
+    candidateCountPerRound: CANDIDATE_COUNT,
+    candidateBatchSize: CANDIDATE_BATCH_SIZE,
+    candidatePromptVersion: 3,
+    enrollmentBatchingVersion: 2,
+    enrollmentStabilityVersion: 2,
+    enrollmentEvidenceVersion: 1,
+    layoutFilterPasses,
+    timeoutMs,
+    ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
+    ...(input.excludedProbeIds ? { excludedProbeIds: canonicalHashBytes32([...input.excludedProbeIds].sort()) } : {}),
+  }
+  const buildHash = canonicalHashBytes32(build)
+  // Thinking discovery comes first, but an earlier run may have gone on from there: both count toward the one limit.
+  const usedByBuildQuery = discover ? await ReferenceBuildCheckpoint.requestsUsedBy(buildCheckpointPath(input), buildHash) : 0
   const discoveryCheckpointPath = join(input.referencesDir, '.checkpoints', `${safeServiceSlug(input.model)}.thinking.json`)
   const discoveryCheckpoint = discover ? await ReferenceBuildCheckpoint.open(discoveryCheckpointPath, canonicalHashBytes32({
     version: 1,
     model: normalized(input.model),
     ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
     routesByModel: buildRoutes(),
-  })) : null
+  }), undefined, buildHash) : null
   const discoveryUsedBefore = discoveryCheckpoint?.requestsUsed ?? 0
   if (discoveryUsedBefore > 0) {
     input.log?.(`thinking discovery continues from its checkpoint: ${discoveryUsedBefore} requests already used in earlier runs`)
@@ -660,7 +702,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     checkpoint: discoveryCheckpoint,
     limiter,
     runBudget,
-    maxRequests: maxBuildRequests,
+    maxRequests: Math.max(0, maxBuildRequests - usedByBuildQuery),
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
     pricingForModel,
@@ -787,38 +829,13 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     }
   }
   const compatibilityHash = canonicalHashBytes32({
-    version: 5,
-    model: normalized(input.model),
-    endpoint: {
-      baseUrl: endpoint.baseUrl.replace(/\/+$/, ''),
-      sourceId: endpoint.sourceId,
-      trust: endpoint.trust,
-      antseedPeerId: endpoint.antseedPeerId ?? null,
-    },
-    modelConfig: {
-      service: modelConfig.service,
-      upstreamModel: modelConfig.upstreamModel,
-      targetRoute,
-      contrastModels: modelConfig.contrastModels,
-    },
-    sizing,
-    minimumMismatchDelta: REFERENCE_MINIMUM_MISMATCH_DELTA,
-    sizingAlgorithmVersion: REFERENCE_SIZING_ALGORITHM_VERSION,
-    candidateCountPerRound: CANDIDATE_COUNT,
-    candidateBatchSize: CANDIDATE_BATCH_SIZE,
-    candidatePromptVersion: 3,
-    enrollmentBatchingVersion: 2,
-    enrollmentStabilityVersion: 2,
-    enrollmentEvidenceVersion: 1,
-    layoutFilterPasses,
-    timeoutMs,
+    ...build,
+    modelConfig: { ...build.modelConfig, targetRoute },
     reasoningStrategy: targetReasoningStrategy,
     routesByModel: buildRoutes(),
-    ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
-    ...(input.excludedProbeIds ? { excludedProbeIds: canonicalHashBytes32([...input.excludedProbeIds].sort()) } : {}),
   })
   const checkpoint = await ReferenceBuildCheckpoint.open(buildCheckpointPath(input), compatibilityHash,
-    discover && (attestedTarget.tee || startedOn === null) ? { epoch: input.epoch ?? null, upstream: attestedTarget.tee?.upstream ?? null } : undefined)
+    discover && (attestedTarget.tee || startedOn === null) ? { epoch: input.epoch ?? null, upstream: attestedTarget.tee?.upstream ?? null } : undefined, buildHash)
   const usedBefore = checkpoint.requestsUsed + discoveryUsedBefore
   if (usedBefore > 0) {
     input.log?.(
@@ -850,7 +867,7 @@ async function buildOnConfiguredSource(input: ModelReferenceBuildInput, startedO
     limiter,
     runBudget,
     // Discovery requests count toward the same per-build budget.
-    maxRequests: Math.max(1, maxBuildRequests - (discoveryCheckpoint?.requestsUsed ?? 0)),
+    maxRequests: Math.max(0, maxBuildRequests - (discoveryCheckpoint?.requestsUsed ?? 0)),
     retryCount: input.config?.referenceBatchRetryCount ?? DEFAULT_BATCH_RETRY_COUNT,
     retryBaseDelayMs: input.config?.referenceRetryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS,
     pricingForModel,
@@ -1256,11 +1273,36 @@ function teeSearchOf(route: ReferenceRequestRoute): TeeReferenceSearch | null {
 function afterSellerFailure(search: TeeReferenceSearch, seller: TeeReferenceRoute, error: unknown): unknown {
   if (!isSellerFailure(error)) return error
   dropTeeSeller(search, seller)
-  if (error instanceof UnprovenAnswerError) return new UnprovenAnswerError(error.message, true, true)
+  if (error instanceof UnprovenAnswerError) return new UnprovenAnswerError(error.message, { refused: true, retryable: true })
   // This seller's refusal is final only for it.
   return error instanceof TeeReferenceError || (error instanceof ReferenceEndpointError && !isRetryableReferenceError(error))
-    ? new TeeReferenceError(error.message, true)
+    ? new TeeReferenceError(error.message, { retryable: true })
     : error
+}
+
+/** Where `asker` asks a bank's reference: its route (`bankReferenceRoute`), checked to be the one the bank was enrolled on. */
+function enrolledReferenceRoute(input: {
+  model: string
+  settings: KbfReferenceV1
+  config: VerifierCLIConfig | undefined
+  catalog?: VerifierModelCatalog | null
+  buyerProxyPort?: number
+  buyerDataDir?: string
+}, asker: string): ReturnType<typeof bankReferenceRoute> & {
+  config: VerifierCLIConfig
+  endpoint: VerifierReferenceEndpointConfig
+  modelConfig: ResolvedVerifierModelConfig
+} {
+  const { config, settings } = input
+  if (!config?.referenceEndpoint) throw new Error('verifier.referenceEndpoint is required')
+  const endpoint = config.referenceEndpoint
+  const catalog = input.catalog ?? null
+  const modelConfig = resolveVerifierModelConfig(configOfBank(config, input.model, settings), input.model, catalog)
+  const resolved = bankReferenceRoute({
+    endpoint, modelConfig, settings, config, catalog, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
+  })
+  assertEnrolledRoute(asker, settings, endpoint, resolved.route)
+  return { ...resolved, config, endpoint, modelConfig }
 }
 
 /** A bank's reference is asked only where the bank was enrolled: its answers are the reference's own only there. */
@@ -1287,14 +1329,7 @@ export function assertAttestedBankSource(input: {
   buyerProxyPort?: number
   buyerDataDir?: string
 }): void {
-  const { config } = input
-  const endpoint = config?.referenceEndpoint
-  if (!endpoint) throw new Error('verifier.referenceEndpoint is required')
-  for (const settings of input.references) {
-    const modelConfig = resolveVerifierModelConfig(configOfBank(config, input.model, settings), input.model, input.catalog)
-    const { route } = bankReferenceRoute({ ...input, endpoint, modelConfig, settings })
-    assertEnrolledRoute('the audit', settings, endpoint, route)
-  }
+  for (const settings of input.references) enrolledReferenceRoute({ ...input, settings }, 'the audit')
 }
 
 /** One reference request of the tokenizer pre-check: the input tokens the reference model counted for `content`. */
@@ -1364,7 +1399,7 @@ export async function askReferenceInputTokens(input: {
     } catch (error) {
       // An answer without text still counted its input.
       if (error instanceof EmptyReferenceResponseError && error.exchange) return read(error.exchange)
-      if (error instanceof UnprovenAnswerError && !error.retryable) paid()
+      if (isPaidUnproven(error)) paid()
       return { inputTokens: null, cachedInput: false, provider: null, failure: asError(error).message.slice(0, 300) }
     }
   }
@@ -1418,14 +1453,7 @@ function referenceAskEnvironment(input: {
   timeoutMs: number
   retryBaseDelayMs: number
 } {
-  const endpoint = input.config?.referenceEndpoint
-  if (!endpoint) throw new Error('verifier.referenceEndpoint is required')
-  const catalog = input.catalog ?? null
-  const modelConfig = resolveVerifierModelConfig(configOfBank(input.config!, input.model, input.settings), input.model, catalog)
-  const { route } = bankReferenceRoute({
-    endpoint, modelConfig, settings: input.settings, config: input.config, catalog, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
-  })
-  assertEnrolledRoute(asker, input.settings, endpoint, route)
+  const { endpoint, route } = enrolledReferenceRoute(input, asker)
   return {
     endpoint,
     route,
@@ -1538,7 +1566,7 @@ export async function askReferenceReplies(input: {
       // On the plain route (FLIPS) an answer without usage is still an answer: its bytes are read, never its billing.
       // The cap and echo checks need the count, so for them it is a failed request, asked again.
       if (input.plainRoute && error instanceof ReferenceUsageMissingError) return read(error.exchange)
-      if (error instanceof UnprovenAnswerError && !error.retryable) paid()
+      if (isPaidUnproven(error)) paid()
       const asked = encoder.encode(JSON.stringify(applyReferenceRouteToBody(route, body)))
       return {
         rateLimited: error instanceof ReferenceEndpointError && error.status === 429,
@@ -1616,18 +1644,13 @@ export async function calibrateReferenceSets(input: {
   cost: ReferenceBuildCostV1
   finalize: () => Promise<void>
 }> {
-  const endpoint = input.config?.referenceEndpoint
-  if (!endpoint) throw new Error('verifier.referenceEndpoint is required')
   assertPositiveInteger(input.passes, 'calibration passes')
+  assertPositiveInteger(input.maxRequests, 'maxRequests')
   const settings = input.references[0]
   if (!settings) throw new Error('calibration needs a reference')
   const catalog = input.catalog ?? null
-  const modelConfig = resolveVerifierModelConfig(configOfBank(input.config!, input.model, settings), input.model, catalog)
+  const { config, endpoint, modelConfig, route, recordedPin } = enrolledReferenceRoute({ ...input, settings }, 'calibration')
   const pricing = referenceTargetPricing(modelConfig, catalog)
-  const { route, recordedPin } = bankReferenceRoute({
-    endpoint, modelConfig, settings, config: input.config, catalog, buyerProxyPort: input.buyerProxyPort, buyerDataDir: input.buyerDataDir,
-  })
-  assertEnrolledRoute('calibration', settings, endpoint, route)
   if (recordedPin !== undefined && canonicalHashBytes32(recordedPin)
     !== canonicalHashBytes32(route.providerRouting ? { order: route.providerRouting.order, allowFallbacks: false } : null)) {
     throw new Error(`calibration would ask another provider than the one this bank's ${input.model} enrollment pinned`)
@@ -1642,7 +1665,7 @@ export async function calibrateReferenceSets(input: {
   }))
   if (checkpoint.requestsUsed > 0) input.log?.(`calibration continues from its checkpoint: ${checkpoint.requestsUsed} requests already used`)
   const takeover = new EndpointTakeover({
-    config: input.config!, model: input.model, catalog, fetchFn: input.fetchFn ?? fetch, log: input.log,
+    config, model: input.model, catalog, fetchFn: input.fetchFn ?? fetch, log: input.log,
     probe: (on, maxTokens) => query.probeThinking!(modelConfig.upstreamModel, on, maxTokens),
   })
   const query = createReferenceQuery({
@@ -1735,8 +1758,8 @@ async function askCalibrationBatch(input: {
       }, { onUsage: (usage) => { finishReason = usage.finishReason } })
     } catch (error) {
       // The provider's content filter refuses the batch's text again on every ask: it goes unanswered,
-      // as a seller's filtered batch does in an audit.
-      if (isContentFilterRefusal(error)) break
+      // as a seller's filtered batch does in an audit. So does one whose paid answer is not proven.
+      if (isContentFilterRefusal(error) || isPaidUnproven(error)) break
       // A seller's empty or timed-out reply is an unanswered batch, asked again; so is the reference's.
       if (error instanceof EmptyReferenceResponseError) finishReason = error.finishReason
       else if (!isUnansweredBatchError(error)) throw error
@@ -2163,7 +2186,7 @@ async function generateCandidates(
           log?.(`skipping empty candidate batch for ${definition.key}: ${error.message}`)
           continue
         }
-        if (!isRetryableReferenceError(error) || isUnaskedReferenceError(error)) throw error
+        if (!isPaidUnproven(error) && (!isRetryableReferenceError(error) || isUnaskedReferenceError(error))) throw error
         log?.(`skipping failed candidate batch for ${definition.key} after retries: ${asError(error).message}`)
         continue
       }
@@ -2363,7 +2386,7 @@ function createReferenceQuery(input: {
   unattestedWritingMaxTokens?: () => number
   log?: (message: string) => void
 }): ReferenceQuery {
-  assertPositiveInteger(input.maxRequests, 'referenceMaxRequestsPerBuild')
+  assertNonNegativeInteger(input.maxRequests, 'maxRequests')
   assertNonNegativeInteger(input.retryCount, 'referenceBatchRetryCount')
   assertPositiveInteger(input.retryBaseDelayMs, 'referenceRetryBaseDelayMs')
   const consumed = new Map<string, ReferenceCachedResponseV1>()
@@ -2394,6 +2417,52 @@ function createReferenceQuery(input: {
     seen.push(provider)
     providersByModel.set(key, seen)
   }
+  const cachedCost = (
+    model: string,
+    purpose: ReferenceBuildCostPurposeV1['purpose'],
+    inputTokens: number,
+    outputTokens: number,
+    charged?: ChargedReply,
+  ): ReferenceCachedResponseBaseV1 => {
+    const pricing = charged ?? input.pricingForModel(model)
+    return {
+      model,
+      purpose,
+      inputTokens,
+      outputTokens,
+      inputUsdPerMillion: pricing.inputUsdPerMillion,
+      outputUsdPerMillion: pricing.outputUsdPerMillion,
+      costUsdMicros: charged?.costUsdMicros ?? String(Math.ceil(inputTokens * pricing.inputUsdPerMillion + outputTokens * pricing.outputUsdPerMillion)),
+    }
+  }
+  /** Keeps what a request was paid for, so that it is never bought again: the raw exchange, then its answer, or why it has none. */
+  const keepAnswer = async (
+    { cacheKey, model, purpose, unattested }: { cacheKey: string; model: string; purpose: ReferenceBuildCostPurposeV1['purpose']; unattested: { unattested?: true } },
+    answer: ReferenceCompletion | EmptyReferenceResponseError | UnprovenAnswerError,
+  ): Promise<void> => {
+    const { inputTokens = 0, outputTokens = 0, charged } = answer instanceof UnprovenAnswerError ? answer.usage ?? {} : answer
+    const paid = { ...cachedCost(model, purpose, inputTokens, outputTokens, charged), ...unattested }
+    if (answer instanceof UnprovenAnswerError) {
+      const unproven: ReferenceCachedUnprovenV1 = { outcome: 'unproven', ...paid, detail: answer.message }
+      await input.checkpoint.set(cacheKey, unproven)
+      consumed.set(cacheKey, unproven)
+      return
+    }
+    // Kept only when the reply reported a count: a replay of one that did not has an unknown count, not 0.
+    const reasoning = purpose === 'thinking-discovery' && answer.reasoningTokens !== null ? { reasoningTokens: answer.reasoningTokens } : {}
+    const kept: ReferenceCachedResponseV1 = answer instanceof EmptyReferenceResponseError ? {
+      outcome: 'terminal-empty', ...paid, ...reasoning,
+      finishReason: answer.finishReason, nativeFinishReason: answer.nativeFinishReason, detail: answer.detail,
+    } : {
+      outcome: 'success', ...paid, ...reasoning,
+      content: answer.content, finishReason: answer.finishReason ?? null, ...(answer.provider ? { provider: answer.provider } : {}),
+    }
+    if (answer.exchange) {
+      await input.checkpoint.appendExchange({ cacheKey, model, purpose, ...answer.exchange, receivedAt: new Date().toISOString() })
+    }
+    await input.checkpoint.set(cacheKey, kept)
+    consumed.set(cacheKey, kept)
+  }
   const query = (async (model: string, body: Record<string, unknown>, options?: ReferenceQueryOptions) => {
     const { __antseedReferenceCacheDomain, ...requestBody } = body
     const purpose = referenceRequestPurpose(__antseedReferenceCacheDomain)
@@ -2412,8 +2481,15 @@ function createReferenceQuery(input: {
       body: requestBody,
       route: attestedRoute ? withStrategy(attestedRoute) : route,
     })
+    // Without its source and its purpose: a paid answer that is lost stays lost, whoever is asked again, and for whatever.
+    const unprovenKey = canonicalHashBytes32({ model, body: requestBody, unproven: true })
     const cached = input.checkpoint.get(cacheKey)
-    if (cached !== undefined) {
+    const lost = cached ? undefined : input.checkpoint.get(unprovenKey)
+    if (lost?.outcome === 'unproven') {
+      consumed.set(unprovenKey, lost)
+      throw new UnprovenAnswerError(lost.detail)
+    }
+    if (cached !== undefined && cached.outcome !== 'unproven') {
       consumed.set(cacheKey, cached)
       recordProvider(model, cached.provider)
       if (cached.outcome === 'terminal-empty') {
@@ -2448,56 +2524,26 @@ function createReferenceQuery(input: {
             route.tee ? reserve : undefined,
           )
         })
-        const cachedResponse: ReferenceCachedSuccessV1 = {
-          outcome: 'success',
-          ...cachedCost(model, referenceRequestPurpose(__antseedReferenceCacheDomain), response.inputTokens, response.outputTokens, response.charged),
-          ...unattested,
-          content: response.content,
-          finishReason: response.finishReason ?? null,
-          ...(response.provider ? { provider: response.provider } : {}),
-        }
-        await input.checkpoint.appendExchange({
-          cacheKey,
-          model,
-          purpose: cachedResponse.purpose,
-          ...response.exchange,
-          receivedAt: new Date().toISOString(),
-        })
-        await input.checkpoint.set(cacheKey, cachedResponse)
-        consumed.set(cacheKey, cachedResponse)
+        await keepAnswer({ cacheKey, model, purpose, unattested }, response)
         recordProvider(model, response.provider)
         input.limiter.recordSuccess(model)
         options?.onUsage?.({ outputTokens: response.outputTokens, finishReason: response.finishReason, maxTokens: writingLimit })
         return response.content
       } catch (error) {
-        if (isTerminalEmptyReferenceError(error)) {
-          const cachedResponse: ReferenceCachedTerminalEmptyV1 = {
-            outcome: 'terminal-empty',
-            ...cachedCost(model, referenceRequestPurpose(__antseedReferenceCacheDomain), error.inputTokens, error.outputTokens, error.charged),
-            ...unattested,
-            finishReason: error.finishReason,
-            nativeFinishReason: error.nativeFinishReason,
-            detail: error.detail,
-          }
-          if (error.exchange) {
-            await input.checkpoint.appendExchange({
-              cacheKey,
-              model,
-              purpose: cachedResponse.purpose,
-              ...error.exchange,
-              receivedAt: new Date().toISOString(),
-            })
-          }
-          await input.checkpoint.set(cacheKey, cachedResponse)
-          consumed.set(cacheKey, cachedResponse)
-        }
+        if (isTerminalEmptyReferenceError(error)) await keepAnswer({ cacheKey, model, purpose, unattested }, error)
+        if (isPaidUnproven(error)) await keepAnswer({ cacheKey: unprovenKey, model, purpose, unattested }, error)
         const retryable = isRetryableReferenceError(error)
         const elapsedSeconds = ((Date.now() - requestStartedAt) / 1000).toFixed(1)
         if (!retryable || attempt >= input.retryCount + 1) {
           input.log?.(`reference request failed for ${model} (${purpose}) after ${elapsedSeconds}s, attempt ${attempt}/${input.retryCount + 1}: ${asError(error).message}`)
           const failed = !(error instanceof ReferenceRequestBudgetError || error instanceof EmptyReferenceResponseError)
-          if (route.tee && failed && await input.leaveAttestedRoute?.(model, error)) return query(model, body, options)
-          throw error
+          const left = route.tee && failed && await input.leaveAttestedRoute?.(model, error)
+          // A paid question goes to no other source, only the ones after it do.
+          if (!left || isPaidUnproven(error)) throw error
+          return query(model, body, options).catch((next: unknown) => {
+            // Neither source could be asked: that says nothing about the question, so it is not lost.
+            throw isUnaskedReferenceError(error) && isUnreachable(next) ? error : next
+          })
         }
         const delayMs = retryDelayMs(error, input.retryBaseDelayMs, attempt)
         input.log?.(`reference request retry ${attempt}/${input.retryCount + 1} for ${model} (${purpose}, took ${elapsedSeconds}s) in ${delayMs}ms: ${asError(error).message}`)
@@ -2526,6 +2572,10 @@ function createReferenceQuery(input: {
     const cacheKey = canonicalHashBytes32({ model, cacheDomain: 'thinking-discovery', body, route })
     const unattested = !route.tee && input.attestedRouteForModel?.(model) ? { unattested: true as const } : {}
     const cached = input.checkpoint.get(cacheKey)
+    if (cached?.outcome === 'unproven') {
+      consumed.set(cacheKey, cached)
+      return { ok: false, status: null, failure: cached.detail }
+    }
     if (cached !== undefined) {
       const replayed = replayedThinkingDiscovery(cached)
       if (replayed) {
@@ -2543,22 +2593,7 @@ function createReferenceQuery(input: {
         const response = await input.limiter.run(model, () => (
           postChatCompletion(route, body, input.timeoutMs, input.fetchFn, undefined, route.tee ? reserve : undefined)
         ))
-        const charged = response.charged
-        const success: ReferenceCachedSuccessV1 = {
-          outcome: 'success',
-          ...cachedCost(model, 'thinking-discovery', response.inputTokens, response.outputTokens, charged),
-          ...unattested,
-          content: response.content,
-          // Kept only when the reply reported a count: a replay of one that did not has an unknown count, not 0.
-          ...(response.reasoningTokens !== null && response.reasoningTokens !== undefined ? { reasoningTokens: response.reasoningTokens } : {}),
-          finishReason: response.finishReason ?? null,
-          ...(response.provider ? { provider: response.provider } : {}),
-        }
-        await input.checkpoint.appendExchange({
-          cacheKey, model, purpose: 'thinking-discovery', ...response.exchange, receivedAt: new Date().toISOString(),
-        })
-        await input.checkpoint.set(cacheKey, success)
-        consumed.set(cacheKey, success)
+        await keepAnswer({ cacheKey, model, purpose: 'thinking-discovery', unattested }, response)
         return {
           ok: true,
           content: response.content,
@@ -2567,25 +2602,12 @@ function createReferenceQuery(input: {
         }
       } catch (error) {
         if (error instanceof EmptyReferenceResponseError) {
-          const empty: ReferenceCachedTerminalEmptyV1 = {
-            outcome: 'terminal-empty',
-            ...cachedCost(model, 'thinking-discovery', error.inputTokens, error.outputTokens, error.charged),
-            ...unattested,
-            finishReason: error.finishReason,
-            nativeFinishReason: error.nativeFinishReason,
-            detail: error.detail,
-            ...(error.reasoningTokens !== null && error.reasoningTokens !== undefined ? { reasoningTokens: error.reasoningTokens } : {}),
-          }
-          if (error.exchange) {
-            await input.checkpoint.appendExchange({
-              cacheKey, model, purpose: 'thinking-discovery', ...error.exchange, receivedAt: new Date().toISOString(),
-            })
-          }
-          await input.checkpoint.set(cacheKey, empty)
-          consumed.set(cacheKey, empty)
+          await keepAnswer({ cacheKey, model, purpose: 'thinking-discovery', unattested }, error)
           return { ok: true, content: null, reasoningTokens: error.reasoningTokens ?? null }
         }
         if (error instanceof ReferenceRequestBudgetError) throw error
+        // Only this source's setting is unknown now. Another source is still asked for its own.
+        if (isPaidUnproven(error)) await keepAnswer({ cacheKey, model, purpose: 'thinking-discovery', unattested }, error)
         if (error instanceof ReferenceEndpointError) {
           failure = { status: error.status, failure: error.detail }
           if (error.status !== 429 && error.status < 500) return { ok: false, ...failure }
@@ -2599,24 +2621,6 @@ function createReferenceQuery(input: {
       }
     }
     return { ok: false, ...failure }
-  }
-  const cachedCost = (
-    model: string,
-    purpose: ReferenceBuildCostPurposeV1['purpose'],
-    inputTokens: number,
-    outputTokens: number,
-    charged?: ChargedReply,
-  ): ReferenceCachedResponseBaseV1 => {
-    const pricing = charged ?? input.pricingForModel(model)
-    return {
-      model,
-      purpose,
-      inputTokens,
-      outputTokens,
-      inputUsdPerMillion: pricing.inputUsdPerMillion,
-      outputUsdPerMillion: pricing.outputUsdPerMillion,
-      costUsdMicros: charged?.costUsdMicros ?? String(Math.ceil(inputTokens * pricing.inputUsdPerMillion + outputTokens * pricing.outputUsdPerMillion)),
-    }
   }
   query.servedProviders = (model) => [...(providersByModel.get(normalized(model)) ?? [])]
   return query
@@ -2646,7 +2650,18 @@ export class ReferenceBuildCheckpoint {
     return saved?.start?.epoch === epoch && Object.keys(saved.responses ?? {}).length > 0 ? saved.start : undefined
   }
 
-  static async open(path: string, compatibilityHash: string, start?: ReferenceBuildStart): Promise<ReferenceBuildCheckpoint> {
+  /** The requests the build `buildHash` has used by the checkpoint at `path`, whichever source it asked. */
+  static async requestsUsedBy(path: string, buildHash: string): Promise<number> {
+    const saved = await readJsonIfExists<Partial<ReferenceBuildCheckpointV1>>(path)
+    return saved?.buildHash === buildHash ? nonNegativeInteger(saved.requestsUsed) ?? 0 : 0
+  }
+
+  /**
+   * The checkpoint at `path`, or a new one when that is of another build or asks other sources (`compatibilityHash`).
+   * A new one for the same build (`buildHash`) goes on with its request count: a changed source is no new allowance.
+   */
+  static async open(path: string, compatibilityHash: string, start?: ReferenceBuildStart, buildHash?: string): Promise<ReferenceBuildCheckpoint> {
+    let requestsUsed = 0
     try {
       const parsed = JSON.parse(await readFile(path, 'utf8')) as Partial<ReferenceBuildCheckpointV1>
       if (parsed.version === 1
@@ -2657,8 +2672,9 @@ export class ReferenceBuildCheckpoint {
         && parsed.responses
         && typeof parsed.responses === 'object'
         && Object.values(parsed.responses).every(isReferenceCachedResponse)) {
-        return new ReferenceBuildCheckpoint(path, parsed as ReferenceBuildCheckpointV1)
+        return new ReferenceBuildCheckpoint(path, { ...parsed as ReferenceBuildCheckpointV1, ...(buildHash ? { buildHash } : {}) })
       }
+      if (buildHash !== undefined && parsed.buildHash === buildHash) requestsUsed = nonNegativeInteger(parsed.requestsUsed) ?? 0
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
@@ -2666,7 +2682,8 @@ export class ReferenceBuildCheckpoint {
       version: 1,
       kind: 'antseed-reference-build-checkpoint',
       compatibilityHash,
-      requestsUsed: 0,
+      ...(buildHash ? { buildHash } : {}),
+      requestsUsed,
       ...(start ? { start } : {}),
       responses: {},
     })
@@ -3108,15 +3125,18 @@ async function postChatCompletion(
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   const limit = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
-  // The attestation checks count toward the request's time, and end with it.
-  const inTime = <T>(check: Promise<T>): Promise<T> => check.catch((error: unknown) => {
-    throw controller.signal.aborted ? new ReferenceTimeoutError(timeoutMs) : error
+  // The attestation checks count toward the request's time, and end with it. Before the question is sent, that is no
+  // timeout of an answer: the seller was asked nothing.
+  const inTime = <T>(check: Promise<T>, late: () => Error): Promise<T> => check.catch((error: unknown) => {
+    throw controller.signal.aborted ? late() : error
   })
+  const unasked = (): Error => new TeeReferenceError(`choosing and checking the reference seller timed out after ${timeoutMs}ms`, { retryable: true })
+  let paidAnswer: { body: string; headers: Headers } | null = null
   try {
     if (search) {
-      tee = await inTime(findTeeSeller(search, fetchFn, limit))
+      tee = await inTime(findTeeSeller(search, fetchFn, limit), unasked)
       peerId = tee.peerId
-      await inTime(attestReference(tee, fetchFn, limit))
+      await inTime(attestReference(tee, fetchFn, limit), unasked)
     }
     await beforeSend?.()
     let response: Response
@@ -3159,9 +3179,10 @@ async function postChatCompletion(
     }
     const nonce = response.headers.get(ANTSEED_TEE_ATTESTATION_HEADER)
     const cover = { nonce, protocol: response.headers.get(ANTSEED_SERVICE_PROTOCOL_HEADER) }
+    if (response.ok) paidAnswer = { body: responseBody, headers: response.headers }
     const attestation = !tee ? undefined
       : response.ok ? await assertPaidAnswer(tee, cover, fetchFn, limit)
-      : nonce ? await inTime(assertAttestedAnswer(tee, cover, fetchFn, limit)) : undefined
+      : nonce ? await inTime(assertAttestedAnswer(tee, cover, fetchFn, limit), () => new ReferenceTimeoutError(timeoutMs)) : undefined
     if (!response.ok) {
       const head = responseBody.slice(0, 200)
       const detail = !head.includes('"model_not_found"') && responseBody.includes('"model_not_found"') ? `${head} … "model_not_found"` : head
@@ -3176,7 +3197,7 @@ async function postChatCompletion(
       if (!tee || nonce || !isSellerFailure(failure) || failure.status === 429) throw failure
       // Without a round's nonce the buyer proxy refused the seller before it sent the question: it does not qualify now.
       recheckReference(tee)
-      throw new TeeReferenceError(failure.message, isRetryableReferenceError(failure))
+      throw new TeeReferenceError(failure.message, { retryable: isRetryableReferenceError(failure) })
     }
     const exchange: ReferenceRawExchange = {
       url,
@@ -3231,6 +3252,7 @@ async function postChatCompletion(
       exchange,
     }
   } catch (error) {
+    if (error instanceof UnprovenAnswerError && paidAnswer) error.usage = paidUsage(anthropic, paidAnswer.body, paidAnswer.headers)
     // A caller that stopped says nothing about the seller.
     throw search && tee && !signal?.aborted ? afterSellerFailure(search, tee, error) : error
   } finally {
@@ -3243,12 +3265,26 @@ type ChargedReply = VerifierModelPricingConfig & { costUsdMicros?: string }
 
 /** The prices and the cost the buyer proxy names for its answer. */
 function chargedPrice(headers: Headers): ChargedReply | undefined {
-  const cost = Number.parseFloat(headers.get('x-antseed-estimated-cost-usd') ?? '')
-  const [input, output] = ['input', 'output'].map((kind) => Number.parseFloat(headers.get(`x-antseed-${kind}-usd-per-million`) ?? ''))
+  const read = (name: string): number => Number.parseFloat(headers.get(name) ?? '')
+  const cost = read(ESTIMATED_COST_HEADER)
+  const input = read(INPUT_PRICE_HEADER)
+  const output = read(OUTPUT_PRICE_HEADER)
   return Number.isFinite(input) && Number.isFinite(output) ? {
-    inputUsdPerMillion: input!, outputUsdPerMillion: output!,
+    inputUsdPerMillion: input, outputUsdPerMillion: output,
     ...(cost >= 0 ? { costUsdMicros: String(Math.round(cost * 1_000_000)) } : {}),
   } : undefined
+}
+
+/** What an attested seller's answer used and cost, whether or not it counts. */
+function paidUsage(anthropic: boolean, responseBody: string, headers: Headers): UnprovenAnswerError['usage'] {
+  const charged = chargedPrice(headers)
+  let usage: { inputTokens: number | null; outputTokens: number | null } = { inputTokens: null, outputTokens: null }
+  try {
+    usage = parseCompletion(anthropic, responseBody)
+  } catch {
+    // Unreadable: only its price is known.
+  }
+  return { inputTokens: usage.inputTokens ?? 0, outputTokens: usage.outputTokens ?? 0, ...(charged ? { charged } : {}) }
 }
 
 function parseCompletion(anthropic: boolean, responseBody: string): {
@@ -3744,7 +3780,7 @@ function withRecordedSettings(route: ReferenceRequestRoute, reference: KbfRefere
  * say whether it was cut off, so it is asked again instead of being replayed as a clean reply.
  */
 export function replayedThinkingDiscovery(
-  cached: ReferenceCachedResponseV1,
+  cached: Exclude<ReferenceCachedResponseV1, ReferenceCachedUnprovenV1>,
 ): { ok: true; content: string | null; reasoningTokens: number | null; truncated: boolean } | null {
   if (cached.outcome !== 'terminal-empty' && cached.finishReason === undefined) return null
   return {
@@ -3773,6 +3809,7 @@ function isReferenceCachedResponse(value: unknown): value is ReferenceCachedResp
     && typeof response.costUsdMicros === 'string'
     && /^\d+$/.test(response.costUsdMicros)
   if (!common) return false
+  if (response.outcome === 'unproven') return typeof response.detail === 'string'
   if (response.outcome === 'terminal-empty') {
     return (typeof response.finishReason === 'string' || response.finishReason === null)
       && (typeof response.nativeFinishReason === 'string' || response.nativeFinishReason === null)
@@ -3833,7 +3870,19 @@ function isRecoverableContrastError(error: unknown): boolean {
  * instead of quietly losing questions.
  */
 function isUnansweredBatchError(error: unknown): boolean {
-  return isRetryableReferenceError(error) && !isThrottleError(error) && !isUnaskedReferenceError(error)
+  return isPaidUnproven(error) || (isRetryableReferenceError(error) && !isThrottleError(error) && !isUnaskedReferenceError(error))
+}
+
+/** The question was paid for and its answer cannot count: it stays unanswered, because asking again would pay twice. */
+function isPaidUnproven(error: unknown): error is UnprovenAnswerError {
+  return error instanceof UnprovenAnswerError && !error.retryable
+}
+
+/** The request never got to a source: no connection to it, rather than an answer that is late or no use. */
+function isUnreachable(error: unknown): boolean {
+  return isUnansweredBatchError(error)
+    && !(error instanceof ReferenceTimeoutError || error instanceof ReferenceEndpointError
+      || error instanceof EmptyReferenceResponseError || error instanceof UnprovenAnswerError)
 }
 
 /**

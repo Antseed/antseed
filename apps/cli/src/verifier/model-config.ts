@@ -229,16 +229,25 @@ export function withAntseedUpstreamRoute(
 
 /** `config` with the model's correct answers asked at `referenceEndpoint` instead of an attested seller. */
 export function withoutAttestedReference(config: VerifierCLIConfig, service: string): VerifierCLIConfig {
-  const key = Object.keys(config.models ?? {}).find((name) => findVerifierModel(config, name)?.[0] === findVerifierModel(config, service)?.[0])
-  if (!key || !usesAttestedReference(config, service)) return config
-  const { upstream: _upstream, referenceRoute: _referenceRoute, ...model } = config.models![key]!
-  return { ...config, models: { ...config.models, [key]: model } }
+  const audited = findVerifierModel(config, service)
+  if (!audited || !isAttestedReference(config, audited[1])) return config
+  // A model's settings may be kept under another spelling of its name.
+  const models = Object.entries(config.models ?? {}).map(([name, settings]): [string, typeof settings] => {
+    if ((findAuditedModelKey(name) ?? name) !== audited[0]) return [name, settings]
+    const { upstream: _upstream, referenceRoute: _referenceRoute, ...model } = settings
+    return [name, model]
+  })
+  return { ...config, models: Object.fromEntries(models) }
 }
 
 /** Whether the model's reference is an attested TEE seller (`tee-reference.ts`). */
 export function usesAttestedReference(config: VerifierCLIConfig | undefined, service: string): boolean {
   const model = findVerifierModel(config, service)?.[1]
-  return config !== undefined && model !== undefined && withAntseedUpstreamRoute(config, model).referenceRoute?.requireTee === true
+  return config !== undefined && model !== undefined && isAttestedReference(config, model)
+}
+
+function isAttestedReference(config: VerifierCLIConfig, model: VerifierReferenceModelConfig): boolean {
+  return withAntseedUpstreamRoute(config, model).referenceRoute?.requireTee === true
 }
 
 export function blendedModelPrice(

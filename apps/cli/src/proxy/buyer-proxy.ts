@@ -3893,9 +3893,7 @@ export class BuyerProxy {
           const signal = AbortSignal.timeout(31_000)
           const check = (force: boolean): Promise<VerifyOutcome> => this._teeVerification.verifyForDisplay(peer,
             () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal), force)
-          let outcome = await check(false)
-          // As for a request (`_verifyPeer`): a pass covers only the connection it was bound to.
-          if (outcome.sellerNodeVerified && outcome.channelBinding !== this._node.getChannelBinding(peer.peerId)) outcome = await check(true)
+          const outcome = await this._checkLiveConnection(peer, check)
           if (outcome.code === 'busy') throw new Error(outcome.reason)
         }, this._isGatewayAuthenticated(req.headers))
       return
@@ -6275,10 +6273,7 @@ export class BuyerProxy {
     const fingerprint = verifierSupportFingerprint(peer.capabilities)
     const check = (force: boolean): Promise<VerifyOutcome> => this._teeVerification.verify(peer, policy,
       () => this._runVerifier(peer, policy, signal, buyerIdentity), force, buyerIdentity)
-    let outcome = await check(false)
-    // A cached TEE verdict covers only the connection it was bound to; after a reconnect, check again.
-    const live = (): string | null => this._node.getChannelBinding(peer.peerId, buyerIdentity)
-    if (policy.require && outcome.sellerNodeVerified && outcome.channelBinding !== live()) outcome = await check(true)
+    const outcome = policy.require ? await this._checkLiveConnection(peer, check, buyerIdentity) : await check(false)
     const current = this._cachedPeers.find((candidate) => candidate.peerId === peer.peerId)
     if (current && verifierSupportFingerprint(current.capabilities) !== fingerprint) {
       return { ok: !policy.require, verified: false, transient: true, reason: 'Seller capabilities changed; retry verification' }
@@ -6290,6 +6285,17 @@ export class BuyerProxy {
     // Required verification that rests on a TEE attestation sends only on the attested connection.
     if (policy.require && outcome.sellerNodeVerified && outcome.channelBinding) return { ...outcome, boundTo: outcome.channelBinding }
     return outcome
+  }
+
+  /** `check`, forced once more when its TEE pass is bound to another connection than the buyer has now: after a reconnect it covers nothing. */
+  private async _checkLiveConnection(
+    peer: PeerInfo,
+    check: (force: boolean) => Promise<VerifyOutcome>,
+    buyerIdentity?: string,
+  ): Promise<VerifyOutcome> {
+    const outcome = await check(false)
+    const covered = !outcome.sellerNodeVerified || outcome.channelBinding === this._node.getChannelBinding(peer.peerId, buyerIdentity)
+    return covered ? outcome : check(true)
   }
 
   /** Run the verifier against a seller over the same buyer identity's connection the request will use. */

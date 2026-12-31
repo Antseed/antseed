@@ -110,9 +110,14 @@ export interface TeeReferenceSearch extends Omit<TeeReferenceRoute, 'peerId'> {
  * the round of an answer was read and disqualifies the seller.
  */
 export class TeeReferenceError extends Error {
-  constructor(message: string, readonly retryable = false, readonly refused = false) {
+  override name = 'TeeReferenceError'
+  readonly retryable: boolean
+  readonly refused: boolean
+
+  constructor(message: string, { retryable = false, refused = false }: { retryable?: boolean; refused?: boolean } = {}) {
     super(message)
-    this.name = 'TeeReferenceError'
+    this.retryable = retryable
+    this.refused = refused
   }
 }
 
@@ -121,10 +126,9 @@ export class TeeReferenceError extends Error {
  * `retryable` once a seller that was `refused` has been dropped: the question may go to another one.
  */
 export class UnprovenAnswerError extends TeeReferenceError {
-  constructor(message: string, refused = false, retryable = false) {
-    super(message, retryable, refused)
-    this.name = 'UnprovenAnswerError'
-  }
+  override name = 'UnprovenAnswerError'
+  /** What the answer used, once read from it. */
+  usage?: { inputTokens: number; outputTokens: number; charged?: VerifierModelPricingConfig & { costUsdMicros?: string } }
 }
 
 export function isAttestedUpstream(value: unknown): value is AttestedUpstream {
@@ -299,7 +303,7 @@ export async function currentAttestedUpstream(route: TeeReferenceRoute, fetchFn:
     await checkSeller(route, fetchFn, signal)
     evidence = await readEvidence(route, fetchFn, signal)
     if (evidence?.sellerNodeVerified && !isFreshSellerNodeEvidence(evidence)) {
-      throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: its attestation has expired`, true)
+      throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: its attestation has expired`, { retryable: true })
     }
   }
   return accept(route, gateOf(route), evidence)
@@ -324,7 +328,7 @@ export async function assertAttestedAnswer(route: TeeReferenceRoute, { nonce, pr
   const evidence = await readEvidence(route, fetchFn, signal)
   if (evidence?.attestation?.nonce !== nonce) {
     gate.ready = null
-    throw new TeeReferenceError('the attestation of a reference answer is not the seller\'s current one', true)
+    throw new TeeReferenceError('the attestation of a reference answer is not the seller\'s current one', { retryable: true })
   }
   const attested = accept(route, gate, evidence)
   if (attested.protocol !== protocol) {
@@ -339,12 +343,14 @@ export async function assertPaidAnswer(route: TeeReferenceRoute, cover: AnswerCo
   try {
     return await assertAttestedAnswer(route, cover, fetchFn, signal)
   } catch (error) {
+    // The questions still waiting are not sent, and paid, before the attestation can be read again.
+    recheckReference(route)
     throw new UnprovenAnswerError(`an answer was received but its attestation is not proven: ${error instanceof Error ? error.message : String(error)}`,
-      error instanceof TeeReferenceError && error.refused)
+      { refused: error instanceof TeeReferenceError && error.refused })
   }
 }
 
-/** The next question checks the seller's attestation again first: the buyer proxy did not send this one. */
+/** The next question checks the seller's attestation again first. */
 export function recheckReference(route: TeeReferenceRoute): void {
   gateOf(route).ready = null
 }
@@ -362,7 +368,7 @@ function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidence | un
 
 function refuse(route: TeeReferenceRoute, gate: Gate, reason: string, retryable = false): never {
   gate.ready = null
-  throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: ${reason}`, retryable, !retryable)
+  throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: ${reason}`, { retryable, refused: !retryable })
 }
 
 /** The search that found the seller in use, or still looks for one, shared by its callers. */
@@ -424,7 +430,7 @@ async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch
     }
   }
   throw new TeeReferenceError(`no TEE seller can be the reference for ${search.upstreamModel}: ${refused.join('; ')
-    || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens`}`, retryable)
+    || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens`}`, { retryable })
 }
 
 /** The sellers that say they run in a TEE and offer the service within the price; their attestation is still to be judged. */
@@ -435,7 +441,7 @@ async function teeSellers({ baseUrl, service, maxPrice }: TeeReferenceSearch, fe
     if (!response.ok) throw new Error(`it answered ${response.status}`)
     peers = (await response.json() as { peers: typeof peers }).peers
   } catch (error) {
-    throw new TeeReferenceError(`the buyer proxy's sellers cannot be read: ${error instanceof Error ? error.message : String(error)}`, true)
+    throw new TeeReferenceError(`the buyer proxy's sellers cannot be read: ${error instanceof Error ? error.message : String(error)}`, { retryable: true })
   }
   const prices = new Map<string, number>()
   for (const offer of buildNetworkServiceOffers(peers, { only: (_provider, name) => isRequestedServiceMatch(name, service) })) {
@@ -459,13 +465,13 @@ async function control(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: 
       signal: AbortSignal.any([AbortSignal.timeout(CONTROL_TIMEOUT_MS), ...(signal ? [signal] : [])]),
     })
   } catch (error) {
-    throw new TeeReferenceError(`the buyer proxy's TEE verification cannot be reached: ${error instanceof Error ? error.message : String(error)}`, true)
+    throw new TeeReferenceError(`the buyer proxy's TEE verification cannot be reached: ${error instanceof Error ? error.message : String(error)}`, { retryable: true })
   }
 }
 
 async function readEvidence(route: TeeReferenceRoute, fetchFn: typeof fetch, signal: AbortSignal | undefined): Promise<TeeEvidence | undefined> {
   const response = await control(route, fetchFn, signal, `?peerId=${route.peerId}`)
-  if (!response.ok) throw new TeeReferenceError(`the buyer proxy's TEE verification answered ${response.status}`, true)
+  if (!response.ok) throw new TeeReferenceError(`the buyer proxy's TEE verification answered ${response.status}`, { retryable: true })
   return (await response.json() as TeeSnapshot).evidence[0]
 }
 
@@ -474,7 +480,7 @@ async function checkSeller(route: TeeReferenceRoute, fetchFn: typeof fetch, sign
     const response = await control(route, fetchFn, signal, '/check', { method: 'POST', body: JSON.stringify({ peerId: route.peerId }) })
     if (response.ok) return
     if (response.status !== 429 || attempt === 5) {
-      throw new TeeReferenceError(`Antseed peer ${route.peerId} could not be attested: ${(await response.text()).slice(0, 200)}`, true)
+      throw new TeeReferenceError(`Antseed peer ${route.peerId} could not be attested: ${(await response.text()).slice(0, 200)}`, { retryable: true })
     }
     await untilAborted(sleep(CHECK_INTERVAL_MS), signal, 'the check of the reference seller took too long')
   }
