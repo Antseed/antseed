@@ -161,6 +161,9 @@ const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 /** Failed receipt deletes kept to be tried again. */
 const MAX_RECEIPTS_TO_DROP = 1_000;
+/** The most of them tried in one go, and when they are tried again while no other request does. */
+const RECEIPT_DROPS_AT_ONCE = 50;
+const RECEIPT_DROP_RETRIES_MS = [250, 1_000, 4_000, 15_000, 60_000];
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
 
 type ActiveStream =
@@ -225,8 +228,9 @@ export class BuyerRequestHandler {
   private readonly _deps: BuyerRequestHandlerDeps;
   /** requestId -> its latest answer whose receipt has not come yet (see `_recordResponseAuth`). */
   private readonly _awaitedReceipts = new Map<string, { superseded: boolean }>();
-  /** requestIds whose earlier answer's stored receipt is still to be dropped: a delete that failed is tried again. */
+  /** requestIds whose earlier answer's stored receipt is still to be dropped, the one tried last at the end. */
   private readonly _receiptsToDrop = new Set<string>();
+  private _receiptDropTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(config: BuyerRequestHandlerConfig, deps: BuyerRequestHandlerDeps) {
     this._config = config;
@@ -956,7 +960,7 @@ export class BuyerRequestHandler {
       && !externalSpendingAuth
       && (!videoRoute || isPaymentRequired402(answer));
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
-      bpm?.beginPaidRequest(peer.peerId);
+      bpm?.beginPaidRequest(peer.peerId, paidRequestId);
       let answered = false;
       attemptSent = false;
       // Tell the payment manager whether the worker's sealed answer verified:
@@ -1255,20 +1259,36 @@ export class BuyerRequestHandler {
     const earlier = this._awaitedReceipts.get(requestId);
     if (earlier) earlier.superseded = true;
     this._awaitedReceipts.delete(requestId);
+    this._dropReceipts([requestId, ...this._receiptsToDrop]);
+    this._retryReceiptDrops(0);
+  }
+
+  /** Try some of these deletes. One that fails goes behind the others, so that it holds up none of them. */
+  private _dropReceipts(requestIds: string[]): void {
     const storage = this._deps.verificationStorage;
     if (!storage?.deleteResponseAuth) return;
-    this._receiptsToDrop.add(requestId);
-    // This request's first. A failure stops here: a locked database can hold up each delete.
-    for (const id of new Set([requestId, ...this._receiptsToDrop])) {
+    for (const id of new Set(requestIds.slice(0, RECEIPT_DROPS_AT_ONCE))) {
+      this._receiptsToDrop.delete(id);
       try {
         storage.deleteResponseAuth(id);
-        this._receiptsToDrop.delete(id);
       } catch (err) {
         debugWarn(`[BuyerRequest] Failed to drop the earlier ResponseAuth of ${id.slice(0, 8)}: ${err instanceof Error ? err.message : err}`);
-        if (this._receiptsToDrop.size > MAX_RECEIPTS_TO_DROP) this._receiptsToDrop.delete(id);
-        return;
+        if (this._receiptsToDrop.size < MAX_RECEIPTS_TO_DROP) this._receiptsToDrop.add(id);
       }
     }
+  }
+
+  /** Try the deletes that are left again later, a few times: the next request does too. */
+  private _retryReceiptDrops(attempt: number): void {
+    const delayMs = RECEIPT_DROP_RETRIES_MS[attempt];
+    if (this._receiptDropTimer || this._receiptsToDrop.size === 0 || delayMs === undefined) return;
+    this._receiptDropTimer = setTimeout(() => {
+      this._receiptDropTimer = null;
+      this._dropReceipts([...this._receiptsToDrop]);
+      this._retryReceiptDrops(attempt + 1);
+    }, delayMs);
+    // It keeps no process running.
+    (this._receiptDropTimer as { unref?: () => void }).unref?.();
   }
 
   private _recordResponseAuth(

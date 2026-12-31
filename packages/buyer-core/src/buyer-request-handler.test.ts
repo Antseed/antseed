@@ -2442,6 +2442,8 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       const receipts: Array<(receipt: unknown) => void> = [];
       const answers = [smaller, second, right];
       let failing = 0;
+      const stuck = new Set<string>();
+      const deletes: string[] = [];
       const handler = new BuyerRequestHandler({}, {
         localPeerId: toPeerId('4'.repeat(40)),
         negotiator: {
@@ -2451,6 +2453,8 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         verificationStorage: {
           insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => { stored.set(record.requestId, context?.sellerPeerId); },
           deleteResponseAuth: (requestId: string) => {
+            deletes.push(requestId);
+            if (stuck.has(requestId)) throw new Error('constraint failed');
             if (failing > 0) {
               failing -= 1;
               throw new Error('database is locked');
@@ -2474,7 +2478,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       const send = async (peer: BuyerPeerView, requestId = 'image-request'): Promise<number> =>
         (await handler.sendRequest(peer, { ...imageRequest('1536x1024'), requestId })).statusCode;
       const kept = () => [...stored.values()];
-      return { other, receipts, arrives, send, kept, failDeletes: (count: number) => { failing = count; } };
+      return { other, receipts, arrives, send, kept, stored, stuck, deletes, failDeletes: (count: number) => { failing = count; } };
     };
 
     it.each([
@@ -2545,6 +2549,53 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         expect(await send(first, 'another-request')).toBe(200);
         expect(kept()).toEqual(delivered);
       }
+    });
+
+    it('is dropped soon after when no other request comes', async () => {
+      const { other, arrives, send, kept, failDeletes } = twoSellers(right, []);
+      expect(await send(first)).toBe(502);
+      arrives(0, first);
+      await vi.waitFor(() => expect(kept()).toEqual([first.peerId]));
+      vi.useFakeTimers();
+      try {
+        failDeletes(3);
+        expect(await send(other)).toBe(200);
+        expect(kept()).toEqual([first.peerId]);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(kept()).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('is not asked for without end while it cannot be deleted', async () => {
+      const { send, stuck, deletes } = twoSellers(right, []);
+      stuck.add('image-request');
+      vi.useFakeTimers();
+      try {
+        expect(await send(first)).toBe(502);
+        await vi.advanceTimersByTimeAsync(60 * 60_000);
+        const tried = deletes.length;
+        expect(tried).toBeGreaterThan(2);
+        expect(tried).toBeLessThan(20);
+        await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+        expect(deletes).toHaveLength(tried);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('is dropped while another one still cannot be', async () => {
+      const { send, stored, stuck } = twoSellers(right, []);
+      for (const requestId of ['stuck', 'stale']) {
+        stored.set(requestId, first.peerId);
+        stuck.add(requestId);
+        await send(first, requestId);
+      }
+      stuck.delete('stale');
+      expect(await send(first, 'another-request')).toBe(200);
+      expect([...stored.keys()]).toEqual(['stuck']);
     });
   });
 

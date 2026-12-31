@@ -122,8 +122,15 @@ export class VerificationStorage {
     return row ? rowToResponseAuth(row) : null;
   }
 
+  /** Throws at once when another connection holds the database: SQLite's wait for it would stop the event loop. */
   deleteResponseAuth(requestId: string): void {
-    this._deleteResponseAuth.run(requestId);
+    const waitMs = this._db.pragma('busy_timeout', { simple: true }) as number;
+    this._db.pragma('busy_timeout = 0');
+    try {
+      this._deleteResponseAuth.run(requestId);
+    } finally {
+      this._db.pragma(`busy_timeout = ${waitMs}`);
+    }
   }
 
   listResponseAuthsBySeller(sellerPeerId: string, limit = 100): StoredResponseAuth[] {

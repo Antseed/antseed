@@ -270,9 +270,14 @@ export interface DeliveredResponse {
 export interface ReplacedChannel {
   channelId: string;
   signed: bigint;
+  /** The paid requests that can still be answered on it: those sent before the seller refused one there. */
+  sentBefore?: ReadonlySet<string>;
 }
 
-/** The channel to replace is not the live one any more, or has more signed: what it releases has to be counted again. */
+/**
+ * The channel to replace is not the live one any more, has more signed, or has an answer still to be paid on it: what it
+ * releases has to be counted again.
+ */
 export class ReplacementOutdatedError extends AntseedRequestError {}
 
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
@@ -585,6 +590,8 @@ export class BuyerPaymentManager {
   private readonly _verifiedCost = new Map<string, bigint>();
   /** sellerPeerId -> paid requests dispatched and not yet answered */
   private readonly _inFlightPaidRequests = new Map<string, number>();
+  /** sellerPeerId -> the IDs of those requests */
+  private readonly _inFlightRequestIds = new Map<string, Set<string>>();
   /** Per seller: the tail of the queue of reserve top-ups (see topUpReserve). */
   private readonly _topUpLocks = new Map<string, Promise<unknown>>();
   /** Per seller: top-ups queued or running, so one that waited can tell. */
@@ -1367,20 +1374,49 @@ export class BuyerPaymentManager {
 
   /** Clean up all in-memory state for a seller when the session ends. */
   cleanupSession(sellerPeerId: string): void {
-    this._stateChannel.delete(sellerPeerId);
-    this._cumulativeAmount.delete(sellerPeerId);
-    this._sellerAccepted.delete(sellerPeerId);
-    this._metadata.delete(sellerPeerId);
-    this._verifiedCost.delete(sellerPeerId);
+    this._takeSessionState(sellerPeerId);
+    this._dropEndedRequests(sellerPeerId);
+  }
+
+  /**
+   * Clear what this manager holds of the seller's channel. The function it returns puts it back, with the answers that
+   * came in between.
+   */
+  private _takeSessionState(sellerPeerId: string): () => void {
+    const take = <T>(map: Map<string, T>): (() => void) => {
+      const held = map.get(sellerPeerId);
+      map.delete(sellerPeerId);
+      return () => {
+        if (held === undefined) map.delete(sellerPeerId);
+        else map.set(sellerPeerId, held);
+      };
+    };
+    const takeMark = (set: Set<string>): (() => void) => {
+      const held = set.delete(sellerPeerId);
+      return () => {
+        if (held) set.add(sellerPeerId);
+        else set.delete(sellerPeerId);
+      };
+    };
+    const ledger = this._requestLedgers.get(sellerPeerId);
+    const disputed = this._disputedChannels.has(sellerPeerId);
+    const putBack = [
+      take(this._stateChannel), take(this._cumulativeAmount), take(this._sellerAccepted), take(this._metadata), take(this._verifiedCost),
+      take(this._sessionPricing), take(this._currentReserveCeiling), take(this._initialReserveAmount), take(this._reserveSalt),
+      take(this._pendingReserveAuth), take(this._responseTokenTotals), take(this._workerCreditDue),
+      takeMark(this._confirmedPeers), takeMark(this._rejectedPeers),
+    ];
     this._dropRequestRecords(sellerPeerId);
-    this._sessionPricing.delete(sellerPeerId);
-    this._currentReserveCeiling.delete(sellerPeerId);
-    this._initialReserveAmount.delete(sellerPeerId);
-    this._reserveSalt.delete(sellerPeerId);
-    this._pendingReserveAuth.delete(sellerPeerId);
-    this._confirmedPeers.delete(sellerPeerId);
-    this._rejectedPeers.delete(sellerPeerId);
-    this._responseTokenTotals.delete(sellerPeerId);
+    return () => {
+      for (const restore of putBack) restore();
+      const records = new Map([...ledger ?? [], ...this._requestLedgers.get(sellerPeerId) ?? []]);
+      if (records.size > 0) this._requestLedgers.set(sellerPeerId, records);
+      if (disputed) this._disputedChannels.add(sellerPeerId);
+    };
+  }
+
+  /** Forget the seller's requests that are over, once the channel they were billed on is not its live one any more. */
+  private _dropEndedRequests(sellerPeerId: string): void {
     this._clearRequestBillingForSeller(sellerPeerId);
     // Worker delivery state outlives the session: a NeedAuth names a request,
     // and a forgotten worker request must stay refused on the next channel too.
@@ -2144,7 +2180,8 @@ export class BuyerPaymentManager {
    *   override for the service that triggered the 402.
    * @param replaces The seller's live channel, still open, that the new one replaces. It stays active in the store, linked
    *   from the new one, until the chain shows it closed: the seller may never take the replacement. Rejects with
-   *   `ReplacementOutdatedError`, that channel still the live one, when more was signed on it than `replaces` says.
+   *   `ReplacementOutdatedError`, that channel still the live one, when more was signed on it than `replaces` says, or an
+   *   answer can still be paid on it (see `hasAnswersToPay`).
    */
   async authorizeSpending(
     sellerPeerId: string,
@@ -2217,8 +2254,13 @@ export class BuyerPaymentManager {
     const initialMetadata = this._sanitizeMetadata({ ...ZERO_METADATA });
 
     const replaced = replaces ? this.getActiveSession(sellerPeerId) : null;
+    let restoreReplaced = (): void => {};
     if (replaces) {
-      if (replaced?.sessionId !== replaces.channelId || this.getHighestSignedAmount(replaced) > replaces.signed) {
+      if (
+        replaced?.sessionId !== replaces.channelId
+        || this.getHighestSignedAmount(replaced) > replaces.signed
+        || this.hasAnswersToPay(sellerPeerId, replaces.sentBefore)
+      ) {
         throw new ReplacementOutdatedError(
           `[BuyerPayment] Channel ${replaces.channelId.slice(0, 18)}... of seller ${sellerPeerId.slice(0, 12)}... changed before it was replaced`,
           'buyer-session-state',
@@ -2226,7 +2268,7 @@ export class BuyerPaymentManager {
         );
       }
       const newPricing = this._sessionPricing.get(sellerPeerId);
-      this.cleanupSession(sellerPeerId);
+      restoreReplaced = this._takeSessionState(sellerPeerId);
       if (newPricing) this._sessionPricing.set(sellerPeerId, newPricing);
     }
 
@@ -2256,13 +2298,11 @@ export class BuyerPaymentManager {
     try {
       await this._commitAuthorization(channel, initialMetadata);
     } catch (err) {
-      // Not stored: the channel it was to replace is still the live one.
-      if (replaced && this._isLive(replaced)) {
-        this.cleanupSession(sellerPeerId);
-        this._hydrateChannel(replaced, false);
-      }
+      // Not stored: the channel it was to replace is still the live one, with all that is still to be paid on it.
+      if (replaced && this._isLive(replaced)) restoreReplaced();
       throw err;
     }
+    if (replaced) this._dropEndedRequests(sellerPeerId);
     this._sendOpeningReserveAuth(paymentMux, terms, maxAmount, reserveAuthSig, initialMetadata);
     this._currentReserveCeiling.set(sellerPeerId, maxAmount);
 
@@ -2570,8 +2610,57 @@ export class BuyerPaymentManager {
     return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
   }
 
+  /** The IDs of the paid requests now in flight to this seller. */
+  paidRequestsInFlight(sellerPeerId: string): ReadonlySet<string> {
+    return new Set(this._inFlightRequestIds.get(sellerPeerId));
+  }
+
+  /**
+   * Whether an answer can still be paid on the seller's live channel: one of the requests `sentBefore` is still running,
+   * or an answer came and is not paid yet. A new channel would take both away: a bill is judged against what the buyer
+   * holds of its channel.
+   */
+  hasAnswersToPay(sellerPeerId: string, sentBefore: ReadonlySet<string> = new Set()): boolean {
+    return [...this._inFlightRequestIds.get(sellerPeerId) ?? []].some((requestId) => sentBefore.has(requestId))
+      || this._payableAnswers(sellerPeerId).some(([, { costUsdc }]) => costUsdc > 0n);
+  }
+
+  private _payableAnswers(sellerPeerId: string): Array<[string, DeliveredResponse]> {
+    return [...this._requestLedgers.get(sellerPeerId) ?? []].filter(([requestId, record]) => this._ledgerRecordPayable(sellerPeerId, requestId, record));
+  }
+
+  /**
+   * Sign for the answers on the seller's live channel that it has not billed yet, once the bills that came are judged.
+   * Null when there are none.
+   */
+  signUnpaidAnswers(sellerPeerId: string): Promise<SpendingAuthPayload | null> {
+    return this._withSellerLock(sellerPeerId, async () => {
+      const [unpaid] = this._payableAnswers(sellerPeerId).filter(([, { costUsdc, costCounted }]) => costUsdc > 0n || costCounted);
+      if (!unpaid) return null;
+      // It signs for all of them; this one's usage is given as the latest answer's is.
+      const [requestId, { costUsdc, service, usage }] = unpaid;
+      const { payload } = await this._signPerRequestAuth(sellerPeerId, {
+        requestId,
+        service,
+        inputBytes: new Uint8Array(0),
+        outputBytes: new Uint8Array(0),
+        sellerClaimedCost: costUsdc,
+        reportedInputTokens: usage?.inputTokens,
+        reportedCachedInputTokens: usage?.cachedInputTokens,
+        reportedOutputTokens: usage?.outputTokens,
+        unitUsage: usage?.unitUsage,
+      });
+      return payload;
+    });
+  }
+
   /** Count a paid request to this seller as in flight until endPaidRequest. */
-  beginPaidRequest(sellerPeerId: string): void {
+  beginPaidRequest(sellerPeerId: string, requestId?: string): void {
+    if (requestId) {
+      const running = this._inFlightRequestIds.get(sellerPeerId);
+      if (running) running.add(requestId);
+      else this._inFlightRequestIds.set(sellerPeerId, new Set([requestId]));
+    }
     this._inFlightPaidRequests.set(sellerPeerId, (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) + 1);
   }
 
@@ -2589,6 +2678,8 @@ export class BuyerPaymentManager {
       this.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 0n, cutOff: true });
     }
     if (requestId && !answered && sent) this._oneOffCreateUnanswered(sellerPeerId, requestId);
+    const running = this._inFlightRequestIds.get(sellerPeerId);
+    if (requestId && running?.delete(requestId) && running.size === 0) this._inFlightRequestIds.delete(sellerPeerId);
     const remaining = (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) - 1;
     if (remaining > 0) this._inFlightPaidRequests.set(sellerPeerId, remaining);
     else this._inFlightPaidRequests.delete(sellerPeerId);

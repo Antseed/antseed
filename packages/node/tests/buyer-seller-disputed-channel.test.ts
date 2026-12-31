@@ -40,8 +40,17 @@ const image = (requestId: string): SerializedHttpRequest => ({
   body: Buffer.from(JSON.stringify({ model: SERVICE, prompt: 'x', size: '1536x1024' })),
 });
 
+interface SetupOptions {
+  /** The seller announces that it takes no close requests, as one from before them does. */
+  takesNoClose?: boolean;
+  /** Runs before the seller's provider answers a request. */
+  beforeAnswer?: (requestId: string) => Promise<void>;
+  /** Changes what the seller sends as an answer. */
+  answers?: (response: SerializedHttpResponse) => SerializedHttpResponse;
+}
+
 /** The seller bills every image; those of the requests named in `wrong` reach the buyer in another size. */
-function setup(wrong: string[], outside: bigint): BuyerSellerStack {
+function setup(wrong: string[], outside: bigint, { takesNoClose, beforeAnswer, answers = (response) => response }: SetupOptions = {}): BuyerSellerStack {
   const protocols = { [SERVICE]: ['openai-images'] } as never;
   const unitBilling = { [SERVICE]: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.1 }] } } } as never;
   const stack = setupBuyerSellerStack({
@@ -50,6 +59,7 @@ function setup(wrong: string[], outside: bigint): BuyerSellerStack {
       providerPricing: { venice: { defaults: PRICE, services: { [SERVICE]: PRICE } } },
       providerServiceApiProtocols: { venice: { services: protocols } },
       providerServiceUnitBillingModels: { venice: { services: unitBilling } },
+      ...(takesNoClose ? { capabilities: ['an-older-capability'] as never } : {}),
     },
     usage: { promptTokens: 50, cachedTokens: 0, completionTokens: 100 },
     maxPerRequestUsdc: 300_000n,
@@ -60,12 +70,13 @@ function setup(wrong: string[], outside: bigint): BuyerSellerStack {
       services: [SERVICE],
       serviceApiProtocols: protocols,
       serviceUnitBillingModels: unitBilling,
-      handleRequest: vi.fn(async (request: SerializedHttpRequest) => ({
-        requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: answerWith(1536, 1024),
-      })),
+      handleRequest: vi.fn(async (request: SerializedHttpRequest) => {
+        await beforeAnswer?.(request.requestId);
+        return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: answerWith(1536, 1024) };
+      }),
     },
-    sellerAnswers: (response: SerializedHttpResponse) => (
-      wrong.includes(response.requestId) && response.statusCode === 200 ? { ...response, body: answerWith(1280, 720) } : response
+    sellerAnswers: (response: SerializedHttpResponse) => answers(
+      wrong.includes(response.requestId) && response.statusCode === 200 ? { ...response, body: answerWith(1280, 720) } : response,
     ),
   });
   // It waits for the charge to be signed before it declines a close: no need to here.
@@ -122,8 +133,8 @@ describe('a channel whose seller charges for a refused image', () => {
   }, 60_000);
 
   /** A stack whose first channel the buyer cannot go on with, and the id of that channel. */
-  const disputed = async (outside: bigint, wrong = ['wrong']): Promise<{ stack: BuyerSellerStack; first: string }> => {
-    const stack = setup(wrong, outside);
+  const disputed = async (outside: bigint, options?: SetupOptions): Promise<{ stack: BuyerSellerStack; first: string }> => {
+    const stack = setup(['wrong'], outside, options);
     expect(await next(stack, 'wrong')).toBe(502);
     return { stack, first: [...stack.chain.keys()][0]! };
   };
@@ -195,24 +206,288 @@ describe('a channel whose seller charges for a refused image', () => {
     expect(onChain(stack)).toEqual(replacedOnChain);
   }, 60_000);
 
-  it('is the buyer\'s channel again when the deposits no longer cover a replacement that was lost', async () => {
-    const { stack, first } = await disputed(0n);
-    vi.spyOn(stack.buyer, 'isLockRejected').mockReturnValue(true);
-    stack.onSpendingAuth = (payload, send) => { if (payload.channelId === first) send(); };
+  /** The replacement's reserve is signed and stored, and the request that needed it fails. Returns what sends it after all. */
+  const loseReplacement = async (stack: BuyerSellerStack, first: string): Promise<{ second: string; arrive: () => void }> => {
+    const noAnswer = vi.spyOn(stack.buyer, 'isLockRejected').mockReturnValue(true);
+    let arrive = (): void => {};
+    stack.onSpendingAuth = (payload, send) => {
+      if (payload.channelId === first) send();
+      else arrive = send;
+    };
     await expect(stack.send(image('lost'))).rejects.toThrow();
+    noAnswer.mockRestore();
     stack.onSpendingAuth = null;
+    expect(stack.chain.size).toBe(1);
+    return { second: stack.buyer.getActiveSession(stack.sellerPeerId)!.sessionId, arrive };
+  };
+  /** Runs `then` between the first read that shows `channelId` missing and the buyer seeing it. */
+  const afterMissingRead = (stack: BuyerSellerStack, channelId: string, then: () => Promise<void>): void => {
+    const client = stack.seller.channelsClient;
+    const read = vi.mocked(client.getSession).getMockImplementation()!;
+    let done = false;
+    vi.spyOn(client, 'getSession').mockImplementation(async (id) => {
+      const state = await read(id);
+      if (!done && id === channelId && state.status === 0) {
+        done = true;
+        await then();
+      }
+      return state;
+    });
+  };
+  /** The next requests are served on `second`, over two restarts, and it is the only channel that is open. */
+  const goesOnWith = async (stack: BuyerSellerStack, second: string): Promise<void> => {
+    for (const round of ['once', 'twice']) {
+      stack.restartBuyer();
+      await stack.reconcile();
+      expect(stack.buyer.getActiveSession(stack.sellerPeerId)?.sessionId).toBe(second);
+      expect(await next(stack, `restarted ${round}`)).toBe(200);
+    }
+    expect([...stack.chain.keys()]).toHaveLength(2);
+    expect(onChain(stack)).toEqual(replacedOnChain);
+    expect(statusOf(stack, second)).toBe(CHANNEL_STATUS.ACTIVE);
+  };
+
+  it('keeps the replacement another request opened while this one held an outdated read of the chain', async () => {
+    const { stack, first } = await disputed(0n);
+    const { second } = await loseReplacement(stack, first);
     stack.restartBuyer();
+    await stack.reconcile();
+
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    afterMissingRead(stack, second, () => held);
+    const requests = [stack.send(image('one')), stack.send(image('other'))];
+    expect((await Promise.race(requests)).statusCode).toBe(200);
+    await stack.settle();
+    release();
+    expect((await Promise.all(requests)).map(({ statusCode }) => statusCode)).toEqual([200, 200]);
+    await stack.settle();
+    await goesOnWith(stack, second);
+  }, 60_000);
+
+  it('sends a lost replacement once for requests in parallel', async () => {
+    const { stack, first } = await disputed(0n);
+    const { second } = await loseReplacement(stack, first);
+    stack.restartBuyer();
+    let sent = 0;
+    stack.onSpendingAuth = (payload, send) => {
+      if (payload.channelId === second && payload.reserveSalt) sent += 1;
+      send();
+    };
+    const answers = await Promise.all(['a', 'b', 'c'].map((requestId) => stack.send(image(requestId))));
+    // The others can still find the first one's image unpaid there.
+    expect(answers.map(({ statusCode }) => statusCode)).toContain(200);
+    expect(sent).toBe(1);
+    expect(onChain(stack)).toEqual(replacedOnChain);
+  }, 60_000);
+
+  it.each([['with', true], ['without', false]])('keeps a replacement that opens after the chain was read, %s its acknowledgement', async (_name, acknowledged) => {
+    const { stack, first } = await disputed(0n);
+    const { second, arrive } = await loseReplacement(stack, first);
+    const lostAck = acknowledged ? null : vi.spyOn(stack.buyer, 'handleAuthAck').mockResolvedValue(undefined);
+    afterMissingRead(stack, second, async () => {
+      arrive();
+      await vi.waitFor(() => expect(stack.chain.has(second)).toBe(true));
+      await stack.settle();
+      lostAck?.mockRestore();
+    });
+    expect(await next(stack, 'right')).toBe(200);
+    await goesOnWith(stack, second);
+  }, 60_000);
+
+  it('keeps a replacement the deposits no longer cover on record while it can still open', async () => {
+    const { stack, first } = await disputed(0n);
+    const { second, arrive } = await loseReplacement(stack, first);
     stack.addDeposit(-1n);
     expect(await next(stack, 'short')).toBe(402);
-    expect(stack.buyer.getActiveSession(stack.sellerPeerId)).toMatchObject({ sessionId: first, status: CHANNEL_STATUS.ACTIVE });
-    // It still signs nothing beyond what it verified there.
-    expect(stack.buyer.getCumulativeAmount(stack.sellerPeerId)).toBe(0n);
+    expect(stack.reserve).toHaveBeenCalledTimes(1);
+    expect(statusOf(stack, first)).toBe(CHANNEL_STATUS.ACTIVE);
+    expect(statusOf(stack, second)).toBe(CHANNEL_STATUS.ACTIVE);
 
+    // The seller gets it after all, late.
     stack.addDeposit(1n);
-    expect(await next(stack, 'right')).toBe(200);
-    expect(onChain(stack)).toEqual(replacedOnChain);
-    expect(stack.signedByChannel().get(first)).toBe(0n);
+    arrive();
+    await vi.waitFor(() => expect(stack.chain.has(second)).toBe(true));
+    await goesOnWith(stack, second);
   }, 60_000);
+
+  it('keeps a replacement on record when the chain could not be read at first', async () => {
+    const { stack, first } = await disputed(0n);
+    const { second } = await loseReplacement(stack, first);
+    vi.mocked(stack.seller.channelsClient.getSession).mockRejectedValueOnce(new Error('rate limited'));
+    expect(await next(stack, 'unread')).toBe(503);
+    expect(statusOf(stack, second)).toBe(CHANNEL_STATUS.ACTIVE);
+    expect(await next(stack, 'right')).toBe(200);
+    await goesOnWith(stack, second);
+  }, 60_000);
+
+  it('keeps a replacement when the seller calls its old channel used up without naming it', async () => {
+    let usedUp = false;
+    const { stack, first } = await disputed(0n, {
+      answers: (response) => (usedUp && response.statusCode === 402 ? {
+        ...response,
+        body: Buffer.from(JSON.stringify({ error: 'payment_required', code: 'channel_exhausted', minBudgetPerRequest: '10000', suggestedAmount: RESERVE.toString() })),
+      } : response),
+    });
+    const { second } = await loseReplacement(stack, first);
+    usedUp = true;
+    expect(await next(stack, 'right')).toBe(200);
+    await goesOnWith(stack, second);
+  }, 60_000);
+
+  it('is the buyer\'s channel again once a replacement the deposits do not cover can no longer open', async () => {
+    const { stack, first } = await disputed(0n);
+    const { second } = await loseReplacement(stack, first);
+    stack.restartBuyer();
+    stack.addDeposit(-1n);
+    // Past the deadline the reserve was signed with, an hour, and the margin for clocks that run ahead.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3 * 60 * 60 * 1000 });
+    try {
+      expect(await next(stack, 'short')).toBe(402);
+      expect(statusOf(stack, second)).toBe(CHANNEL_STATUS.GHOST);
+      expect(stack.buyer.getActiveSession(stack.sellerPeerId)).toMatchObject({ sessionId: first, status: CHANNEL_STATUS.ACTIVE });
+      // It still signs nothing beyond what it verified there.
+      expect(stack.buyer.getCumulativeAmount(stack.sellerPeerId)).toBe(0n);
+
+      stack.addDeposit(1n);
+      expect(await next(stack, 'right')).toBe(200);
+      expect(onChain(stack)).toEqual(replacedOnChain);
+      expect(stack.signedByChannel().get(first)).toBe(0n);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 60_000);
+
+  it('answers the request that opened its replacement when recording its end fails', async () => {
+    const { stack } = await disputed(0n);
+    const lookUp = stack.buyer.getReplacedChannel.bind(stack.buyer);
+    let failed = false;
+    vi.spyOn(stack.buyer, 'getReplacedChannel').mockImplementation((channel) => {
+      if (!failed && stack.chain.size === 2 && stack.buyer.isLockConfirmed(stack.sellerPeerId)) {
+        failed = true;
+        throw new Error('database is locked');
+      }
+      return lookUp(channel);
+    });
+    expect(await next(stack, 'right')).toBe(200);
+    expect(failed).toBe(true);
+    expect(onChain(stack)).toEqual(replacedOnChain);
+  }, 60_000);
+
+  describe('with another image still to come on it', () => {
+    /** One image paid, a second one the seller is still working on, and one refused. */
+    const oneRunning = async (takesNoClose: boolean): Promise<{ stack: BuyerSellerStack; first: string; finish: () => void; running: Promise<SerializedHttpResponse> }> => {
+      let finish = (): void => {};
+      const finished = new Promise<void>((resolve) => { finish = resolve; });
+      let started = false;
+      const stack = setup(['wrong'], DEPOSIT, {
+        takesNoClose,
+        beforeAnswer: async (requestId) => {
+          if (requestId !== 'running') return;
+          started = true;
+          await finished;
+        },
+      });
+      expect(await next(stack, 'paid')).toBe(200);
+      const running = stack.send(image('running'));
+      await vi.waitFor(() => expect(started).toBe(true));
+      expect(await next(stack, 'wrong')).toBe(502);
+      return { stack, first: [...stack.chain.keys()][0]!, finish, running };
+    };
+    const allPaid = [{ deposit: RESERVE, settled: 2n * COST, status: 2 }, { deposit: RESERVE, settled: 0n, status: 1 }];
+    /** Runs `then` once, when the buyer signs a channel's opening reserve. */
+    const whileReserveIsSigned = (stack: BuyerSellerStack, then: () => Promise<void> | void): void => {
+      const sign = stack.buyer.signer.signTypedData.bind(stack.buyer.signer);
+      let done = false;
+      vi.spyOn(stack.buyer.signer, 'signTypedData').mockImplementation(async (domain, types, value) => {
+        if (!done && 'ReserveAuth' in types) {
+          done = true;
+          await then();
+        }
+        return sign(domain, types, value);
+      });
+    };
+
+    it.each([['takes no close requests', true], ['takes them', false]])('is replaced once that one is paid, with a seller that %s', async (_name, takesNoClose) => {
+      const { stack, finish, running } = await oneRunning(takesNoClose);
+      whileReserveIsSigned(stack, async () => {
+        finish();
+        await running;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      setTimeout(finish, 500);
+      const status = await next(stack, 'right');
+      expect((await running).statusCode).toBe(200);
+      await stack.settle();
+      if (status !== 200) expect(await next(stack, 'right again')).toBe(200);
+      expect(onChain(stack)).toEqual(allPaid);
+      expect(stack.totalSigned()).toBe(3n * COST);
+    }, 60_000);
+
+    it('answers 503 while it takes long, and is replaced after', async () => {
+      const { stack, first, finish, running } = await oneRunning(true);
+      expect(await next(stack, 'early')).toBe(503);
+      expect(stack.chain.size).toBe(1);
+      expect(stack.buyer.getActiveSession(stack.sellerPeerId)?.sessionId).toBe(first);
+      finish();
+      expect((await running).statusCode).toBe(200);
+      await stack.settle();
+      expect(await next(stack, 'right')).toBe(200);
+      expect(onChain(stack)).toEqual(allPaid);
+      expect(stack.totalSigned()).toBe(3n * COST);
+    }, 60_000);
+
+    it('is replaced without waiting for requests sent after the seller refused one', async () => {
+      const { stack } = await disputed(0n, { takesNoClose: true });
+      const pay = stack.buyer.signUnpaidAnswers.bind(stack.buyer);
+      let sent = 0;
+      // Under steady traffic, one or another is always on its way.
+      vi.spyOn(stack.buyer, 'signUnpaidAnswers').mockImplementation(async (sellerPeerId) => {
+        stack.buyer.beginPaidRequest(sellerPeerId, `later ${sent += 1}`);
+        return pay(sellerPeerId);
+      });
+      expect(await next(stack, 'right')).toBe(200);
+      expect(sent).toBeGreaterThan(0);
+      expect(onChain(stack)).toEqual(replacedOnChain);
+    }, 60_000);
+
+    it.each([['billed by the seller', true], ['not billed yet', false]])('pays one that comes while its replacement is signed, %s', async (_name, billed) => {
+      const { stack, first } = await disputed(COST, { takesNoClose: true });
+      whileReserveIsSigned(stack, () => {
+        stack.seller.recordSpend(first, 250n);
+        stack.buyer.recordDeliveredResponse(stack.sellerPeerId, 'meanwhile', {
+          costUsdc: 250n, usage: { inputTokens: 50n, cachedInputTokens: 0n, outputTokens: 100n },
+        });
+        if (!billed) return;
+        void stack.buyer.handleNeedAuth(stack.sellerPeerId, {
+          channelId: first, requiredCumulativeAmount: (COST + 250n).toString(), currentAcceptedCumulative: '0', deposit: RESERVE.toString(),
+          requestId: 'meanwhile', lastRequestCost: '250', inputTokens: '50', outputTokens: '100', cachedInputTokens: '0', freshInputTokens: '50',
+        }, { sendSpendingAuth: () => {} } as never);
+      });
+      expect(await next(stack, 'right')).toBe(200);
+      expect(stack.buyerStore.getChannel(first)?.authMax).toBe('250');
+      expect([...stack.signedByChannel().values()].at(-1)).toBe(COST);
+    }, 60_000);
+
+    it('still pays what it owes when its replacement could not be stored', async () => {
+      const { stack, first } = await disputed(0n, { takesNoClose: true });
+      // Given up by the caller: only the seller's bill pays it.
+      stack.buyer.recordDeliveredResponse(stack.sellerPeerId, 'given up', { costUsdc: 250n, cutOff: true });
+      const commit = stack.buyerStore.commitAuthorization.bind(stack.buyerStore);
+      const failing = vi.spyOn(stack.buyerStore, 'commitAuthorization').mockImplementation((channel, services) => {
+        if (channel.sessionId !== first) throw new Error('disk full');
+        commit(channel, services);
+      });
+      await expect(stack.send(image('not stored'))).rejects.toThrow('disk full');
+      failing.mockRestore();
+      const sendSpendingAuth = vi.fn();
+      await stack.buyer.handleNeedAuth(stack.sellerPeerId, {
+        channelId: first, requiredCumulativeAmount: (COST + 250n).toString(), currentAcceptedCumulative: '0', deposit: RESERVE.toString(),
+        requestId: 'given up', lastRequestCost: '250', inputTokens: '50', outputTokens: '100', cachedInputTokens: '0', freshInputTokens: '50',
+      }, { sendSpendingAuth } as never);
+      expect(sendSpendingAuth.mock.calls.map(([auth]) => [auth.channelId, auth.cumulativeAmount])).toEqual([[first, '250']]);
+    }, 60_000);
+  });
 
   it.each([
     ['while it is asked to close', 'none', 0n, 402],

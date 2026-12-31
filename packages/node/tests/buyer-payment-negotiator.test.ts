@@ -64,6 +64,9 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     isLockRejected: vi.fn().mockReturnValue(false),
     recordAndPersistTokens: vi.fn(),
     recordDeliveredResponse: vi.fn(),
+    signUnpaidAnswers: vi.fn().mockResolvedValue(null),
+    hasAnswersToPay: vi.fn().mockReturnValue(false),
+    paidRequestsInFlight: vi.fn().mockReturnValue(new Set()),
     recordObservedUnitUsage: vi.fn(),
     getRequestBilling: vi.fn().mockReturnValue(undefined),
     getSessionPricing: vi.fn().mockReturnValue(null),
@@ -930,7 +933,7 @@ describe('BuyerPaymentNegotiator', () => {
         // It is left to the chain to say when it ended: the seller may never take the replacement.
         expect(bpm.retireSession).not.toHaveBeenCalled();
         expect(bpm.authorizeSpending).toHaveBeenCalledTimes(1);
-        expect((bpm.authorizeSpending as ReturnType<typeof vi.fn>).mock.calls[0]!.at(-1)).toEqual({ channelId: makeActiveSession(peer.peerId).sessionId, signed: 500n });
+        expect((bpm.authorizeSpending as ReturnType<typeof vi.fn>).mock.calls[0]!.at(-1)).toMatchObject({ channelId: makeActiveSession(peer.peerId).sessionId, signed: 500n });
         expect(result.action).toBe('retry');
       });
 

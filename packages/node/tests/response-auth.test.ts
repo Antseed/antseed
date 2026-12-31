@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -169,6 +170,38 @@ describe('ResponseAuth', () => {
       expect(storage.getResponseAuth(payload.requestId)).toBeNull();
       expect(storage.getResponseAuth(other)).not.toBeNull();
     } finally {
+      storage.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives up a delete at once while another connection holds the database, and waits as before for all else', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'verification-store-test-'));
+    const path = join(tempDir, 'verification.db');
+    const storage = new VerificationStorage(path);
+    const other = new Database(path);
+    try {
+      const seller = identityFromPrivateKeyHex('11'.repeat(32));
+      const payload = createResponseAuthPayload({
+        request: makeRequest(), response: makeResponse(), buyerPeerId: identityFromPrivateKeyHex('22'.repeat(32)).peerId, sellerPeerId: seller.peerId,
+        advertisedService: 'claude-sonnet-test', provider: 'anthropic', responseStartedAt: 100, responseCompletedAt: 200,
+      }, seller.wallet);
+      storage.insertResponseAuth({ ...payload, receivedAt: 300, verified: true, verificationError: null });
+      const waits = () => (storage as unknown as { _db: Database.Database })._db.pragma('busy_timeout', { simple: true });
+      const before = waits();
+      expect(before).toBeGreaterThan(0);
+
+      other.exec('BEGIN IMMEDIATE');
+      const startedAt = performance.now();
+      expect(() => storage.deleteResponseAuth(payload.requestId)).toThrow(/locked/);
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect(waits()).toBe(before);
+
+      other.exec('ROLLBACK');
+      storage.deleteResponseAuth(payload.requestId);
+      expect(storage.getResponseAuth(payload.requestId)).toBeNull();
+    } finally {
+      other.close();
       storage.close();
       rmSync(tempDir, { recursive: true, force: true });
     }
