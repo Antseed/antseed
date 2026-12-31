@@ -1660,8 +1660,10 @@ export function isRequestFreeByPrice(
  * Whether the seller may charge for its own `response` (before any translation) to `request`, as sent
  * to `peer`: by the price `BuyerRequestHandler.sendRequest` sent it for, and by either reading of its
  * usage that the payment code accepts. True when the buyer cannot tell: it holds no price for the peer,
- * the units delivered cannot be priced, or it is a video, whose job is charged on delivery. No time
- * bound is applied to the usage: that only lowers a charge, never to nothing.
+ * the units delivered cannot be priced, or it is a video, whose job is charged on delivery. The usage
+ * is not bounded by time as the payment records are. That bound can lower a recorded cost to nothing
+ * (cached input at a zero price that fills it), but an older seller may still ask for a payment, which
+ * the buyer signs within its overdraft window, so such an answer counts as chargeable.
  */
 export function mayChargeForResponse(
   peer: BuyerPeerView,

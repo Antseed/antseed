@@ -419,7 +419,12 @@ export class HttpRelay {
             }
             continue;
           }
-          if (!attempt.skipped429Retries && FAILOVER_STATUS_CODES.has(attempt.response.status) && await deliverSkipped429()) return;
+          if (skipped429 && !attempt.skipped429Retries && FAILOVER_STATUS_CODES.has(attempt.response.status)) {
+            // This answer waits unread meanwhile: a kept one that stalls must not time it out too.
+            attempt.pauseTimeout();
+            if (await deliverSkipped429()) return;
+            attempt.refreshTimeout();
+          }
           if (!isStreamingAttempt(attempt)) {
             // Buffer a complete response before delivering it, so a connection that
             // drops mid-body can still fail over: nothing has reached the buyer yet.

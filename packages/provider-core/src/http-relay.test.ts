@@ -1,3 +1,5 @@
+import { createServer, type RequestListener } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER, RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_RETRIES_SKIPPED_HEADER, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import {
@@ -730,6 +732,45 @@ describe('HttpRelay', () => {
       const dropped = new Response(new ReadableStream({ pull: (controller) => controller.error(new Error('reset')) }), { status: 429 });
       const down = () => new Response('{}', { status: 503 });
       expect(await answerOf(withBackup, toBuyer, [dropped, down(), down()])).toMatchObject({ status: 503, skipped: undefined });
+    });
+
+    it('gives way to the backup upstream\'s complete 429 when its own body stalls', async () => {
+      const timeoutMs = 300;
+      const servers: Array<ReturnType<typeof createServer>> = [];
+      const listen = async (listener: RequestListener): Promise<string> => {
+        const server = createServer(listener);
+        servers.push(server);
+        await new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+        return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      };
+      let sendFragment = (): void => {};
+      let backupCalls = 0;
+      try {
+        const primary = await listen((_req, res) => {
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '12' });
+          res.write('{');
+          sendFragment = () => { res.write('"error":'); };
+        });
+        const backup = await listen((_req, res) => {
+          backupCalls += 1;
+          if (backupCalls === 1) {
+            res.writeHead(503).end('{}');
+            return;
+          }
+          res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '30' }).end('backup');
+          // The primary's timeout starts again here, so it outlasts the one the backup's answer had.
+          setTimeout(() => { sendFragment(); }, timeoutMs / 2);
+        });
+        fetchMock.mockImplementation(originalFetch);
+        expect(await answerOf({ ...retries, timeoutMs, baseUrl: primary, fallbackUpstreams: [{ baseUrl: backup }] }, toBuyer, []))
+          .toEqual({ status: 429, skipped: undefined, retryAfter: '30', body: 'backup' });
+        expect(backupCalls).toBe(2);
+      } finally {
+        for (const server of servers) {
+          server.closeAllConnections();
+          server.close();
+        }
+      }
     });
   });
 
