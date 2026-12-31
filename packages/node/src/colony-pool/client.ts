@@ -1,4 +1,5 @@
 import { headerValue } from '@antseed/api-adapter';
+import { APPROVED_SPARK_BOOTS } from './approved-spark-boots.js';
 import type { BuyerPeerView, BuyerSigner } from '@antseed/buyer-core';
 import type { SealedWorkerRequest, WorkerE2EClient, WorkerSealOptions } from '@antseed/buyer-core/worker-e2e';
 import { WORKER_SLOTS_FULL_CODE } from '@antseed/buyer-core/worker-e2e';
@@ -14,7 +15,7 @@ import {
 } from './worker-crypto.js';
 import { usageCounts } from './worker-payment.js';
 import { verifyUsageReceipt } from './usage-receipt.js';
-import { beginWorkerProof, isWorkerProofClaim, type SealedSparkReference, type VerifiedWorkerProof, type WorkerProofTrust } from './worker-proof.js';
+import { beginWorkerProof, isWorkerProofClaim, type SealedSparkReference, type VerifiedWorkerProof, type WorkerProofTrust, APPLE_MAC_PROOF } from './worker-proof.js';
 
 /** Error code of a request no assigned worker could be encrypted for: the channel's worker slots are taken. */
 export { WORKER_SLOTS_FULL_CODE as WORKER_SLOTS_FULL } from '@antseed/buyer-core/worker-e2e';
@@ -447,7 +448,14 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     const wanted = Math.max(this.recipients, ASSIGNED_WORKERS);
     // This buyer's policy goes with it, so the pool cuts its ranked list to `wanted` only after
     // leaving out workers this buyer would refuse. Every one it sends is still checked below.
-    const policy = this.allowedWorkers ? { workers: [...this.allowedWorkers] } : null;
+    // With no reference of a sealed Spark it can only verify Macs, so it asks for those: Sparks it would
+    // refuse must not fill the shortlist ahead of one.
+    const verifiesSparks = APPROVED_SPARK_BOOTS.length + (this.trust.sealedSparks?.length ?? 0) > 0;
+    const restrictions = {
+      ...(this.allowedWorkers ? { workers: [...this.allowedWorkers] } : {}),
+      ...(verifiesSparks ? {} : { proofs: [APPLE_MAC_PROOF] }),
+    };
+    const policy = Object.keys(restrictions).length > 0 ? restrictions : null;
     const request = { model: service, recipients: wanted, ...(policy ? { policy } : {}) };
     const offered = parseAssignments(await assign(new TextEncoder().encode(JSON.stringify(request))));
     const seen = new Set<string>();
@@ -456,10 +464,10 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
       if (seen.has(worker.toLowerCase())) throw new Error('Colony pool assigned the same worker twice');
       seen.add(worker.toLowerCase());
     }
-    const checks = await Promise.all(candidates.map(async (worker) => ({
+    // A worker that fails is left out; the others still serve.
+    const checks = await Promise.allSettled(candidates.map(async (worker) => ({
       worker,
-      // Settled one by one: a worker that fails is left out, the others still serve.
-      check: (await Promise.allSettled([this.check(peer, service, worker, assign)]))[0],
+      until: await this.check(peer, service, worker, assign),
     })));
     // Checked against the clock now that every answer is here: a certificate or proof
     // that expired while the calls ran must not encrypt a request.
@@ -467,12 +475,12 @@ export class NodeWorkerE2EClient implements WorkerE2EClient {
     const workers: WorkerAssignment[] = [];
     let usableUntil = Infinity;
     let refusal = '';
-    checks.forEach(({ worker, check }) => {
+    checks.forEach((check) => {
       if (check.status === 'rejected') refusal = check.reason instanceof Error ? check.reason.message : String(check.reason);
-      else if (check.value <= now) refusal = 'Colony pool assigned a worker whose key or proof is no longer usable';
+      else if (check.value.until <= now) refusal = 'Colony pool assigned a worker whose key or proof is no longer usable';
       else {
-        usableUntil = Math.min(usableUntil, check.value);
-        workers.push(worker);
+        usableUntil = Math.min(usableUntil, check.value.until);
+        workers.push(check.value.worker);
       }
     });
     if (workers.length === 0) throw new Error(refusal || 'Colony pool assigned no usable worker');

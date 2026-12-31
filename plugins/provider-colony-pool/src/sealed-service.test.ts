@@ -381,6 +381,15 @@ describe('worker in front of a sealed service', () => {
     expect(lines.filter((line) => line.includes('the pool sent nothing'))).toEqual([]);
   });
 
+  it('offers a buyer only workers whose proof type it says it can verify', async () => {
+    const ask = async (proofs: unknown) => provider.handleControlRequest({
+      requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE, policy: { proofs } }),
+    });
+    expect((await ask(['apple-mda'])).statusCode).toBe(503);
+    expect((await ask(['apple-mda', 'sealed-spark'])).statusCode).toBe(200);
+    expect((await ask('apple-mda')).statusCode).toBe(400);
+  });
+
   it('starts no pool check once paused', async () => {
     worker.stop();
     await vi.waitFor(() => expect(provider.services).not.toContain(SERVICE), WAIT);

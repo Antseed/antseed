@@ -1190,7 +1190,7 @@ export class PoolWorker {
     const deadline = createUpstreamDeadline(signal);
     if (signal.aborted) deadline.abort();
     /** Set by the answer's start: its status, and the reader of the sealed bytes that follow. */
-    let started: { status: number; streamed: boolean; reader: SealedAnswerReader } | null = null;
+    let started: { status: number; streamed: boolean; reader: SealedAnswerReader | null } | null = null;
     let bytes = 0;
     // Only an answer the pool took whole, on the connection the request came in on, can reach the buyer and be paid.
     let delivered = true;
@@ -1205,13 +1205,14 @@ export class PoolWorker {
         } else if (event.type === 'start') {
           // One of the two types an answer has, never the service's own text.
           const streamed = event.contentType.includes('text/event-stream');
-          started = { status: event.status, streamed, reader: new SealedAnswerReader(streamed) };
+          // Read for its receipt only where one is owed on.
+          started = { status: event.status, streamed, reader: bound && event.status < 400 ? new SealedAnswerReader(streamed) : null };
           delivered = send({ t: 'response-start', id, status: event.status, headers: { 'content-type': streamed ? 'text/event-stream' : 'application/json' } }) && delivered;
           deadline.arm(idleMs);
         } else {
           if (!started) throw new Error('The sealed service answered without a status');
           deadline.arm(idleMs);
-          started.reader.push(event.data);
+          started.reader?.push(event.data);
           bytes += event.data.length;
           // The pool discards a buffered answer past its limit whole, and may cancel it at once: its buyer
           // receives none of it, so it is not counted as one cut off.
@@ -1254,7 +1255,7 @@ export class PoolWorker {
       return null;
     }
     // An error answer owes nothing, and neither does a free answer or a check.
-    if (status >= 400 || !bound) return null;
+    if (status >= 400 || !bound || !reader) return null;
     const answer = reader.read();
     const counts = answer && verifyUsageReceipt(answer.receipt, {
       worker: inspected.worker,

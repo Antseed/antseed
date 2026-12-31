@@ -83,11 +83,19 @@ function assignPolicyOf(body: Record<string, unknown> | null): AssignPolicy | nu
   const raw = body?.policy;
   if (raw === undefined) return {};
   if (typeof raw !== 'object' || raw === null) return null;
-  const { workers } = raw as { workers?: unknown };
-  if (workers === undefined) return {};
-  if (!Array.isArray(workers) || workers.length > MAX_POLICY_ENTRIES) return null;
-  if (!workers.every((entry) => typeof entry === 'string' && /^0x[0-9a-fA-F]{40}$/.test(entry))) return null;
-  return { workers: new Set((workers as string[]).map((worker) => worker.toLowerCase())) };
+  const { workers, proofs } = raw as { workers?: unknown; proofs?: unknown };
+  const list = (value: unknown, entry: RegExp): value is string[] =>
+    Array.isArray(value) && value.length <= MAX_POLICY_ENTRIES && value.every((item) => typeof item === 'string' && entry.test(item));
+  const policy: AssignPolicy = {};
+  if (workers !== undefined) {
+    if (!list(workers, /^0x[0-9a-fA-F]{40}$/)) return null;
+    policy.workers = new Set(workers.map((worker) => worker.toLowerCase()));
+  }
+  if (proofs !== undefined) {
+    if (!list(proofs, /^[a-z0-9-]{1,32}$/)) return null;
+    policy.proofs = new Set(proofs);
+  }
+  return policy;
 }
 
 /**

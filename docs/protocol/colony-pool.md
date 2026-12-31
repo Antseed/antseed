@@ -88,7 +88,7 @@ asks the pool for its top-ranked workers:
 POST /_antseed/provider/colony-pool/assign
 x-antseed-provider: <pool provider>
 { "model": "<service>", "recipients": 3,
-  "policy": { "workers": ["0x…"] } }
+  "policy": { "workers": ["0x…"], "proofs": ["apple-mda"] } }
 
 200 { "workers": [
   { "worker": "0x…", "key": "04…", "expires": <unix>, "certificate": "0x<sig>", "pool": "0x…",
@@ -147,6 +147,8 @@ seller's own health probes to a worker itself. A probe it has no free worker
 for, because every worker for the model is serving buyers, is answered `503`
 with `x-antseed-provider-busy: 1`, which the seller's health checker takes as
 inconclusive rather than as the model failing.
+A buyer with no sealed Spark reference also sends `policy.proofs: ["apple-mda"]`,
+so the pool offers it only workers whose proof type it can verify.
 
 ## Request envelope
 
@@ -1320,7 +1322,8 @@ refused. Listing a chip says the checker knows it is soldered into a Spark.
 
 **No record is published yet.** The file is empty until real records exist, so
 with no configuration a pool admits no sealed Spark and a buyer encrypts to
-none. The CLI and desktop buyers use only the published records.
+none. A CLI buyer, the desktop's included, adds its own with
+`buyer.colonyPoolSealedSparksFile` in the config it loads.
 
 **A reference for two Sparks** describes the head, which alone answers buyers,
 and rests on the head's measured code to check the second machine. It is sound

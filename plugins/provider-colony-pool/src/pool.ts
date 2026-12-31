@@ -396,6 +396,8 @@ interface ConnectedWorker {
 export interface AssignPolicy {
   /** Worker addresses, lowercase. */
   workers?: ReadonlySet<string>;
+  /** Proof types the buyer can verify. */
+  proofs?: ReadonlySet<string>;
 }
 
 export interface WorkerSummary {
@@ -829,6 +831,7 @@ export class ColonyPool {
   /** Whether `worker` is one the buyer's assignment policy accepts (what the pool can see of it). */
   private meetsPolicy(worker: ConnectedWorker, policy: AssignPolicy): boolean {
     if (policy.workers && !policy.workers.has(worker.address)) return false;
+    if (policy.proofs && !policy.proofs.has(worker.proof.type)) return false;
     return true;
   }
 
