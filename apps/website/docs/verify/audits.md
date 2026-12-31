@@ -151,7 +151,7 @@ A billing check flag means the seller bills a conversation beyond what was sent 
 
 ### Following a run
 
-`antseed verifier status` shows a running audit from another terminal. When a run finishes it prints its run ID, an HTML report per model and the epoch overview.
+`antseed verifier status` shows a running audit from another terminal. When a run stops before auditing (a deposit shortfall, a buyer cap that is too low, an outdated CLI), the command prints why and keeps it in the daily [log](/docs/verify#logs); `verifier status` still shows the run before it. If the run updates `health.json` (see [Keeping a verifier running](#keeping-a-verifier-running)), a gateway on the same host also shows the kind of problem on its **Alerts** page. When a run finishes it prints its run ID, an HTML report per model and the epoch overview.
 
 ### The epoch overview
 
@@ -470,6 +470,7 @@ Every tick runs `verifier run` (your models, plus the confirmations you're respo
 - Only one `watch` runs per data dir. Run it under systemd, pm2 or tmux to keep it up.
 - Audits need the receipts that sellers sign and the buyer keeps in `verification.db`. When that database is damaged or can't be written, the buyer says so once and refuses audit requests before a seller is asked or paid; other requests go on. `verifier run` checks it at the start and stops with the same message, also in the middle of a run, and no seller is blamed. Check the disk space first. If the file is damaged, stop the buyer, move `verification.db`, `verification.db-wal` and `verification.db-shm` out of its data directory, and start the buyer again.
 - If the chain can't be read when a tick starts (a short RPC outage), the tick audits nothing, says so, and the next tick tries again. Nothing is lost. If it keeps happening, check `payments.crypto.rpcUrl` and add `payments.crypto.fallbackRpcUrls`.
+- `watch`, and `run`, `exchange` and `submit` without options that narrow them, write a small status snapshot to `<evidenceDir>/health.json`. A `run` by hand for one model or with `--all`, `--peer`, `--resume-run`, `--auditor` or `--no-confirm`, and a `submit` by hand with `--dry-run`, `--run-id`, `--auditor` or `--keystore`, or an `exchange` by hand with `--keystore`, do not report how they went there, so they never replace `watch`'s status. Models such a command sends stay listed there as not submitted until the next `watch` tick or plain `submit`. If a gateway runs on the same host (in the same data directory, or with `ANTSEED_VERIFIER_DATA_DIR`), its **Alerts** page reads that file to show verifier status and send webhook, Telegram or email alerts when `watch` stops, deposits or ETH run short, runs, exchanges or submits fail, or a deadline is close. See [Verifier alerts](/docs/gateway/alerts#verifier-alerts).
 
 ## Running again in the same epoch
 

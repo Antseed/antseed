@@ -608,3 +608,17 @@ test('a FLIPS probe value that cannot be read is no probe, with the reason, and 
   assert.deepEqual(parseFlipsProbe('{"stage":"confirm","followUpFirstFlags":true}'), { probe: { stage: 'confirm', followUpFirstFlags: true }, problem: null })
   assert.deepEqual(parseFlipsProbe('{"pairs":[["amber","basin"],["dune","ember"]]}').probe, { pairs: [['amber', 'basin'], ['dune', 'ember']] })
 })
+
+test('only standard unscoped runs or watch child runs record shared verifier health', async () => {
+  const { shouldRecordRunHealth } = await import('./run.js')
+
+  assert.equal(shouldRecordRunHealth({}), true)
+  assert.equal(shouldRecordRunHealth({ fromWatch: true, auditor: '0x1', confirm: false }), true)
+  assert.equal(shouldRecordRunHealth({ modelValue: 'model-a' }), false)
+  assert.equal(shouldRecordRunHealth({ all: true }), false)
+  assert.equal(shouldRecordRunHealth({ peer: '0xpeer' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun' }), false)
+  assert.equal(shouldRecordRunHealth({ resumeRun: '0xrun', fromWatch: true }), false)
+  assert.equal(shouldRecordRunHealth({ auditor: '0x1' }), false)
+  assert.equal(shouldRecordRunHealth({ confirm: false }), false)
+})

@@ -150,7 +150,7 @@ export async function sendBilling(input: {
   try {
     await billing.simulateSubmit(auditor, audits)
   } catch (error) {
-    throw new Error(`submitBillingAudits would revert: ${revertReason(error, (e) => billing.errorName(e))}`)
+    throw new Error(`submitBillingAudits would revert: ${revertReason(error, (e) => billing.errorName(e))}`, { cause: error })
   }
   const sent = await billing.submitBillingAudits(input.signer, audits)
   return { transactionHash: sent.hash, blockNumber: sent.blockNumber }

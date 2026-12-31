@@ -29,6 +29,25 @@ test('a seller without a payment channel waits until its reserve is free, and on
   assert.match(said[1]!, /go on/)
 })
 
+test('a pause is told with what is missing, looked after at every check, and over only once the deposit was read again', async () => {
+  const deposit = { availableUsdc: 0n, lockedUsdc: 0n, openChannels: new Set<string>() }
+  const told: Array<string | null> = []
+  let looks = 0
+  let checks = 0
+  const pausing = (read: () => Promise<BuyerDeposit>) => new DepositGate({
+    reserveUsdc: RESERVE, say: () => undefined, isOver: async () => false, sleepFn: async () => { checks += 1 },
+    deposit: read, openChannels: async () => new Set(), onPause: async (missing) => { told.push(missing) }, whilePaused: () => { looks += 1 },
+  })
+  await pausing(async () => ({ ...deposit, availableUsdc: checks < 2 ? 0n : RESERVE })).run('aa', async () => undefined)
+  assert.equal(looks, 2)
+  assert.match(told[0]!, /must be free/)
+  assert.deepEqual(told.slice(1), [null])
+  checks = 0
+  told.length = 0
+  await pausing(async () => { if (checks > 0) throw new Error('rpc'); return deposit }).run('aa', async () => undefined)
+  assert.equal(told.length, 1, 'a chain that cannot be read proves no deposit')
+})
+
 test('audits that start together do not count on the same free money', async () => {
   const deposit = { availableUsdc: RESERVE, lockedUsdc: 0n, openChannels: new Set<string>() }
   let finishFirst!: () => void

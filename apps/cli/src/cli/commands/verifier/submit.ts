@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import chalk from 'chalk'
 import pkg from '../../../../package.json' with { type: 'json' }
+import { isVerifierWatchChild, verifierEvidenceDir } from '../../../verifier/health.js'
 import { requireCurrentVerifier } from '../../../verifier/release-check.js'
 import type { Command } from 'commander'
 import { getAddress } from 'ethers'
@@ -11,9 +12,10 @@ import { testPublicationFor } from '../../../verifier/test-publication.js'
 import { verifierTestTiming } from './run.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
 import { prepareV2Submission, submitV2 } from './submit-v2.js'
-import { resolveAuditorSigner } from './auditor-identity.js'
+import { resolveAuditorSigner, signerAddressWithoutUnlock } from './auditor-identity.js'
 import { parseIpfsGateway } from './ipfs-gateway.js'
 import { getGlobalOptions } from '../types.js'
+import { recheckStuckSubmit, recordSendHealth, recordSubmitCatch, reportSigner, shouldRecordSubmitHealth, SubmissionCancelledError, type SendHealth } from './submit-health.js'
 import {
   waitForSubmitLock,
   type PublicationTarget,
@@ -30,12 +32,16 @@ export {
   RunInProgressError,
   sendModelAudits,
   validateRunEpoch,
-  warnUnsentPreviousEpoch,
   type EpochWindow,
   type PublicationTarget,
   type SendLoopDeps,
   type SendLoopTally,
 } from './submit-workflow.js'
+export { warnUnsentPreviousEpoch } from '../../../verifier/health.js'
+export {
+  applyNothingToSend, applySendTallyToReport, confirmationsHeldForRecheck, everythingOnChain, modelsHeldBack, recheckStuckSubmitOnIdle,
+  recordSubmitCatch, shouldRecordSubmitHealth, SubmissionCancelledError, unsubmittedModelsFor,
+} from './submit-health.js'
 
 interface SubmitOptions {
   runId?: string
@@ -62,9 +68,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore (e.g. a Foundry keystore) instead of verifier.keystore or the data-dir identity; the password is asked on the terminal')
     .option('--skip-version-check', 'submit even if the latest release audits differently from this CLI, or the check cannot be made')
-    .action(async (options: SubmitOptions, command: Command) => {
-      const globalOptions = getGlobalOptions(command)
-      const config = await loadConfig(globalOptions.config)
+    .action(withSubmitHealth(async (options, context) => {
+      const { globalOptions, config, evidenceDir, report } = context
       // Audits from a CLI that audits differently from the latest release are not submitted.
       await requireCurrentVerifier({
         command: 'submit',
@@ -76,7 +81,6 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       // A dry run on a local fork may wait less than the rules (`verifier.testTiming`, refused off a local RPC), before the submit lock.
       const rpcOverride = options.rpcUrl ? String(options.rpcUrl) : undefined
       const testTiming = verifierTestTiming(config, rpcOverride)
-      const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
       // One submit or exchange per data dir at a time: the ledger is read once and rewritten after every model, so a
       // submit by hand next to `verifier watch`'s would lose updates and could send a model twice.
@@ -88,6 +92,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
             + 'The next `antseed verifier submit` or watch tick tries again.',
           ))
           process.exitCode = 1
+          report.skipped = true
           return
         }
         process.once('exit', () => lock.releaseSync())
@@ -98,15 +103,22 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       await suite.assertWiring()
       // Check for completed runs before unlocking a keystore or requiring PINATA_JWT so an idle submit returns cleanly.
       const { window, submission } = await prepareV2Submission({
-        suite, evidenceDir, testTiming, ...(options.runId ? { runId: options.runId } : {}),
+        suite, evidenceDir, testTiming, report, ...(options.runId ? { runId: options.runId } : {}),
       })
       if (!submission) {
         console.log(chalk.dim('Nothing to submit: no verifier run completed this epoch yet.'))
+        report.unsubmittedModels = []
+        report.idle = true
+        // Warns a new auditor about missing ETH before the first submit fails.
+        const idleSigner = await signerAddressWithoutUnlock({ config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore }).catch(() => null)
+        if (idleSigner) reportSigner(context, suite, idleSigner)
+        await recheckStuckSubmit(evidenceDir, report, suite)
         return
       }
-      const { wallet: signer, address } = options.auditor
-        ? { wallet: null, address: getAddress(options.auditor) }
+      const { wallet: signer, address, source } = options.auditor
+        ? { wallet: null, address: getAddress(options.auditor), source: 'flag' as const }
         : await resolveAuditorSigner({ config: config.verifier, dataDir: globalOptions.dataDir, keystoreFlag: options.keystore })
+      reportSigner(context, suite, { address, source })
       const testPublication = config.verifier?.testPublication
         ? testPublicationFor(config.verifier.testPublication, requireCryptoConfig(config, overrides).rpcUrl)
         : null
@@ -121,6 +133,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const outcome = await submitV2({
         config, suite, evidenceDir, banksDir, dataDir: globalOptions.dataDir, address, signer, testTiming, target,
         prefetched: { window, submission },
+        health: context,
         // A run submitted by itself is sent as it is.
         channel: options.runId ? null : await loadChannelView({ suite, config: config.verifier, dataDir: globalOptions.dataDir, epoch: window.epoch, auditor: address }),
         ...(rpcOverride ? { rpcUrl: rpcOverride } : {}),
@@ -139,7 +152,40 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       }
       console.log(`  Results left out: ${outcome.dropped.length}`)
       if (tallies.some(([, tally]) => tally.failed > 0 || tally.rerun > 0)) process.exitCode = 1
-    })
+    }))
+}
+
+interface SubmitHealthContext extends SendHealth {
+  globalOptions: ReturnType<typeof getGlobalOptions>
+  config: Awaited<ReturnType<typeof loadConfig>>
+  evidenceDir: string
+}
+
+/** Runs a submit and records how it went in the health snapshot when eligible (`shouldRecordSubmitHealth`). */
+function withSubmitHealth(
+  submit: (options: SubmitOptions, context: SubmitHealthContext) => Promise<void>,
+): (options: SubmitOptions, command: Command) => Promise<void> {
+  return async (options, command) => {
+    const recordsHealth = shouldRecordSubmitHealth({ ...options, fromWatch: isVerifierWatchChild() })
+    const report: SendHealth['report'] = { errors: [], skipped: !recordsHealth }
+    const globalOptions = getGlobalOptions(command)
+    let evidenceDir = verifierEvidenceDir(undefined, globalOptions.dataDir)
+    let context: SubmitHealthContext | undefined
+    try {
+      const config = await loadConfig(globalOptions.config)
+      evidenceDir = verifierEvidenceDir(config.verifier, globalOptions.dataDir)
+      context = { globalOptions, config, evidenceDir, report }
+      await submit(options, context)
+    } catch (error) {
+      recordSubmitCatch(report, error)
+      throw error
+    } finally {
+      // A manual submit that did nothing leaves `submit.at` alone: a newer one would hide a crash of the watch's submit.
+      if (recordsHealth && (!report.skipped || isVerifierWatchChild())) {
+        await recordSendHealth(evidenceDir, context ?? { report })
+      }
+    }
+  }
 }
 
 async function confirmSubmission(count: number): Promise<void> {
@@ -149,7 +195,7 @@ async function confirmSubmission(count: number): Promise<void> {
   const prompt = createInterface({ input: process.stdin, output: process.stdout })
   try {
     const answer = await prompt.question(`Submit ${count} model audit transaction(s)? [y/N] `)
-    if (!['y', 'yes'].includes(answer.trim().toLowerCase())) throw new Error('submission cancelled')
+    if (!['y', 'yes'].includes(answer.trim().toLowerCase())) throw new SubmissionCancelledError()
   } finally {
     prompt.close()
   }

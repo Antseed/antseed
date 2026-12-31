@@ -1,6 +1,5 @@
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
-import { join } from 'node:path'
 import chalk from 'chalk'
 import { loadConfig } from '../../../config/loader.js'
 import { acquirePidFileLock } from '../../../verifier/atomic-files.js'
@@ -14,6 +13,7 @@ import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, valida
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import { asError } from '../../../verifier/utils.js'
+import { recordStepExit, updateVerifierHealth, VERIFIER_WATCH_ENV, verifierEvidenceDir, verifierWatchLockPath, type WatchHealth } from '../../../verifier/health.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 
 /** Besides its own options, `watch` takes `run`'s tuning options (`RUN_TUNING_OPTIONS`) for every tick's run. */
@@ -103,6 +103,8 @@ export async function runWatchLoop(input: {
   now?: () => Date
   /** How long to wait before the next tick; default `intervalMs` (see `nextWatchTickDelayMs`). */
   nextDelayMs?: () => Promise<number>
+  /** Called before each tick's steps and after them. */
+  onTick?: (phase: 'started' | 'finished', tick: number) => Promise<void>
 }): Promise<{ ticks: number; failed: WatchStep[] }> {
   const now = input.now ?? (() => new Date())
   let ticks = 0
@@ -111,6 +113,7 @@ export async function runWatchLoop(input: {
     ticks += 1
     failed = []
     input.log(chalk.bold(`\n[${now().toISOString()}] verifier watch: tick ${ticks}`))
+    await input.onTick?.('started', ticks)
     for (const step of input.steps ?? (['run', 'submit'] as const)) {
       if (input.signal.aborted) break
       const code = await input.step(step)
@@ -121,6 +124,7 @@ export async function runWatchLoop(input: {
           : `verifier ${step} exited with ${code}; the next tick retries what is left`))
       }
     }
+    await input.onTick?.('finished', ticks)
     if (input.once || input.signal.aborted) break
     const delayMs = input.nextDelayMs ? await input.nextDelayMs() : input.intervalMs
     input.log(chalk.dim(delayMs < input.intervalMs
@@ -235,8 +239,8 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       // tick, unless both the run's chain RPC and the submit's (`--rpc-url`) are on this machine.
       const testTiming = verifierTestTiming(config)
       if (options.submit !== false && options.rpcUrl) verifierTestTiming(config, options.rpcUrl)
-      const env = { ...process.env }
       const submits = options.submit !== false
+      const env: NodeJS.ProcessEnv = { ...process.env, [VERIFIER_WATCH_ENV]: submits ? '1' : 'no-submit' }
       // With --no-submit no tick signs, so no tick's run gets a password to unlock anything with.
       if (!submits) delete env['ANTSEED_KEYSTORE_PASSWORD']
       // Every tick signs in a child process, which has no terminal to ask on, so ask once here.
@@ -256,8 +260,8 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       if (auditor && !options.auditor) console.log(chalk.dim(`Auditing as ${auditor}, the address of ${options.keystore}`))
       const stepOptions: WatchOptions = { ...options, auditor }
       const channel = submits && channelEnabled(config.verifier)
-      const evidenceDir = config.verifier?.evidenceDir ?? join(globals.dataDir, 'verifier', 'evidence')
-      const lock = await acquirePidFileLock(join(evidenceDir, '.watch.lock'))
+      const evidenceDir = verifierEvidenceDir(config.verifier, globals.dataDir)
+      const lock = await acquirePidFileLock(verifierWatchLockPath(evidenceDir))
       const controller = new AbortController()
       const exchanger = new Exchanger(stepOptions, globals, { listen: true, signal: controller.signal })
       const children = new Set<ReturnType<typeof spawn>>()
@@ -269,7 +273,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
         void exchanger.close()
         for (const child of children) child.kill(signal)
       }
-      const spawnStep = (step: Exclude<WatchStep, 'exchange'>) => new Promise<number>((resolve) => {
+      const runChild = (step: Exclude<WatchStep, 'exchange'>) => new Promise<number>((resolve) => {
         console.log(chalk.cyan(`$ antseed verifier ${step}`))
         const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...watchStepArgs(step, globals, stepOptions)], {
           env,
@@ -286,6 +290,12 @@ export function registerVerifierWatchCommand(verifier: Command): void {
           resolve(code ?? (signal ? 1 : 0))
         })
       })
+      const spawnStep = async (step: Exclude<WatchStep, 'exchange'>): Promise<number> => {
+        const stepStartedAt = Date.now()
+        const code = await runChild(step)
+        if (!controller.signal.aborted) await recordStepExit(evidenceDir, step, code, stepStartedAt)
+        return code
+      }
       const exchange = async (): Promise<number> => {
         console.log(chalk.cyan('verifier exchange'))
         try {
@@ -304,7 +314,14 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       }
       process.on('SIGINT', stop)
       process.on('SIGTERM', stop)
+      const startedAt = Date.now()
+      const health: WatchHealth = {
+        pid: process.pid, intervalMs, startedAt, lastTickStartedAt: startedAt, lastTickFinishedAt: null, tickCount: 0,
+        ...(options.once ? { once: true } : {}),
+      }
+      const recordHealth = () => updateVerifierHealth(evidenceDir, () => ({ watch: health }))
       try {
+        await recordHealth()
         console.log(chalk.cyan(
           options.once ? 'verifier watch: one tick' : `verifier watch: a tick every ${Math.round(intervalMs / 60_000)} minute(s); stop with Ctrl-C`,
         ))
@@ -336,6 +353,11 @@ export function registerVerifierWatchCommand(verifier: Command): void {
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,
+          onTick: async (phase, tick) => {
+            if (phase === 'started') Object.assign(health, { lastTickStartedAt: Date.now(), lastProgressAt: null, tickCount: tick })
+            else health.lastTickFinishedAt = Date.now()
+            await recordHealth()
+          },
           nextDelayMs: () => untilNext(intervalMs),
           step,
         })

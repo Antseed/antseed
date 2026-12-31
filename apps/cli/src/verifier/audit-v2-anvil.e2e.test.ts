@@ -2145,7 +2145,7 @@ async function billingReplacementScenario(world: ModulesWorld): Promise<void> {
 
   const planned = async (auditor: Auditor) => {
     const config = await loadConfig(auditor.configPath)
-    const targets = await loadRunConfirmations({
+    const { targets } = await loadRunConfirmations({
       config, dataDir: auditor.dataDir, models: [MODEL], now: await chainTime(provider),
       epochWindow: { epoch: epoch.toString(), startedAt: epochStart(epoch), endsAt: epochStart(epoch + 1n), source: 'onchain' },
     })
@@ -2318,11 +2318,11 @@ async function askedToConfirm(world: World, auditor: Auditor): Promise<string[]>
 
 /** What it is asked about each of them, by agent id. */
 async function confirmationsOf(world: World, auditor: Auditor) {
-  const confirmations = await loadRunConfirmations({
+  const { targets } = await loadRunConfirmations({
     config: await loadConfig(auditor.configPath), dataDir: auditor.dataDir, models: [MODEL], now: await chainTime(world.provider),
     epochWindow: { source: 'onchain', epoch: String(EPOCH), startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
   })
-  return confirmations.get(MODEL) ?? new Map<string, never>()
+  return targets.get(MODEL) ?? new Map<string, never>()
 }
 
 function storeOf(world: World, auditor: Auditor): Promise<ChannelStore> {
@@ -2355,7 +2355,7 @@ function localChannel(world: World): LocalChannel {
       config: await loadConfig(auditor.configPath), suite: world.suite, signer: auditor.wallet, auditor: auditor.wallet.address, now,
       window: { epoch: EPOCH, startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
       dataDir: auditor.dataDir, evidenceDir: auditor.evidenceDir, banksDir: auditor.banksDir,
-      target: { kind: 'pinata', jwt: 'test-pinata-jwt' }, testTiming: null, own: own(auditor), ownDirectory, save: async () => {},
+      target: { kind: 'pinata', jwt: 'test-pinata-jwt' }, testTiming: null, health: { report: { errors: [] } }, own: own(auditor), ownDirectory, save: async () => {},
       share: async () => {
         const at = await now()
         for (const held of own(auditor).audits) if (!held.shared) Object.assign(held, { shared: true, audit: { ...held.audit, finishedAt: at } })
@@ -2374,7 +2374,7 @@ function localChannel(world: World): LocalChannel {
         const sharedAt = Object.fromEntries([...owns.values()].flatMap(({ audits }) => audits.map(({ audit }) => [audit.evidenceHash, audit.finishedAt])))
         return channelView(own(auditor), { version: 1, epoch: Number(EPOCH), posts, publicKeys: {}, addresses: {}, sealed: {}, sharedAt }, at)
       },
-      unshared: [], billingWithDiff: [], workingModels: async () => new Set(),
+      unshared: [], billingWithDiff: [], unsubmitted: [], workingModels: async () => new Set(),
       ...overrides,
     }
     const modules = world.suite.billing ? [kbfExchange, billingExchange] : [kbfExchange]
