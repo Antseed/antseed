@@ -28,10 +28,10 @@ export interface PaymentWiring {
  * same way it already refuses one when started with no RPC endpoint at all.
  * Returns `options` unchanged when `ramOnly` is false.
  */
-export function applyRamOnly<T extends PaymentWiring>(options: T, ramOnly: boolean): T {
+export function applyRamOnly<T extends PaymentWiring>(options: T, ramOnly: boolean): Omit<T, keyof PaymentWiring> {
   if (!ramOnly) return options;
   const { channelVerifier: _channelVerifier, channelsDomain: _channelsDomain, poolCredit: _poolCredit, poolCode: _poolCode, ...rest } = options;
-  return rest as T;
+  return rest;
 }
 
 /**

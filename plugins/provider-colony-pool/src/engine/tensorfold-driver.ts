@@ -1,46 +1,35 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
-import { accessSync, constants as fsConstants, createReadStream, createWriteStream, existsSync, mkdirSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
-import { delimiter as pathDelimiter, dirname, join as pathJoin, resolve as pathResolve } from 'node:path';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, statSync } from 'node:fs';
+import { rm, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join as pathJoin } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { resolveExecutablePath } from '@antseed/provider-core';
 import { probeCapabilities, type EngineCapabilities } from './capabilities.js';
-import { assertOwnerOnlySocket, createUnixSocketHttpBridge, waitForUnixSocket, type UnixSocketHttpBridge } from './unix-socket.js';
+import { createUnixSocketHttpBridge, waitForOwnerOnlySocket, type UnixSocketHttpBridge } from './unix-socket.js';
 
 /** The header the bridge requires on every request, so only this process (which alone knows the per-start token) can reach the engine through it. */
 export const BRIDGE_AUTH_HEADER = 'x-colony-engine-bridge-token';
 
+/** Owner-only: readable, writable and (for a directory) listable by its owner alone, no group or other access. */
+const OWNER_ONLY_DIR_MODE = 0o700;
+
 /**
  * Resolves `command` to one absolute path: the same file `child_process.spawn`
- * would run. A path containing a separator resolves relative to the current
- * working directory, same as `spawn` already does for one; a bare name (no
- * separator) is looked up on `PATH`, the same lookup `spawn` itself performs
- * for one. Hashing `command` as a bare filesystem path (relative to the
+ * would run. Hashing `command` as a bare filesystem path (relative to the
  * working directory) while `spawn` searches `PATH` for the very same bare
  * name can verify one file and run a different one found earlier on `PATH`
  * with the same name; resolving once, the same way `spawn` would, and using
  * that exact path as the one source `start()` reads to stage and hash,
- * closes that gap.
+ * closes that gap. Throws when a bare name is not found on `PATH`.
  */
 export function resolveBinaryPath(command: string): string {
-  if (command.includes('/') || command.includes('\\')) return pathResolve(command);
-  const pathEnv = process.env['PATH'] ?? '';
-  const extensions = process.platform === 'win32' ? (process.env['PATHEXT'] ?? '.EXE;.CMD;.BAT;.COM').split(';') : [''];
-  for (const dir of pathEnv.split(pathDelimiter)) {
-    if (!dir) continue;
-    for (const ext of extensions) {
-      const candidate = pathJoin(dir, `${command}${ext}`);
-      try {
-        accessSync(candidate, fsConstants.X_OK);
-        return candidate;
-      } catch {
-        // Try the next directory.
-      }
-    }
-  }
-  throw new Error(`${command} was not found on PATH`);
+  const resolved = resolveExecutablePath(command);
+  if (resolved === null) throw new Error(`${command} was not found on PATH`);
+  return resolved;
 }
 
 /** The SHA-256 of a file's bytes, lowercase hex. */
@@ -63,12 +52,37 @@ function normalizeSha256Hex(expectedSha256Hex: string): string {
 /**
  * Throws unless `binaryPath`'s SHA-256 equals `expectedSha256Hex`
  * (case-insensitive hex): the engine runs decrypted prompts, so this worker
- * never execs one whose bytes it did not pin itself.
+ * never execs one whose bytes it did not pin itself. A narrower unit check
+ * than what `start()` itself does: exported for its own direct tests below,
+ * it reads `binaryPath` straight (the original, not a staged copy), so it
+ * does not exercise the staging-and-spawn path `start()` actually runs on;
+ * that path has its own tests (the TOCTOU and staged-directory tests).
  */
 export async function verifyBinary(binaryPath: string, expectedSha256Hex: string): Promise<void> {
   const expected = normalizeSha256Hex(expectedSha256Hex);
   const actual = await sha256File(binaryPath);
   if (actual !== expected) throw new Error(`Refusing to run ${binaryPath}: its SHA-256 is ${actual}, not the pinned ${expected}`);
+}
+
+/**
+ * A fresh, owner-only directory under the system's trusted temp root
+ * (`os.tmpdir()`), for the verified binary copy alone, never a directory a
+ * caller supplied for anything else (its socket, its key file): an existing
+ * directory a caller named for another purpose may be one this worker does
+ * not own and cannot make private (`mkdirSync`'s `mode` has no effect on a
+ * directory that already exists), so the file's own `0700` permission alone
+ * would be protecting its *contents*, not the directory entry pointing at it,
+ * which another user able to write that directory could still replace.
+ * `mkdtempSync` instead creates a brand new directory, with an unpredictable
+ * name and (per POSIX `mkdtemp`) owner-only permissions from the moment it
+ * exists; the mode is still asserted explicitly below, rather than trusted
+ * blindly, in case a platform's `mkdtemp` ever defaults to something wider.
+ */
+function createPrivateStagingDir(): string {
+  const dir = mkdtempSync(pathJoin(tmpdir(), 'colony-pool-tensorfold-'));
+  const mode = statSync(dir).mode & 0o777;
+  if (mode !== OWNER_ONLY_DIR_MODE) throw new Error(`Refusing to stage into ${dir}: its permissions are ${mode.toString(8)}, not owner-only (0700)`);
+  return dir;
 }
 
 /**
@@ -123,9 +137,11 @@ export interface TensorFoldEngineOptions {
    */
   socketPath?: string;
   /**
-   * Directory the generated socket and the staged, verified binary copy live
-   * in; created with mode `0700`. Defaults to `socketPath`'s own directory
-   * when `socketPath` is given; required when it is not.
+   * Directory the generated socket lives in (never the staged, verified
+   * binary copy, which always stages into its own private directory under
+   * the system temp root, regardless of this option); created with mode
+   * `0700`. Defaults to `socketPath`'s own directory when `socketPath` is
+   * given; required when it is not.
    */
   socketDir?: string;
   /** Extra `serve` flags, e.g. `--context 8192`, `--name local-model`. */
@@ -160,7 +176,7 @@ export class TensorFoldEngine {
     private readonly bridge: UnixSocketHttpBridge,
     readonly socketPath: string,
     private readonly bridgeToken: string,
-    private readonly stagedBinaryPath: string,
+    private readonly stagingDir: string,
   ) {}
 
   /** The loopback origin a `PoolWorker` can use as its `baseUrl`. */
@@ -184,24 +200,33 @@ export class TensorFoldEngine {
     if (opts.socketPath === undefined && opts.socketDir === undefined) {
       throw new Error('TensorFoldEngine.start needs socketPath, socketDir, or both');
     }
-    // The default socket (and the staged binary copy) sit next to the worker's key file, whose
-    // directory this call may be the first thing to need: a fresh install must not fail here for
-    // a directory that simply does not exist yet.
+    // The default (generated) socket sits next to the worker's key file, whose directory this
+    // call may be the first thing to need: a fresh install must not fail here for a directory
+    // that simply does not exist yet. The staged, verified binary copy never shares that
+    // directory (see createPrivateStagingDir): a caller-named directory, existing or not, is not
+    // one this process can guarantee is private, since mkdirSync's mode has no effect on a
+    // directory that already exists.
     const socketDir = opts.socketDir ?? dirname(opts.socketPath!);
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
     const sourcePath = resolveBinaryPath(opts.binaryPath);
-    const stagedBinaryPath = await stageVerifiedBinary(sourcePath, opts.expectedSha256, socketDir);
+    const stagingDir = createPrivateStagingDir();
     let socketPath: string;
-    if (opts.socketPath !== undefined) {
-      if (existsSync(opts.socketPath)) {
-        await unlink(stagedBinaryPath).catch(() => {});
-        throw new Error(`Refusing to start: ${opts.socketPath} already exists; remove it, or omit --tensorfold-socket to use a generated path`);
+    let stagedBinaryPath: string;
+    try {
+      stagedBinaryPath = await stageVerifiedBinary(sourcePath, opts.expectedSha256, stagingDir);
+      if (opts.socketPath !== undefined) {
+        if (existsSync(opts.socketPath)) {
+          throw new Error(`Refusing to start: ${opts.socketPath} already exists; remove it, or omit --tensorfold-socket to use a generated path`);
+        }
+        socketPath = opts.socketPath;
+      } else {
+        // A fresh name every start: a leftover socket from a previous, uncleanly-stopped run uses a
+        // different name and can never be mistaken for this launch's own.
+        socketPath = pathJoin(socketDir, `engine-${randomBytes(6).toString('hex')}.sock`);
       }
-      socketPath = opts.socketPath;
-    } else {
-      // A fresh name every start: a leftover socket from a previous, uncleanly-stopped run uses a
-      // different name and can never be mistaken for this launch's own.
-      socketPath = pathJoin(socketDir, `engine-${randomBytes(6).toString('hex')}.sock`);
+    } catch (err) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
     }
     const args = ['serve', opts.model, '--unix-socket', socketPath, ...(opts.extraArgs ?? [])];
     const child = spawn(stagedBinaryPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -215,33 +240,29 @@ export class TensorFoldEngine {
     const cleanupFailedStart = async (): Promise<void> => {
       child.kill('SIGKILL');
       await unlink(socketPath).catch(() => {});
-      await unlink(stagedBinaryPath).catch(() => {});
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     };
-    try {
-      await Promise.race([waitForUnixSocket(socketPath, opts.startupTimeoutMs ?? 30_000), exited]);
-      assertOwnerOnlySocket(socketPath);
-    } catch (err) {
-      await cleanupFailedStart();
-      throw err;
-    }
-    const bridgeToken = randomBytes(32).toString('hex');
+    // One cleanup path, not two: waiting for the socket and creating the bridge over it are two
+    // steps of the same startup, and a failure at either leaves the same things behind to remove.
     let bridge: UnixSocketHttpBridge;
     try {
+      await Promise.race([waitForOwnerOnlySocket(socketPath, opts.startupTimeoutMs ?? 30_000), exited]);
+      const bridgeToken = randomBytes(32).toString('hex');
       bridge = await createUnixSocketHttpBridge(socketPath, { requiredHeader: { name: BRIDGE_AUTH_HEADER, value: bridgeToken } });
+      const engine = new TensorFoldEngine(child, bridge, socketPath, bridgeToken, stagingDir);
+      // From here, an exit the engine did not ask for itself (a crash, an OOM kill) is reported so a
+      // caller can withdraw whatever it was advertising; `stopped` is already true by the time a
+      // deliberate `stop()` lets the child actually exit, so that path never reaches this branch.
+      child.on('exit', (code, signal) => {
+        if (engine.stopped) return;
+        const err = new Error(`tensorfold-native exited unexpectedly (code ${code ?? 'null'}, signal ${signal ?? 'null'})`);
+        void engine.stop().finally(() => opts.onUnexpectedExit?.(err));
+      });
+      return engine;
     } catch (err) {
       await cleanupFailedStart();
       throw err;
     }
-    const engine = new TensorFoldEngine(child, bridge, socketPath, bridgeToken, stagedBinaryPath);
-    // From here, an exit the engine did not ask for itself (a crash, an OOM kill) is reported so a
-    // caller can withdraw whatever it was advertising; `stopped` is already true by the time a
-    // deliberate `stop()` lets the child actually exit, so that path never reaches this branch.
-    child.on('exit', (code, signal) => {
-      if (engine.stopped) return;
-      const err = new Error(`tensorfold-native exited unexpectedly (code ${code ?? 'null'}, signal ${signal ?? 'null'})`);
-      void engine.stop().finally(() => opts.onUnexpectedExit?.(err));
-    });
-    return engine;
   }
 
   capabilities(timeoutMs?: number): Promise<EngineCapabilities> {
@@ -266,6 +287,6 @@ export class TensorFoldEngine {
       });
     }
     await unlink(this.socketPath).catch(() => {});
-    await unlink(this.stagedBinaryPath).catch(() => {});
+    await rm(this.stagingDir, { recursive: true, force: true }).catch(() => {});
   }
 }

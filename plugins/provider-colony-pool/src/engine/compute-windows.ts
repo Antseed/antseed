@@ -76,20 +76,33 @@ export function isWithinWindows(windows: readonly ComputeWindow[], at: Date): bo
   return windows.some((w) => (w.days === undefined || w.days.includes(day)) && minute >= w.startMinute && minute < w.endMinute);
 }
 
-/** The next minute-of-day, with its day, that could change `isWithinWindows`'s answer; null for no windows at all. */
-function minutesUntilNextEdge(windows: readonly ComputeWindow[], at: Date): number | null {
+/**
+ * Milliseconds until the next real instant that could change
+ * `isWithinWindows`'s answer; null for no windows at all. Built from actual
+ * `Date` arithmetic (a candidate instant's timestamp minus `at`'s), never a
+ * flat `offset * MINUTES_PER_DAY + edge` minute count: that arithmetic
+ * assumes every day has exactly 1,440 real minutes, which a daylight-saving
+ * transition day does not (23 or 25 real hours, not 24). On a spring-forward
+ * day, a window like `00:00-04:00` evaluated at local midnight would compute
+ * a 4-hour timeout by that count while the wall clock only takes 3 real
+ * elapsed hours to reach 04:00, leaving the worker serving an hour past its
+ * configured close; passing each candidate's actual local wall-clock fields
+ * to the `Date` constructor lets the platform's own timezone rules place it
+ * at the correct real instant, DST included, so the real elapsed
+ * milliseconds are always correct regardless of what the day in between does.
+ */
+function msUntilNextEdge(windows: readonly ComputeWindow[], at: Date): number | null {
   if (windows.length === 0) return null;
-  const day = at.getDay();
-  const minute = at.getHours() * 60 + at.getMinutes() + at.getSeconds() / 60 + at.getMilliseconds() / 60_000;
   let best: number | null = null;
-  for (let offset = 0; offset <= 7; offset += 1) {
-    const d = (day + offset) % 7;
+  for (let offsetDays = 0; offsetDays <= 7; offsetDays += 1) {
     for (const w of windows) {
-      if (w.days !== undefined && !w.days.includes(d)) continue;
-      for (const edge of [w.startMinute, w.endMinute]) {
-        const atMinute = offset * MINUTES_PER_DAY + edge;
-        const delta = atMinute - minute;
-        if (delta > 1e-9 && (best === null || delta < best)) best = delta;
+      for (const edgeMinute of [w.startMinute, w.endMinute]) {
+        // Date normalizes an out-of-range day-of-month or a minute above 59 by rolling into the
+        // next month or hour itself, DST included: this is a real instant, not minute arithmetic.
+        const candidate = new Date(at.getFullYear(), at.getMonth(), at.getDate() + offsetDays, 0, edgeMinute, 0, 0);
+        if (w.days !== undefined && !w.days.includes(candidate.getDay())) continue;
+        const delta = candidate.getTime() - at.getTime();
+        if (delta > 0 && (best === null || delta < best)) best = delta;
       }
     }
   }
@@ -187,12 +200,13 @@ export class ComputeWindowScheduler {
   private armTimer(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    const minutesToEdge = minutesUntilNextEdge(this.opts.windows, this.clock());
-    if (minutesToEdge === null) return; // no windows at all: the answer can never change
-    // A little past the boundary, never under it: comparisons use '<', so the edge itself is
-    // still the old state, and firing from inside the same event-loop tick as rounding to zero
-    // would otherwise do is avoided.
-    const ms = Math.max(5, Math.round(minutesToEdge * 60_000) + 5);
+    const msToEdge = msUntilNextEdge(this.opts.windows, this.clock());
+    if (msToEdge === null) return; // no windows at all: the answer can never change
+    // A little past the boundary, never under it: isWithinWindows's own comparisons (>= start,
+    // < end) already put the edge instant itself in the new state, so firing exactly on time
+    // would already see it correctly; the small margin is only to keep a timer that fires a hair
+    // early (rounding, event-loop jitter) from evaluating one tick before the real instant.
+    const ms = Math.max(5, msToEdge + 5);
     this.timer = setTimeout(() => this.evaluateNow(), ms);
     this.timer.unref?.();
   }

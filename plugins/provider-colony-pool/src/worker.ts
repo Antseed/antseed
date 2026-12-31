@@ -453,7 +453,7 @@ export class PoolWorker {
     this.stopped = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    for (const controller of this.active.values()) controller.abort();
+    this.cancelActiveWork();
     if (this.closeTimer) clearInterval(this.closeTimer);
     this.closeTimer = null;
     this.ws?.close(1000, 'worker stopping');
@@ -462,14 +462,39 @@ export class PoolWorker {
   /** Stop taking new requests (owner is using the machine) without leaving the pool. */
   setPaused(paused: boolean): void {
     this.paused = paused;
-    this.send({ t: 'services', services: paused ? [] : Object.keys(this.opts.services), ...this.modelsField() });
+    this.sendServices();
+  }
+
+  private sendServices(): void {
+    this.send({ t: 'services', services: this.offeredServices(), ...this.modelsField() });
+  }
+
+  /**
+   * Services to announce right now: every configured one, unless paused (none) or ram-only.
+   * A ram-only worker (`servePaid === false`) never relies on the pool to keep paid work off
+   * it: an older pool that does not yet understand `servePaid` ignores the hello field
+   * entirely and would route paid work anyway, which this worker would then only refuse. It
+   * offers nothing until its own welcome tells it which of its services the pool prices at
+   * zero (`isFree`), then offers only those; an unexpected reconnect clears `welcome` (see the
+   * `close` handler below), so it goes back to offering nothing until the new one arrives,
+   * rather than briefly reusing stale pricing from before.
+   */
+  private offeredServices(): string[] {
+    if (this.paused) return [];
+    const all = Object.keys(this.opts.services);
+    if (this.opts.servePaid !== false) return all;
+    if (!this.welcome) return [];
+    return all.filter((service) => this.isFree(service));
   }
 
   /**
    * Abort every request in flight right now, the same way the pool's own
-   * per-request `cancel` already does, without leaving the pool or refusing
-   * new work: for a compute window's drain deadline, where work still
-   * running when a window closes must stop, not merely go unrenewed.
+   * per-request `cancel` already does. Shared by every place that needs this
+   * on its own, with no other side effect: a compute window's drain deadline
+   * (work still running when a window closes must stop, not merely go
+   * unrenewed, without leaving the pool or refusing new work by itself),
+   * `stop()` (which does both of those too, separately) and a dropped pool
+   * connection (whose in-flight requests can never reach it either way).
    */
   cancelActiveWork(): void {
     for (const controller of this.active.values()) controller.abort();
@@ -503,7 +528,7 @@ export class PoolWorker {
       clearInterval(watchdog);
       this.welcome = null;
       // Requests release their slots as they unwind; their answers can't reach the next connection.
-      for (const controller of this.active.values()) controller.abort();
+      this.cancelActiveWork();
       // Nor can the pool say any more whether the buyer took an answer it holds: cut off, not owed.
       for (const [id, pending] of this.undelivered) if (pending.ws === ws) this.settleDelivery(id, false);
       if (this.stopped) return;
@@ -531,7 +556,7 @@ export class PoolWorker {
           t: 'hello',
           address: this.wallet.address,
           signature,
-          services: this.paused ? [] : Object.keys(this.opts.services),
+          services: this.offeredServices(),
           maxConcurrency: this.opts.maxConcurrency ?? 1,
           serveFree: this.opts.serveFree !== false,
           servePaid: this.opts.servePaid !== false,
@@ -545,6 +570,11 @@ export class PoolWorker {
       case 'welcome':
         this.welcome = frame;
         this.backoffMs = 1_000;
+        // A ram-only worker's hello offered nothing (pricing was still unknown): now that this
+        // welcome says which configured services the pool actually prices at zero, offer those,
+        // rather than trust an older pool (one that ignores `servePaid` and already answered
+        // `accepted` for all of them regardless) to have kept paid work off it.
+        if (this.opts.servePaid === false) this.sendServices();
         this.log(`joined pool as ${frame.workerId}: serving ${frame.accepted.join(', ') || 'nothing'}${frame.rejected.length ? ` (not routed: ${frame.rejected.join(', ')})` : ''}, ${frame.workerShareBps / 100}% share`);
         return;
       case 'request':

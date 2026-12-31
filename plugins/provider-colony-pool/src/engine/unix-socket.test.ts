@@ -7,6 +7,7 @@ import {
   assertOwnerOnlySocket,
   createUnixSocketHttpBridge,
   requestOverUnixSocket,
+  waitForOwnerOnlySocket,
   waitForUnixSocket,
 } from './unix-socket.js';
 
@@ -44,6 +45,39 @@ describe('Unix socket plumbing', () => {
       const filePath = join(dir, 'not-a-socket');
       writeFileSync(filePath, 'x');
       await expect(waitForUnixSocket(filePath, 50, 10)).rejects.toThrow(/No Unix socket appeared/);
+    });
+  });
+
+  describe('waitForOwnerOnlySocket', () => {
+    it('resolves once the socket exists and is already owner-only', async () => {
+      const socketPath = join(dir, 'already-owner-only.sock');
+      serverOn(socketPath, (_req, res) => res.end());
+      chmodSync(socketPath, 0o600);
+      await waitForOwnerOnlySocket(socketPath, 2_000, 5);
+    });
+
+    it('waits out a real race: the socket binds wide, then narrows to 0600 shortly after', async () => {
+      // Reproduces the race directly: a bind() leaves a socket at a wider default mode for a
+      // moment before a later call narrows it, same as the stand-in engine used in
+      // tensorfold-driver.test.ts applies 0600 only in its listen callback. A caller that checked
+      // the mode once, right as the inode first appeared, could observe the wide window and
+      // wrongly refuse an engine that was about to secure it correctly.
+      const socketPath = join(dir, 'narrows-late.sock');
+      serverOn(socketPath, (_req, res) => res.end());
+      chmodSync(socketPath, 0o755);
+      setTimeout(() => chmodSync(socketPath, 0o600), 30);
+      await waitForOwnerOnlySocket(socketPath, 2_000, 5);
+    });
+
+    it('throws once the timeout passes with the socket still not owner-only', async () => {
+      const socketPath = join(dir, 'stays-wide.sock');
+      serverOn(socketPath, (_req, res) => res.end());
+      chmodSync(socketPath, 0o755);
+      await expect(waitForOwnerOnlySocket(socketPath, 50, 10)).rejects.toThrow(/No owner-only \(0600\) Unix socket appeared/);
+    });
+
+    it('throws once the timeout passes without a socket at all', async () => {
+      await expect(waitForOwnerOnlySocket(join(dir, 'never-appears.sock'), 50, 10)).rejects.toThrow(/No owner-only \(0600\) Unix socket appeared/);
     });
   });
 

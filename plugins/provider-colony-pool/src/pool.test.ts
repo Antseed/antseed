@@ -904,7 +904,10 @@ describe('colony pool', () => {
       expect(upstream.requests).toHaveLength(1); // only the free service got a join check
       expect(provider.services).not.toContain('other-model');
       expect(pool.workerSummaries()).toMatchObject([{ address: worker.address.toLowerCase(), services: [SERVICE] }]);
-      expect(logs.some((line) => line.includes('does not serve paid requests'))).toBe(true);
+      // The worker itself now filters out paid services before ever offering them (once it knows
+      // the pool's prices), so the pool's own "does not serve paid requests" rejection, which only
+      // fires for something actually offered, never has a reason to: the defense moved earlier.
+      expect(logs.some((line) => line.includes('does not serve paid requests'))).toBe(false);
       const free = await provider.handleControlRequest({
         requestId: 'assign', method: 'POST', path: WORKER_ASSIGN_PATH, headers: {}, body: enc({ model: SERVICE }),
       });
@@ -927,7 +930,10 @@ describe('colony pool', () => {
       expect(failed.message).toMatch(/does not serve paid requests/);
     });
 
-    it('treats an older worker with no servePaid field as accepting paid requests, same as it always did', async () => {
+    it('PoolWorker defaults to accepting paid requests when servePaid is left unset, same as it always did', async () => {
+      // PoolWorker always serializes servePaid on the wire (computed from `!== false`, so true
+      // when its own option is left unset) — this exercises that default, not a hello that
+      // actually omits the field; the next test connects directly to do that.
       await setup({ free: true });
       startWorker({ services: { 'other-model': LOCAL_MODEL } });
       await waitFor(() => provider.services.includes('other-model'));
@@ -935,9 +941,8 @@ describe('colony pool', () => {
     });
 
     it('a hello that omits servePaid entirely (a worker older than the field) is still welcomed for a paid service, the same way one with servePaid:true would be', async () => {
-      // The test above exercises PoolWorker, which always serializes servePaid (computed from
-      // `!== false`, true when absent) — so it never actually sends a hello the field is missing
-      // from. This connects directly and omits it, the way a worker that predates the field would.
+      // Unlike the test above, this connects directly and omits the field entirely, the way a
+      // worker that predates it would, rather than exercising PoolWorker's own default.
       await setup({ free: true });
       const signer = Wallet.createRandom();
       const key = workerKeyHex(generateWorkerEncryptionKey().publicKey);

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter as pathDelimiter, dirname, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
@@ -44,6 +44,11 @@ server.listen(socketPath, () => {
 });
 process.on('SIGTERM', () => process.exit(0));
 `;
+
+/** The private staging directories (`colony-pool-tensorfold-*`) currently under the system temp root. */
+function stagingDirs(): string[] {
+  return readdirSync(tmpdir()).filter((name) => name.startsWith('colony-pool-tensorfold-')).map((name) => join(tmpdir(), name));
+}
 
 function writeFakeBinary(dir: string, name = 'fake-tensorfold-native'): string {
   const path = join(dir, name);
@@ -250,20 +255,37 @@ describe('TensorFoldEngine', () => {
     expect(after.status).toBe(200);
   });
 
-  it('removes the staged binary copy once stopped, and refuses one whose hash does not match before ever staging a runnable copy', async () => {
+  it('stages the verified binary into its own private directory, never the caller-supplied socketDir, and removes it once stopped', async () => {
     const binaryPath = writeFakeBinary(dir, 'cleanup-binary');
     const expectedSha256 = await sha256File(binaryPath);
     const socketDir = mkdtempSync(join(tmpdir(), 'tensorfold-stage-'));
+    const before = stagingDirs();
     try {
       engine = await TensorFoldEngine.start({ binaryPath, expectedSha256, model: 'org/repo', socketDir });
-      expect(readdirSync(socketDir).filter((f) => f.startsWith('tensorfold-'))).toHaveLength(1);
-      await engine.stop();
+      // Never staged into the caller-supplied directory: only the generated socket lives there.
       expect(readdirSync(socketDir).filter((f) => f.startsWith('tensorfold-'))).toHaveLength(0);
-      engine = undefined;
+      const created = stagingDirs().filter((d) => !before.includes(d));
+      expect(created).toHaveLength(1);
+      const [stagingDir] = created as [string];
+      expect(statSync(stagingDir).mode & 0o777).toBe(0o700); // owner-only: not the shared socketDir's own permissions
+      expect(readdirSync(stagingDir).filter((f) => f.startsWith('tensorfold-'))).toHaveLength(1);
 
+      await engine.stop();
+      engine = undefined;
+      expect(existsSync(stagingDir)).toBe(false); // the whole private directory is gone, not just the one file
+    } finally {
+      rmSync(socketDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a binary whose hash does not match before ever staging a runnable copy, and leaves no staging directory behind', async () => {
+    const binaryPath = writeFakeBinary(dir, 'cleanup-mismatch-binary');
+    const socketDir = mkdtempSync(join(tmpdir(), 'tensorfold-stage-mismatch-'));
+    const before = stagingDirs();
+    try {
       await expect(TensorFoldEngine.start({ binaryPath, expectedSha256: '0'.repeat(64), model: 'org/repo', socketDir }))
         .rejects.toThrow(/staged copy's SHA-256/);
-      expect(readdirSync(socketDir).filter((f) => f.startsWith('tensorfold-'))).toHaveLength(0);
+      expect(stagingDirs().filter((d) => !before.includes(d))).toHaveLength(0);
     } finally {
       rmSync(socketDir, { recursive: true, force: true });
     }

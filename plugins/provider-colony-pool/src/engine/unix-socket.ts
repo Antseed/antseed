@@ -41,6 +41,29 @@ export function assertOwnerOnlySocket(path: string): void {
   }
 }
 
+/**
+ * Waits until `path` is a socket AND already owner-only (`0600`), so a caller
+ * that just spawned the engine does not race the moment between its `bind()`
+ * (which can leave the socket at a wider default mode very briefly) and
+ * whatever later call narrows it to owner-only: checking the mode only once,
+ * right after the socket inode first appears, can observe that still-wide
+ * window and wrongly refuse an engine that was about to secure it correctly.
+ * Throws once `timeoutMs` passes without both being true at once.
+ */
+export async function waitForOwnerOnlySocket(path: string, timeoutMs: number, pollMs = 25): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const stats = await stat(path);
+      if (stats.isSocket() && (stats.mode & 0o777) === OWNER_ONLY_MODE) return;
+    } catch {
+      // Not there yet.
+    }
+    if (Date.now() >= deadline) throw new Error(`No owner-only (0600) Unix socket appeared at ${path} within ${timeoutMs}ms`);
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
 export interface UnixSocketResponse {
   status: number;
   headers: IncomingHttpHeaders;

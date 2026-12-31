@@ -1472,21 +1472,31 @@ export class ColonyPool {
     ws.close(4003, message);
   }
 
+  /**
+   * Why `worker` must not be offered `service` over its price direction alone (free or paid),
+   * ready to log; null when its direction is one the worker actually serves. Shared by both
+   * directions, which are otherwise the same check and the same consequence (the worker would
+   * refuse every buyer request for it) mirrored across `serveFree`/`servePaid`.
+   */
+  private priceDirectionRefusal(worker: ConnectedWorker, service: string): string | null {
+    const free = this.isFree(service);
+    if (free && !worker.serveFree) return `worker ${worker.address} does not serve free requests; not routing ${service}`;
+    // A ram-only worker has no channel verifier, so it would refuse every paid request the same way.
+    if (!free && !worker.servePaid) return `worker ${worker.address} does not serve paid requests; not routing ${service}`;
+    return null;
+  }
+
   private setOffered(worker: ConnectedWorker, services: string[]): { accepted: string[]; rejected: string[] } {
     const accepted: string[] = [];
     const rejected: string[] = [];
     for (const service of new Set(services)) {
       const pin = this.opts.models?.get(service);
       const expected = pin === undefined ? undefined : splitModelPin(pin).model;
+      const priceRefusal = this.priceDirectionRefusal(worker, service);
       if (!this.catalog.has(service)) {
         rejected.push(service);
-      } else if (!worker.serveFree && this.isFree(service)) {
-        // Not checked, announced or assigned: the worker would refuse every buyer request for it.
-        this.log(`worker ${worker.address} does not serve free requests; not routing ${service}`);
-        rejected.push(service);
-      } else if (!worker.servePaid && !this.isFree(service)) {
-        // Same the other way: a ram-only worker has no channel verifier, so it would refuse every paid request.
-        this.log(`worker ${worker.address} does not serve paid requests; not routing ${service}`);
+      } else if (priceRefusal !== null) {
+        this.log(priceRefusal);
         rejected.push(service);
       } else if (expected !== undefined && worker.models[service] !== expected) {
         this.log(`worker ${worker.address} runs ${worker.models[service] ?? 'an unnamed model'} for ${service}, not ${expected}; not routing it`);

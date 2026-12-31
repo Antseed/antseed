@@ -11,6 +11,7 @@ import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPo
 import { fileLedgerStore } from './worker-ledger-store.js';
 import { ALWAYS_WINDOW, ComputeWindowScheduler, parseComputeWindows } from './engine/compute-windows.js';
 import { applyRamOnly, resolveRamOnly } from './engine/ram-ledger.js';
+import { externalReadinessProbe } from './engine/readiness-probe.js';
 import { TensorFoldEngine } from './engine/tensorfold-driver.js';
 
 const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --services <service[=localModel],...> [options]
@@ -71,8 +72,14 @@ Options:
                         worker stays joined but takes no new work; a window ending aborts
                         work still in flight after 2 minutes (new work stays refused from
                         the moment it ends), and a window starting waits for the engine to
-                        report ready before taking new work. Serves continuously without
-                        this flag
+                        report ready before taking new work (--tensorfold-binary's own
+                        readiness, or --readiness-url with --base-url; with neither, a
+                        --base-url engine is assumed ready the instant a window opens).
+                        Serves continuously without this flag
+  --readiness-url <url> With --base-url: wait for this URL to answer 2xx before taking new
+                        work at a window's start (--compute-windows) or at startup (even
+                        without one, the same way --tensorfold-binary always does).
+                        Ignored with --tensorfold-binary, which probes the engine itself
   --key-file <path>     Worker key; created on first run (default ~/.antseed-worker/key).
                         The encryption key is kept next to it as <path>.p256, and
                         what each channel paid this worker as <path>.payments.json.
@@ -147,6 +154,7 @@ async function main(): Promise<void> {
       'allow-paid-channels': { type: 'boolean', default: false },
       'ram-only': { type: 'boolean', default: false },
       'compute-windows': { type: 'string' },
+      'readiness-url': { type: 'string' },
       stats: { type: 'boolean', default: false },
       'link-payout': { type: 'string' },
       'pool-contract': { type: 'string' },
@@ -204,10 +212,19 @@ async function main(): Promise<void> {
   let scheduler: ComputeWindowScheduler | undefined;
   /** Assigned once setup finishes; referenced (not called) earlier by onUnexpectedExit, which can only fire once the engine is actually running, well after this is set. */
   let requestShutdown: (() => void) | undefined;
+  /**
+   * Set the instant onUnexpectedExit fires, even before `worker`/`requestShutdown` exist to act
+   * on it: an exit during the one `await` left in setup after the engine starts (the capabilities
+   * probe just below) would otherwise find both still undefined and silently do nothing, leaving
+   * setup to finish building a worker gated on an engine that is already dead and will never
+   * report ready. Checked right after that probe, the only place setup can still yield here.
+   */
+  let engineExitedDuringSetup: Error | undefined;
 
   try {
     let baseUrl = values['base-url']!;
     let upstreamHeaders: Record<string, string> | undefined;
+    let isReady: (() => Promise<boolean>) | undefined;
     if (values['tensorfold-binary'] !== undefined) {
       const serviceNames = Object.keys(services);
       engine = await TensorFoldEngine.start({
@@ -217,6 +234,7 @@ async function main(): Promise<void> {
         ...(values['tensorfold-socket'] ? { socketPath: values['tensorfold-socket'] } : { socketDir: dirname(values['key-file']!) }),
         extraArgs: ['--name', services[serviceNames[0]!]!, ...values['tensorfold-arg']!],
         onUnexpectedExit: (err) => {
+          engineExitedDuringSetup ??= err;
           log(`tensorfold-native exited unexpectedly: ${err.message}; withdrawing services and shutting down`);
           worker?.setPaused(true);
           requestShutdown?.();
@@ -227,6 +245,10 @@ async function main(): Promise<void> {
       upstreamHeaders = engine.bridgeHeaders;
       const capabilities = await engine.capabilities().catch(() => ({ ready: false }));
       log(`tensorfold engine: ${JSON.stringify(capabilities)}`);
+      if (engineExitedDuringSetup) throw engineExitedDuringSetup;
+      isReady = async () => (await engine!.capabilities().catch(() => ({ ready: false }))).ready;
+    } else if (values['readiness-url'] !== undefined) {
+      isReady = externalReadinessProbe(values['readiness-url']);
     }
 
     const ramOnly = resolveRamOnly({
@@ -260,14 +282,17 @@ async function main(): Promise<void> {
     // Started before worker.start(), whenever it applies: beginning paused the instant it is
     // configured, so the very first hello the worker ever sends already reflects it, rather than
     // announcing full availability for the moment it takes to connect and let the scheduler catch
-    // up. An engine is readiness-gated this way even without --compute-windows: a window-free
-    // engine that simply has not finished loading yet must still never be handed a request before
-    // it can answer one, the same as inside a configured window's opening readiness wait.
-    if (explicitWindows !== undefined || engine !== undefined) {
+    // up. An engine or an external readiness URL is gated this way even without --compute-windows:
+    // one that simply has not finished loading yet must still never be handed a request before it
+    // can answer one, the same as inside a configured window's opening readiness wait. A --base-url
+    // engine with neither --compute-windows nor --readiness-url has no readiness signal to wait on
+    // at all, so it is assumed ready the instant it would otherwise be gated, same as it always
+    // behaved before either flag existed.
+    if (explicitWindows !== undefined || isReady !== undefined) {
       scheduler = new ComputeWindowScheduler({
         windows: explicitWindows ?? [ALWAYS_WINDOW],
         setPaused: (paused) => worker!.setPaused(paused),
-        isReady: engine ? async () => (await engine!.capabilities().catch(() => ({ ready: false }))).ready : undefined,
+        isReady,
         onDrainComplete: () => worker!.cancelActiveWork(),
         log,
       });

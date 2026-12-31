@@ -251,4 +251,62 @@ describe('ComputeWindowScheduler', () => {
       expect(scheduler.isServing).toBe(true);
     });
   });
+
+  describe('daylight-saving transitions', () => {
+    let originalTz: string | undefined;
+
+    beforeEach(() => {
+      originalTz = process.env['TZ'];
+      // A zone that actually observes DST: real-world local-time arithmetic, not the test
+      // runner's own zone (which may have none at all, hiding the bug this guards against).
+      process.env['TZ'] = 'America/New_York';
+    });
+
+    afterEach(() => {
+      process.env['TZ'] = originalTz;
+    });
+
+    /** Advances vitest's fake clock and the test's own mocked `now()` together, by the same amount. */
+    function advance(ms: number): Promise<void> {
+      now = new Date(now.getTime() + ms);
+      return vi.advanceTimersByTimeAsync(ms);
+    }
+
+    it('closes a window on the real elapsed time, not a flat 1,440-minutes-a-day count, across a spring-forward transition', async () => {
+      // 2024-03-10: America/New_York's clocks spring forward from 02:00 to 03:00, so this day has
+      // only 23 real hours. A flat count would compute this "00:00-04:00" window's close as 4
+      // elapsed hours after midnight; the real wall-clock boundary at 04:00 is only 3 elapsed hours
+      // away, so a worker using the flat count would wrongly keep serving for the missing hour.
+      const open = new Date(2024, 2, 10, 0, 0, 0, 0);
+      const close = new Date(2024, 2, 10, 4, 0, 0, 0);
+      expect(close.getTime() - open.getTime()).toBe(3 * 3_600_000); // confirms this zone's DST data: 3 real hours, not 4
+      now = open;
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('daily 00:00-04:00'), setPaused, isReady: async () => true, now: () => now });
+      scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scheduler.isServing).toBe(true);
+      await advance(3 * 3_600_000 - 100); // real elapsed time, 100ms short of the actual close
+      expect(scheduler.isServing).toBe(true);
+      await advance(200); // crosses the real 04:00 boundary
+      expect(scheduler.isServing).toBe(false);
+    });
+
+    it('closes a window on the real elapsed time across a fall-back transition, which runs long by an hour', async () => {
+      // 2024-11-03: America/New_York's clocks fall back from 02:00 to 01:00, so this day has 25
+      // real hours. A flat count would compute this window's close as 4 elapsed hours after
+      // midnight, well before the real wall-clock boundary at 04:00, which is 5 elapsed hours away.
+      const open = new Date(2024, 10, 3, 0, 0, 0, 0);
+      const close = new Date(2024, 10, 3, 4, 0, 0, 0);
+      expect(close.getTime() - open.getTime()).toBe(5 * 3_600_000); // confirms this zone's DST data: 5 real hours, not 4
+      now = open;
+      scheduler = new ComputeWindowScheduler({ windows: parseComputeWindows('daily 00:00-04:00'), setPaused, isReady: async () => true, now: () => now });
+      scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scheduler.isServing).toBe(true);
+      await advance(5 * 3_600_000 - 100); // real elapsed time, 100ms short of the actual close
+      expect(scheduler.isServing).toBe(true);
+      await advance(200); // crosses the real 04:00 boundary
+      expect(scheduler.isServing).toBe(false);
+    });
+  });
 });
