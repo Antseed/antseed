@@ -24,6 +24,7 @@ export function topLevelJson(body: Uint8Array): Record<string, unknown> | null {
       if (depth === 2) kept.push(bytes.subarray(keptTo, at + 1))
     } else if (byte === 0x5d /* ] */ || byte === 0x7d /* } */) {
       depth -= 1
+      if (depth < 0) return null
       if (depth === 1) keptTo = at
     }
   }

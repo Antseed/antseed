@@ -9874,6 +9874,57 @@ test('a router ranks only the seller that stored the response a request names, a
   }
 })
 
+test('a router whose pick stored the response but dropped the model tries its next pick, then the whole conversation is asked for', async () => {
+  const owner = 'a'.repeat(40)
+  const router = makeRoutingPeer('d')
+  const named = `${router.peerId}@alpha-route`
+  const pin = { 'x-antseed-pin-peer': owner }
+  const [exactA, exactB, anyA, anyB] = [{ serviceId: 'model-a', peerId: owner }, { serviceId: 'model-b', peerId: owner }, { serviceId: 'model-a' }, { serviceId: 'model-b' }]
+  const lost = [404, 'model_not_found'] as const
+  const down = [500, 'server_error'] as const
+  const wholeAsked = [400, 'previous_response_not_found']
+  const cases: Array<{ name: string; picks: RouteRecommendation[]; fails: Record<string, readonly [number, string]>; answer: unknown[]; asked: string[]; model?: string; headers?: Record<string, string>; setting?: string }> = [
+    { name: 'its seller named', picks: [exactA], fails: { 'model-a': lost }, answer: wholeAsked, asked: ['model-a'] },
+    { name: 'refused by the seller itself', picks: [exactA], fails: { 'model-a': [400, 'model_not_found'] }, answer: wholeAsked, asked: ['model-a'] },
+    { name: 'only the model named', picks: [anyA], fails: { 'model-a': lost }, answer: wholeAsked, asked: ['model-a'] },
+    { name: 'the router named', model: named, picks: [exactA], fails: { 'model-a': lost }, answer: wholeAsked, asked: ['model-a'] },
+    { name: 'the next pick', picks: [exactA, exactB], fails: { 'model-a': lost }, answer: [200, undefined], asked: ['model-a', 'model-b'] },
+    { name: 'the next pick, only models named', picks: [anyA, anyB], fails: { 'model-a': lost }, answer: [200, undefined], asked: ['model-a', 'model-b'] },
+    { name: 'no pick left', picks: [exactA, anyB], fails: { 'model-a': lost, 'model-b': lost }, answer: wholeAsked, asked: ['model-a', 'model-b'] },
+    // Any other failure is the seller's own answer, and a refusal of the request ends it as before.
+    { name: 'the next pick fails', picks: [exactA, exactB], fails: { 'model-a': lost, 'model-b': down }, answer: [...down], asked: ['model-a', 'model-b'] },
+    { name: 'another refusal', picks: [exactA, exactB], fails: { 'model-a': [400, 'invalid_request'] }, answer: [400, 'invalid_request'], asked: ['model-a'] },
+    // So is the answer of a seller the client or the buyer's settings pin.
+    { name: 'pinned', model: named, headers: pin, picks: [exactA, exactB], fails: { 'model-a': lost }, answer: [...lost], asked: ['model-a'] },
+    { name: 'pinned, only the model named', model: named, headers: pin, picks: [anyA, anyB], fails: { 'model-a': lost }, answer: [...lost], asked: ['model-a'] },
+    { name: 'pinned by the buyer', model: named, setting: owner, picks: [exactA, exactB], fails: { 'model-a': lost }, answer: [...lost], asked: ['model-a'] },
+  ]
+  for (const { name, picks, fails, answer, asked, model = 'antseed', headers = {}, setting } of cases) {
+    const { proxy, peers, client } = makeRankedRoutingFixture([])
+    for (const peer of peers) for (const service of ['model-a', 'model-b']) peer.providerServiceApiProtocols!['openai']!.services[service] = ['openai-responses']
+    peers.push(router)
+    client.selectRoute = async (_request, _peers, context) => context.acceptRecommendations(picks) ? picks : null
+    const sent: Array<[peerId: string, model: string]> = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      const body = JSON.parse(Buffer.from(request.body).toString()) as { model: string; previous_response_id?: string }
+      if (!body.previous_response_id) return jsonResponse(request.requestId, 200, responsesAnswer('resp_1', 'Done.'))
+      sent.push([peer.peerId, body.model])
+      const failure = fails[body.model]
+      return failure
+        ? jsonResponse(request.requestId, failure[0], { error: { type: 'invalid_request_error', code: failure[1], message: 'no' } })
+        : jsonResponse(request.requestId, 200, responsesAnswer('resp_2', 'Done.'))
+    }
+    const send = (body: Record<string, unknown>, more: Record<string, string>) =>
+      invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...more }, body }))
+    assert.equal((await send({ model: 'model-a', input: 'Hi' }, pin)).statusCode, 200)
+    if (setting) (proxy as any)._pinnedPeer = setting
+    const response = await send({ model, input: 'Go on.', previous_response_id: 'resp_1' }, headers)
+    assert.deepEqual([response.statusCode, JSON.parse(response.body).error?.code], answer, `${name}: ${response.body}`)
+    assert.deepEqual(sent, asked.map((service) => [owner, service]), name)
+    if (answer === wholeAsked) assert.doesNotMatch(response.body, /pinned/i, name)
+  }
+})
+
 test('a choice index that is no number leaves the seller\'s answer as it is', async () => {
   const index = { toString: null, valueOf: null }
   const { cheap, pricier } = makeModelSellers('openai-chat-completions')

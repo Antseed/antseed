@@ -21,7 +21,7 @@ test('the top level of a long JSON object is read as JSON.parse reads it, with w
 test('what is no whole JSON object has no top level', () => {
   const whole = JSON.stringify({ id: 'resp_1', output: [{ text: 'a "quoted" \\ word' }], store: true })
   for (let length = 0; length < whole.length; length += 1) assert.equal(read(whole.slice(0, length)), null, whole.slice(0, length))
-  for (const text of [`${whole}}`, `${whole} x`, `${whole}${whole}`, `[${whole}]`, '"resp_1"', '}{', '{"output":[1},"id":"resp_1"}', '{"id":"resp_1" "output":[]}', '{id:"resp_1"}']) {
+  for (const text of [`${whole}}`, `${whole} x`, `${whole}${whole}`, `[${whole}]`, '"resp_1"', '}{"id":"resp_1"}', ']{"id":"resp_1"}', '{"id":"resp_1"}}{', '{"output":[1},"id":"resp_1"}', '{"id":"resp_1" "output":[]}', '{id:"resp_1"}']) {
     assert.equal(read(text), null, text)
   }
 })

@@ -483,7 +483,9 @@ function retryableStatusCodesFor(gatewayAutoRoute: boolean): Set<number> {
  * need no deposits, and returns that 402 when none is left. A pinned request
  * keeps the pinned seller's answer, except while that seller has another
  * provider to ask (`otherProvider`): for a model_not_found, and for the
- * buyer's own 402 when that provider is free.
+ * buyer's own 402 when that provider is free. A routing service's pick is
+ * pinned too, and its model_not_found is left to the caller when that asks for
+ * it (`returnModelNotFound`).
  */
 function shouldTryNextPeer(
   statusCode: number,
@@ -491,6 +493,7 @@ function shouldTryNextPeer(
     modelNotFound,
     pinned,
     otherProvider = null,
+    returnModelNotFound = false,
     gatewayAutoRoute,
     extraAttempt = false,
     buyerFault = false,
@@ -498,13 +501,14 @@ function shouldTryNextPeer(
     modelNotFound: boolean
     pinned: boolean
     otherProvider?: OtherProvider | null
+    returnModelNotFound?: boolean
     gatewayAutoRoute: boolean
     extraAttempt?: boolean
     buyerFault?: boolean
   },
 ): boolean {
   return retryableStatusCodesFor(gatewayAutoRoute).has(statusCode)
-    || (modelNotFound && (!pinned || otherProvider !== null))
+    || (modelNotFound && (!pinned || otherProvider !== null || returnModelNotFound))
     || (statusCode === 402 && buyerFault && (!pinned || otherProvider?.isFree === true))
     || (extraAttempt && !pinned && statusCode >= 400 && statusCode < 500 && statusCode !== 402)
 }
@@ -1073,6 +1077,22 @@ function storedOwnerFailure(reasons: readonly string[] = []): DispatchFailure {
   log(`Request rejected: the seller that stored its previous_response_id can't take it (${reason})`)
   return previousResponseNotFound(`The seller that stored this previous response can't continue it now (${reason}), and no other seller has it. `
     + 'Send the whole conversation in "input" instead, or try again later.')
+}
+
+/** Whether the request goes to one seller only because that one holds its stored response: the client and the buyer's settings pin none. */
+function isBoundToHolder({ storedOwner, requestedPeerId, effectivePinnedPeer }: BuyerDispatchContext): boolean {
+  return storedOwner !== null && requestedPeerId === null && !effectivePinnedPeer
+}
+
+/**
+ * The failure the client gets when nothing else can be asked. When the holder
+ * of its stored response stopped serving the model since it was last listed,
+ * only the whole conversation can go on elsewhere, so the client is asked for
+ * it. A seller that was pinned answers for itself.
+ */
+function finalFailure(context: BuyerDispatchContext, result: DispatchFailure): DispatchFailure {
+  if (!result.modelNotFound || !isBoundToHolder(context)) return result
+  return { ...storedOwnerFailure(['it no longer serves the model']), ...(result.mayBeCharged ? { mayBeCharged: true } : {}) }
 }
 
 function previousResponseNotFound(message: string): DispatchFailure {
@@ -5544,11 +5564,14 @@ export class BuyerProxy {
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result)) break
+      // The holder of a stored response may still serve the next recommended model.
+      const lostModel = result.modelNotFound === true && isBoundToHolder(context)
+      if (!lostModel && !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
-    writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+    writeDispatchFailure(res, lastFailure ? finalFailure(context, lastFailure) : dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
     })))
   }
@@ -5771,7 +5794,7 @@ export class BuyerProxy {
     // No router chose this turn's model.
     if (prepared.conversationId) this._conversations.setLastRouter(prepared.conversationId, null)
     const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId, 'direct')
-    if (!result.done) writeDispatchFailure(res, result)
+    if (!result.done) writeDispatchFailure(res, finalFailure(context, result))
   }
 
   /**
@@ -6330,11 +6353,6 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      // The seller stopped serving the model since it was last listed. Only the
-      // whole conversation can go on elsewhere, and this code asks for it.
-      if (storedOwner && lastRetry?.modelNotFound) {
-        return { ...storedOwnerFailure(['it no longer serves the model']), ...(lastRetry.mayBeCharged ? { mayBeCharged: true } : {}) }
-      }
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
@@ -6611,7 +6629,7 @@ export class BuyerProxy {
         router,
         true,
         signal,
-        { routingConversationKey, teeBinding, reply, freeOnly: isFreeOnlyPolicy(pinnedPolicy), otherProvider, unpaid },
+        { routingConversationKey, teeBinding, reply, freeOnly: isFreeOnlyPolicy(pinnedPolicy), otherProvider, unpaid, returnModelNotFound: source === 'recommendation' && isBoundToHolder(context) },
       )
       trace?.noteAttemptResult(result, res.statusCode, Date.now())
       if (!result.done && !isBuyerFault(result)) failures.push({ serviceId: attempt.serviceId, failure: classifyFailedAttempt(result) })
@@ -6819,6 +6837,7 @@ export class BuyerProxy {
       reply = null,
       otherProvider = null,
       unpaid = null,
+      returnModelNotFound = false,
     }: {
       gatewayRouted?: boolean
       freeOnly?: boolean
@@ -6836,6 +6855,8 @@ export class BuyerProxy {
       otherProvider?: OtherProvider | null
       /** Set for an attempt that may only be free: when its price is not, or the seller asks for a payment, nothing is paid and this is the result. */
       unpaid?: DispatchFailure | null
+      /** Return this pinned seller's model_not_found instead of sending it to the client. */
+      returnModelNotFound?: boolean
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
@@ -6930,6 +6951,7 @@ export class BuyerProxy {
         modelNotFound,
         pinned,
         otherProvider,
+        returnModelNotFound,
         gatewayAutoRoute,
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
